@@ -1217,14 +1217,17 @@ fn last_nonzero_end(file: &mut File, start: u64, end: u64) -> Result<u64, OpenEr
 }
 
 /// Scans `[scan_start, scan_end)` for any self-authenticating v2 frame footer
-/// whose computed frame start offset lies strictly past `pos`. Such a footer
-/// proves a subsequent frame was written after the zeroed region at `pos`
-/// (even if that subsequent frame's own header fell inside the same zeroed
-/// sector), distinguishing damaged committed frames from a single uncommitted
-/// torn tail whose first sector was lost.
-fn has_subsequent_frame_footer(
+/// proving committed frame damage at or after `pos`:
+/// - any valid footer with `computed_start > pos` proves a subsequent frame was
+///   written past `pos`;
+/// - when `declared_len` is `Some(l)` (non-zero damaged header at `pos`), a
+///   valid footer with `computed_start == pos` and `body_len != l` proves the
+///   frame's own header length was corrupted (a torn tail cannot leave a
+///   nonzero header disagreeing with its own authenticated footer).
+fn has_conflicting_frame_footer(
     file: &mut File,
     pos: u64,
+    declared_len: Option<u32>,
     scan_start: u64,
     scan_end: u64,
 ) -> Result<bool, OpenError> {
@@ -1259,7 +1262,9 @@ fn has_subsequent_frame_footer(
                         let frame_end_off = magic_off + 4;
                         let total_frame = FRAME_OVERHEAD + u64::from(body_len);
                         if let Some(computed_start) = frame_end_off.checked_sub(total_frame)
-                            && computed_start > pos
+                            && (computed_start > pos
+                                || (computed_start == pos
+                                    && declared_len.is_some_and(|declared| body_len != declared)))
                             && footer_crc == frame_footer_crc(computed_start, body_len)
                         {
                             return Ok(true);
@@ -1307,18 +1312,31 @@ fn replay_wal(
                 .saturating_add(MAX_FRAME_BYTES as u64);
             if remaining_is_all_zero(file, pos + 4, sector_end.min(file_len))?
                 && remaining_is_all_zero(file, frame_end, file_len)?
-                && !has_subsequent_frame_footer(file, pos, sector_end, frame_end.min(file_len))?
+                && !has_conflicting_frame_footer(
+                    file,
+                    pos,
+                    None,
+                    sector_end,
+                    frame_end.min(file_len),
+                )?
             {
                 return Ok((pos, false));
             }
             return Err(OpenError::Corrupt);
         }
+        let declared_len = Some(u32::from_be_bytes(len_bytes));
         if remaining < FRAME_OVERHEAD + 2 {
             return Ok((pos, false));
         }
         if !(2..=MAX_FRAME_BYTES).contains(&body_len) {
             if remaining <= 4096
-                && !has_subsequent_frame_footer(file, pos, pos + FRAME_HEADER_LEN, file_len)?
+                && !has_conflicting_frame_footer(
+                    file,
+                    pos,
+                    declared_len,
+                    pos + FRAME_HEADER_LEN,
+                    file_len,
+                )?
             {
                 return Ok((pos, false));
             }
@@ -1329,8 +1347,14 @@ fn replay_wal(
             .ok_or(OpenError::Corrupt)?;
         if total_frame > remaining {
             // Torn tail frame at EOF before fdatasync completed: truncate here
-            // unless a subsequent v2 footer proves an earlier length was damaged.
-            if has_subsequent_frame_footer(file, pos, pos + FRAME_HEADER_LEN, file_len)? {
+            // unless a subsequent or contradicting v2 footer proves length damage.
+            if has_conflicting_frame_footer(
+                file,
+                pos,
+                declared_len,
+                pos + FRAME_HEADER_LEN,
+                file_len,
+            )? {
                 return Err(OpenError::Corrupt);
             }
             return Ok((pos, false));
@@ -1359,7 +1383,13 @@ fn replay_wal(
         {
             if (pos + total_frame == file_len
                 || remaining_is_all_zero(file, pos + total_frame, file_len)?)
-                && !has_subsequent_frame_footer(file, pos, pos + FRAME_HEADER_LEN, file_len)?
+                && !has_conflicting_frame_footer(
+                    file,
+                    pos,
+                    declared_len,
+                    pos + FRAME_HEADER_LEN,
+                    file_len,
+                )?
             {
                 // Corrupt final frame at EOF / pre-allocated tail (torn write before fdatasync).
                 return Ok((pos, false));
