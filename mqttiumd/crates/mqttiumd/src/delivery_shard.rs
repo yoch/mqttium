@@ -244,6 +244,15 @@ pub(crate) enum ShardTest {
     Panic,
     /// Wait until the sender is dropped or sends.
     Pause(mpsc::Receiver<()>),
+    /// Record that this message ran.
+    Mark(Arc<AtomicBool>),
+    /// Pause the worker once on the next `Empty` observation, right before
+    /// reading the atomic `stop` flag.
+    #[cfg(feature = "test-hooks")]
+    ArmAfterEmpty {
+        reached: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
 }
@@ -256,6 +265,11 @@ impl ShardTest {
             Self::Pause(release) => {
                 let _ = release.recv();
             }
+            Self::Mark(flag) => {
+                flag.store(true, Ordering::Release);
+            }
+            #[cfg(feature = "test-hooks")]
+            Self::ArmAfterEmpty { .. } => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
     }
@@ -754,6 +768,11 @@ impl ShardPool {
         self.send_to(shard_idx, CoordToShard::Test(test));
     }
 
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn stop_flag_for_test(&self, shard_idx: usize) -> Arc<AtomicBool> {
+        Arc::clone(&self.shards[shard_idx].stop)
+    }
+
     /// Whether the lane of the shard took the message, without waiting.
     #[cfg(test)]
     pub(crate) fn try_send_for_test(&mut self, shard_idx: usize, test: ShardTest) -> bool {
@@ -924,6 +943,8 @@ struct DeliveryShardWorker {
     receipt_pressure_blocked: bool,
     last_maintenance_flush: Instant,
     timers_dirty: bool,
+    #[cfg(all(test, feature = "test-hooks"))]
+    after_empty_barrier: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
 
 impl DeliveryShardWorker {
@@ -984,6 +1005,8 @@ impl DeliveryShardWorker {
             receipt_pressure_blocked: false,
             last_maintenance_flush: now,
             timers_dirty: false,
+            #[cfg(all(test, feature = "test-hooks"))]
+            after_empty_barrier: None,
         }
     }
 
@@ -1668,10 +1691,21 @@ impl DeliveryShardWorker {
                             }
                         }
                         #[cfg(test)]
-                        CoordToShard::Test(test) => test.run(),
+                        CoordToShard::Test(test) => match test {
+                            #[cfg(feature = "test-hooks")]
+                            ShardTest::ArmAfterEmpty { reached, release } => {
+                                self.after_empty_barrier = Some((reached, release));
+                            }
+                            other => other.run(),
+                        },
                     }
                 }
                 Err(TryRecvError::Empty) => {
+                    #[cfg(all(test, feature = "test-hooks"))]
+                    if let Some((reached, release)) = self.after_empty_barrier.take() {
+                        let _ = reached.send(());
+                        let _ = release.recv();
+                    }
                     // Stored after the coordinator's last message: seen
                     // here, nothing it sent before the stop is still queued.
                     if self.stop.load(Ordering::Acquire) {

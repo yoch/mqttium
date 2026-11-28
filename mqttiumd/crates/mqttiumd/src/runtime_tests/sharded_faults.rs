@@ -160,3 +160,54 @@ fn a_connection_attached_twice_is_closed() {
         );
     });
 }
+
+/// A message enqueued by the coordinator after the shard observed `Empty`
+/// and before the coordinator sets the atomic `stop` flag MUST still run
+/// before the shard exits cleanly.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
+    sharded(|runtime, _| {
+        let shards = runtime.shards.as_mut().unwrap();
+        let stop_flag = shards.stop_flag_for_test(0);
+        let (reached_tx, reached_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel();
+        let marker = Arc::new(AtomicBool::new(false));
+
+        shards.send_for_test(
+            0,
+            ShardTest::ArmAfterEmpty {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        );
+        reached_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("shard must reach Empty barrier");
+
+        shards.send_for_test(0, ShardTest::Mark(Arc::clone(&marker)));
+        let shards = runtime.shards.take().unwrap();
+        let shutdown_thread = thread::spawn(move || shards.shutdown(Duration::from_secs(3)));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            stop_flag.load(Ordering::Acquire),
+            "shutdown must publish stop flag"
+        );
+        release_tx.send(()).unwrap();
+
+        let stopped = shutdown_thread.join().expect("shutdown thread");
+        assert!(
+            stopped.is_ok(),
+            "shard shutdown must succeed cleanly: {:?}",
+            stopped.err().map(|f| f.code)
+        );
+        assert!(
+            marker.load(Ordering::Acquire),
+            "final coordinator message queued before stop must run before clean shard join"
+        );
+    });
+}
