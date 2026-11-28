@@ -3090,16 +3090,8 @@ impl Runtime<'_> {
                             self.capacity_waiters = self.capacity_waiters.saturating_sub(1);
                             peer.gc_cold();
                         }
-                        if let Some(connection) = opening
-                            && let Some(operation) =
-                                self.owner.lifecycle_op_for_connection(connection)
-                            && previous_lifecycle != Some(operation)
-                            && let Some(pending) = self
-                                .session_requests
-                                .values_mut()
-                                .find(|pending| pending.connection == connection)
-                        {
-                            pending.operation = Some(operation);
+                        if let Some(connection) = opening {
+                            self.bind_session_request(connection, previous_lifecycle);
                         }
                         if wakes_business && self.owner.collection_ready() {
                             self.maintenance_needed = true;
@@ -3359,28 +3351,11 @@ impl Runtime<'_> {
                         dispatch_blocked = accepted == 0 && outbox_len_at_dispatch > 0;
                     }
                 }
-                if applied
-                    && let Some(operation) = lifecycle_result
-                    && !self.owner.lifecycle_operation_is_live(operation)
-                {
-                    self.session_requests
-                        .retain(|_, pending| pending.operation != Some(operation));
-                    // A known no-effect result is not a completed detach/expiry.
-                    // Stop observably rather than silently losing the continuation
-                    // or manufacturing a second command while its outcome is unknown.
-                    if let Some(code) = control_refusal {
-                        return Err(Failure::plain(code));
-                    }
+                if applied && let Some(operation) = lifecycle_result {
+                    self.lifecycle_result_applied(operation, control_refusal)?;
                 }
-                if applied
-                    && will_progress
-                    && !self.owner.will_status().admission_pending
-                    && !self
-                        .control_inputs
-                        .iter()
-                        .any(|input| matches!(input, Input::DiscoverWills))
-                {
-                    self.queue(Input::DiscoverWills)?;
+                if applied && will_progress {
+                    self.continue_will_discovery()?;
                 }
                 if applied && self.owner.last_step_may_unblock_work() {
                     if self.shards.is_some() {
@@ -3478,6 +3453,62 @@ impl Runtime<'_> {
         self.emit_session_cardinality()?;
         Ok(())
     }
+    /// The pending request of an opening connection learns the lifecycle
+    /// operation its input started (cold).
+    #[cold]
+    #[inline(never)]
+    fn bind_session_request(
+        &mut self,
+        connection: ConnectionGeneration,
+        previous_lifecycle: Option<OperationId>,
+    ) {
+        if let Some(operation) = self.owner.lifecycle_op_for_connection(connection)
+            && previous_lifecycle != Some(operation)
+            && let Some(pending) = self
+                .session_requests
+                .values_mut()
+                .find(|pending| pending.connection == connection)
+        {
+            pending.operation = Some(operation);
+        }
+    }
+
+    /// The result of a lifecycle operation was applied (cold).
+    #[cold]
+    #[inline(never)]
+    fn lifecycle_result_applied(
+        &mut self,
+        operation: OperationId,
+        control_refusal: Option<&'static str>,
+    ) -> Result<(), Failure> {
+        if !self.owner.lifecycle_operation_is_live(operation) {
+            self.session_requests
+                .retain(|_, pending| pending.operation != Some(operation));
+            // A known no-effect result is not a completed detach/expiry.
+            // Stop observably rather than silently losing the continuation
+            // or manufacturing a second command while its outcome is unknown.
+            if let Some(code) = control_refusal {
+                return Err(Failure::plain(code));
+            }
+        }
+        Ok(())
+    }
+
+    /// A step that moved the wills on asks for the next page (cold).
+    #[cold]
+    #[inline(never)]
+    fn continue_will_discovery(&mut self) -> Result<(), Failure> {
+        if !self.owner.will_status().admission_pending
+            && !self
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::DiscoverWills))
+        {
+            self.queue(Input::DiscoverWills)?;
+        }
+        Ok(())
+    }
+
     /// An input the core handed back for want of capacity waits where it
     /// can be taken up again (cold: the pairs and bursts loads never wait).
     #[cold]
