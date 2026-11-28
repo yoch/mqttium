@@ -1300,7 +1300,9 @@ fn replay_wal(
             return Ok((pos, false));
         }
         if !(2..=MAX_FRAME_BYTES).contains(&body_len) {
-            if remaining <= 4096 {
+            if remaining <= 4096
+                && !has_subsequent_frame_footer(file, pos, pos + FRAME_HEADER_LEN, file_len)?
+            {
                 return Ok((pos, false));
             }
             return Err(OpenError::Corrupt);
@@ -1309,7 +1311,11 @@ fn replay_wal(
             .checked_add(body_len as u64)
             .ok_or(OpenError::Corrupt)?;
         if total_frame > remaining {
-            // Torn tail frame at EOF before fdatasync completed: truncate here.
+            // Torn tail frame at EOF before fdatasync completed: truncate here
+            // unless a subsequent v2 footer proves an earlier length was damaged.
+            if has_subsequent_frame_footer(file, pos, pos + FRAME_HEADER_LEN, file_len)? {
+                return Err(OpenError::Corrupt);
+            }
             return Ok((pos, false));
         }
         frame_buf.clear();
@@ -1334,8 +1340,9 @@ fn replay_wal(
             || footer_crc != expected_footer_crc
             || footer_magic != FRAME_FOOTER_MAGIC
         {
-            if pos + total_frame == file_len
-                || remaining_is_all_zero(file, pos + total_frame, file_len)?
+            if (pos + total_frame == file_len
+                || remaining_is_all_zero(file, pos + total_frame, file_len)?)
+                && !has_subsequent_frame_footer(file, pos, pos + FRAME_HEADER_LEN, file_len)?
             {
                 // Corrupt final frame at EOF / pre-allocated tail (torn write before fdatasync).
                 return Ok((pos, false));
