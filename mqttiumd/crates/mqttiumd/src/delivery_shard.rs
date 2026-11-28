@@ -245,6 +245,7 @@ pub(crate) enum ShardTest {
     /// Wait until the sender is dropped or sends.
     Pause(mpsc::Receiver<()>),
     /// Record that this message ran.
+    #[cfg(feature = "test-hooks")]
     Mark(Arc<AtomicBool>),
     /// Pause the worker once on the next `Empty` observation, right before
     /// reading the atomic `stop` flag.
@@ -252,6 +253,12 @@ pub(crate) enum ShardTest {
     ArmAfterEmpty {
         reached: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
+    },
+    /// Park one volatile QoS 0 item in `pending_qos0` with `NeedCapacity`
+    /// held active so shutdown must decide its outcome cleanly.
+    ParkQos0BehindNeedCapacity {
+        origin: Qos0Origin,
+        target: SessionId,
     },
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
@@ -265,11 +272,13 @@ impl ShardTest {
             Self::Pause(release) => {
                 let _ = release.recv();
             }
+            #[cfg(feature = "test-hooks")]
             Self::Mark(flag) => {
                 flag.store(true, Ordering::Release);
             }
             #[cfg(feature = "test-hooks")]
             Self::ArmAfterEmpty { .. } => unreachable!("handled by worker"),
+            Self::ParkQos0BehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
     }
@@ -945,6 +954,8 @@ struct DeliveryShardWorker {
     receipt_pressure_blocked: bool,
     last_maintenance_flush: Instant,
     timers_dirty: bool,
+    #[cfg(test)]
+    force_qos0_need_capacity: bool,
     #[cfg(all(test, feature = "test-hooks"))]
     after_empty_barrier: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
@@ -1007,6 +1018,8 @@ impl DeliveryShardWorker {
             receipt_pressure_blocked: false,
             last_maintenance_flush: now,
             timers_dirty: false,
+            #[cfg(test)]
+            force_qos0_need_capacity: false,
             #[cfg(all(test, feature = "test-hooks"))]
             after_empty_barrier: None,
         }
@@ -1736,6 +1749,18 @@ impl DeliveryShardWorker {
                             ShardTest::ArmAfterEmpty { reached, release } => {
                                 self.after_empty_barrier = Some((reached, release));
                             }
+                            ShardTest::ParkQos0BehindNeedCapacity { origin, target } => {
+                                self.force_qos0_need_capacity = true;
+                                self.pending_qos0.push_back(PendingQos0Item {
+                                    origin,
+                                    target,
+                                    connection: None,
+                                    topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
+                                    payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                                    expiry: None,
+                                    properties: None,
+                                });
+                            }
                             other => other.run(),
                         },
                     }
@@ -1904,6 +1929,26 @@ impl DeliveryShardWorker {
                 close_notices: &mut close_notices,
                 error: None,
             };
+            #[cfg(test)]
+            let outcome = if self.force_qos0_need_capacity {
+                ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
+                    resource: mqttiumd_contract::capacity::Resource::EffectSlots,
+                    amount: 1,
+                    wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
+                })
+            } else {
+                self.owner.step_shard_qos0(
+                    item.origin,
+                    item.target,
+                    item.connection,
+                    item.topic.clone(),
+                    item.payload.clone(),
+                    item.expiry,
+                    item.properties.clone(),
+                    Some(&mut sink),
+                )
+            };
+            #[cfg(not(test))]
             let outcome = self.owner.step_shard_qos0(
                 item.origin,
                 item.target,

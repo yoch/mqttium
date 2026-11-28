@@ -211,3 +211,49 @@ fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
         );
     });
 }
+
+/// Review R5: a volatile QoS 0 delivery parked in `pending_qos0` behind
+/// `NeedCapacity` at shutdown MUST NOT turn clean shutdown into
+/// `shard_shutdown_deadline`; the shard sheds it with an explicit
+/// `qos0_dropped` journal entry and exits cleanly.
+#[test]
+fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
+    sharded(|runtime, directory| {
+        let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+            publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                source: ConnectionKey {
+                    session: SessionId::new(1),
+                    generation: ConnectionGeneration::new(1),
+                },
+                ingress_order: 42,
+            },
+        };
+        let target = SessionId::new(9);
+        runtime.shards.as_mut().unwrap().send_for_test(
+            0,
+            ShardTest::ParkQos0BehindNeedCapacity { origin, target },
+        );
+        // Give the shard one turn to park the item behind NeedCapacity before stop.
+        thread::sleep(Duration::from_millis(30));
+
+        let shards = runtime.shards.take().unwrap();
+        let stopped = shards.shutdown(Duration::from_millis(400));
+        assert!(
+            stopped.is_ok(),
+            "shutdown with pending_qos0 behind NeedCapacity must exit cleanly, got {:?}",
+            stopped.err().map(|f| f.code)
+        );
+
+        let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let dropped: Vec<serde_json::Value> = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|e| e["kind"] == "qos0_dropped" && e["details"]["target"] == "9")
+            .collect();
+        assert_eq!(
+            dropped.len(),
+            1,
+            "parked pending_qos0 shed at shutdown must emit one qos0_dropped entry: {dropped:?}"
+        );
+    });
+}
