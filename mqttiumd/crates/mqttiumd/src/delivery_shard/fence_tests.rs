@@ -1434,3 +1434,64 @@ fn finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order()
     sock1.close();
     sock2.close();
 }
+
+/// Review R6: a write report whose connection differs from the one its frame
+/// was queued for is a fault, as on the coordinator
+/// (`frame_connection_mismatch`), for both a completed and a not-started
+/// write; the shard must not turn it into a terminal input of either
+/// connection.
+#[test]
+fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
+    for complete in [true, false] {
+        let Harness {
+            epoch, mut worker, ..
+        } = harness(if complete {
+            "r6-mismatch-complete"
+        } else {
+            "r6-mismatch-not-started"
+        });
+        let queued = ConnectionKey {
+            session: SessionId::new(1),
+            generation: ConnectionGeneration::new(10),
+        };
+        let reported = ConnectionKey {
+            session: SessionId::new(1),
+            generation: ConnectionGeneration::new(11),
+        };
+        let effect = EffectId {
+            epoch,
+            owner: LogicalOwnerId::new(1),
+            sequence: mqttiumd_contract::ids::EffectSeq::new(7),
+        };
+        worker.frames.insert(
+            effect,
+            ShardPendingFrame {
+                connection: queued,
+                kind: FrameKind::Pubrel,
+                packet_kind: "PUBREL",
+                packet_id: 3,
+            },
+        );
+        let written = if complete {
+            Written::Complete {
+                correlation: Some((effect, reported)),
+                bytes: 4,
+            }
+        } else {
+            Written::NotStarted {
+                correlation: Some((effect, reported)),
+                reason: mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired,
+            }
+        };
+        let result = worker.handle_written(reported.generation, written);
+        assert_eq!(
+            result.err().map(|failure| failure.code),
+            Some("frame_connection_mismatch"),
+            "complete={complete}: a mismatched write report must be a fault"
+        );
+        assert!(
+            worker.terminal_inputs.is_empty(),
+            "complete={complete}: a mismatched write report reached the core"
+        );
+    }
+}
