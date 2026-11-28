@@ -259,3 +259,82 @@ fn volatile_handle_preserves_schema15_security_policy_in_snapshots() {
     drop(sqlite);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A live receipt collection with more receipts in scope than its limit
+/// removes exactly `limit` of them, lowest first, fences included, says
+/// `more` until the last page, and answers as the reference store and
+/// SQLite do round after round. Admissions 1 to 4 arrive after 6 to 12,
+/// so the volatile operation table holds them outside its ring and the
+/// collection merges the two.
+#[test]
+fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory() {
+    use mqttiumd_contract::capacity::{ExchangeSlots, ReceiptSlots};
+    use mqttiumd_contract::ids::{OperationSeq, PayloadSeq, PublicationSeq};
+    use mqttiumd_contract::receipts::{
+        ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+    };
+    let dir = temp_dir("receipt-pages");
+    let path = dir.join("store.sqlite");
+    let mut limits = fixture_limits();
+    limits.receipt_slots = ReceiptSlots::new(2048);
+    let mut vol = World::with_limits(&VolatileStore::create, limits);
+    let mut mem = World::with_limits(&MemoryStore::create, limits);
+    let mut sql = World::with_limits(
+        &|incarnation, lim| SqliteStore::create(&path, incarnation, lim).expect("sqlite"),
+        limits,
+    );
+    let origin = ReceiptOrigin::of(operation_id(vol.epoch, 1));
+    let closure = ReceiptClosure {
+        through: OperationSeq::new(13),
+        publication_through: PublicationSeq::new(13),
+        payload_through: PayloadSeq::new(13),
+        ..ReceiptClosure::empty(origin)
+    };
+    let fences = [5, 13];
+    for seq in (6..=12).chain(1..=4) {
+        let admission = conformance::altered(&vol.admission(seq, 7, b"same", &[]), |admit| {
+            admit.qos = Qos::AtLeastOnce;
+            admit.costs.exchange_slots = ExchangeSlots::ZERO;
+        });
+        assert!(vol.store.apply(&admission).committed_now);
+        assert!(mem.store.apply(&admission).committed_now);
+        assert!(sql.store.apply(&admission).committed_now);
+    }
+    for seq in fences {
+        let operation = operation_id(vol.epoch, seq);
+        assert!(vol.store.resolve_and_fence(operation).fenced_now);
+        assert!(mem.store.resolve_and_fence(operation).fenced_now);
+        assert!(sql.store.resolve_and_fence(operation).fenced_now);
+    }
+    let mut next = 1u64;
+    for (removed, more) in [(3, true), (3, true), (3, true), (3, true), (1, false)] {
+        let collection = ReceiptCollection { closure, limit: 3 };
+        let reply = vol.store.collect_receipts(collection);
+        let Ok(ReceiptCollectionReply::Applied {
+            removed: got,
+            more: got_more,
+            ..
+        }) = reply
+        else {
+            panic!("collection not applied: {reply:?}");
+        };
+        assert_eq!((got, got_more), (removed, more));
+        assert_eq!(reply, mem.store.collect_receipts(collection));
+        assert_eq!(reply, sql.store.collect_receipts(collection));
+        assert_eq!(vol.store.snapshot(), mem.store.snapshot());
+        assert_eq!(vol.store.snapshot(), sql.store.snapshot());
+        next += u64::from(removed);
+        let state = vol.store.snapshot().unwrap();
+        let held: Vec<u64> = state
+            .operations
+            .keys()
+            .chain(state.fences.iter())
+            .map(|id| id.sequence().get())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(held, (next..=13).collect::<Vec<_>>(), "not lowest first");
+    }
+    drop(sql);
+    let _ = std::fs::remove_dir_all(&dir);
+}
