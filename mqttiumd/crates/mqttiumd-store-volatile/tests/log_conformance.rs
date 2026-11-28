@@ -1367,6 +1367,100 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     let _ = std::fs::remove_dir_all(&log_v1.dir);
 }
 
+/// A damaged non-zero `body_len` on an earlier committed frame MUST NOT bypass
+/// the v2 backward footer witness and truncate an intact subsequent committed
+/// frame.
+#[test]
+fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
+    let dir = temp_dir("damaged-nonzero-len");
+    let path = dir.join("store.sqlite");
+    let wal_path = dir.join("store.sqlite.mlog");
+    let limits = fixture_limits();
+
+    let mut world = World::with_limits(
+        &|incarnation, lim| {
+            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+        },
+        limits,
+    );
+    let pos1 = world.store.wal_len();
+    assert!(
+        world
+            .store
+            .apply(&world.admission(1, 1, b"first-committed", &[world.b]))
+            .committed_now
+    );
+    assert!(
+        world
+            .store
+            .apply(&world.admission(2, 2, b"second-committed", &[world.c]))
+            .committed_now
+    );
+    let end2 = world.store.wal_len();
+    drop(world);
+
+    let orig_wal = std::fs::read(&wal_path).unwrap();
+    let file_len = orig_wal.len() as u64;
+    assert!(
+        file_len > end2 + 256,
+        "fixture should have pre-allocated zero tail ({file_len} > {end2})"
+    );
+
+    // Subcase 1: damaged in-range length puts apparent frame end past Frame 2
+    // inside the zero-filled pre-allocation (CRC mismatch + zeros past apparent end).
+    {
+        let mut damaged = orig_wal.clone();
+        let overshoot_len = u32::try_from((end2 - pos1) + 64).unwrap();
+        damaged[pos1 as usize..pos1 as usize + 4].copy_from_slice(&overshoot_len.to_be_bytes());
+        std::fs::write(&wal_path, &damaged).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("damaged length overshooting second committed frame must fail closed");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            damaged,
+            "WAL must remain unchanged byte-for-byte (overshoot)"
+        );
+    }
+
+    // Subcase 2: damaged in-range length exceeds remaining file length.
+    {
+        let mut damaged = orig_wal.clone();
+        let past_eof_len = u32::try_from(file_len + 64).unwrap();
+        damaged[pos1 as usize..pos1 as usize + 4].copy_from_slice(&past_eof_len.to_be_bytes());
+        std::fs::write(&wal_path, &damaged).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("damaged length past EOF hiding second committed frame must fail closed");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            damaged,
+            "WAL must remain unchanged byte-for-byte (past EOF)"
+        );
+    }
+
+    // Subcase 3: damaged out-of-range length when remaining <= 4096.
+    {
+        let mut damaged = orig_wal[..end2 as usize].to_vec();
+        assert!(end2 - pos1 <= 4096);
+        damaged[pos1 as usize..pos1 as usize + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::fs::write(&wal_path, &damaged).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("out-of-range damaged length hiding second frame must fail closed");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            damaged,
+            "WAL must remain unchanged byte-for-byte (out-of-range)"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A frame whose write failed is cut from the file; when the cut fails too
 /// its bytes stay beyond the end of the log. Before the next frame is
 /// written every byte beyond the end is zero again, so that no later crash
