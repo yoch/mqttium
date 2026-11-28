@@ -6572,6 +6572,146 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
 }
 
 #[test]
+fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale() {
+    with_runtime(128, |runtime, directory| {
+        let mut clients = Vec::new();
+        let mut gens = Vec::new();
+        for name in [b"r2-a".as_slice(), b"r2-b", b"r2-c"] {
+            let (gen_i, sock_i) = peer(runtime);
+            let mut pkt = connect_packet(name);
+            pkt.clean_start = true;
+            pkt.expiry = SessionExpiry::Never;
+            runtime.connect(gen_i, pkt).unwrap();
+            gens.push(gen_i);
+            clients.push(sock_i);
+        }
+        // Pull all three Lifecycle replies (servicing WillBarriers along the way)
+        // without feeding any Lifecycle reply into the owner yet.
+        let mut replies = BTreeMap::new();
+        while replies.len() < 3 {
+            let resp = next_control_reply(runtime);
+            if let ControlResponse::Lifecycle {
+                effect,
+                operation,
+                reply,
+            } = resp
+            {
+                replies.insert(operation.sequence().get(), (effect, operation, reply));
+            }
+        }
+        let mut ordered = replies.into_values();
+        let (eff_a, op_a, rep_a) = ordered.next().unwrap();
+        let (eff_b, op_b, rep_b) = ordered.next().unwrap();
+        let (eff_c, op_c, rep_c) = ordered.next().unwrap();
+        assert_eq!(runtime.owner.lifecycle_count(), 3);
+
+        // Step B's StoreResult, then A's StoreResult on the owner with NO dispatch
+        // in between, keeping C live in owner.lifecycle.
+        runtime.lifecycle_inflight.remove(&eff_b);
+        runtime.lifecycle_inflight.remove(&eff_a);
+        let turn = mqttiumd_contract::step::TurnGrant {
+            work_limit: mqttiumd_contract::capacity::WorkUnits::new(100_000),
+        };
+        assert!(matches!(
+            runtime.owner.step(
+                Input::StoreResult {
+                    effect: eff_b,
+                    operation: op_b,
+                    reply: rep_b,
+                },
+                turn,
+            ),
+            mqttiumd_contract::step::StepOutcome::Applied { .. }
+        ));
+        let a_change = match &rep_a {
+            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(c))) => {
+                c.clone()
+            }
+            _ => panic!("expected committed SessionChange for A"),
+        };
+        assert!(matches!(
+            runtime.owner.step(
+                Input::StoreResult {
+                    effect: eff_a,
+                    operation: op_a,
+                    reply: rep_a,
+                },
+                turn,
+            ),
+            mqttiumd_contract::step::StepOutcome::Applied { .. }
+        ));
+        assert_eq!(runtime.owner.lifecycle_count(), 1, "C must remain held");
+
+        // Dispatch twice: first applies B's SessionChanged, second MUST apply A's
+        // SessionChanged rather than ignoring it as stale.
+        runtime.dispatch().unwrap();
+        runtime.dispatch().unwrap();
+        runtime.dispatch().unwrap();
+
+        assert!(
+            runtime.peers[&gens[1]].connected,
+            "B must be connected after dispatch"
+        );
+        assert!(
+            runtime.peers[&gens[0]].connected,
+            "A must also be connected after out-of-order undispatched SessionChanged"
+        );
+        assert!(
+            runtime.sessions.contains_key(b"r2-a".as_slice()),
+            "A must be installed in runtime.sessions"
+        );
+        assert!(
+            runtime.sessions.contains_key(b"r2-b".as_slice()),
+            "B must be installed in runtime.sessions"
+        );
+        assert!(
+            runtime.batch_session_changes.len() <= LIFECYCLE_IN_FLIGHT,
+            "bookkeeping stays bounded by flight window"
+        );
+
+        // Replaying A now that it has been applied MUST be ignored as stale.
+        let read_events = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(directory.join("events.jsonl"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect()
+        };
+        let before = read_events().len();
+        runtime
+            .session_changed(AppliedSessionChange {
+                operation: op_a,
+                connection: Some(gens[0]),
+                client_id: SharedBytes::copy_from(b"r2-a", BOUNDS.max_client_id).unwrap(),
+                change: a_change,
+            })
+            .unwrap();
+        let after = read_events();
+        assert!(
+            after[before..].iter().any(|e| {
+                e["kind"] == "session_change_ignored"
+                    && e["details"]["code"] == "stale_lifecycle_result"
+            }),
+            "replay of already-applied A must still be ignored"
+        );
+
+        // Cleanly finish C.
+        runtime
+            .apply_control_response(ControlResponse::Lifecycle {
+                effect: eff_c,
+                operation: op_c,
+                reply: rep_c,
+            })
+            .unwrap();
+        until(runtime, |r| {
+            r.owner.lifecycle_count() == 0 && r.owner.outbox().is_empty()
+        });
+        assert!(runtime.peers[&gens[2]].connected);
+        drop(clients);
+    });
+}
+
+#[test]
 fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relayed() {
     use crate::session_time::testing::FakeClock;
     let sample = |tick| SessionClockReading {
