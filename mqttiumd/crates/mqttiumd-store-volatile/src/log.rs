@@ -78,6 +78,7 @@ pub const LOG_MAX_GROUP: usize = 256;
 pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 
 const WAL_MAGIC: &[u8; 4] = b"MQLG";
+const WAL_VERSION_V1: u16 = 1;
 const WAL_VERSION: u16 = 2;
 const WAL_HEADER_LEN: u64 = 24;
 const FRAME_HEADER_LEN: u64 = 4;
@@ -185,13 +186,13 @@ fn encode_wal_header(incarnation: StoreIncarnation, base_revision: u64) -> [u8; 
     header
 }
 
-fn decode_wal_header(header: &[u8; 24]) -> Result<(StoreIncarnation, u64), OpenError> {
+fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, StoreIncarnation, u64), OpenError> {
     if &header[0..4] != WAL_MAGIC {
         return Err(OpenError::Corrupt);
     }
     let version = u16::from_be_bytes([header[4], header[5]]);
     let flags = u16::from_be_bytes([header[6], header[7]]);
-    if version != WAL_VERSION || flags != 0 {
+    if (version != WAL_VERSION && version != WAL_VERSION_V1) || flags != 0 {
         return Err(OpenError::Corrupt);
     }
     let incarnation = StoreIncarnation::new(u64::from_be_bytes([
@@ -202,7 +203,7 @@ fn decode_wal_header(header: &[u8; 24]) -> Result<(StoreIncarnation, u64), OpenE
         header[16], header[17], header[18], header[19], header[20], header[21], header[22],
         header[23],
     ]);
-    Ok((incarnation, base_revision))
+    Ok((version, incarnation, base_revision))
 }
 
 fn write_fresh_wal_atomic(
@@ -373,7 +374,7 @@ impl LogStore {
             let mut raw_header = [0u8; 24];
             file.read_exact(&mut raw_header)
                 .map_err(OpenError::WriterLock)?;
-            let (wal_incarnation, base_rev) = decode_wal_header(&raw_header)?;
+            let (wal_version, wal_incarnation, base_rev) = decode_wal_header(&raw_header)?;
             if wal_incarnation != checkpoint_incarnation {
                 return Err(OpenError::Corrupt);
             }
@@ -381,7 +382,23 @@ impl LogStore {
                 return Err(OpenError::Corrupt);
             }
             if base_rev < checkpoint_rev {
-                // Crash occurred after atomic checkpoint rename and before WAL rotation.
+                // Crash occurred after atomic checkpoint rename and before WAL rotation
+                // (including upgrading past a stale v1 WAL behind the checkpoint).
+                drop(file);
+                let wal = write_fresh_wal_atomic(
+                    &wal_path,
+                    checkpoint_incarnation,
+                    checkpoint_rev,
+                    policy.is_some(),
+                )?;
+                (wal, WAL_HEADER_LEN, WAL_HEADER_LEN)
+            } else if wal_version == WAL_VERSION_V1 {
+                // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
+                // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
+                // an uncompacted v1 WAL still holding frames fails closed.
+                if !remaining_is_all_zero(&mut file, WAL_HEADER_LEN, file_len)? {
+                    return Err(OpenError::Corrupt);
+                }
                 drop(file);
                 let wal = write_fresh_wal_atomic(
                     &wal_path,
