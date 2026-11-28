@@ -964,6 +964,11 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
 /// fresh open is refused (0x97) without aborting its group, the resume
 /// commits with Session Present, and a reopen of the `.mlog` recovers
 /// exactly that outcome.
+///
+/// Like `burst_of_distinct_session_opens_batches_into_fewer_log_commits`,
+/// it needs the log writer to form groups, which a `test-hooks` build was
+/// observed not to do (every open is a frame of one record there).
+#[cfg(not(feature = "test-hooks"))]
 #[test]
 fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
     /// The record count of every v2 frame of a `.mlog`.
