@@ -3160,58 +3160,7 @@ impl Runtime<'_> {
                 }
                 if applied {
                     if self.shards.is_some() {
-                        if let Some(batch) = self.owner.take_last_delegated_committed() {
-                            let mut targets_to_check: Vec<SessionId> =
-                                batch.claims.iter().map(|c| c.target).collect();
-                            targets_to_check.sort_unstable();
-                            targets_to_check.dedup();
-                            if let Some(shards) = self.shards.as_mut() {
-                                let owner = &self.owner;
-                                shards.send_inline_committed(batch, |session| {
-                                    owner.delegated_inline_unknown(session)
-                                });
-                                // The held claims, then the barrier: the shard
-                                // reads the session after every claim owed.
-                                for session in targets_to_check {
-                                    shards.release_held_claims(
-                                        session,
-                                        owner.delegated_inline_unknown(session),
-                                    );
-                                    if owner.pending_delegated_inline_count(session) == 0 {
-                                        shards.flush_dirty_barrier_if_pending(session);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(batch) = self.owner.take_last_delegated_rejected() {
-                            let mut targets_to_check: Vec<SessionId> =
-                                batch.claims.iter().map(|c| c.target).collect();
-                            targets_to_check.sort_unstable();
-                            targets_to_check.dedup();
-                            if let Some(shards) = self.shards.as_mut() {
-                                let owner = &self.owner;
-                                for session in targets_to_check {
-                                    shards.release_held_claims(
-                                        session,
-                                        owner.delegated_inline_unknown(session),
-                                    );
-                                    if owner.pending_delegated_inline_count(session) == 0 {
-                                        shards.flush_dirty_barrier_if_pending(session);
-                                    }
-                                }
-                            }
-                        }
-                        if was_rejected_certain && let Some(shards) = self.shards.as_mut() {
-                            let owner = &self.owner;
-                            shards.flush_idle_dirty_barriers(|s| {
-                                owner.pending_delegated_inline_count(s)
-                            });
-                        }
-                        if let Some(batch) = self.owner.take_last_delegated_qos0()
-                            && let Some(shards) = self.shards.as_mut()
-                        {
-                            shards.send_qos0(batch);
-                        }
+                        self.shard_post_step(was_rejected_certain);
                     }
                     if let Some((connection, packet_id, reason, target)) = observed_puback_meta
                         && self.owner.last_observed_puback_ignored()
@@ -3359,15 +3308,7 @@ impl Runtime<'_> {
                 }
                 if applied && self.owner.last_step_may_unblock_work() {
                     if self.shards.is_some() {
-                        // The stored targets of a commit: their shards read
-                        // them after the lease's last mark.
-                        if let Some(first) = self.owner.last_inline_ready_target() {
-                            self.queue_work(first);
-                            for index in 0..self.owner.last_inline_ready_extra().len() {
-                                let target = self.owner.last_inline_ready_extra()[index];
-                                self.queue_work(target);
-                            }
-                        }
+                        self.queue_shard_ready_work();
                     } else if let Some((session, initial)) = ready_work {
                         self.rearm_ready_work(session, initial);
                     } else if let Some(first) = self.owner.last_inline_ready_target() {
@@ -3453,6 +3394,71 @@ impl Runtime<'_> {
         self.emit_session_cardinality()?;
         Ok(())
     }
+    /// The delegated batches a step of a sharded owner left: sent to the
+    /// shards, then their held claims and barriers (cold: no shards).
+    #[cold]
+    #[inline(never)]
+    fn shard_post_step(&mut self, was_rejected_certain: bool) {
+        if let Some(batch) = self.owner.take_last_delegated_committed() {
+            let mut targets_to_check: Vec<SessionId> =
+                batch.claims.iter().map(|c| c.target).collect();
+            targets_to_check.sort_unstable();
+            targets_to_check.dedup();
+            if let Some(shards) = self.shards.as_mut() {
+                let owner = &self.owner;
+                shards.send_inline_committed(batch, |session| {
+                    owner.delegated_inline_unknown(session)
+                });
+                // The held claims, then the barrier: the shard
+                // reads the session after every claim owed.
+                for session in targets_to_check {
+                    shards.release_held_claims(session, owner.delegated_inline_unknown(session));
+                    if owner.pending_delegated_inline_count(session) == 0 {
+                        shards.flush_dirty_barrier_if_pending(session);
+                    }
+                }
+            }
+        }
+        if let Some(batch) = self.owner.take_last_delegated_rejected() {
+            let mut targets_to_check: Vec<SessionId> =
+                batch.claims.iter().map(|c| c.target).collect();
+            targets_to_check.sort_unstable();
+            targets_to_check.dedup();
+            if let Some(shards) = self.shards.as_mut() {
+                let owner = &self.owner;
+                for session in targets_to_check {
+                    shards.release_held_claims(session, owner.delegated_inline_unknown(session));
+                    if owner.pending_delegated_inline_count(session) == 0 {
+                        shards.flush_dirty_barrier_if_pending(session);
+                    }
+                }
+            }
+        }
+        if was_rejected_certain && let Some(shards) = self.shards.as_mut() {
+            let owner = &self.owner;
+            shards.flush_idle_dirty_barriers(|s| owner.pending_delegated_inline_count(s));
+        }
+        if let Some(batch) = self.owner.take_last_delegated_qos0()
+            && let Some(shards) = self.shards.as_mut()
+        {
+            shards.send_qos0(batch);
+        }
+    }
+
+    /// The stored targets of a commit: their shards read them after the
+    /// lease's last mark (cold: no shards).
+    #[cold]
+    #[inline(never)]
+    fn queue_shard_ready_work(&mut self) {
+        if let Some(first) = self.owner.last_inline_ready_target() {
+            self.queue_work(first);
+            for index in 0..self.owner.last_inline_ready_extra().len() {
+                let target = self.owner.last_inline_ready_extra()[index];
+                self.queue_work(target);
+            }
+        }
+    }
+
     /// The pending request of an opening connection learns the lifecycle
     /// operation its input started (cold).
     #[cold]
