@@ -3151,127 +3151,7 @@ impl Runtime<'_> {
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
-                        match input {
-                            expiry @ Input::MessagesExpired { .. } => {
-                                self.message_expiry_input = Some(expiry);
-                            }
-                            packet @ Input::Packet { .. }
-                                if matches!(
-                                    need.resource,
-                                    Resource::ResultSlots | Resource::ReceiptSlots
-                                ) && need.wake == WakeCondition::ResultDelivered =>
-                            {
-                                if need.resource == Resource::ReceiptSlots {
-                                    let was_blocked = self.receipt_pressure_blocked;
-                                    self.receipt_pressure_blocked = true;
-                                    self.maintenance_needed = true;
-                                    if !was_blocked && !from_retry {
-                                        let (span, holes) = self
-                                            .owner
-                                            .receipt_status()
-                                            .map(|(_, s, h)| (s, h))
-                                            .unwrap_or((0, 0));
-                                        self.events
-                                            .emit(
-                                                "receipt_window_pressure",
-                                                json!({
-                                                    "details": {
-                                                        "resource": "ReceiptSlots",
-                                                        "code": "receipt_window_business_full",
-                                                        "span": span,
-                                                        "unconsumed_holes": holes,
-                                                    },
-                                                }),
-                                            )
-                                            .map_err(event_failure)?;
-                                    }
-                                }
-                                self.defer(packet, from_retry)
-                            }
-                            // The effect box is emptied by the dispatch that
-                            // follows this pass. The packet waits for it in
-                            // order, behind nothing of its own connection.
-                            //
-                            // A deferred packet keeps its place in the lane, and
-                            // the lane admits a business packet only above its
-                            // control reserve: the packets that wait can never
-                            // take the places of those that release what the
-                            // box waits for. No count of them closes a
-                            // connection (record 0046).
-                            packet @ Input::Packet { .. }
-                                if need.resource == Resource::EffectSlots
-                                    && need.wake == WakeCondition::EffectAccepted =>
-                            {
-                                self.effects_awaited = true;
-                                self.defer(packet, from_retry)
-                            }
-                            // A credit that an admission or an exchange in
-                            // flight holds: the result of the store that ends
-                            // it returns the credit and takes the deferred
-                            // packets up again. The wait is bounded per
-                            // connection (`CAPACITY_WAIT`). Only a business
-                            // packet waits: nothing of its connection passes
-                            // it, so no order changes.
-                            packet @ Input::Packet { .. }
-                                if need.wake == WakeCondition::ResourceReleased
-                                    && business.is_some() =>
-                            {
-                                if let Some(key) = business
-                                    && let Some(peer) = self.peers.get_mut(&key)
-                                {
-                                    let cold = peer.cold_mut();
-                                    if cold.capacity_wait.is_none() {
-                                        cold.capacity_wait = Some(Instant::now());
-                                        self.capacity_waiters += 1;
-                                    }
-                                    self.pending_peers.insert(key);
-                                }
-                                self.defer(packet, from_retry)
-                            }
-                            Input::Packet { connection, .. } => {
-                                // No transition applied and no effect was submitted for this packet.
-                                // Close its transport rather than reorder its positive acknowledgements.
-                                self.events
-                                    .emit(
-                                        "input_capacity_refused",
-                                        json!({
-                                            "connection": connection.get().to_string(),
-                                            "details": {
-                                                "accepted_command_rejected": false,
-                                                "resource": format!("{:?}",need.resource),
-                                                "wake": format!("{:?}",need.wake),
-                                            },
-                                        }),
-                                    )
-                                    .map_err(event_failure)?;
-                                self.close(connection, "input_capacity")?;
-                            }
-                            other if Self::terminal_input(&other) => {
-                                if let Some(id) = Self::terminal_effect(&other) {
-                                    *self.terminal_effects.get_or_insert_default(id) += 1;
-                                }
-                                self.terminal_inputs.push_back(other);
-                            }
-                            other if Self::closing_input(&other) => {
-                                self.closing_inputs.push_back(other)
-                            }
-                            other @ Input::ExpireSession { .. } => {
-                                self.expiry_inputs.push_back(other)
-                            }
-                            other if self.maintenance_input(&other) => {
-                                self.control_inputs.push_back(other)
-                            }
-                            other @ (Input::ObservedPuback { .. }
-                            | Input::ObservedQos2Ack { .. }) => {
-                                self.ack_inputs.push_back(other);
-                            }
-                            other => {
-                                if let Input::WorkAvailable { session } = &other {
-                                    self.queued_work_sessions.insert(*session);
-                                }
-                                self.inputs.push_back(other);
-                            }
-                        }
+                        self.requeue_needing_capacity(input, need, business, from_retry)?;
                     }
                     mqttiumd_core::owner::StepResult::Exhausted { .. } => {
                         return Err(Failure::plain("core_exhausted"));
@@ -3596,6 +3476,132 @@ impl Runtime<'_> {
             self.last_will_deferred = deferred;
         }
         self.emit_session_cardinality()?;
+        Ok(())
+    }
+    /// An input the core handed back for want of capacity waits where it
+    /// can be taken up again (cold: the pairs and bursts loads never wait).
+    #[cold]
+    #[inline(never)]
+    fn requeue_needing_capacity(
+        &mut self,
+        input: Input,
+        need: mqttiumd_contract::capacity::CapacityNeed,
+        business: Option<ConnectionGeneration>,
+        from_retry: bool,
+    ) -> Result<(), Failure> {
+        match input {
+            expiry @ Input::MessagesExpired { .. } => {
+                self.message_expiry_input = Some(expiry);
+            }
+            packet @ Input::Packet { .. }
+                if matches!(
+                    need.resource,
+                    Resource::ResultSlots | Resource::ReceiptSlots
+                ) && need.wake == WakeCondition::ResultDelivered =>
+            {
+                if need.resource == Resource::ReceiptSlots {
+                    let was_blocked = self.receipt_pressure_blocked;
+                    self.receipt_pressure_blocked = true;
+                    self.maintenance_needed = true;
+                    if !was_blocked && !from_retry {
+                        let (span, holes) = self
+                            .owner
+                            .receipt_status()
+                            .map(|(_, s, h)| (s, h))
+                            .unwrap_or((0, 0));
+                        self.events
+                            .emit(
+                                "receipt_window_pressure",
+                                json!({
+                                    "details": {
+                                        "resource": "ReceiptSlots",
+                                        "code": "receipt_window_business_full",
+                                        "span": span,
+                                        "unconsumed_holes": holes,
+                                    },
+                                }),
+                            )
+                            .map_err(event_failure)?;
+                    }
+                }
+                self.defer(packet, from_retry)
+            }
+            // The effect box is emptied by the dispatch that
+            // follows this pass. The packet waits for it in
+            // order, behind nothing of its own connection.
+            //
+            // A deferred packet keeps its place in the lane, and
+            // the lane admits a business packet only above its
+            // control reserve: the packets that wait can never
+            // take the places of those that release what the
+            // box waits for. No count of them closes a
+            // connection (record 0046).
+            packet @ Input::Packet { .. }
+                if need.resource == Resource::EffectSlots
+                    && need.wake == WakeCondition::EffectAccepted =>
+            {
+                self.effects_awaited = true;
+                self.defer(packet, from_retry)
+            }
+            // A credit that an admission or an exchange in
+            // flight holds: the result of the store that ends
+            // it returns the credit and takes the deferred
+            // packets up again. The wait is bounded per
+            // connection (`CAPACITY_WAIT`). Only a business
+            // packet waits: nothing of its connection passes
+            // it, so no order changes.
+            packet @ Input::Packet { .. }
+                if need.wake == WakeCondition::ResourceReleased && business.is_some() =>
+            {
+                if let Some(key) = business
+                    && let Some(peer) = self.peers.get_mut(&key)
+                {
+                    let cold = peer.cold_mut();
+                    if cold.capacity_wait.is_none() {
+                        cold.capacity_wait = Some(Instant::now());
+                        self.capacity_waiters += 1;
+                    }
+                    self.pending_peers.insert(key);
+                }
+                self.defer(packet, from_retry)
+            }
+            Input::Packet { connection, .. } => {
+                // No transition applied and no effect was submitted for this packet.
+                // Close its transport rather than reorder its positive acknowledgements.
+                self.events
+                    .emit(
+                        "input_capacity_refused",
+                        json!({
+                            "connection": connection.get().to_string(),
+                            "details": {
+                                "accepted_command_rejected": false,
+                                "resource": format!("{:?}",need.resource),
+                                "wake": format!("{:?}",need.wake),
+                            },
+                        }),
+                    )
+                    .map_err(event_failure)?;
+                self.close(connection, "input_capacity")?;
+            }
+            other if Self::terminal_input(&other) => {
+                if let Some(id) = Self::terminal_effect(&other) {
+                    *self.terminal_effects.get_or_insert_default(id) += 1;
+                }
+                self.terminal_inputs.push_back(other);
+            }
+            other if Self::closing_input(&other) => self.closing_inputs.push_back(other),
+            other @ Input::ExpireSession { .. } => self.expiry_inputs.push_back(other),
+            other if self.maintenance_input(&other) => self.control_inputs.push_back(other),
+            other @ (Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }) => {
+                self.ack_inputs.push_back(other);
+            }
+            other => {
+                if let Input::WorkAvailable { session } = &other {
+                    self.queued_work_sessions.insert(*session);
+                }
+                self.inputs.push_back(other);
+            }
+        }
         Ok(())
     }
     #[inline]
