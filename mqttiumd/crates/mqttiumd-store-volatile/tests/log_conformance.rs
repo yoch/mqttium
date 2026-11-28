@@ -1636,6 +1636,156 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review R4: parametrises the straddling-footer boundary (Case B2) over all
+/// surviving tail offsets `sector_end + 0..=16` and both physically realizable
+/// `body_len` widths for a shared zeroed 512-byte sector (1-byte `< 256` and
+/// 2-byte `256..512`), asserting fail-closed `Corrupt` where the surviving
+/// footer bytes authenticate `computed_start > pos` and documenting the exact
+/// unauthenticated truncation limit where too many footer bytes were wiped.
+#[test]
+fn log_straddling_footer_detection_boundary_and_documented_limit() {
+    let base_limits = fixture_limits();
+    let wide_limits = Limits {
+        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(64 * 1024),
+        references: mqttiumd_contract::capacity::References::new(64),
+        exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(64),
+        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(128),
+        max_topic_bytes: 1024,
+        ..base_limits
+    };
+
+    // (label, want_two_byte_len, min_surviving_bytes_detected)
+    // - 1-byte body_len (< 256): high 3 bytes of trailer body_len are 0x00,
+    //   so surviving >= 9 (k <= 7 wiped) authenticates; surviving <= 8 is the
+    //   documented limit (body_len reads as 0 or magic is wiped).
+    // - 2-byte body_len (256..512): high 2 bytes of trailer body_len are 0x00,
+    //   so surviving >= 10 (k <= 6 wiped) authenticates; surviving <= 9 is the
+    //   documented limit (non-zero second length byte is wiped).
+    for (label, two_byte_len, min_detected) in [
+        ("1-byte-body-len", false, 9u64),
+        ("2-byte-body-len", true, 10u64),
+    ] {
+        for surviving in 0u64..=16 {
+            let dir = temp_dir(&format!("r4-{label}-s{surviving}"));
+            let path = dir.join("store.sqlite");
+            let wal_path = dir.join("store.sqlite.mlog");
+            let mut world = World::with_limits(
+                &|incarnation, lim| {
+                    LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+                },
+                wide_limits,
+            );
+
+            // Position `pos2` inside a 512-byte sector so Frame 2 fits inside the
+            // sector and Frame 3 starts inside the same sector with the desired
+            // `body_len` byte width when ending at `sector_end + surviving`.
+            let mut seq = 1u64;
+            loop {
+                let rem = SECTOR - (world.store.wal_len() % SECTOR);
+                let ok = if two_byte_len {
+                    // Need f3_total = (rem - f2_len) + surviving >= 276 (body_len >= 256)
+                    // and rem > f2_len (~42).
+                    rem >= 340
+                } else {
+                    // Need f3_total = (rem - f2_len) + surviving in 38..276 (body_len < 256).
+                    (120..=260).contains(&rem)
+                };
+                if ok {
+                    break;
+                }
+                let pad_topic = vec![b'p'; 20];
+                world
+                    .store
+                    .admin(AdminCommand::AddRoute {
+                        topic: {
+                            let mut t = pad_topic;
+                            t.extend_from_slice(seq.to_string().as_bytes());
+                            t
+                        },
+                        session: world.b,
+                        qos: Qos::AtLeastOnce,
+                    })
+                    .expect("align route");
+                seq += 1;
+            }
+            let pos2 = world.store.wal_len();
+            let expected_prefix = world.store.snapshot().expect("prefix snapshot");
+            let sector_end = (pos2 / SECTOR + 1) * SECTOR;
+
+            let topic2 = b"r4/f2".to_vec();
+            world
+                .store
+                .admin(AdminCommand::AddRoute {
+                    topic: topic2.clone(),
+                    session: world.b,
+                    qos: Qos::AtLeastOnce,
+                })
+                .expect("frame 2");
+            let pos3 = world.store.wal_len();
+            let route_base_frame_len = (pos3 - pos2) - topic2.len() as u64;
+            assert!(pos3 < sector_end);
+
+            let f3_total = (sector_end + surviving) - pos3;
+            let f3_body_len = f3_total - 20;
+            if two_byte_len {
+                assert!(
+                    (256..65536).contains(&f3_body_len),
+                    "{label} s={surviving}: expected 2-byte body_len, got {f3_body_len}"
+                );
+            } else {
+                assert!(
+                    f3_body_len < 256,
+                    "{label} s={surviving}: expected 1-byte body_len, got {f3_body_len}"
+                );
+            }
+            let f3_topic_len = usize::try_from(f3_total - route_base_frame_len).unwrap();
+            let mut topic3 = vec![b't'; f3_topic_len];
+            topic3[0] = b'x';
+            world
+                .store
+                .admin(AdminCommand::AddRoute {
+                    topic: topic3,
+                    session: world.c,
+                    qos: Qos::AtLeastOnce,
+                })
+                .expect("frame 3");
+            assert_eq!(world.store.wal_len(), sector_end + surviving);
+            drop(world);
+
+            // Wipe `[pos2 .. sector_end]`.
+            let mut f = OpenOptions::new().write(true).open(&wal_path).unwrap();
+            f.seek(SeekFrom::Start(pos2)).unwrap();
+            f.write_all(&vec![0u8; (sector_end - pos2) as usize])
+                .unwrap();
+            f.sync_all().unwrap();
+            drop(f);
+
+            let wal_before = std::fs::read(&wal_path).unwrap();
+            let result =
+                LogStore::open_or_create(&path, StoreIncarnation::new(9), wide_limits, None, true);
+            if surviving >= min_detected {
+                let err = result.expect_err(&format!(
+                    "{label} surviving={surviving} (k={} wiped) must fail closed",
+                    16 - surviving
+                ));
+                assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+                assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+            } else {
+                // Documented ADR 0068 limit: with k > (16 - min_detected) bytes
+                // of the 16-byte footer wiped into the zeroed sector, the
+                // surviving bytes cannot authenticate a subsequent frame and
+                // recovery truncates cleanly back to `pos2`.
+                let recovered = result.expect(&format!(
+                    "{label} surviving={surviving} (documented unauthenticated limit) truncates cleanly"
+                ));
+                assert_eq!(recovered.snapshot().unwrap(), expected_prefix);
+                assert_eq!(recovered.wal_len(), pos2);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// A frame whose write failed is cut from the file; when the cut fails too
 /// its bytes stay beyond the end of the log. Before the next frame is
 /// written every byte beyond the end is zero again, so that no later crash
