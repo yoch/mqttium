@@ -1254,7 +1254,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         let target_end = sector_end + 11;
         let f3_total = target_end - pos3;
         assert!(
-            f3_total >= route_base_frame_len + 1,
+            f3_total > route_base_frame_len,
             "Frame 3 needs room for header+footer+topic ({f3_total} >= {})",
             route_base_frame_len + 1
         );
@@ -1781,9 +1781,11 @@ fn log_straddling_footer_detection_boundary_and_documented_limit() {
                 // of the 16-byte footer wiped into the zeroed sector, the
                 // surviving bytes cannot authenticate a subsequent frame and
                 // recovery truncates cleanly back to `pos2`.
-                let recovered = result.expect(&format!(
-                    "{label} surviving={surviving} (documented unauthenticated limit) truncates cleanly"
-                ));
+                let recovered = result.unwrap_or_else(|err| {
+                    panic!(
+                        "{label} surviving={surviving} (documented unauthenticated limit) truncates cleanly: {err:?}"
+                    )
+                });
                 assert_eq!(recovered.snapshot().unwrap(), expected_prefix);
                 assert_eq!(recovered.wal_len(), pos2);
             }
