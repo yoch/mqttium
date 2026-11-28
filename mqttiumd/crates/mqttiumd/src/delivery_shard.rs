@@ -1915,6 +1915,14 @@ impl DeliveryShardWorker {
                     self.try_publish_lease(item.claim.target);
                 }
                 ShardStepOutcome::NeedCapacity(_) => {
+                    if self.stopping {
+                        // Each queued claim is an outbound row committed
+                        // with its publication: a stopping shard drops its
+                        // copies, and the delivery is sent from the store on
+                        // the next connection (ADR 0066).
+                        self.pending_inline.clear();
+                        break;
+                    }
                     self.pending_inline.push_front(item);
                     break;
                 }
