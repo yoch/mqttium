@@ -1461,6 +1461,96 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Documented v1 -> v2 upgrade path (ADR 0068): a cleanly compacted header-only
+/// v1 `.mlog` at `base_revision == checkpoint_rev`, or a stale v1 `.mlog` with
+/// `base_revision < checkpoint_rev`, MUST reopen with exact checkpoint state
+/// and rotate to a v2 `.mlog`, while a v1 `.mlog` still holding frames stays
+/// refused fail-closed.
+#[test]
+fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
+    let dir = temp_dir("v1-upgrade-path");
+    let path = dir.join("store.sqlite");
+    let wal_path = dir.join("store.sqlite.mlog");
+    let limits = fixture_limits();
+
+    let mut world = World::with_limits(
+        &|incarnation, lim| {
+            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+        },
+        limits,
+    );
+    assert!(
+        world
+            .store
+            .apply(&world.admission(1, 1, b"compacted-v1-state", &[world.b]))
+            .committed_now
+    );
+    world.store.compact().expect("compact to checkpoint");
+    assert_eq!(world.store.wal_len(), 24);
+    let expected = world.store.snapshot().expect("checkpoint state");
+    let ckpt_rev = expected.revision;
+    assert!(ckpt_rev > 0, "checkpoint revision must be positive");
+    drop(world);
+
+    // Case 1: Actual post-compaction header-only v1 WAL (version=1, 24 bytes,
+    // base_revision == checkpoint_rev).
+    {
+        let mut hdr = std::fs::read(&wal_path).unwrap();
+        assert_eq!(hdr.len(), 24);
+        hdr[4..6].copy_from_slice(&1u16.to_be_bytes());
+        std::fs::write(&wal_path, &hdr).unwrap();
+
+        let reopened =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+                .expect("header-only compacted v1 .mlog must reopen cleanly");
+        assert_eq!(reopened.snapshot().unwrap(), expected);
+        assert_eq!(reopened.wal_len(), 24);
+        drop(reopened);
+
+        let upgraded_hdr = std::fs::read(&wal_path).unwrap();
+        assert_eq!(&upgraded_hdr[4..6], &2u16.to_be_bytes());
+    }
+
+    // Case 2: Stale v1 WAL whose base_revision is one revision behind the
+    // checkpoint (even with trailing pre-checkpoint bytes).
+    {
+        let mut raw = std::fs::read(&wal_path).unwrap();
+        raw.truncate(24);
+        raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[16..24].copy_from_slice(&(ckpt_rev - 1).to_be_bytes());
+        raw.extend_from_slice(b"stale-v1-pre-checkpoint-frame-bytes");
+        std::fs::write(&wal_path, &raw).unwrap();
+
+        let reopened =
+            LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+                .expect("stale-base v1 .mlog behind checkpoint must reopen cleanly");
+        assert_eq!(reopened.snapshot().unwrap(), expected);
+        assert_eq!(reopened.wal_len(), 24);
+        drop(reopened);
+
+        let upgraded_hdr = std::fs::read(&wal_path).unwrap();
+        assert_eq!(&upgraded_hdr[4..6], &2u16.to_be_bytes());
+    }
+
+    // Case 3: Uncompacted v1 WAL at base_revision == checkpoint_rev holding
+    // frame bytes MUST still fail closed without modifying the file.
+    {
+        let mut raw = std::fs::read(&wal_path).unwrap();
+        raw.truncate(24);
+        raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[16..24].copy_from_slice(&ckpt_rev.to_be_bytes());
+        raw.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
+        std::fs::write(&wal_path, &raw).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("uncompacted v1 .mlog with frames must stay refused");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), raw);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A frame whose write failed is cut from the file; when the cut fails too
 /// its bytes stay beyond the end of the log. Before the next frame is
 /// written every byte beyond the end is zero again, so that no later crash
