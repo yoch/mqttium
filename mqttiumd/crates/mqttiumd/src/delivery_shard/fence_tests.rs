@@ -1495,3 +1495,133 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
         );
     }
 }
+
+/// Review follow-up: a frame the shard retained on a full output queue
+/// (`effect_retained`) and whose socket write then fails ends with a
+/// `frame_failed` entry carrying the write's code, as the coordinator's
+/// `retained_write_failed` journals it at K=0, so every retained effect has
+/// a terminal entry.
+#[test]
+fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes,
+    } = harness("retained-write-failed");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    socket.hold_output(true);
+    let session = SessionId::new(1);
+    let generation = ConnectionGeneration::new(10);
+    let key = ConnectionKey {
+        session,
+        generation,
+    };
+    commands
+        .send(CoordToShard::Attach {
+            session,
+            revision: Revision::new(1),
+            generation,
+            receive_maximum: 8,
+            maximum_packet_size: 1024,
+            version: Version::V5,
+            outgoing: socket.outgoing_handle(),
+            lease: InlineClaimLease::new(),
+            dirty_seq: 1,
+        })
+        .unwrap();
+    worker.drain_coord_messages().unwrap();
+    let source = LogicalOwnerId::new(0);
+    let bytes = |s: &[u8]| SharedBytes::copy_from(s, 1024).unwrap();
+    let claim = |seq: u64, pi: u16| DelegatedClaim {
+        delivery: DeliveryId {
+            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(seq)),
+            index: 0,
+        },
+        target: session,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(seq)),
+        packet_id: OutboundPacketId::new(pi).unwrap(),
+        generation,
+    };
+
+    // Fill the output queue, then submit a PUBLISH: it is retained.
+    for _ in 0..net::OUTPUT_SLOTS {
+        socket
+            .try_send_outgoing(Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                report: WriteReport::None,
+            })
+            .unwrap();
+    }
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim: claim(1, 1),
+        topic: bytes(b"t"),
+        payload: bytes(b"a"),
+        properties: None,
+    });
+    worker.drain_pending_inline().unwrap();
+    worker.dispatch().unwrap();
+    let journal = std::fs::read_to_string(&events).unwrap();
+    assert!(
+        journal.lines().any(|l| l.contains("\"effect_retained\"")),
+        "the PUBLISH was not retained"
+    );
+
+    // Free the queue and accept the retained PUBLISH, its write held.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let retained = loop {
+        socket.hold_output(false);
+        thread::sleep(Duration::from_millis(20));
+        socket.hold_output(true);
+        worker.drain_io_events().unwrap();
+        worker.dispatch().unwrap();
+        if let Some((id, _)) = worker
+            .frames
+            .iter()
+            .find(|(_, frame)| frame.packet_id == 1 && frame.connection == key)
+        {
+            break id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retained PUBLISH was never accepted"
+        );
+    };
+
+    // Its write fails.
+    worker
+        .handle_written(
+            generation,
+            Written::Failed {
+                correlation: Some((retained, key)),
+                code: "write_io",
+            },
+        )
+        .unwrap();
+    let journal = std::fs::read_to_string(&events).unwrap();
+    let _ = std::fs::remove_file(&events);
+    socket.close();
+    let effect = shard_effect_text(retained);
+    let failed: Vec<serde_json::Value> = journal
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|e| e["kind"] == "frame_failed" && e["details"]["effect"] == effect.as_str())
+        .collect();
+    assert_eq!(
+        failed.len(),
+        1,
+        "a retained frame whose write failed needs one frame_failed: {failed:?}"
+    );
+    assert_eq!(failed[0]["details"]["code"], "write_io");
+    assert_eq!(failed[0]["details"]["packet_kind"], "PUBLISH");
+    assert_eq!(failed[0]["connection"], generation.get().to_string());
+}
