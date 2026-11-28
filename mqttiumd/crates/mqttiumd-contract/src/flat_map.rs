@@ -959,7 +959,20 @@ impl<K: SeqKey, V> SeqMap<K, V> {
                 None => unreachable_slot(),
             };
         }
-        self.overflow.get_or_insert_default(key)
+        if self.overflow.contains_key(&key) {
+            return self.overflow.get_or_insert_default(key);
+        }
+        // A new key whose slot is taken: the rule of `insert_collision`.
+        let _ = self.overflow.get_or_insert_default(key);
+        if cap < SEQ_RING_MAX
+            && (self.ring_len + self.overflow.len() >= cap / 2 || self.overflow.len() >= 4)
+        {
+            self.grow_ring(cap * 2);
+        }
+        match self.get_mut(&key) {
+            Some(value) => value,
+            None => unreachable_slot(),
+        }
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
