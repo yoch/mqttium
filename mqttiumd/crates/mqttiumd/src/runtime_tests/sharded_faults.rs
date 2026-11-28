@@ -258,3 +258,47 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
         );
     });
 }
+
+/// A committed inline claim parked in `pending_inline` behind
+/// `NeedCapacity` at shutdown must not turn a clean stop into
+/// `shard_shutdown_deadline`: the claim is a row of the store already
+/// (an outbound record committed with its publication), so the stopping
+/// shard drops its in-memory copy and the delivery is sent from the store
+/// on the next connection (ADR 0066).
+#[test]
+fn a_shard_stops_cleanly_with_a_committed_inline_claim_behind_need_capacity() {
+    use mqttiumd_contract::ids::{
+        DeliveryId, OperationId, OperationSeq, PublicationId, PublicationSeq, Revision,
+    };
+    sharded(|runtime, _| {
+        let (incarnation, epoch) = (runtime.incarnation, runtime.epoch);
+        let source = LogicalOwnerId::new(0);
+        let claim = mqttiumd_core::owner::DelegatedClaim {
+            delivery: DeliveryId {
+                publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+                index: 0,
+            },
+            target: SessionId::new(9),
+            target_revision: Revision::new(1),
+            qos: mqttiumd_contract::packet::Qos::AtLeastOnce,
+            claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+            packet_id: mqttiumd_contract::ids::OutboundPacketId::new(1).unwrap(),
+            generation: ConnectionGeneration::new(1),
+        };
+        runtime
+            .shards
+            .as_mut()
+            .unwrap()
+            .send_for_test(0, ShardTest::ParkInlineBehindNeedCapacity { claim });
+        // Give the shard one turn to park the claim behind NeedCapacity.
+        thread::sleep(Duration::from_millis(30));
+
+        let shards = runtime.shards.take().unwrap();
+        let stopped = shards.shutdown(Duration::from_millis(400));
+        assert!(
+            stopped.is_ok(),
+            "shutdown with a committed inline claim behind NeedCapacity must exit cleanly, got {:?}",
+            stopped.err().map(|f| f.code)
+        );
+    });
+}

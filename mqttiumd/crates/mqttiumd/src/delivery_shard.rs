@@ -260,6 +260,9 @@ pub(crate) enum ShardTest {
         origin: Qos0Origin,
         target: SessionId,
     },
+    /// Park one committed inline claim in `pending_inline` with
+    /// `NeedCapacity` held active so shutdown must decide its outcome.
+    ParkInlineBehindNeedCapacity { claim: DelegatedClaim },
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
 }
@@ -279,6 +282,7 @@ impl ShardTest {
             #[cfg(feature = "test-hooks")]
             Self::ArmAfterEmpty { .. } => unreachable!("handled by worker"),
             Self::ParkQos0BehindNeedCapacity { .. } => unreachable!("handled by worker"),
+            Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
     }
@@ -956,6 +960,8 @@ struct DeliveryShardWorker {
     timers_dirty: bool,
     #[cfg(test)]
     force_qos0_need_capacity: bool,
+    #[cfg(test)]
+    force_inline_need_capacity: bool,
     #[cfg(all(test, feature = "test-hooks"))]
     after_empty_barrier: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
@@ -1020,6 +1026,8 @@ impl DeliveryShardWorker {
             timers_dirty: false,
             #[cfg(test)]
             force_qos0_need_capacity: false,
+            #[cfg(test)]
+            force_inline_need_capacity: false,
             #[cfg(all(test, feature = "test-hooks"))]
             after_empty_barrier: None,
         }
@@ -1767,6 +1775,15 @@ impl DeliveryShardWorker {
                                     properties: None,
                                 });
                             }
+                            ShardTest::ParkInlineBehindNeedCapacity { claim } => {
+                                self.force_inline_need_capacity = true;
+                                self.pending_inline.push_back(PendingInlineItem {
+                                    claim,
+                                    topic: SharedBytes::copy_from(b"inline/parked", 64).unwrap(),
+                                    payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                                    properties: None,
+                                });
+                            }
                             other => other.run(),
                         },
                     }
@@ -1854,6 +1871,23 @@ impl DeliveryShardWorker {
                 close_notices: &mut close_notices,
                 error: None,
             };
+            #[cfg(test)]
+            let outcome = if self.force_inline_need_capacity {
+                ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
+                    resource: mqttiumd_contract::capacity::Resource::EffectSlots,
+                    amount: 1,
+                    wake: mqttiumd_contract::capacity::WakeCondition::EffectAccepted,
+                })
+            } else {
+                self.owner.step_shard_inline_committed(
+                    &item.claim,
+                    item.topic.clone(),
+                    item.payload.clone(),
+                    item.properties.clone(),
+                    Some(&mut sink),
+                )
+            };
+            #[cfg(not(test))]
             let outcome = self.owner.step_shard_inline_committed(
                 &item.claim,
                 item.topic.clone(),
