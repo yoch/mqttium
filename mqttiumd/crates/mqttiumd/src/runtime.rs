@@ -2048,31 +2048,26 @@ impl Runtime<'_> {
             {
                 return Err(Failure::plain("lifecycle_origin_mismatch"));
             }
-            if changed_by.sequence() <= previous.sequence()
-                || self.batch_session_changes.contains(&changed_by)
-            {
-                self.events
-                    .emit(
-                        "session_change_ignored",
-                        json!({
-                            "operation": operation(changed_by),
-                            "details": {"code": "stale_lifecycle_result"},
-                        }),
-                    )
-                    .map_err(event_failure)?;
-                return Ok(());
+            if changed_by.sequence() <= previous.sequence() {
+                if let Some(pos) = self
+                    .batch_session_changes
+                    .iter()
+                    .position(|op| *op == changed_by)
+                {
+                    self.batch_session_changes.swap_remove(pos);
+                } else {
+                    self.events
+                        .emit(
+                            "session_change_ignored",
+                            json!({
+                                "operation": operation(changed_by),
+                                "details": {"code": "stale_lifecycle_result"},
+                            }),
+                        )
+                        .map_err(event_failure)?;
+                    return Ok(());
+                }
             }
-        } else if self.batch_session_changes.contains(&changed_by) {
-            self.events
-                .emit(
-                    "session_change_ignored",
-                    json!({
-                        "operation": operation(changed_by),
-                        "details": {"code": "stale_lifecycle_result"},
-                    }),
-                )
-                .map_err(event_failure)?;
-            return Ok(());
         }
         #[cfg(feature = "test-hooks")]
         if self
@@ -2223,19 +2218,20 @@ impl Runtime<'_> {
                 }
             }
         }
-        if self.owner.lifecycle_count() == 0 {
-            let max_op = self
-                .batch_session_changes
-                .drain(..)
-                .chain(core::iter::once(changed_by))
-                .max_by_key(|op| op.sequence())
-                .unwrap_or(changed_by);
-            self.last_session_change = Some(match self.last_session_change {
-                Some(prev) if prev.sequence() > max_op.sequence() => prev,
-                _ => max_op,
-            });
-        } else {
-            self.batch_session_changes.push(changed_by);
+        let high_water = match self.last_session_change {
+            Some(prev) if prev.sequence() > changed_by.sequence() => prev,
+            _ => changed_by,
+        };
+        self.last_session_change = Some(high_water);
+        self.batch_session_changes.clear();
+        if self.owner.lifecycle_count() != 0 {
+            self.owner
+                .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
+            for &op in &self.scratch_lifecycle_ops {
+                if op.sequence() < high_water.sequence() {
+                    self.batch_session_changes.push(op);
+                }
+            }
         }
         let mut details = match change {
             SessionChange::Opened {

@@ -6470,10 +6470,19 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
                 _ => None,
             };
             runtime.apply_control_response(reply).unwrap();
+            runtime.connections().unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
-            assert_eq!(read_frame(&mut sock_i).0, 0x20);
-            assert!(runtime.peers[&gen_i].connected);
+            assert!(
+                runtime.peers[&gen_i].connected,
+                "client {idx} not connected; inputs={} control={} outbox={} batch_len={} last={:?}",
+                runtime.inputs.len(),
+                runtime.control_inputs.len(),
+                runtime.owner.outbox().len(),
+                runtime.batch_session_changes.len(),
+                runtime.last_session_change,
+            );
+            assert_eq!(served_frame(runtime, &mut sock_i).0, 0x20);
             assert_eq!(
                 runtime.owner.lifecycle_count(),
                 1,
@@ -6534,6 +6543,7 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
             r.session_requests.is_empty()
                 && r.lifecycle_inflight.is_empty()
                 && r.owner.lifecycle_count() == 0
+                && r.owner.outbox().is_empty()
         });
         assert_eq!(read_frame(&mut held_client).0, 0x20);
         assert!(runtime.peers[&held_gen].connected);
