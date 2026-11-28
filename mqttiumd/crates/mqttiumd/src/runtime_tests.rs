@@ -6423,6 +6423,145 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
 }
 
 #[test]
+fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
+    with_runtime(128, |runtime, directory| {
+        // 1) Start one session opening and hold its lifecycle reply unread so
+        //    the owner keeps 1 unresolved lifecycle flight throughout the test.
+        let (held_gen, mut held_client) = peer(runtime);
+        let mut held_connect = connect_packet(b"held-open-0");
+        held_connect.clean_start = true;
+        held_connect.expiry = SessionExpiry::Never;
+        runtime.connect(held_gen, held_connect).unwrap();
+        let held_reply = next_control_reply(runtime);
+        let ControlResponse::Lifecycle {
+            operation: held_op, ..
+        } = &held_reply
+        else {
+            panic!("expected Lifecycle response for held client");
+        };
+        let held_op = *held_op;
+        assert_eq!(runtime.owner.lifecycle_count(), 1);
+
+        // 2) Complete more than LIFECYCLE_IN_FLIGHT (16) successive distinct-client
+        //    openings while `held_op` remains unresolved.
+        let mut completed_sample: Option<AppliedSessionChange> = None;
+        let mut clients = Vec::new();
+        for idx in 1..=(LIFECYCLE_IN_FLIGHT + 6) {
+            let (gen_i, mut sock_i) = peer(runtime);
+            let name = format!("batch-open-{idx}");
+            let mut pkt = connect_packet(name.as_bytes());
+            pkt.clean_start = true;
+            pkt.expiry = SessionExpiry::Never;
+            runtime.connect(gen_i, pkt).unwrap();
+            let reply = next_control_reply(runtime);
+            let ControlResponse::Lifecycle {
+                operation: op_i,
+                reply: ref store_reply,
+                ..
+            } = reply
+            else {
+                panic!("expected Lifecycle reply for client {idx}");
+            };
+            let op_i = op_i;
+            let sample_change = match store_reply {
+                StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+                    change,
+                ))) => Some(change.clone()),
+                _ => None,
+            };
+            runtime.apply_control_response(reply).unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            assert_eq!(read_frame(&mut sock_i).0, 0x20);
+            assert!(runtime.peers[&gen_i].connected);
+            assert_eq!(
+                runtime.owner.lifecycle_count(),
+                1,
+                "held opening must still be unresolved after client {idx}"
+            );
+            assert!(
+                runtime.batch_session_changes.len() <= LIFECYCLE_IN_FLIGHT,
+                "batch_session_changes grew to {} (> LIFECYCLE_IN_FLIGHT={}) at client {idx}",
+                runtime.batch_session_changes.len(),
+                LIFECYCLE_IN_FLIGHT
+            );
+            if idx == 1 {
+                completed_sample = Some(AppliedSessionChange {
+                    operation: op_i,
+                    connection: Some(gen_i),
+                    client_id: SharedBytes::copy_from(name.as_bytes(), BOUNDS.max_client_id)
+                        .unwrap(),
+                    change: sample_change.expect("committed SessionChange for client 1"),
+                });
+            }
+            clients.push(sock_i);
+        }
+
+        // 3) Replaying an earlier completed change while the held flight is still
+        //    unresolved MUST still be ignored as stale.
+        let read_events = || -> Vec<serde_json::Value> {
+            std::fs::read_to_string(directory.join("events.jsonl"))
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .collect()
+        };
+        let sample = completed_sample.expect("recorded completed change");
+        let events_before = read_events().len();
+        runtime.session_changed(sample.clone()).unwrap();
+        let all_events = read_events();
+        let new_events = &all_events[events_before..];
+        assert!(
+            new_events.iter().any(|e| {
+                e["kind"] == "session_change_ignored"
+                    && e["details"]["code"] == "stale_lifecycle_result"
+            }),
+            "replayed completed session change must be ignored: {new_events:?}"
+        );
+
+        // 4) Resolving the held opening must still succeed (not treated as stale),
+        //    and replaying it afterwards must be ignored.
+        let held_change = match &held_reply {
+            ControlResponse::Lifecycle {
+                reply:
+                    StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(c))),
+                ..
+            } => c.clone(),
+            _ => panic!("expected committed SessionChange for held client"),
+        };
+        runtime.apply_control_response(held_reply).unwrap();
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.owner.lifecycle_count() == 0
+        });
+        assert_eq!(read_frame(&mut held_client).0, 0x20);
+        assert!(runtime.peers[&held_gen].connected);
+        assert!(runtime.batch_session_changes.is_empty());
+
+        let events_before_held_replay = read_events().len();
+        runtime
+            .session_changed(AppliedSessionChange {
+                operation: held_op,
+                connection: Some(held_gen),
+                client_id: SharedBytes::copy_from(b"held-open-0", BOUNDS.max_client_id).unwrap(),
+                change: held_change,
+            })
+            .unwrap();
+        let all_after = read_events();
+        let held_replay_events = &all_after[events_before_held_replay..];
+        assert!(
+            held_replay_events.iter().any(|e| {
+                e["kind"] == "session_change_ignored"
+                    && e["details"]["code"] == "stale_lifecycle_result"
+            }),
+            "replayed held session change must be ignored after completion: {held_replay_events:?}"
+        );
+        drop(clients);
+    });
+}
+
+#[test]
 fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relayed() {
     use crate::session_time::testing::FakeClock;
     let sample = |tick| SessionClockReading {
