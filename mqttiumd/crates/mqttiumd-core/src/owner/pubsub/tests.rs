@@ -2442,6 +2442,206 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
 }
 
 #[test]
+fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
+    use crate::contract::receipts::ReceiptCollectionReply;
+
+    fn id(sequence: u64) -> DeliveryId {
+        DeliveryId {
+            publication: PublicationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(4),
+                PublicationSeq::new(sequence),
+            ),
+            index: 0,
+        }
+    }
+    fn setup_held_qos0_ready() -> (Owner, EffectId, Command, EffectId, Command) {
+        let mut owner = world_with_exchanges(16);
+        let reg = apply(&mut owner, Input::MaintainReceipts);
+        let Effect::CollectReceipts { collection } = reg[0].1 else {
+            panic!("register origin");
+        };
+        apply(
+            &mut owner,
+            Input::ReceiptsCollected {
+                effect: reg[0].0,
+                collection,
+                reply: ReceiptCollectionReply::Applied {
+                    closure: collection.closure,
+                    removed: 0,
+                    retained: 0,
+                    more: false,
+                },
+            },
+        );
+        for seq in [1u64, 2] {
+            let mut item = Delivery::metadata(
+                id(seq),
+                TARGET,
+                Revision::new(1),
+                Qos::AtMostOnce,
+                None,
+            );
+            item.cause = DeliveryCause::RetainedReplay;
+            item.retain = true;
+            item.topic = Some(bytes(b"t/r"));
+            item.payload = Some(bytes(&[b'v', seq as u8]));
+            owner.pubsub.deliveries.push(item).unwrap();
+        }
+        let mut submitted = Vec::new();
+        for _ in 0..2 {
+            let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+            let (eid, cmd) = effects
+                .iter()
+                .find_map(|(eid, e)| match e {
+                    Effect::Persist { command } => Some((*eid, command.clone())),
+                    _ => None,
+                })
+                .expect("ConsumeDelivery");
+            submitted.push((eid, cmd));
+        }
+        let (eff1, cmd1) = submitted[0].clone();
+        let (eff2, cmd2) = submitted[1].clone();
+        // Delivery 2 commits first and is held in Phase::Qos0Ready behind delivery 1.
+        let out2 = known(&mut owner, eff2, &cmd2);
+        assert!(out2.is_empty(), "delivery 2 must be held behind delivery 1");
+        (owner, eff1, cmd1, eff2, cmd2)
+    }
+
+    // Case 1: Coordinator ConnectionClosed emits Qos0Dropped{Consumed{delivery 2}, ConnectionClosed}.
+    {
+        let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
+        let op2 = cmd2.recipe.operation();
+        let closed_out = apply(
+            &mut owner,
+            Input::ConnectionClosed {
+                connection: CONNECTION,
+            },
+        );
+        let drops: Vec<_> = closed_out
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Effect::Qos0Dropped {
+                    origin,
+                    target,
+                    reason,
+                } => Some((*origin, *target, *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drops,
+            alloc::vec![(
+                Qos0Origin::Consumed {
+                    delivery: id(2),
+                    operation: op2,
+                },
+                Some(TARGET),
+                Qos0DropReason::ConnectionClosed,
+            )],
+            "ConnectionClosed must emit Qos0Dropped for held Qos0Ready delivery 2: {closed_out:?}"
+        );
+        // Resolve delivery 1 too, then verify receipt frontier closes past op2 (no hole).
+        let _ = known(&mut owner, eff1, &cmd1);
+        owner.receipts.test_request_sweep();
+        let gc = apply(&mut owner, Input::MaintainReceipts);
+        let Effect::CollectReceipts { collection } = gc[0].1 else {
+            panic!("collect receipts");
+        };
+        assert_eq!(collection.closure.through, op2.sequence());
+    }
+
+    // Case 2: Shard owner shard_detach_session emits Qos0Dropped and closes op2 receipt.
+    {
+        let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
+        let op2 = cmd2.recipe.operation();
+        owner.shard_detach_session(TARGET, CONNECTION).unwrap();
+        let drained = drain(&mut owner);
+        let drops: Vec<_> = drained
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Effect::Qos0Dropped {
+                    origin,
+                    target,
+                    reason,
+                } => Some((*origin, *target, *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drops,
+            alloc::vec![(
+                Qos0Origin::Consumed {
+                    delivery: id(2),
+                    operation: op2,
+                },
+                Some(TARGET),
+                Qos0DropReason::ConnectionClosed,
+            )],
+            "shard_close_connection must emit Qos0Dropped for held Qos0Ready delivery 2: {drained:?}"
+        );
+        let _ = known(&mut owner, eff1, &cmd1);
+        owner.receipts.test_request_sweep();
+        let gc = apply(&mut owner, Input::MaintainReceipts);
+        let Effect::CollectReceipts { collection } = gc[0].1 else {
+            panic!("collect receipts on shard");
+        };
+        assert_eq!(
+            collection.closure.through,
+            op2.sequence(),
+            "shard_close_connection must remember finished op2 so receipt frontier closes"
+        );
+    }
+
+    // Case 3: Shard owner shard_attach_session replacing the connection generation.
+    {
+        let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
+        let op2 = cmd2.recipe.operation();
+        owner
+            .shard_attach_session(
+                TARGET,
+                Revision::new(1),
+                ConnectionGeneration::new(99),
+                8,
+                65536,
+            )
+            .unwrap();
+        let drained = drain(&mut owner);
+        let drops: Vec<_> = drained
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Effect::Qos0Dropped {
+                    origin,
+                    target,
+                    reason,
+                } => Some((*origin, *target, *reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drops,
+            alloc::vec![(
+                Qos0Origin::Consumed {
+                    delivery: id(2),
+                    operation: op2,
+                },
+                Some(TARGET),
+                Qos0DropReason::ConnectionClosed,
+            )],
+            "shard_attach_session replacing generation must emit Qos0Dropped: {drained:?}"
+        );
+        let _ = known(&mut owner, eff1, &cmd1);
+        owner.receipts.test_request_sweep();
+        let gc = apply(&mut owner, Input::MaintainReceipts);
+        let Effect::CollectReceipts { collection } = gc[0].1 else {
+            panic!("collect receipts after shard_attach_session");
+        };
+        assert_eq!(collection.closure.through, op2.sequence());
+    }
+}
+
+#[test]
 fn consume_pipeline_stops_at_indeterminate_and_does_not_cross_qos1() {
     fn id(sequence: u64) -> DeliveryId {
         DeliveryId {
