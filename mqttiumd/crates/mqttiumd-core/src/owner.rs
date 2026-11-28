@@ -1861,32 +1861,49 @@ impl Owner {
     /// Whether the active lifecycle command may remove a session or advance
     /// `route_revision` in the store.
     fn lifecycle_mutates_routes(&self) -> bool {
-        self.lifecycle.iter().any(|flight| {
-            matches!(
-                &flight.command.action,
+        self.lifecycle
+            .iter()
+            .any(|flight| match &flight.command.action {
                 crate::contract::session::SessionAction::Close { .. }
-                    | crate::contract::session::SessionAction::EndWill {
-                        expiry: crate::contract::session::SessionExpiry::OnDisconnect,
-                        ..
-                    }
-                    | crate::contract::session::SessionAction::Expire { .. }
-                    | crate::contract::session::SessionAction::Open {
-                        expected: Some(_),
-                        clean_start: true,
-                        ..
-                    }
-                    | crate::contract::session::SessionAction::OpenAt {
-                        expected: Some(_),
-                        clean_start: true,
-                        ..
-                    }
-                    | crate::contract::session::SessionAction::OpenWillAt {
-                        expected: Some(_),
-                        clean_start: true,
-                        ..
-                    }
-            )
-        })
+                | crate::contract::session::SessionAction::EndWill {
+                    expiry: crate::contract::session::SessionExpiry::OnDisconnect,
+                    ..
+                }
+                | crate::contract::session::SessionAction::Expire { .. } => true,
+                crate::contract::session::SessionAction::Open {
+                    expected: Some(guard),
+                    clean_start,
+                    ..
+                } => {
+                    *clean_start
+                        || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
+                            self.sessions.as_slice()[idx].expiry
+                                == crate::contract::session::SessionExpiry::OnDisconnect
+                        })
+                }
+                crate::contract::session::SessionAction::OpenAt {
+                    expected: Some(guard),
+                    clean_start,
+                    now,
+                    ..
+                }
+                | crate::contract::session::SessionAction::OpenWillAt {
+                    expected: Some(guard),
+                    clean_start,
+                    now,
+                    ..
+                } => {
+                    *clean_start
+                        || self.session_by_id.get(&guard.session).is_none_or(|&idx| {
+                            let s = &self.sessions.as_slice()[idx];
+                            s.expiry == crate::contract::session::SessionExpiry::OnDisconnect
+                                || s.detached()
+                                    .and_then(|d| d.deadline)
+                                    .is_some_and(|deadline| deadline <= *now)
+                        })
+                }
+                _ => false,
+            })
     }
 
     fn index_slot_state(&mut self, index: usize) {

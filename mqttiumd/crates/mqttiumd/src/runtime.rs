@@ -2996,6 +2996,7 @@ impl Runtime<'_> {
                         writer: &mut self.writer,
                         limits: self.limits,
                         peers: &mut self.peers,
+                        sessions: &self.sessions,
                         events: &self.events,
                         inflight: &mut self.inflight,
                         inflight_route_ops: &mut self.inflight_route_ops,
@@ -3707,6 +3708,7 @@ impl Runtime<'_> {
             writer: &mut self.writer,
             limits: self.limits,
             peers: &mut self.peers,
+            sessions: &self.sessions,
             events: &self.events,
             inflight: &mut self.inflight,
             inflight_route_ops: &mut self.inflight_route_ops,
@@ -6773,6 +6775,7 @@ enum OutgoingPrune {
 struct Sink<'a, 'b> {
     writer: &'a mut StoreHandle<'b>,
     peers: &'a mut PeerTable,
+    sessions: &'a BTreeMap<SharedBytes, Session>,
     events: &'a Events,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,

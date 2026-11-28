@@ -437,35 +437,57 @@ impl EffectSink for Sink<'_, '_> {
                     Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
                 ) =>
             {
-                let conflicts_with_route_ops = match command.recipe.get() {
-                    Recipe::WillPublication(_) => true,
-                    Recipe::SessionLifecycle(lifecycle) => matches!(
-                        &lifecycle.action,
-                        SessionAction::Close { .. }
+                let conflicts_with_route_ops = !self.inflight_route_ops.is_empty()
+                    && match command.recipe.get() {
+                        Recipe::WillPublication(_) => true,
+                        Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
+                            SessionAction::Close { .. }
                             | SessionAction::EndWill {
                                 expiry: SessionExpiry::OnDisconnect,
                                 ..
                             }
-                            | SessionAction::Expire { .. }
-                            | SessionAction::Open {
-                                expected: Some(_),
-                                clean_start: true,
+                            | SessionAction::Expire { .. } => true,
+                            SessionAction::Open {
+                                client_id,
+                                expected: Some(guard),
+                                clean_start,
                                 ..
+                            } => {
+                                *clean_start
+                                    || self.sessions.get(client_id.as_slice()).is_none_or(|s| {
+                                        s.id != guard.session
+                                            || s.expiry == SessionExpiry::OnDisconnect
+                                    })
                             }
-                            | SessionAction::OpenAt {
-                                expected: Some(_),
-                                clean_start: true,
+                            SessionAction::OpenAt {
+                                client_id,
+                                expected: Some(guard),
+                                clean_start,
+                                now,
                                 ..
                             }
                             | SessionAction::OpenWillAt {
-                                expected: Some(_),
-                                clean_start: true,
+                                client_id,
+                                expected: Some(guard),
+                                clean_start,
+                                now,
                                 ..
+                            } => {
+                                *clean_start
+                                    || self.sessions.get(client_id.as_slice()).is_none_or(|s| {
+                                        s.id != guard.session
+                                            || s.expiry == SessionExpiry::OnDisconnect
+                                            || s.detached
+                                                .as_deref()
+                                                .and_then(|d| d.deadline)
+                                                .is_some_and(|deadline| deadline <= *now)
+                                    })
                             }
-                    ),
-                    _ => false,
-                };
-                if conflicts_with_route_ops && !self.inflight_route_ops.is_empty() {
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                if conflicts_with_route_ops {
                     return refused(effect, SubmitBlock::QueueFull);
                 }
                 if let Recipe::SessionLifecycle(lifecycle) = command.recipe.get()
