@@ -41,6 +41,18 @@ impl Broker {
         keep_dir: bool,
         generation: usize,
     ) -> Self {
+        Self::spawn_with_args(directory, mode, shards, existing_db, keep_dir, generation, &[])
+    }
+
+    fn spawn_with_args(
+        directory: PathBuf,
+        mode: &str,
+        shards: usize,
+        existing_db: bool,
+        keep_dir: bool,
+        generation: usize,
+        extra_args: &[&str],
+    ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
         let db_flag = if existing_db { "--existing-db" } else { "--db" };
         cmd.arg(db_flag)
@@ -51,6 +63,7 @@ impl Broker {
             .args(["--storage-mode", mode])
             .args(["--delivery-shards", &shards.to_string()])
             .args(["--max-connections", "128"])
+            .args(extra_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         let mut child = cmd.spawn().unwrap();
@@ -1141,5 +1154,107 @@ fn the_readiness_line_marks_the_sharded_mode_experimental() {
             "{line:?}"
         );
         assert_eq!(line.contains("experimental"), shards != 0, "{line:?}");
+    }
+}
+
+/// D7 audit parity: a successful QoS 1 PUBLISH write emits one `frame_written`
+/// audit event matching the queued effect and wire byte count at both K=0 and K=1.
+#[test]
+fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
+    for shards in [0usize, 1] {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-shards-frame-written-k{shards}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let broker = Broker::spawn_with_args(
+            dir,
+            "volatile",
+            shards,
+            false,
+            false,
+            0,
+            &["--event-level", "audit"],
+        );
+        let addr = broker.address;
+        let events_path = broker.directory.join("events-0.jsonl");
+
+        let mut sub = connect_v5(addr, "fw-sub");
+        subscribe_v5(&mut sub, 1, "audit/q1", 1);
+
+        let mut pub_client = connect_v5(addr, "fw-pub");
+        let payload = b"frame-written-parity";
+        let wire = publish_packet(1, false, Some(7), "audit/q1", payload);
+        pub_client.write_all(&wire).unwrap();
+        let (ack_hdr, _) = read_packet(&mut pub_client).unwrap();
+        assert_eq!(ack_hdr, 0x40, "K={shards}: expected PUBACK for publisher");
+
+        let (hdr, body) = read_packet(&mut sub).unwrap();
+        let (qos, _, topic, pid, got_payload) = decode_v5_publish(hdr, &body);
+        assert_eq!((qos, topic.as_str(), got_payload.as_slice()), (1, "audit/q1", payload.as_slice()));
+        let out_pid = pid.expect("QoS 1 packet identifier");
+        send_ack(&mut sub, 0x40, out_pid);
+        // Round-trip a PINGREQ/PINGRESP so the socket write receipt is observed
+        // and flushed to the audit journal before we inspect it.
+        sub.write_all(&[0xc0, 0x00]).unwrap();
+        let (ping_hdr, _) = read_packet(&mut sub).unwrap();
+        assert_eq!(ping_hdr, 0xd0, "K={shards}: expected PINGRESP");
+
+        let expected_bytes = encode_packet(hdr, &body).len() as u64;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut publish_queued = Vec::new();
+        let mut publish_written = Vec::new();
+        while Instant::now() < deadline {
+            let text = std::fs::read_to_string(&events_path).unwrap_or_default();
+            let events: Vec<serde_json::Value> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            publish_queued = events
+                .iter()
+                .filter(|e| {
+                    e["kind"] == "frame_queued" && e["details"]["packet_kind"] == "PUBLISH"
+                })
+                .cloned()
+                .collect();
+            publish_written = events
+                .iter()
+                .filter(|e| {
+                    e["kind"] == "frame_written" && e["details"]["packet_kind"] == "PUBLISH"
+                })
+                .cloned()
+                .collect();
+            if !publish_queued.is_empty() && !publish_written.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            publish_queued.len(),
+            1,
+            "K={shards}: expected exactly one PUBLISH frame_queued, got {publish_queued:?}"
+        );
+        assert_eq!(
+            publish_written.len(),
+            1,
+            "K={shards}: expected exactly one PUBLISH frame_written, got {publish_written:?}"
+        );
+        assert_eq!(
+            publish_written[0]["details"]["effect"],
+            publish_queued[0]["details"]["effect"],
+            "K={shards}: frame_written effect must match frame_queued"
+        );
+        assert_eq!(
+            publish_written[0]["details"]["bytes"],
+            serde_json::json!(expected_bytes),
+            "K={shards}: frame_written bytes must match wire length"
+        );
+        assert_eq!(
+            publish_written[0]["connection"],
+            publish_queued[0]["connection"],
+            "K={shards}: frame_written connection must match frame_queued"
+        );
     }
 }
