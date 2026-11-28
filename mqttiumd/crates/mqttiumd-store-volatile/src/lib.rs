@@ -278,8 +278,6 @@ pub struct VolatileStore {
     pub(crate) hot_max_payload_seq: u64,
     pub(crate) validated: bool,
     pub(crate) durability: Durability,
-    /// Reused key buffer of `collect_receipts`; empty between calls.
-    pub(crate) collect_scratch: Vec<(OperationId, bool)>,
 }
 
 impl VolatileStore {
@@ -425,7 +423,6 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: true,
             durability: Durability::Available,
-            collect_scratch: Vec::new(),
         }
     }
 
@@ -726,7 +723,6 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: false,
             durability: Durability::Available,
-            collect_scratch: Vec::new(),
         };
         if !dup_active_client
             && !dup_retained_pub
@@ -3381,24 +3377,19 @@ impl DurableStore for VolatileStore {
             origin.owner,
             closure.through,
         );
-        // The buffer of the previous call, empty; it is put back below on
-        // the paths that keep the store as it was or apply the collection.
-        let mut keys = core::mem::take(&mut self.collect_scratch);
-        keys.clear();
+        let mut keys = Vec::new();
         let ceiling = usize::from(collection.limit) + 1;
         keys.try_reserve_exact(ceiling * 2)
             .map_err(|_| ReadError::AllocationFailed)?;
         let scope = (origin.incarnation, origin.epoch, origin.owner);
-        // Ascending order: the scan stops at the first key past the ceiling.
         let _ = self.operations.for_each_in_scope_range(
             scope,
             OperationSeq::new(0),
             closure.through,
             |id, _| -> Result<(), ()> {
-                if keys.len() == ceiling {
-                    return Err(());
+                if keys.len() < ceiling {
+                    keys.push((id, false));
                 }
-                keys.push((id, false));
                 Ok(())
             },
         );
@@ -3424,7 +3415,6 @@ impl DurableStore for VolatileStore {
             .checked_sub(u64::from(removed))
             .ok_or(ReadError::InvalidData)?;
         if stored == Some(closure) && removed == 0 {
-            self.collect_scratch = keys;
             return Ok(ReceiptCollectionReply::Applied {
                 closure,
                 removed,
@@ -3439,14 +3429,13 @@ impl DurableStore for VolatileStore {
             return Ok(ReceiptCollectionReply::PendingOrUnknown);
         }
         self.set_frontier(origin, closure);
-        for (operation, fence) in keys.drain(..) {
+        for (operation, fence) in keys {
             if fence {
                 self.fences.remove(&operation);
             } else {
                 self.remove_operation(&operation);
             }
         }
-        self.collect_scratch = keys;
         if let Some(w) = self.witness_of_mut(origin) {
             w.trim_through(
                 closure.publication_through.get(),
