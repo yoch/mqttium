@@ -1209,6 +1209,95 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     }
     let _ = std::fs::remove_dir_all(&dir2);
 
+    // Case B2: Frame 3 ends exactly 11 bytes past the zeroed sector boundary, so
+    // the high byte of its trailer `body_len` (0x00 for a small frame) lies inside
+    // the zeroed sector while the remaining 11 footer bytes survive past it.
+    let dir2b = temp_dir("zeroed-sector-straddling-footer");
+    let path2b = dir2b.join("store.sqlite");
+    let wal_path2b = dir2b.join("store.sqlite.mlog");
+    {
+        let mut world = World::with_limits(
+            &|incarnation, lim| {
+                LogStore::open_or_create(&path2b, incarnation, lim, None, false).expect("log")
+            },
+            wide_limits,
+        );
+        // Write one anchor admission so we have a committed prefix, then align
+        // `pos2` with room in the same sector for Frame 2 and Frame 3's prefix.
+        let mut seq = 1u64;
+        while SECTOR - (world.store.wal_len() % SECTOR) < 120 {
+            let cmd = world.admission(seq, u16::try_from(seq).unwrap(), &[0x11; 32], &[world.b]);
+            assert!(world.store.apply(&cmd).committed_now);
+            seq += 1;
+        }
+        let pos2 = world.store.wal_len();
+        let sector_end = (pos2 / SECTOR + 1) * SECTOR;
+
+        // Frame 2: small committed AdminCommand::AddRoute completely inside this sector.
+        let topic2 = b"a1/f2".to_vec();
+        world
+            .store
+            .admin(AdminCommand::AddRoute {
+                topic: topic2.clone(),
+                session: world.b,
+                qos: Qos::AtLeastOnce,
+            })
+            .expect("frame 2 add route");
+        let pos3 = world.store.wal_len();
+        let route_base_frame_len = (pos3 - pos2) - topic2.len() as u64;
+        assert!(
+            pos3 < sector_end,
+            "expected Frame 3 to start inside the same sector ({pos3} < {sector_end}; pos2={pos2})"
+        );
+
+        // Frame 3: AdminCommand::AddRoute sized so it ends at `sector_end + 11`.
+        let target_end = sector_end + 11;
+        let f3_total = target_end - pos3;
+        assert!(
+            f3_total >= route_base_frame_len + 1,
+            "Frame 3 needs room for header+footer+topic ({f3_total} >= {})",
+            route_base_frame_len + 1
+        );
+        let f3_topic_len = usize::try_from(f3_total - route_base_frame_len).unwrap();
+        let mut topic3 = vec![b't'; f3_topic_len];
+        topic3[0] = b'z';
+        world
+            .store
+            .admin(AdminCommand::AddRoute {
+                topic: topic3,
+                session: world.c,
+                qos: Qos::AtLeastOnce,
+            })
+            .expect("frame 3 add route");
+        assert_eq!(
+            world.store.wal_len(),
+            sector_end + 11,
+            "Frame 3 must end exactly 11 bytes into the next sector"
+        );
+        drop(world);
+
+        let mut f = OpenOptions::new().write(true).open(&wal_path2b).unwrap();
+        f.seek(SeekFrom::Start(pos2)).unwrap();
+        f.write_all(&vec![0u8; (sector_end - pos2) as usize])
+            .unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let wal_before = std::fs::read(&wal_path2b).unwrap();
+        let err =
+            LogStore::open_or_create(&path2b, StoreIncarnation::new(9), wide_limits, None, true)
+                .expect_err(
+                    "straddling v2 footer ending 11 bytes past zeroed sector must fail closed",
+                );
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        let wal_after = std::fs::read(&wal_path2b).unwrap();
+        assert_eq!(
+            wal_after, wal_before,
+            "WAL must be preserved byte-for-byte on Corrupt refusal"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir2b);
+
     // Case C: A single multi-sector v2 tail frame whose first sector was lost
     // STILL recovers cleanly even when its valid v2 footer reached disk (because
     // its footer's computed start equals `pos`).
