@@ -268,6 +268,8 @@ impl Task {
             return Ok(0);
         }
         let mut reader = &self.core.stream;
+        #[cfg(test)]
+        self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
         match self
             .state
             .read_tls(&mut (&mut reader).take(limit.min(READ_CHUNK) as u64))

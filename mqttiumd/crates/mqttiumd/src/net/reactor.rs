@@ -36,7 +36,7 @@ const TICK: Duration = Duration::from_millis(5);
 /// Upper bound of a wait with no such task: nothing depends on it.
 const REST: Duration = Duration::from_secs(1);
 /// Consecutive turns one task may take before the others are served.
-const TURNS: usize = 64;
+pub(super) const TURNS: usize = 64;
 const WAKER: Token = Token(usize::MAX);
 const UNREGISTERED_GEN: u64 = u64::MAX;
 static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);

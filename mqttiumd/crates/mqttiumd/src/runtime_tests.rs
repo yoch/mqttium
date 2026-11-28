@@ -7843,6 +7843,59 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
     });
 }
 
+/// TLS counterpart of `a_burst_that_fits_the_read_buffer_costs_one_read_and_one_eagain`:
+/// one record that fits a read is taken by one `recv`; the turn does not
+/// ask again after that short read, and the next turn's `recv` sees EAGAIN
+/// before the task rests. What the client sends after that is still read.
+#[test]
+fn a_tls_burst_that_fits_one_read_costs_one_read_and_one_eagain() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = tls_test_peer(runtime, directory);
+        let mut incoming = VecDeque::new();
+        let until = |runtime: &mut Runtime<'_>, incoming: &mut VecDeque<net::Incoming>, n| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while incoming
+                .iter()
+                .filter(|p| matches!(p, net::Incoming::Packet { first: 0xc0, .. }))
+                .count()
+                < n
+                && Instant::now() < deadline
+            {
+                runtime.peers[&generation].io.drain_incoming(incoming, 8);
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        until(runtime, &mut incoming, 0);
+        thread::sleep(Duration::from_millis(50));
+        runtime.peers[&generation]
+            .io
+            .drain_incoming(&mut incoming, 8);
+        incoming.clear();
+        let before = runtime.peers[&generation].io.socket_reads();
+        client.write_all(&[0xc0, 0, 0xc0, 0, 0xc0, 0]).unwrap();
+        client.flush().unwrap();
+        until(runtime, &mut incoming, 3);
+        thread::sleep(Duration::from_millis(30));
+        let reads = runtime.peers[&generation].io.socket_reads() - before;
+        assert_eq!(
+            incoming.len(),
+            3,
+            "the TLS burst was not read: {incoming:?}"
+        );
+        assert_eq!(reads, 2, "one read with data, one EAGAIN");
+
+        incoming.clear();
+        client.write_all(&[0xc0, 0]).unwrap();
+        client.flush().unwrap();
+        until(runtime, &mut incoming, 1);
+        assert_eq!(
+            incoming.len(),
+            1,
+            "a TLS PINGREQ sent after a short read was not read: {incoming:?}"
+        );
+    });
+}
+
 #[test]
 fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
     with_runtime(128, |runtime, directory| {

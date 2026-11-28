@@ -808,6 +808,9 @@ pub(super) struct ConnCore {
     pause_progress: AtomicBool,
     #[cfg(test)]
     progress_waiting: AtomicBool,
+    /// `recv` calls on the socket, counted for the tests of the read turn.
+    #[cfg(test)]
+    socket_reads: AtomicUsize,
 }
 
 /// One coordinator turn can inspect batches until it encounters backpressure.
@@ -912,6 +915,8 @@ impl ConnCore {
             pause_progress: AtomicBool::new(false),
             #[cfg(test)]
             progress_waiting: AtomicBool::new(false),
+            #[cfg(test)]
+            socket_reads: AtomicUsize::new(0),
         })
     }
 
@@ -2288,6 +2293,12 @@ pub(crate) fn spawn_tls(
 }
 
 impl Connection {
+    /// `recv` calls the transport made on this socket so far.
+    #[cfg(test)]
+    pub(crate) fn socket_reads(&self) -> usize {
+        self.core.socket_reads.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub fn is_tls(&self) -> bool {
         self.core.principal.is_some()
@@ -2729,7 +2740,7 @@ struct Leftover {
 }
 
 struct ScratchSource<'a> {
-    stream: &'a TcpStream,
+    core: &'a ConnCore,
     leftover: &'a mut Option<Box<Leftover>>,
     scratch: &'a mut [u8],
     scratch_start: usize,
@@ -2757,7 +2768,7 @@ impl ScratchSource<'_> {
     #[inline]
     fn refill_scratch(&mut self, partial: bool) -> Result<usize, &'static str> {
         self.scratch_start = 0;
-        self.scratch_end = read_some(self.stream, self.scratch, partial)?;
+        self.scratch_end = read_some(self.core, self.scratch, partial)?;
         Ok(self.scratch_end)
     }
 }
@@ -2789,9 +2800,11 @@ impl Drop for ScratchSource<'_> {
 }
 
 /// One read of a non-blocking socket. Zero means nothing is available now.
-fn read_some(stream: &TcpStream, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
+fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
     loop {
-        match (&*stream).read(into) {
+        #[cfg(test)]
+        core.socket_reads.fetch_add(1, Ordering::Relaxed);
+        match (&core.stream).read(into) {
             Ok(0) => {
                 return Err(if partial { "truncated_packet" } else { "eof" });
             }
@@ -2820,10 +2833,10 @@ impl Source for ScratchSource<'_> {
         if self.scratch_start == self.scratch_end {
             // A large body is read straight into its packet.
             if into.len() >= self.scratch.len() {
-                return read_some(self.stream, into, partial);
+                return read_some(self.core, into, partial);
             }
             self.scratch_start = 0;
-            self.scratch_end = read_some(self.stream, self.scratch, partial)?;
+            self.scratch_end = read_some(self.core, self.scratch, partial)?;
             if self.scratch_end == 0 {
                 return Ok(0);
             }
@@ -3653,7 +3666,7 @@ impl Task {
         let mut heard_packet = false;
         let mut cached_fixed: Option<FrameObservation> = None;
         let mut source = ScratchSource {
-            stream: &self.core.stream,
+            core: &self.core,
             leftover: &mut self.leftover,
             scratch: &mut scratch.read_buf,
             scratch_start: 0,
@@ -5231,6 +5244,77 @@ mod tests {
         let (mut connection, mut peer) = pair();
         peer.write_all(&[0xc0, 0x80, 0]).unwrap();
         refused(&connection, "malformed_header");
+        connection.close();
+        finish(&mut connection);
+    }
+
+    /// Runs a task the way its reactor thread does: again while it advances.
+    fn turn_until_rest(task: &mut Task, scratch: &mut ReactorScratch) {
+        for _ in 0..reactor::TURNS {
+            if !task.turn(scratch).unwrap().progress {
+                return;
+            }
+        }
+        panic!("the task did not rest within one reactor burst");
+    }
+
+    /// A burst smaller than the read buffer is taken by one `recv`, which
+    /// returns less than it asked for. The task does not ask again in that
+    /// turn; it reported progress, so the reactor runs it again, and that
+    /// turn's `recv` sees EAGAIN before the task rests. One read with data
+    /// and one EAGAIN, where the task used to pay a second EAGAIN in the
+    /// turn of the data (Lot 12 phase 0: 74 % of `recvfrom` calls).
+    #[test]
+    fn a_burst_that_fits_the_read_buffer_costs_one_read_and_one_eagain() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        turn_until_rest(&mut task, &mut scratch);
+        peer.write_all(&[0xc0, 0, 0xc0, 0, 0xc0, 0]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let before = connection.socket_reads();
+        turn_until_rest(&mut task, &mut scratch);
+        let reads = connection.socket_reads() - before;
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        assert_eq!(incoming.len(), 3, "the burst was not read: {incoming:?}");
+        assert_eq!(reads, 2, "one read with data, one EAGAIN");
+    }
+
+    /// The read that stops after a short `recv` loses no readiness: what
+    /// arrives next, a whole packet or the rest of a split one, is read on
+    /// the next edge.
+    #[test]
+    fn what_arrives_after_a_short_read_is_still_read() {
+        let (mut connection, mut peer) = pair();
+        let next = |connection: &Connection, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(packet) = connection.incoming.try_recv() {
+                    break packet;
+                }
+                assert!(Instant::now() < deadline, "{what} never arrived");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        peer.write_all(&[0xc0, 0]).unwrap();
+        assert!(matches!(
+            next(&connection, "the first PINGREQ"),
+            Incoming::Packet { first: 0xc0, .. }
+        ));
+        thread::sleep(Duration::from_millis(20));
+        peer.write_all(&[0xc0, 0, 0x30]).unwrap();
+        assert!(matches!(
+            next(&connection, "the second PINGREQ"),
+            Incoming::Packet { first: 0xc0, .. }
+        ));
+        thread::sleep(Duration::from_millis(20));
+        peer.write_all(&[4, 0, 1, b't', 7]).unwrap();
+        assert!(matches!(
+            next(&connection, "the split PUBLISH"),
+            Incoming::Packet { first: 0x30, ref body, .. } if body.as_slice() == [0, 1, b't', 7]
+        ));
+        assert!(!connection.is_finished());
         connection.close();
         finish(&mut connection);
     }
