@@ -90,6 +90,23 @@ fn read_plain(
     }
 }
 
+/// The socket as rustls reads it. `short` notes a read that returned data
+/// but less than it asked for: the socket held no more at that instant.
+struct Ciphertext<'a> {
+    core: &'a ConnCore,
+    short: bool,
+}
+
+impl io::Read for Ciphertext<'_> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
+        let count = (&self.core.stream).read(into)?;
+        self.short = count != 0 && count < into.len();
+        Ok(count)
+    }
+}
+
 fn tls_failure(error: &Error) -> &'static str {
     match error {
         Error::NoCertificatesPresented => "tls_client_certificate_missing",
@@ -263,13 +280,20 @@ impl Task {
             .map_err(|_| "tls_hook_failed")
     }
 
-    fn read_ciphertext(&mut self, limit: usize, handshake: bool) -> Result<usize, &'static str> {
+    /// One read of ciphertext into the TLS state, and whether it returned
+    /// data but less than it asked for (`Ciphertext`).
+    fn read_ciphertext(
+        &mut self,
+        limit: usize,
+        handshake: bool,
+    ) -> Result<(usize, bool), &'static str> {
         if !self.state.wants_read() {
-            return Ok(0);
+            return Ok((0, false));
         }
-        let mut reader = &self.core.stream;
-        #[cfg(test)]
-        self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
+        let mut reader = Ciphertext {
+            core: &self.core,
+            short: false,
+        };
         match self
             .state
             .read_tls(&mut (&mut reader).take(limit.min(READ_CHUNK) as u64))
@@ -285,9 +309,9 @@ impl Task {
                     }
                     return Err(tls_failure(&error));
                 }
-                Ok(count)
+                Ok((count, reader.short))
             }
-            Err(error) if retryable(&error) => Ok(0),
+            Err(error) if retryable(&error) => Ok((0, false)),
             Err(_) => Err("tls_read_io"),
         }
     }
@@ -341,7 +365,7 @@ impl Task {
                 return Err("tls_handshake_bytes");
             }
             let sent = self.flush_control()?;
-            let read = self.read_ciphertext(HANDSHAKE_BYTES - received, true)?;
+            let (read, _) = self.read_ciphertext(HANDSHAKE_BYTES - received, true)?;
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
@@ -654,6 +678,11 @@ impl Task {
         let mut cached_fixed: Option<FrameObservation> = None;
         let mut parse_err: Option<&'static str> = None;
         let mut iterations = 0usize;
+        // A read that returned less than it asked for took what the socket
+        // held. The turn reads no more; it reports progress, so its reactor
+        // runs it again and that turn's read sees EAGAIN before the task
+        // rests, as edge-triggered readiness requires (`ScratchSource::short`).
+        let mut short = false;
         while scratch.incoming_batch.len() < limit && iterations < BURST {
             iterations += 1;
             match self.machine.parser.packet(
@@ -675,9 +704,13 @@ impl Task {
                     break;
                 }
             }
+            if short {
+                break;
+            }
             match self.read_ciphertext(READ_CHUNK, false) {
-                Ok(0) => {}
-                Ok(_) => {
+                Ok((0, _)) => {}
+                Ok((_, less)) => {
+                    short = less;
                     cached_fixed = None;
                     progressed = true;
                     continue;

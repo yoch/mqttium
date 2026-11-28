@@ -2745,6 +2745,13 @@ struct ScratchSource<'a> {
     scratch: &'a mut [u8],
     scratch_start: usize,
     scratch_end: usize,
+    /// A read of this turn returned data but less than it asked for: the
+    /// socket held no more at that instant, and the turn reads no more.
+    /// Its task reports progress, so the reactor runs it again (`run`,
+    /// `Turn::progress`) and that turn's read sees EAGAIN before the task
+    /// rests: the task never rests on readiness it has not drained, as
+    /// edge-triggered polling requires.
+    short: bool,
 }
 
 impl ScratchSource<'_> {
@@ -2768,8 +2775,25 @@ impl ScratchSource<'_> {
     #[inline]
     fn refill_scratch(&mut self, partial: bool) -> Result<usize, &'static str> {
         self.scratch_start = 0;
-        self.scratch_end = read_some(self.core, self.scratch, partial)?;
+        self.scratch_end = self.read(partial, None)?;
         Ok(self.scratch_end)
+    }
+
+    /// One read into the scratch buffer, or into `direct` for a large body,
+    /// unless an earlier read of this turn was short.
+    #[inline]
+    fn read(&mut self, partial: bool, direct: Option<&mut [u8]>) -> Result<usize, &'static str> {
+        if self.short {
+            return Ok(0);
+        }
+        let into = match direct {
+            Some(into) => into,
+            None => &mut *self.scratch,
+        };
+        let asked = into.len();
+        let count = read_some(self.core, into, partial)?;
+        self.short = count != 0 && count < asked;
+        Ok(count)
     }
 }
 
@@ -2833,10 +2857,10 @@ impl Source for ScratchSource<'_> {
         if self.scratch_start == self.scratch_end {
             // A large body is read straight into its packet.
             if into.len() >= self.scratch.len() {
-                return read_some(self.core, into, partial);
+                return self.read(partial, Some(into));
             }
             self.scratch_start = 0;
-            self.scratch_end = read_some(self.core, self.scratch, partial)?;
+            self.scratch_end = self.read(partial, None)?;
             if self.scratch_end == 0 {
                 return Ok(0);
             }
@@ -3671,6 +3695,7 @@ impl Task {
             scratch: &mut scratch.read_buf,
             scratch_start: 0,
             scratch_end: 0,
+            short: false,
         };
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
@@ -3697,6 +3722,7 @@ impl Task {
                 }
             }
         }
+        progressed |= source.short;
         drop(source);
         if heard_packet {
             record_heard(&self.core);
