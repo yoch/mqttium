@@ -26,6 +26,7 @@ ADR 0048).
 | - | - | - |
 | `safety` | `none`, 3 clients, capacity 2, max 2 concurrent | all safety invariants hold |
 | `reach-batch` | `none` | `NeverBatched` violated (batch >= 2 reachable) |
+| `reach-mixed-capacity` | `none` | `NeverMixedCapacityBatch` violated (at-capacity refusal + detached resume in one batch reachable) |
 | `mut-same-client` | `AllowSameClient` | `AtMostOneFlightPerClient` violated |
 | `mut-no-capacity` | `NoCapacityGuard` | `NoUnexpectedBatchRefusal` violated |
 | `mut-exclusive-overlap` | `AllowExclusiveOverlap` | `NoExclusiveOverlap` violated |

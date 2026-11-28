@@ -29,11 +29,12 @@ VARIABLES
     flights,
     next_op,
     batch_committed,
+    mixed_capacity_batch_committed,
     unexpected_refusal
 
 vars == <<
     store_sessions, owner_sessions, flights, next_op,
-    batch_committed, unexpected_refusal
+    batch_committed, mixed_capacity_batch_committed, unexpected_refusal
 >>
 
 Clients == 1..MaxClients
@@ -44,6 +45,7 @@ FlightRecord == [
     client : Clients,
     kind : {"BatchOpen", "ExclusiveOpen", "ExclusiveClose"},
     creates : BOOLEAN,
+    at_capacity : BOOLEAN,
     stage : {"Submitted", "Committed", "Refused", "Indeterminate"}
 ]
 
@@ -53,6 +55,7 @@ Init ==
     /\ flights = {}
     /\ next_op = 1
     /\ batch_committed = FALSE
+    /\ mixed_capacity_batch_committed = FALSE
     /\ unexpected_refusal = FALSE
 
 TypeOK ==
@@ -61,6 +64,7 @@ TypeOK ==
     /\ flights \subseteq FlightRecord
     /\ next_op \in 1..7
     /\ batch_committed \in BOOLEAN
+    /\ mixed_capacity_batch_committed \in BOOLEAN
     /\ unexpected_refusal \in BOOLEAN
 
 PendingFresh == Cardinality({ f \in flights : f.creates })
@@ -72,36 +76,42 @@ SubmitBatchOpen ==
     /\ Cardinality(flights) < MaxConcurrent
     /\ AllBatchSafe
     /\ \E c \in Clients :
-        LET creates == c \notin owner_sessions IN
+        LET creates == c \notin owner_sessions
+            at_cap == creates /\ Cardinality(owner_sessions) = Capacity
+        IN
         /\ (Mutation = "AllowSameClient" \/ DistinctClient(c))
         /\ (Mutation = "NoCapacityGuard"
             \/ ~creates
+            \/ flights = {}
             \/ Cardinality(owner_sessions) + PendingFresh < Capacity)
         /\ flights' = flights \cup {[
                 op |-> next_op,
                 client |-> c,
                 kind |-> "BatchOpen",
                 creates |-> creates,
+                at_capacity |-> at_cap,
                 stage |-> "Submitted"
            ]}
         /\ next_op' = next_op + 1
-        /\ UNCHANGED << store_sessions, owner_sessions, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << store_sessions, owner_sessions, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
-\* Exclusive Open at capacity boundary (tests refusal) or Exclusive Close.
+\* Exclusive Open (e.g. takeover or destructive clean_start on an existing session).
 SubmitExclusiveOpen ==
     /\ next_op \in Ops
     /\ flights = {}
-    /\ \E c \in (Clients \ owner_sessions) :
-        /\ Cardinality(owner_sessions) = Capacity
+    /\ \E c \in owner_sessions :
         /\ flights' = {[
                 op |-> next_op,
                 client |-> c,
                 kind |-> "ExclusiveOpen",
-                creates |-> TRUE,
+                creates |-> FALSE,
+                at_capacity |-> FALSE,
                 stage |-> "Submitted"
            ]}
         /\ next_op' = next_op + 1
-        /\ UNCHANGED << store_sessions, owner_sessions, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << store_sessions, owner_sessions, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
 SubmitExclusiveClose ==
     /\ next_op \in Ops
@@ -113,10 +123,12 @@ SubmitExclusiveClose ==
                 client |-> c,
                 kind |-> "ExclusiveClose",
                 creates |-> FALSE,
+                at_capacity |-> FALSE,
                 stage |-> "Submitted"
            ]}
         /\ next_op' = next_op + 1
-        /\ UNCHANGED << store_sessions, owner_sessions, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << store_sessions, owner_sessions, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
 \* Atomic group commit of 1..K submitted BatchOpen flights (Writer::apply_group).
 GroupCommitBatch ==
@@ -124,8 +136,11 @@ GroupCommitBatch ==
     /\ sub # {}
     /\ \E batch \in (SUBSET sub \ {{}}) :
         \* Commit members sequentially inside one atomic transaction.
-        \* In the finite model, either all distinct new clients fit in Capacity,
-        \* or overflow members are rejected for SessionCapacityExceeded.
+        \* Existing clients (resumes) always commit; new clients commit iff
+        \* all new clients fit in remaining Capacity, else are refused for
+        \* SessionCapacityExceeded. A fresh open admitted alone at capacity
+        \* (`at_capacity`) is an expected refusal even when a detached resume
+        \* joins its batch.
         LET new_clients == { f.client : f \in batch } \ store_sessions
             room == Capacity - Cardinality(store_sessions)
             all_fit == Cardinality(new_clients) <= room
@@ -136,11 +151,15 @@ GroupCommitBatch ==
                     THEN "Committed" ELSE "Refused"]
                 : f \in batch
             }
+            mixed == (\E u \in updated : u.stage = "Committed")
+                     /\ (\E u \in updated : u.stage = "Refused")
+            unexpected == ~all_fit /\ (\E f \in batch : f.creates /\ ~f.at_capacity)
         IN
             /\ store_sessions' = store_sessions \cup accepted_clients
             /\ flights' = (flights \ batch) \cup updated
             /\ batch_committed' = (batch_committed \/ Cardinality(batch) >= 2)
-            /\ unexpected_refusal' = (unexpected_refusal \/ ~all_fit)
+            /\ mixed_capacity_batch_committed' = (mixed_capacity_batch_committed \/ mixed)
+            /\ unexpected_refusal' = (unexpected_refusal \/ unexpected)
             /\ UNCHANGED << owner_sessions, next_op >>
 
 CommitExclusive ==
@@ -150,23 +169,26 @@ CommitExclusive ==
         /\ IF f.kind = "ExclusiveClose" THEN
                 /\ store_sessions' = store_sessions \ {f.client}
                 /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = "Committed"]}
-           ELSE \* ExclusiveOpen (at capacity -> refused cleanly)
+           ELSE \* ExclusiveOpen (destructive clean_start / takeover)
                 LET ok == (f.client \in store_sessions) \/ (Cardinality(store_sessions) < Capacity) IN
                 /\ store_sessions' = IF ok THEN store_sessions \cup {f.client} ELSE store_sessions
                 /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = IF ok THEN "Committed" ELSE "Refused"]}
-        /\ UNCHANGED << owner_sessions, next_op, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << owner_sessions, next_op, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
 TimeoutAndResolve ==
     \E f \in flights :
         /\ f.stage = "Submitted"
         /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = "Indeterminate"]}
-        /\ UNCHANGED << store_sessions, owner_sessions, next_op, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << store_sessions, owner_sessions, next_op, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
 ResolveIndeterminate ==
     \E f \in flights :
         /\ f.stage = "Indeterminate"
         /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = "Refused"]}
-        /\ UNCHANGED << store_sessions, owner_sessions, next_op, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << store_sessions, owner_sessions, next_op, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
 \* Owner may receive and apply completed flight results in ANY order.
 ApplyResult ==
@@ -178,7 +200,8 @@ ApplyResult ==
                 IF f.kind = "ExclusiveClose" THEN owner_sessions \ {f.client}
                 ELSE owner_sessions \cup {f.client}
             ELSE owner_sessions
-        /\ UNCHANGED << store_sessions, next_op, batch_committed, unexpected_refusal >>
+        /\ UNCHANGED << store_sessions, next_op, batch_committed,
+                        mixed_capacity_batch_committed, unexpected_refusal >>
 
 Done ==
     /\ next_op = 7
@@ -216,5 +239,8 @@ NoUnexpectedBatchRefusal ==
 
 NeverBatched ==
     ~batch_committed
+
+NeverMixedCapacityBatch ==
+    ~mixed_capacity_batch_committed
 
 =============================================================================

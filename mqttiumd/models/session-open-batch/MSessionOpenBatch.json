@@ -15,11 +15,15 @@
       "test": "concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives"
     },
     {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume"
+    },
+    {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
       "test": "burst_of_distinct_session_opens_batches_into_fewer_log_commits"
     }
   ],
-  "not_replayed": "All safety invariants, multi-open batching reachability, and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives (distinct-client guard, capacity headroom guard, exclusive close/takeover serialization, out-of-order result application) and burst_of_distinct_session_opens_batches_into_fewer_log_commits (real Writer::apply_group batching of concurrent session opens).",
+  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, and burst_of_distinct_session_opens_batches_into_fewer_log_commits.",
   "configs": [
     {
       "config": "MSessionOpenBatch-safety.cfg",
@@ -37,6 +41,11 @@
       "config": "MSessionOpenBatch-reach-batch.cfg",
       "expect": "violation",
       "invariant": "NeverBatched"
+    },
+    {
+      "config": "MSessionOpenBatch-reach-mixed-capacity.cfg",
+      "expect": "violation",
+      "invariant": "NeverMixedCapacityBatch"
     },
     {
       "config": "MSessionOpenBatch-mut-same-client.cfg",

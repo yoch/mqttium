@@ -2707,4 +2707,197 @@ mod tests {
         );
         let _ = op3;
     }
+
+    /// Mirrors `MSessionOpenBatch-reach-mixed-capacity.cfg`: with a full
+    /// session table (`max_sessions = 2`) and no active flights, a fresh
+    /// opening is marked batch-safe and a distinct detached session can resume
+    /// alongside it in the same batch. The store refuses the fresh open for
+    /// capacity and commits the detached resume (`session_present: true`).
+    #[test]
+    fn mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume() {
+        for refuse_first in [true, false] {
+            let incarnation = StoreIncarnation::new(1);
+            let epoch = RunEpoch::new(2);
+            let mut opening = EpochOpening::new(incarnation, StartupNonce::new([9; 16]));
+            let command = opening.submit(RunEpoch::new(1)).unwrap();
+            let _ = opening
+                .observe(OpeningReply {
+                    command,
+                    outcome: OpeningOutcome::Committed(EpochOpened { incarnation, epoch }),
+                })
+                .unwrap();
+            let mut authority =
+                OwnerAuthority::from_grant(opening.hand_over().unwrap(), bound(1)).unwrap();
+            let outbox = authority
+                .create_outbox(
+                    LogicalOwnerId::new(4),
+                    NonZeroUsize::new(64).unwrap(),
+                    bound(8),
+                )
+                .unwrap();
+            let mut owner = Owner::new(
+                OwnerConfig {
+                    max_sessions: bound(2),
+                    max_routes: bound(4),
+                    max_exchanges: bound(8),
+                    session_qos2_exchanges: NonZeroU32::MAX,
+                    account: AccountId::new(1),
+                    payload_bytes: PayloadBytes::new(1024),
+                    resolution_delay: LogicalDuration::new(1),
+                    retained_operations: bound(16),
+                    remembered_connections: bound(8),
+                },
+                outbox,
+            )
+            .unwrap();
+            let facts = [
+                RecoveredFact::Epoch {
+                    incarnation: owner.incarnation,
+                    epoch: owner.epoch,
+                },
+                RecoveredFact::Limits {
+                    max_targets_per_admission: 2,
+                    max_topic_bytes: 128,
+                    max_payload_bytes: PayloadBytes::new(128),
+                },
+                RecoveredFact::RouteTable {
+                    revision: Revision::new(0),
+                },
+                RecoveredFact::Session {
+                    session: SessionId::new(1),
+                    client_id: bytes(b"detached-1"),
+                    revision: Revision::new(1),
+                    expiry: SessionExpiry::Never,
+                    opened_by: None,
+                    detached: None,
+                },
+                RecoveredFact::Session {
+                    session: SessionId::new(2),
+                    client_id: bytes(b"active-2"),
+                    revision: Revision::new(1),
+                    expiry: SessionExpiry::Never,
+                    opened_by: None,
+                    detached: None,
+                },
+            ];
+            assert!(
+                apply(
+                    &mut owner,
+                    Input::Recovery {
+                        facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
+                        last: true,
+                    },
+                )
+                .is_empty()
+            );
+            assert_eq!(owner.sessions.len(), 2);
+
+            // 1. Fresh client at capacity is admitted with batch_safe = true when idle.
+            assert!(matches!(
+                owner.step(
+                    Input::OpenSessionWillAt {
+                        connection: ConnectionGeneration::new(10),
+                        client_id: bytes(b"fresh-3"),
+                        clean_start: false,
+                        expiry: SessionExpiry::Never,
+                        now: 1,
+                        will: None,
+                    },
+                    TURN,
+                ),
+                StepOutcome::Applied { .. }
+            ));
+            let fresh_effects = drain(&mut owner);
+            let (fresh_eid, fresh_op) = fresh_effects
+                .iter()
+                .find_map(|(id, e)| match e {
+                    Effect::Persist { command } => Some((*id, command.recipe.operation())),
+                    _ => None,
+                })
+                .expect("fresh Persist");
+
+            // 2. Distinct detached session resumes alongside it in the same batch.
+            assert!(matches!(
+                owner.step(
+                    Input::OpenSessionWillAt {
+                        connection: ConnectionGeneration::new(11),
+                        client_id: bytes(b"detached-1"),
+                        clean_start: false,
+                        expiry: SessionExpiry::Never,
+                        now: 2,
+                        will: None,
+                    },
+                    TURN,
+                ),
+                StepOutcome::Applied { .. }
+            ));
+            let resume_effects = drain(&mut owner);
+            assert_eq!(owner.lifecycle_count(), 2);
+
+            let apply_refusal = |owner: &mut Owner| {
+                let out = apply(
+                    owner,
+                    Input::StoreResult {
+                        effect: fresh_eid,
+                        operation: fresh_op,
+                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                            RejectReason::SessionCapacityExceeded,
+                        )),
+                    },
+                );
+                assert!(
+                    out.iter().any(|(_, e)| matches!(
+                        e,
+                        Effect::SessionRefused {
+                            connection,
+                            reason: 0x97,
+                        } if *connection == ConnectionGeneration::new(10)
+                    )),
+                    "fresh open at capacity must emit SessionRefused(0x97) (refuse_first={refuse_first}): {out:?}"
+                );
+                assert!(
+                    !out.iter().any(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
+                    "refused fresh open must not emit CONNACK"
+                );
+            };
+
+            let apply_resume = |owner: &mut Owner| {
+                let mut change = opened(1, SessionExpiry::Never);
+                if let SessionChange::Opened {
+                    session_present, ..
+                } = &mut change
+                {
+                    *session_present = true;
+                }
+                let (_, out) = known(owner, &resume_effects, change);
+                assert!(
+                    out.iter().any(|(_, e)| matches!(
+                        e,
+                        Effect::EmitFrame {
+                            connection,
+                            frame: OutboundFrame::Connack { session_present: true },
+                            ..
+                        } if connection.generation == ConnectionGeneration::new(11)
+                    )),
+                    "detached resume must emit CONNACK with session_present=true (refuse_first={refuse_first}): {out:?}"
+                );
+            };
+
+            if refuse_first {
+                apply_refusal(&mut owner);
+                apply_resume(&mut owner);
+            } else {
+                apply_resume(&mut owner);
+                apply_refusal(&mut owner);
+            }
+
+            assert_eq!(owner.lifecycle_count(), 0);
+            assert_eq!(owner.sessions.len(), 2);
+            assert_eq!(
+                owner.connection_of(SessionId::new(1)),
+                Some(ConnectionGeneration::new(11))
+            );
+            assert_eq!(owner.connection_of(SessionId::new(3)), None);
+        }
+    }
 }
