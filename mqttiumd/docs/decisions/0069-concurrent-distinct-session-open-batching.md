@@ -1,8 +1,6 @@
 # 0069 — Concurrent distinct-client session open batching
 
-- **Status**: Proposed
-- **Date**: 2026-11-27
-- **Amends**: [0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`)
+Status: **Proposed** (27 November 2026). Amends [decision 0048](0048-runtime-limits.md) (`LIFECYCLE_IN_FLIGHT`, `CONTROL_QUEUE`).
 
 ## Context
 
