@@ -23,6 +23,7 @@
 | `safety` | `None`, `LaneCap = 2`, `MaxSent = 2`, `AllowPanic = TRUE` | all safety invariants hold |
 | `mut-lane-stop` | `LaneStop` (sends stop inside bounded lane) | `StopNeverLost` violated |
 | `mut-drop-inflight` | `DropInflight` (exits without draining lane/store) | `CleanExitDrainedAll` violated |
+| `mut-empty-before-stop` | `EmptyBeforeStop` (sets `stopping` on stale `Empty` before `stop` without re-draining lane) | `CleanExitDrainedAll` violated |
 | `mut-silent-panic` | `SilentPanic` (panic does not publish `Fatal`) | `PanicAlwaysReported` violated |
 
 ## Running
@@ -41,7 +42,10 @@ python ../tools/formal/run_tlc.py --models-dir models/shard-stop
 | `CoordSend` | `ShardPool::send_to` | `a_shard_whose_lane_is_full_still_stops` |
 | `CoordRequestStop` | `ShardPool::shutdown` (`shard.stop.store(true)`) | `a_shard_whose_lane_is_full_still_stops` |
 | `ShardRecvMsg` | `DeliveryShardWorker::drain_coord_messages` | `a_shard_whose_lane_is_full_still_stops` |
-| `ShardObserveStop` | `DeliveryShardWorker::drain_coord_messages` (empty lane + atomic `stop`) | `a_shard_whose_lane_is_full_still_stops` |
+| `ShardObserveEmpty` | `DeliveryShardWorker::drain_coord_messages` (`try_recv() == Empty` before `stop.load`) | `a_shard_drains_a_message_enqueued_between_empty_and_stop` |
+| `ShardCheckStop` | `DeliveryShardWorker::drain_coord_messages` (`stop.load(Acquire)` after `Empty`) | `a_shard_drains_a_message_enqueued_between_empty_and_stop` |
+| `ShardObserveStopDirect` | `DeliveryShardWorker::drain_coord_messages` (`stop_observed = stop.load(Acquire)` on entry) | `a_shard_whose_lane_is_full_still_stops` |
+| `ShardConfirmEmptyAfterStop` | `DeliveryShardWorker::drain_coord_messages` (`try_recv() == Empty` after `stop_observed`) | `a_shard_drains_a_message_enqueued_between_empty_and_stop` |
 | `StoreFinishOne` | `DeliveryShardWorker::drain_store_replies` | `a_shard_whose_lane_is_full_still_stops` |
 | `ShardExitOk` | `DeliveryShardWorker::run_loop` stopping check | `a_shard_whose_lane_is_full_still_stops` |
 | `ShardPanic` | `catch_unwind` -> `Notices::publish(ShardToCoord::Fatal)` | `a_shard_that_panics_is_reported_to_the_coordinator`, `fatal_survives_saturated_close_lane` |

@@ -1072,6 +1072,8 @@ impl DeliveryShardWorker {
                     && self.control_inputs.is_empty()
                     && self.owner.outbox_is_empty()
                     && self.retained_output.is_empty()
+                    && self.pending_inline.is_empty()
+                    && self.pending_qos0.is_empty()
                 {
                     return Ok(());
                 }
@@ -1543,6 +1545,7 @@ impl DeliveryShardWorker {
     }
 
     fn drain_coord_messages(&mut self) -> Result<(), Failure> {
+        let mut stop_observed = self.stop.load(Ordering::Acquire);
         for _ in 0..256 {
             match self.coord_rx.try_recv() {
                 Ok(msg) => {
@@ -1701,15 +1704,24 @@ impl DeliveryShardWorker {
                     }
                 }
                 Err(TryRecvError::Empty) => {
+                    if stop_observed {
+                        // `stop` was already observed true before this Empty,
+                        // and the coordinator stores `stop` strictly after its
+                        // final message, so nothing sent before stop remains.
+                        self.stopping = true;
+                        break;
+                    }
                     #[cfg(all(test, feature = "test-hooks"))]
                     if let Some((reached, release)) = self.after_empty_barrier.take() {
                         let _ = reached.send(());
                         let _ = release.recv();
                     }
-                    // Stored after the coordinator's last message: seen
-                    // here, nothing it sent before the stop is still queued.
                     if self.stop.load(Ordering::Acquire) {
-                        self.stopping = true;
+                        // Re-drain the lane after observing `stop` so any
+                        // message enqueued between our first Empty and
+                        // `stop.store(true, Release)` is consumed first.
+                        stop_observed = true;
+                        continue;
                     }
                     break;
                 }

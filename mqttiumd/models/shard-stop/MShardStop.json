@@ -21,6 +21,10 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/notice_tests.rs",
       "test": "fatal_survives_saturated_close_lane"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
+      "test": "a_shard_drains_a_message_enqueued_between_empty_and_stop"
     }
   ],
   "not_replayed": "All safety invariants and mutant counterexamples are replayed by deterministic tests in sharded_faults.rs and notice_tests.rs.",
@@ -43,6 +47,11 @@
     },
     {
       "config": "MShardStop-mut-drop-inflight.cfg",
+      "expect": "violation",
+      "invariant": "CleanExitDrainedAll"
+    },
+    {
+      "config": "MShardStop-mut-empty-before-stop.cfg",
       "expect": "violation",
       "invariant": "CleanExitDrainedAll"
     },
