@@ -1551,6 +1551,91 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review R3: if the last committed frame's leading nonzero `body_len` is
+/// damaged to `L' != L` while its own self-authenticating v2 footer for
+/// `(pos, L)` is intact, recovery MUST fail closed with `OpenError::Corrupt`
+/// and leave WAL bytes untouched (all three length-damage branches), while a
+/// single torn tail whose first sector is zeroed (Case C) still truncates.
+#[test]
+fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
+    let dir = temp_dir("last-frame-header-footer-mismatch");
+    let path = dir.join("store.sqlite");
+    let wal_path = dir.join("store.sqlite.mlog");
+    let limits = fixture_limits();
+
+    let mut world = World::with_limits(
+        &|incarnation, lim| {
+            LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+        },
+        limits,
+    );
+    assert!(
+        world
+            .store
+            .apply(&world.admission(1, 1, b"first-committed", &[world.b]))
+            .committed_now
+    );
+    let pos2 = world.store.wal_len();
+    assert!(
+        world
+            .store
+            .apply(&world.admission(2, 2, b"second-last-committed", &[world.c]))
+            .committed_now
+    );
+    let end2 = world.store.wal_len();
+    drop(world);
+
+    let orig_wal = std::fs::read(&wal_path).unwrap();
+    let file_len = orig_wal.len() as u64;
+    let real_len2 = u32::from_be_bytes([
+        orig_wal[pos2 as usize],
+        orig_wal[pos2 as usize + 1],
+        orig_wal[pos2 as usize + 2],
+        orig_wal[pos2 as usize + 3],
+    ]);
+
+    // Subcase 1: damaged in-range length overshoots into pre-allocated zero tail.
+    {
+        let mut damaged = orig_wal.clone();
+        let overshoot_len = real_len2 + 64;
+        damaged[pos2 as usize..pos2 as usize + 4].copy_from_slice(&overshoot_len.to_be_bytes());
+        std::fs::write(&wal_path, &damaged).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("last frame header contradicting its own footer (overshoot) must fail closed");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
+    }
+
+    // Subcase 2: damaged in-range length exceeds remaining file length.
+    {
+        let mut damaged = orig_wal.clone();
+        let past_eof_len = u32::try_from(file_len + 64).unwrap();
+        damaged[pos2 as usize..pos2 as usize + 4].copy_from_slice(&past_eof_len.to_be_bytes());
+        std::fs::write(&wal_path, &damaged).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("last frame header contradicting its own footer (past EOF) must fail closed");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
+    }
+
+    // Subcase 3: damaged out-of-range length when remaining <= 4096.
+    {
+        let mut damaged = orig_wal[..end2 as usize].to_vec();
+        assert!(end2 - pos2 <= 4096);
+        damaged[pos2 as usize..pos2 as usize + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::fs::write(&wal_path, &damaged).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("last frame header contradicting its own footer (out-of-range) must fail closed");
+        assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+        assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A frame whose write failed is cut from the file; when the cut fails too
 /// its bytes stay beyond the end of the log. Before the next frame is
 /// written every byte beyond the end is zero again, so that no later crash
