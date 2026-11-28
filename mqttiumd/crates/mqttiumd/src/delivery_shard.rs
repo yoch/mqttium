@@ -1455,6 +1455,9 @@ impl DeliveryShardWorker {
                 reason,
             } => {
                 if let Some(frame) = self.frames.remove(&effect) {
+                    if frame.connection != connection {
+                        return Err(Failure::plain("frame_connection_mismatch"));
+                    }
                     if frame.kind == FrameKind::Publish0 {
                         let drop_reason = match reason {
                             mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired => {
@@ -1483,6 +1486,9 @@ impl DeliveryShardWorker {
                 bytes,
             } => {
                 if let Some(frame) = self.frames.remove(&effect) {
+                    if frame.connection != connection {
+                        return Err(Failure::plain("frame_connection_mismatch"));
+                    }
                     if frame.kind == FrameKind::Publish0 {
                         self.events
                             .emit_with("frame_written", || {
