@@ -872,6 +872,8 @@ struct ShardSession {
 struct ShardPendingFrame {
     connection: ConnectionKey,
     kind: FrameKind,
+    packet_kind: &'static str,
+    packet_id: u16,
 }
 
 struct PendingInlineItem {
@@ -1406,7 +1408,7 @@ impl DeliveryShardWorker {
                     written,
                     ..
                 } => {
-                    self.handle_written(generation, written);
+                    self.handle_written(generation, written)?;
                 }
             }
         }
@@ -1418,7 +1420,11 @@ impl DeliveryShardWorker {
         push_terminal_back(&mut self.terminal_inputs, &mut self.terminal_by_conn, input);
     }
 
-    fn handle_written(&mut self, _generation: ConnectionGeneration, written: Written) {
+    fn handle_written(
+        &mut self,
+        _generation: ConnectionGeneration,
+        written: Written,
+    ) -> Result<(), Failure> {
         match written {
             Written::Started {
                 correlation: Some((effect, connection)),
@@ -1463,7 +1469,37 @@ impl DeliveryShardWorker {
                 correlation: Some((effect, connection)),
                 bytes,
             } => {
-                if self.frames.remove(&effect).is_some() {
+                if let Some(frame) = self.frames.remove(&effect) {
+                    if frame.kind == FrameKind::Publish0 {
+                        self.events
+                            .emit_with("frame_written", || {
+                                json!({
+                                    "connection": connection.generation.get().to_string(),
+                                    "details": {
+                                        "packet_kind": "PUBLISH",
+                                        "qos": 0,
+                                        "effect": shard_effect_text(effect),
+                                        "bytes": bytes,
+                                    },
+                                })
+                            })
+                            .map_err(|_| Failure::plain("events_unavailable"))?;
+                    } else if frame.kind != FrameKind::Pingresp {
+                        self.events
+                            .emit_with("frame_written", || {
+                                json!({
+                                    "connection": connection.generation.get().to_string(),
+                                    "details": {
+                                        "packet_kind": frame.packet_kind,
+                                        "effect": shard_effect_text(effect),
+                                        "packet_id": frame.packet_id,
+                                        "publish_order": "",
+                                        "bytes": bytes,
+                                    },
+                                })
+                            })
+                            .map_err(|_| Failure::plain("events_unavailable"))?;
+                    }
                     self.push_terminal_back(Input::FrameResult {
                         effect,
                         connection,
@@ -1496,6 +1532,7 @@ impl DeliveryShardWorker {
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn finish_detaches(&mut self) -> Result<(), Failure> {
@@ -2688,6 +2725,8 @@ impl EffectSink for ShardSink<'_> {
                                 ShardPendingFrame {
                                     connection,
                                     kind: FrameKind::Publish,
+                                    packet_kind: "PUBLISH",
+                                    packet_id: packet_id.get(),
                                 },
                             );
                         }
@@ -2822,7 +2861,13 @@ impl EffectSink for ShardSink<'_> {
                             id,
                             ShardPendingFrame {
                                 connection,
-                                kind: FrameKind::Pubrel,
+                                kind: if matches!(frame, OutboundFrame::Pingresp) {
+                                    FrameKind::Pingresp
+                                } else {
+                                    FrameKind::Pubrel
+                                },
+                                packet_kind,
+                                packet_id: packet_id_val,
                             },
                         );
                         let _ = effect.into_parts();
@@ -2941,6 +2986,8 @@ impl EffectSink for ShardSink<'_> {
                             ShardPendingFrame {
                                 connection,
                                 kind: FrameKind::Publish0,
+                                packet_kind: "PUBLISH",
+                                packet_id: 0,
                             },
                         );
                         if self
