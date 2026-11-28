@@ -1212,16 +1212,17 @@ fn has_subsequent_frame_footer(
     scan_end: u64,
 ) -> Result<bool, OpenError> {
     let last_nz = last_nonzero_end(file, scan_start, scan_end)?;
-    if last_nz < scan_start.saturating_add(12) {
+    if last_nz < scan_start.saturating_add(4) {
         return Ok(false);
     }
+    let read_start = scan_start.saturating_sub(8).max(pos);
     const CHUNK: usize = 65_536;
     const OVERLAP: usize = 12;
     let mut buf = vec![0u8; CHUNK + OVERLAP];
-    let mut offset = scan_start;
+    let mut offset = read_start;
     while offset < last_nz {
         let want = usize::try_from((last_nz - offset).min(CHUNK as u64)).unwrap_or(CHUNK);
-        let prefix = if offset > scan_start { OVERLAP } else { 0 };
+        let prefix = if offset > read_start { OVERLAP } else { 0 };
         let read_from = offset - prefix as u64;
         let total = prefix + want;
         file.seek(SeekFrom::Start(read_from))
@@ -1232,7 +1233,7 @@ fn has_subsequent_frame_footer(
         while i + 4 <= total {
             if &buf[i..i + 4] == FRAME_FOOTER_MAGIC {
                 let magic_off = read_from + i as u64;
-                if magic_off >= scan_start + 8 {
+                if magic_off >= scan_start {
                     let body_len =
                         u32::from_be_bytes([buf[i - 8], buf[i - 7], buf[i - 6], buf[i - 5]]);
                     let footer_crc =
