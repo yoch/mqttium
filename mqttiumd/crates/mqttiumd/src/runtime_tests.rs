@@ -70,6 +70,17 @@ fn with_runtime_layout(
     hooks: Hooks,
     test: impl FnOnce(&mut Runtime<'_>, &Path),
 ) {
+    with_runtime_sessions(max_exchanges, 128, writer, hooks, test);
+}
+
+/// `with_runtime_layout` with an owner session table of `max_sessions`.
+fn with_runtime_sessions(
+    max_exchanges: u32,
+    max_sessions: u32,
+    writer: TestWriter,
+    hooks: Hooks,
+    test: impl FnOnce(&mut Runtime<'_>, &Path),
+) {
     let directory = Directory::new();
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -124,7 +135,7 @@ fn with_runtime_layout(
         .unwrap();
     let mut owner = Owner::new(
         OwnerConfig {
-            max_sessions: nz(128),
+            max_sessions: nz(max_sessions),
             max_routes: nz(128),
             max_exchanges: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
@@ -943,6 +954,174 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
                 "expected batched session-open commits (< 10 .mlog frames for 12 opens), observed {added}"
             );
             assert_eq!(runtime.sessions.len(), 12);
+        },
+    );
+}
+
+/// Review R7 (audit A8 at the runtime): with the session table at capacity,
+/// a fresh open admitted alone and the resume of a detached session that
+/// joins it are persisted by one `Writer::apply_group` in log mode. The
+/// fresh open is refused (0x97) without aborting its group, the resume
+/// commits with Session Present, and a reopen of the `.mlog` recovers
+/// exactly that outcome.
+#[test]
+fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
+    /// The record count of every v2 frame of a `.mlog`.
+    fn frame_records(path: &Path) -> Vec<u16> {
+        let bytes = std::fs::read(path).expect("read .mlog");
+        let mut pos = 24usize;
+        let mut records = Vec::new();
+        while pos + 6 <= bytes.len() {
+            let body_len =
+                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            if body_len == 0 {
+                break;
+            }
+            records.push(u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]));
+            pos += 4 + body_len + 16;
+        }
+        records
+    }
+    fn settled(r: &Runtime<'_>) -> bool {
+        r.session_requests.is_empty()
+            && r.will_connects.is_empty()
+            && r.lifecycle_inflight.is_empty()
+            && !r.owner.session_status().lifecycle_pending
+            && r.closing_inputs.is_empty()
+            && r.owner.outbox_is_empty()
+    }
+    let capacity = crate::writer::SESSIONS;
+    with_runtime_sessions(
+        128,
+        u32::try_from(capacity).unwrap(),
+        TestWriter::Log,
+        Hooks::default(),
+        |runtime, directory| {
+            // The session to resume: opened, then detached by a DISCONNECT.
+            let (detaching, mut socket) = peer(runtime);
+            runtime
+                .connect(detaching, connect_packet(b"r7-resume"))
+                .unwrap();
+            until(runtime, settled);
+            let (first, body) = served_frame(runtime, &mut socket);
+            assert_eq!((first, &body[..2]), (0x20, &[0, 0][..]));
+            runtime.packet(detaching, 0xe0, vec![]).unwrap();
+            until(runtime, |r| settled(r) && !r.peers.contains_key(&detaching));
+            drop(socket);
+
+            // Fill the rest of the table with detached sessions, opened 16 at
+            // a time: the owner's connection table holds as many connections
+            // as sessions, so the filling ones must not stay connected.
+            let mut filled = 1usize;
+            while filled < capacity {
+                let wave = (capacity - filled).min(16);
+                let mut clients = Vec::with_capacity(wave);
+                for _ in 0..wave {
+                    let (generation, socket) = peer(runtime);
+                    let client = format!("r7-fill-{filled}");
+                    runtime
+                        .connect(generation, connect_packet(client.as_bytes()))
+                        .unwrap();
+                    clients.push((generation, socket));
+                    filled += 1;
+                }
+                until_within(runtime, Duration::from_secs(10), settled);
+                for (generation, socket) in &mut clients {
+                    let (first, body) = served_frame(runtime, socket);
+                    assert_eq!((first, &body[..2]), (0x20, &[0, 0][..]));
+                    runtime.packet(*generation, 0xe0, vec![]).unwrap();
+                }
+                until_within(runtime, Duration::from_secs(10), |r| {
+                    settled(r) && clients.iter().all(|(g, _)| !r.peers.contains_key(g))
+                });
+            }
+            assert_eq!(runtime.sessions.len(), capacity, "table not at capacity");
+
+            // A fresh open, admitted alone at capacity, then the resume, which
+            // may join its flight; both enter the core together.
+            let mlog = directory.join("store.sqlite.mlog");
+            let before = frame_records(&mlog);
+            let (fresh, mut fresh_socket) = peer(runtime);
+            runtime.connect(fresh, connect_packet(b"r7-fresh")).unwrap();
+            let (resumed, mut resumed_socket) = peer(runtime);
+            runtime
+                .connect(resumed, connect_packet(b"r7-resume"))
+                .unwrap();
+            let barrier_deadline = Instant::now() + Duration::from_secs(2);
+            while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
+                runtime.writer_results().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(runtime.will_connects.is_empty());
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            until(runtime, settled);
+
+            let (first, body) = served_frame(runtime, &mut fresh_socket);
+            assert_eq!(
+                (first, &body[..2]),
+                (0x20, &[0, 0x97][..]),
+                "the fresh open at capacity must be refused for quota"
+            );
+            let (first, body) = served_frame(runtime, &mut resumed_socket);
+            assert_eq!(
+                (first, &body[..2]),
+                (0x20, &[1, 0][..]),
+                "the resume must commit with Session Present"
+            );
+            let after = frame_records(&mlog);
+            assert_eq!(
+                (after.len(), after.last()),
+                (before.len() + 1, Some(&2)),
+                "both opens must be one group frame of two records: before {before:?}, after {after:?}"
+            );
+            assert_eq!(runtime.sessions.len(), capacity);
+
+            // A reopen of the files recovers the same outcome.
+            let reopen = directory.join("reopen");
+            std::fs::create_dir(&reopen).unwrap();
+            for name in ["store.sqlite", "store.sqlite.mlog"] {
+                std::fs::copy(directory.join(name), reopen.join(name)).unwrap();
+            }
+            let store = mqttiumd_store_volatile::LogStore::open_or_create(
+                &reopen.join("store.sqlite"),
+                mqttiumd_contract::ids::StoreIncarnation::new(1),
+                crate::writer::limits(),
+                None,
+                true,
+            )
+            .unwrap();
+            let state = mqttiumd_store_api::DurableStore::snapshot(store.store()).unwrap();
+            assert_eq!(state.sessions.len(), capacity);
+            assert!(
+                !state
+                    .sessions
+                    .values()
+                    .any(|s| s.client_id.as_slice() == b"r7-fresh"),
+                "the refused fresh open created a session on reopen"
+            );
+            let resume = state
+                .sessions
+                .values()
+                .find(|s| s.client_id.as_slice() == b"r7-resume")
+                .expect("the resumed session is lost on reopen");
+            assert!(
+                resume.detached.is_none(),
+                "the resume is not recovered: {resume:?}"
+            );
+            assert_eq!(
+                state
+                    .operations
+                    .values()
+                    .filter(|op| op.decision
+                        == mqttiumd_store_api::Decision::Rejected(
+                            mqttiumd_contract::outcome::RejectReason::SessionCapacityExceeded
+                        ))
+                    .count(),
+                1,
+                "the refusal of the fresh open is not recovered"
+            );
         },
     );
 }
