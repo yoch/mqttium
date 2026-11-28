@@ -2299,7 +2299,7 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
             expiry: None,
             properties: None,
             topic: bytes(b"t/r"),
-            payload: bytes(b"v"),
+            payload: bytes(&[b'v', sequence as u8]),
             claim: None,
         }
     }
@@ -2327,20 +2327,22 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
     // waiting for the first commit, followed immediately by a prefetch LoadWork
     // for page 2.
     let mut consumed_ids = Vec::new();
+    let mut submitted = Vec::new();
     for _ in 0..8 {
         assert!(owner.has_ready_work(TARGET));
         let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        let delivery = effects
+        let (effect, command, delivery) = effects
             .iter()
-            .find_map(|(_, e)| match e {
+            .find_map(|(eid, e)| match e {
                 Effect::Persist { command } => match command.recipe.get() {
-                    Recipe::ConsumeDelivery(c) => Some(c.delivery),
+                    Recipe::ConsumeDelivery(c) => Some((*eid, command.clone(), c.delivery)),
                     _ => None,
                 },
                 _ => None,
             })
             .expect("expected pipelined ConsumeDelivery");
         consumed_ids.push(delivery);
+        submitted.push((effect, command));
     }
     assert_eq!(consumed_ids, (1..=8).map(id).collect::<Vec<_>>());
 
@@ -2366,17 +2368,18 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
     for expected in 9..=16 {
         assert!(owner.has_ready_work(TARGET));
         let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-        let delivery = effects
+        let (effect, command, delivery) = effects
             .iter()
-            .find_map(|(_, e)| match e {
+            .find_map(|(eid, e)| match e {
                 Effect::Persist { command } => match command.recipe.get() {
-                    Recipe::ConsumeDelivery(c) => Some(c.delivery),
+                    Recipe::ConsumeDelivery(c) => Some((*eid, command.clone(), c.delivery)),
                     _ => None,
                 },
                 _ => None,
             })
             .expect("expected pipelined ConsumeDelivery up to QOS0_CONSUMED_WINDOW");
         assert_eq!(delivery, id(expected));
+        submitted.push((effect, command));
     }
 
     // Window of QOS0_CONSUMED_WINDOW (16) is now full: no 17th ConsumeDelivery
@@ -2386,6 +2389,56 @@ fn retained_qos0_replay_pipelines_consume_within_window_and_prefetches_next_page
         "must stop at QOS0_CONSUMED_WINDOW (16) in-flight consumes"
     );
     assert!(apply(&mut owner, Input::WorkAvailable { session: TARGET }).is_empty());
+
+    // Reversed replies: hold delivery 1 for resolution, then commit delivery 2.
+    // Delivery 2 MUST NOT emit its QoS 0 PUBLISH ahead of delivery 1.
+    let qos0_payloads = |effects: &[(EffectId, Effect)]| -> Vec<Vec<u8>> {
+        effects
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Effect::EmitQos0 { payload, .. } => Some(payload.as_slice().to_vec()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (eff1, cmd1) = &submitted[0];
+    let (eff2, cmd2) = &submitted[1];
+    let held1 = apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: *eff1,
+            operation: cmd1.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        },
+    );
+    assert!(qos0_payloads(&held1).is_empty());
+
+    let out2 = known(&mut owner, *eff2, cmd2);
+    assert!(
+        qos0_payloads(&out2).is_empty(),
+        "second consume reply must not emit QoS 0 PUBLISH before first delivery resolves: {out2:?}"
+    );
+    let wake2 = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert!(
+        qos0_payloads(&wake2).is_empty(),
+        "WorkAvailable must not emit second QoS 0 delivery before first resolves: {wake2:?}"
+    );
+
+    // Resolving delivery 1 releases both payloads strictly in delivery order.
+    let mut emitted = qos0_payloads(&known(&mut owner, *eff1, cmd1));
+    while owner.has_ready_work(TARGET) {
+        let step = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        let batch = qos0_payloads(&step);
+        if batch.is_empty() {
+            break;
+        }
+        emitted.extend(batch);
+    }
+    assert_eq!(
+        emitted,
+        alloc::vec![alloc::vec![b'v', 1], alloc::vec![b'v', 2]],
+        "reversed consume results must preserve QoS 0 delivery order"
+    );
 }
 
 #[test]
