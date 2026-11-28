@@ -3464,7 +3464,7 @@ impl Runtime<'_> {
                 } else {
                     let must_dispatch = !applied
                         || !fast_batch_step
-                        || cfg!(feature = "test-hooks")
+                        || self.single_step_hooks()
                         || self.owner.outbox().free_slots() < 16
                         || (!dispatch_blocked
                             && self
@@ -3691,6 +3691,21 @@ impl Runtime<'_> {
     fn dispatch(&mut self) -> Result<(), Failure> {
         let _ = self.dispatch_returning_accepted()?;
         Ok(())
+    }
+
+    /// A run that drives one-shot controls or barriers addresses one command
+    /// at a time, as the writer forms no group then (record 0069): it
+    /// dispatches after every step. A `test-hooks` build without such hooks
+    /// batches like the product; the product never single-steps.
+    fn single_step_hooks(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.hooks.directory.is_some() || !self.hooks.pause.is_empty()
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            false
+        }
     }
 
     fn dispatch_returning_accepted(&mut self) -> Result<usize, Failure> {
