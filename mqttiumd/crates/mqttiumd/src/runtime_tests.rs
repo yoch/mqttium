@@ -6322,6 +6322,107 @@ fn due_connect_cannot_resume_while_the_expiration_timer_is_deliberately_unpolled
 }
 
 #[test]
+fn expired_session_replacement_waits_for_pending_route_admission() {
+    use crate::session_time::testing::FakeClock;
+    let sample = |tick| SessionClockReading {
+        domain: [44; 32],
+        tick,
+    };
+    let clock = Arc::new(FakeClock::new(sample(0)));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (sub, mut sub_client) = peer(runtime);
+        let mut sub_connect = connect_packet(b"expired-sub");
+        sub_connect.clean_start = false;
+        sub_connect.expiry = SessionExpiry::After(1);
+        runtime.connect(sub, sub_connect.clone()).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut sub_client).0, 0x20);
+        let original = runtime.peers[&sub].session.unwrap();
+
+        // Subscribe to topic "t" at QoS 1 so admissions depend on this session's route.
+        runtime
+            .packet(sub, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut sub_client).0, 0x90);
+
+        // Detach the subscriber so it has an expiry deadline at 1_000_000_000.
+        runtime.close(sub, "test_lost").unwrap();
+        until(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending
+                && r.closing_inputs.is_empty()
+                && r.lifecycle_inflight.is_empty()
+        });
+        assert_eq!(runtime.expiry_timers.len(), 1);
+
+        // Connect a publisher and submit an admission against route "t",
+        // leaving its store result unread so the admission stays pending.
+        let (publisher, mut pub_client) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"expired-pub"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut pub_client).0, 0x20);
+
+        runtime.packet(publisher, 0x32, publish_body(1)).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(
+            runtime.inflight_route_ops.len(),
+            1,
+            "admission against route must be pending"
+        );
+
+        // Advance the clock to the subscriber's expiry deadline and reconnect with
+        // clean_start: false. Service only the control-channel preflight (WillBarrier /
+        // clock checkpoint) while keeping the admission reply unread on the ordinary
+        // writer channel. The store will replace the expired session and remove its
+        // routes, so this persistence request MUST wait for the pending admission.
+        clock.set(sample(1_000_000_000));
+        let (sub2, mut sub2_client) = peer(runtime);
+        runtime.connect(sub2, sub_connect).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !runtime.owner.session_status().lifecycle_pending && Instant::now() < deadline {
+            if let Ok(response) = runtime
+                .writer
+                .threaded_mut()
+                .control_receiver
+                .recv_timeout(Duration::from_millis(20))
+            {
+                runtime.apply_control_response(response).unwrap();
+            }
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+        }
+        assert_eq!(
+            runtime.inflight_route_ops.len(),
+            1,
+            "admission against route must still be pending"
+        );
+        assert!(
+            runtime.owner.session_status().lifecycle_pending,
+            "replacement open must be queued in owner"
+        );
+        assert!(
+            runtime.lifecycle_inflight.is_empty(),
+            "expired-session replacement with clean_start=false must wait for pending route admission"
+        );
+
+        // Once the admission result is drained, the replacement proceeds and completes.
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.inflight.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && r.inputs.is_empty()
+        });
+        assert_eq!(read_frame(&mut pub_client).0, 0x40);
+        let (kind, body) = read_frame(&mut sub2_client);
+        assert_eq!(kind, 0x20);
+        assert_eq!(&body[..2], &[0, 0], "expired session must be replaced");
+        assert_ne!(runtime.peers[&sub2].session, Some(original));
+    });
+}
+
+#[test]
 fn early_finite_disconnect_keeps_observed_time_when_open_result_is_already_relayed() {
     use crate::session_time::testing::FakeClock;
     let sample = |tick| SessionClockReading {
