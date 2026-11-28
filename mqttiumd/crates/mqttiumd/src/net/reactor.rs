@@ -363,6 +363,96 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
     entry.link.wake.wake();
 }
 
+/// Handles one control message on the reactor thread. Returns `false` when the
+/// loop should exit (`Stop` or `Fail`).
+fn apply_message(
+    message: Message,
+    poll: &Poll,
+    slots: &mut Vec<Option<Entry>>,
+    free: &mut Vec<usize>,
+    ready: &mut VecDeque<usize>,
+    next_gen: &mut u32,
+) -> bool {
+    match message {
+        Message::Register(link, task) => {
+            let descriptor = task.descriptor();
+            let slot = free.pop().unwrap_or_else(|| {
+                slots.push(None);
+                slots.len() - 1
+            });
+            let generation = *next_gen;
+            *next_gen = next_gen.wrapping_add(1).max(1);
+            let mut entry = Entry {
+                link,
+                task,
+                descriptor,
+                generation,
+                queued: true,
+                waiting: false,
+            };
+            if poll
+                .registry()
+                .register(
+                    &mut SourceFd(&descriptor),
+                    Token(slot),
+                    Interest::READABLE | Interest::WRITABLE,
+                )
+                .is_err()
+            {
+                free.push(slot);
+                entry.descriptor = descriptor;
+                retire(poll, entry, "reactor_registration");
+                return true;
+            }
+            let packed = (u64::from(generation) << 32) | (slot as u64);
+            entry.link.slot_gen.store(packed, Ordering::SeqCst);
+            slots[slot] = Some(entry);
+            ready.push_back(slot);
+        }
+        Message::Run(link) => {
+            link.dirty.store(false, Ordering::SeqCst);
+            let packed = link.slot_gen.load(Ordering::SeqCst);
+            if packed != UNREGISTERED_GEN {
+                let raw_slot = (packed as u32) as usize;
+                if let Some(Some(entry)) = slots.get_mut(raw_slot)
+                    && Arc::ptr_eq(&entry.link, &link)
+                    && !entry.queued
+                {
+                    entry.queued = true;
+                    ready.push_back(raw_slot);
+                }
+            }
+        }
+        Message::RunSlot(packed) => {
+            let generation = (packed >> 32) as u32;
+            let raw_slot = (packed as u32) as usize;
+            if let Some(Some(entry)) = slots.get_mut(raw_slot)
+                && entry.generation == generation
+            {
+                entry.link.dirty.store(false, Ordering::SeqCst);
+                if !entry.queued {
+                    entry.queued = true;
+                    ready.push_back(raw_slot);
+                }
+            }
+        }
+        #[cfg(test)]
+        Message::Fail => {
+            for entry in slots.drain(..).flatten() {
+                retire(poll, entry, "reactor_poll");
+            }
+            return false;
+        }
+        Message::Stop => {
+            for entry in slots.drain(..).flatten() {
+                retire(poll, entry, "cancelled");
+            }
+            return false;
+        }
+    }
+    true
+}
+
 fn run(mut poll: Poll, shared: &Shared) {
     let mut events = Events::with_capacity(1024);
     let mut slots: Vec<Option<Entry>> = Vec::new();
@@ -380,82 +470,8 @@ fn run(mut poll: Poll, shared: &Shared) {
             return;
         }
         for message in messages.drain(..) {
-            match message {
-                Message::Register(link, task) => {
-                    let descriptor = task.descriptor();
-                    let slot = free.pop().unwrap_or_else(|| {
-                        slots.push(None);
-                        slots.len() - 1
-                    });
-                    let generation = next_gen;
-                    next_gen = next_gen.wrapping_add(1).max(1);
-                    let mut entry = Entry {
-                        link,
-                        task,
-                        descriptor,
-                        generation,
-                        queued: true,
-                        waiting: false,
-                    };
-                    if poll
-                        .registry()
-                        .register(
-                            &mut SourceFd(&descriptor),
-                            Token(slot),
-                            Interest::READABLE | Interest::WRITABLE,
-                        )
-                        .is_err()
-                    {
-                        free.push(slot);
-                        entry.descriptor = descriptor;
-                        retire(&poll, entry, "reactor_registration");
-                        continue;
-                    }
-                    let packed = (u64::from(generation) << 32) | (slot as u64);
-                    entry.link.slot_gen.store(packed, Ordering::SeqCst);
-                    slots[slot] = Some(entry);
-                    ready.push_back(slot);
-                }
-                Message::Run(link) => {
-                    link.dirty.store(false, Ordering::SeqCst);
-                    let packed = link.slot_gen.load(Ordering::SeqCst);
-                    if packed != UNREGISTERED_GEN {
-                        let raw_slot = (packed as u32) as usize;
-                        if let Some(Some(entry)) = slots.get_mut(raw_slot)
-                            && Arc::ptr_eq(&entry.link, &link)
-                            && !entry.queued
-                        {
-                            entry.queued = true;
-                            ready.push_back(raw_slot);
-                        }
-                    }
-                }
-                Message::RunSlot(packed) => {
-                    let generation = (packed >> 32) as u32;
-                    let raw_slot = (packed as u32) as usize;
-                    if let Some(Some(entry)) = slots.get_mut(raw_slot)
-                        && entry.generation == generation
-                    {
-                        entry.link.dirty.store(false, Ordering::SeqCst);
-                        if !entry.queued {
-                            entry.queued = true;
-                            ready.push_back(raw_slot);
-                        }
-                    }
-                }
-                #[cfg(test)]
-                Message::Fail => {
-                    for entry in slots.drain(..).flatten() {
-                        retire(&poll, entry, "reactor_poll");
-                    }
-                    return;
-                }
-                Message::Stop => {
-                    for entry in slots.drain(..).flatten() {
-                        retire(&poll, entry, "cancelled");
-                    }
-                    return;
-                }
+            if !apply_message(message, &poll, &mut slots, &mut free, &mut ready, &mut next_gen) {
+                return;
             }
         }
         while let Some(slot) = ready.pop_front() {
@@ -825,5 +841,130 @@ mod tests {
         assert_eq!(first.ended.try_recv().unwrap(), "cancelled");
         assert_eq!(second.ended.try_recv().unwrap(), "cancelled");
         assert!(first.link.is_finished() && second.link.is_finished());
+    }
+
+    #[test]
+    fn stale_run_slot_cannot_target_replacement_across_generation_rollover() {
+        let poll = Poll::new().unwrap();
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let mut slots: Vec<Option<Entry>> = Vec::new();
+        let mut free: Vec<usize> = Vec::new();
+        let mut ready: VecDeque<usize> = VecDeque::new();
+        let mut next_gen: u32 = 1;
+
+        let make_task = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let (sender, _ended) = mpsc::channel();
+            let link = Arc::new(Link {
+                shared: shared.clone(),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            });
+            let task: Box<dyn Driven> = Box::new(Echo {
+                stream,
+                turns: Arc::new(AtomicUsize::new(0)),
+                ended: sender,
+                hold: Arc::new(AtomicBool::new(false)),
+            });
+            (peer, link, task)
+        };
+
+        // 1. Register first connection in slot 0 at generation 1 and retain its wake token.
+        let (_p1, link1, task1) = make_task();
+        assert!(apply_message(
+            Message::Register(link1.clone(), task1),
+            &poll,
+            &mut slots,
+            &mut free,
+            &mut ready,
+            &mut next_gen,
+        ));
+        let stale_wake = link1.slot_gen.load(Ordering::SeqCst);
+        assert_ne!(stale_wake, UNREGISTERED_GEN);
+
+        // Retire slot 0 and seed next_gen at u32::MAX (rollover boundary).
+        retire(&poll, slots[0].take().unwrap(), "eof");
+        free.push(0);
+        ready.clear();
+        next_gen = u32::MAX;
+
+        // 2. Register and retire one connection at the rollover boundary, then register
+        //    the replacement in the reused slot 0.
+        let (_p2, link2, task2) = make_task();
+        assert!(apply_message(
+            Message::Register(link2, task2),
+            &poll,
+            &mut slots,
+            &mut free,
+            &mut ready,
+            &mut next_gen,
+        ));
+        retire(&poll, slots[0].take().unwrap(), "eof");
+        free.push(0);
+        ready.clear();
+
+        let (_p3, link3, task3) = make_task();
+        assert!(apply_message(
+            Message::Register(link3.clone(), task3),
+            &poll,
+            &mut slots,
+            &mut free,
+            &mut ready,
+            &mut next_gen,
+        ));
+        ready.clear();
+        slots[0].as_mut().unwrap().queued = false;
+        link3.dirty.store(true, Ordering::SeqCst);
+
+        // 3. Delivering the stale RunSlot from connection 1 must NOT touch the
+        //    replacement's dirty flag, queued flag, or ready queue.
+        assert!(apply_message(
+            Message::RunSlot(stale_wake),
+            &poll,
+            &mut slots,
+            &mut free,
+            &mut ready,
+            &mut next_gen,
+        ));
+        assert!(
+            link3.dirty.load(Ordering::SeqCst),
+            "stale wake must not clear replacement dirty flag"
+        );
+        assert!(
+            !slots[0].as_ref().unwrap().queued,
+            "stale wake must not mark replacement queued"
+        );
+        assert!(
+            ready.is_empty(),
+            "stale wake must not schedule replacement task"
+        );
+
+        // 4. The replacement itself must still be wakeable via Link::notify().
+        link3.dirty.store(false, Ordering::SeqCst);
+        link3.notify();
+        let mut msgs = Vec::new();
+        assert!(shared.take(&mut msgs));
+        assert_eq!(msgs.len(), 1);
+        for msg in msgs {
+            assert!(apply_message(
+                msg,
+                &poll,
+                &mut slots,
+                &mut free,
+                &mut ready,
+                &mut next_gen,
+            ));
+        }
+        assert!(slots[0].as_ref().unwrap().queued);
+        assert_eq!(ready.pop_front(), Some(0));
+
+        // Clean up slot 0.
+        retire(&poll, slots[0].take().unwrap(), "cancelled");
     }
 }
