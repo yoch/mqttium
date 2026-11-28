@@ -93,7 +93,7 @@ impl Link {
     pub fn notify(self: &Arc<Self>) {
         if !self.dirty.load(Ordering::SeqCst) && !self.dirty.swap(true, Ordering::SeqCst) {
             let packed = self.slot_gen.load(Ordering::Acquire);
-            if packed != UNREGISTERED_GEN {
+            if packed != UNREGISTERED_GEN && (packed >> 32) != 0 {
                 self.shared.send(Message::RunSlot(packed));
             } else {
                 self.shared.send(Message::Run(self.clone()));
@@ -380,8 +380,16 @@ fn apply_message(
                 slots.push(None);
                 slots.len() - 1
             });
-            let generation = *next_gen;
-            *next_gen = next_gen.wrapping_add(1).max(1);
+            let generation = if *next_gen != 0 && slot < u32::MAX as usize {
+                let g = *next_gen;
+                // Saturate to 0 rather than wrapping back to 1: generation 0
+                // routes wakes through `Message::Run(Arc<Link>)` (`Arc::ptr_eq`),
+                // so a stale `RunSlot` can never alias a replacement connection.
+                *next_gen = g.checked_add(1).unwrap_or(0);
+                g
+            } else {
+                0
+            };
             let mut entry = Entry {
                 link,
                 task,
@@ -426,7 +434,8 @@ fn apply_message(
         Message::RunSlot(packed) => {
             let generation = (packed >> 32) as u32;
             let raw_slot = (packed as u32) as usize;
-            if let Some(Some(entry)) = slots.get_mut(raw_slot)
+            if generation != 0
+                && let Some(Some(entry)) = slots.get_mut(raw_slot)
                 && entry.generation == generation
             {
                 entry.link.dirty.store(false, Ordering::SeqCst);
