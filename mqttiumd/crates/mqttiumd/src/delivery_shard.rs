@@ -1971,8 +1971,16 @@ impl DeliveryShardWorker {
                     self.progress = self.progress.wrapping_add(1);
                 }
                 ShardStepOutcome::NeedCapacity(_) => {
-                    self.pending_qos0.push_front(item);
-                    break;
+                    if self.stopping {
+                        // A volatile QoS 0 delivery is never worth a stop
+                        // deadline: it is shed with its journal entry, as the
+                        // core sheds one its queue cannot hold (review R5).
+                        self.shed_qos0(item.origin, item.target)?;
+                        self.progress = self.progress.wrapping_add(1);
+                    } else {
+                        self.pending_qos0.push_front(item);
+                        break;
+                    }
                 }
                 ShardStepOutcome::Exhausted(_) => return Err(Failure::plain("shard_exhausted")),
                 ShardStepOutcome::Fatal(_) => return Err(Failure::plain("shard_core_fault")),
