@@ -1470,6 +1470,7 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
                 kind: FrameKind::Pubrel,
                 packet_kind: "PUBREL",
                 packet_id: 3,
+                was_retained: false,
             },
         );
         let written = if complete {

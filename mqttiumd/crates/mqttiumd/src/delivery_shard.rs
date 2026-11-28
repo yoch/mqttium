@@ -887,6 +887,9 @@ struct ShardPendingFrame {
     kind: FrameKind,
     packet_kind: &'static str,
     packet_id: u16,
+    /// The frame was refused once on a full output queue and journaled
+    /// `effect_retained`: its failed write is journaled too.
+    was_retained: bool,
 }
 
 struct PendingInlineItem {
@@ -1539,9 +1542,25 @@ impl DeliveryShardWorker {
             }
             Written::Failed {
                 correlation: Some((effect, connection)),
-                ..
+                code,
             } => {
                 if let Some(frame) = self.frames.remove(&effect) {
+                    // As the coordinator's `retained_write_failed`: a frame
+                    // journaled `effect_retained` ends with a terminal entry.
+                    if frame.was_retained {
+                        self.events
+                            .emit_with("frame_failed", || {
+                                json!({
+                                    "connection": connection.generation.get().to_string(),
+                                    "details": {
+                                        "effect": shard_effect_text(effect),
+                                        "packet_kind": frame.packet_kind,
+                                        "code": code,
+                                    },
+                                })
+                            })
+                            .map_err(|_| Failure::plain("events_unavailable"))?;
+                    }
                     if frame.kind == FrameKind::Publish0 {
                         self.push_terminal_back(Input::Qos0EmitRefused {
                             effect,
@@ -2817,7 +2836,8 @@ impl EffectSink for ShardSink<'_> {
                     },
                 }) {
                     Ok(()) => {
-                        if sess.blocked_output == Some(id) {
+                        let was_retained = sess.blocked_output == Some(id);
+                        if was_retained {
                             sess.blocked_output = None;
                         }
                         if track_written {
@@ -2828,6 +2848,7 @@ impl EffectSink for ShardSink<'_> {
                                     kind: FrameKind::Publish,
                                     packet_kind: "PUBLISH",
                                     packet_id: packet_id.get(),
+                                    was_retained,
                                 },
                             );
                         }
@@ -2955,7 +2976,8 @@ impl EffectSink for ShardSink<'_> {
                     report: WriteReport::Complete,
                 }) {
                     Ok(()) => {
-                        if sess.blocked_output == Some(id) {
+                        let was_retained = sess.blocked_output == Some(id);
+                        if was_retained {
                             sess.blocked_output = None;
                         }
                         self.frames.insert(
@@ -2969,6 +2991,7 @@ impl EffectSink for ShardSink<'_> {
                                 },
                                 packet_kind,
                                 packet_id: packet_id_val,
+                                was_retained,
                             },
                         );
                         let _ = effect.into_parts();
@@ -3089,6 +3112,7 @@ impl EffectSink for ShardSink<'_> {
                                 kind: FrameKind::Publish0,
                                 packet_kind: "PUBLISH",
                                 packet_id: 0,
+                                was_retained: false,
                             },
                         );
                         if self
