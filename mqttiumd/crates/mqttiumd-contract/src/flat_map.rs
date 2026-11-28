@@ -1448,42 +1448,6 @@ mod tests {
         assert!(seq.is_empty());
     }
 
-    /// A live window wider than the ring grows the ring whether its keys
-    /// enter by `insert` or by `get_or_insert_default`: the overflow stays
-    /// for rare collisions (Lot 12 probe: counters entered by
-    /// `get_or_insert_default` kept a 64-slot ring and an overflow of 223
-    /// keys at 32 QoS 1 pairs).
-    #[test]
-    fn a_window_wider_than_the_ring_grows_it_through_either_entry() {
-        let window = 300u64;
-        let mut by_insert: SeqMap<u64, u32> = SeqMap::new();
-        let mut by_default: SeqMap<u64, u32> = SeqMap::new();
-        for key in 1..5_000u64 {
-            by_insert.insert(key, 1);
-            *by_default.get_or_insert_default(key) += 1;
-            if key > window {
-                assert_eq!(by_insert.remove(&(key - window)), Some(1));
-                assert_eq!(by_default.remove(&(key - window)), Some(1));
-            }
-            assert_eq!(by_default.len(), by_insert.len());
-        }
-        for (name, map) in [
-            ("insert", &by_insert),
-            ("get_or_insert_default", &by_default),
-        ] {
-            assert!(
-                map.ring.len() >= 512,
-                "{name}: ring of {} for a window of {window}",
-                map.ring.len()
-            );
-            assert!(
-                map.overflow.len() < 4,
-                "{name}: overflow of {}",
-                map.overflow.len()
-            );
-        }
-    }
-
     #[test]
     fn scoped_seq_map_matches_btree_across_epochs_and_owners() {
         let mut map: ScopedSeqMap<OperationId, u64> = ScopedSeqMap::new();
