@@ -826,7 +826,7 @@ impl Deliveries {
 
     pub(super) fn remove(&mut self, index: usize) {
         self.unindex(index);
-        let _ = self.rows.remove(index);
+        self.rows.discard(index);
     }
 
     /// Rewrites arbitrary fields of a delivery row, fully refreshing all

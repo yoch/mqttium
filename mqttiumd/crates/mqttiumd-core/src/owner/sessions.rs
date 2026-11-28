@@ -1166,8 +1166,7 @@ impl Owner {
             if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
                 return Err(CoreFault::StalePlan);
             }
-            let held = self.remove_slot_at(index)?;
-            if let Some(done) = held.admission {
+            if let Some(done) = self.remove_slot_at(index)? {
                 self.remember_finished(done)?;
             }
         }

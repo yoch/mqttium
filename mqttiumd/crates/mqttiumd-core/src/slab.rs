@@ -77,8 +77,17 @@ impl<T> BoundedSlab<T> {
         Ok(idx)
     }
 
-    pub(crate) fn remove(&mut self, index: usize) -> Option<T> {
-        let removed = self.entries.get_mut(index)?.take()?;
+    /// Drops the entry at `index` in place and frees its slot; `false`
+    /// when the slot is empty. Nothing is moved out: the owner's rows are
+    /// several hundred bytes and their callers keep none of them.
+    pub(crate) fn discard(&mut self, index: usize) -> bool {
+        let Some(slot) = self.entries.get_mut(index) else {
+            return false;
+        };
+        if slot.is_none() {
+            return false;
+        }
+        *slot = None;
         self.len -= 1;
         if self.len == 0 {
             self.entries.clear();
@@ -86,7 +95,7 @@ impl<T> BoundedSlab<T> {
         } else {
             self.free.push(index as u32);
         }
-        Some(removed)
+        true
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> + '_ {
@@ -332,8 +341,67 @@ mod test_support {
             self.values().cloned().collect()
         }
 
+        /// The former removal by value, kept as the reference `discard`
+        /// is compared with.
+        pub(crate) fn remove(&mut self, index: usize) -> Option<T> {
+            let removed = self.entries.get_mut(index)?.take()?;
+            self.len -= 1;
+            if self.len == 0 {
+                self.entries.clear();
+                self.free.clear();
+            } else {
+                self.free.push(index as u32);
+            }
+            Some(removed)
+        }
+
         pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
             self.entries.iter_mut().rev().find_map(Option::as_mut)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::rc::Rc;
+
+    fn state<T>(slab: &BoundedSlab<T>) -> (usize, usize, Vec<u32>) {
+        (slab.len, slab.entries.len(), slab.free.clone())
+    }
+
+    /// `discard` leaves the slab exactly as `remove` does: the same length,
+    /// free list and reuse order, the storage reset once empty, and the
+    /// value dropped.
+    #[test]
+    fn discard_leaves_the_slab_as_remove_does_and_drops_the_value() {
+        let token = Rc::new(());
+        let mut by_remove = BoundedSlab::with_capacity(4).unwrap();
+        let mut by_discard = BoundedSlab::with_capacity(4).unwrap();
+        for _ in 0..3 {
+            by_remove.insert(Rc::clone(&token)).unwrap();
+            by_discard.insert(Rc::clone(&token)).unwrap();
+        }
+        assert_eq!(Rc::strong_count(&token), 7);
+        for index in [1, 0] {
+            assert!(by_remove.remove(index).is_some());
+            assert!(by_discard.discard(index));
+            assert_eq!(state(&by_remove), state(&by_discard));
+        }
+        assert_eq!(Rc::strong_count(&token), 3);
+        assert!(by_remove.remove(1).is_none());
+        assert!(!by_discard.discard(1));
+        assert!(!by_discard.discard(9));
+        assert_eq!(state(&by_remove), state(&by_discard));
+        assert_eq!(by_remove.insert(Rc::clone(&token)).unwrap(), 0);
+        assert_eq!(by_discard.insert(Rc::clone(&token)).unwrap(), 0);
+        for index in [0, 2] {
+            assert!(by_remove.remove(index).is_some());
+            assert!(by_discard.discard(index));
+        }
+        assert_eq!(state(&by_discard), (0, 0, Vec::new()));
+        assert_eq!(state(&by_remove), state(&by_discard));
+        assert_eq!(Rc::strong_count(&token), 1);
+        assert_eq!(by_discard.insert(Rc::clone(&token)).unwrap(), 0);
     }
 }

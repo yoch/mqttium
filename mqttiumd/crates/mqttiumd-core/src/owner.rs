@@ -2007,12 +2007,16 @@ impl Owner {
         Ok(())
     }
 
-    fn remove_slot_at(&mut self, index: usize) -> Result<Slot, CoreFault> {
+    /// Removes the slot at `index` and returns its admission, the one field
+    /// its callers keep; the rest of the row is dropped in place.
+    fn remove_slot_at(&mut self, index: usize) -> Result<Option<Finished>, CoreFault> {
         if self.slots.get(index).is_none() {
             return Err(CoreFault::StalePlan);
         }
         self.unindex_slot(index);
-        self.slots.remove(index).ok_or(CoreFault::StalePlan)
+        let admission = self.slots[index].admission.take();
+        self.slots.discard(index);
+        Ok(admission)
     }
 
     /// The exchange the session holds under this Packet Identifier, and
@@ -4698,10 +4702,10 @@ impl Owner {
                 if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
                     return Err(STALE);
                 }
-                let held = self.remove_slot_at(slot)?;
+                let admission = self.remove_slot_at(slot)?;
                 // The operations of the exchange stay visible, the latest
                 // last.
-                if let Some(admission) = held.admission
+                if let Some(admission) = admission
                     && admission.operation != finished.operation
                 {
                     self.remember_finished(admission)?;
@@ -4833,8 +4837,7 @@ impl Owner {
         if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
             return Err(STALE);
         }
-        let held = self.remove_slot_at(index)?;
-        let finished = held.admission.ok_or(STALE)?;
+        let finished = self.remove_slot_at(index)?.ok_or(STALE)?;
         self.remember_finished(finished)
     }
 
@@ -4883,8 +4886,7 @@ impl Owner {
                     if self.leases.release(lease) != Ok(ReleaseOutcome::Released) {
                         return Err(CoreFault::StalePlan);
                     }
-                    let removed = self.remove_slot_at(index)?;
-                    let finished = removed.admission.ok_or(CoreFault::StalePlan)?;
+                    let finished = self.remove_slot_at(index)?.ok_or(CoreFault::StalePlan)?;
                     self.remember_finished(finished)?;
                 }
                 _ => {}
