@@ -2885,7 +2885,7 @@ impl Owner {
         connection: ConnectionKey,
         may_hold: bool,
         draft: &mut Draft,
-    ) -> Result<(Option<(EffectId, ConnectionKey)>, Option<ConnectionKey>), Stop> {
+    ) -> Result<Qos0ConsumedPlan, Stop> {
         let (Some(topic), Some(payload)) = (&d.topic, &d.payload) else {
             return Err(IMPOSSIBLE);
         };
@@ -4603,6 +4603,11 @@ impl Owner {
         Ok(())
     }
 }
+
+/// What `plan_qos0_consumed` planned for a consumed QoS 0 delivery: the
+/// PUBLISH it emitted, or the connection on which it is held behind an
+/// earlier unsent delivery; neither when the delivery was dropped.
+type Qos0ConsumedPlan = (Option<(EffectId, ConnectionKey)>, Option<ConnectionKey>);
 
 #[cfg(test)]
 mod tests;

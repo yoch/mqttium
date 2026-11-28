@@ -2879,7 +2879,8 @@ mod tests {
                     "fresh open at capacity must emit SessionRefused(0x97) (refuse_first={refuse_first}): {out:?}"
                 );
                 assert!(
-                    !out.iter().any(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
+                    !out.iter()
+                        .any(|(_, e)| matches!(e, Effect::EmitFrame { .. })),
                     "refused fresh open must not emit CONNACK"
                 );
             };

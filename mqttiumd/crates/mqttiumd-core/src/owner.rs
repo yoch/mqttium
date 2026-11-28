@@ -2249,8 +2249,10 @@ impl Owner {
         if let Some(closed_conn) = draft.closed
             && self.pubsub.deliveries.has_qos0_ready()
         {
-            for (delivery, target, operation) in
-                self.pubsub.deliveries.qos0_ready_for_generation(closed_conn)
+            for (delivery, target, operation) in self
+                .pubsub
+                .deliveries
+                .qos0_ready_for_generation(closed_conn)
             {
                 if let Err(stop) = draft.emit(Effect::Qos0Dropped {
                     origin: crate::contract::pubsub::Qos0Origin::Consumed {

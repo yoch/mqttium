@@ -229,10 +229,11 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
             },
         };
         let target = SessionId::new(9);
-        runtime.shards.as_mut().unwrap().send_for_test(
-            0,
-            ShardTest::ParkQos0BehindNeedCapacity { origin, target },
-        );
+        runtime
+            .shards
+            .as_mut()
+            .unwrap()
+            .send_for_test(0, ShardTest::ParkQos0BehindNeedCapacity { origin, target });
         // Give the shard one turn to park the item behind NeedCapacity before stop.
         thread::sleep(Duration::from_millis(30));
 

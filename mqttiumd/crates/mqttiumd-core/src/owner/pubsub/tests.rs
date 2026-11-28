@@ -2476,13 +2476,8 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
             },
         );
         for seq in [1u64, 2] {
-            let mut item = Delivery::metadata(
-                id(seq),
-                TARGET,
-                Revision::new(1),
-                Qos::AtMostOnce,
-                None,
-            );
+            let mut item =
+                Delivery::metadata(id(seq), TARGET, Revision::new(1), Qos::AtMostOnce, None);
             item.cause = DeliveryCause::RetainedReplay;
             item.retain = true;
             item.topic = Some(bytes(b"t/r"));

@@ -1181,9 +1181,7 @@ impl Deliveries {
             .filter_map(|idx| {
                 let d = &self.rows[idx];
                 match &d.phase {
-                    Phase::Qos0Ready(finished, key)
-                        if skip_generation != Some(key.generation) =>
-                    {
+                    Phase::Qos0Ready(finished, key) if skip_generation != Some(key.generation) => {
                         Some((d.id, d.target, finished.operation))
                     }
                     _ => None,

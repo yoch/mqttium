@@ -1602,7 +1602,9 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         std::fs::write(&wal_path, &damaged).unwrap();
 
         let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err("last frame header contradicting its own footer (overshoot) must fail closed");
+            .expect_err(
+                "last frame header contradicting its own footer (overshoot) must fail closed",
+            );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
     }
@@ -1615,7 +1617,9 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         std::fs::write(&wal_path, &damaged).unwrap();
 
         let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err("last frame header contradicting its own footer (past EOF) must fail closed");
+            .expect_err(
+                "last frame header contradicting its own footer (past EOF) must fail closed",
+            );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
     }
@@ -1628,7 +1632,9 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         std::fs::write(&wal_path, &damaged).unwrap();
 
         let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
-            .expect_err("last frame header contradicting its own footer (out-of-range) must fail closed");
+            .expect_err(
+                "last frame header contradicting its own footer (out-of-range) must fail closed",
+            );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         assert_eq!(std::fs::read(&wal_path).unwrap(), damaged);
     }

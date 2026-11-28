@@ -479,7 +479,14 @@ fn run(mut poll: Poll, shared: &Shared) {
             return;
         }
         for message in messages.drain(..) {
-            if !apply_message(message, &poll, &mut slots, &mut free, &mut ready, &mut next_gen) {
+            if !apply_message(
+                message,
+                &poll,
+                &mut slots,
+                &mut free,
+                &mut ready,
+                &mut next_gen,
+            ) {
                 return;
             }
         }

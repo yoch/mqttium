@@ -6462,11 +6462,10 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
             else {
                 panic!("expected Lifecycle reply for client {idx}");
             };
-            let op_i = op_i;
             let sample_change = match store_reply {
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
                     change,
-                ))) => Some(change.clone()),
+                ))) => Some(*change),
                 _ => None,
             };
             runtime.apply_control_response(reply).unwrap();
@@ -6535,7 +6534,7 @@ fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
                 reply:
                     StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(c))),
                 ..
-            } => c.clone(),
+            } => *c,
             _ => panic!("expected committed SessionChange for held client"),
         };
         runtime.apply_control_response(held_reply).unwrap();
@@ -6624,9 +6623,7 @@ fn out_of_order_undispatched_session_changes_are_both_applied_not_marked_stale()
             mqttiumd_contract::step::StepOutcome::Applied { .. }
         ));
         let a_change = match &rep_a {
-            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(c))) => {
-                c.clone()
-            }
+            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(c))) => *c,
             _ => panic!("expected committed SessionChange for A"),
         };
         assert!(matches!(

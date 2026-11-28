@@ -41,7 +41,15 @@ impl Broker {
         keep_dir: bool,
         generation: usize,
     ) -> Self {
-        Self::spawn_with_args(directory, mode, shards, existing_db, keep_dir, generation, &[])
+        Self::spawn_with_args(
+            directory,
+            mode,
+            shards,
+            existing_db,
+            keep_dir,
+            generation,
+            &[],
+        )
     }
 
     fn spawn_with_args(
@@ -1192,7 +1200,10 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
 
         let (hdr, body) = read_packet(&mut sub).unwrap();
         let (qos, _, topic, pid, got_payload) = decode_v5_publish(hdr, &body);
-        assert_eq!((qos, topic.as_str(), got_payload.as_slice()), (1, "audit/q1", payload.as_slice()));
+        assert_eq!(
+            (qos, topic.as_str(), got_payload.as_slice()),
+            (1, "audit/q1", payload.as_slice())
+        );
         let out_pid = pid.expect("QoS 1 packet identifier");
         send_ack(&mut sub, 0x40, out_pid);
         // Round-trip a PINGREQ/PINGRESP so the socket write receipt is observed
@@ -1213,9 +1224,7 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
                 .collect();
             publish_queued = events
                 .iter()
-                .filter(|e| {
-                    e["kind"] == "frame_queued" && e["details"]["packet_kind"] == "PUBLISH"
-                })
+                .filter(|e| e["kind"] == "frame_queued" && e["details"]["packet_kind"] == "PUBLISH")
                 .cloned()
                 .collect();
             publish_written = events
@@ -1242,8 +1251,7 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
             "K={shards}: expected exactly one PUBLISH frame_written, got {publish_written:?}"
         );
         assert_eq!(
-            publish_written[0]["details"]["effect"],
-            publish_queued[0]["details"]["effect"],
+            publish_written[0]["details"]["effect"], publish_queued[0]["details"]["effect"],
             "K={shards}: frame_written effect must match frame_queued"
         );
         assert_eq!(
@@ -1252,8 +1260,7 @@ fn qos1_write_emits_matching_frame_written_at_k0_and_k1() {
             "K={shards}: frame_written bytes must match wire length"
         );
         assert_eq!(
-            publish_written[0]["connection"],
-            publish_queued[0]["connection"],
+            publish_written[0]["connection"], publish_queued[0]["connection"],
             "K={shards}: frame_written connection must match frame_queued"
         );
     }
