@@ -34,6 +34,7 @@ pub(super) enum Phase {
     StartRetry,
     ExpireRetry,
     ConsumePending(InFlight, ConnectionKey),
+    Qos0Ready(alloc::boxed::Box<Finished>, ConnectionKey),
     Qos0Writing(alloc::boxed::Box<Finished>),
 }
 
@@ -84,7 +85,10 @@ impl Delivery {
         generation: ConnectionGeneration,
         now: Option<MessageTime>,
     ) -> bool {
-        if self.retired || !self.expiry_allows_send(now) {
+        if self.retired {
+            return false;
+        }
+        if !matches!(self.phase, Phase::Qos0Ready(_, _)) && !self.expiry_allows_send(now) {
             return false;
         }
         match self.phase {
@@ -102,7 +106,8 @@ impl Delivery {
             Phase::Queued
             | Phase::ClaimPending(_)
             | Phase::InlineClaimPending(_)
-            | Phase::ConsumePending(_, _) => true,
+            | Phase::ConsumePending(_, _)
+            | Phase::Qos0Ready(_, _) => true,
         }
     }
 
@@ -113,6 +118,7 @@ impl Delivery {
                 self.awaits_pubcomp()
                     || (self.payload.is_some() && (room || self.window == Some(generation)))
             }
+            Phase::Qos0Ready(_, _) => true,
             _ => false,
         }
     }
@@ -437,6 +443,7 @@ pub(super) struct Deliveries {
     control_candidates: BTreeSet<usize>,
     expiring: BTreeSet<usize>,
     pubrec_pending_count: usize,
+    qos0_ready_count: usize,
     loaded_payload_bytes: u64,
 }
 
@@ -456,6 +463,7 @@ impl Deliveries {
             control_candidates: BTreeSet::new(),
             expiring: BTreeSet::new(),
             pubrec_pending_count: 0,
+            qos0_ready_count: 0,
             loaded_payload_bytes: 0,
         })
     }
@@ -622,7 +630,9 @@ impl Deliveries {
                     Phase::Qos0Writing(_) => {
                         d.frame.is_some_and(|(_, key)| key.generation == generation)
                     }
-                    Phase::ConsumePending(_, key) => key.generation == generation,
+                    Phase::ConsumePending(_, key) | Phase::Qos0Ready(_, key) => {
+                        key.generation == generation
+                    }
                     _ => false,
                 }
             })
@@ -719,6 +729,9 @@ impl Deliveries {
         if Self::is_pubrec_pending(d) {
             self.pubrec_pending_count += 1;
         }
+        if matches!(d.phase, Phase::Qos0Ready(_, _)) {
+            self.qos0_ready_count += 1;
+        }
     }
 
     fn unindex(&mut self, index: usize) {
@@ -763,6 +776,7 @@ impl Deliveries {
         let was_ctrl = Self::is_control_candidate(d);
         let had_expiry = d.expiry.is_some();
         let was_pubrec = Self::is_pubrec_pending(d);
+        let was_qos0_ready = matches!(d.phase, Phase::Qos0Ready(_, _));
         if let Some(sd) = self.by_session.get_mut(&target) {
             sd.all.remove(&index);
             if let Some(pi) = removed_pi {
@@ -795,6 +809,9 @@ impl Deliveries {
         }
         if was_pubrec {
             self.pubrec_pending_count = self.pubrec_pending_count.saturating_sub(1);
+        }
+        if was_qos0_ready {
+            self.qos0_ready_count = self.qos0_ready_count.saturating_sub(1);
         }
     }
 
@@ -840,6 +857,7 @@ impl Deliveries {
         let old_queued = Self::is_queued_delivery(d);
         let old_ctrl = Self::is_control_candidate(d);
         let old_pubrec = Self::is_pubrec_pending(d);
+        let old_qos0_ready = matches!(d.phase, Phase::Qos0Ready(_, _));
 
         f(&mut self.rows[index]);
 
@@ -861,6 +879,7 @@ impl Deliveries {
         let new_queued = Self::is_queued_delivery(d);
         let new_ctrl = Self::is_control_candidate(d);
         let new_pubrec = Self::is_pubrec_pending(d);
+        let new_qos0_ready = matches!(d.phase, Phase::Qos0Ready(_, _));
 
         if old_flight != new_flight {
             if let Some((op, dl)) = old_flight {
@@ -997,6 +1016,13 @@ impl Deliveries {
                 self.pubrec_pending_count = self.pubrec_pending_count.saturating_sub(1);
             }
         }
+        if old_qos0_ready != new_qos0_ready {
+            if new_qos0_ready {
+                self.qos0_ready_count += 1;
+            } else {
+                self.qos0_ready_count = self.qos0_ready_count.saturating_sub(1);
+            }
+        }
     }
 
     /// Fast path for `Change::Written`: only `local_write_completed` and
@@ -1113,7 +1139,10 @@ impl Deliveries {
         }
     }
 
-    pub(super) fn close_generation(&mut self, generation: ConnectionGeneration) {
+    pub(super) fn close_generation(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> alloc::vec::Vec<Finished> {
         if let Some(indices) = self.by_window.remove(&generation) {
             for idx in indices {
                 self.rewrite(idx, |delivery| {
@@ -1126,9 +1155,28 @@ impl Deliveries {
                 });
             }
         }
+        let mut drained = alloc::vec::Vec::new();
+        if self.qos0_ready_count > 0 {
+            let ready: alloc::vec::Vec<usize> = self
+                .rows
+                .iter()
+                .filter_map(|(idx, d)| match &d.phase {
+                    Phase::Qos0Ready(_, key) if key.generation == generation => Some(idx),
+                    _ => None,
+                })
+                .collect();
+            for idx in ready {
+                if let Phase::Qos0Ready(finished, _) = &self.rows[idx].phase {
+                    drained.push((**finished).clone());
+                }
+                self.remove(idx);
+            }
+        }
+        drained
     }
 
-    pub(super) fn retire_session(&mut self, session: SessionId) {
+    pub(super) fn retire_session(&mut self, session: SessionId) -> alloc::vec::Vec<Finished> {
+        let mut drained = alloc::vec::Vec::new();
         let indices: alloc::vec::Vec<usize> = self
             .by_session
             .get(&session)
@@ -1159,9 +1207,13 @@ impl Deliveries {
                     d.properties = None;
                 });
             } else {
+                if let Phase::Qos0Ready(finished, _) = &self.rows[index].phase {
+                    drained.push((**finished).clone());
+                }
                 self.remove(index);
             }
         }
+        drained
     }
 
     pub(super) fn evict_expired(&mut self, now: MessageTime) {
@@ -1376,6 +1428,7 @@ impl Deliveries {
                 match &d.phase {
                     Phase::ConsumePending(f, key)
                         if f.phase == CommandPhase::Submitted && key.generation == generation => {}
+                    Phase::Qos0Ready(_, key) if key.generation == generation => {}
                     Phase::Queued if d.qos == Qos::AtMostOnce && d.payload.is_some() => {
                         if best_consume.is_none_or(|(_, prev)| d.id < prev.id) {
                             best_consume = Some((idx, d));
@@ -1431,6 +1484,7 @@ mod tests {
             self.control_candidates.clear();
             self.expiring.clear();
             self.pubrec_pending_count = 0;
+            self.qos0_ready_count = 0;
             self.loaded_payload_bytes = 0;
             let live: alloc::vec::Vec<usize> = self.rows.iter().map(|(idx, _)| idx).collect();
             for index in live {

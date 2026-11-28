@@ -4379,7 +4379,9 @@ impl Owner {
             // ACKs, even if the adapter never accepted their Outbox effect.
             // Uncertain admissions are deliberately kept for reconciliation.
             self.finish_closed_acks(connection)?;
-            self.pubsub.close(connection);
+            for done in self.pubsub.close(connection) {
+                self.remember_finished(done)?;
+            }
             if let Some(session) = self.session_of(connection) {
                 self.set_session_connection(session, None)?;
             }

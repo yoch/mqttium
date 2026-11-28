@@ -468,6 +468,7 @@ pub(super) enum Change {
         slot: usize,
         finished: Finished,
         emission: Option<(EffectId, ConnectionKey)>,
+        held_for: Option<ConnectionKey>,
     },
 
     Settings {
@@ -729,7 +730,7 @@ impl State {
             + usize::from(self.retained.as_ref().is_some_and(|flight| flight.retired))
     }
 
-    pub(super) fn retire_session(&mut self, session: SessionId) {
+    pub(super) fn retire_session(&mut self, session: SessionId) -> alloc::vec::Vec<Finished> {
         if let Some(flight) = self
             .retained
             .as_mut()
@@ -737,12 +738,12 @@ impl State {
         {
             flight.retired = true;
         }
-        self.deliveries.retire_session(session);
+        self.deliveries.retire_session(session)
     }
 
-    pub(super) fn close(&mut self, generation: ConnectionGeneration) {
+    pub(super) fn close(&mut self, generation: ConnectionGeneration) -> alloc::vec::Vec<Finished> {
         self.connections.remove_generation(generation);
-        self.deliveries.close_generation(generation);
+        self.deliveries.close_generation(generation)
     }
 
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
@@ -2543,6 +2544,20 @@ impl Owner {
         if claim_target.is_none()
             && consume_target.is_none()
             && let Some((slot, d)) = next
+            && let Phase::Qos0Ready(finished, connection) = &d.phase
+        {
+            let (emission, _) =
+                self.plan_qos0_consumed(d, finished.operation, *connection, false, draft)?;
+            return Ok(changed(Change::Consumed {
+                slot,
+                finished: (**finished).clone(),
+                emission,
+                held_for: None,
+            }));
+        }
+        if claim_target.is_none()
+            && consume_target.is_none()
+            && let Some((slot, d)) = next
             && d.phase == Phase::AwaitPuback
             && d.ready_to_send(generation, room)
         {
@@ -2827,6 +2842,97 @@ impl Owner {
                 self.message_now
                     .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
             })
+    }
+
+    fn has_earlier_unsent(&self, delivery: &Delivery, generation: ConnectionGeneration) -> bool {
+        let Some(sd) = self.pubsub.deliveries.session(delivery.target) else {
+            return false;
+        };
+        if sd.all.is_empty() {
+            return false;
+        }
+        let sent = sd.sent_on(generation, self.pubsub.deliveries.slab());
+        let busy = usize::from(sd.busy);
+        let self_uncounted = !Deliveries::is_busy_delivery(delivery)
+            && Deliveries::sent_gen(delivery) != Some((delivery.target, generation));
+        if self_uncounted && sent + busy + 1 == sd.all.len() {
+            return false;
+        }
+        let inline_len = sd.inline_pending.len();
+        if sent + busy + inline_len == sd.all.len() {
+            sd.inline_pending.iter().any(|idx| {
+                let earlier = self.pubsub.deliveries.row(idx);
+                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+            })
+        } else {
+            sd.waiting_candidates(generation).iter().any(|idx| {
+                let earlier = self.pubsub.deliveries.row(idx);
+                earlier.id < delivery.id && earlier.waiting_to_send(generation, self.message_now)
+            })
+        }
+    }
+
+    fn plan_qos0_consumed(
+        &self,
+        d: &Delivery,
+        operation: OperationId,
+        connection: ConnectionKey,
+        may_hold: bool,
+        draft: &mut Draft,
+    ) -> Result<(Option<(EffectId, ConnectionKey)>, Option<ConnectionKey>), Stop> {
+        let (Some(topic), Some(payload)) = (&d.topic, &d.payload) else {
+            return Err(IMPOSSIBLE);
+        };
+        let origin = Qos0Origin::Consumed {
+            delivery: d.id,
+            operation,
+        };
+        let reason = if d.expiry.is_some() && !d.expiry_allows_send(self.message_now) {
+            Some(
+                if d.expiry().is_some_and(|expiry| {
+                    self.message_now
+                        .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+                }) {
+                    Qos0DropReason::MessageExpired
+                } else {
+                    Qos0DropReason::TemporalUncertain
+                },
+            )
+        } else if self.connection_of(d.target) != Some(connection.generation) {
+            Some(Qos0DropReason::ConnectionClosed)
+        } else if !self.qos0_fits(
+            connection,
+            topic,
+            payload,
+            d.expiry(),
+            d.properties.as_deref(),
+        ) {
+            Some(Qos0DropReason::PacketTooLarge)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            draft.emit(Effect::Qos0Dropped {
+                origin,
+                target: Some(d.target),
+                reason,
+            })?;
+            return Ok((None, None));
+        }
+        if may_hold && self.has_earlier_unsent(d, connection.generation) {
+            return Ok((None, Some(connection)));
+        }
+        let effect = draft.emit(Effect::EmitQos0 {
+            connection,
+            origin,
+            cause: d.cause,
+            retain: d.retain,
+            topic: topic.clone(),
+            payload: payload.clone(),
+            expiry: d.expiry.clone(),
+            properties: d.properties.clone(),
+        })?;
+        Ok((Some((effect, connection)), None))
     }
 
     /// Every gate that holds a delivery stands ahead of the size test, so a
@@ -3162,64 +3268,13 @@ impl Owner {
                     {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
-                    let (Some(topic), Some(payload)) = (&d.topic, &d.payload) else {
-                        return Err(IMPOSSIBLE);
-                    };
-                    let origin = Qos0Origin::Consumed {
-                        delivery: d.id,
-                        operation,
-                    };
-                    let reason = if d.expiry.is_some() && !d.expiry_allows_send(self.message_now) {
-                        Some(
-                            if d.expiry().is_some_and(|expiry| {
-                                self.message_now.is_some_and(|now| {
-                                    expiry.state(now) == Ok(ExpiryState::Expired)
-                                })
-                            }) {
-                                Qos0DropReason::MessageExpired
-                            } else {
-                                Qos0DropReason::TemporalUncertain
-                            },
-                        )
-                    } else if self.connection_of(d.target) != Some(connection.generation) {
-                        Some(Qos0DropReason::ConnectionClosed)
-                    } else if !self.qos0_fits(
-                        connection,
-                        topic,
-                        payload,
-                        d.expiry(),
-                        d.properties.as_deref(),
-                    ) {
-                        Some(Qos0DropReason::PacketTooLarge)
-                    } else {
-                        None
-                    };
-                    let emission = if let Some(reason) = reason {
-                        draft.emit(Effect::Qos0Dropped {
-                            origin,
-                            target: Some(d.target),
-                            reason,
-                        })?;
-                        None
-                    } else {
-                        Some((
-                            draft.emit(Effect::EmitQos0 {
-                                connection,
-                                origin,
-                                cause: d.cause,
-                                retain: d.retain,
-                                topic: topic.clone(),
-                                payload: payload.clone(),
-                                expiry: d.expiry.clone(),
-                                properties: d.properties.clone(),
-                            })?,
-                            connection,
-                        ))
-                    };
+                    let (emission, held_for) =
+                        self.plan_qos0_consumed(d, operation, connection, true, draft)?;
                     return Ok(Some(changed(Change::Consumed {
                         slot,
                         finished: done,
                         emission,
+                        held_for,
                     })));
                 }
                 let claim = d.claim.ok_or(IMPOSSIBLE)?;
@@ -4009,12 +4064,20 @@ impl Owner {
                 slot,
                 finished,
                 emission,
+                held_for,
             } => {
                 let (target, delivery_id) = {
                     let d = self.pubsub.deliveries.get(slot).ok_or(stale)?;
                     (d.target, d.id)
                 };
-                if emission.is_none() {
+                if let Some(connection) = held_for {
+                    self.pubsub.deliveries.mutate(slot, |d| {
+                        d.phase =
+                            Phase::Qos0Ready(alloc::boxed::Box::new(finished.clone()), connection);
+                        d.claim_result = Some(alloc::boxed::Box::new(finished));
+                        d.frame = None;
+                    });
+                } else if emission.is_none() {
                     self.remember_finished(finished)?;
                     self.pubsub.deliveries.remove(slot);
                 } else {

@@ -1109,7 +1109,9 @@ impl Owner {
     fn retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
         if let Some(&index) = self.session_by_id.get(&session) {
             if let Some(generation) = self.sessions.as_slice()[index].connection {
-                self.pubsub.close(generation);
+                for done in self.pubsub.close(generation) {
+                    self.remember_finished(done)?;
+                }
             }
             let _ = self.remove_session_at(index)?;
         }
@@ -1146,7 +1148,9 @@ impl Owner {
                 self.remember_finished(done)?;
             }
         }
-        self.pubsub.retire_session(session);
+        for done in self.pubsub.retire_session(session) {
+            self.remember_finished(done)?;
+        }
         Ok(())
     }
 }
