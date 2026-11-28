@@ -47,7 +47,7 @@ python ../tools/formal/run_tlc.py --models-dir models/session-open-batch
 | `SubmitBatchOpen` | `Owner::plan_session_open` (batchable fresh/non-destructive open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `SubmitExclusiveOpen` | `Owner::plan_session_open` (exclusive takeover / destructive clean-start / at-capacity open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `SubmitExclusiveClose` | `Owner::plan_session_end`, `Owner::plan_session_detach`, `Owner::plan_session_expire` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
-| `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `StoreBackend::apply_group` | `burst_of_distinct_session_opens_batches_into_fewer_log_commits` |
+| `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `StoreBackend::apply_group` | `burst_of_distinct_session_opens_batches_into_fewer_log_commits`, `at_capacity_fresh_open_and_detached_resume_share_one_log_group` (mixed at-capacity group) |
 | `CommitExclusive` | `writer.rs` `control_response` single exclusive lifecycle commit | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `ResolveIndeterminate` | store `resolve_and_fence` settling timed-out flight | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |

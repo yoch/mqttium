@@ -21,9 +21,13 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
       "test": "burst_of_distinct_session_opens_batches_into_fewer_log_commits"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+      "test": "at_capacity_fresh_open_and_detached_resume_share_one_log_group"
     }
   ],
-  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, and burst_of_distinct_session_opens_batches_into_fewer_log_commits.",
+  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, burst_of_distinct_session_opens_batches_into_fewer_log_commits, and at_capacity_fresh_open_and_detached_resume_share_one_log_group (real Writer::apply_group of a mixed at-capacity batch in log mode, and its reopen).",
   "configs": [
     {
       "config": "MSessionOpenBatch-safety.cfg",

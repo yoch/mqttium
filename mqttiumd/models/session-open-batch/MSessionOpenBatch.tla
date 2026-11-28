@@ -96,17 +96,22 @@ SubmitBatchOpen ==
         /\ UNCHANGED << store_sessions, owner_sessions, batch_committed,
                         mixed_capacity_batch_committed, unexpected_refusal >>
 
-\* Exclusive Open (e.g. takeover or destructive clean_start on an existing session).
+\* Exclusive Open: a takeover or destructive clean_start of an existing
+\* session, or an open by a new client that is not batch-safe (no Will, no
+\* session expiry) at the capacity boundary, which the store refuses for
+\* SessionCapacityExceeded.
 SubmitExclusiveOpen ==
     /\ next_op \in Ops
     /\ flights = {}
-    /\ \E c \in owner_sessions :
+    /\ \E c \in Clients :
+        LET creates == c \notin owner_sessions IN
+        /\ (~creates \/ Cardinality(owner_sessions) = Capacity)
         /\ flights' = {[
                 op |-> next_op,
                 client |-> c,
                 kind |-> "ExclusiveOpen",
-                creates |-> FALSE,
-                at_capacity |-> FALSE,
+                creates |-> creates,
+                at_capacity |-> creates,
                 stage |-> "Submitted"
            ]}
         /\ next_op' = next_op + 1
@@ -169,7 +174,8 @@ CommitExclusive ==
         /\ IF f.kind = "ExclusiveClose" THEN
                 /\ store_sessions' = store_sessions \ {f.client}
                 /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = "Committed"]}
-           ELSE \* ExclusiveOpen (destructive clean_start / takeover)
+           ELSE \* ExclusiveOpen (takeover / destructive clean_start commits;
+                \* a new client at capacity is refused cleanly)
                 LET ok == (f.client \in store_sessions) \/ (Cardinality(store_sessions) < Capacity) IN
                 /\ store_sessions' = IF ok THEN store_sessions \cup {f.client} ELSE store_sessions
                 /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = IF ok THEN "Committed" ELSE "Refused"]}
