@@ -730,7 +730,10 @@ impl State {
             + usize::from(self.retained.as_ref().is_some_and(|flight| flight.retired))
     }
 
-    pub(super) fn retire_session(&mut self, session: SessionId) -> alloc::vec::Vec<Finished> {
+    pub(super) fn retire_session(
+        &mut self,
+        session: SessionId,
+    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         if let Some(flight) = self
             .retained
             .as_mut()
@@ -741,7 +744,10 @@ impl State {
         self.deliveries.retire_session(session)
     }
 
-    pub(super) fn close(&mut self, generation: ConnectionGeneration) -> alloc::vec::Vec<Finished> {
+    pub(super) fn close(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         self.connections.remove_generation(generation);
         self.deliveries.close_generation(generation)
     }

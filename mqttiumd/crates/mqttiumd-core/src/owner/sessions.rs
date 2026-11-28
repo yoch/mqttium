@@ -737,6 +737,29 @@ impl Owner {
                     client_id: flight.client_id.clone(),
                     change,
                 })?;
+                let retired_session = match change {
+                    SessionChange::Closed { session, .. } => Some(session),
+                    SessionChange::Opened { retired, .. } => retired,
+                    SessionChange::Detached { .. } => None,
+                };
+                if let Some(retired_session) = retired_session
+                    && self.pubsub.deliveries.has_qos0_ready()
+                {
+                    for (delivery, target, op) in self
+                        .pubsub
+                        .deliveries
+                        .qos0_ready_for_session(retired_session, draft.closed)
+                    {
+                        draft.emit(Effect::Qos0Dropped {
+                            origin: crate::contract::pubsub::Qos0Origin::Consumed {
+                                delivery,
+                                operation: op,
+                            },
+                            target: Some(target),
+                            reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
+                        })?;
+                    }
+                }
                 let followup = self.followup_for_closed_open(flight, change, draft)?;
                 if let SessionChange::Opened {
                     session,
@@ -1109,7 +1132,7 @@ impl Owner {
     fn retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
         if let Some(&index) = self.session_by_id.get(&session) {
             if let Some(generation) = self.sessions.as_slice()[index].connection {
-                for done in self.pubsub.close(generation) {
+                for (_, _, done) in self.pubsub.close(generation) {
                     self.remember_finished(done)?;
                 }
             }
@@ -1148,7 +1171,7 @@ impl Owner {
                 self.remember_finished(done)?;
             }
         }
-        for done in self.pubsub.retire_session(session) {
+        for (_, _, done) in self.pubsub.retire_session(session) {
             self.remember_finished(done)?;
         }
         Ok(())

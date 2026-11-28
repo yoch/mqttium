@@ -276,6 +276,43 @@ impl Owner {
             .unwrap_or(0)
     }
 
+    fn finish_shard_dropped_qos0(
+        &mut self,
+        dropped: Vec<(DeliveryId, SessionId, super::Finished)>,
+    ) -> Result<(), CoreFault> {
+        for (delivery, target, done) in dropped {
+            let operation = done.operation;
+            self.remember_finished(done)?;
+            let mut draft = self.new_draft();
+            if draft
+                .emit(Effect::Qos0Dropped {
+                    origin: Qos0Origin::Consumed {
+                        delivery,
+                        operation,
+                    },
+                    target: Some(target),
+                    reason: Qos0DropReason::ConnectionClosed,
+                })
+                .is_ok()
+                && let Some(count) = NonZeroUsize::new(draft.effects.count)
+                && let Ok(key) = self.outbox.reserve(count)
+            {
+                for slot in &mut draft.effects.items[..draft.effects.count] {
+                    if let Some(effect) = slot.take()
+                        && self.outbox.publish(key, effect).is_err()
+                    {
+                        self.return_scratch_effects(draft.effects);
+                        return Err(CoreFault::ReservationOverrun);
+                    }
+                }
+                draft.effects.count = 0;
+                self.counters = draft.counters;
+            }
+            self.return_scratch_effects(draft.effects);
+        }
+        Ok(())
+    }
+
     /// Installs or rebinds `session` on a `DeliveryShard` owner with its
     /// active connection settings and marks it needing a store scan before
     /// inline eligibility can be advertised.
@@ -294,11 +331,13 @@ impl Owner {
             let old_revision = self.sessions.as_slice()[idx].revision;
             let old_conn = self.sessions.as_slice()[idx].connection;
             if old_revision != revision {
-                self.pubsub.retire_session(session);
+                let dropped = self.pubsub.retire_session(session);
+                self.finish_shard_dropped_qos0(dropped)?;
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
-                    self.pubsub.close(old_gen);
+                    let dropped = self.pubsub.close(old_gen);
+                    self.finish_shard_dropped_qos0(dropped)?;
                     if !self.is_closed(old_gen) {
                         self.remember_closed(old_gen)?;
                     }
@@ -322,7 +361,8 @@ impl Owner {
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
-                    self.pubsub.close(old_gen);
+                    let dropped = self.pubsub.close(old_gen);
+                    self.finish_shard_dropped_qos0(dropped)?;
                     if !self.is_closed(old_gen) {
                         self.remember_closed(old_gen)?;
                     }
@@ -431,7 +471,8 @@ impl Owner {
                     .mutate(index, |d| d.early_puback = false);
             }
         }
-        self.pubsub.close(connection);
+        let dropped = self.pubsub.close(connection);
+        self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session)
             && self.sessions.as_slice()[idx].connection == Some(connection)
         {
@@ -447,10 +488,12 @@ impl Owner {
     /// (in-flight store commands stay retired until their result arrives).
     pub fn shard_retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
         self.scan_fences.remove(&session);
-        self.pubsub.retire_session(session);
+        let dropped = self.pubsub.retire_session(session);
+        self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
             if let Some(conn) = self.sessions.as_slice()[idx].connection {
-                self.pubsub.close(conn);
+                let dropped = self.pubsub.close(conn);
+                self.finish_shard_dropped_qos0(dropped)?;
                 if !self.is_closed(conn) {
                     self.remember_closed(conn)?;
                 }

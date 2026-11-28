@@ -1139,10 +1139,65 @@ impl Deliveries {
         }
     }
 
+    pub(super) fn has_qos0_ready(&self) -> bool {
+        self.qos0_ready_count > 0
+    }
+
+    pub(super) fn qos0_ready_for_generation(
+        &self,
+        generation: ConnectionGeneration,
+    ) -> alloc::vec::Vec<(DeliveryId, SessionId, OperationId)> {
+        if self.qos0_ready_count == 0 {
+            return alloc::vec::Vec::new();
+        }
+        let mut items: alloc::vec::Vec<_> = self
+            .rows
+            .values()
+            .filter_map(|d| match &d.phase {
+                Phase::Qos0Ready(finished, key) if key.generation == generation => {
+                    Some((d.id, d.target, finished.operation))
+                }
+                _ => None,
+            })
+            .collect();
+        items.sort_by_key(|(id, _, _)| *id);
+        items
+    }
+
+    pub(super) fn qos0_ready_for_session(
+        &self,
+        session: SessionId,
+        skip_generation: Option<ConnectionGeneration>,
+    ) -> alloc::vec::Vec<(DeliveryId, SessionId, OperationId)> {
+        if self.qos0_ready_count == 0 {
+            return alloc::vec::Vec::new();
+        }
+        let Some(sd) = self.by_session.get(&session) else {
+            return alloc::vec::Vec::new();
+        };
+        let mut items: alloc::vec::Vec<_> = sd
+            .all
+            .iter()
+            .filter_map(|idx| {
+                let d = &self.rows[idx];
+                match &d.phase {
+                    Phase::Qos0Ready(finished, key)
+                        if skip_generation != Some(key.generation) =>
+                    {
+                        Some((d.id, d.target, finished.operation))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        items.sort_by_key(|(id, _, _)| *id);
+        items
+    }
+
     pub(super) fn close_generation(
         &mut self,
         generation: ConnectionGeneration,
-    ) -> alloc::vec::Vec<Finished> {
+    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         if let Some(indices) = self.by_window.remove(&generation) {
             for idx in indices {
                 self.rewrite(idx, |delivery| {
@@ -1157,17 +1212,19 @@ impl Deliveries {
         }
         let mut drained = alloc::vec::Vec::new();
         if self.qos0_ready_count > 0 {
-            let ready: alloc::vec::Vec<usize> = self
+            let mut ready: alloc::vec::Vec<(DeliveryId, usize)> = self
                 .rows
                 .iter()
                 .filter_map(|(idx, d)| match &d.phase {
-                    Phase::Qos0Ready(_, key) if key.generation == generation => Some(idx),
+                    Phase::Qos0Ready(_, key) if key.generation == generation => Some((d.id, idx)),
                     _ => None,
                 })
                 .collect();
-            for idx in ready {
+            ready.sort_by_key(|(id, _)| *id);
+            for (_, idx) in ready {
+                let (delivery_id, target) = (self.rows[idx].id, self.rows[idx].target);
                 if let Phase::Qos0Ready(finished, _) = &self.rows[idx].phase {
-                    drained.push((**finished).clone());
+                    drained.push((delivery_id, target, (**finished).clone()));
                 }
                 self.remove(idx);
             }
@@ -1175,7 +1232,10 @@ impl Deliveries {
         drained
     }
 
-    pub(super) fn retire_session(&mut self, session: SessionId) -> alloc::vec::Vec<Finished> {
+    pub(super) fn retire_session(
+        &mut self,
+        session: SessionId,
+    ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         let mut drained = alloc::vec::Vec::new();
         let indices: alloc::vec::Vec<usize> = self
             .by_session
@@ -1207,12 +1267,14 @@ impl Deliveries {
                     d.properties = None;
                 });
             } else {
+                let (delivery_id, target) = (self.rows[index].id, self.rows[index].target);
                 if let Phase::Qos0Ready(finished, _) = &self.rows[index].phase {
-                    drained.push((**finished).clone());
+                    drained.push((delivery_id, target, (**finished).clone()));
                 }
                 self.remove(index);
             }
         }
+        drained.sort_by_key(|(id, _, _)| *id);
         drained
     }
 

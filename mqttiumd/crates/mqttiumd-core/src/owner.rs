@@ -2246,6 +2246,38 @@ impl Owner {
                 );
             }
         };
+        if let Some(closed_conn) = draft.closed
+            && self.pubsub.deliveries.has_qos0_ready()
+        {
+            for (delivery, target, operation) in
+                self.pubsub.deliveries.qos0_ready_for_generation(closed_conn)
+            {
+                if let Err(stop) = draft.emit(Effect::Qos0Dropped {
+                    origin: crate::contract::pubsub::Qos0Origin::Consumed {
+                        delivery,
+                        operation,
+                    },
+                    target: Some(target),
+                    reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
+                }) {
+                    Self::rollback_delegated_change(&change, &mut oracle);
+                    return (
+                        match stop {
+                            Stop::Need(need) => StepResult::NeedCapacity {
+                                need,
+                                work_used: planned_work,
+                            },
+                            Stop::Exhausted(exhaustion) => StepResult::Exhausted {
+                                exhaustion,
+                                work_used: planned_work,
+                            },
+                            Stop::Fatal(fault) => StepResult::Fatal(fault),
+                        },
+                        0,
+                    );
+                }
+            }
+        }
         let cleanup = if draft.closed.is_some() {
             capacity_of(self.slots.capacity())
                 .min(32)
@@ -4396,7 +4428,7 @@ impl Owner {
             // ACKs, even if the adapter never accepted their Outbox effect.
             // Uncertain admissions are deliberately kept for reconciliation.
             self.finish_closed_acks(connection)?;
-            for done in self.pubsub.close(connection) {
+            for (_, _, done) in self.pubsub.close(connection) {
                 self.remember_finished(done)?;
             }
             if let Some(session) = self.session_of(connection) {
