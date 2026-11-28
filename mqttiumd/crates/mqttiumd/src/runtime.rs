@@ -2233,6 +2233,16 @@ impl Runtime<'_> {
                 }
             }
         }
+        if self.owner.outbox().has_session_control() {
+            for eff in self.owner.outbox().pending() {
+                if let Effect::SessionChanged { operation, .. } = eff.effect()
+                    && operation.sequence() < high_water.sequence()
+                    && !self.batch_session_changes.contains(operation)
+                {
+                    self.batch_session_changes.push(*operation);
+                }
+            }
+        }
         let mut details = match change {
             SessionChange::Opened {
                 session,
