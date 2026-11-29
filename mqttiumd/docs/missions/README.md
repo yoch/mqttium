@@ -256,3 +256,61 @@ dominating.
 The three missions were challenged by an independent reviewer on
 29 November 2026 and none is started. Each names the decision records it
 needs; they are the owner's to accept.
+
+## Sequencing revised on 29 November 2026
+
+After an external review of report
+[0051](../reports/0051-lot12-cpu-below-saturation.md) and of the plan
+above, the owner and the coordinator (under the owner's delegation) revised
+the sequencing. The decisions themselves are in report 0051, section 11.
+The missions' content is otherwise unchanged.
+
+**First items of the next lot**, decided by the coordinator after an
+independent review:
+
+1. *Duplicate PUBLISH acknowledgement order (record 0050).* The answer of a
+   duplicate PUBLISH received while the first reception of that identifier
+   is unanswered keeps the first reception's place; today it takes the
+   copy's (`[8, 7]` for 7, 8, then 7 again). A defect, fixed test first in
+   the core: the Lot 12 witness `845fc3b7` is inverted. Record 0050 needs
+   a clarifying amendment, which the owner accepts.
+2. *Keyed footer of `.mlog` v2 (record 0068).* A random 128-bit per-file
+   key in the header and a keyed MAC (tag of at least 96 bits) over the
+   frame offset and length in place of `footer_crc`; the header verified
+   before recovery may truncate; version 2 kept. Needs a revision of
+   record 0068's text (the owner's) and the implementation; the MAC
+   primitive must respect the store crate's dependency rules.
+
+**Lot 13** is not run as one block. Slices 1 and 2 first: prove the gate,
+and fix the wrong packet-budget citations. Slices 3 to 5 run in the
+background or in waves alongside Lot 15.
+
+**Lot 14.** Slices 1 and 2 now: the shard shutdown deadline (partly done
+by the Lot 12 audit fix of B11) and the indeterminate SQLite opens. Slices
+3 to 6 wait until the I/O ownership question and the status of the sharded
+mode are settled.
+
+**Lot 15.** The first delivery refuses a reload that would revoke an
+in-flight obligation or an armed Will (R1-B and R3-B, no contract change).
+The retained-message author key (R2-A, the check of the publisher's write
+right) goes into schema 16 from the start, to avoid a second schema break.
+
+**Gates on these lots.** Whether the sharded mode (`--delivery-shards K`,
+record 0066) leaves "experimental" is still open; L14 and L15 size their
+barrier matrices and models on K = 2, so this decision gates L14 slice 3
+and L15 slice 15.0. The reactor's I/O ownership is decided in principle
+(two static modes, no adaptive hand-off); the default number of I/O
+threads is still open.
+
+**Open item, no lot assigned: a schema migration path.** L15 introduces
+schema 16 while no migration from earlier schemas exists: a store of
+another version is refused at open.
+
+**Lots 16 to 18.** Their order (Will parity, MQTT 5.0 routing parity,
+WebSocket, `$SYS` and migration) is to be re-examined by the owner after
+Lot 15; WebSocket listeners are a candidate to move earlier, for adoption.
+
+**The stop rule above** is restated as two profiles (report 0051, section
+11): an efficiency profile (single-owner mode, at most 1.5x Mosquitto's CPU
+per delivery at a matched rate below saturation, with a p99 guard) and a
+peak-throughput profile (threaded mode, sustained peak).

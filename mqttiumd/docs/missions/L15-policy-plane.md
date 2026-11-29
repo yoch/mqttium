@@ -1,5 +1,8 @@
 # Lot 15: one policy plane for listeners, authentication, ACL, limits and reload — start here
 
+Sequencing revised on 29 November 2026: see
+[the missions index](README.md#sequencing-revised-on-29-november-2026).
+
 Status: design, challenged by an independent reviewer on 29 November 2026;
 not started. The design below is the designer's second version, which
 answers the challenge point by point; it supersedes the first, and the
