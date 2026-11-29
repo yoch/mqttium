@@ -2450,16 +2450,11 @@ impl Owner {
                     ),
             );
         };
-        self.recovery_cost(facts.as_slice(), *last)
-    }
-
-    /// `cost` of a recovery page (`Input::Recovery`).
-    fn recovery_cost(&self, facts: &[RecoveredFact], last: bool) -> WorkUnits {
         let routes = capacity_of(self.routes.capacity());
         let sessions = capacity_of(self.sessions.capacity());
         let slots = capacity_of(self.slots.capacity());
         let mut work: u64 = 0;
-        for fact in facts {
+        for fact in facts.as_slice() {
             let compared = match fact.rank() {
                 FactRank::Route => routes,
                 FactRank::Session => sessions,
@@ -2474,7 +2469,7 @@ impl Owner {
             };
             work = work.saturating_add(compared.saturating_add(1));
         }
-        if last {
+        if *last {
             work = work.saturating_add(routes.saturating_mul(sessions).saturating_add(1));
         }
         WorkUnits::new(work)
