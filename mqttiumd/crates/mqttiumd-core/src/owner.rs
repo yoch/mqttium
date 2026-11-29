@@ -4868,10 +4868,15 @@ impl Owner {
         let candidates: alloc::vec::Vec<usize> =
             if let Some(session_idx) = self.session_of(connection) {
                 let sid = self.sessions.as_slice()[session_idx].id;
-                self.slots_by_session
+                let mut indices: alloc::vec::Vec<usize> = self
+                    .slots_by_session
                     .get(&sid)
                     .map(|set| set.iter().collect())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // The index is unordered; slots are freed in index order
+                // (review D1), as the scan below does.
+                indices.sort_unstable();
+                indices
             } else {
                 self.slots.iter().map(|(i, _)| i).collect()
             };

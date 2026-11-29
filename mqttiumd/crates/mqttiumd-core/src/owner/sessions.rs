@@ -1152,11 +1152,15 @@ impl Owner {
         if removed_route {
             self.rebuild_route_index();
         }
-        let slot_indices: alloc::vec::Vec<usize> = self
+        let mut slot_indices: alloc::vec::Vec<usize> = self
             .slots_by_session
             .get(&session)
             .map(|set| set.iter().collect())
             .unwrap_or_default();
+        // The index is unordered; slots are freed in index order, which
+        // decides the slots later exchanges take and the order of the
+        // finished ring (review D1).
+        slot_indices.sort_unstable();
         for index in slot_indices {
             if self.slots[index].in_flight().is_some() {
                 self.slots[index].retired = true;
