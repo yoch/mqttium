@@ -1078,6 +1078,11 @@ pub(super) fn run_inner(
                         }
                     }
                 }
+                if inline {
+                    // This pass takes every input queued so far: a signal
+                    // the owner raised before it is consumed by it.
+                    let _ = crate::wake::take_owner_signal();
+                }
                 runtime.turn()?;
                 if inline {
                     // One bounded transport pass per coordinator pass: what
@@ -1086,7 +1091,11 @@ pub(super) fn run_inner(
                     // two transport passes.
                     moved |= crate::net::inline_drive(crate::net::INLINE_BUDGET);
                 }
-                let idle = runtime.progress == before && !moved;
+                // A signal the owner raised during this pass names work
+                // queued after its coordinator step.
+                let idle = runtime.progress == before
+                    && !moved
+                    && !(inline && crate::wake::take_owner_signal());
                 // The idle wait below is shorter than the interval, so the
                 // summary is at most one tick late.
                 if Instant::now() >= counters_due {
