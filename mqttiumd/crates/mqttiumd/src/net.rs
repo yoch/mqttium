@@ -2341,6 +2341,12 @@ impl Connection {
         self.core.socket_reads.load(Ordering::Relaxed)
     }
 
+    /// Packets the transport has queued for the coordinator.
+    #[cfg(test)]
+    pub(crate) fn queued_incoming(&self) -> usize {
+        self.core.to_core.lock().unwrap().incoming.len()
+    }
+
     /// Scripts the next TLS `recv` calls of this transport.
     #[cfg(test)]
     pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {

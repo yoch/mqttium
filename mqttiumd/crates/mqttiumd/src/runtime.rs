@@ -81,6 +81,13 @@ const CAPACITY_WAIT: Duration = Duration::from_secs(5);
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_EXPIRY_RETRIES: u8 = 3;
 #[cfg(test)]
+thread_local! {
+    /// Whether `Runtime::settled` of this thread judges the state instead of
+    /// keeping every confirming pass: set only by the tests of the wait
+    /// decision, which use no std-channel peer.
+    static SETTLES_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
 const TERMINAL_INPUTS: usize = Limits::BOUNDED.terminal_inputs;
 #[cfg(test)]
 const CLOSING_INPUTS: usize = Limits::BOUNDED.closing_inputs;
@@ -1340,8 +1347,11 @@ impl Runtime<'_> {
         if self.hooks.directory.is_some() {
             return false;
         }
-        !cfg!(test)
-            && self.shards.is_none()
+        #[cfg(test)]
+        if !SETTLES_IN_TESTS.with(std::cell::Cell::get) {
+            return false;
+        }
+        self.shards.is_none()
             && !self.writer.results_pending()
             && self.inputs.is_empty()
             && self.ack_inputs.is_empty()
@@ -1358,6 +1368,14 @@ impl Runtime<'_> {
             && !self.stale_frames_dirty
             && self.owner.outbox_is_empty()
             && self.retained_output.is_empty()
+    }
+
+    /// What the served loop does after a pass: `None` makes another pass at
+    /// once, `Some(timeout)` waits at most that long for a signal. A pass
+    /// that made no progress waits; so does a productive pass that took
+    /// every accepted transport and left nothing behind (`settled`).
+    fn after_pass(&self, idle: bool, accepts_drained: bool) -> Option<Duration> {
+        (idle || (accepts_drained && self.settled())).then(|| self.idle_wait())
     }
 
     /// How long an idle reactor may wait for a signal. A due core deadline

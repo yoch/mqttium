@@ -1564,6 +1564,11 @@ thread_local! {
     /// The fixed session clock a direct store of this thread boots with.
     pub(crate) static TEST_CLOCK_READING: std::cell::Cell<Option<SessionClockReading>> =
         const { std::cell::Cell::new(None) };
+    /// The fixed clock the last direct store of this thread booted with,
+    /// for a test that moves it.
+    pub(crate) static TEST_CLOCK: std::cell::RefCell<
+        Option<Arc<crate::session_time::testing::FakeClock>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 impl DirectWriter {
@@ -1584,7 +1589,11 @@ impl DirectWriter {
             Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
         #[cfg(test)]
         let clock = match TEST_CLOCK_READING.with(std::cell::Cell::get) {
-            Some(reading) => Arc::new(crate::session_time::testing::FakeClock::new(reading)),
+            Some(reading) => {
+                let fake = Arc::new(crate::session_time::testing::FakeClock::new(reading));
+                TEST_CLOCK.with(|slot| *slot.borrow_mut() = Some(fake.clone()));
+                fake
+            }
             None => clock,
         };
         let (store, boot) = bootstrap_bound(&path, clock, policy, require_existing, storage_mode)?;

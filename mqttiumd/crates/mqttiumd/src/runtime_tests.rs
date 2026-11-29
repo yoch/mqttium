@@ -9555,6 +9555,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
+#[path = "runtime_tests/settled_wait.rs"]
+mod settled_wait;
 #[path = "runtime_tests/sharded_faults.rs"]
 mod sharded_faults;
 #[path = "runtime_tests/sharded_lease.rs"]

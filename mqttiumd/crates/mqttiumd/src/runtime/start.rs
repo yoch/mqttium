@@ -1090,12 +1090,12 @@ pub(super) fn run_inner(
                     counters_due = now + COUNTERS_INTERVAL;
                 }
                 // A pass that made progress but left nothing behind needs no
-                // confirming pass (`Runtime::settled`).
-                if idle || (accepts_drained && runtime.settled()) {
+                // confirming pass (`Runtime::after_pass`).
+                if let Some(timeout) = runtime.after_pass(idle, accepts_drained) {
                     // Nothing was runnable. Every producer signals after it
                     // publishes; the timeout only bounds the wall-clock
                     // checks that have no producer.
-                    runtime.wake.wait(runtime.idle_wait());
+                    runtime.wake.wait(timeout);
                 }
             }
             Ok(())
