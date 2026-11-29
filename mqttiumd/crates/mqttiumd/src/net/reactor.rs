@@ -143,6 +143,12 @@ enum Message {
 
 struct Shared {
     queue: Mutex<Vec<Message>>,
+    /// Set under the lock by the push of a message, cleared under it by
+    /// the take: without it the reactor's take skips the lock. A stale
+    /// `false` (a push of another thread not yet seen) only defers the
+    /// message to the next take, or to `sleep`, which reads the queue under
+    /// the lock before it blocks.
+    queued: AtomicBool,
     /// Set by the reactor before it blocks and checked by a producer after
     /// it published: one of the two always sees the other.
     sleeping: AtomicBool,
@@ -159,6 +165,7 @@ impl Shared {
     fn new(waker: Waker) -> Self {
         Self {
             queue: Mutex::new(Vec::new()),
+            queued: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             waker,
             held: AtomicBool::new(false),
@@ -168,8 +175,14 @@ impl Shared {
     }
 
     fn send(&self, message: Message) {
-        if let Ok(mut queue) = self.queue.lock() {
-            queue.push(message);
+        // Set before the push and on a poisoned lock too: the next take
+        // locks and sees the message or the poison.
+        match self.queue.lock() {
+            Ok(mut queue) => {
+                self.queued.store(true, Ordering::Release);
+                queue.push(message);
+            }
+            Err(_) => self.queued.store(true, Ordering::Release),
         }
         // The debt is recorded before the hold is read, and the release
         // clears the hold before it reads the debt: one of them pays it.
@@ -211,9 +224,13 @@ impl Shared {
     /// poisoned: the reactor then leaves its loop.
     fn take(&self, out: &mut Vec<Message>) -> bool {
         out.clear();
+        if !self.queued.load(Ordering::Acquire) {
+            return true;
+        }
         match self.queue.lock() {
             Ok(mut queue) => {
                 std::mem::swap(&mut *queue, out);
+                self.queued.store(false, Ordering::Relaxed);
                 true
             }
             Err(_) => false,
