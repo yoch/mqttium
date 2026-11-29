@@ -2000,8 +2000,6 @@ fn business_response(
     }
 }
 
-/// The sessions a committed command may have given work to.
-#[inline]
 /// Whether [`push_targets_of`] can push a session for `recipe`: a delivery
 /// or inbound-exchange command names no target and needs no clone of its
 /// recipe after the store took it.
@@ -2012,6 +2010,8 @@ fn has_targets(recipe: &Recipe) -> bool {
         || recipe.replay_subscriptions().is_some()
 }
 
+/// The sessions a committed command may have given work to.
+#[inline]
 fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
     match recipe.inner_publication() {
         Recipe::ClaimedPublication(claimed) => {
