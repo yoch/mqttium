@@ -316,13 +316,16 @@ fn startup_reply<T>(
         }
     }
 }
+/// What a test does to the shards of a run (`BEFORE_SHARD_STOP`).
+#[cfg(test)]
+pub(super) type ShardStopSeam = Box<dyn FnOnce(&mut crate::delivery_shard::ShardPool)>;
+
 #[cfg(test)]
 thread_local! {
     /// What a test does to the shards of the `run_inner` of its thread
     /// once the run is cancelled, right before they are stopped.
-    pub(super) static BEFORE_SHARD_STOP: std::cell::RefCell<
-        Option<Box<dyn FnOnce(&mut crate::delivery_shard::ShardPool)>>,
-    > = const { std::cell::RefCell::new(None) };
+    pub(super) static BEFORE_SHARD_STOP: std::cell::RefCell<Option<ShardStopSeam>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
