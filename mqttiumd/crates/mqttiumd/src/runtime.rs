@@ -2647,6 +2647,8 @@ impl Runtime<'_> {
             }
         }
         let mut control_budget = crate::writer::CONTROL_QUEUE;
+        // The writer's mode is fixed for the run: read once per pass.
+        let direct_writer = self.writer.is_direct();
         // Work per pass, not a capacity: each of these inputs can leave an
         // effect in the core's box, which the dispatch after the step empties.
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
@@ -3173,7 +3175,7 @@ impl Runtime<'_> {
                     }
                 } else if !cfg!(feature = "test-hooks")
                     && !zero_effect_step
-                    && (!fast_batch_step || self.writer.is_direct())
+                    && (!fast_batch_step || direct_writer)
                     && self.owner.outbox_is_empty()
                     && !self.bindings_dirty
                     && !self.timers_dirty
@@ -3472,7 +3474,7 @@ impl Runtime<'_> {
             }
             self.dispatch()?;
             self.drain_pending_work();
-            if !self.writer.is_direct() || self.progress == progress_before_pass {
+            if !direct_writer || self.progress == progress_before_pass {
                 break;
             }
             self.writer_results()?;
