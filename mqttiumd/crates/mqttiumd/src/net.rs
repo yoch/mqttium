@@ -3866,9 +3866,13 @@ impl Task {
             }
         }
         progressed |= source.short;
+        let source_short = source.short;
         let drained = source.drained;
         drop(source);
-        if drained {
+        // Single-owner mode: a short read proves the socket held no more at
+        // that instant, and Linux edge-triggered epoll reports every later
+        // arrival again, so the proving EAGAIN read is not made.
+        if drained || (source_short && reactor::inline_configured()) {
             self.read_owed = false;
         }
         if heard_packet {
