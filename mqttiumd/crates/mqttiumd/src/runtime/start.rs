@@ -466,7 +466,7 @@ fn serve_single_owner(
                 idle
             }
         };
-        now = crate::net::inline_wait(timeout);
+        now = crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))?;
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),

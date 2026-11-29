@@ -735,6 +735,10 @@ impl Loop {
             for entry in self.slots.drain(..).flatten() {
                 retire(&self.poll, entry, "reactor_poll");
             }
+            // No index outlives the slots it named.
+            self.free.clear();
+            self.ready.clear();
+            self.waiting = 0;
             return None;
         }
         // The one clock reading after the poll serves the tick and the
@@ -955,20 +959,31 @@ pub(crate) fn inline_has_work() -> bool {
 /// operations one side sees the other: either the owner does not block, or
 /// the producer writes the eventfd, which is readable until the poll
 /// returns it.
-pub(crate) fn inline_wait(timeout: Duration) -> Instant {
+///
+/// An unrecoverable poll error ends the loop as it ends a reactor thread
+/// (SO7): its tasks are finished, the owner gives the loop up, a later
+/// registration is refused (`Shared::leave`), and the error is returned.
+pub(crate) fn inline_wait(timeout: Duration) -> io::Result<Instant> {
     OWNED.with(|owned| {
         let mut guard = owned.borrow_mut();
-        let Some(owned) = guard.as_mut() else {
-            return Instant::now();
+        let Some(state) = guard.as_mut() else {
+            return Err(io::Error::other("the single-owner loop is not installed"));
         };
-        let timeout = timeout.min(owned.lp.timeout());
-        let wake = owned.wake.clone();
-        let now = owned
+        let timeout = timeout.min(state.lp.timeout());
+        let wake = state.wake.clone();
+        let now = state
             .lp
-            .wait_with(&owned.shared, Some(timeout), &|| wake.is_pending())
-            .unwrap_or_else(Instant::now);
+            .wait_with(&state.shared, Some(timeout), &|| wake.is_pending());
         let _ = wake.take();
-        now
+        match now {
+            Some(now) => Ok(now),
+            None => {
+                if let Some(state) = guard.take() {
+                    state.shared.leave();
+                }
+                Err(io::Error::other("single-owner poll failed"))
+            }
+        }
     })
 }
 
