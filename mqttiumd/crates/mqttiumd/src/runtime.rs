@@ -1947,20 +1947,28 @@ impl Runtime<'_> {
             Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
                 if connection.generation == generation)
         });
-        if must_preserve_write_facts {
+        // The completion of a QoS 0 frame its transport already published
+        // (parked for the next single-owner pass, or published by a reactor
+        // thread at any instant) is collected under this generation before
+        // the close refuses what is left (SO2).
+        let qos0_pending = self.frames.values().any(|frame| {
+            frame.connection.generation == generation && frame.kind == FrameKind::Publish0
+        });
+        if must_preserve_write_facts || qos0_pending {
             self.collect_written(generation)?;
             self.drain_inputs()?;
             // An accepted QoS 1 frame retains its authoritative generation
             // until its stopped producer has published all network facts.
-            if self
-                .frames
-                .values()
-                .any(|frame| frame.connection.generation == generation)
-                || self.terminal_inputs.iter().any(|input| {
-                    matches!(input,
-                    Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
-                        if connection.generation == generation)
-                })
+            if must_preserve_write_facts
+                && (self
+                    .frames
+                    .values()
+                    .any(|frame| frame.connection.generation == generation)
+                    || self.terminal_inputs.iter().any(|input| {
+                        matches!(input,
+                        Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..}
+                            if connection.generation == generation)
+                    }))
             {
                 return Ok(());
             }
