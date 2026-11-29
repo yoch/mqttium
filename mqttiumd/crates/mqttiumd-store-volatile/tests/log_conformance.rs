@@ -2129,3 +2129,154 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bitwise CRC-32C, the checksum of the journal, for the forger below.
+fn crc32c_bitwise(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Limits wide enough for a payload that spans several sectors.
+fn wide_limits() -> Limits {
+    Limits {
+        payload_bytes: mqttiumd_contract::capacity::PayloadBytes::new(64 * 1024),
+        references: mqttiumd_contract::capacity::References::new(32),
+        exchange_slots: mqttiumd_contract::capacity::ExchangeSlots::new(32),
+        receipt_slots: mqttiumd_contract::capacity::ReceiptSlots::new(64),
+        ..fixture_limits()
+    }
+}
+
+/// Audit finding A9: a client payload can carry bytes that look like a
+/// footer. The last frame of the log holds such a payload, a footer that
+/// authenticates a frame starting past the start of the last frame, with
+/// everything a writer without the file's secret can compute (the keyless
+/// check of the footer, its length and its magic). A power loss then
+/// loses the first sector of that last frame: it was never answered, and
+/// recovery must cut it. A forged footer must not turn that genuine torn
+/// tail into a refusal to open.
+#[test]
+fn log_cuts_a_torn_tail_whose_payload_carries_a_forged_footer() {
+    let dir = temp_dir("forged-footer-in-payload");
+    let path = dir.join("store.sqlite");
+    let wal_path = dir.join("store.sqlite.mlog");
+    let limits = wide_limits();
+    let marker = [0x5au8; 1000];
+    let (pos, expected) = {
+        let mut world = World::with_limits(
+            &|incarnation, lim| {
+                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+            },
+            limits,
+        );
+        assert!(
+            world
+                .store
+                .apply(&world.admission(1, 1, b"anchor", &[world.b]))
+                .committed_now
+        );
+        let pos = world.store.wal_len();
+        let expected = world.store.snapshot().expect("anchor state");
+        assert!(
+            world
+                .store
+                .apply(&world.admission(2, 2, &marker, &[world.b]))
+                .committed_now
+        );
+        (pos, expected)
+    };
+    let mut wal = std::fs::read(&wal_path).unwrap();
+    let sector_end = (pos / SECTOR + 1) * SECTOR;
+    // The payload of the last frame, as the client sent it.
+    let payload_at = wal
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("the payload is in the last frame") as u64;
+    let forged_from = sector_end.max(payload_at) + 16;
+    assert!(payload_at > pos && payload_at + marker.len() as u64 > forged_from + 200);
+    // Forged footers, in the payload past the first sector, for frames that
+    // would start strictly after `pos`: one for each footer layout a forger
+    // may assume (16 bytes with a 4-byte check, 24 bytes with a 12-byte
+    // tag), the check field filled with the keyless CRC-32C.
+    for (at, footer_len) in [(forged_from, 16u64), (forged_from + 96, 24u64)] {
+        assert!(at + footer_len <= payload_at + marker.len() as u64);
+        let frame_end = at + footer_len;
+        let start = pos + 8;
+        let body_len = u32::try_from(frame_end - start - (4 + footer_len)).unwrap();
+        let mut authenticated = Vec::new();
+        authenticated.extend_from_slice(&start.to_be_bytes());
+        authenticated.extend_from_slice(&body_len.to_be_bytes());
+        authenticated.extend_from_slice(b"MLGE");
+        let check = crc32c_bitwise(&authenticated).to_be_bytes();
+        let mut footer = Vec::new();
+        footer.extend_from_slice(&[0x5a; 4]);
+        footer.extend_from_slice(&body_len.to_be_bytes());
+        for _ in 0..(footer_len - 12) / 4 {
+            footer.extend_from_slice(&check);
+        }
+        footer.extend_from_slice(b"MLGE");
+        assert_eq!(footer.len() as u64, footer_len);
+        wal[at as usize..frame_end as usize].copy_from_slice(&footer);
+    }
+    // The power loss: the first sector of the last frame reads as zeros.
+    wal[pos as usize..sector_end as usize].fill(0);
+    std::fs::write(&wal_path, &wal).unwrap();
+
+    let recovered = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+        .expect("a torn tail opens whatever its payload carries");
+    assert_eq!(recovered.snapshot().unwrap(), expected);
+    assert_eq!(recovered.wal_len(), pos, "the torn tail is cut");
+    drop(recovered);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The per-file secret of the footers lives in the header of the log. A
+/// header whose own check fails is a refusal to open, before anything is
+/// cut: a damaged secret would otherwise make every genuine footer fail
+/// and the last frame read as a torn tail. The log holds a single
+/// committed frame, the case where reading it as a torn tail would cut it.
+#[test]
+fn log_refuses_a_damaged_header_secret_and_cuts_nothing() {
+    for damaged_at in [24usize, 30, 39] {
+        let dir = temp_dir("damaged-header-secret");
+        let path = dir.join("store.sqlite");
+        let wal_path = dir.join("store.sqlite.mlog");
+        let limits = fixture_limits();
+        {
+            let mut store =
+                LogStore::open_or_create(&path, StoreIncarnation::new(3), limits, None, false)
+                    .expect("log");
+            store
+                .admin(AdminCommand::CreateSession {
+                    client_id: b"only-committed".to_vec(),
+                })
+                .expect("one committed frame");
+        }
+        let mut wal = std::fs::read(&wal_path).unwrap();
+        wal[damaged_at] ^= 0x01;
+        std::fs::write(&wal_path, &wal).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("a damaged header is refused");
+        assert!(
+            matches!(err, OpenError::Corrupt),
+            "byte {damaged_at}: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            wal,
+            "byte {damaged_at}: nothing is cut"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
