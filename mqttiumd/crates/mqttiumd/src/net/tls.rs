@@ -339,7 +339,10 @@ impl Task {
                 Ok((count, reader.short))
             }
             Err(error) if retryable(&error) => {
-                self.machine.read_owed = false;
+                // Only EAGAIN proves the socket drained (`net::read_some`).
+                if super::clears_read_debt(&error) {
+                    self.machine.read_owed = false;
+                }
                 Ok((0, false))
             }
             Err(_) => Err("tls_read_io"),

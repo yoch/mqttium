@@ -2771,6 +2771,11 @@ fn record_heard(core: &ConnCore) {
     core.heard.store(since + 1, Ordering::Relaxed);
 }
 
+/// Whether a retryable read error proves the socket drained (EAGAIN).
+fn clears_read_debt(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+}
+
 fn retryable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2879,9 +2884,9 @@ impl ScratchSource<'_> {
             None => &mut *self.scratch,
         };
         let asked = into.len();
-        let count = read_some(self.core, into, partial)?;
+        let (count, drained) = read_some(self.core, into, partial)?;
         self.short = count != 0 && count < asked;
-        self.drained |= count == 0;
+        self.drained |= drained;
         Ok(count)
     }
 }
@@ -2913,7 +2918,16 @@ impl Drop for ScratchSource<'_> {
 }
 
 /// One read of a non-blocking socket. Zero means nothing is available now.
-fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
+/// One `recv`, and whether it proved the socket drained. Only EAGAIN
+/// (`WouldBlock`) does: a `TimedOut` (a connection the kernel timed out
+/// reports it once, then end of file) returns no data but leaves the read
+/// owed, so that the next turn reads again and sees the end
+/// (`read_owed_is_cleared_by_eagain_only`).
+fn read_some(
+    core: &ConnCore,
+    into: &mut [u8],
+    partial: bool,
+) -> Result<(usize, bool), &'static str> {
     loop {
         #[cfg(test)]
         core.socket_reads.fetch_add(1, Ordering::Relaxed);
@@ -2923,10 +2937,10 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<usize, &
             }
             Ok(count) => {
                 reactor::note_bytes(count);
-                return Ok(count);
+                return Ok((count, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if retryable(&error) => return Ok(0),
+            Err(error) if retryable(&error) => return Ok((0, clears_read_debt(&error))),
             Err(_) => return Err("read_io"),
         }
     }
@@ -5519,6 +5533,20 @@ mod tests {
         }
         assert_eq!(incoming.len(), total, "the rest of the burst was not read");
         assert_eq!(rest_and_count(&mut task, &mut scratch, &connection), 0);
+    }
+
+    /// A `TimedOut` read (reported once by a connection the kernel timed
+    /// out, before its end of file) does not count as EAGAIN: the read
+    /// stays owed and the end is seen on the next turn.
+    #[test]
+    fn read_owed_is_cleared_by_eagain_only() {
+        for (kind, clears) in [
+            (io::ErrorKind::WouldBlock, true),
+            (io::ErrorKind::TimedOut, false),
+        ] {
+            assert!(retryable(&io::Error::from(kind)));
+            assert_eq!(clears_read_debt(&io::Error::from(kind)), clears, "{kind:?}");
+        }
     }
 
     /// Through a reactor: what arrives after the task rested is read on the
