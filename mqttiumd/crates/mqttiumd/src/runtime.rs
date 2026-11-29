@@ -3163,26 +3163,8 @@ impl Runtime<'_> {
                             self.pending_peers.insert(generation);
                         }
                     }
-                    if !self.sink_attach_ready.is_empty() {
-                        let mut ready = std::mem::take(&mut self.sink_attach_ready);
-                        let res = self.attach_ready_shards(&ready);
-                        ready.clear();
-                        self.sink_attach_ready = ready;
-                        res?;
-                    }
-                    if !self.sink_suback_ready.is_empty() {
-                        let mut suback = std::mem::take(&mut self.sink_suback_ready);
-                        let mut res = Ok(());
-                        for session in suback.drain(..) {
-                            if self.pending_suback_notify.remove(&session)
-                                && let Err(e) = self.notify_work(session)
-                            {
-                                res = Err(e);
-                                break;
-                            }
-                        }
-                        self.sink_suback_ready = suback;
-                        res?;
+                    if !self.sink_attach_ready.is_empty() || !self.sink_suback_ready.is_empty() {
+                        self.inline_shard_ready()?;
                     }
                     if !self.sink_work_targets.is_empty() {
                         let mut targets = std::mem::take(&mut self.sink_work_targets);
@@ -3207,33 +3189,8 @@ impl Runtime<'_> {
                     }
                     let had_close_or_change =
                         inline_changed.is_some() || !self.sink_close.is_empty();
-                    if !self.sink_close.is_empty() {
-                        let mut close = std::mem::take(&mut self.sink_close);
-                        let mut res = Ok(());
-                        for (generation, code) in close.drain(..) {
-                            if code == "outgoing_queue_full"
-                                && self.peers.get(&generation).is_some_and(|peer| {
-                                    peer.io.is_tls()
-                                        && peer.io.terminal_reason().is_some()
-                                        && peer.closing().is_none()
-                                })
-                            {
-                                continue;
-                            }
-                            if let Err(e) = self.close(generation, code) {
-                                res = Err(e);
-                                break;
-                            }
-                        }
-                        self.sink_close = close;
-                        res?;
-                    }
-                    if let Some(changed) = inline_changed {
-                        self.session_changed(changed)?;
-                    }
-                    if had_close_or_change && !self.timers.is_empty() {
-                        self.timers
-                            .retain(|token, _| self.owner.deadline_is_live(*token));
+                    if had_close_or_change {
+                        self.inline_closes_and_change(inline_changed)?;
                     }
                     if inline_accepted != 0 || had_close_or_change {
                         self.session_cardinality_dirty = true;
@@ -3336,6 +3293,74 @@ impl Runtime<'_> {
         self.emit_session_cardinality()?;
         Ok(())
     }
+    /// The shard readiness an inline dispatch left: attached connections
+    /// and SUBACKs that notify their work (cold: no shards).
+    #[cold]
+    #[inline(never)]
+    fn inline_shard_ready(&mut self) -> Result<(), Failure> {
+        if !self.sink_attach_ready.is_empty() {
+            let mut ready = std::mem::take(&mut self.sink_attach_ready);
+            let res = self.attach_ready_shards(&ready);
+            ready.clear();
+            self.sink_attach_ready = ready;
+            res?;
+        }
+        if !self.sink_suback_ready.is_empty() {
+            let mut suback = std::mem::take(&mut self.sink_suback_ready);
+            let mut res = Ok(());
+            for session in suback.drain(..) {
+                if self.pending_suback_notify.remove(&session)
+                    && let Err(e) = self.notify_work(session)
+                {
+                    res = Err(e);
+                    break;
+                }
+            }
+            self.sink_suback_ready = suback;
+            res?;
+        }
+        Ok(())
+    }
+
+    /// The closes and the session change an inline dispatch left, applied
+    /// between effects, then the timers they may end (cold).
+    #[cold]
+    #[inline(never)]
+    fn inline_closes_and_change(
+        &mut self,
+        inline_changed: Option<AppliedSessionChange>,
+    ) -> Result<(), Failure> {
+        if !self.sink_close.is_empty() {
+            let mut close = std::mem::take(&mut self.sink_close);
+            let mut res = Ok(());
+            for (generation, code) in close.drain(..) {
+                if code == "outgoing_queue_full"
+                    && self.peers.get(&generation).is_some_and(|peer| {
+                        peer.io.is_tls()
+                            && peer.io.terminal_reason().is_some()
+                            && peer.closing().is_none()
+                    })
+                {
+                    continue;
+                }
+                if let Err(e) = self.close(generation, code) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            self.sink_close = close;
+            res?;
+        }
+        if let Some(changed) = inline_changed {
+            self.session_changed(changed)?;
+        }
+        if !self.timers.is_empty() {
+            self.timers
+                .retain(|token, _| self.owner.deadline_is_live(*token));
+        }
+        Ok(())
+    }
+
     /// A PUBACK the owner ignored, journalled (cold).
     #[cold]
     #[inline(never)]
