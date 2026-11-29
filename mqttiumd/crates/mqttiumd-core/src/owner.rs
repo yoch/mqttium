@@ -2207,9 +2207,6 @@ impl Owner {
         if !self.last_inline_ready_extra.is_empty() {
             self.last_inline_ready_extra.clear();
         }
-        self.last_delegated_committed = None;
-        self.last_delegated_rejected = None;
-        self.last_delegated_qos0 = None;
         self.last_finished_delivery = None;
         let planned_work = self.cost(input);
         if let Some(missing) = planned_work.checked_sub(grant.work_limit)
@@ -2359,6 +2356,11 @@ impl Owner {
         {
             self.last_observed_puback_ignored = true;
         }
+        // The delegated batches are those of the last applied step: a
+        // refused step above leaves them to be taken.
+        self.last_delegated_committed = None;
+        self.last_delegated_rejected = None;
+        self.last_delegated_qos0 = None;
         let progress = match self.apply_draft(
             draft,
             change,
