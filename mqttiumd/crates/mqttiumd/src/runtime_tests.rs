@@ -4878,6 +4878,95 @@ fn a_lost_store_result_record_fails_the_run_and_journals_no_clean_stop() {
     );
 }
 
+/// Plays a stopped run with two real shards, the second held past its
+/// shutdown deadline when `hold`; returns the result of the whole run and
+/// the kinds its journal recorded.
+fn two_shard_stop(hold: bool) -> (Result<(), Failure>, Vec<serde_json::Value>) {
+    use crate::delivery_shard::ShardTest;
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path,
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        2,
+    )
+    .unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    if hold {
+        super::start::BEFORE_SHARD_STOP.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(
+                move |pool: &mut crate::delivery_shard::ShardPool| {
+                    pool.send_for_test(1, ShardTest::Pause(held));
+                },
+            ));
+        });
+    } else {
+        drop(held);
+    }
+    let result = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let _ = ready_address(&event_path);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            2,
+        );
+        watcher.join().unwrap();
+        result
+    });
+    super::start::BEFORE_SHARD_STOP.with(|seam| seam.borrow_mut().take());
+    let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    // The held shard ends once the whole run has been judged.
+    drop(release);
+    let journal = std::fs::read_to_string(&event_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    (run, journal)
+}
+
+/// Audit B11: a shard that misses its shutdown deadline leaves a thread
+/// behind. The writer joining afterwards does not make the stop clean: the
+/// run reports an incomplete shutdown and journals no `stopped`. When both
+/// shards join, the same stop is clean.
+#[test]
+fn a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped() {
+    let (run, journal) = two_shard_stop(true);
+    assert!(
+        run.is_err(),
+        "a run whose shard missed its deadline ended successfully"
+    );
+    assert!(
+        !journal.iter().any(|e| e["kind"] == "stopped"),
+        "a clean stopped was journalled although a shard was not joined"
+    );
+    assert!(
+        journal.iter().any(|e| e["kind"] == "shutdown_incomplete"),
+        "the shard left behind is not reported as an incomplete shutdown"
+    );
+    let (run, journal) = two_shard_stop(false);
+    assert!(run.is_ok(), "both shards joined: {:?}", run.err());
+    assert!(journal.iter().any(|e| e["kind"] == "stopped"));
+    assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
+}
+
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
     with_runtime(8, |runtime, path| {
