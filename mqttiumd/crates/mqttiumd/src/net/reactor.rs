@@ -637,8 +637,11 @@ impl Loop {
                         // reading the clock. The first advancing turn of a
                         // task is followed by a second one, which usually
                         // finds nothing: the clock is read from the second
-                        // advancing turn on.
-                        if turn + 1 == TURNS || (turn > 0 && pass.elapsed() >= BURST_TIME) {
+                        // advancing turn on in the single-owner pass; a
+                        // reactor thread reads it after every turn.
+                        if turn + 1 == TURNS
+                            || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
+                        {
                             entry.queued = true;
                             break;
                         }
