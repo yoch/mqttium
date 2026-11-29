@@ -1191,6 +1191,16 @@ pub(super) fn run_inner(
                 }),
             )
             .map_err(event_failure)?;
+        // Single-owner mode: this thread owns the poll of every connection.
+        // Installed before readiness is announced and before the acceptor
+        // starts: a run that cannot serve is never ready, and leaves no
+        // thread holding its listener (SO8).
+        let inline = crate::net::single_owner();
+        #[cfg(test)]
+        let inline = inline || INSTALL_INLINE_FAILS.with(std::cell::Cell::get);
+        if inline {
+            install_owner(&runtime.wake)?;
+        }
         events.emit("ready", readiness).map_err(event_failure)?;
         // The sharded mode has no model of its own protocol yet and known
         // open conditions (record 0066): the operator is told.
@@ -1221,13 +1231,6 @@ pub(super) fn run_inner(
             }
         }
         let acceptor = Acceptor::spawn(listener, cancel.clone(), runtime.wake.clone())?;
-        // Single-owner mode: this thread owns the poll of every connection.
-        let inline = crate::net::single_owner();
-        #[cfg(test)]
-        let inline = inline || INSTALL_INLINE_FAILS.with(std::cell::Cell::get);
-        if inline {
-            install_owner(&runtime.wake)?;
-        }
         let served = (|| {
             if inline {
                 return serve_single_owner(&mut runtime, &acceptor, address, &cancel);
