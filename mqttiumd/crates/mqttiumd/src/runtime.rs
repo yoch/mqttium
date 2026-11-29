@@ -832,6 +832,14 @@ struct Runtime<'a> {
     /// effect slot, as a full effect box does.
     #[cfg(test)]
     force_result_capacity: Option<OperationId>,
+    /// A result the direct store answered during the dispatch of the step
+    /// that is running or has just run, kept out of `inputs` while it is
+    /// that lane's front: the next selection steps it without the round
+    /// trip through the lane. It is the front of `inputs` in every respect
+    /// (room, writer replies, step budget); anything that would put an
+    /// input ahead of it or look at the lane in another way puts it back
+    /// first (`spill_held_reply`). Never used with delivery shards.
+    held_reply: Option<Input>,
     /// Test-only switch: the queued variant of the differential harness.
     #[cfg(test)]
     immediate_reply_off: bool,
@@ -901,10 +909,17 @@ struct Runtime<'a> {
     #[cfg(feature = "test-hooks")]
     copied_session_close: Option<SessionCloseObservation>,
 }
+/// `ordinary_room` with `held` writer results at the front of the lane
+/// outside it (`Runtime::held_reply`): the same answer as if they were in.
 #[inline]
-fn ordinary_room(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
+fn ordinary_room_held(
+    inputs: &VecDeque<Input>,
+    held: usize,
+    reservations: usize,
+    limit: usize,
+) -> usize {
     // Most turns use only a small fraction of the ordinary lane.
-    let upper = inputs.len() + reservations;
+    let upper = inputs.len() + held + reservations;
     if upper + 2 <= limit {
         return limit - upper;
     }
@@ -1495,6 +1510,7 @@ impl Runtime<'_> {
             self.session_cardinality_dirty = true;
             return Ok(());
         }
+        self.spill_held_reply();
         if self.maintenance_input(&input) {
             if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
                 return Err(Failure::plain("core_control_input_budget"));
@@ -1690,11 +1706,21 @@ impl Runtime<'_> {
         }
     }
     fn ordinary_room(&self) -> usize {
-        ordinary_room(
+        ordinary_room_held(
             &self.inputs,
+            usize::from(self.held_reply.is_some()),
             self.deferred_inputs.len() + self.will_connects.len() + self.ack_inputs.len(),
             self.limits.ordinary_inputs,
         )
+    }
+
+    /// Puts a held store result back at the front of the ordinary lane,
+    /// where it stands.
+    #[inline]
+    fn spill_held_reply(&mut self) {
+        if let Some(reply) = self.held_reply.take() {
+            self.inputs.push_front(reply);
+        }
     }
     fn writer_input(input: &Input) -> bool {
         matches!(
@@ -2456,6 +2482,7 @@ impl Runtime<'_> {
         Ok(())
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.spill_held_reply();
         // Clock observations support actual work; an empty or blocked ready
         // set must not manufacture owner transitions on every reactor poll.
         if !(self.inputs.is_empty()
@@ -2518,18 +2545,29 @@ impl Runtime<'_> {
                     && self.expiry_inputs.is_empty()
                     && self.message_expiry_input.is_none()
                 {
-                    let input = self.ack_inputs.pop_front().or_else(|| {
-                        let popped = self.inputs.pop_front()?;
-                        if let Input::WorkAvailable { session } = &popped {
-                            self.queued_work_sessions.remove(session);
+                    // A held result is the front of the ordinary lane, and
+                    // was kept only while nothing else would come first.
+                    let input = if let Some(reply) = self.held_reply.take() {
+                        #[cfg(test)]
+                        {
+                            self.immediate_replies += 1;
                         }
-                        Some(popped)
-                    });
+                        Some(reply)
+                    } else {
+                        self.ack_inputs.pop_front().or_else(|| {
+                            let popped = self.inputs.pop_front()?;
+                            if let Input::WorkAvailable { session } = &popped {
+                                self.queued_work_sessions.remove(session);
+                            }
+                            Some(popped)
+                        })
+                    };
                     if input.is_none() {
                         break;
                     }
                     (false, input)
                 } else {
+                    self.spill_held_reply();
                     // A wake serves the oldest packet that waits, ahead of
                     // everything else and without moving the others.
                     let retried = if self.deferred_retries > 0 {
@@ -3027,6 +3065,10 @@ impl Runtime<'_> {
                 {
                     dispatched_inline = true;
                     let shards_active = self.shards.is_some();
+                    #[cfg(test)]
+                    let hold_replies = !shards_active && !self.immediate_reply_off;
+                    #[cfg(not(test))]
+                    let hold_replies = !shards_active;
                     self.sink_close.clear();
                     self.sink_mark_pending.clear();
                     self.sink_work_targets.clear();
@@ -3075,6 +3117,7 @@ impl Runtime<'_> {
                         wake_control: false,
                         session_change: None,
                         error: None,
+                        held_reply: hold_replies.then_some(&mut self.held_reply),
                     };
                     let mut replay_sink = self.retained_output.sink(&mut sink);
                     let (outcome, accepted) = if let Some(shards) = self.shards.as_mut() {
@@ -3096,6 +3139,17 @@ impl Runtime<'_> {
                     inline_error = sink.error.take();
                     let wake_control = sink.wake_control;
                     drop(sink);
+                    // What follows a dispatch that closes, changes a session,
+                    // fails or readies a shard looks at the lane its own way.
+                    if self.held_reply.is_some()
+                        && (inline_error.is_some()
+                            || inline_changed.is_some()
+                            || !self.sink_close.is_empty()
+                            || !self.sink_attach_ready.is_empty()
+                            || !self.sink_suback_ready.is_empty())
+                    {
+                        self.spill_held_reply();
+                    }
                     if wake_control {
                         self.writer.wake_control();
                     }
@@ -3135,6 +3189,7 @@ impl Runtime<'_> {
                             self.maintenance_needed = true;
                         }
                         if let Some(collected) = collected {
+                            self.spill_held_reply();
                             self.receipt_collection_applied(collected)?;
                         }
                         if let Some((id, delivery)) = finish {
@@ -3273,9 +3328,11 @@ impl Runtime<'_> {
                     }
                 }
                 if applied && let Some(operation) = lifecycle_result {
+                    self.spill_held_reply();
                     self.lifecycle_result_applied(operation, control_refusal)?;
                 }
                 if applied && will_progress {
+                    self.spill_held_reply();
                     self.continue_will_discovery()?;
                 }
                 if applied && self.owner.last_step_may_unblock_work() {
@@ -3294,14 +3351,31 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                if applied && self.inputs.len() > inputs_before_dispatch {
+                let ordinary_now = self.inputs.len() + usize::from(self.held_reply.is_some());
+                if applied && ordinary_now > inputs_before_dispatch {
                     step_budget = step_budget
-                        .saturating_add(self.inputs.len() - inputs_before_dispatch)
+                        .saturating_add(ordinary_now - inputs_before_dispatch)
                         .min(self.limits.drain_steps);
+                }
+                // The held result is selected next only if the scheduler
+                // would select it next anyway: a step is left in the pass
+                // and every lane served before the ordinary one is empty.
+                if self.held_reply.is_some()
+                    && !(steps_taken < step_budget
+                        && self.deferred_retries == 0
+                        && self.control_inputs.is_empty()
+                        && self.closing_inputs.is_empty()
+                        && self.terminal_inputs.is_empty()
+                        && self.expiry_inputs.is_empty()
+                        && self.message_expiry_input.is_none()
+                        && self.ack_inputs.is_empty())
+                {
+                    self.spill_held_reply();
                 }
                 #[cfg(test)]
                 self.trace_state_after_selection();
             }
+            self.spill_held_reply();
             if self.timers_dirty {
                 self.timers_dirty = false;
                 self.timers
@@ -3758,6 +3832,7 @@ impl Runtime<'_> {
                 if need.resource == Resource::EffectSlots {
                     self.effects_awaited = true;
                 }
+                self.spill_held_reply();
                 self.inputs.push_front(result);
             }
             other => {
@@ -3936,6 +4011,7 @@ impl Runtime<'_> {
             mark_pending_peers: &mut self.sink_mark_pending,
             pending_work_targets: &mut self.sink_work_targets,
             direct_skip_next_deadline: false,
+            held_reply: None,
             wake_control: false,
             session_change: None,
             error: None,
@@ -4491,6 +4567,7 @@ impl Runtime<'_> {
         }
         if self.ordinary_room() != 0 {
             if self.queued_work_sessions.insert(session) {
+                self.spill_held_reply();
                 self.inputs.push_front(Input::WorkAvailable { session });
             }
         } else if self.pending_work.len() < crate::writer::SESSIONS
@@ -7051,6 +7128,10 @@ struct Sink<'a, 'b> {
     wake_control: bool,
     session_change: Option<AppliedSessionChange>,
     error: Option<Failure>,
+    /// Where a synchronous store result of the inline dispatch waits for
+    /// the next selection (`Runtime::held_reply`); `None` keeps every
+    /// result in `inputs`.
+    held_reply: Option<&'a mut Option<Input>>,
 }
 fn input_connection(input: &Input) -> Option<ConnectionGeneration> {
     match input {

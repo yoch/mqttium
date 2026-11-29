@@ -12,14 +12,30 @@ impl Sink<'_, '_> {
         self.terminal_inputs.push_back(input);
     }
 
+    /// The held result (`Runtime::held_reply`): the front of `inputs`.
+    #[inline]
+    fn held(&self) -> usize {
+        usize::from(self.held_reply.as_deref().is_some_and(Option::is_some))
+    }
+
+    fn spill_held(&mut self) {
+        if let Some(slot) = self.held_reply.as_deref_mut()
+            && let Some(reply) = slot.take()
+        {
+            self.inputs.push_front(reply);
+        }
+    }
+
     fn writer_reply_room(&mut self) -> bool {
         let pending =
             self.inflight.len() + self.work_reads.len() + usize::from(self.will_reads.is_some());
-        if self.inputs.len() + pending < WRITER_INPUTS {
+        let held = self.held();
+        if self.inputs.len() + held + pending < WRITER_INPUTS {
             return true;
         }
         let queued = *self.queued_writer_replies.get_or_insert_with(|| {
-            self.inputs
+            held + self
+                .inputs
                 .iter()
                 .filter(|input| Runtime::writer_input(input))
                 .count()
@@ -451,11 +467,19 @@ impl EffectSink for Sink<'_, '_> {
                     let reply = self
                         .writer
                         .apply_persist_direct(command, self.pending_work_targets);
-                    self.inputs.push_back(Input::StoreResult {
+                    let result = Input::StoreResult {
                         effect: id,
                         operation: operation_id,
                         reply,
-                    });
+                    };
+                    // Into an empty lane the result is its front: it waits
+                    // beside it for the next selection.
+                    match self.held_reply.as_deref_mut() {
+                        Some(slot) if slot.is_none() && self.inputs.is_empty() => {
+                            *slot = Some(result);
+                        }
+                        _ => self.inputs.push_back(result),
+                    }
                     if let Some(count) = self.queued_writer_replies.as_mut() {
                         *count += 1;
                     }
@@ -573,8 +597,9 @@ impl EffectSink for Sink<'_, '_> {
                     || self.frames.len() >= self.limits.frames
                     || (!self.shards_active
                         && kind == FrameKind::Connack
-                        && ordinary_room(
+                        && ordinary_room_held(
                             self.inputs,
+                            self.held(),
                             self.ordinary_reserved,
                             self.limits.ordinary_inputs,
                         ) == 0)
@@ -1304,14 +1329,16 @@ impl Sink<'_, '_> {
                 }
             }
             Effect::Continue { continuation } => {
-                if ordinary_room(
+                if ordinary_room_held(
                     self.inputs,
+                    self.held(),
                     self.ordinary_reserved,
                     self.limits.ordinary_inputs,
                 ) == 0
                 {
                     return refused(effect, SubmitBlock::QueueFull);
                 }
+                self.spill_held();
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
                     budget: WorkUnits::new(65536),

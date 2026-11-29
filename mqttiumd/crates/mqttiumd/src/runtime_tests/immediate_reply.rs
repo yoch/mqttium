@@ -47,8 +47,9 @@ impl Runtime<'_> {
 
     /// The ordinary lane as the scheduler sees it.
     fn logical_ordinary(&self) -> Vec<String> {
-        self.inputs
+        self.held_reply
             .iter()
+            .chain(self.inputs.iter())
             .map(|input| format!("{input:?}"))
             .collect()
     }
