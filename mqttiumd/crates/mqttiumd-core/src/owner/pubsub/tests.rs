@@ -2639,6 +2639,25 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
     {
         let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
         let op2 = cmd2.recipe.operation();
+        // Without a place for the drop, the attach changes nothing (round 5).
+        let free = core::num::NonZeroUsize::new(owner.outbox.free_slots()).unwrap();
+        let full = owner.outbox.reserve(free).unwrap();
+        assert_eq!(
+            owner.shard_attach_session(
+                TARGET,
+                Revision::new(1),
+                ConnectionGeneration::new(99),
+                8,
+                65536,
+            ),
+            Err(CoreFault::ReservationOverrun)
+        );
+        assert_eq!(
+            owner.shard_retire_session(TARGET),
+            Err(CoreFault::ReservationOverrun)
+        );
+        assert_eq!(owner.connection_of(TARGET), Some(CONNECTION));
+        owner.outbox.release(full).unwrap();
         owner
             .shard_attach_session(
                 TARGET,
