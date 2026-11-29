@@ -1694,7 +1694,11 @@ fn a_burst_beyond_the_per_pass_budget_is_served_without_a_tick() {
 #[test]
 fn keep_alive_closes_a_silent_client_among_idle_ones_after_one_and_a_half_times() {
     const IDLE: usize = 300;
-    let broker = Broker::start_with("keep-alive", &["--storage-mode", "volatile"]);
+    // The test-hooks build sizes the bounded profile, sixteen connections.
+    let broker = Broker::start_with(
+        "keep-alive",
+        &["--storage-mode", "volatile", "--max-connections", "400"],
+    );
     let idle: Vec<_> = (0..IDLE)
         .map(|n| connect(broker.address, &format!("keep-alive-idle-{n}")))
         .collect();
