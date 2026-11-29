@@ -24,6 +24,21 @@ struct Inner {
     pending: AtomicBool,
     lock: Mutex<()>,
     ready: Condvar,
+    /// Single-owner mode: interrupts the owner's `epoll_wait`.
+    alert: Alert,
+}
+
+#[derive(Default)]
+struct Alert(std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Alert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "Alert(set)"
+        } else {
+            "Alert(none)"
+        })
+    }
 }
 
 impl Wake {
@@ -42,7 +57,22 @@ impl Wake {
             let guard = self.0.lock.lock();
             self.0.ready.notify_one();
             drop(guard);
+            // After `pending` (SeqCst): see `net::reactor::inline_wait`.
+            if let Some(alert) = self.0.alert.0.get() {
+                alert();
+            }
         }
+    }
+
+    /// Ties the waiter's `epoll_wait` to this signal (single-owner mode).
+    /// Set once; a second call is ignored.
+    pub(crate) fn set_alert(&self, alert: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.0.alert.0.set(alert);
+    }
+
+    /// Whether a signal is pending (SeqCst), without consuming it.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.pending.load(Ordering::SeqCst)
     }
 
     /// Consumes a pending signal without waiting.

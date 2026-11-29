@@ -159,7 +159,7 @@ class Running:
 
 @contextmanager
 def broker(backend: str, binary: Path, directory: Path, config=(), *, data=None, reopen=False,
-           persistence="none", plugin=None, delivery_shards=0):
+           persistence="none", plugin=None, delivery_shards=0, io_threads=None):
     """Run one fresh broker; yields a `Running`.
 
     `binary` is the executable. `directory` must be new: it receives the
@@ -181,6 +181,8 @@ def broker(backend: str, binary: Path, directory: Path, config=(), *, data=None,
             port = None
             command = [str(binary), "--existing-db" if reopen else "--db", str((data or work) / "broker.sqlite"),
                        "--listen", f"{HOST}:0", "--events", str(events), "--delivery-shards", str(delivery_shards)]
+            if io_threads is not None:
+                command += ["--io-threads", str(io_threads)]
             marker = r"mqttiumd ready \S+:(\d+)"
         else:
             raise ValueError(backend)
@@ -536,7 +538,8 @@ def stored_state(backend, persistence, data):
     return {"file": database.name, "tables": sorted(tables)}
 
 
-def run_scenario(scenario, backend: str, binary: Path, directory: Path, *, delivery_shards=0, plugin=None):
+def run_scenario(scenario, backend: str, binary: Path, directory: Path, *, delivery_shards=0, plugin=None,
+                 io_threads=None):
     """Play `scenario` against a fresh broker.
 
     Returns `(transcript, running)`: the raw transcript (every packet
@@ -554,7 +557,7 @@ def run_scenario(scenario, backend: str, binary: Path, directory: Path, *, deliv
         def start():
             return stack.enter_context(broker(backend, binary, directory / f"run-{generation}", config,
                                               data=data, reopen=generation > 0, persistence=scenario.reference_persistence,
-                                              plugin=plugin, delivery_shards=delivery_shards))
+                                              plugin=plugin, delivery_shards=delivery_shards, io_threads=io_threads))
 
         running = start()
 

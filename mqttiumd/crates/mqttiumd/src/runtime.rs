@@ -2038,7 +2038,9 @@ impl Runtime<'_> {
                     .map_err(event_failure)?;
                 return Err(Failure::plain("shutdown_incomplete"));
             }
-            thread::sleep(Duration::from_millis(1));
+            // The single-owner mode drives partial writes, terminal
+            // receipts and closes meanwhile.
+            crate::net::pause(Duration::from_millis(1));
         }
     }
 

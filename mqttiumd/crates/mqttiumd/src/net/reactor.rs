@@ -216,13 +216,26 @@ impl Shared {
 
     /// The reactor blocks until an event, a wake-up or `timeout`
     /// (`ReactorSleep`, `ReactorRecheck`, `ReactorPoll`, `ReactorAwake`).
-    fn sleep(&self, poll: &mut Poll, events: &mut Events, timeout: Duration) -> io::Result<()> {
+    fn sleep(
+        &self,
+        poll: &mut Poll,
+        events: &mut Events,
+        timeout: Duration,
+        also: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
         self.sleeping.store(true, Ordering::SeqCst);
-        let pending = self.queue.lock().map_or(true, |queue| !queue.is_empty());
+        let pending = self.queue.lock().map_or(true, |queue| !queue.is_empty()) || also();
         let timeout = if pending { Duration::ZERO } else { timeout };
         let polled = poll.poll(events, Some(timeout));
         self.sleeping.store(false, Ordering::SeqCst);
         polled
+    }
+
+    /// Interrupts the owner's poll if it sleeps (single-owner mode).
+    fn alert(&self) {
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _ = self.waker.wake();
+        }
     }
 
     /// A producer will serve many lanes in one pass (`ProducerHold`).
@@ -322,6 +335,9 @@ impl Reactors {
         static SHARED: OnceLock<Result<Reactors, io::ErrorKind>> = OnceLock::new();
         SHARED
             .get_or_init(|| {
+                if inline_configured() {
+                    return Self::new_inline().map_err(|error| error.kind());
+                }
                 let threads = match CONFIGURED_THREADS.load(Ordering::Relaxed) {
                     0 => default_threads(),
                     n => n,
@@ -330,6 +346,20 @@ impl Reactors {
             })
             .as_ref()
             .map_err(|kind| io::Error::from(*kind))
+    }
+
+    /// The pool of the single-owner mode: one queue and no thread. Its
+    /// poll waits in `INLINE_POLL` for the owner (`install_inline`).
+    fn new_inline() -> io::Result<Self> {
+        let poll = Poll::new()?;
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?));
+        *INLINE_POLL
+            .lock()
+            .map_err(|_| io::Error::other("single-owner poll lock"))? = Some(poll);
+        Ok(Self {
+            threads: vec![(shared, None)],
+            next: AtomicUsize::new(0),
+        })
     }
 
     /// Creates the link of a task before the task itself exists, so that
@@ -484,44 +514,99 @@ fn apply_message(
     true
 }
 
-fn run(mut poll: Poll, shared: &Shared) {
-    let mut events = Events::with_capacity(1024);
-    let mut slots: Vec<Option<Entry>> = Vec::new();
-    let mut free: Vec<usize> = Vec::new();
-    let mut ready: VecDeque<usize> = VecDeque::new();
-    let mut messages: Vec<Message> = Vec::with_capacity(64);
-    let mut next_gen: u32 = 1;
-    // Reusable scratch read/batch buffers shared across all tasks on this
-    // reactor thread so idle connections hold zero I/O buffer RAM.
-    let mut scratch = super::ReactorScratch::new();
-    let mut waiting = 0usize;
-    let mut last_tick = Instant::now();
-    loop {
-        if !shared.take(&mut messages) {
-            return;
+/// The state of one reactor loop: what a reactor thread owns, or, in the
+/// single-owner mode (`--io-threads 0`), what the coordinator thread owns
+/// (`install_inline`). Both run the same steps: take the queued messages,
+/// run the ready tasks, wait for readiness and queue what it reported.
+struct Loop {
+    poll: Poll,
+    events: Events,
+    slots: Vec<Option<Entry>>,
+    free: Vec<usize>,
+    ready: VecDeque<usize>,
+    messages: Vec<Message>,
+    next_gen: u32,
+    // Reusable scratch read/batch buffers shared across all tasks of this
+    // loop so idle connections hold zero I/O buffer RAM.
+    scratch: super::ReactorScratch,
+    waiting: usize,
+    last_tick: Instant,
+}
+
+/// The bound of one inline pass over the ready tasks: it stops before the
+/// next task once either is spent, so that a busy peer delays neither a
+/// quiet one (it is served on the next pass, after the coordinator's own
+/// step and its timers) nor a deadline by more than one pass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    pub time: Duration,
+    pub bytes: u64,
+}
+
+impl Loop {
+    fn new(poll: Poll) -> Self {
+        Self {
+            poll,
+            events: Events::with_capacity(1024),
+            slots: Vec::new(),
+            free: Vec::new(),
+            ready: VecDeque::new(),
+            messages: Vec::with_capacity(64),
+            next_gen: 1,
+            scratch: super::ReactorScratch::new(),
+            waiting: 0,
+            last_tick: Instant::now(),
         }
+    }
+
+    /// Applies the queued messages. `false`: the loop ends.
+    fn take(&mut self, shared: &Shared) -> bool {
+        if !shared.take(&mut self.messages) {
+            return false;
+        }
+        let mut messages = std::mem::take(&mut self.messages);
         for message in messages.drain(..) {
             if !apply_message(
                 message,
-                &poll,
-                &mut slots,
-                &mut free,
-                &mut ready,
-                &mut next_gen,
+                &self.poll,
+                &mut self.slots,
+                &mut self.free,
+                &mut self.ready,
+                &mut self.next_gen,
             ) {
-                return;
+                return false;
             }
         }
-        while let Some(slot) = ready.pop_front() {
-            let Some(entry) = slots.get_mut(slot).and_then(Option::as_mut) else {
+        self.messages = messages;
+        true
+    }
+
+    /// Runs the ready tasks, each up to `TURNS` turns; with a budget, stops
+    /// before the next task once it is spent and leaves it first in line.
+    /// Returns whether a task ran.
+    fn run_ready(&mut self, budget: Option<Budget>) -> bool {
+        let start = budget.map(|_| (Instant::now(), moved_bytes()));
+        let mut ran = false;
+        while let Some(slot) = self.ready.pop_front() {
+            if ran
+                && let (Some(budget), Some((at, bytes))) = (budget, start)
+                && (at.elapsed() >= budget.time
+                    || moved_bytes().wrapping_sub(bytes) >= budget.bytes)
+            {
+                self.ready.push_front(slot);
+                break;
+            }
+            let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
             };
+            ran = true;
             entry.queued = false;
             let was_waiting = entry.waiting;
             let mut ended = None;
+            let scratch = &mut self.scratch;
             for turn in 0..TURNS {
                 // A panic ends one connection, not every task of the thread.
-                let outcome = catch_unwind(AssertUnwindSafe(|| entry.task.turn(&mut scratch)))
+                let outcome = catch_unwind(AssertUnwindSafe(|| entry.task.turn(scratch)))
                     .unwrap_or(Err("task_panicked"));
                 match outcome {
                     Ok(done) => {
@@ -541,48 +626,56 @@ fn run(mut poll: Poll, shared: &Shared) {
             }
             if let Some(code) = ended {
                 if was_waiting {
-                    waiting -= 1;
+                    self.waiting -= 1;
                 }
-                if let Some(entry) = slots[slot].take() {
-                    retire(&poll, entry, code);
+                if let Some(entry) = self.slots[slot].take() {
+                    retire(&self.poll, entry, code);
                 }
-                free.push(slot);
+                self.free.push(slot);
                 continue;
             }
             match (was_waiting, entry.waiting) {
-                (false, true) => waiting += 1,
-                (true, false) => waiting -= 1,
+                (false, true) => self.waiting += 1,
+                (true, false) => self.waiting -= 1,
                 _ => {}
             }
             if entry.queued {
-                ready.push_back(slot);
+                self.ready.push_back(slot);
                 // Messages and readiness of other tasks are taken between
                 // the bounded bursts of a busy one.
                 break;
             }
         }
-        if ready.is_empty() {
-            ready.clear();
-        }
-        let timeout = if !ready.is_empty() {
+        ran
+    }
+
+    /// How long the loop may wait for readiness.
+    fn timeout(&self) -> Duration {
+        if !self.ready.is_empty() {
             Duration::ZERO
-        } else if waiting != 0 {
-            TICK.saturating_sub(last_tick.elapsed())
+        } else if self.waiting != 0 {
+            TICK.saturating_sub(self.last_tick.elapsed())
         } else {
             REST
-        };
-        let polled = shared.sleep(&mut poll, &mut events, timeout);
+        }
+    }
+
+    /// Waits at most `timeout` (no wait when a message is queued or `also`
+    /// holds), then queues the tasks the poll reported and, every `TICK`,
+    /// those holding a time-bound state. `false`: the loop ends.
+    fn wait(&mut self, shared: &Shared, timeout: Duration, also: &dyn Fn() -> bool) -> bool {
+        let polled = shared.sleep(&mut self.poll, &mut self.events, timeout, also);
         if let Err(error) = polled
             && error.kind() != io::ErrorKind::Interrupted
         {
-            for entry in slots.drain(..).flatten() {
-                retire(&poll, entry, "reactor_poll");
+            for entry in self.slots.drain(..).flatten() {
+                retire(&self.poll, entry, "reactor_poll");
             }
-            return;
+            return false;
         }
-        for event in &events {
+        for event in &self.events {
             let slot = event.token().0;
-            if let Some(Some(entry)) = slots.get_mut(slot) {
+            if let Some(Some(entry)) = self.slots.get_mut(slot) {
                 if event.is_readable()
                     || event.is_read_closed()
                     || event.is_error()
@@ -592,26 +685,174 @@ fn run(mut poll: Poll, shared: &Shared) {
                 }
                 if !entry.queued {
                     entry.queued = true;
-                    ready.push_back(slot);
+                    self.ready.push_back(slot);
                 }
             }
         }
-        if waiting != 0 && last_tick.elapsed() >= TICK {
-            last_tick = Instant::now();
-            for (slot, entry) in slots.iter_mut().enumerate() {
+        if self.waiting != 0 && self.last_tick.elapsed() >= TICK {
+            self.last_tick = Instant::now();
+            for (slot, entry) in self.slots.iter_mut().enumerate() {
                 if let Some(entry) = entry
                     && entry.waiting
                     && !entry.queued
                 {
                     entry.queued = true;
-                    ready.push_back(slot);
+                    self.ready.push_back(slot);
                 }
             }
-        } else if waiting == 0 {
-            last_tick = Instant::now();
+        } else if self.waiting == 0 {
+            self.last_tick = Instant::now();
+        }
+        true
+    }
+}
+
+fn run(poll: Poll, shared: &Shared) {
+    let mut lp = Loop::new(poll);
+    loop {
+        if !lp.take(shared) {
+            return;
+        }
+        lp.run_ready(None);
+        let timeout = lp.timeout();
+        if !lp.wait(shared, timeout, &|| false) {
+            return;
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Single-owner mode (`--io-threads 0`, opt-in prototype): no reactor thread.
+// The pool has one `Shared` and no thread; the coordinator thread owns its
+// `Loop` (`install_inline`) and steps it between its own passes
+// (`inline_drive`), and its idle wait is the loop's `epoll_wait`
+// (`inline_wait`). A task notified by the coordinator itself is queued under
+// an uncontended lock and costs no wake-up: `sleeping` is false while the
+// coordinator runs.
+
+static INLINE: AtomicBool = AtomicBool::new(false);
+static INLINE_POLL: Mutex<Option<Poll>> = Mutex::new(None);
+
+/// Selects the single-owner mode before the pool initializes.
+pub fn configure_inline() {
+    INLINE.store(true, Ordering::SeqCst);
+}
+
+/// Whether the single-owner mode was selected.
+#[must_use]
+pub fn inline_configured() -> bool {
+    INLINE.load(Ordering::SeqCst)
+}
+
+struct Owned {
+    lp: Loop,
+    shared: Arc<Shared>,
+    wake: Wake,
+}
+
+thread_local! {
+    static OWNED: std::cell::RefCell<Option<Owned>> = const { std::cell::RefCell::new(None) };
+    static MOVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the socket bytes this thread moved (the inline pass budget).
+#[inline]
+pub(crate) fn note_bytes(count: usize) {
+    MOVED.with(|moved| moved.set(moved.get().wrapping_add(count as u64)));
+}
+
+fn moved_bytes() -> u64 {
+    MOVED.with(std::cell::Cell::get)
+}
+
+/// Makes the calling thread the owner of the single-owner loop and ties
+/// `wake` to it: a signal raised while the owner sleeps in `epoll_wait`
+/// interrupts it through the loop's waker (`Shared::alert`).
+pub(crate) fn install_inline(wake: &Wake) -> io::Result<()> {
+    let pool = Reactors::shared()?;
+    let shared = pool.threads[0].0.clone();
+    let poll = INLINE_POLL
+        .lock()
+        .map_err(|_| io::Error::other("single-owner poll lock"))?
+        .take()
+        .ok_or_else(|| io::Error::other("the single-owner loop is not available"))?;
+    let alert = shared.clone();
+    wake.set_alert(Arc::new(move || alert.alert()));
+    OWNED.with(|owned| {
+        *owned.borrow_mut() = Some(Owned {
+            lp: Loop::new(poll),
+            shared,
+            wake: wake.clone(),
+        });
+    });
+    Ok(())
+}
+
+/// Whether this thread owns the single-owner loop.
+pub(crate) fn inline_installed() -> bool {
+    OWNED.with(|owned| owned.borrow().is_some())
+}
+
+/// One bounded pass of the owner's loop: messages, ready tasks within
+/// `budget`, then readiness harvested without blocking. Whether a task ran.
+pub(crate) fn inline_drive(budget: Budget) -> bool {
+    OWNED.with(|owned| {
+        let mut guard = owned.borrow_mut();
+        let Some(owned) = guard.as_mut() else {
+            return false;
+        };
+        if !owned.lp.take(&owned.shared) {
+            return false;
+        }
+        let ran = owned.lp.run_ready(Some(budget));
+        let _ = owned.lp.wait(&owned.shared, Duration::ZERO, &|| false);
+        ran
+    })
+}
+
+/// The owner's idle wait: `epoll_wait` for at most `timeout` (and the
+/// loop's own tick), returning at once when a task is ready, a message is
+/// queued or its `Wake` is signalled. The signal is consumed.
+///
+/// No signal is lost across the final check and the poll: the owner sets
+/// `sleeping` (SeqCst) and then reads the `Wake`'s pending flag (SeqCst); a
+/// producer sets pending (SeqCst) and then reads `sleeping` (SeqCst) and, if
+/// set, writes the waker. In the single total order of these four
+/// operations one side sees the other: either the owner does not block, or
+/// the producer writes the eventfd, which is readable until the poll
+/// returns it.
+pub(crate) fn inline_wait(timeout: Duration) {
+    OWNED.with(|owned| {
+        let mut guard = owned.borrow_mut();
+        let Some(owned) = guard.as_mut() else {
+            return;
+        };
+        if !owned.lp.take(&owned.shared) {
+            return;
+        }
+        let timeout = timeout.min(owned.lp.timeout());
+        let wake = owned.wake.clone();
+        let _ = owned.lp.wait(&owned.shared, timeout, &|| wake.is_pending());
+        let _ = wake.take();
+    });
+}
+
+/// A pause of the coordinator while it waits for its transports (takeover,
+/// shutdown): in the single-owner mode it drives them meanwhile.
+pub(crate) fn pause(duration: Duration) {
+    if inline_installed() {
+        let _ = inline_drive(INLINE_BUDGET);
+        inline_wait(duration);
+    } else {
+        thread::sleep(duration);
+    }
+}
+
+/// The bound of one inline pass (`Budget`).
+pub(crate) const INLINE_BUDGET: Budget = Budget {
+    time: Duration::from_micros(500),
+    bytes: 256 * 1024,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1023,6 +1264,66 @@ mod tests {
         assert!(
             started[0].dead.load(Ordering::SeqCst),
             "the first worker still runs after the pool failed to start"
+        );
+    }
+
+    /// Single-owner mode: a signal of the owner's `Wake` raised at any
+    /// instant around the owner's final check and its `epoll_wait` is never
+    /// lost. The owner waits with a long timeout; a producer signals once
+    /// per round after a random short delay. A lost signal would cost the
+    /// whole timeout.
+    #[test]
+    fn an_owner_never_sleeps_through_a_signal_raised_around_its_final_check() {
+        let mut poll = Poll::new().unwrap();
+        let mut events = Events::with_capacity(8);
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let wake = Wake::new();
+        let alert = shared.clone();
+        wake.set_alert(Arc::new(move || alert.alert()));
+        let rounds = 2000;
+        let (go, gone) = mpsc::channel::<u64>();
+        let producer = {
+            let wake = wake.clone();
+            thread::spawn(move || {
+                for delay in gone {
+                    // 0..~60 µs: around the owner's check and poll entry.
+                    let until = Instant::now() + Duration::from_nanos(delay);
+                    while Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    wake.wake();
+                }
+            })
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut worst = Duration::ZERO;
+        for _ in 0..rounds {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            go.send(seed % 60_000).unwrap();
+            let start = Instant::now();
+            loop {
+                shared
+                    .sleep(&mut poll, &mut events, Duration::from_secs(2), &|| {
+                        wake.is_pending()
+                    })
+                    .unwrap();
+                if wake.take() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "a signal was lost"
+                );
+            }
+            worst = worst.max(start.elapsed());
+        }
+        drop(go);
+        producer.join().unwrap();
+        assert!(
+            worst < Duration::from_millis(500),
+            "worst wake latency {worst:?}"
         );
     }
 }

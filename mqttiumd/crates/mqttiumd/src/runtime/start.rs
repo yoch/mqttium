@@ -1034,6 +1034,12 @@ pub(super) fn run_inner(
             }
         }
         let acceptor = Acceptor::spawn(listener, cancel.clone(), runtime.wake.clone())?;
+        // Single-owner mode: this thread owns the poll of every connection.
+        let inline = crate::net::single_owner();
+        if inline {
+            crate::net::install_inline(&runtime.wake)
+                .map_err(|_| Failure::plain("single_owner_unavailable"))?;
+        }
         let served = (|| {
             let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
             while !cancel.load(Ordering::Relaxed) {
@@ -1044,6 +1050,13 @@ pub(super) fn run_inner(
                     }
                 });
                 let before = runtime.progress;
+                let mut moved = false;
+                if inline {
+                    // Consumed before the pass: a signal raised from here on
+                    // keeps the owner from sleeping (`inline_wait`).
+                    let _ = runtime.wake.take();
+                    moved |= crate::net::inline_drive(crate::net::INLINE_BUDGET);
+                }
                 for _ in 0..32 {
                     if !runtime.admits_handshake() {
                         break;
@@ -1067,7 +1080,11 @@ pub(super) fn run_inner(
                     }
                 }
                 runtime.turn()?;
-                let idle = runtime.progress == before;
+                if inline {
+                    // What this pass queued leaves in the same wake-up.
+                    moved |= crate::net::inline_drive(crate::net::INLINE_BUDGET);
+                }
+                let idle = runtime.progress == before && !moved;
                 // The idle wait below is shorter than the interval, so the
                 // summary is at most one tick late.
                 if Instant::now() >= counters_due {
@@ -1078,7 +1095,11 @@ pub(super) fn run_inner(
                     // Nothing was runnable. Every producer signals after it
                     // publishes; the timeout only bounds the wall-clock
                     // checks that have no producer.
-                    runtime.wake.wait(runtime.idle_wait());
+                    if inline {
+                        crate::net::inline_wait(runtime.idle_wait());
+                    } else {
+                        runtime.wake.wait(runtime.idle_wait());
+                    }
                 }
             }
             Ok(())
@@ -1100,7 +1121,8 @@ pub(super) fn run_inner(
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while runtime.retiring.iter().any(|p| !p.is_finished()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(2));
+        // The single-owner mode drives the closing transports meanwhile.
+        crate::net::pause(Duration::from_millis(2));
     }
     let mut socket_result = Ok(());
     for mut p in runtime.retiring {

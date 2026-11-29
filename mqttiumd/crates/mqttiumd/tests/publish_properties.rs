@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn spawn_broker(db: &Path, events: &Path, extra_args: &[&str]) -> (Child, SocketAddr) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+    let mut cmd = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
     cmd.args([
         "--db",
         db.to_str().unwrap(),
@@ -570,4 +570,15 @@ fn invalid_response_topic_and_content_type_are_rejected_over_tcp() {
 
     stop_broker(child);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
 }
