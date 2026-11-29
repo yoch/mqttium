@@ -294,7 +294,11 @@ fn threaded_serves_a_quiet_peer_and_its_timers_beside_a_large_payload_flood() {
 /// A burst of connects: 200 clients connect at once; each gets its CONNACK
 /// and a PINGRESP within the bounds.
 fn connect_burst(extra: &[&str], name: &str) {
-    let broker = start(name, extra);
+    // The instrumented build bounds connections to 16 by default: the
+    // burst sizes its own limit.
+    let mut args = extra.to_vec();
+    args.extend(["--max-connections", "256"]);
+    let broker = start(name, &args);
     let addr = broker.addr;
     let start = Instant::now();
     let clients: Vec<_> = (0..200)
