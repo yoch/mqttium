@@ -107,18 +107,23 @@ pub enum FrameBytes {
 }
 
 impl FrameBytes {
+    /// Lengthens the content to `len` with zeros, in the room reserved by
+    /// [`Self::try_with_capacity`]; a shorter or equal `len` changes nothing.
     #[inline]
-    pub fn try_zeroed(len: usize) -> Result<Self, std::collections::TryReserveError> {
-        if len <= INLINE_FRAME_CAP {
-            Ok(Self::Inline {
-                buf: [0u8; INLINE_FRAME_CAP],
-                len: len as u8,
-            })
-        } else {
-            let mut vec = Vec::new();
-            vec.try_reserve_exact(len)?;
-            vec.resize(len, 0);
-            Ok(Self::Heap(vec))
+    pub fn zero_to(&mut self, len: usize) {
+        match self {
+            Self::Inline { buf, len: cur } => {
+                let cur_len = usize::from(*cur);
+                if len > cur_len {
+                    buf[cur_len..len].fill(0);
+                    *cur = len as u8;
+                }
+            }
+            Self::Heap(vec) => {
+                if len > vec.len() {
+                    vec.resize(len, 0);
+                }
+            }
         }
     }
 
@@ -2838,6 +2843,21 @@ fn is_shard_ack(item: &Incoming) -> bool {
 /// end of the stream is an error named by the source.
 trait Source {
     fn pull(&mut self, into: &mut [u8], partial: bool) -> Result<usize, &'static str>;
+
+    /// Pulls bytes of a packet body that has `filled` of its `total` bytes,
+    /// reserved at `total`. `body.len()` is `filled` while no byte past it
+    /// has been zeroed, or `total`. This default zeroes the rest once and
+    /// reads into it.
+    fn pull_body(
+        &mut self,
+        body: &mut FrameBytes,
+        filled: usize,
+        total: usize,
+        partial: bool,
+    ) -> Result<usize, &'static str> {
+        body.zero_to(total);
+        self.pull(&mut body[filled..total], partial)
+    }
 }
 
 /// Unread partial-packet tail bytes stashed between reactor turns.
@@ -2997,13 +3017,63 @@ impl Source for ScratchSource<'_> {
         self.scratch_start += count;
         Ok(count)
     }
+
+    /// Bytes already in the leftover or the scratch buffer are appended to
+    /// the body: only a read straight into the packet needs it zeroed.
+    fn pull_body(
+        &mut self,
+        body: &mut FrameBytes,
+        filled: usize,
+        total: usize,
+        partial: bool,
+    ) -> Result<usize, &'static str> {
+        if body.len() == filled {
+            let want = total - filled;
+            let count = self.append_buffered(body, want);
+            if count > 0 {
+                return Ok(count);
+            }
+            // `pull` would read into the scratch buffer, not into the body.
+            if want < self.scratch.len() {
+                if self.refill_scratch(partial)? == 0 {
+                    return Ok(0);
+                }
+                return Ok(self.append_buffered(body, want));
+            }
+        }
+        body.zero_to(total);
+        self.pull(&mut body[filled..total], partial)
+    }
+}
+
+impl ScratchSource<'_> {
+    /// Appends up to `want` bytes of the leftover, or else of the scratch
+    /// buffer, to `body`; zero when neither holds any.
+    fn append_buffered(&mut self, body: &mut FrameBytes, want: usize) -> usize {
+        if let Some(left) = self.leftover.as_mut()
+            && left.start < left.bytes.len()
+        {
+            let count = want.min(left.bytes.len() - left.start);
+            body.extend_from_slice(&left.bytes[left.start..left.start + count]);
+            left.start += count;
+            if left.start == left.bytes.len() {
+                *self.leftover = None;
+            }
+            return count;
+        }
+        let count = want.min(self.scratch_end - self.scratch_start);
+        body.extend_from_slice(&self.scratch[self.scratch_start..self.scratch_start + count]);
+        self.scratch_start += count;
+        count
+    }
 }
 
 struct PartialParse {
     prefix: [u8; 5],
     prefix_len: u8,
     header: Option<codec::Header>,
-    body: FrameBytes,
+    /// Reserved at the body's length once the header is read.
+    body: Option<FrameBytes>,
     offset: usize,
     since: Option<Instant>,
 }
@@ -3170,7 +3240,7 @@ impl Parser {
                         prefix,
                         prefix_len: 1,
                         header,
-                        body: FrameBytes::empty(),
+                        body: None,
                         offset: 0,
                         since: None,
                     }));
@@ -3209,12 +3279,15 @@ impl Parser {
             }
         }
         let header = state.header.expect("header checked");
-        if state.body.len() != header.remaining {
-            state.body =
-                FrameBytes::try_zeroed(header.remaining).map_err(|_| "allocation_failed")?;
-        }
-        while state.offset < state.body.len() {
-            let count = source.pull(&mut state.body[state.offset..], true)?;
+        let body = match &mut state.body {
+            Some(body) => body,
+            None => state.body.insert(
+                FrameBytes::try_with_capacity(header.remaining)
+                    .map_err(|_| "allocation_failed")?,
+            ),
+        };
+        while state.offset < header.remaining {
+            let count = source.pull_body(body, state.offset, header.remaining, true)?;
             if count == 0 {
                 state.since.get_or_insert_with(Instant::now);
                 return Ok(None);
@@ -3232,7 +3305,7 @@ impl Parser {
         let observed = self.observe(clock, cached_fixed);
         Ok(Some(Incoming::Packet {
             first: header.first,
-            body: finished.body,
+            body: finished.body.unwrap_or_default(),
             observed,
         }))
     }
@@ -5720,6 +5793,45 @@ mod tests {
         }
         assert!(start.elapsed() < Duration::from_millis(2800));
         finish(&mut connection);
+    }
+
+    /// A body that arrives in pieces is read whole, whether its bytes come
+    /// through the scratch buffer or straight into the packet.
+    #[test]
+    fn a_body_in_pieces_is_assembled_exactly() {
+        for length in [60usize, 3 * 65_536 + 17] {
+            let (mut connection, mut peer) = pair();
+            let body: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            let mut header = vec![0x30];
+            let mut rest = length;
+            loop {
+                let byte = (rest % 128) as u8;
+                rest /= 128;
+                header.push(if rest > 0 { byte | 0x80 } else { byte });
+                if rest == 0 {
+                    break;
+                }
+            }
+            header.extend_from_slice(&body[..7]);
+            peer.write_all(&header).unwrap();
+            for piece in body[7..].chunks(length / 3 + 1) {
+                thread::sleep(Duration::from_millis(30));
+                peer.write_all(piece).unwrap();
+            }
+            match connection
+                .incoming
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+            {
+                Incoming::Packet { first, body: got, .. } => {
+                    assert_eq!(first, 0x30);
+                    assert!(got == body[..], "body of {length} bytes differs");
+                }
+                other => panic!("no packet: {other:?}"),
+            }
+            connection.close();
+            finish(&mut connection);
+        }
     }
 
     /// Defect D7: draining a saturated outgoing socket must wake the routed
