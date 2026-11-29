@@ -59,7 +59,7 @@ use crate::leases::{LeaseRefused, LeaseTable};
 use crate::contract::message_expiry::{
     ExpiryState, MessageExpiry, MessageExpiryBlock, MessageTime,
 };
-use crate::slab::{BoundedSlab, SmallIndexSet};
+use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
 mod connections;
 mod deliveries;
@@ -1188,7 +1188,7 @@ pub struct Owner {
     slot_by_op: ScopedSeqMap<OperationId, usize>,
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
-    slots_by_session: FlatMap<SessionId, SmallIndexSet>,
+    slots_by_session: FlatMap<SessionId, UnorderedIndexSet>,
     held_answers: usize,
     /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
     unanswered_slots: usize,
@@ -1839,7 +1839,7 @@ impl Owner {
         if self
             .slots_by_session
             .get(&removed.id)
-            .is_some_and(SmallIndexSet::is_empty)
+            .is_some_and(UnorderedIndexSet::is_empty)
         {
             self.slots_by_session.remove(&removed.id);
         }

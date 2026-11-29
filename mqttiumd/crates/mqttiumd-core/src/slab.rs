@@ -247,6 +247,87 @@ impl SmallIndexSet {
     }
 }
 
+/// A [`SmallIndexSet`] whose iteration order is unspecified, for indexes
+/// whose every reader is indifferent to order. An inline entry is pushed
+/// and swap-removed instead of kept sorted with `copy_within`; above eight
+/// entries the set spills to the same sorted `Vec` as [`SmallIndexSet`].
+#[derive(Clone, Default, Debug)]
+pub(crate) struct UnorderedIndexSet(SmallIndexSet);
+
+impl UnorderedIndexSet {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn insert(&mut self, value: usize) -> bool {
+        if let SmallIndexSet::Inline { len, items } = &mut self.0
+            && let Ok(val32) = u32::try_from(value)
+        {
+            let n = usize::from(*len);
+            if items[..n].contains(&val32) {
+                return false;
+            }
+            if n < SMALL_SET_INLINE {
+                items[n] = val32;
+                *len += 1;
+                return true;
+            }
+            let mut v = Vec::with_capacity(SMALL_SET_INLINE * 2);
+            v.extend(items[..n].iter().map(|&x| x as usize));
+            v.sort_unstable();
+            self.0 = SmallIndexSet::Large(v);
+        }
+        self.0.insert(value)
+    }
+
+    pub(crate) fn remove(&mut self, value: &usize) -> bool {
+        match &mut self.0 {
+            SmallIndexSet::Inline { len, items } => {
+                let Ok(val32) = u32::try_from(*value) else {
+                    return false;
+                };
+                let n = usize::from(*len);
+                let Some(pos) = items[..n].iter().position(|&x| x == val32) else {
+                    return false;
+                };
+                items[pos] = items[n - 1];
+                *len -= 1;
+                true
+            }
+            SmallIndexSet::Large(_) => self.0.remove(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> SmallIndexIter<'_> {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a UnorderedIndexSet {
+    type Item = usize;
+    type IntoIter = SmallIndexIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl IntoIterator for UnorderedIndexSet {
+    type Item = usize;
+    type IntoIter = SmallIndexIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 pub(crate) enum SmallIndexIter<'a> {
     Inline { items: &'a [u32], pos: usize },
     Large(core::slice::Iter<'a, usize>),
@@ -363,6 +444,33 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_unordered_set_is_a_set_inline_and_spilled() {
+        let mut set = UnorderedIndexSet::default();
+        let mut model = alloc::collections::BTreeSet::new();
+        let mut seed = 0x9e37_79b9_u32;
+        for step in 0..4000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            // Mostly few values, so the set crosses eight entries both ways.
+            let value = (seed % if step < 3000 { 12 } else { 40 }) as usize;
+            if seed & 0x100 == 0 {
+                assert_eq!(set.insert(value), model.insert(value), "step {step}");
+            } else {
+                assert_eq!(set.remove(&value), model.remove(&value), "step {step}");
+            }
+            let mut seen: Vec<usize> = set.iter().collect();
+            seen.sort_unstable();
+            assert_eq!(seen, model.iter().copied().collect::<Vec<_>>(), "step {step}");
+            assert_eq!(set.len(), model.len());
+            assert_eq!(set.is_empty(), model.is_empty());
+        }
+        let mut owned: Vec<usize> = set.into_iter().collect();
+        owned.sort_unstable();
+        assert_eq!(owned, model.into_iter().collect::<Vec<_>>());
+    }
+
     use super::*;
     use alloc::rc::Rc;
 

@@ -223,13 +223,13 @@ impl Delivery {
 /// session removal.
 #[derive(Default, Debug)]
 pub(super) struct SessionDeliveries {
-    pub(super) all: SmallIndexSet,
-    pub(super) inline_pending: SmallIndexSet,
+    pub(super) all: UnorderedIndexSet,
+    pub(super) inline_pending: UnorderedIndexSet,
     /// Non-retired, non-busy deliveries that are not yet transmitted
     /// (`!(phase == AwaitPuback && frame.is_some())`). When all sent frames
     /// belong to the current generation, every delivery satisfying
     /// `waiting_to_send` lives in this small set.
-    pub(super) unsent: SmallIndexSet,
+    pub(super) unsent: UnorderedIndexSet,
     pub(super) busy: u16,
     pub(super) queued: u16,
     sent_gen: Option<ConnectionGeneration>,
@@ -240,7 +240,10 @@ pub(super) struct SessionDeliveries {
 }
 
 impl SessionDeliveries {
-    pub(super) fn waiting_candidates(&self, generation: ConnectionGeneration) -> &SmallIndexSet {
+    pub(super) fn waiting_candidates(
+        &self,
+        generation: ConnectionGeneration,
+    ) -> &UnorderedIndexSet {
         if self.sent_mixed == 0 && (self.sent_count == 0 || self.sent_gen == Some(generation)) {
             &self.unsent
         } else {
@@ -451,7 +454,7 @@ pub(super) struct Deliveries {
     by_claim_result_op: ScopedSeqMap<OperationId, usize>,
     by_target_pi: FlatMap<(SessionId, OutboundPacketId), usize>,
     by_session: FlatMap<SessionId, SessionDeliveries>,
-    by_window: FlatMap<ConnectionGeneration, SmallIndexSet>,
+    by_window: FlatMap<ConnectionGeneration, UnorderedIndexSet>,
     control_candidates: BTreeSet<usize>,
     expiring: BTreeSet<usize>,
     pubrec_pending_count: usize,
@@ -612,7 +615,7 @@ impl Deliveries {
     pub(super) fn active(&self, generation: ConnectionGeneration) -> usize {
         self.by_window
             .get(&generation)
-            .map_or(0, SmallIndexSet::len)
+            .map_or(0, UnorderedIndexSet::len)
     }
 
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
@@ -1269,11 +1272,14 @@ impl Deliveries {
         session: SessionId,
     ) -> alloc::vec::Vec<(DeliveryId, SessionId, Finished)> {
         let mut drained = alloc::vec::Vec::new();
-        let indices: alloc::vec::Vec<usize> = self
+        let mut indices: alloc::vec::Vec<usize> = self
             .by_session
             .get(&session)
             .map(|sd| sd.all.iter().collect())
             .unwrap_or_default();
+        // Rows are freed in index order, so the slab reuses them in the
+        // same order whatever the order of `all`.
+        indices.sort_unstable();
         for index in indices {
             let keep = {
                 let d = &self.rows[index];
