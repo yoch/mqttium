@@ -71,6 +71,9 @@ pub(crate) trait Driven: Send {
     /// One bounded, non-blocking step using the reactor thread's reusable
     /// scratch buffers. An error is terminal.
     fn turn(&mut self, scratch: &mut super::ReactorScratch) -> Result<Turn, &'static str>;
+    /// The poll reported the descriptor readable, closed for reading or in
+    /// error, before the turn this readiness runs.
+    fn readable(&mut self) {}
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
 }
