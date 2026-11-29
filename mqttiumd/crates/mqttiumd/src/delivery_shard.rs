@@ -1958,7 +1958,7 @@ impl DeliveryShardWorker {
                     item.topic.clone(),
                     item.payload.clone(),
                     item.properties.clone(),
-                    Some(&mut sink),
+                    Some(&mut self.retained_output.sink(&mut sink)),
                 )
             };
             #[cfg(not(test))]
@@ -1967,7 +1967,7 @@ impl DeliveryShardWorker {
                 item.topic.clone(),
                 item.payload.clone(),
                 item.properties.clone(),
-                Some(&mut sink),
+                Some(&mut self.retained_output.sink(&mut sink)),
             );
             let sink_err = sink.error.take();
             for notice in close_notices {
@@ -2067,7 +2067,7 @@ impl DeliveryShardWorker {
                     item.payload.clone(),
                     item.expiry,
                     item.properties.clone(),
-                    Some(&mut sink),
+                    Some(&mut self.retained_output.sink(&mut sink)),
                 )
             };
             #[cfg(not(test))]
@@ -2079,7 +2079,7 @@ impl DeliveryShardWorker {
                 item.payload.clone(),
                 item.expiry,
                 item.properties.clone(),
-                Some(&mut sink),
+                Some(&mut self.retained_output.sink(&mut sink)),
             );
             let sink_err = sink.error.take();
             for notice in close_notices {
@@ -2323,12 +2323,14 @@ impl DeliveryShardWorker {
                 close_notices: &mut close_notices,
                 error: None,
             };
+            // A frame dispatched at once still goes behind a replay that
+            // waits for its connection.
             let (outcome, _accepted) = self.owner.step_and_dispatch(
                 input,
                 TurnGrant {
                     work_limit: WorkUnits::new(65_536),
                 },
-                &mut sink,
+                &mut self.retained_output.sink(&mut sink),
             );
             let sink_err = sink.error.take();
             for notice in close_notices {
