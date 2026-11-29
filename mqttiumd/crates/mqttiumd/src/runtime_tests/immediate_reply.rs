@@ -911,7 +911,11 @@ fn late_middle_of_three_duplicated(version: codec::Version, qos: u8) {
                 pair.pass().unwrap();
                 pair.report(publisher, 8);
             }
-            assert_eq!(pair.ids(publisher, 0x70), [7, 8, 9], "{case}: PUBCOMP order");
+            assert_eq!(
+                pair.ids(publisher, 0x70),
+                [7, 8, 9],
+                "{case}: PUBCOMP order"
+            );
         }
         let left = pair.both("credits at the end", |t| {
             let peer = &t.rt.peers[&publisher];
