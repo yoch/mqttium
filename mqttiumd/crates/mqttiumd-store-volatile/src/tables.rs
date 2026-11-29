@@ -454,7 +454,12 @@ impl<V> OwnerRing<V> {
         if seq < self.base {
             return false;
         }
+        // The offset is checked in u64 before it is narrowed: on a 32-bit
+        // target a sequence 2^32 past an entry must not reach that entry.
         let offset = seq - self.base;
+        if offset >= self.ring.len() as u64 {
+            return false;
+        }
         let Some(place) = self.ring.get_mut(offset as usize) else {
             return false;
         };
@@ -793,6 +798,24 @@ mod tests {
             LogicalOwnerId::new(0),
             OperationSeq::new(seq),
         )
+    }
+
+    /// Audit B6: two sequences of one scope 2^32 apart, the first hot, the
+    /// second cold. Removing the second reads and removes it only. On a
+    /// 64-bit target this holds by construction (no narrowing truncates);
+    /// on a 32-bit one it discriminates the narrowing of the offset.
+    #[test]
+    fn a_removal_does_not_reach_an_entry_two_to_the_32_before_it() {
+        let mut table = OriginOpTable::new();
+        let near = op(1, 5);
+        let far = op(1, 5 + (1u64 << 32));
+        assert_eq!(table.insert(near, 1u32), None);
+        assert_eq!(table.insert(far, 2u32), None);
+        assert_eq!(table.len(), 2);
+        assert_eq!(discarded(&mut table, &far), Some(2));
+        assert_eq!(table.get(&near), Some(&1));
+        assert_eq!(table.get(&far), None);
+        assert_eq!(table.len(), 1);
     }
 
     #[test]
