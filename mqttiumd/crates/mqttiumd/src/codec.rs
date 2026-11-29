@@ -268,10 +268,12 @@ impl<'a> Cursor<'a> {
         }
         Err(malformed("VariableIntegerTooLong"))
     }
+    #[inline]
     fn binary(&mut self) -> Result<&'a [u8], Error> {
         let len = usize::from(self.u16()?);
         self.take(len)
     }
+    #[inline]
     fn string(&mut self) -> Result<&'a [u8], Error> {
         let b = self.binary()?;
         utf8(b)?;
@@ -294,6 +296,14 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
     if bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
         return Ok(());
     }
+    utf8_slow(bytes)
+}
+
+/// Text that is not printable ASCII: decoded and checked character by
+/// character.
+#[cold]
+#[inline(never)]
+fn utf8_slow(bytes: &[u8]) -> Result<(), Error> {
     let text = std::str::from_utf8(bytes).map_err(|_| malformed("InvalidUtf8"))?;
     // MQTT forbids NUL; the experimental profile also rejects the disallowed
     // controls and noncharacters of MQTT 5 section 1.5.4. BOM is preserved.
@@ -763,6 +773,12 @@ impl TopicCache {
         {
             return Ok(cached.clone());
         }
+        self.intern_miss(idx, bytes, max)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intern_miss(&mut self, idx: usize, bytes: &[u8], max: usize) -> Result<SharedBytes, Error> {
         let fresh = SharedBytes::copy_from(bytes, max).map_err(|_| oversized("TopicTooLarge"))?;
         self.slots[idx] = Some(fresh.clone());
         Ok(fresh)
