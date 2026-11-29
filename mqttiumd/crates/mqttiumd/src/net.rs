@@ -54,6 +54,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 pub(crate) const READ_BUFFER: usize = 32_768;
 /// Packets or frames one turn may move before other tasks are served.
 const BURST: usize = 64;
+/// Bytes one output turn writes before it ends: 64 frames of 64 KiB cost
+/// one turn 18 ms on the reference x86 host, which every other task of the
+/// thread waited for. The turn reports progress and the reactor runs the
+/// task again while its pass has time.
+const TURN_WRITE_BYTES: usize = 256 * 1024;
 /// Maximum bytes and frames opportunistically coalesced into one write/TLS record.
 const COALESCE_BYTES: usize = 16_384;
 const MAX_COALESCE_FRAMES: usize = 32;
@@ -3479,8 +3484,12 @@ impl Task {
 
     fn output_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
         let mut progressed = false;
+        let mut written = 0usize;
         scratch.reports_batch.clear();
         for _ in 0..BURST {
+            if written >= TURN_WRITE_BYTES {
+                break;
+            }
             if self.active.is_none() {
                 if self.has_stalled_reports() {
                     break;
@@ -3523,6 +3532,7 @@ impl Task {
                         match write_res {
                             Ok(count) if count == total => {
                                 progressed = true;
+                                written += total;
                                 #[cfg(test)]
                                 if frame.correlation.is_some()
                                     && frame.report != WriteReport::None
@@ -3612,6 +3622,7 @@ impl Task {
                     match (&self.core.stream).write(&scratch.coalesce_bytes) {
                         Ok(count) if count == total => {
                             progressed = true;
+                            written += total;
                             for f in scratch.write_batch.drain(..) {
                                 Self::push_completion(
                                     &mut scratch.reports_batch,

@@ -231,9 +231,10 @@ fn a_quiet_peer_is_served_beside_a_large_payload_flood() {
         "the flood did not load the broker: {moved:?}"
     );
     // Before the time budget, one burst of 64 turns of the flood's
-    // subscriber took 350 to 430 ms on the reference x86 host.
+    // subscriber took 350 to 430 ms on the reference x86 host; after it,
+    // p99 is about 5 ms there.
     assert!(
-        p99 < Duration::from_millis(100) && worst < Duration::from_millis(250),
+        p99 < Duration::from_millis(50) && worst < Duration::from_millis(100),
         "PINGREQ beside a 64 KiB flood: p99 {p99:?}, worst {worst:?}"
     );
 }
