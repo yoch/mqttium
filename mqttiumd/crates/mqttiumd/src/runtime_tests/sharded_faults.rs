@@ -366,6 +366,7 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
     let directory = Directory::new();
     let one_shard = || TestWriter::ShardedLog(NonZeroUsize::new(1).unwrap());
     let topic_filter = vec![0, 1, 0, 0, 1, b't', 1];
+    const PAYLOAD: &[u8] = b"held inline claim, payload of several bytes";
     let mut committed_packet_id = 0u16;
     with_runtime_at(
         &directory.0,
@@ -396,7 +397,11 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
                 .unwrap()
                 .send_for_test(0, ShardTest::HoldInlineBehindNeedCapacity);
             runtime
-                .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, b'P'])
+                .packet(
+                    publisher,
+                    0x32,
+                    [&[0, 1, b't', 0, 1, 0][..], PAYLOAD].concat(),
+                )
                 .unwrap();
             assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 1]));
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -457,9 +462,9 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
             assert_eq!(&body[..3], &[0, 1, b't']);
             let [high, low] = committed_packet_id.to_be_bytes();
             assert_eq!(
-                (&body[3..5], body.last()),
-                (&[high, low][..], Some(&b'P')),
-                "the redelivery has another packet identifier or payload"
+                (&body[3..5], body[5], &body[6..]),
+                (&[high, low][..], 0, PAYLOAD),
+                "the redelivery has another packet identifier, properties or payload"
             );
             subscribed.write_all(&[0x40, 2, high, low]).unwrap();
             let deadline = Instant::now() + Duration::from_millis(500);
@@ -472,6 +477,43 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
                 assert!(
                     subscribed.peek(&mut first).is_err(),
                     "the held claim was delivered a second time"
+                );
+            }
+            // The PUBACK retires the delivery in the store before the stop.
+            until_within(runtime, Duration::from_secs(5), |r| {
+                r.frames.is_empty() && r.owner.outbox_is_empty() && r.inflight.is_empty()
+            });
+        },
+    );
+    // A third run on the same files: the acknowledged delivery is gone.
+    with_runtime_at(
+        &directory.0,
+        128,
+        128,
+        one_shard(),
+        Hooks::default(),
+        |runtime, _| {
+            let (generation, mut subscribed) = peer(runtime);
+            runtime
+                .connect(generation, connect_packet(b"held-inline-sub"))
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            let (kind, body) = served_frame(runtime, &mut subscribed);
+            assert_eq!(
+                (kind, &body[..2]),
+                (0x20, &[1, 0][..]),
+                "the persistent session is not resumed a second time"
+            );
+            let deadline = Instant::now() + Duration::from_millis(500);
+            subscribed
+                .set_read_timeout(Some(Duration::from_millis(2)))
+                .unwrap();
+            let mut first = [0u8; 1];
+            while Instant::now() < deadline {
+                pump(runtime);
+                assert!(
+                    subscribed.peek(&mut first).is_err(),
+                    "the acknowledged delivery was redelivered after a second reopen"
                 );
             }
         },
