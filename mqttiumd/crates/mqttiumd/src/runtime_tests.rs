@@ -62,6 +62,8 @@ enum TestWriter {
     Single(Arc<dyn SessionClock>),
     Log,
     Sharded(NonZeroUsize),
+    /// Delivery shards on the log store.
+    ShardedLog(NonZeroUsize),
 }
 
 fn with_runtime_layout(
@@ -82,9 +84,29 @@ fn with_runtime_sessions(
     test: impl FnOnce(&mut Runtime<'_>, &Path),
 ) {
     let directory = Directory::new();
-    let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
+    with_runtime_at(
+        &directory.0,
+        max_exchanges,
+        max_sessions,
+        writer,
+        hooks,
+        test,
+    );
+}
+
+/// `with_runtime_sessions` on the store and journal of `directory`, which
+/// it keeps: a second call reopens what the first left.
+fn with_runtime_at(
+    directory: &Path,
+    max_exchanges: u32,
+    max_sessions: u32,
+    writer: TestWriter,
+    hooks: Hooks,
+    test: impl FnOnce(&mut Runtime<'_>, &Path),
+) {
+    let events = Events::open(&directory.join("events.jsonl")).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let path = directory.0.join("store.sqlite");
+    let path = directory.join("store.sqlite");
     let (writer, shards) = match writer {
         TestWriter::Single(clock) => (
             Writer::spawn_with_clock(path, events.clone(), hooks.clone(), cancel.clone(), clock),
@@ -112,6 +134,19 @@ fn with_runtime_sessions(
                 None,
                 false,
                 crate::writer::StorageMode::Durable,
+                count.get(),
+            ),
+            count.get(),
+        ),
+        TestWriter::ShardedLog(count) => (
+            Writer::spawn_configured_sharded(
+                path,
+                events.clone(),
+                hooks.clone(),
+                cancel.clone(),
+                None,
+                false,
+                crate::writer::StorageMode::Log,
                 count.get(),
             ),
             count.get(),
@@ -339,7 +374,7 @@ fn with_runtime_sessions(
             );
         }
 
-        test(&mut runtime, &directory.0);
+        test(&mut runtime, directory);
     }));
     for (_, peer) in std::mem::take(&mut runtime.peers) {
         peer.io.close();

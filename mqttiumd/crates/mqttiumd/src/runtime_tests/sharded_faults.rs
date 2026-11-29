@@ -353,3 +353,127 @@ fn a_shard_stops_cleanly_with_a_committed_inline_claim_behind_need_capacity() {
         );
     });
 }
+
+/// Review coverage gap (inline-claim shutdown): a genuinely committed
+/// inline claim, held in its shard behind `NeedCapacity` when the broker
+/// stops on the log store, is dropped from memory by the stopping shard
+/// and delivered from the store on the next connection (ADR 0066). A
+/// second runtime reopens the same files; the persistent subscriber
+/// resumes and receives the delivery once, with the packet identifier the
+/// claim committed and its payload.
+#[test]
+fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
+    let directory = Directory::new();
+    let one_shard = || TestWriter::ShardedLog(NonZeroUsize::new(1).unwrap());
+    let topic_filter = vec![0, 1, 0, 0, 1, b't', 1];
+    let mut committed_packet_id = 0u16;
+    with_runtime_at(
+        &directory.0,
+        128,
+        128,
+        one_shard(),
+        Hooks::default(),
+        |runtime, _| {
+            let (subscriber, mut subscribed) = connected(runtime, b"held-inline-sub");
+            let (publisher, mut publishing) = connected(runtime, b"held-inline-pub");
+            runtime
+                .packet(subscriber, 0x82, topic_filter.clone())
+                .unwrap();
+            assert_eq!(
+                served_frame(runtime, &mut subscribed),
+                (0x90, vec![0, 1, 0, 1])
+            );
+            let session = runtime.peers[&subscriber].session.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !runtime.shards.as_ref().unwrap().lease_is_eligible(session) {
+                assert!(Instant::now() < deadline, "the lease was never published");
+                pump(runtime);
+                thread::sleep(Duration::from_millis(1));
+            }
+            runtime
+                .shards
+                .as_mut()
+                .unwrap()
+                .send_for_test(0, ShardTest::HoldInlineBehindNeedCapacity);
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, b'P'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 1]));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let held = loop {
+                pump(runtime);
+                let (reply, replied) = mpsc::sync_channel(1);
+                runtime
+                    .shards
+                    .as_mut()
+                    .unwrap()
+                    .send_for_test(0, ShardTest::PendingInline(reply));
+                let held = replied.recv_timeout(Duration::from_secs(2)).unwrap();
+                if !held.is_empty() || Instant::now() >= deadline {
+                    break held;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(
+                held.len(),
+                1,
+                "the committed inline claim is not held in its shard: {held:?}"
+            );
+            committed_packet_id = held[0];
+            subscribed
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut first = [0u8; 1];
+            assert!(
+                subscribed.peek(&mut first).is_err(),
+                "the held claim reached the subscriber before the stop"
+            );
+        },
+    );
+    with_runtime_at(
+        &directory.0,
+        128,
+        128,
+        one_shard(),
+        Hooks::default(),
+        |runtime, _| {
+            let (generation, mut subscribed) = peer(runtime);
+            runtime
+                .connect(generation, connect_packet(b"held-inline-sub"))
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            let (kind, body) = served_frame(runtime, &mut subscribed);
+            assert_eq!(
+                (kind, &body[..2]),
+                (0x20, &[1, 0][..]),
+                "the persistent session is not resumed"
+            );
+            let (kind, body) = served_frame(runtime, &mut subscribed);
+            assert_eq!(
+                kind & 0xf6,
+                0x32,
+                "a QoS 1 PUBLISH is redelivered: {kind:#x}"
+            );
+            assert_eq!(&body[..3], &[0, 1, b't']);
+            let [high, low] = committed_packet_id.to_be_bytes();
+            assert_eq!(
+                (&body[3..5], body.last()),
+                (&[high, low][..], Some(&b'P')),
+                "the redelivery has another packet identifier or payload"
+            );
+            subscribed.write_all(&[0x40, 2, high, low]).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            subscribed
+                .set_read_timeout(Some(Duration::from_millis(2)))
+                .unwrap();
+            let mut first = [0u8; 1];
+            while Instant::now() < deadline {
+                pump(runtime);
+                assert!(
+                    subscribed.peek(&mut first).is_err(),
+                    "the held claim was delivered a second time"
+                );
+            }
+        },
+    );
+}

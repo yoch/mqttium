@@ -263,6 +263,11 @@ pub(crate) enum ShardTest {
     /// Park one committed inline claim in `pending_inline` with
     /// `NeedCapacity` held active so shutdown must decide its outcome.
     ParkInlineBehindNeedCapacity { claim: DelegatedClaim },
+    /// Hold every committed inline claim the shard receives from now on
+    /// in `pending_inline`, behind `NeedCapacity`.
+    HoldInlineBehindNeedCapacity,
+    /// Send the packet identifiers of the claims in `pending_inline`.
+    PendingInline(mpsc::SyncSender<Vec<u16>>),
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
 }
@@ -283,6 +288,8 @@ impl ShardTest {
             Self::ArmAfterEmpty { .. } => unreachable!("handled by worker"),
             Self::ParkQos0BehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
+            Self::HoldInlineBehindNeedCapacity => unreachable!("handled by worker"),
+            Self::PendingInline(_) => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
     }
@@ -1839,6 +1846,17 @@ impl DeliveryShardWorker {
                                     payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
                                     properties: None,
                                 });
+                            }
+                            ShardTest::HoldInlineBehindNeedCapacity => {
+                                self.force_inline_need_capacity = true;
+                            }
+                            ShardTest::PendingInline(reply) => {
+                                let _ = reply.send(
+                                    self.pending_inline
+                                        .iter()
+                                        .map(|item| item.claim.packet_id.get())
+                                        .collect(),
+                                );
                             }
                             other => other.run(),
                         },
