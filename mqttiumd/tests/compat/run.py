@@ -83,14 +83,14 @@ def select(names, patterns):
     return sorted(name for name in names if any(fnmatchcase(name, pattern) for pattern in patterns))
 
 
-def play(scenario, binaries: dict, scratch: Path, *, delivery_shards=0, plugin=None) -> dict:
+def play(scenario, binaries: dict, scratch: Path, *, delivery_shards=0, plugin=None, io_threads=None) -> dict:
     """Both normalized transcripts of one scenario, or the error met."""
     out = {"name": scenario.name, "incidents": {}, "fingerprint": None, "raw": {}}
     try:
         for backend in harness.BACKENDS:
             with tempfile.TemporaryDirectory(dir=scratch, prefix="compat-") as directory:
                 raw, running = harness.run_scenario(scenario, backend, binaries[backend], Path(directory),
-                                                    delivery_shards=delivery_shards, plugin=plugin)
+                                                    delivery_shards=delivery_shards, plugin=plugin, io_threads=io_threads)
             out["raw"][backend] = raw
             out[backend] = normalize.normalize(raw, scenario)
             kinds = running.incidents()
@@ -338,6 +338,8 @@ def main(argv=None) -> int:
                              "tests/compat/build-reference.sh")
     parser.add_argument("--reference-sqlite-plugin", type=Path,
                         help="built mosquitto_persist_sqlite.so (default: beside the pinned source build)")
+    parser.add_argument("--io-threads", type=int, choices=range(33), default=None,
+                        help="pass --io-threads N to mqttiumd (0: the single-owner mode)")
     parser.add_argument("--delivery-shards", type=int, choices=range(17), default=0,
                         help="mqttiumd delivery shards (default 0)")
     parser.add_argument("--broker", type=Path, help="the mqttiumd executable")
@@ -394,7 +396,7 @@ def main(argv=None) -> int:
     with tempfile.TemporaryDirectory(prefix="mqttiumd-compat-") as scratch:
         with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
             results = list(pool.map(lambda name: play(registry[name], binaries, Path(scratch),
-                                                      delivery_shards=args.delivery_shards, plugin=plugin), names))
+                                                      delivery_shards=args.delivery_shards, plugin=plugin, io_threads=args.io_threads), names))
     elapsed = time.monotonic() - started
 
     if args.update_fingerprints:
@@ -446,7 +448,7 @@ def main(argv=None) -> int:
     matrix = {"format": FORMAT,
               "reference": {"version": version, "sha256": sha256(reference),
                             "sqlite_plugin_sha256": sha256(plugin) if plugin else None},
-              "broker": {"commit": broker_commit(), "sha256": sha256(broker), "delivery_shards": args.delivery_shards},
+              "broker": {"commit": broker_commit(), "sha256": sha256(broker), "delivery_shards": args.delivery_shards, "io_threads": args.io_threads},
               "complete": not args.only, "scenario_count": len(rows), "summary": summary,
               "problems": [list(item) for item in problems], "incidents": incidents,
               "expectations": expected, "expectation_summary": summarize_expectations(expected), "counts": counts,

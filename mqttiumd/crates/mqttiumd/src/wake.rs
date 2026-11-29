@@ -19,11 +19,48 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct Wake(Arc<Inner>);
 
+thread_local! {
+    /// This thread owns the single-owner loop (`net::reactor::install_inline`).
+    static OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A signal the owner raised itself since `take_owner_signal`.
+    static OWNER_SIGNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the owner of the single-owner loop: a signal
+/// it raises itself leaves `pending` alone, takes no lock, notifies nobody
+/// and writes no eventfd, since it is not waiting. It only sets a flag of
+/// its thread, which the owner's loop takes before each coordinator pass:
+/// a signal raised by the transports the owner drove, consumed by the next
+/// pass, does not also cost an idle wait that returns at once.
+pub(crate) fn mark_owner() {
+    OWNER.with(|owner| owner.set(true));
+}
+
+/// Takes the owner's own signal (single-owner mode).
+pub(crate) fn take_owner_signal() -> bool {
+    OWNER_SIGNAL.with(|signal| signal.replace(false))
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     pending: AtomicBool,
     lock: Mutex<()>,
     ready: Condvar,
+    /// Single-owner mode: interrupts the owner's `epoll_wait`.
+    alert: Alert,
+}
+
+#[derive(Default)]
+struct Alert(std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Alert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "Alert(set)"
+        } else {
+            "Alert(none)"
+        })
+    }
 }
 
 impl Wake {
@@ -35,6 +72,11 @@ impl Wake {
     /// Signals the waiter. Idempotent until the waiter consumes the signal.
     #[inline]
     pub fn wake(&self) {
+        // Single-owner mode: the owner signalling itself is awake.
+        if self.0.alert.0.get().is_some() && OWNER.with(std::cell::Cell::get) {
+            OWNER_SIGNAL.with(|signal| signal.set(true));
+            return;
+        }
         if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
             // The waiter checks `pending` under this lock and releases it
             // only by waiting, so the notification cannot fall between its
@@ -42,7 +84,22 @@ impl Wake {
             let guard = self.0.lock.lock();
             self.0.ready.notify_one();
             drop(guard);
+            // After `pending` (SeqCst): see `net::reactor::inline_wait`.
+            if let Some(alert) = self.0.alert.0.get() {
+                alert();
+            }
         }
+    }
+
+    /// Ties the waiter's `epoll_wait` to this signal (single-owner mode).
+    /// Set once; a second call is ignored.
+    pub(crate) fn set_alert(&self, alert: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.0.alert.0.set(alert);
+    }
+
+    /// Whether a signal is pending (SeqCst), without consuming it.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.pending.load(Ordering::SeqCst)
     }
 
     /// Consumes a pending signal without waiting.

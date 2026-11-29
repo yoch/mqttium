@@ -379,6 +379,122 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Takes up to 32 accepted transports. `Some(true)`: the lane was found
+/// empty; `None`: the stop closed it.
+fn accept_some(
+    runtime: &mut Runtime<'_>,
+    acceptor: &Acceptor,
+    cancel: &AtomicBool,
+) -> Result<Option<bool>, Failure> {
+    for _ in 0..32 {
+        if !runtime.admits_handshake() {
+            break;
+        }
+        match acceptor.accepted.try_recv() {
+            Ok(Ok(stream)) => {
+                runtime.progress = runtime.progress.wrapping_add(1);
+                let _ = runtime.accept(stream)?;
+            }
+            Ok(Err(())) => return Err(Failure::plain("accept_failed")),
+            Err(TryRecvError::Empty) => return Ok(Some(true)),
+            // The acceptor closes its lane when it reads the stop, possibly
+            // after this loop read it clear: a closed lane under a stop is
+            // the stop itself.
+            Err(TryRecvError::Disconnected) if cancel.load(Ordering::Relaxed) => {
+                return Ok(None);
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Err(Failure::plain("accept_failed"));
+            }
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Coordinator steps one single-owner pass may take after its first
+/// transport step before it yields to the next `epoll_wait`.
+const OWNER_STEPS: usize = 8;
+
+/// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
+///
+/// `epoll_wait` (blocking, with the coordinator's own timeout, or none
+/// when the previous pass left work) -> one clock reading -> accepts ->
+/// the reported sockets are read -> coordinator step -> the writes it
+/// produced are flushed at once -> what those writes completed (a
+/// "PUBACK written" report) is taken by the next coordinator step of the
+/// same pass -> back to `epoll_wait`. The pass ends when a step moved
+/// nothing and signalled nothing; the budget (`INLINE_BUDGET`, about
+/// 500 us or 256 KiB) ends it early, and the next pass then polls without
+/// blocking. The owner never signals itself through the condvar or the
+/// eventfd (`Wake::wake` records a thread-local flag) and holds no
+/// wake-ups (`hold_wakes` is a no-op in this mode).
+fn serve_single_owner(
+    runtime: &mut Runtime<'_>,
+    acceptor: &Acceptor,
+    #[allow(unused_variables)] address: SocketAddr,
+    cancel: &AtomicBool,
+) -> Result<(), Failure> {
+    let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
+    let mut now = Instant::now();
+    let mut leftover = true;
+    while !cancel.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        AFTER_SERVE_CANCEL_CHECK.with(|seam| {
+            if let Some(seam) = seam.borrow_mut().as_mut() {
+                seam(acceptor, address);
+            }
+        });
+        let timeout = if leftover {
+            Duration::ZERO
+        } else {
+            runtime.idle_wait_at(now)
+        };
+        now = crate::net::inline_wait(timeout);
+        let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
+            Some(drained) => drained,
+            None => return Ok(()),
+        };
+        let start = crate::net::inline_pass_start(now);
+        // The sockets the poll reported are read first, so that the
+        // coordinator step below takes what they carried.
+        // A pass whose reads spent the budget still takes one coordinator
+        // step: timers and other peers are not starved by a flood.
+        leftover = crate::net::inline_drive(&start).spent;
+        let mut steps = 0;
+        loop {
+            let before = runtime.progress;
+            // This step takes every input queued so far: a signal raised
+            // before it is consumed by it.
+            let _ = crate::wake::take_owner_signal();
+            runtime.turn_at(now)?;
+            // The writes the step produced leave now.
+            let drive = crate::net::inline_drive(&start);
+            // A transport that published to the coordinator (an input, a
+            // write completion) signalled the owner.
+            let signalled = crate::wake::take_owner_signal();
+            steps += 1;
+            if drive.spent || leftover {
+                leftover = true;
+                break;
+            }
+            let turned = runtime.progress != before;
+            if !drive.ran && !signalled && (!turned || runtime.settled()) {
+                break;
+            }
+            if steps >= OWNER_STEPS {
+                leftover = true;
+                break;
+            }
+        }
+        leftover |= !accepts_drained || crate::net::inline_has_work();
+        if now >= counters_due {
+            runtime.events.flush_tallies().map_err(event_failure)?;
+            counters_due = now + COUNTERS_INTERVAL;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_inner(
     listen: &SocketAddr,
@@ -392,6 +508,11 @@ pub(super) fn run_inner(
     delivery_shards: usize,
 ) -> Result<(), Failure> {
     let _ = &hooks;
+    // The single-owner prototype serves plain TCP without delivery shards
+    // (the command line refuses the rest; a library caller is refused here).
+    if crate::net::single_owner() && (security.is_some() || delivery_shards > 0) {
+        return Err(Failure::plain("single_owner_unsupported"));
+    }
     let (boot, wake) = match (&mut writer, direct_boot) {
         (StoreHandle::Direct(_), Some(boot)) => (boot, crate::wake::Wake::new()),
         (StoreHandle::Threaded(w), None) => {
@@ -1040,7 +1161,16 @@ pub(super) fn run_inner(
             }
         }
         let acceptor = Acceptor::spawn(listener, cancel.clone(), runtime.wake.clone())?;
+        // Single-owner mode: this thread owns the poll of every connection.
+        let inline = crate::net::single_owner();
+        if inline {
+            crate::net::install_inline(&runtime.wake)
+                .map_err(|_| Failure::plain("single_owner_unavailable"))?;
+        }
         let served = (|| {
+            if inline {
+                return serve_single_owner(&mut runtime, &acceptor, address, &cancel);
+            }
             let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
             while !cancel.load(Ordering::Relaxed) {
                 #[cfg(test)]
@@ -1052,32 +1182,10 @@ pub(super) fn run_inner(
                 let before = runtime.progress;
                 // Whether this pass took every accepted transport: only then
                 // may the pass end in a wait without a confirming pass.
-                let mut accepts_drained = false;
-                for _ in 0..32 {
-                    if !runtime.admits_handshake() {
-                        break;
-                    }
-                    match acceptor.accepted.try_recv() {
-                        Ok(Ok(stream)) => {
-                            runtime.progress = runtime.progress.wrapping_add(1);
-                            let _ = runtime.accept(stream)?;
-                        }
-                        Ok(Err(())) => return Err(Failure::plain("accept_failed")),
-                        Err(TryRecvError::Empty) => {
-                            accepts_drained = true;
-                            break;
-                        }
-                        // The acceptor closes its lane when it reads the
-                        // stop, possibly after this loop read it clear: a
-                        // closed lane under a stop is the stop itself.
-                        Err(TryRecvError::Disconnected) if cancel.load(Ordering::Relaxed) => {
-                            return Ok(());
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            return Err(Failure::plain("accept_failed"));
-                        }
-                    }
-                }
+                let accepts_drained = match accept_some(&mut runtime, &acceptor, &cancel)? {
+                    Some(drained) => drained,
+                    None => return Ok(()),
+                };
                 // One clock reading serves the pass and the interval check
                 // after it: the check is at most one pass late.
                 let now = Instant::now();
@@ -1117,7 +1225,8 @@ pub(super) fn run_inner(
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while runtime.retiring.iter().any(|p| !p.is_finished()) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(2));
+        // The single-owner mode drives the closing transports meanwhile.
+        crate::net::pause(Duration::from_millis(2));
     }
     let mut socket_result = Ok(());
     for mut p in runtime.retiring {

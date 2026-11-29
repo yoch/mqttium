@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ impl Broker {
         ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        let mut child = broker_command(env!("CARGO_BIN_EXE_mqttiumd"))
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .args(["--listen", "127.0.0.1:0"])
@@ -662,4 +662,15 @@ fn a_retained_message_is_sent_while_large_publications_flow() {
     flow.join().unwrap();
     reading.join().unwrap();
     assert!(rounds >= 5, "{rounds} subscriptions during the flow");
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
 }

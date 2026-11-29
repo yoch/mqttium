@@ -2221,10 +2221,31 @@ pub fn configure_io_threads(threads: usize) {
     reactor::configure_threads(threads);
 }
 
+/// Selects the opt-in single-owner mode (`--io-threads 0`): no reactor
+/// thread; the coordinator owns the poll and runs the socket turns.
+pub fn configure_single_owner() {
+    reactor::configure_inline();
+}
+
+/// Whether the single-owner mode was selected.
+#[must_use]
+pub fn single_owner() -> bool {
+    reactor::inline_configured()
+}
+
+pub(crate) use reactor::{
+    inline_drive, inline_has_work, inline_pass_start, inline_wait, install_inline, pause,
+};
+
 /// Defers the wake-ups of the reactor threads until the guard is dropped.
 /// A caller that serves many lanes in one pass pays one wake-up per thread
 /// instead of one per lane. A deferred wake-up is late, never lost.
 pub(crate) fn hold_wakes() -> Option<reactor::Held<'static>> {
+    // The single-owner mode has no reactor thread to wake: the owner takes
+    // what the pass queued in its own next transport step.
+    if reactor::inline_configured() {
+        return None;
+    }
     Reactors::shared().ok().map(Reactors::hold)
 }
 
@@ -2926,7 +2947,10 @@ fn read_some(
             Ok(0) => {
                 return Err(if partial { "truncated_packet" } else { "eof" });
             }
-            Ok(count) => return Ok((count, false)),
+            Ok(count) => {
+                reactor::note_bytes(count);
+                return Ok((count, false));
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if retryable(&error) => return Ok((0, clears_read_debt(&error))),
             Err(_) => return Err("read_io"),
@@ -3529,6 +3553,9 @@ impl Task {
                                 IoSlice::new(pay.as_slice()),
                             ]),
                         };
+                        if let Ok(count) = &write_res {
+                            reactor::note_bytes(*count);
+                        }
                         match write_res {
                             Ok(count) if count == total => {
                                 progressed = true;
@@ -3619,7 +3646,11 @@ impl Task {
                         ));
                         return Err("cancelled");
                     }
-                    match (&self.core.stream).write(&scratch.coalesce_bytes) {
+                    let coalesced = (&self.core.stream).write(&scratch.coalesce_bytes);
+                    if let Ok(count) = &coalesced {
+                        reactor::note_bytes(*count);
+                    }
+                    match coalesced {
                         Ok(count) if count == total => {
                             progressed = true;
                             written += total;
@@ -3692,11 +3723,15 @@ impl Task {
                     &self.core.cancelled,
                     self.clock.as_ref(),
                     &mut |head, tail, _| {
-                        if tail.is_empty() {
+                        let written = if tail.is_empty() {
                             (&*stream).write(head)
                         } else {
                             (&*stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
+                        };
+                        if let Ok(count) = &written {
+                            reactor::note_bytes(*count);
                         }
+                        written
                     },
                     &mut || {
                         if reports_start {

@@ -1364,11 +1364,15 @@ impl Runtime<'_> {
     /// bounds it exactly. The connection deadlines, the expiry scans and the
     /// file-polled test controls have no producer and are bounded by a tick.
     fn idle_wait(&self) -> Duration {
+        self.idle_wait_at(Instant::now())
+    }
+
+    /// `idle_wait` from the pass clock `now`.
+    fn idle_wait_at(&self, now: Instant) -> Duration {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
             return Duration::from_millis(1);
         }
-        let now = Instant::now();
         self.timers
             .values()
             .map(|due| due.saturating_duration_since(now))
@@ -2086,7 +2090,9 @@ impl Runtime<'_> {
                     .map_err(event_failure)?;
                 return Err(Failure::plain("shutdown_incomplete"));
             }
-            thread::sleep(Duration::from_millis(1));
+            // The single-owner mode drives partial writes, terminal
+            // receipts and closes meanwhile.
+            crate::net::pause(Duration::from_millis(1));
         }
     }
 

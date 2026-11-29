@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 struct Broker {
@@ -36,7 +36,7 @@ impl Broker {
         let binary = std::env::var_os("MQTTIUMD_TEST_BINARY")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_mqttiumd")));
-        let mut child = Command::new(binary)
+        let mut child = broker_command(binary)
             .arg("--db")
             .arg(directory.join("store.sqlite"))
             .arg("--listen")
@@ -1683,4 +1683,15 @@ fn a_burst_beyond_the_per_pass_budget_is_served_without_a_tick() {
         "{BURST} publications took {best:?}: {}",
         broker.refusals()
     );
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
 }

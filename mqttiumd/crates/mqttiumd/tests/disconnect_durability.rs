@@ -71,7 +71,7 @@ impl Case {
     fn run(&self, label: &str, mode: &[&str], pauses: &[&str]) -> Broker {
         let events = self.0.join(format!("{label}.events.jsonl"));
         let control = self.0.join(format!("{label}.control"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mqttiumd"));
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
         command
             .arg("--db")
             .arg(self.store())
@@ -718,4 +718,15 @@ mod secure {
     fn takeover_with_a_partially_written_tls_record() {
         run("takeover");
     }
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
 }

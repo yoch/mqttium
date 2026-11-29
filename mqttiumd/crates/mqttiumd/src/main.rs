@@ -148,7 +148,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
                 let threads: usize = value
                     .parse()
                     .ok()
-                    .filter(|count| (1..=32).contains(count))
+                    .filter(|count| (0..=32).contains(count))
                     .ok_or_else(|| "invalid io thread count".to_owned())?;
                 io_threads = Some(threads);
             }
@@ -240,7 +240,19 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         }
     }
 
-    if let Some(threads) = io_threads {
+    // `--io-threads 0` is the opt-in single-owner prototype: plain TCP and
+    // no delivery shards, any storage mode (the writer thread of the log and
+    // durable modes signals the owner through its Wake). The rest is
+    // refused, not half supported.
+    if io_threads == Some(0) {
+        if cert.is_some() || key.is_some() || client_ca.is_some() || identities.is_some() {
+            return Err("--io-threads 0 (single-owner) does not support TLS".to_owned());
+        }
+        if delivery_shards > 0 {
+            return Err("--io-threads 0 (single-owner) requires --delivery-shards 0".to_owned());
+        }
+        mqttiumd::net::configure_single_owner();
+    } else if let Some(threads) = io_threads {
         mqttiumd::net::configure_io_threads(threads);
     }
 
