@@ -3146,7 +3146,10 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
                             .map_err(|_| Fault::Corrupt)?,
                         source: SessionId::from_be_slice(reader::borrow_blob(row, 2, 8)?)
                             .map_err(|_| Fault::Corrupt)?,
-                        topic: reader::copy_blob(row, 3, budget.max_field_bytes)?,
+                        topic: {
+                            reader::topic_name(row, 3, budget.max_field_bytes)?;
+                            reader::copy_blob(row, 3, budget.max_field_bytes)?
+                        },
                         qos: code_qos(row.get(4)?)?,
                         retain: match row.get::<_, i64>(5)? {
                             0 => false,

@@ -1876,7 +1876,12 @@ fn encode_publication_segments(
     remaining: Option<u32>,
     properties: Option<&PublishProperties>,
 ) -> Result<EncodedSegments, Error> {
-    topic(topic_name.as_slice())?;
+    // The topic name was validated where it was born: decoded from the
+    // wire (`publish`, `topic`), or read back from a store, once per row
+    // (`mqttiumd_contract::topic::valid_name`). Only the size is checked
+    // here: it bounds the packet and guards the `as u16` below
+    // (`MAX_TOPIC` < 65,536).
+    const _: () = assert!(crate::writer::MAX_TOPIC <= u16::MAX as usize);
     if topic_name.len() > crate::writer::MAX_TOPIC || payload.len() > crate::writer::MAX_PAYLOAD {
         return Err(oversized("OutgoingFieldTooLarge"));
     }
