@@ -1072,13 +1072,16 @@ pub(super) fn run_inner(
                         }
                     }
                 }
-                runtime.turn()?;
+                // One clock reading serves the pass and the interval check
+                // after it: the check is at most one pass late.
+                let now = Instant::now();
+                runtime.turn_at(now)?;
                 let idle = runtime.progress == before;
                 // The idle wait below is shorter than the interval, so the
                 // summary is at most one tick late.
-                if Instant::now() >= counters_due {
+                if now >= counters_due {
                     runtime.events.flush_tallies().map_err(event_failure)?;
-                    counters_due = Instant::now() + COUNTERS_INTERVAL;
+                    counters_due = now + COUNTERS_INTERVAL;
                 }
                 if idle {
                     // Nothing was runnable. Every producer signals after it

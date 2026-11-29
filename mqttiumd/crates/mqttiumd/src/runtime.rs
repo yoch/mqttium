@@ -1191,10 +1191,15 @@ impl Runtime<'_> {
 
     /// One pass over every source, in the fixed order of the reactor.
     fn turn(&mut self) -> Result<(), Failure> {
+        self.turn_at(Instant::now())
+    }
+
+    /// [`Self::turn`] at `now`, read once by the caller for the whole pass:
+    /// the served loop reuses it for its own interval checks.
+    fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
         // However many lanes the turn serves, each reactor thread is woken
         // once, when the turn ends.
         let _wakes = net::hold_wakes();
-        let now = Instant::now();
         if now.saturating_duration_since(self.last_message_clock_sync) >= IDLE_TICK {
             self.message_clock_needed = true;
         }
