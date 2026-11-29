@@ -1,10 +1,11 @@
-# Lot 12 — CPU below saturation (draft, lot in progress)
+# Lot 12 — CPU below saturation
 
-**Draft of 29 November 2026, amended the same evening** with the results of
-the single-owner mode (section 5), then with the decisions taken after an
-external review (section 11) and the next lever (section 12). The lot is
-not closed: the final verification of its branch is in progress
-(`lot12-final`), and this report will be amended when it ends. Long tables are in the
+**Report of 29 November 2026.** The lot is closed pending the owner's review:
+its branch `perf/lot12-final` (`bf23635e`) passed one full verification on the
+x86-64 test machine (below). The single-owner mode is experimental; what is
+not proven about it is listed in section 5. Work that continues after the lot
+(removal of needless work on the per-message path, section 12) is not part of
+this report. Long tables are in the
 [annex](0051-annex-measurements.md); raw outputs and helper scripts stay
 outside the repository.
 
@@ -26,7 +27,7 @@ down against Mosquitto. Nothing of the lot is on `main`.
 | `perf/lot12-single-owner-prototype` | `07251172` | Fair + the opt-in single-owner mode `--io-threads 0` (the prototype loop) | Experimental, not merged |
 | `exp/lot12-one-pass-owner` | `b6532fd2` | The integration branch (`026c04f9`) + the prototype, reworked into one pass per wake; the main line's Keep Alive sweep and pass clock (`34703d7b`); E3b and E3c (`3a2e495a`), E3b off by default (`b6532fd2`) | Experimental, not merged; targeted tests only (section 5) |
 | `exp/lot12-lazy-written` | `c27af9b5` | On `887d34f3`: a PUBACK write receipt that does not wake the coordinator (E1) | Experimental, unproven (no model), not merged |
-| `lot12-final` | — | The lot's final branch | Final verification in progress |
+| `perf/lot12-final` | `bf23635e` | The lot's final branch: the integration branch, the one-pass single-owner mode as an experimental option, experiment switches removed | Verified once, see "Final verification" |
 
 ## 2. Independent audit of Lot 11 and its fixes
 
@@ -674,3 +675,50 @@ single-owner loop already makes 6 syscalls per delivery, and the
 remaining cost is in user space); further isolated inlining (section 6:
 −9.4 % Ir for −2..−5 % CPU at saturation); E3b (fails the fairness test)
 and E3d (empty 99 % of the time).
+
+## Final verification
+
+Run once on the x86-64 test machine (Atom C2750) on `perf/lot12-final` at
+`bf23635e`.
+
+| Check | Result |
+| - | - |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | no warning |
+| `cargo clippy -p mqttiumd --features test-hooks --all-targets -- -D warnings` | no warning |
+| `cargo test --workspace --locked` | 90 test binaries pass; two flood fairness tests fail in the debug build (below) |
+| `cargo test -p mqttiumd --features test-hooks --locked` | passes except the tests named below |
+| `python3 models/check_models.py` | 20 models consistent |
+| lab `validate` | accepted, 17 documents |
+| the six files pinned by `proofs/credits/BODY.sha256` | unchanged since `51177ef2` |
+| `tools/test_perf_gate.py`, `tools/test_perf_gate_v2.py` | 12 and 50 pass |
+| `cargo test --release -p mqttiumd --test fairness --test single_owner` | 2 of 2 and 7 of 7 pass |
+
+Failures that remain, each rerun alone once:
+
+- `threaded_serves_a_quiet_peer_and_its_timers_beside_a_large_payload_flood`
+  and `single_owner_serves_a_quiet_peer_and_its_timers_beside_a_large_payload_flood`
+  (and, under `test-hooks`, the single-owner flood test) miss their p99 bound
+  in the debug build on this machine and pass in the release build. They are
+  new in this lot.
+- `concurrent_churn_refusals::fanin_16x1_qos1_zero_refusals_and_fast_drain_in_volatile_mode`
+  under `test-hooks` overruns its drain bound (10.9 s); it fails the same way
+  on the integration branch before the single-owner mode was merged.
+
+The verification found and fixed one regression of the default mode: the
+merge of the one-pass loop had made every reactor thread skip the burst-time
+check after its first advancing turn; the skip is now limited to the
+single-owner mode (`06db9a64`).
+
+What was tidied for the final branch: the environment switch of the
+experiments is removed (the early end of a burst and the non-blocking peek
+are gone, the deferred write completion is the behaviour); `--io-threads 0`
+with TLS or with delivery shards is refused by the command line, the
+configuration file and the library entry, with a test for the latter; the
+readiness line and the help text name the mode experimental.
+
+Two control measurements, one pass per cell: the default path is unchanged
+(4 pairs at 5,000/s, one I/O thread: 213.7 µs of CPU per delivery against
+210.6 for the integration build, +1.5 %, within noise); the single-owner mode
+reproduces the earlier measurement (1.55x Mosquitto at 4 pairs and 5,000/s,
+1.51x at 32 pairs and 6,000/s).
