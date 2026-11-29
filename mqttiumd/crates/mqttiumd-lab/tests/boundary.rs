@@ -170,6 +170,22 @@ const KEYWORDS: [&str; 38] = [
     "unsafe", "use", "where", "while",
 ];
 
+/// Whether an optimisation hint, whose name is followed by `rest`, has a
+/// listed form (ADR 0007, amendment of 29 November 2026): `cold` alone,
+/// `inline` alone or as `inline(always)` or `inline(never)`. Any other
+/// attribute is not a hint and is not concerned.
+fn hint_form_is_listed(name: &str, rest: &[Token]) -> bool {
+    match name {
+        "cold" => follows(rest, 0, &pattern("]")),
+        "inline" => {
+            follows(rest, 0, &pattern("]"))
+                || follows(rest, 0, &pattern("( always ) ]"))
+                || follows(rest, 0, &pattern("( never ) ]"))
+        }
+        _ => true,
+    }
+}
+
 /// The name an identifier designates. `r#cfg` designates `cfg`: the raw
 /// prefix changes how a name is spelled, not what it names.
 fn plain(name: &str) -> &str {
@@ -375,6 +391,8 @@ fn violations(source: &str) -> Vec<String> {
                     let qualified = is_punct(tokens.get(open + 2), ':');
                     if qualified || !ALLOWED_ATTRIBUTES.contains(&plain(name)) {
                         found.push(format!("uses the attribute `{name}`, which is not listed"));
+                    } else if !hint_form_is_listed(plain(name), &tokens[open + 2..]) {
+                        found.push(format!("uses `{name}` in a form that is not listed"));
                     }
                 }
                 _ => found.push("uses an attribute without a name".to_owned()),
