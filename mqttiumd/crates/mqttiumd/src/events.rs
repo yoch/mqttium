@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Same Linux monotonic clock as the independent client measurements.
@@ -137,6 +137,8 @@ pub struct Events {
     log: Arc<Mutex<Log>>,
     fast_tallies: Arc<[AtomicU64; FAST_TALLIES.len()]>,
     level: Level,
+    /// Set for good by the first record that could not be written.
+    lost: Arc<AtomicBool>,
 }
 struct Log {
     file: File,
@@ -298,6 +300,7 @@ impl Events {
             })),
             fast_tallies: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             level,
+            lost: Arc::new(AtomicBool::new(false)),
         })
     }
     #[inline]
@@ -329,7 +332,22 @@ impl Events {
         }
         self.write(kind, fields())
     }
+    /// Whether a record of this journal, by any writer, could not be
+    /// written. A run whose journal lost a record does not end cleanly.
+    #[must_use]
+    pub fn lost_records(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
     fn write(&self, kind: &str, fields: Value) -> io::Result<()> {
+        let written = self.write_record(kind, fields);
+        if written.is_err() {
+            self.lost.store(true, Ordering::Release);
+        }
+        written
+    }
+
+    fn write_record(&self, kind: &str, fields: Value) -> io::Result<()> {
         let mut log = self
             .log
             .lock()

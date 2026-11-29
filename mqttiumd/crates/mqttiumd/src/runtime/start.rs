@@ -115,8 +115,11 @@ pub fn run(config: Config) -> Result<(), Failure> {
         }
         cancel.store(true, Ordering::Relaxed);
         let writer_result = direct.finish();
-        // What the writer counted while it stopped precedes `stopped`.
-        let writer_result = writer_result.and(events.flush_tallies().map_err(event_failure));
+        // What the writer counted while it stopped precedes `stopped`, and a
+        // journal that lost a record, whoever wrote it, is not a clean stop.
+        let writer_result = writer_result
+            .and(events.flush_tallies().map_err(event_failure))
+            .and(journal_complete(&events));
         if let Err(failure) = &writer_result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
         } else {
@@ -182,8 +185,11 @@ pub(super) fn finish_threaded(
         return Err(Failure::plain("writer_shutdown_deadline"));
     }
     let writer_result = writer.join_finished();
-    // What the writer counted while it stopped precedes `stopped`.
-    let writer_result = writer_result.and(events.flush_tallies().map_err(event_failure));
+    // What the writer counted while it stopped precedes `stopped`, and a
+    // journal that lost a record, whoever wrote it, is not a clean stop.
+    let writer_result = writer_result
+        .and(events.flush_tallies().map_err(event_failure))
+        .and(journal_complete(events));
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     } else {
@@ -258,6 +264,14 @@ impl Acceptor {
         if self.handle.is_finished() {
             let _ = self.handle.join();
         }
+    }
+}
+
+fn journal_complete(events: &Events) -> Result<(), Failure> {
+    if events.lost_records() {
+        Err(Failure::plain("events_unavailable"))
+    } else {
+        Ok(())
     }
 }
 
