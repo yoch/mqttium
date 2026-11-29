@@ -1108,24 +1108,28 @@ pub(super) fn run_inner(
             socket_result = Err(Failure::plain("socket_shutdown_deadline"));
         }
     }
-    let shard_result = if let Some(pool) = runtime.shards.take() {
+    let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.shards.take() {
         #[cfg(test)]
         let pool = before_shard_stop(pool);
-        pool.shutdown(Duration::from_secs(3))
+        pool.shutdown_reporting(Duration::from_secs(3))
     } else {
-        Ok(())
+        (Ok(()), None)
     };
     // What was counted since the last summary, the stop of the shards
     // included, is not lost at the end.
     let flushed = runtime.events.flush_tallies().map_err(event_failure);
     match shard_result {
         // A shard left running is the outcome of the run: its thread may
-        // still hold accepted work. An earlier failure is journalled first.
+        // still hold accepted work. An earlier failure is journalled first,
+        // and so is the fault of a shard that was joined.
         Err(failure) if failure.code == SHARD_DEADLINE => {
             let _ = events.emit(
                 "shutdown_incomplete",
                 json!({"details":{"code":"shard_deadline","accepted_outcome":"unknown"}}),
             );
+            if let Some(joined) = masked_shard_fault {
+                let _ = events.emit("startup_or_runtime_refused", joined.fields());
+            }
             if let Err(earlier) = result.and(session_result).and(socket_result).and(flushed) {
                 let _ = events.emit("startup_or_runtime_refused", earlier.fields());
             }

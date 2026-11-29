@@ -823,7 +823,17 @@ impl ShardPool {
 
     /// Clean ordered shutdown: stops every delivery shard and joins its thread
     /// so all in-flight shard store commands drain before the `Writer` stops.
-    pub(crate) fn shutdown(mut self, budget: Duration) -> Result<(), Failure> {
+    pub(crate) fn shutdown(self, budget: Duration) -> Result<(), Failure> {
+        self.shutdown_reporting(budget).0
+    }
+
+    /// [`Self::shutdown`], with the fault of a joined worker that a worker
+    /// left running masks as the outcome: the caller journals it, so the
+    /// diagnosis is kept although the deadline is what the run returns.
+    pub(crate) fn shutdown_reporting(
+        mut self,
+        budget: Duration,
+    ) -> (Result<(), Failure>, Option<Failure>) {
         for shard in &self.shards {
             shard.stop.store(true, Ordering::Release);
             shard.wake.wake();
@@ -856,11 +866,14 @@ impl ShardPool {
         // returns the original fault, even if sending to its closed input
         // lane also failed during shutdown.
         if left_running {
-            return Err(Failure::plain("shard_shutdown_deadline"));
+            return (
+                Err(Failure::plain("shard_shutdown_deadline")),
+                first_err.or(self.last_fatal),
+            );
         }
         match first_err.or(self.last_fatal) {
-            Some(err) => Err(err),
-            None => Ok(()),
+            Some(err) => (Err(err), None),
+            None => (Ok(()), None),
         }
     }
 }
