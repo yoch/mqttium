@@ -35,8 +35,14 @@ use crate::wake::Wake;
 const TICK: Duration = Duration::from_millis(5);
 /// Upper bound of a wait with no such task: nothing depends on it.
 const REST: Duration = Duration::from_secs(1);
-/// Consecutive turns one task may take before the others are served.
+/// Consecutive turns one task may take before the others are served, if
+/// the pass has not spent [`BURST_TIME`] first.
 pub(super) const TURNS: usize = 64;
+/// Time a pass over the ready tasks may take before a task that still
+/// advances yields its thread: a turn that moves large publications costs
+/// milliseconds, and 64 of them kept the other tasks of the thread waiting
+/// for 350 ms. A task always gets its first turn of a pass.
+const BURST_TIME: Duration = Duration::from_micros(500);
 const WAKER: Token = Token(usize::MAX);
 const UNREGISTERED_GEN: u64 = u64::MAX;
 static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -71,6 +77,12 @@ pub(crate) trait Driven: Send {
     /// One bounded, non-blocking step using the reactor thread's reusable
     /// scratch buffers. An error is terminal.
     fn turn(&mut self, scratch: &mut super::ReactorScratch) -> Result<Turn, &'static str>;
+    /// The poll reported the descriptor readable, closed for reading or in
+    /// error. Called before the turn that this readiness runs. A task that
+    /// reads only while readiness is owed (it observed EAGAIN since the last
+    /// such report) loses nothing under edge-triggered polling: every
+    /// arrival after that EAGAIN is reported again.
+    fn readable(&mut self) {}
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
 }
@@ -506,6 +518,7 @@ fn run(mut poll: Poll, shared: &Shared) {
                 return;
             }
         }
+        let pass = Instant::now();
         while let Some(slot) = ready.pop_front() {
             let Some(entry) = slots.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
@@ -523,8 +536,11 @@ fn run(mut poll: Poll, shared: &Shared) {
                         if !done.progress {
                             break;
                         }
-                        if turn + 1 == TURNS {
+                        // A turn that advanced moved bytes: its cost dwarfs
+                        // reading the clock.
+                        if turn + 1 == TURNS || pass.elapsed() >= BURST_TIME {
                             entry.queued = true;
+                            break;
                         }
                     }
                     Err(code) => {
@@ -576,11 +592,18 @@ fn run(mut poll: Poll, shared: &Shared) {
         }
         for event in &events {
             let slot = event.token().0;
-            if let Some(Some(entry)) = slots.get_mut(slot)
-                && !entry.queued
-            {
-                entry.queued = true;
-                ready.push_back(slot);
+            if let Some(Some(entry)) = slots.get_mut(slot) {
+                if event.is_readable()
+                    || event.is_read_closed()
+                    || event.is_error()
+                    || event.is_priority()
+                {
+                    entry.task.readable();
+                }
+                if !entry.queued {
+                    entry.queued = true;
+                    ready.push_back(slot);
+                }
             }
         }
         if waiting != 0 && last_tick.elapsed() >= TICK {
@@ -998,6 +1021,88 @@ mod tests {
 
         // Clean up slot 0.
         retire(&poll, slots[0].take().unwrap(), "cancelled");
+    }
+
+    /// A task whose every turn advances and costs a long time (a turn that
+    /// moves 64 KiB publications costs milliseconds) runs one turn of a
+    /// burst only: the other task of its thread is served between any two of
+    /// its turns, not after 64 of them.
+    struct Spinner {
+        stream: TcpStream,
+        id: u8,
+        order: Arc<Mutex<Vec<u8>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Driven for Spinner {
+        fn descriptor(&self) -> RawFd {
+            self.stream.as_raw_fd()
+        }
+        fn turn(
+            &mut self,
+            _scratch: &mut super::super::ReactorScratch,
+        ) -> Result<Turn, &'static str> {
+            if self.stop.load(Ordering::SeqCst) {
+                return Err("stopped");
+            }
+            self.order.lock().unwrap().push(self.id);
+            // Longer than the time budget of a burst, whatever the machine.
+            thread::sleep(BURST_TIME + Duration::from_millis(1));
+            Ok(Turn {
+                progress: true,
+                waiting: false,
+            })
+        }
+        fn finish(self: Box<Self>, _code: &'static str) {}
+    }
+
+    #[test]
+    fn a_task_with_slow_turns_yields_its_thread_after_each_turn() {
+        let pool = Reactors::new(1).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut peers = Vec::new();
+        for id in [1u8, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            peers.push(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let link = pool.link(Wake::new());
+            pool.register(
+                &link,
+                Box::new(Spinner {
+                    stream,
+                    id,
+                    order: order.clone(),
+                    stop: stop.clone(),
+                }),
+            );
+            link.notify();
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // More than two bursts of 64 turns.
+        while order.lock().unwrap().len() < 3 * TURNS && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let order = order.lock().unwrap().clone();
+        assert!(
+            order.len() >= 3 * TURNS,
+            "the tasks ran {} turns",
+            order.len()
+        );
+        // From the first turn of the second task on, neither runs twice in
+        // a row: each burst ends after one slow turn.
+        let both = order.iter().position(|&id| id != order[0]).unwrap();
+        let longest = order[both..]
+            .chunk_by(|a, b| a == b)
+            .map(<[u8]>::len)
+            .max()
+            .unwrap();
+        assert!(
+            longest <= 1,
+            "one task took {longest} consecutive slow turns: {order:?}"
+        );
     }
 
     /// Audit B9: a pool whose second worker cannot start leaves no worker

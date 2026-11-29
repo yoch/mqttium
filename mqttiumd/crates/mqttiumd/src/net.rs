@@ -54,6 +54,11 @@ const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 pub(crate) const READ_BUFFER: usize = 32_768;
 /// Packets or frames one turn may move before other tasks are served.
 const BURST: usize = 64;
+/// Bytes one output turn writes before it ends: 64 frames of 64 KiB cost
+/// one turn 18 ms on the reference x86 host, which every other task of the
+/// thread waited for. The turn reports progress and the reactor runs the
+/// task again while its pass has time.
+const TURN_WRITE_BYTES: usize = 256 * 1024;
 /// Maximum bytes and frames opportunistically coalesced into one write/TLS record.
 const COALESCE_BYTES: usize = 16_384;
 const MAX_COALESCE_FRAMES: usize = 32;
@@ -2299,6 +2304,7 @@ fn spawn_plain(
         parser: Parser::default(),
         stalled: None,
         active: None,
+        read_owed: true,
         #[cfg(test)]
         paused: None,
     };
@@ -2756,6 +2762,11 @@ fn record_heard(core: &ConnCore) {
     core.heard.store(since + 1, Ordering::Relaxed);
 }
 
+/// Whether a retryable read error proves the socket drained (EAGAIN).
+fn clears_read_debt(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+}
+
 fn retryable(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2820,6 +2831,11 @@ struct ScratchSource<'a> {
     /// rests: the task never rests on readiness it has not drained, as
     /// edge-triggered polling requires.
     short: bool,
+    /// The task owes a read (`Task::read_owed`); without it the source
+    /// reads its leftover only and never calls `recv`.
+    may_read: bool,
+    /// A read of this turn returned EAGAIN: the socket is drained.
+    drained: bool,
 }
 
 impl ScratchSource<'_> {
@@ -2851,7 +2867,7 @@ impl ScratchSource<'_> {
     /// unless an earlier read of this turn was short.
     #[inline]
     fn read(&mut self, partial: bool, direct: Option<&mut [u8]>) -> Result<usize, &'static str> {
-        if self.short {
+        if self.short || !self.may_read {
             return Ok(0);
         }
         let into = match direct {
@@ -2859,8 +2875,9 @@ impl ScratchSource<'_> {
             None => &mut *self.scratch,
         };
         let asked = into.len();
-        let count = read_some(self.core, into, partial)?;
+        let (count, drained) = read_some(self.core, into, partial)?;
         self.short = count != 0 && count < asked;
+        self.drained |= drained;
         Ok(count)
     }
 }
@@ -2892,7 +2909,16 @@ impl Drop for ScratchSource<'_> {
 }
 
 /// One read of a non-blocking socket. Zero means nothing is available now.
-fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<usize, &'static str> {
+/// One `recv`, and whether it proved the socket drained. Only EAGAIN
+/// (`WouldBlock`) does: a `TimedOut` (a connection the kernel timed out
+/// reports it once, then end of file) returns no data but leaves the read
+/// owed, so that the next turn reads again and sees the end
+/// (`read_owed_is_cleared_by_eagain_only`).
+fn read_some(
+    core: &ConnCore,
+    into: &mut [u8],
+    partial: bool,
+) -> Result<(usize, bool), &'static str> {
     loop {
         #[cfg(test)]
         core.socket_reads.fetch_add(1, Ordering::Relaxed);
@@ -2900,9 +2926,9 @@ fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<usize, &
             Ok(0) => {
                 return Err(if partial { "truncated_packet" } else { "eof" });
             }
-            Ok(count) => return Ok(count),
+            Ok(count) => return Ok((count, false)),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if retryable(&error) => return Ok(0),
+            Err(error) if retryable(&error) => return Ok((0, clears_read_debt(&error))),
             Err(_) => return Err("read_io"),
         }
     }
@@ -3409,6 +3435,12 @@ struct Task {
     parser: Parser,
     stalled: Option<Box<StalledState>>,
     active: Option<Box<Active>>,
+    /// Readiness to read is owed: set when the task starts and whenever its
+    /// reactor reports the socket readable (`Driven::readable`), cleared
+    /// when a read returns EAGAIN. A turn run for another reason (a frame
+    /// to write, a returned credit with nothing left unread, a deadline)
+    /// does not call `recv` on a socket it already drained.
+    read_owed: bool,
     #[cfg(test)]
     paused: Option<Instant>,
 }
@@ -3452,8 +3484,12 @@ impl Task {
 
     fn output_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
         let mut progressed = false;
+        let mut written = 0usize;
         scratch.reports_batch.clear();
         for _ in 0..BURST {
+            if written >= TURN_WRITE_BYTES {
+                break;
+            }
             if self.active.is_none() {
                 if self.has_stalled_reports() {
                     break;
@@ -3496,6 +3532,7 @@ impl Task {
                         match write_res {
                             Ok(count) if count == total => {
                                 progressed = true;
+                                written += total;
                                 #[cfg(test)]
                                 if frame.correlation.is_some()
                                     && frame.report != WriteReport::None
@@ -3585,6 +3622,7 @@ impl Task {
                     match (&self.core.stream).write(&scratch.coalesce_bytes) {
                         Ok(count) if count == total => {
                             progressed = true;
+                            written += total;
                             for f in scratch.write_batch.drain(..) {
                                 Self::push_completion(
                                     &mut scratch.reports_batch,
@@ -3764,6 +3802,8 @@ impl Task {
             scratch_start: 0,
             scratch_end: 0,
             short: false,
+            may_read: self.read_owed,
+            drained: false,
         };
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
@@ -3791,7 +3831,11 @@ impl Task {
             }
         }
         progressed |= source.short;
+        let drained = source.drained;
         drop(source);
+        if drained {
+            self.read_owed = false;
+        }
         if heard_packet {
             record_heard(&self.core);
         }
@@ -3817,6 +3861,10 @@ impl Task {
 impl Driven for Task {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
+    }
+
+    fn readable(&mut self) {
+        self.read_owed = true;
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -4206,6 +4254,8 @@ mod tests {
         // behind it.
         peer.write_all(&[0x40, 2, 0, 9, 0xe0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
+        // The event of this arrival (`Driven::readable`).
+        task.readable();
         turns(&mut task, &mut scratch);
         assert!(
             firsts(&connection).is_empty(),
@@ -4408,6 +4458,7 @@ mod tests {
             parser: Parser::default(),
             stalled: None,
             active: None,
+            read_owed: true,
             paused: None,
         };
         let (first, key) = correlation(1).unwrap();
@@ -4460,6 +4511,7 @@ mod tests {
             parser: Parser::default(),
             stalled: None,
             active: None,
+            read_owed: true,
             paused: None,
         }
     }
@@ -5367,12 +5419,149 @@ mod tests {
         peer.write_all(&[0xc0, 0, 0xc0, 0, 0xc0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
         let before = connection.socket_reads();
+        task.readable();
         turn_until_rest(&mut task, &mut scratch);
         let reads = connection.socket_reads() - before;
         let mut incoming = VecDeque::new();
         connection.drain_incoming(&mut incoming, 8);
         assert_eq!(incoming.len(), 3, "the burst was not read: {incoming:?}");
         assert_eq!(reads, 2, "one read with data, one EAGAIN");
+    }
+
+    // Reads per scenario (lot12-io). A turn calls `recv` only while the
+    // task owes a read: since its start, or since its reactor last reported
+    // the socket readable (`Driven::readable`), and until a read returns
+    // EAGAIN. The reactor calls `readable` before the turn an event runs;
+    // these tests call it where an event would have come.
+
+    fn rest_and_count(
+        task: &mut Task,
+        scratch: &mut ReactorScratch,
+        connection: &Connection,
+    ) -> usize {
+        let before = connection.socket_reads();
+        turn_until_rest(task, scratch);
+        connection.socket_reads() - before
+    }
+
+    /// A turn run with no readiness (a coordinator wake, a deadline tick)
+    /// on a drained socket calls no `recv`.
+    #[test]
+    fn a_turn_without_readiness_on_a_drained_socket_reads_nothing() {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        assert_eq!(
+            rest_and_count(&mut task, &mut scratch, &connection),
+            1,
+            "the first turn drains"
+        );
+        for _ in 0..3 {
+            assert_eq!(rest_and_count(&mut task, &mut scratch, &connection), 0);
+        }
+    }
+
+    /// A request and its response: the request costs one read with data and
+    /// one EAGAIN; the turns that write the response read nothing.
+    #[test]
+    fn a_request_and_its_response_cost_two_reads_and_no_read_on_the_write() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        rest_and_count(&mut task, &mut scratch, &connection);
+        peer.write_all(&[0xc0, 0]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        task.readable();
+        assert_eq!(
+            rest_and_count(&mut task, &mut scratch, &connection),
+            2,
+            "one read with data, one EAGAIN"
+        );
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        assert_eq!(incoming.len(), 1, "{incoming:?}");
+        connection.try_send_outgoing(pingresp(1)).unwrap();
+        assert_eq!(
+            rest_and_count(&mut task, &mut scratch, &connection),
+            0,
+            "a write-only turn read the socket"
+        );
+        let mut answer = [0u8; 2];
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_exact(&mut answer).unwrap();
+        assert_eq!(answer, [0xd0, 0]);
+    }
+
+    /// The input lane fills while bytes remain unread. When the core takes
+    /// from the lane the task runs again with no new readiness, and still
+    /// reads the rest: a read stopped by credit is still owed.
+    #[test]
+    fn a_read_stopped_by_a_full_lane_is_resumed_without_a_new_edge() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        rest_and_count(&mut task, &mut scratch, &connection);
+        let total = INPUT_SLOTS + 4;
+        let burst: Vec<u8> = (0..total).flat_map(|_| [0xc0u8, 0]).collect();
+        peer.write_all(&burst).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        task.readable();
+        turn_until_rest(&mut task, &mut scratch);
+        let mut incoming = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while incoming.len() < total && Instant::now() < deadline {
+            connection.drain_incoming(&mut incoming, INPUT_SLOTS);
+            // The consumer returned credit: the task runs again, no event.
+            turn_until_rest(&mut task, &mut scratch);
+        }
+        assert_eq!(incoming.len(), total, "the rest of the burst was not read");
+        assert_eq!(rest_and_count(&mut task, &mut scratch, &connection), 0);
+    }
+
+    /// A `TimedOut` read (reported once by a connection the kernel timed
+    /// out, before its end of file) does not count as EAGAIN: the read
+    /// stays owed and the end is seen on the next turn.
+    #[test]
+    fn read_owed_is_cleared_by_eagain_only() {
+        for (kind, clears) in [
+            (io::ErrorKind::WouldBlock, true),
+            (io::ErrorKind::TimedOut, false),
+        ] {
+            assert!(retryable(&io::Error::from(kind)));
+            assert_eq!(clears_read_debt(&io::Error::from(kind)), clears, "{kind:?}");
+        }
+    }
+
+    /// Through a reactor: what arrives after the task rested is read on the
+    /// event it raises, and a frame written in between costs no read.
+    #[test]
+    fn under_a_reactor_an_arrival_after_rest_is_read_and_a_write_costs_no_read() {
+        let (connection, mut peer) = pair();
+        thread::sleep(Duration::from_millis(30));
+        let rest = connection.socket_reads();
+        connection.try_send_outgoing(pingresp(1)).unwrap();
+        let mut answer = [0u8; 2];
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_exact(&mut answer).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            connection.socket_reads(),
+            rest,
+            "the write turn read the socket"
+        );
+        peer.write_all(&[0xc0, 0]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(packet) = connection.incoming.try_recv() {
+                assert!(matches!(packet, Incoming::Packet { first: 0xc0, .. }));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the PINGREQ after rest was not read"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The read that stops after a short `recv` loses no readiness: what
