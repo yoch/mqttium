@@ -68,6 +68,10 @@ pub(crate) struct Turn {
     pub progress: bool,
     /// A deadline is pending inside the task.
     pub waiting: bool,
+    /// The turn knows it left work (bytes not proven drained, output still
+    /// queued, a limit reached): the single-owner pass runs it again only
+    /// then (E3b).
+    pub more: bool,
 }
 
 /// A transport task a reactor drives.
@@ -633,6 +637,11 @@ impl Loop {
                         if !done.progress {
                             break;
                         }
+                        // Single-owner mode: no confirming turn after one
+                        // that drained what it was owed.
+                        if start.is_some() && !done.more && e3(E3B) {
+                            break;
+                        }
                         // A turn that advanced moved bytes: its cost dwarfs
                         // reading the clock. The first advancing turn of a
                         // task is followed by a second one, which usually
@@ -662,6 +671,8 @@ impl Loop {
                 }
             }
             if let Some(code) = ended {
+                // A task that ended publishes terminal facts: an input.
+                note_read(1);
                 if was_waiting {
                     self.waiting -= 1;
                 }
@@ -817,8 +828,45 @@ pub(crate) fn note_bytes(count: usize) {
     }
 }
 
-fn moved_bytes() -> u64 {
+pub(crate) fn moved_bytes() -> u64 {
     MOVED.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the socket bytes this thread read (E3c: a transport step that
+/// read nothing only wrote).
+#[inline]
+pub(crate) fn note_read(count: usize) {
+    if INLINE.load(Ordering::Relaxed) {
+        READ.with(|read| read.set(read.get().wrapping_add(count as u64)));
+    }
+}
+
+/// The bytes this thread read so far.
+pub(crate) fn read_bytes() -> u64 {
+    READ.with(std::cell::Cell::get)
+}
+
+/// Experiment toggles (round 10), `MQTTIUMD_E3` bits, read once.
+#[allow(dead_code)]
+pub(crate) const E3A: u32 = 1;
+pub(crate) const E3B: u32 = 2;
+pub(crate) const E3C: u32 = 4;
+pub(crate) const E3D: u32 = 8;
+
+#[inline]
+pub(crate) fn e3(bit: u32) -> bool {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        std::env::var("MQTTIUMD_E3")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(E3A | E3B | E3C)
+    }) & bit
+        != 0
 }
 
 /// Makes the calling thread the owner of the single-owner loop and ties
@@ -939,6 +987,25 @@ pub(crate) fn inline_wait(timeout: Duration) -> Instant {
     })
 }
 
+/// E3d: one poll without blocking that leaves the owner's signal in
+/// place. `Some(clock)` when it found a ready task or a pending signal.
+pub(crate) fn inline_peek() -> Option<Instant> {
+    OWNED.with(|owned| {
+        let mut guard = owned.borrow_mut();
+        let owned = guard.as_mut()?;
+        let wake = owned.wake.clone();
+        let now = owned
+            .lp
+            .wait_with(&owned.shared, Some(Duration::ZERO), &|| wake.is_pending())
+            .unwrap_or_else(Instant::now);
+        let found = !owned.lp.ready.is_empty() || wake.is_pending();
+        if found {
+            let _ = wake.take();
+        }
+        found.then_some(now)
+    })
+}
+
 /// A pause of the coordinator while it waits for its transports (takeover,
 /// shutdown): in the single-owner mode it drives them meanwhile.
 pub(crate) fn pause(duration: Duration) {
@@ -985,6 +1052,7 @@ mod tests {
             if self.hold.load(Ordering::SeqCst) {
                 return Ok(Turn {
                     progress: false,
+                    more: true,
                     waiting: true,
                 });
             }
@@ -997,6 +1065,7 @@ mod tests {
                         .map_err(|_| "write")?;
                     Ok(Turn {
                         progress: true,
+                        more: true,
                         waiting: false,
                     })
                 }
@@ -1384,6 +1453,7 @@ mod tests {
             thread::sleep(BURST_TIME + Duration::from_millis(1));
             Ok(Turn {
                 progress: true,
+                more: true,
                 waiting: false,
             })
         }

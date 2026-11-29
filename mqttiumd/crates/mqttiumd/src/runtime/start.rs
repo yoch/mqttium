@@ -414,6 +414,8 @@ fn accept_some(
 /// Coordinator steps one single-owner pass may take after its first
 /// transport step before it yields to the next `epoll_wait`.
 const OWNER_STEPS: usize = 8;
+/// E3c: the longest a deferred write completion waits for the next pass.
+const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
 /// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
 ///
@@ -437,6 +439,13 @@ fn serve_single_owner(
     let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
     let mut now = Instant::now();
     let mut leftover = true;
+    let defer = crate::net::e3(crate::net::E3C);
+    let repoll = crate::net::e3(crate::net::E3D);
+    // E3c: write completions left for the next pass (in `ready_peers`).
+    let mut deferred = false;
+    // E3d: the previous pass wrote and the wait after it may poll once
+    // without blocking.
+    let mut wrote = false;
     while !cancel.load(Ordering::Relaxed) {
         #[cfg(test)]
         AFTER_SERVE_CANCEL_CHECK.with(|seam| {
@@ -447,19 +456,35 @@ fn serve_single_owner(
         let timeout = if leftover {
             Duration::ZERO
         } else {
-            runtime.idle_wait_at(now)
+            let idle = runtime.idle_wait_at(now);
+            if deferred {
+                idle.min(DEFERRED_WAIT)
+            } else {
+                idle
+            }
         };
-        now = crate::net::inline_wait(timeout);
+        // E3d: after a pass that wrote, one poll without blocking first.
+        let polled = if wrote && repoll && !timeout.is_zero() {
+            crate::net::inline_peek()
+        } else {
+            None
+        };
+        now = match polled {
+            Some(at) => at,
+            None => crate::net::inline_wait(timeout),
+        };
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),
         };
         let start = crate::net::inline_pass_start(now);
+        let written0 = crate::net::moved_bytes().wrapping_sub(crate::net::read_bytes());
         // The sockets the poll reported are read first, so that the
         // coordinator step below takes what they carried.
         // A pass whose reads spent the budget still takes one coordinator
         // step: timers and other peers are not starved by a flood.
         leftover = crate::net::inline_drive(&start).spent;
+        deferred = false;
         let mut steps = 0;
         loop {
             let before = runtime.progress;
@@ -468,6 +493,7 @@ fn serve_single_owner(
             let _ = crate::wake::take_owner_signal();
             runtime.turn_at(now)?;
             // The writes the step produced leave now.
+            let read0 = crate::net::read_bytes();
             let drive = crate::net::inline_drive(&start);
             // A transport that published to the coordinator (an input, a
             // write completion) signalled the owner.
@@ -478,6 +504,18 @@ fn serve_single_owner(
                 break;
             }
             let turned = runtime.progress != before;
+            // E3c: a transport step that only wrote published write
+            // completions and no input; they wait in `ready_peers` for the
+            // next pass (bounded by DEFERRED_WAIT) unless the core has
+            // other work.
+            if defer
+                && drive.ran
+                && crate::net::read_bytes() == read0
+                && (!turned || runtime.settled_but_peers())
+            {
+                deferred = true;
+                break;
+            }
             if !drive.ran && !signalled && (!turned || runtime.settled()) {
                 break;
             }
@@ -486,6 +524,7 @@ fn serve_single_owner(
                 break;
             }
         }
+        wrote = crate::net::moved_bytes().wrapping_sub(crate::net::read_bytes()) != written0;
         // An expiry scan that can go on has no producer to announce it.
         leftover |= !accepts_drained
             || runtime.message_scan_left

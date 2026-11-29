@@ -2234,7 +2234,8 @@ pub fn single_owner() -> bool {
 }
 
 pub(crate) use reactor::{
-    inline_drive, inline_has_work, inline_pass_start, inline_wait, install_inline, pause,
+    E3B, E3C, E3D, e3, inline_drive, inline_has_work, inline_pass_start, inline_peek, inline_wait,
+    install_inline, moved_bytes, pause, read_bytes,
 };
 
 /// Defers the wake-ups of the reactor threads until the guard is dropped.
@@ -2955,6 +2956,7 @@ fn read_some(
             }
             Ok(count) => {
                 reactor::note_bytes(count);
+                reactor::note_read(count);
                 return Ok((count, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -3935,11 +3937,15 @@ impl Driven for Task {
             }
         }
         progress |= self.input_turn(scratch)?;
+        let stalled = self.stalled.as_ref().is_some_and(|s| !s.is_empty());
         Ok(Turn {
             progress,
-            waiting: self.active.is_some()
-                || self.parser.is_partial()
-                || self.stalled.as_ref().is_some_and(|s| !s.is_empty()),
+            waiting: self.active.is_some() || self.parser.is_partial() || stalled,
+            more: self.read_owed
+                || stalled
+                || self.leftover.is_some()
+                || self.active.is_some()
+                || self.core.outgoing_pending.load(Ordering::Acquire),
         })
     }
 

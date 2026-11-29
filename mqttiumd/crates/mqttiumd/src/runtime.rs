@@ -1420,7 +1420,17 @@ impl Runtime<'_> {
     /// (whose std-channel peers are polled every pass) and file-polled test
     /// controls keep the confirming pass. Wall-clock work is bounded by
     /// `idle_wait`, as after an idle pass.
+    /// `settled` but for the peers listed as pending (E3c): they are
+    /// visited on the next pass, at most `DEFERRED_WAIT` later.
+    pub(super) fn settled_but_peers(&self) -> bool {
+        self.settled_core()
+    }
+
     fn settled(&self) -> bool {
+        self.pending_peers.is_empty() && self.settled_core()
+    }
+
+    fn settled_core(&self) -> bool {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
             return false;
@@ -1441,7 +1451,6 @@ impl Runtime<'_> {
             && self.deferred_retries == 0
             && self.deferred_inputs.is_empty()
             && self.pending_work.is_empty()
-            && self.pending_peers.is_empty()
             && self.will_connects.is_empty()
             && !self.stale_frames_dirty
             && self.owner.outbox_is_empty()
