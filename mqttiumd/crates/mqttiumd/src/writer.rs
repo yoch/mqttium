@@ -1533,11 +1533,15 @@ pub(crate) struct DirectWriter {
     last_snapshot_check: Instant,
     /// Scripted store answers of the runtime tests (`ScriptedReply`).
     #[cfg(test)]
-    pub(crate) script: Option<Box<dyn FnMut(&Recipe) -> ScriptedReply>>,
+    pub(crate) script: Option<StoreScript>,
     /// Every operation the store executed or refused without executing, in order.
     #[cfg(test)]
     pub(crate) executions: Vec<(OperationId, bool)>,
 }
+
+/// The script of a direct store in the runtime tests.
+#[cfg(test)]
+pub(crate) type StoreScript = Box<dyn FnMut(&Recipe) -> ScriptedReply>;
 
 /// What a scripted direct store does with one `Persist` (runtime tests).
 #[cfg(test)]

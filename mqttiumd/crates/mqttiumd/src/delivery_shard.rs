@@ -823,6 +823,7 @@ impl ShardPool {
 
     /// Clean ordered shutdown: stops every delivery shard and joins its thread
     /// so all in-flight shard store commands drain before the `Writer` stops.
+    #[cfg(test)]
     pub(crate) fn shutdown(self, budget: Duration) -> Result<(), Failure> {
         self.shutdown_reporting(budget).0
     }
