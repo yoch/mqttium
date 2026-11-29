@@ -667,8 +667,16 @@ impl EffectSink for Sink<'_, '_> {
                         return refused(effect, SubmitBlock::Closed);
                     }
                 };
+                // exp(lazy-written): the receipt of a PUBACK frees only the
+                // publisher's own credit and frame slot; the core takes it at
+                // its next pass instead of being woken for it.
+                let lazy = !cfg!(any(test, feature = "test-hooks"))
+                    && kind == FrameKind::Puback
+                    && !self.shards_active;
                 let report = if cfg!(any(test, feature = "test-hooks")) && terminal.is_some() {
                     net::WriteReport::CompleteAndWireProgress
+                } else if lazy {
+                    net::WriteReport::Lazy
                 } else {
                     net::WriteReport::Complete
                 };
@@ -686,6 +694,10 @@ impl EffectSink for Sink<'_, '_> {
                 };
                 match sent {
                     Ok(()) => {
+                        if lazy {
+                            peer.lazy_out = peer.lazy_out.saturating_add(1);
+                            self.lazy_written.push(generation);
+                        }
                         if let Some((key, target)) = binding {
                             self.outgoing_bindings.insert(key, target);
                         }

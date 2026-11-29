@@ -328,6 +328,9 @@ struct Peer {
     /// Listed in `Runtime::shrink_due`: active since its queues were last
     /// shrunk.
     shrink_listed: bool,
+    /// exp(lazy-written): PUBACK frames sent with a lazy receipt not yet
+    /// collected.
+    lazy_out: u16,
 }
 /// The packets kept behind a waiting publication: one more lane of them,
 /// and no more bytes than one packet of the largest size.
@@ -845,6 +848,12 @@ struct Runtime<'a> {
     scratch_responses: Vec<Response>,
     sink_close: Vec<(ConnectionGeneration, &'static str)>,
     sink_mark_pending: Vec<ConnectionGeneration>,
+    sink_lazy: Vec<ConnectionGeneration>,
+    /// exp(lazy-written): connections with PUBACK receipts that do not wake
+    /// the core; every pass visits them.
+    lazy_peers: FlatSet<ConnectionGeneration>,
+    /// The last value stored in `net::WRITTEN_WANTED`.
+    written_wanted: bool,
     sink_work_targets: Vec<SessionId>,
     sink_attach_ready: Vec<ConnectionKey>,
     sink_suback_ready: Vec<SessionId>,
@@ -1303,6 +1312,13 @@ impl Runtime<'_> {
         self.drain_pending_work();
         self.dispatch()?;
         self.writer.maybe_periodic_snapshot(now);
+        // exp(lazy-written): while something waits for capacity or a peer
+        // keeps the core polling, every write receipt wakes the core.
+        let wanted = self.capacity_waiters != 0 || !self.pending_peers.is_empty();
+        if wanted != self.written_wanted {
+            self.written_wanted = wanted;
+            net::WRITTEN_WANTED.store(wanted, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -1460,6 +1476,17 @@ impl Runtime<'_> {
         if self.message_scan_left || self.session_scan_left {
             return None;
         }
+        // exp(lazy-written): `WRITTEN_WANTED` was stored before this look;
+        // a receipt published before it was read without waking the core.
+        if self.written_wanted
+            && self.lazy_peers.iter().any(|generation| {
+                self.peers
+                    .get(generation)
+                    .is_some_and(|peer| peer.io.has_pending_written())
+            })
+        {
+            return None;
+        }
         (idle || (accepts_drained && self.settled())).then(|| self.idle_wait_at(now))
     }
 
@@ -1577,6 +1604,7 @@ impl Runtime<'_> {
                 will_managed: false,
                 has_opened_by: false,
                 shrink_listed: false,
+                lazy_out: 0,
             },
         );
         self.events
@@ -3217,6 +3245,7 @@ impl Runtime<'_> {
                         shard_suback_ready: &mut self.sink_suback_ready,
                         close: &mut self.sink_close,
                         mark_pending_peers: &mut self.sink_mark_pending,
+                        lazy_written: &mut self.sink_lazy,
                         pending_work_targets: &mut self.sink_work_targets,
                         direct_skip_next_deadline: false,
                         wake_control: false,
@@ -3365,6 +3394,9 @@ impl Runtime<'_> {
                         for generation in self.sink_mark_pending.drain(..) {
                             self.pending_peers.insert(generation);
                         }
+                    }
+                    for generation in self.sink_lazy.drain(..) {
+                        self.lazy_peers.insert(generation);
                     }
                     if !self.sink_attach_ready.is_empty() || !self.sink_suback_ready.is_empty() {
                         self.inline_shard_ready()?;
@@ -4084,6 +4116,7 @@ impl Runtime<'_> {
             shard_suback_ready: &mut self.sink_suback_ready,
             close: &mut self.sink_close,
             mark_pending_peers: &mut self.sink_mark_pending,
+            lazy_written: &mut self.sink_lazy,
             pending_work_targets: &mut self.sink_work_targets,
             direct_skip_next_deadline: false,
             wake_control: false,
@@ -4107,6 +4140,9 @@ impl Runtime<'_> {
             for generation in self.sink_mark_pending.drain(..) {
                 self.pending_peers.insert(generation);
             }
+        }
+        for generation in self.sink_lazy.drain(..) {
+            self.lazy_peers.insert(generation);
         }
         if !self.sink_attach_ready.is_empty() {
             let mut ready = std::mem::take(&mut self.sink_attach_ready);
@@ -5665,6 +5701,7 @@ impl Runtime<'_> {
             >= Duration::from_millis(100);
         self.ready_peers.drain_into(&mut self.ready_raw);
         keys.extend(self.pending_peers.iter().copied());
+        keys.extend(self.lazy_peers.iter().copied());
         keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
         #[cfg(test)]
         for (&generation, peer) in self.peers.iter() {
@@ -5730,6 +5767,9 @@ impl Runtime<'_> {
                     None => {
                         if !self.pending_peers.is_empty() {
                             self.pending_peers.remove(&generation);
+                        }
+                        if !self.lazy_peers.is_empty() {
+                            self.lazy_peers.remove(&generation);
                         }
                         continue;
                     }
@@ -6789,6 +6829,15 @@ impl Runtime<'_> {
         }
         let generation = connection.generation;
         let (kind, id) = (pending.kind, pending.packet_id);
+        if kind == FrameKind::Puback
+            && let Some(peer) = self.peers.get_mut(&generation)
+            && peer.lazy_out != 0
+        {
+            peer.lazy_out -= 1;
+            if peer.lazy_out == 0 {
+                self.lazy_peers.remove(&generation);
+            }
+        }
         if kind == FrameKind::Publish0 {
             self.events
                 .emit_with("frame_written", || {
@@ -7247,6 +7296,7 @@ struct Sink<'a, 'b> {
     limits: Limits,
     close: &'a mut Vec<(ConnectionGeneration, &'static str)>,
     mark_pending_peers: &'a mut Vec<ConnectionGeneration>,
+    lazy_written: &'a mut Vec<ConnectionGeneration>,
     pending_work_targets: &'a mut Vec<SessionId>,
     direct_skip_next_deadline: bool,
     wake_control: bool,

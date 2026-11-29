@@ -249,6 +249,9 @@ fn with_runtime_at(
         scratch_responses: Vec::new(),
         sink_close: Vec::new(),
         sink_mark_pending: Vec::new(),
+        sink_lazy: Vec::new(),
+        lazy_peers: FlatSet::new(),
+        written_wanted: false,
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),
         sink_suback_ready: Vec::new(),
@@ -453,6 +456,7 @@ fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
             will_managed: false,
             has_opened_by: false,
             shrink_listed: false,
+            lazy_out: 0,
         },
     );
     (generation, client)
@@ -9242,6 +9246,9 @@ fn direct_runtime<'a>(
         scratch_responses: Vec::new(),
         sink_close: Vec::new(),
         sink_mark_pending: Vec::new(),
+        sink_lazy: Vec::new(),
+        lazy_peers: FlatSet::new(),
+        written_wanted: false,
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),
         sink_suback_ready: Vec::new(),

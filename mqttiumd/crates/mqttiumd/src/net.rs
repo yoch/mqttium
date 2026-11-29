@@ -294,7 +294,15 @@ pub enum WriteReport {
     /// Emit both `WireProgress` (when correlated) and `Written::Complete`.
     #[default]
     CompleteAndWireProgress,
+    /// exp(lazy-written): emit `Written::Complete` without waking the core,
+    /// unless the connection is closing or the core asked for receipts
+    /// (`WRITTEN_WANTED`). The core harvests it at its next pass.
+    Lazy,
 }
+
+/// exp(lazy-written): the core waits for something a write receipt frees;
+/// every receipt wakes it while this is set.
+pub(crate) static WRITTEN_WANTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
 pub struct Write {
@@ -1450,6 +1458,7 @@ impl ConnCore {
                 Err(_) => return Err("write_result_queue_full"),
             };
             let mut pushed_written = false;
+            let mut pushed_eager = false;
             let mut pushed_progress = false;
             full_code = None;
             // Older receipts lead. A retained input packet is independent of
@@ -1460,11 +1469,16 @@ impl ConnCore {
                 .or_else(|| fresh.next())
             {
                 match report {
-                    Report::Written(w) => {
+                    report @ (Report::Written(_) | Report::LazyWritten(_)) => {
+                        let lazy = matches!(report, Report::LazyWritten(_));
+                        let (Report::Written(w) | Report::LazyWritten(w)) = report else {
+                            unreachable!("matched a receipt")
+                        };
                         if state.alive & ALIVE_WRITTEN_RX == 0 {
                             return Err("write_result_queue_full");
                         }
                         if state.written.len() >= WRITTEN_SLOTS {
+                            // A stalled receipt wakes the core when it goes.
                             stalled
                                 .get_or_insert_with(Default::default)
                                 .reports
@@ -1474,6 +1488,7 @@ impl ConnCore {
                         }
                         state.written.push_back(w);
                         pushed_written = true;
+                        pushed_eager |= !lazy;
                     }
                     Report::Progress(p) => {
                         if state.alive & ALIVE_PROG_RX == 0 {
@@ -1510,7 +1525,16 @@ impl ConnCore {
                 }
                 #[cfg(test)]
                 self.changed.notify_one();
-                self.mark_active();
+                // exp(lazy-written): a batch of lazy receipts only is left
+                // for the core's next pass, unless the core waits for one
+                // or the connection closes. Read after the publication.
+                if pushed_eager
+                    || pushed_progress
+                    || self.closing.load(Ordering::SeqCst)
+                    || WRITTEN_WANTED.load(Ordering::SeqCst)
+                {
+                    self.mark_active();
+                }
             }
             if full_code.is_none() {
                 if stalled.as_ref().is_some_and(|s| s.is_empty()) {
@@ -1904,7 +1928,7 @@ impl ConnCore {
             if let Some(st) = stalled {
                 for report in st.reports {
                     match report {
-                        Report::Written(w) => {
+                        Report::Written(w) | Report::LazyWritten(w) => {
                             if state.alive & ALIVE_WRITTEN_RX == 0
                                 || state.written.len() >= WRITTEN_SLOTS
                             {
@@ -2771,6 +2795,8 @@ fn retryable(error: &io::Error) -> bool {
 
 pub(super) enum Report {
     Written(Written),
+    /// A receipt that does not wake the core by itself.
+    LazyWritten(Written),
     Progress(WireProgress),
 }
 
@@ -3451,7 +3477,12 @@ impl Task {
         {
             reports.push(Report::Progress(WireProgress { effect, connection }));
         }
-        if report != WriteReport::None {
+        if report == WriteReport::Lazy {
+            reports.push(Report::LazyWritten(Written::Complete {
+                correlation,
+                bytes,
+            }));
+        } else if report != WriteReport::None {
             reports.push(Report::Written(Written::Complete { correlation, bytes }));
         }
     }
