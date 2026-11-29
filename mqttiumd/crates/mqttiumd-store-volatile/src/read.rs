@@ -71,7 +71,7 @@ pub(crate) fn delivery_claim(
     }) {
         return Err(ReadError::InvalidData);
     }
-    let Some(claim) = store.outbound.get(&delivery) else {
+    let Some(claim) = store.outbound_view(&delivery) else {
         return if record.phase == ObligationPhase::Pending {
             Ok(None)
         } else {
@@ -91,8 +91,7 @@ pub(crate) fn delivery_claim(
         await_pubcomp: record.phase == ObligationPhase::AwaitPubcomp,
     };
     let timed = store
-        .publications
-        .get(&delivery.publication)
+        .publication_view(&delivery.publication)
         .is_some_and(|p| p.expiry.is_some());
     if !claim.valid_for(record.qos, timed) {
         return Err(ReadError::InvalidData);
@@ -106,8 +105,7 @@ pub(crate) fn check_delivery_metadata(
     record: &ObligationRecord,
 ) -> Result<(), ReadError> {
     let publication = store
-        .publications
-        .get(&delivery.publication)
+        .publication_view(&delivery.publication)
         .ok_or(ReadError::InvalidData)?;
     if let Some(expiry) = publication.expiry() {
         expiry.deadline().map_err(|_| ReadError::InvalidData)?;
@@ -291,8 +289,16 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         store.routes.len(),
         store.sessions.len(),
         store.inbound.len(),
-        store.obligations.len(),
-        store.outbound.len(),
+        store
+            .obligations
+            .len()
+            .checked_add(store.inline_live.len())
+            .ok_or(ReadError::LimitExceeded)?,
+        store
+            .outbound
+            .len()
+            .checked_add(store.inline_live.len())
+            .ok_or(ReadError::LimitExceeded)?,
         store.operations.len(),
         store.fences.len(),
         store.receipt_frontiers.len(),
@@ -305,6 +311,7 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
         store.sessions.len(),
         store.inbound.len(),
         store.obligations.len(),
+        store.inline_live.len(),
         store.operations.len(),
         store.fences.len(),
         store.receipt_frontiers.len(),
@@ -339,6 +346,13 @@ pub(crate) fn check_inventory_bound(store: &VolatileStore) -> Result<(), ReadErr
             .ok_or(ReadError::InvalidData)?;
         delivery_claim(store, delivery, record)?;
     }
+    for (publication, row) in store.inline_live.iter() {
+        let delivery = DeliveryId {
+            publication,
+            index: 0,
+        };
+        delivery_claim(store, delivery, &row.obligation())?;
+    }
     Ok(())
 }
 
@@ -353,10 +367,13 @@ pub(crate) fn check_message_observation(
     Ok(())
 }
 
+/// Called by the expiry sweep only, after it moved the inline rows to the
+/// general tables.
 pub(crate) fn check_message_candidate(
     store: &VolatileStore,
     id: PublicationId,
 ) -> Result<(), ReadError> {
+    debug_assert!(store.inline_live.is_empty(), "sweep reads general rows");
     let publication = store.publications.get(&id).ok_or(ReadError::InvalidData)?;
     if let Some(expiry) = publication.expiry() {
         if expiry.observed.domain == [0; 32] {
@@ -509,6 +526,8 @@ pub(crate) fn work_page(
         return Err(ReadError::LimitExceeded);
     }
     if !store.validated {
+        // Inline rows are only created in a validated store.
+        debug_assert!(store.inline_live.is_empty());
         check_inventory_bound(store)?;
         for (delivery, record) in store.obligations.iter() {
             if record.target == session {
@@ -526,16 +545,14 @@ pub(crate) fn work_page(
                 break;
             }
             let record = store
-                .obligations
-                .get(&delivery)
+                .obligation_view(&delivery)
                 .ok_or(ReadError::InvalidData)?;
+            let record = &record;
             let publication = store
-                .publications
-                .get(&delivery.publication)
+                .publication_view(&delivery.publication)
                 .ok_or(ReadError::InvalidData)?;
             let payload = store
-                .payloads
-                .get(&publication.payload)
+                .payload_view(&delivery.publication, &publication.payload)
                 .ok_or(ReadError::InvalidData)?;
             meter.field(publication.topic.len(), store.limits.max_topic_bytes)?;
             meter.field(payload.bytes.len(), store.limits.max_payload_bytes)?;
@@ -595,7 +612,7 @@ enum FactRef<'a> {
     Inbound(mqttiumd_contract::ids::InboundPacketId, &'a InboundRecord),
     Operation(OperationId, &'a crate::VOperation),
     Fence(OperationId),
-    Outbound(DeliveryId, &'a ObligationRecord),
+    Outbound(DeliveryId, ObligationRecord),
     ReceiptFrontier(ReceiptClosure),
 }
 
@@ -679,15 +696,14 @@ impl FactRef<'_> {
             }
             Self::Outbound(delivery, record) => {
                 meter.field(32, 32)?;
-                let claim = delivery_claim(store, delivery, record)?;
+                let claim = delivery_claim(store, delivery, &record)?;
                 RecoveredFact::OutboundDelivery {
                     delivery,
                     target: record.target,
                     target_revision: record.target_revision,
                     qos: record.qos,
                     expiry: store
-                        .publications
-                        .get(&delivery.publication)
+                        .publication_view(&delivery.publication)
                         .ok_or(ReadError::InvalidData)?
                         .expiry(),
                     started: claim.is_some_and(|c| c.started),
@@ -736,7 +752,20 @@ fn inventory(store: &VolatileStore) -> impl Iterator<Item = FactRef<'_>> {
         .inbound
         .iter()
         .map(|((_, packet), marker)| FactRef::Inbound(*packet, marker));
-    let mut obligations: Vec<(DeliveryId, &ObligationRecord)> = store.obligations.iter().collect();
+    let mut obligations: Vec<(DeliveryId, ObligationRecord)> = store
+        .obligations
+        .iter()
+        .map(|(id, record)| (id, *record))
+        .chain(store.inline_live.iter().map(|(publication, row)| {
+            (
+                DeliveryId {
+                    publication,
+                    index: 0,
+                },
+                row.obligation(),
+            )
+        }))
+        .collect();
     obligations.sort_unstable_by_key(|(id, _)| *id);
     let obligations = obligations
         .into_iter()
@@ -960,6 +989,30 @@ pub(crate) fn build_snapshot(
             },
         );
     }
+    for (id, row) in store.inline_live.iter() {
+        meter.field(32, 32)?;
+        meter.field(row.topic.len(), store.limits.max_topic_bytes)?;
+        meter.charge(
+            248usize
+                .checked_add(row.topic.len())
+                .ok_or(ReadError::LimitExceeded)?,
+        )?;
+        let record = row.publication();
+        publications.insert(
+            id,
+            PublicationRecord {
+                expiry: None,
+                properties: None,
+                retained_version: None,
+                operation: record.operation,
+                source: record.source,
+                topic: record.topic.as_slice().to_vec(),
+                qos: record.qos,
+                retain: record.retain,
+                payload: record.payload,
+            },
+        );
+    }
     let mut payloads = BTreeMap::new();
     for (id, record) in store.payloads.iter() {
         meter.field(32, 32)?;
@@ -977,12 +1030,39 @@ pub(crate) fn build_snapshot(
             },
         );
     }
+    for (_, row) in store.inline_live.iter() {
+        meter.field(32, 32)?;
+        meter.field(row.payload.len(), store.limits.max_payload_bytes)?;
+        meter.charge(
+            168usize
+                .checked_add(row.payload.len())
+                .ok_or(ReadError::LimitExceeded)?,
+        )?;
+        payloads.insert(
+            row.payload_id,
+            PayloadRecord {
+                bytes: row.payload.as_slice().to_vec(),
+                references: 1,
+            },
+        );
+    }
     let mut obligations = BTreeMap::new();
     for (delivery, record) in store.obligations.iter() {
         check_delivery_metadata(store, delivery, record)?;
         meter.field(32, 32)?;
         meter.charge(208)?;
         obligations.insert(delivery, *record);
+    }
+    for (publication, row) in store.inline_live.iter() {
+        let delivery = DeliveryId {
+            publication,
+            index: 0,
+        };
+        let record = row.obligation();
+        check_delivery_metadata(store, delivery, &record)?;
+        meter.field(32, 32)?;
+        meter.charge(208)?;
+        obligations.insert(delivery, record);
     }
     let mut outbound = BTreeMap::new();
     for (delivery, out) in store.outbound.iter() {
@@ -994,6 +1074,16 @@ pub(crate) fn build_snapshot(
             .ok_or(ReadError::InvalidData)?;
         delivery_claim(store, delivery, record)?;
         outbound.insert(delivery, *out);
+    }
+    for (publication, row) in store.inline_live.iter() {
+        let delivery = DeliveryId {
+            publication,
+            index: 0,
+        };
+        meter.field(32, 32)?;
+        meter.charge(232)?;
+        delivery_claim(store, delivery, &row.obligation())?;
+        outbound.insert(delivery, row.outbound());
     }
     for _ in store.inbound.values() {
         meter.field(32, 32)?;
