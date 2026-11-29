@@ -1461,16 +1461,36 @@ impl DeliveryShardWorker {
         push_terminal_back(&mut self.terminal_inputs, &mut self.terminal_by_conn, input);
     }
 
+    /// Whether a write report of `effect` for `connection`, which came by
+    /// the route of `route`, names a pending frame: none (`false`), or the
+    /// frame queued for that connection on that route. Anything else is
+    /// `frame_connection_mismatch`, decided before the report changes
+    /// anything.
+    fn written_frame_is_pending(
+        &self,
+        route: ConnectionGeneration,
+        effect: EffectId,
+        connection: ConnectionKey,
+    ) -> Result<bool, Failure> {
+        let Some(frame) = self.frames.get(&effect) else {
+            return Ok(false);
+        };
+        if frame.connection != connection || connection.generation != route {
+            return Err(Failure::plain("frame_connection_mismatch"));
+        }
+        Ok(true)
+    }
+
     fn handle_written(
         &mut self,
-        _generation: ConnectionGeneration,
+        route: ConnectionGeneration,
         written: Written,
     ) -> Result<(), Failure> {
         match written {
             Written::Started {
                 correlation: Some((effect, connection)),
             } => {
-                if self.frames.contains_key(&effect) {
+                if self.written_frame_is_pending(route, effect, connection)? {
                     self.push_terminal_back(Input::FrameResult {
                         effect,
                         connection,
@@ -1482,10 +1502,9 @@ impl DeliveryShardWorker {
                 correlation: Some((effect, connection)),
                 reason,
             } => {
-                if let Some(frame) = self.frames.remove(&effect) {
-                    if frame.connection != connection {
-                        return Err(Failure::plain("frame_connection_mismatch"));
-                    }
+                if self.written_frame_is_pending(route, effect, connection)?
+                    && let Some(frame) = self.frames.remove(&effect)
+                {
                     if frame.kind == FrameKind::Publish0 {
                         let drop_reason = match reason {
                             mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired => {
@@ -1513,10 +1532,9 @@ impl DeliveryShardWorker {
                 correlation: Some((effect, connection)),
                 bytes,
             } => {
-                if let Some(frame) = self.frames.remove(&effect) {
-                    if frame.connection != connection {
-                        return Err(Failure::plain("frame_connection_mismatch"));
-                    }
+                if self.written_frame_is_pending(route, effect, connection)?
+                    && let Some(frame) = self.frames.remove(&effect)
+                {
                     if frame.kind == FrameKind::Publish0 {
                         self.events
                             .emit_with("frame_written", || {
@@ -1561,7 +1579,9 @@ impl DeliveryShardWorker {
                 correlation: Some((effect, connection)),
                 code,
             } => {
-                if let Some(frame) = self.frames.remove(&effect) {
+                if self.written_frame_is_pending(route, effect, connection)?
+                    && let Some(frame) = self.frames.remove(&effect)
+                {
                     // As the coordinator's `retained_write_failed`: a frame
                     // journaled `effect_retained` ends with a terminal entry.
                     if frame.was_retained {
