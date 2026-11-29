@@ -4608,12 +4608,14 @@ mod tests {
                 let mut sink = Vec::new();
                 struct VecSink<'a>(&'a mut Vec<OwnedEffect>);
                 impl mqttiumd_contract::effects::EffectSink for VecSink<'_> {
-                    fn try_submit(
+                    fn offer<'o>(
                         &mut self,
-                        effect: OwnedEffect,
-                    ) -> mqttiumd_contract::effects::SubmitResult {
+                        offer: mqttiumd_contract::effects::EffectOffer<'o>,
+                    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+                        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
                         self.0.push(effect);
                         mqttiumd_contract::effects::SubmitResult::Accepted
+                    })
                     }
                 }
                 let _ = outbox.dispatch(&mut VecSink(&mut sink));
@@ -4833,12 +4835,14 @@ mod tests {
             let mut sink = Vec::new();
             struct VecSink<'a>(&'a mut Vec<OwnedEffect>);
             impl mqttiumd_contract::effects::EffectSink for VecSink<'_> {
-                fn try_submit(
+                fn offer<'o>(
                     &mut self,
-                    effect: OwnedEffect,
-                ) -> mqttiumd_contract::effects::SubmitResult {
+                    offer: mqttiumd_contract::effects::EffectOffer<'o>,
+                ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+                    offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
                     self.0.push(effect);
                     mqttiumd_contract::effects::SubmitResult::Accepted
+                })
                 }
             }
             let _ = outbox.dispatch(&mut VecSink(&mut sink));

@@ -28,8 +28,7 @@ use serde_json::{Value, json};
 
 use mqttiumd_contract::capacity::{PayloadBytes, WorkUnits};
 use mqttiumd_contract::effects::{
-    Effect, EffectSink, Input, Outbox, OwnedEffect, OwnerAuthority, RecoveredFact, SubmitBlock,
-    SubmitResult,
+    Effect, EffectSink, Input, Outbox, OwnerAuthority, RecoveredFact, SubmitBlock, SubmitResult,
 };
 use mqttiumd_contract::ids::{
     AccountId, ConnectionGeneration, ConnectionKey, DeadlineToken, EffectId, LogicalDuration,
@@ -508,7 +507,11 @@ impl<S: DurableStore> Sink<'_, S> {
 }
 
 impl<S: DurableStore> EffectSink for Sink<'_, S> {
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+    fn offer<'o>(
+        &mut self,
+        offer: mqttiumd_contract::effects::EffectOffer<'o>,
+    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
         if self.stop.is_some() {
             return SubmitResult::NotSubmitted {
                 effect,
@@ -641,6 +644,7 @@ impl<S: DurableStore> EffectSink for Sink<'_, S> {
                 reason: SubmitBlock::Closed,
             },
         }
+    })
     }
 }
 

@@ -791,9 +791,14 @@ mod tests {
     };
     struct Taking(Vec<OwnedEffect>);
     impl EffectSink for Taking {
-        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+        fn offer<'o>(
+            &mut self,
+            offer: crate::contract::effects::EffectOffer<'o>,
+        ) -> crate::contract::effects::SubmitDecision<'o> {
+            offer.submit_with(|effect: crate::contract::effects::OwnedEffect| -> crate::contract::effects::SubmitResult {
             self.0.push(effect);
             SubmitResult::Accepted
+        })
         }
     }
     fn drain(owner: &mut Owner) -> Vec<(EffectId, Effect)> {

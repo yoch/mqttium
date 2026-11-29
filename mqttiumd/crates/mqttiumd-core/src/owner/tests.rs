@@ -131,9 +131,14 @@ const GRANT: TurnGrant = TurnGrant {
 struct Taking(Vec<OwnedEffect>);
 
 impl EffectSink for Taking {
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+    fn offer<'o>(
+        &mut self,
+        offer: crate::contract::effects::EffectOffer<'o>,
+    ) -> crate::contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: crate::contract::effects::OwnedEffect| -> crate::contract::effects::SubmitResult {
         self.0.push(effect);
         SubmitResult::Accepted
+    })
     }
 }
 
@@ -7035,7 +7040,11 @@ fn receipt_collection_bypasses_blocked_network_without_starting_a_refused_attemp
         accept_collection: bool,
     }
     impl EffectSink for Controls {
-        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+        fn offer<'o>(
+            &mut self,
+            offer: crate::contract::effects::EffectOffer<'o>,
+        ) -> crate::contract::effects::SubmitDecision<'o> {
+            offer.submit_with(|effect: crate::contract::effects::OwnedEffect| -> crate::contract::effects::SubmitResult {
             let accept = matches!(effect.effect(), Effect::CollectReceipts { .. })
                 && self.accept_collection
                 || matches!(effect.effect(), Effect::ArmDeadline { .. });
@@ -7048,6 +7057,7 @@ fn receipt_collection_bypasses_blocked_network_without_starting_a_refused_attemp
                     reason: crate::contract::effects::SubmitBlock::QueueFull,
                 }
             }
+        })
         }
     }
     let mut world = World::recovered();

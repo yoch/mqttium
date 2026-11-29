@@ -160,7 +160,11 @@ impl Sink<'_, '_> {
     }
 }
 impl EffectSink for Sink<'_, '_> {
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+    fn offer<'o>(
+        &mut self,
+        offer: mqttiumd_contract::effects::EffectOffer<'o>,
+    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
         let id = effect.id();
         let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
         // A held reply stays out of `inputs` only while nothing but its
@@ -1042,6 +1046,7 @@ impl EffectSink for Sink<'_, '_> {
             }
             _ => self.submit_cold(effect),
         }
+    })
     }
 }
 

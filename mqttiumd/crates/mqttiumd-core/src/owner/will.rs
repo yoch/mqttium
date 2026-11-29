@@ -407,9 +407,14 @@ mod tests {
     };
     struct Taking(Vec<(EffectId, Effect)>);
     impl EffectSink for Taking {
-        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+        fn offer<'o>(
+            &mut self,
+            offer: crate::contract::effects::EffectOffer<'o>,
+        ) -> crate::contract::effects::SubmitDecision<'o> {
+            offer.submit_with(|effect: crate::contract::effects::OwnedEffect| -> crate::contract::effects::SubmitResult {
             self.0.push(effect.into_parts());
             SubmitResult::Accepted
+        })
         }
     }
     fn nz(value: u32) -> NonZeroU32 {
@@ -993,7 +998,11 @@ mod tests {
         refuse_persist: bool,
     }
     impl EffectSink for ControlsOnly {
-        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+        fn offer<'o>(
+            &mut self,
+            offer: crate::contract::effects::EffectOffer<'o>,
+        ) -> crate::contract::effects::SubmitDecision<'o> {
+            offer.submit_with(|effect: crate::contract::effects::OwnedEffect| -> crate::contract::effects::SubmitResult {
             if matches!(effect.effect(), Effect::EmitFrame { .. })
                 || (self.refuse_persist && matches!(effect.effect(), Effect::Persist { .. }))
             {
@@ -1005,6 +1014,7 @@ mod tests {
                 self.taken.push(effect.into_parts());
                 SubmitResult::Accepted
             }
+        })
         }
     }
     fn block_network_head(owner: &mut Owner) -> EffectId {

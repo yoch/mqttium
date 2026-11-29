@@ -8,6 +8,7 @@
 //! The box is volatile: a crash destroys it. Safety after a crash rests on
 //! durable facts and protocol replay, never on this memory.
 
+use core::marker::PhantomData;
 use core::mem::size_of;
 use core::num::{NonZeroU32, NonZeroUsize};
 
@@ -574,10 +575,139 @@ pub enum SubmitResult {
     },
 }
 
+/// An effect offered to an adapter where it lies: in its place of the
+/// box or of the transition's effects. The adapter reads it by reference
+/// and ends the offer with exactly one consuming call: [`Self::refuse`],
+/// which leaves the effect in its place untouched, or one of the accepting
+/// calls, which take the effect out of its place. The offer has no other
+/// way to take the effect, so an adapter cannot keep a refused effect, and
+/// the decision it returns can only come from this offer: its lifetime is
+/// the place's, invariant, and only the offer constructs it.
+pub struct EffectOffer<'a> {
+    slot: &'a mut Option<OwnedEffect>,
+}
+
+/// The adapter took the effect (built only by [`EffectOffer`]).
+pub struct OfferAccepted<'a>(PhantomData<fn(&'a ()) -> &'a ()>);
+
+/// The adapter left the effect in its place (built only by
+/// [`EffectOffer::refuse`]).
+pub struct OfferRefused<'a> {
+    reason: SubmitBlock,
+    _place: PhantomData<fn(&'a ()) -> &'a ()>,
+}
+
+impl OfferRefused<'_> {
+    /// Why the adapter did not take the effect.
+    #[must_use]
+    pub fn reason(&self) -> SubmitBlock {
+        self.reason
+    }
+}
+
+/// How an offer ended; it carries no effect.
+#[must_use]
+pub enum SubmitDecision<'a> {
+    /// Ownership moved to the adapter (as [`SubmitResult::Accepted`]).
+    Accepted(OfferAccepted<'a>),
+    /// The effect is still in its place, with its identity.
+    Refused(OfferRefused<'a>),
+}
+
+impl<'a> From<OfferAccepted<'a>> for SubmitDecision<'a> {
+    fn from(accepted: OfferAccepted<'a>) -> Self {
+        Self::Accepted(accepted)
+    }
+}
+
+impl<'a> EffectOffer<'a> {
+    /// Offers the effect in `slot`; `None` when the place is empty.
+    #[must_use]
+    pub fn new(slot: &'a mut Option<OwnedEffect>) -> Option<Self> {
+        if slot.is_some() {
+            Some(Self { slot })
+        } else {
+            None
+        }
+    }
+
+    /// The offered effect.
+    #[must_use]
+    pub fn effect(&self) -> &OwnedEffect {
+        match self.slot.as_ref() {
+            Some(effect) => effect,
+            None => panic!("an offer holds its effect until it ends"),
+        }
+    }
+
+    /// Leaves the effect in its place.
+    pub fn refuse(self, reason: SubmitBlock) -> SubmitDecision<'a> {
+        SubmitDecision::Refused(OfferRefused {
+            reason,
+            _place: PhantomData,
+        })
+    }
+
+    /// Takes the effect out of its place: the adapter owns it.
+    #[must_use]
+    pub fn accept(self) -> (OwnedEffect, OfferAccepted<'a>) {
+        match self.slot.take() {
+            Some(effect) => (effect, OfferAccepted(PhantomData)),
+            None => panic!("an offer holds its effect until it ends"),
+        }
+    }
+
+    /// Takes what the adapter needs from the effect in its place, then
+    /// clears the place.
+    pub fn accept_mut(self, take: impl FnOnce(&mut OwnedEffect)) -> SubmitDecision<'a> {
+        if let Some(effect) = self.slot.as_mut() {
+            take(effect);
+        }
+        *self.slot = None;
+        SubmitDecision::Accepted(OfferAccepted(PhantomData))
+    }
+
+    /// Hands the effect by value to `submit`, the by-value form of an
+    /// adapter: an effect it hands back is put back in its place, and the
+    /// offer is refused.
+    pub fn submit_with(
+        self,
+        submit: impl FnOnce(OwnedEffect) -> SubmitResult,
+    ) -> SubmitDecision<'a> {
+        let Some(effect) = self.slot.take() else {
+            panic!("an offer holds its effect until it ends");
+        };
+        match submit(effect) {
+            SubmitResult::Accepted => SubmitDecision::Accepted(OfferAccepted(PhantomData)),
+            SubmitResult::NotSubmitted { effect, reason } => {
+                *self.slot = Some(effect);
+                SubmitDecision::Refused(OfferRefused {
+                    reason,
+                    _place: PhantomData,
+                })
+            }
+        }
+    }
+}
+
 /// A non-blocking adapter entry point, outside the core.
 pub trait EffectSink {
-    /// Takes the effect, or hands the same effect back.
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult;
+    /// Takes the offered effect, or leaves it in its place.
+    fn offer<'a>(&mut self, offer: EffectOffer<'a>) -> SubmitDecision<'a>;
+
+    /// Takes an effect held by value, or hands the same effect back. An
+    /// adapter implements [`Self::offer`] only.
+    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+        let mut slot = Some(effect);
+        let reason = match EffectOffer::new(&mut slot).map(|offer| self.offer(offer)) {
+            Some(SubmitDecision::Refused(refused)) => refused.reason(),
+            Some(SubmitDecision::Accepted(_)) | None => return SubmitResult::Accepted,
+        };
+        match slot.take() {
+            Some(effect) => SubmitResult::NotSubmitted { effect, reason },
+            None => panic!("a refused offer leaves its effect in place"),
+        }
+    }
 }
 
 /// Identity of an effect box: the data set and run epoch of the authority
@@ -957,21 +1087,21 @@ impl Outbox {
     ) -> Result<usize, ReservationError> {
         let mut accepted = 0usize;
         for slot in effects.iter_mut() {
-            let Some(effect) = slot.take() else {
-                continue;
-            };
             if self.queue.is_empty() && self.reserved == 0 {
-                match sink.try_submit(effect) {
-                    SubmitResult::Accepted => {
-                        accepted += 1;
-                    }
-                    SubmitResult::NotSubmitted { effect, .. } => {
-                        if self.push_back_tracked(effect).is_err() {
-                            return Err(ReservationError::Inconsistent);
-                        }
-                    }
+                // Offered in place: the effect moves only if taken.
+                let Some(offer) = EffectOffer::new(slot) else {
+                    continue;
+                };
+                if let SubmitDecision::Accepted(_) = sink.offer(offer) {
+                    accepted += 1;
+                } else if let Some(effect) = slot.take()
+                    && self.push_back_tracked(effect).is_err()
+                {
+                    return Err(ReservationError::Inconsistent);
                 }
-            } else if self.push_back_tracked(effect).is_err() {
+            } else if let Some(effect) = slot.take()
+                && self.push_back_tracked(effect).is_err()
+            {
                 return Err(ReservationError::Inconsistent);
             }
         }
@@ -1777,15 +1907,22 @@ mod tests {
     }
 
     impl EffectSink for LimitedSink {
-        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
-            if self.taken.len() >= self.room {
-                return SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::QueueFull,
-                };
-            }
-            self.taken.push(effect);
-            SubmitResult::Accepted
+        fn offer<'o>(
+            &mut self,
+            offer: crate::effects::EffectOffer<'o>,
+        ) -> crate::effects::SubmitDecision<'o> {
+            offer.submit_with(
+                |effect: crate::effects::OwnedEffect| -> crate::effects::SubmitResult {
+                    if self.taken.len() >= self.room {
+                        return SubmitResult::NotSubmitted {
+                            effect,
+                            reason: SubmitBlock::QueueFull,
+                        };
+                    }
+                    self.taken.push(effect);
+                    SubmitResult::Accepted
+                },
+            )
         }
     }
 
@@ -2294,11 +2431,18 @@ mod tests {
         // The adapter is closed for good; the release alone makes room.
         struct Closed;
         impl EffectSink for Closed {
-            fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
-                SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::Closed,
-                }
+            fn offer<'o>(
+                &mut self,
+                offer: crate::effects::EffectOffer<'o>,
+            ) -> crate::effects::SubmitDecision<'o> {
+                offer.submit_with(
+                    |effect: crate::effects::OwnedEffect| -> crate::effects::SubmitResult {
+                        SubmitResult::NotSubmitted {
+                            effect,
+                            reason: SubmitBlock::Closed,
+                        }
+                    },
+                )
             }
         }
         assert_eq!(outbox.dispatch(&mut Closed).accepted, 0);
@@ -2337,15 +2481,22 @@ mod tests {
         // Refuses store effects and accepts everything else.
         struct StoreBusy(Vec<OwnedEffect>);
         impl EffectSink for StoreBusy {
-            fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
-                if matches!(effect.effect(), Effect::ResolveAndFence { .. }) {
-                    return SubmitResult::NotSubmitted {
-                        effect,
-                        reason: SubmitBlock::InFlightLimit,
-                    };
-                }
-                self.0.push(effect);
-                SubmitResult::Accepted
+            fn offer<'o>(
+                &mut self,
+                offer: crate::effects::EffectOffer<'o>,
+            ) -> crate::effects::SubmitDecision<'o> {
+                offer.submit_with(
+                    |effect: crate::effects::OwnedEffect| -> crate::effects::SubmitResult {
+                        if matches!(effect.effect(), Effect::ResolveAndFence { .. }) {
+                            return SubmitResult::NotSubmitted {
+                                effect,
+                                reason: SubmitBlock::InFlightLimit,
+                            };
+                        }
+                        self.0.push(effect);
+                        SubmitResult::Accepted
+                    },
+                )
             }
         }
         let id = |sequence| EffectId {
@@ -2415,11 +2566,18 @@ mod tests {
     fn effects_survive_between_turns_while_the_sink_stays_closed() {
         struct ClosedSink;
         impl EffectSink for ClosedSink {
-            fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
-                SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::Closed,
-                }
+            fn offer<'o>(
+                &mut self,
+                offer: crate::effects::EffectOffer<'o>,
+            ) -> crate::effects::SubmitDecision<'o> {
+                offer.submit_with(
+                    |effect: crate::effects::OwnedEffect| -> crate::effects::SubmitResult {
+                        SubmitResult::NotSubmitted {
+                            effect,
+                            reason: SubmitBlock::Closed,
+                        }
+                    },
+                )
             }
         }
         let mut outbox = filled(2, 2);
