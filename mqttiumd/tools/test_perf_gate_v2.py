@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -531,6 +532,146 @@ class RunnerReviewInvariants(unittest.TestCase):
         t1, _ = rb.process_cpu_with_source(os.getpid())
         self.assertIn(src, ("clock_getcpuclockid", "proc_schedstat"))
         self.assertGreater(t1, t0)
+
+
+_PROC_STAT_A = """cpu  100 0 100 800 0 0 0 0 0 0
+cpu0 10 0 10 80 0 0 0 0 0 0
+cpu1 10 0 10 80 0 0 0 0 0 0
+cpu2 10 0 10 80 0 0 0 0 0 0
+cpu3 10 0 10 80 0 0 0 0 0 0
+intr 1 2 3
+"""
+# Over the interval: cpu0 fully busy, cpu1 half busy, cpu2 idle, cpu3 a quarter busy (iowait is idle).
+_PROC_STAT_B = """cpu  300 0 200 1200 0 0 0 0 0 0
+cpu0 110 0 10 80 0 0 0 0 0 0
+cpu1 35 0 35 130 0 0 0 0 0 0
+cpu2 10 0 10 180 0 0 0 0 0 0
+cpu3 35 0 10 140 15 0 0 0 0 0
+intr 1 2 3
+"""
+
+
+def _fake_driver(directory: Path, version_json: str | None) -> Path:
+    exe = directory / "fake-driver"
+    if version_json is None:
+        exe.write_text("#!/bin/sh\necho 'usage: arm64_bench --selftest' >&2\nexit 2\n")
+    else:
+        exe.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && echo '{version_json}' && exit 0\nexit 2\n")
+    exe.chmod(0o755)
+    return exe
+
+
+class HarnessDefects(unittest.TestCase):
+    """The defects found validating generator v2 against real brokers (lot 12, x86 report §3)."""
+
+    # 1. A stale generator binary is never reused.
+    def test_pairs_driver_is_rebuilt_into_the_given_directory_from_the_current_source(self) -> None:
+        if shutil.which("cc") is None:
+            self.skipTest("no C compiler")
+        with tempfile.TemporaryDirectory() as td:
+            stale = Path(td) / "arm64_bench"
+            stale.write_text("#!/bin/sh\necho '{\"selftest\":\"pass\"}'\n")
+            stale.chmod(0o755)
+            os.utime(stale, (4e9, 4e9))  # newer than the source: the old mtime rule kept it
+            exe = rb.ensure_driver(Path(td))
+            self.assertEqual(exe.parent, Path(td))
+            ident = rb.driver_identity(exe)
+            self.assertEqual(ident["schema_version"], rb.EXPECTED_DRIVER_SCHEMA)
+            self.assertEqual(ident["source_sha256"], rb.sha256_path(rb.HERE / "arm64_bench.c"))
+
+    def test_matrix_driver_is_built_into_the_given_directory(self) -> None:
+        if shutil.which("gcc") is None:
+            self.skipTest("no C compiler")
+        with tempfile.TemporaryDirectory() as td:
+            exe = rm.ensure_driver(Path(td))
+            self.assertEqual(exe.parent, Path(td))
+            ident = rb.driver_identity(exe)
+            self.assertEqual(ident["suite"], "arm64_matrix_bench")
+            self.assertEqual(ident["source_sha256"], rb.sha256_path(rb.HERE / "arm64_matrix_bench.c"))
+
+    def test_a_driver_without_the_expected_schema_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            v1 = _fake_driver(Path(td), None)  # a v1 binary has no --version
+            with self.assertRaisesRegex(rb.DriverMismatch, "version"):
+                rb.driver_identity(v1)
+        with tempfile.TemporaryDirectory() as td:
+            old = _fake_driver(Path(td), '{"schema_version":1,"suite":"arm64_bench"}')
+            with self.assertRaisesRegex(rb.DriverMismatch, "schema"):
+                rb.driver_identity(old)
+        with tempfile.TemporaryDirectory() as td:
+            other = _fake_driver(Path(td), '{"schema_version":2,"suite":"arm64_bench","source_sha256":"' + "0" * 64 + '"}')
+            self.assertEqual(rb.driver_identity(other)["schema_version"], 2)
+            with self.assertRaisesRegex(rb.DriverMismatch, "not from the current"):
+                rb.driver_identity(other, expect_source=rb.HERE / "arm64_bench.c")
+
+    def test_campaign_has_no_shared_default_build_directory(self) -> None:
+        args = camp.build_parser().parse_args(["--driver", "pairs", "--target", "a=/bin/true", "--out", "x"])
+        self.assertIsNone(args.build_dir)
+
+    # 2. The generator never shares CPUs with the broker unless told to, and then the run is invalid.
+    def test_overlapping_or_unpinned_cpu_sets_are_refused_without_override(self) -> None:
+        for broker, gen in (("0,1,2", "0"), ("0-2", "2,4"), ("0,1,2", ""), ("", "4,5")):
+            with self.assertRaises(rb.CpuOverlapError, msg=(broker, gen)):
+                rb.check_cpu_sets(broker, gen, allow_overlap=False)
+        self.assertEqual(rb.check_cpu_sets("0,1,2", "4,5", allow_overlap=False), [])
+        self.assertEqual(rb.check_cpu_sets("0-2", "4-5", allow_overlap=False), [])
+        self.assertEqual(rb.check_cpu_sets("0-2", "1", allow_overlap=True), ["cpu_overlap"])
+        self.assertEqual(rb.parse_cpu_list("0-2,5"), {0, 1, 2, 5})
+
+    def test_a_runner_reason_invalidates_the_row_and_is_recorded(self) -> None:
+        row = _make_v2_pairs_row()
+        rb.apply_runner_validity(row, ["cpu_overlap"], {"cpu_overlap_override": True})
+        self.assertFalse(row["valid"])
+        self.assertIn("cpu_overlap", row["invalid_reasons"])
+        self.assertTrue(row["runner_checks"]["cpu_overlap_override"])
+        self.assertEqual(row["runner_invalid_reasons"], ["cpu_overlap"])
+        rows = [
+            {**_make_v2_pairs_row(), "case_name": "4:1:3000", "mode": "volatile", "target": "t"},
+            {**row, "case_name": "4:1:3000", "mode": "volatile", "target": "t"},
+        ]
+        summaries, _ = camp.summarize_rows(rows)
+        self.assertEqual((summaries[0]["valid_runs"], summaries[0]["invalid_runs"]), (1, 1))
+
+    # 3. Host load is acted on, before and during the run.
+    def test_busy_cores_from_proc_stat_snapshots(self) -> None:
+        a = rb.parse_proc_stat(_PROC_STAT_A)
+        b = rb.parse_proc_stat(_PROC_STAT_B)
+        self.assertAlmostEqual(rb.busy_cores(a, b), 1.75)
+        self.assertAlmostEqual(rb.busy_cores(a, b, exclude={0, 1}), 0.25)
+
+    def test_host_load_before_or_during_the_run_invalidates_it(self) -> None:
+        self.assertEqual(rb.host_load_reasons(0.1, 0.05, max_busy=0.5, max_foreign=0.3), [])
+        self.assertEqual(rb.host_load_reasons(0.8, 0.05, max_busy=0.5, max_foreign=0.3), ["host_load_pre_run"])
+        self.assertEqual(rb.host_load_reasons(0.1, 0.40, max_busy=0.5, max_foreign=0.3), ["host_load_during_run"])
+        self.assertEqual(rb.host_load_reasons(None, None, max_busy=0.5, max_foreign=0.3), ["host_load_unmeasured"])
+
+    # 4. Both generators default to the same window and a clamped window is never valid.
+    def test_default_windows_are_equal_for_both_generators_and_mosquitto(self) -> None:
+        p = rb.resolve_pairs_profile_params()
+        m = rm.resolve_matrix_profile_params()
+        self.assertEqual(p["send_window"], m["send_window"])
+        self.assertEqual(p["send_window"], 8)
+        self.assertEqual(p["mosquitto_max_inflight"], p["send_window"])
+        self.assertEqual(m["mosquitto_max_inflight"], m["send_window"])
+
+    def test_the_campaign_window_is_the_least_receive_maximum_of_its_brokers(self) -> None:
+        self.assertEqual(camp.choose_window({"io2": 8, "io1": 16}, 256), 8)
+        self.assertEqual(camp.choose_window({"io2": None}, 8), 8)  # none announced: the default
+        self.assertEqual(camp.choose_window({}, 8), 8)
+
+    def test_an_effective_window_below_the_requested_one_invalidates_a_v2_run(self) -> None:
+        clamped = {**_make_v2_pairs_row(eff_win=8), "requested_window": 256}
+        self.assertEqual(rb.window_reasons(clamped, requested=256, qos=1, compat_0050=False), ["window_clamped"])
+        same = {**_make_v2_pairs_row(eff_win=8), "requested_window": 8}
+        self.assertEqual(rb.window_reasons(same, requested=8, qos=1, compat_0050=False), [])
+        # The historical profile keeps its unequal windows on record without judging them.
+        self.assertEqual(rb.window_reasons(clamped, requested=256, qos=1, compat_0050=True), [])
+        matrix = {"effective_window_min": 8, "effective_window_max": 8,
+                  "effective_large_window_min": 4, "effective_large_window_max": 4, "large_pairs": 2}
+        self.assertEqual(
+            rb.window_reasons(matrix, requested=8, qos=1, compat_0050=False, requested_large=8),
+            ["large_window_clamped"],
+        )
 
 
 class PgoManifestAndFamilyOverlap(unittest.TestCase):
