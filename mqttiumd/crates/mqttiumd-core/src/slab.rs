@@ -158,38 +158,7 @@ impl SmallIndexSet {
         self.len() == 0
     }
 
-    /// Inserts `value`; `false` when it was present. The common case, an
-    /// inline set with room and a value that fits, takes a few
-    /// instructions; a full inline set or a spilled one takes
-    /// `insert_spilling`.
     pub(crate) fn insert(&mut self, value: usize) -> bool {
-        if let Self::Inline { len, items } = self
-            && usize::from(*len) < SMALL_SET_INLINE
-            && let Ok(val32) = u32::try_from(value)
-        {
-            let n = usize::from(*len);
-            let mut pos = 0;
-            while pos < n {
-                let cur = items[pos];
-                if cur == val32 {
-                    return false;
-                }
-                if cur > val32 {
-                    break;
-                }
-                pos += 1;
-            }
-            items.copy_within(pos..n, pos + 1);
-            items[pos] = val32;
-            *len += 1;
-            return true;
-        }
-        self.insert_spilling(value)
-    }
-
-    /// `insert` on a full inline set, of a value beyond `u32`, or on a
-    /// spilled set.
-    fn insert_spilling(&mut self, value: usize) -> bool {
         match self {
             Self::Inline { len, items } => {
                 let n = usize::from(*len);
@@ -236,36 +205,28 @@ impl SmallIndexSet {
         }
     }
 
-    /// Removes `value`; `false` when it was absent. A spilled set takes
-    /// `remove_spilled`.
     pub(crate) fn remove(&mut self, value: &usize) -> bool {
-        let Self::Inline { len, items } = self else {
-            return self.remove_spilled(*value);
-        };
-        let Ok(val32) = u32::try_from(*value) else {
-            return false;
-        };
-        let n = usize::from(*len);
-        let mut pos = 0;
-        while pos < n {
-            if items[pos] == val32 {
-                items.copy_within((pos + 1)..n, pos);
-                *len -= 1;
-                return true;
-            }
-            if items[pos] > val32 {
-                return false;
-            }
-            pos += 1;
-        }
-        false
-    }
-
-    /// `remove` on a spilled set.
-    fn remove_spilled(&mut self, value: usize) -> bool {
         match self {
-            Self::Inline { .. } => false,
-            Self::Large(v) => match v.binary_search(&value) {
+            Self::Inline { len, items } => {
+                let Ok(val32) = u32::try_from(*value) else {
+                    return false;
+                };
+                let n = usize::from(*len);
+                let mut pos = 0;
+                while pos < n {
+                    if items[pos] == val32 {
+                        items.copy_within((pos + 1)..n, pos);
+                        *len -= 1;
+                        return true;
+                    }
+                    if items[pos] > val32 {
+                        return false;
+                    }
+                    pos += 1;
+                }
+                false
+            }
+            Self::Large(v) => match v.binary_search(value) {
                 Ok(pos) => {
                     v.remove(pos);
                     true
