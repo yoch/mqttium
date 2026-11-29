@@ -81,7 +81,7 @@ This machine is a **Raspberry Pi 5 (4 ARM64 Cortex-A76 cores, 7.9 GiB RAM, 0 swa
    - `cargo build -j 2 --profile dist -p mqttiumd --bin mqttiumd` (alone)
    - Keep the machine **100 % idle** during `run_perf_gate.py`, `run_ab_campaign.py`, and `idle_rss_bench.py` (always pass `--work-dir /tmp` so tmpfs is used).
 3. **Hard invariants (never regress)**:
-   - Pure-crate ADR 0007 boundary: run `cargo test -j 1 -p mqttiumd-lab --test boundary` after ANY edit to `mqttiumd-contract` or `mqttiumd-core` (no `#[inline]`, `#[cold]`, `#[default]`, `#[allow(...)]`, or `unsafe`).
+   - Pure-crate ADR 0007 boundary: run `cargo test -j 1 -p mqttiumd-lab --test boundary` after ANY edit to `mqttiumd-contract` or `mqttiumd-core` (no `unsafe` and no attribute outside the list of `tests/boundary.rs`; since the ADR 0007 amendment of 29 November 2026, accepted by the owner, `#[inline]`, `#[inline(always)]`, `#[inline(never)]` and `#[cold]` are on that list).
    - Kani proof integrity: never touch the 6 files pinned by `mqttiumd/proofs/credits/BODY.sha256`.
    - Test-first fixes, perf gate `median B/A <= 1.05`, English-only maintained docs, never push without explicit owner consent.
    - Offline TLC jar is cached at `/home/pi/.cache/mqttium/formal/tla2tools-1.7.4.jar` (OpenJDK 25 installed):
