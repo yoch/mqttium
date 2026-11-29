@@ -554,7 +554,6 @@ pub(super) fn run_inner(
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
-        held_reply: None,
         #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]

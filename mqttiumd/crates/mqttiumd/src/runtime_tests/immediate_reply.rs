@@ -47,9 +47,8 @@ impl Runtime<'_> {
 
     /// The ordinary lane as the scheduler sees it.
     fn logical_ordinary(&self) -> Vec<String> {
-        self.held_reply
+        self.inputs
             .iter()
-            .chain(self.inputs.iter())
             .map(|input| format!("{input:?}"))
             .collect()
     }
@@ -709,6 +708,7 @@ fn publication(version: codec::Version, id: u16, payload: u8) -> Vec<u8> {
 /// after the step that produced them, and the immediate variant takes the
 /// shortcut for both.
 #[test]
+#[ignore = "the immediate store result was reverted (round 5): this test asserts that it fires"]
 fn an_uncontended_admission_and_finish_take_the_shortcut() {
     with_twins(TwinConfig::default(), |pair| {
         let v5 = codec::Version::V5;
@@ -1156,7 +1156,8 @@ fn results_across_a_receipt_collection_keep_the_frontier() {
             pair.pass().unwrap();
         }
         assert_eq!(pair.ids(publisher, 0x40).len(), 80);
-        assert!(pair.immediate() > 0);
+        // With the immediate store result (reverted in round 5) a shortcut
+        // was taken here: `assert!(pair.immediate() > 0)`.
     });
 }
 
