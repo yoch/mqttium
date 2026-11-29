@@ -545,6 +545,9 @@ struct Loop {
     scratch: super::ReactorScratch,
     waiting: usize,
     last_tick: Instant,
+    /// The start of the single-owner pass whose budget a drive found spent:
+    /// the later drives of that pass run no task (SO6).
+    spent_pass: Option<Instant>,
 }
 
 /// The bound of one inline pass over the ready tasks: it stops before the
@@ -570,6 +573,7 @@ impl Loop {
             scratch: super::ReactorScratch::new(),
             waiting: 0,
             last_tick: Instant::now(),
+            spent_pass: None,
         }
     }
 
@@ -604,6 +608,9 @@ impl Loop {
         let mut ran = false;
         let mut spent = false;
         let mut tasks = 0usize;
+        if start.is_some() && self.spent_pass == Some(pass) {
+            return (false, true);
+        }
         while let Some(slot) = self.ready.pop_front() {
             // The pass budget is checked between tasks: bytes always, the
             // clock every fourth task (each task bounds its own burst).
@@ -645,6 +652,9 @@ impl Loop {
                             || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
                         {
                             entry.queued = true;
+                            // The inline budget's time is the burst time,
+                            // counted from the same start: it is spent too.
+                            spent |= start.is_some() && turn + 1 != TURNS;
                             break;
                         }
                         // The inline budget is spent inside one busy task
@@ -689,6 +699,9 @@ impl Loop {
                 // the bounded bursts of a busy one.
                 break;
             }
+        }
+        if spent && start.is_some() {
+            self.spent_pass = Some(pass);
         }
         (ran, spent)
     }
@@ -1023,6 +1036,8 @@ pub(crate) const INLINE_BUDGET: Budget = Budget {
     time: Duration::from_micros(500),
     bytes: 256 * 1024,
 };
+// A burst that ends on its time ends the pass budget too (`run_ready`).
+const _: () = assert!(INLINE_BUDGET.time.as_nanos() == BURST_TIME.as_nanos());
 
 #[cfg(test)]
 thread_local! {
