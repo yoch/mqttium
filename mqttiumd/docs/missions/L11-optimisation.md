@@ -175,6 +175,36 @@ the owner's, at reception); one generator core; no QoS 2 driver; the
 durable SQLite mode only under the gate; K at most 3 on three broker
 cores; noise up to 9 % between runs.
 
+### R8a. Two traps when measuring against Mosquitto
+
+Found on the same VM on 28 and 29 November 2026, after report 0049:
+
+- **Receive Maximum throttles the pairs driver at 4 pairs.**
+  - `tools/arm64_bench/arm64_bench.c` speaks MQTT 5 and lowers each
+    publisher's window to the CONNACK Receive Maximum. mqttiumd
+    announces 8 (`receiving::MAXIMUM`, records 0046 and 0051), while
+    Mosquitto leaves the driver's window at 64.
+  - At 4 pairs and 10,000 publications per second per publisher, 8 in
+    flight cover 0.8 ms of PUBACK latency, about mqttiumd's p99. Up to
+    about 5 % of the scheduled publications are then skipped because the
+    window is full. The skips are spread over the run, and a driver window
+    of 256 changes nothing.
+  - CPU per delivery is unaffected (3 % at most). A ceiling or a "keeps
+    up" verdict at 4 pairs, however, measures Receive Maximum × PUBACK
+    latency as much as CPU, so it is not window-symmetric against
+    Mosquitto.
+  - Prefer 32 pairs or more for ceilings, or report deliveries per
+    second. The matrix driver is not affected: it keeps its own window
+    for both brokers.
+- **The Mosquitto reference drifts between days.**
+  - Same binaries, same script, 4 pairs at 20,000/s: Mosquitto cost
+    15.5 µs per delivery on 28 November and 19.0–19.5 µs on 29 November.
+  - The lot 11 mqttiumd binary moved by only +5.5 % (one CPU) to +15 %
+    (three CPUs).
+  - A ratio to Mosquitto can move by about 15 % between days. Measure the
+    reference in the same alternated campaign as the candidate, never
+    reuse it from another day.
+
 ### R9. Two large functions
 
 `Runtime::drain_inputs` (`crates/mqttiumd/src/runtime.rs`) and
