@@ -5518,27 +5518,7 @@ impl Runtime<'_> {
                     continue;
                 }
                 if let Some(code) = is_retiring {
-                    self.wire_progress(generation)?;
-                    self.collect_written(generation)?;
-                    self.drain_inputs()?;
-                    if !self
-                        .peers
-                        .get(&generation)
-                        .is_some_and(|peer| peer.io.is_finished())
-                    {
-                        continue;
-                    }
-                    // JoinHandle completion makes the producer's final sends visible.
-                    self.collect_written(generation)?;
-                    self.drain_inputs()?;
-                    if self
-                        .terminal_inputs
-                        .iter()
-                        .any(|input| matches!(input, Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..} if connection.generation == generation))
-                    {
-                        continue;
-                    }
-                    self.finish_close(generation, code)?;
+                    self.step_retiring(generation, code)?;
                     continue;
                 }
                 let mut drained_incoming = true;
@@ -5553,50 +5533,13 @@ impl Runtime<'_> {
                         write_close = Some(code);
                     }
                     let backpressured = if has_cold {
-                        self.peers.get_mut(&generation).is_some_and(|peer| {
-                            if let Some(effect) = peer.blocked_output()
-                                && self
-                                    .owner
-                                    .outbox()
-                                    .pending()
-                                    .any(|pending| pending.id() == effect)
-                            {
-                                peer.io.terminal_reason().is_none()
-                            } else {
-                                if let Some(c) = peer.cold.as_mut() {
-                                    c.blocked_output = None;
-                                }
-                                peer.gc_cold();
-                                false
-                            }
-                        })
+                        match self.cold_peer_prelude(generation)? {
+                            Some(backpressured) => backpressured,
+                            None => continue,
+                        }
                     } else {
                         false
                     };
-                    if has_cold {
-                        if !backpressured {
-                            self.retry_deferred_publish(generation)?;
-                        }
-                        self.serve_requests(generation)?;
-                    }
-                    // A held packet that cannot fit keeps its place. Repeated
-                    // polls of the same retained packet are not reader progress.
-                    let blocked_prefix = has_cold
-                        && self
-                            .peers
-                            .get(&generation)
-                            .is_some_and(Peer::lookahead_blocked);
-                    if blocked_prefix
-                        && self
-                            .peers
-                            .get(&generation)
-                            .and_then(|peer| peer.receiving.as_ref())
-                            .is_some_and(|window| window.all_wait_for_remote_pubrel())
-                    {
-                        self.close(generation, "receive_lookahead_capacity")?;
-                        continue;
-                    }
-                    let backpressured = backpressured || blocked_prefix;
                     drained_incoming = false;
                     if !backpressured
                         && self.ordinary_room() >= 2
@@ -6041,57 +5984,8 @@ impl Runtime<'_> {
                         self.close(generation, code)?;
                     }
                 }
-                if needs_deadline_check && let Some(p) = self.peers.get_mut(&generation) {
-                    let closing = p.closing();
-                    let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
-                    let last_heard_or_pkt =
-                        p.io.last_heard()
-                            .unwrap_or_else(|| p.last_packet_instant(self.started));
-                    let expired = if let Some((code, since)) = closing
-                        && now.saturating_duration_since(since) > Duration::from_millis(300)
-                    {
-                        Some(code)
-                    } else if (p.pending || !p.connected)
-                        && now.saturating_duration_since(p.created_instant(self.started))
-                            > Duration::from_secs(3)
-                    {
-                        Some("connect_deadline")
-                    } else if capacity_wait.is_some_and(|since| {
-                        now.saturating_duration_since(since.max(self.credit_progress))
-                            > CAPACITY_WAIT
-                    }) {
-                        Some("input_capacity")
-                    } else if p.keep_alive != 0
-                        // The clock runs from the last complete packet the
-                        // transport received, taken by the core or not: a peer
-                        // the broker keeps hearing is not silent, a packet the
-                        // broker holds does not stop the clock, and taking an
-                        // old packet does not restart it. The time the core
-                        // took a packet stands in only for a transport that
-                        // has reported no reception.
-                        && now.saturating_duration_since(last_heard_or_pkt)
-                            > Duration::from_millis(u64::from(p.keep_alive) * 1500)
-                    {
-                        Some("keep_alive")
-                    } else {
-                        if deadline_sweep
-                            && !active
-                            && p.connected
-                            && !p.pending
-                            && p.cold.is_none()
-                            && now.saturating_duration_since(last_heard_or_pkt)
-                                >= Duration::from_millis(200)
-                        {
-                            p.io.shrink_idle_queues();
-                            if p.receiving.as_ref().is_some_and(|w| w.is_empty()) {
-                                p.receiving = None;
-                            }
-                        }
-                        None
-                    };
-                    if let Some(code) = expired {
-                        self.close(generation, code)?;
-                    }
+                if needs_deadline_check {
+                    self.peer_deadline_check(generation, now, deadline_sweep, active)?;
                 }
                 match self.peers.get(&generation) {
                     Some(peer)
@@ -6141,6 +6035,158 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+    /// One turn of a retiring connection: its last frame facts, then its
+    /// close once its task finished and no terminal input of it waits
+    /// (cold).
+    #[cold]
+    #[inline(never)]
+    fn step_retiring(
+        &mut self,
+        generation: ConnectionGeneration,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        self.wire_progress(generation)?;
+        self.collect_written(generation)?;
+        self.drain_inputs()?;
+        if !self
+            .peers
+            .get(&generation)
+            .is_some_and(|peer| peer.io.is_finished())
+        {
+            return Ok(());
+        }
+        // JoinHandle completion makes the producer's final sends visible.
+        self.collect_written(generation)?;
+        self.drain_inputs()?;
+        if self
+                .terminal_inputs
+                .iter()
+                .any(|input| matches!(input, Input::FrameResult {connection,..} | Input::Qos0EmitRefused {connection,..} if connection.generation == generation))
+            {
+                return Ok(());
+            }
+        self.finish_close(generation, code)?;
+        Ok(())
+    }
+
+    /// The cold state of an active connection before its input is read:
+    /// a blocked output still waiting, deferred publications, requests and
+    /// a held prefix. `Some(backpressured)`, or `None` when it closed
+    /// (cold: a plain connection has no cold state).
+    #[cold]
+    #[inline(never)]
+    fn cold_peer_prelude(
+        &mut self,
+        generation: ConnectionGeneration,
+    ) -> Result<Option<bool>, Failure> {
+        let backpressured = {
+            self.peers.get_mut(&generation).is_some_and(|peer| {
+                if let Some(effect) = peer.blocked_output()
+                    && self
+                        .owner
+                        .outbox()
+                        .pending()
+                        .any(|pending| pending.id() == effect)
+                {
+                    peer.io.terminal_reason().is_none()
+                } else {
+                    if let Some(c) = peer.cold.as_mut() {
+                        c.blocked_output = None;
+                    }
+                    peer.gc_cold();
+                    false
+                }
+            })
+        };
+        if !backpressured {
+            self.retry_deferred_publish(generation)?;
+        }
+        self.serve_requests(generation)?;
+        // A held packet that cannot fit keeps its place. Repeated
+        // polls of the same retained packet are not reader progress.
+        let blocked_prefix = self
+            .peers
+            .get(&generation)
+            .is_some_and(Peer::lookahead_blocked);
+        if blocked_prefix
+            && self
+                .peers
+                .get(&generation)
+                .and_then(|peer| peer.receiving.as_ref())
+                .is_some_and(|window| window.all_wait_for_remote_pubrel())
+        {
+            self.close(generation, "receive_lookahead_capacity")?;
+            return Ok(None);
+        }
+        Ok(Some(backpressured || blocked_prefix))
+    }
+
+    /// The deadlines of a connection: its close timeout, the CONNECT
+    /// deadline, a capacity wait and keep alive, then idle shrinking on a
+    /// sweep (cold: a sweep every 100 ms, or a connection not yet plain).
+    #[cold]
+    #[inline(never)]
+    fn peer_deadline_check(
+        &mut self,
+        generation: ConnectionGeneration,
+        now: Instant,
+        deadline_sweep: bool,
+        active: bool,
+    ) -> Result<(), Failure> {
+        let Some(p) = self.peers.get_mut(&generation) else {
+            return Ok(());
+        };
+        let closing = p.closing();
+        let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
+        let last_heard_or_pkt =
+            p.io.last_heard()
+                .unwrap_or_else(|| p.last_packet_instant(self.started));
+        let expired = if let Some((code, since)) = closing
+            && now.saturating_duration_since(since) > Duration::from_millis(300)
+        {
+            Some(code)
+        } else if (p.pending || !p.connected)
+            && now.saturating_duration_since(p.created_instant(self.started))
+                > Duration::from_secs(3)
+        {
+            Some("connect_deadline")
+        } else if capacity_wait.is_some_and(|since| {
+            now.saturating_duration_since(since.max(self.credit_progress)) > CAPACITY_WAIT
+        }) {
+            Some("input_capacity")
+        } else if p.keep_alive != 0
+                // The clock runs from the last complete packet the
+                // transport received, taken by the core or not: a peer
+                // the broker keeps hearing is not silent, a packet the
+                // broker holds does not stop the clock, and taking an
+                // old packet does not restart it. The time the core
+                // took a packet stands in only for a transport that
+                // has reported no reception.
+                && now.saturating_duration_since(last_heard_or_pkt)
+                    > Duration::from_millis(u64::from(p.keep_alive) * 1500)
+        {
+            Some("keep_alive")
+        } else {
+            if deadline_sweep
+                && !active
+                && p.connected
+                && !p.pending
+                && p.cold.is_none()
+                && now.saturating_duration_since(last_heard_or_pkt) >= Duration::from_millis(200)
+            {
+                p.io.shrink_idle_queues();
+                if p.receiving.as_ref().is_some_and(|w| w.is_empty()) {
+                    p.receiving = None;
+                }
+            }
+            None
+        };
+        if let Some(code) = expired {
+            self.close(generation, code)?;
+        }
+        Ok(())
+    }
+
     /// Collect exact frame facts independently of whether transport retirement
     /// was requested. A terminal task does not order the other input channel.
     fn collect_written(
