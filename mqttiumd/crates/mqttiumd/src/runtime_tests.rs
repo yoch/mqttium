@@ -4757,6 +4757,127 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
     drop(client);
 }
 
+/// The address a run under test announced in its `ready` record.
+fn ready_address(event_path: &Path) -> SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "the run never became ready");
+        let ready = std::fs::read_to_string(event_path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|e| e["kind"] == "ready");
+        if let Some(ready) = ready {
+            return ready["details"]["address"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// An MQTT 3.1.1 CONNECT; `clean` ends the session with its binding.
+fn connect_v311(id: &[u8], clean: bool) -> Vec<u8> {
+    let flags = if clean { 0x02 } else { 0x00 };
+    let mut body = vec![
+        0,
+        4,
+        b'M',
+        b'Q',
+        b'T',
+        b'T',
+        4,
+        flags,
+        0,
+        60,
+        0,
+        id.len() as u8,
+    ];
+    body.extend_from_slice(id);
+    let mut packet = vec![0x10, body.len() as u8];
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// Audit B5: the writer reads a failed write of a `store_result` record as
+/// a stop. Its journal then lacks the record of a real commit: the run must
+/// fail, journal no clean `stopped`, and keep the committed outcome.
+#[test]
+fn a_lost_store_result_record_fails_the_run_and_journals_no_clean_stop() {
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path.clone(),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        0,
+    )
+    .unwrap();
+    let (result, (client, stopped_by_writer)) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let address = ready_address(&event_path);
+            events.fail_next_write_for_test("store_result");
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client.write_all(&connect_v311(b"b5-kept", false)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let stopped_by_writer = cancel.load(Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+            (client, stopped_by_writer)
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            0,
+        );
+        (result, watcher.join().unwrap())
+    });
+    let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    drop(client);
+    assert!(
+        stopped_by_writer,
+        "the failed store_result write did not stop the run"
+    );
+    let journal = std::fs::read_to_string(&event_path).unwrap();
+    assert!(
+        run.is_err(),
+        "a run whose journal lost the record of a commit ended successfully"
+    );
+    assert!(
+        !journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|e| e["kind"] == "stopped"),
+        "a clean stopped was journalled after a lost store_result"
+    );
+    let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+    assert_eq!(
+        durable.sessions.len(),
+        1,
+        "the committed Open of the persistent session is kept"
+    );
+}
+
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
     with_runtime(8, |runtime, path| {

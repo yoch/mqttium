@@ -147,6 +147,18 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.limits,
         delivery_shards,
     );
+    finish_threaded(&mut writer, &events, &cancel, result)
+}
+
+/// The end of a run on the writer thread: the writer is stopped after the
+/// work it accepted, joined, and `stopped` is journalled only for a clean
+/// release.
+pub(super) fn finish_threaded(
+    writer: &mut Writer,
+    events: &Events,
+    cancel: &AtomicBool,
+    result: Result<(), Failure>,
+) -> Result<(), Failure> {
     if let Err(failure) = &result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     }

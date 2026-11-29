@@ -146,8 +146,17 @@ struct Log {
     bytes: usize,
     first_seq: u64,
     tallies: BTreeMap<String, u64>,
+    /// The kind whose next record a test makes fail, once.
+    #[cfg(test)]
+    fail_next: Option<&'static str>,
 }
 impl Events {
+    /// Makes the next write of a record of `kind` fail, once.
+    #[cfg(test)]
+    pub(crate) fn fail_next_write_for_test(&self, kind: &'static str) {
+        self.log.lock().unwrap().fail_next = Some(kind);
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_at(path, Level::Audit)
     }
@@ -284,6 +293,8 @@ impl Events {
                 bytes: 0,
                 first_seq: 1,
                 tallies: BTreeMap::new(),
+                #[cfg(test)]
+                fail_next: None,
             })),
             fast_tallies: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
             level,
@@ -323,6 +334,11 @@ impl Events {
             .log
             .lock()
             .map_err(|_| io::Error::other("event lock"))?;
+        #[cfg(test)]
+        if log.fail_next == Some(kind) {
+            log.fail_next = None;
+            return Err(io::Error::other("injected event write failure"));
+        }
         let mut seq = log
             .seq
             .checked_add(1)
