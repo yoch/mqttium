@@ -1115,7 +1115,12 @@ impl DeliveryShardWorker {
                 {
                     return Ok(());
                 }
-                if self.cancel.load(Ordering::Relaxed) && self.inflight.is_empty() {
+                // A cancelled stop still sheds every parked QoS 0 delivery
+                // with its entry: one pass sheds at most its drain budget.
+                if self.cancel.load(Ordering::Relaxed)
+                    && self.inflight.is_empty()
+                    && self.pending_qos0.is_empty()
+                {
                     return Ok(());
                 }
             }
