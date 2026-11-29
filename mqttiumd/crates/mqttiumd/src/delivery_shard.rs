@@ -1657,6 +1657,12 @@ impl DeliveryShardWorker {
                 self.queue_work(key.session);
                 continue;
             }
+            // An earlier detach of this pass may have taken the places the
+            // drops of this generation's held QoS 0 deliveries need: the
+            // fence is read again against the box as it is now.
+            if self.owner.shard_ack_progress(key) == ShardAckProgress::Waiting {
+                continue;
+            }
             let (dirty_seq, completed) =
                 self.pending_detaches.remove(&key).expect("selected fence");
             self.cleanup_generation_state(key.generation);

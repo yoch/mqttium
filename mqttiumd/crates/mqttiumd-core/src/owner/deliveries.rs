@@ -1204,6 +1204,28 @@ impl Deliveries {
         items
     }
 
+    /// The `Qos0Ready` rows that `retire_session(session)` and
+    /// `close_generation(generation)` would drain: the drops a shard
+    /// detach, attach or retire publishes, counted before anything changes.
+    pub(super) fn qos0_ready_drops(
+        &self,
+        session: Option<SessionId>,
+        generation: Option<ConnectionGeneration>,
+    ) -> usize {
+        if self.qos0_ready_count == 0 {
+            return 0;
+        }
+        self.rows
+            .iter()
+            .filter(|(_, d)| match &d.phase {
+                Phase::Qos0Ready(_, key) => {
+                    session == Some(d.target) || generation == Some(key.generation)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
     pub(super) fn close_generation(
         &mut self,
         generation: ConnectionGeneration,

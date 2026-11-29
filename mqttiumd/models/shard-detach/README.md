@@ -21,11 +21,18 @@ A committed QoS 0 delivery held in `Qos0Ready` for the generation is
 pending work too while the shard's effect box has no room for the
 `Qos0Dropped` the detach publishes for it: `Owner::shard_ack_progress`
 reads `Waiting` (reserve before mutating, audit B3), and the shard's next
-pass after a dispatch frees a place re-reads the fence. The model does not
-represent the effect box; this only narrows when `ShardFinishDetach` is
-enabled, so the invariants above are unaffected. Replay:
+pass after a dispatch frees a place re-reads the fence. Several detaches
+can finish in one pass: the shard reads each fence again right before its
+detach, against the places the earlier detaches of the pass left, and the
+core's drop path itself checks the room for every drop before it removes a
+row or remembers an operation (a detach entered without it is a fault and
+changes nothing, never a drop lost). The model does not represent the
+effect box; this only narrows when `ShardFinishDetach` is enabled, so the
+invariants above are unaffected. Replay:
 `held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close`
-(case 2b).
+(case 2b) and
+`a_second_detach_in_one_pass_never_loses_the_drop_of_a_held_qos0_delivery`
+(two detaches, one pass).
 
 ## Configurations
 

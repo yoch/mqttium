@@ -276,15 +276,36 @@ impl Owner {
             .unwrap_or(0)
     }
 
+    /// Reserve before mutating (ADR 0006): a shard detach, attach or retire
+    /// drops each held `Qos0Ready` delivery it ends with a `Qos0Dropped`,
+    /// so it changes nothing unless the box has a place for every one. The
+    /// detach fence (`shard_ack_progress`) waits for that room; an attach or
+    /// retire follows the detach of every earlier generation of its session
+    /// and holds none. Entering without the room is a fault, never a drop
+    /// removed without its effect.
+    fn check_shard_drop_room(
+        &self,
+        session: Option<SessionId>,
+        generation: Option<ConnectionGeneration>,
+    ) -> Result<(), CoreFault> {
+        match NonZeroUsize::new(self.pubsub.deliveries.qos0_ready_drops(session, generation)) {
+            Some(drops) if self.outbox.check_reserve(drops).is_err() => {
+                Err(CoreFault::ReservationOverrun)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn finish_shard_dropped_qos0(
         &mut self,
         dropped: Vec<(DeliveryId, SessionId, super::Finished)>,
     ) -> Result<(), CoreFault> {
         for (delivery, target, done) in dropped {
             let operation = done.operation;
-            self.remember_finished(done)?;
             let mut draft = self.new_draft();
-            if draft
+            // The place of the drop is reserved before the operation is
+            // remembered finished; `check_shard_drop_room` made it certain.
+            let key = if draft
                 .emit(Effect::Qos0Dropped {
                     origin: Qos0Origin::Consumed {
                         delivery,
@@ -295,19 +316,30 @@ impl Owner {
                 })
                 .is_ok()
                 && let Some(count) = NonZeroUsize::new(draft.effects.count)
-                && let Ok(key) = self.outbox.reserve(count)
             {
-                for slot in &mut draft.effects.items[..draft.effects.count] {
-                    if let Some(effect) = slot.take()
-                        && self.outbox.publish(key, effect).is_err()
-                    {
-                        self.return_scratch_effects(draft.effects);
-                        return Err(CoreFault::ReservationOverrun);
-                    }
-                }
-                draft.effects.count = 0;
-                self.counters = draft.counters;
+                self.outbox.reserve(count).ok()
+            } else {
+                None
+            };
+            let Some(key) = key else {
+                self.return_scratch_effects(draft.effects);
+                return Err(CoreFault::ReservationOverrun);
+            };
+            if let Err(fault) = self.remember_finished(done) {
+                let _ = self.outbox.release(key);
+                self.return_scratch_effects(draft.effects);
+                return Err(fault);
             }
+            for slot in &mut draft.effects.items[..draft.effects.count] {
+                if let Some(effect) = slot.take()
+                    && self.outbox.publish(key, effect).is_err()
+                {
+                    self.return_scratch_effects(draft.effects);
+                    return Err(CoreFault::ReservationOverrun);
+                }
+            }
+            draft.effects.count = 0;
+            self.counters = draft.counters;
             self.return_scratch_effects(draft.effects);
         }
         Ok(())
@@ -331,6 +363,7 @@ impl Owner {
             let old_revision = self.sessions.as_slice()[idx].revision;
             let old_conn = self.sessions.as_slice()[idx].connection;
             if old_revision != revision {
+                self.check_shard_drop_room(Some(session), old_conn.filter(|g| *g != connection))?;
                 let dropped = self.pubsub.retire_session(session);
                 self.finish_shard_dropped_qos0(dropped)?;
                 if let Some(old_gen) = old_conn
@@ -361,6 +394,7 @@ impl Owner {
                 if let Some(old_gen) = old_conn
                     && old_gen != connection
                 {
+                    self.check_shard_drop_room(None, Some(old_gen))?;
                     let dropped = self.pubsub.close(old_gen);
                     self.finish_shard_dropped_qos0(dropped)?;
                     if !self.is_closed(old_gen) {
@@ -461,6 +495,7 @@ impl Owner {
         session: SessionId,
         connection: ConnectionGeneration,
     ) -> Result<(), CoreFault> {
+        self.check_shard_drop_room(None, Some(connection))?;
         if self
             .connection_of(session)
             .is_none_or(|live| live == connection)
@@ -500,6 +535,11 @@ impl Owner {
     /// Retires `session` and all of its deliveries on a `DeliveryShard` owner
     /// (in-flight store commands stay retired until their result arrives).
     pub fn shard_retire_session(&mut self, session: SessionId) -> Result<(), CoreFault> {
+        let live = self
+            .session_by_id
+            .get(&session)
+            .and_then(|&idx| self.sessions.as_slice()[idx].connection);
+        self.check_shard_drop_room(Some(session), live)?;
         self.scan_fences.remove(&session);
         let dropped = self.pubsub.retire_session(session);
         self.finish_shard_dropped_qos0(dropped)?;
