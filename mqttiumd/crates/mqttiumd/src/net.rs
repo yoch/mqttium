@@ -214,12 +214,26 @@ impl FrameBytes {
                 if new_len <= INLINE_FRAME_CAP {
                     buf[cur..new_len].copy_from_slice(slice);
                     *len = new_len as u8;
-                } else {
-                    let mut vec = Vec::with_capacity(new_len.max(64));
-                    vec.extend_from_slice(&buf[..cur]);
-                    vec.extend_from_slice(slice);
-                    *self = Self::Heap(vec);
+                    return;
                 }
+            }
+            Self::Heap(_) => {}
+        }
+        self.extend_from_slice_slow(slice);
+    }
+
+    /// The bytes do not fit the inline buffer: the frame moves to, or is
+    /// already on, the heap.
+    #[cold]
+    #[inline(never)]
+    fn extend_from_slice_slow(&mut self, slice: &[u8]) {
+        match self {
+            Self::Inline { buf, len } => {
+                let cur = usize::from(*len);
+                let mut vec = Vec::with_capacity((cur + slice.len()).max(64));
+                vec.extend_from_slice(&buf[..cur]);
+                vec.extend_from_slice(slice);
+                *self = Self::Heap(vec);
             }
             Self::Heap(vec) => vec.extend_from_slice(slice),
         }
@@ -1110,6 +1124,7 @@ impl ConnCore {
     /// Pops one frame or an opportunistically coalesced batch of up to
     /// `max_frames` non-expiring frames under a single mutex acquisition.
     /// Non-coalescable frames stay in `queue` without needing a peek slot.
+    #[inline]
     pub(super) fn pop_outgoing_batch(
         &self,
         out: &mut Vec<Write>,
@@ -1121,6 +1136,17 @@ impl ConnCore {
         if !self.outgoing_pending.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.pop_outgoing_batch_locked(out, allow_coalesce, max_bytes, max_frames)
+    }
+
+    #[inline(never)]
+    fn pop_outgoing_batch_locked(
+        &self,
+        out: &mut Vec<Write>,
+        allow_coalesce: bool,
+        max_bytes: usize,
+        max_frames: usize,
+    ) -> Result<(), ()> {
         let mut state = match self.outgoing.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(()),

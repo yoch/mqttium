@@ -892,12 +892,19 @@ struct Runtime<'a> {
     #[cfg(feature = "test-hooks")]
     copied_session_close: Option<SessionCloseObservation>,
 }
+#[inline]
 fn ordinary_room(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
     // Most turns use only a small fraction of the ordinary lane.
     let upper = inputs.len() + reservations;
     if upper + 2 <= limit {
         return limit - upper;
     }
+    ordinary_room_counted(inputs, reservations, limit)
+}
+
+#[cold]
+#[inline(never)]
+fn ordinary_room_counted(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
     let occupied = inputs
         .iter()
         .filter(|input| !Runtime::writer_input(input) && !matches!(input, Input::Deadline { .. }))
