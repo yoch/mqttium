@@ -385,6 +385,22 @@ thread_local! {
     /// The serving-loop seam of the `run_inner` of its thread (`ServeSeam`).
     pub(super) static AFTER_SERVE_CANCEL_CHECK: std::cell::RefCell<Option<ServeSeam>> =
         const { std::cell::RefCell::new(None) };
+    /// The `run_inner` of this thread installs the single-owner loop and
+    /// fails to, as a poll that cannot be taken does (review SO8).
+    pub(super) static INSTALL_INLINE_FAILS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes this thread the owner of the single-owner loop.
+fn install_owner(wake: &crate::wake::Wake) -> Result<(), Failure> {
+    #[cfg(test)]
+    if INSTALL_INLINE_FAILS.with(std::cell::Cell::get) {
+        // A failure that takes a while (the pool's poll is created on first
+        // use): a thread spawned before it reaches whatever it blocks in.
+        thread::sleep(Duration::from_millis(50));
+        return Err(Failure::plain("single_owner_unavailable"));
+    }
+    crate::net::install_inline(wake).map_err(|_| Failure::plain("single_owner_unavailable"))
 }
 
 /// Takes up to 32 accepted transports. `Some(true)`: the lane was found
@@ -1207,9 +1223,10 @@ pub(super) fn run_inner(
         let acceptor = Acceptor::spawn(listener, cancel.clone(), runtime.wake.clone())?;
         // Single-owner mode: this thread owns the poll of every connection.
         let inline = crate::net::single_owner();
+        #[cfg(test)]
+        let inline = inline || INSTALL_INLINE_FAILS.with(std::cell::Cell::get);
         if inline {
-            crate::net::install_inline(&runtime.wake)
-                .map_err(|_| Failure::plain("single_owner_unavailable"))?;
+            install_owner(&runtime.wake)?;
         }
         let served = (|| {
             if inline {

@@ -4634,6 +4634,65 @@ fn cancelled_startup_never_announces_ready_and_releases_its_opened_epoch() {
     );
 }
 
+/// Review SO8: a single-owner start that cannot install its loop never
+/// announces readiness and leaves no acceptor holding the listener: the
+/// address can be bound again as soon as the run returns.
+#[test]
+fn a_single_owner_start_that_cannot_install_its_loop_is_never_ready_and_frees_its_address() {
+    let directory = Directory::new();
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open(&event_path).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn(
+        directory.0.join("store.sqlite"),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+    )
+    .unwrap();
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    super::start::INSTALL_INLINE_FAILS.with(|fails| fails.set(true));
+    let result = run_inner(
+        &address,
+        Hooks::default(),
+        &events,
+        cancel,
+        StoreHandle::Threaded(&mut writer),
+        None,
+        None,
+        Limits::BOUNDED,
+        0,
+    );
+    super::start::INSTALL_INLINE_FAILS.with(|fails| fails.set(false));
+    finish_startup_writer(&mut writer);
+    assert!(
+        matches!(
+            result,
+            Err(Failure {
+                code: "single_owner_unavailable",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
+        "an acceptor still listens after the run returned"
+    );
+    assert!(
+        !std::fs::read_to_string(event_path)
+            .unwrap()
+            .lines()
+            .any(
+                |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] == "ready"
+            ),
+        "readiness was announced for a run that could not serve"
+    );
+}
+
 #[test]
 fn established_typed_startup_failure_takes_precedence_over_cancellation() {
     let directory = Directory::new();
