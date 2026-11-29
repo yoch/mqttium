@@ -1,5 +1,8 @@
 # Lot 14: concurrency guarantees of the shipped modes — start here
 
+Sequencing revised on 29 November 2026: see
+[the missions index](README.md#sequencing-revised-on-29-november-2026).
+
 Status: design, challenged by an independent reviewer on 29 November 2026;
 not started.
 
