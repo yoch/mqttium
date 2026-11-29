@@ -60,9 +60,16 @@ pub struct SharedBytes(Storage);
 enum Storage {
     /// An allocation of its own.
     Whole(Arc<[u8]>),
-    /// The tail of a received frame from `start`: the payload shares the
-    /// frame's allocation instead of being copied out of it.
-    Tail { frame: Arc<Vec<u8>>, start: usize },
+    /// The tail of a received frame: the payload shares the frame's
+    /// allocation instead of being copied out of it. One thin pointer, so
+    /// that the value keeps the size of an `Arc<[u8]>`.
+    Tail(Arc<FrameTail>),
+}
+
+/// A received frame and where its shared tail starts.
+struct FrameTail {
+    frame: Vec<u8>,
+    start: usize,
 }
 
 impl core::borrow::Borrow<[u8]> for SharedBytes {
@@ -126,10 +133,7 @@ impl SharedBytes {
             return Err(TooLarge { len, max });
         }
         let start = start.min(frame.len());
-        Ok(Self(Storage::Tail {
-            frame: Arc::new(frame),
-            start,
-        }))
+        Ok(Self(Storage::Tail(Arc::new(FrameTail { frame, start }))))
     }
 
     /// The content.
@@ -138,7 +142,7 @@ impl SharedBytes {
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
             Storage::Whole(bytes) => bytes,
-            Storage::Tail { frame, start } => &frame[*start..],
+            Storage::Tail(tail) => &tail.frame[tail.start..],
         }
     }
 
@@ -161,7 +165,7 @@ impl SharedBytes {
     pub fn shares_storage_with(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Storage::Whole(a), Storage::Whole(b)) => Arc::ptr_eq(a, b),
-            (Storage::Tail { frame: a, .. }, Storage::Tail { frame: b, .. }) => Arc::ptr_eq(a, b),
+            (Storage::Tail(a), Storage::Tail(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -454,5 +458,7 @@ mod tests {
         assert!(!tail.shares_storage_with(&copy));
         let empty = SharedBytes::tail_of(frame, 99, 0).expect("empty");
         assert!(empty.is_empty());
+        // Either storage fits the size of one `Arc<[u8]>`.
+        assert_eq!(core::mem::size_of::<SharedBytes>(), 16);
     }
 }

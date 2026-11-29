@@ -756,6 +756,10 @@ impl OutgoingHandle {
     /// Queues a frame of the shard, after every SUBACK the coordinator owes
     /// this connection: until then the frame is refused as `Full`, and the
     /// shard keeps it as it keeps any frame refused for want of room.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     #[inline]
     pub fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         self.core.try_send(frame, Producer::Shard)
@@ -1034,6 +1038,10 @@ impl ConnCore {
             - usize::from(self.incoming_borrowed.load(Ordering::SeqCst))
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     pub(super) fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         self.try_send(frame, Producer::Coordinator)
     }
@@ -1046,6 +1054,10 @@ impl ConnCore {
         }
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     fn try_send(&self, frame: Write, producer: Producer) -> Result<(), TrySendError<Write>> {
         let mut state = match self.outgoing.lock() {
             Ok(guard) => guard,
@@ -2136,6 +2148,10 @@ impl Drop for Outbound {
 
 #[cfg(test)]
 impl Outbound {
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     pub fn try_send(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         match &self.sender {
             OutboundTx::Shared(core) => core.try_send_outgoing(frame),
@@ -2468,6 +2484,10 @@ impl Connection {
             || self.has_pending_wire_progress()
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     #[inline]
     pub fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         #[cfg(test)]
@@ -2487,6 +2507,10 @@ impl Connection {
     }
 
     /// Queues the SUBACK of a SUBSCRIBE recorded by `owe_suback`.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refused frame is handed back by value"
+    )]
     pub fn try_send_suback(&self, frame: Write) -> Result<(), TrySendError<Write>> {
         #[cfg(test)]
         if let OutboundTx::Std(_) = &self.outgoing.sender {

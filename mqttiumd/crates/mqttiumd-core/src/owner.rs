@@ -4321,6 +4321,10 @@ impl Owner {
     /// Applies a planned transition's state mutations. The caller dispatches or
     /// publishes `draft.effects` immediately afterward so this body stays
     /// non-generic across concrete sinks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the step hands the apply its plan, revision, input and dispatch mode explicitly"
+    )]
     fn apply_draft<'o>(
         &mut self,
         draft: &mut Draft,
