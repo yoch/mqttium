@@ -1267,7 +1267,11 @@ pub fn decode_frame(
     frame_admitted(first, frame.len(), bounds)?;
     let valid = valid_publish(version, first, frame, bounds, topic_cache)?;
     let payload = if valid.shares_frame(frame.len()) {
-        SharedBytes::tail_of(std::mem::take(frame), valid.payload_start, bounds.max_payload)
+        SharedBytes::tail_of(
+            std::mem::take(frame),
+            valid.payload_start,
+            bounds.max_payload,
+        )
     } else {
         SharedBytes::copy_from(&frame[valid.payload_start..], bounds.max_payload)
     }

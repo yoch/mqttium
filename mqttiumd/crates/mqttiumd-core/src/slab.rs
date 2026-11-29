@@ -462,7 +462,11 @@ mod tests {
             }
             let mut seen: Vec<usize> = set.iter().collect();
             seen.sort_unstable();
-            assert_eq!(seen, model.iter().copied().collect::<Vec<_>>(), "step {step}");
+            assert_eq!(
+                seen,
+                model.iter().copied().collect::<Vec<_>>(),
+                "step {step}"
+            );
             assert_eq!(set.len(), model.len());
             assert_eq!(set.is_empty(), model.is_empty());
         }

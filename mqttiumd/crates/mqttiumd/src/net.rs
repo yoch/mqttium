@@ -3282,8 +3282,7 @@ impl Parser {
         let body = match &mut state.body {
             Some(body) => body,
             None => state.body.insert(
-                FrameBytes::try_with_capacity(header.remaining)
-                    .map_err(|_| "allocation_failed")?,
+                FrameBytes::try_with_capacity(header.remaining).map_err(|_| "allocation_failed")?,
             ),
         };
         while state.offset < header.remaining {
@@ -5823,7 +5822,9 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
             {
-                Incoming::Packet { first, body: got, .. } => {
+                Incoming::Packet {
+                    first, body: got, ..
+                } => {
                     assert_eq!(first, 0x30);
                     assert!(got == body[..], "body of {length} bytes differs");
                 }

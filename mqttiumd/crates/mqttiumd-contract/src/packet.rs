@@ -97,7 +97,9 @@ impl Ord for SharedBytes {
 
 impl core::fmt::Debug for SharedBytes {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("SharedBytes").field(&self.as_slice()).finish()
+        f.debug_tuple("SharedBytes")
+            .field(&self.as_slice())
+            .finish()
     }
 }
 

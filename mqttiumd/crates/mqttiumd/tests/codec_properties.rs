@@ -160,9 +160,16 @@ fn assert_frame_decodes_as(
 ) {
     let mut frame = FrameBytes::from_slice(body);
     let kept = codec::decode_frame(version, first, &mut frame, BOUNDS, None);
-    assert_eq!(&kept, expected, "iteration {iteration}: decode_frame differs");
+    assert_eq!(
+        &kept, expected,
+        "iteration {iteration}: decode_frame differs"
+    );
     if kept.is_err() {
-        assert_eq!(frame.as_slice(), body, "iteration {iteration}: frame changed");
+        assert_eq!(
+            frame.as_slice(),
+            body,
+            "iteration {iteration}: frame changed"
+        );
     }
 }
 
