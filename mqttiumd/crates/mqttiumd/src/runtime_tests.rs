@@ -258,6 +258,8 @@ fn with_runtime_at(
         effects_awaited: false,
         deferred_retries: 0,
         credit_progress: Instant::now(),
+        #[cfg(test)]
+        force_result_capacity: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
@@ -9077,6 +9079,8 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         effects_awaited: false,
         deferred_retries: 0,
         credit_progress: Instant::now(),
+        #[cfg(test)]
+        force_result_capacity: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),

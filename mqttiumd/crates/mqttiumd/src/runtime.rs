@@ -828,6 +828,10 @@ struct Runtime<'a> {
     /// nothing of the kind happened for [`CAPACITY_WAIT`]: a wait behind
     /// other work that progresses is pressure, however long it lasts.
     credit_progress: Instant,
+    /// The store result a test makes the core refuse once for want of an
+    /// effect slot, as a full effect box does.
+    #[cfg(test)]
+    force_result_capacity: Option<OperationId>,
     timers: BTreeMap<DeadlineToken, Instant>,
     inflight: ScopedSeqMap<EffectId, OperationId>,
     /// Subset of `inflight` ordinary-lane commands that depend on or mutate
@@ -2972,7 +2976,25 @@ impl Runtime<'_> {
                 let mut inline_accepted = 0usize;
                 let mut inline_changed: Option<AppliedSessionChange> = None;
                 let mut inline_error: Option<Failure> = None;
-                let step_outcome = if !cfg!(feature = "test-hooks")
+                #[cfg(test)]
+                let forced = self
+                    .force_result_capacity
+                    .take_if(|forced| {
+                        matches!(input_slot.as_ref(), Some(Input::StoreResult { operation, .. }) if operation == forced)
+                    })
+                    .is_some();
+                #[cfg(not(test))]
+                let forced = false;
+                let step_outcome = if forced {
+                    mqttiumd_core::owner::StepResult::NeedCapacity {
+                        need: mqttiumd_contract::capacity::CapacityNeed {
+                            resource: Resource::EffectSlots,
+                            amount: 1,
+                            wake: WakeCondition::EffectAccepted,
+                        },
+                        work_used: WorkUnits::new(0),
+                    }
+                } else if !cfg!(feature = "test-hooks")
                     && !zero_effect_step
                     && (!fast_batch_step || self.writer.is_direct())
                     && self.owner.outbox_is_empty()

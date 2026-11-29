@@ -552,6 +552,8 @@ pub(super) fn run_inner(
         effects_awaited: false,
         deferred_retries: 0,
         credit_progress: Instant::now(),
+        #[cfg(test)]
+        force_result_capacity: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),

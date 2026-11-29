@@ -294,3 +294,60 @@ fn a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes() {
         );
     });
 }
+
+/// Audit B1: two publications of one publisher, both committed and
+/// claimed inline. When the result of the first needs an effect slot the
+/// core refuses it; the result of the second must not be applied first:
+/// the subscriber receives A then B, and the publisher's acknowledgements
+/// leave in the order of its PUBLISH packets.
+#[test]
+fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
+    sharded(Hooks::default(), |runtime, _| {
+        let (_, mut subscribed, publisher, mut publishing) = subscribed_pair(runtime);
+        runtime
+            .packet(publisher, 0x32, publication(7, b'A'))
+            .unwrap();
+        runtime
+            .packet(publisher, 0x32, publication(8, b'B'))
+            .unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        let results = |r: &Runtime<'_>| {
+            r.inputs
+                .iter()
+                .filter_map(|input| match input {
+                    Input::StoreResult { operation, .. } => Some(*operation),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while results(runtime).len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "both admissions were not answered together"
+            );
+            runtime.writer_results().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let first = results(runtime)[0];
+        runtime.force_result_capacity = Some(first);
+        let read = read_acknowledging(
+            runtime,
+            &mut subscribed,
+            Duration::from_secs(5),
+            pump,
+            |read| payloads(read).len() == 2,
+        );
+        assert!(
+            runtime.force_result_capacity.is_none(),
+            "the result of A was never refused"
+        );
+        assert_eq!(payloads(&read), b"AB", "the order of admission: {read:x?}");
+        publishing
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 7]));
+        assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 8]));
+    });
+}
