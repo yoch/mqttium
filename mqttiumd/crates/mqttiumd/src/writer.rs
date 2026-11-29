@@ -2851,6 +2851,52 @@ fn replay_controls(
     Ok(())
 }
 
+/// The details of a `receipt_collection_result` record: built only when the
+/// record is written.
+fn collection_result_details(
+    effective: ReceiptCollection,
+    collection: ReceiptCollection,
+    effect: EffectId,
+    result: &Result<ReceiptCollectionReply, Failure>,
+) -> serde_json::Value {
+    let mut details = collection_details(effective);
+    details["requested_limit"] = json!(collection.limit);
+    details["effect"] = json!(format!(
+        "{}/{}/{}",
+        effect.epoch.get(),
+        effect.owner.get(),
+        effect.sequence.get()
+    ));
+    match result {
+        Ok(ReceiptCollectionReply::Applied {
+            closure,
+            removed,
+            retained,
+            more,
+        }) => {
+            returned_closure_details(&mut details, *closure);
+            details["outcome"] = json!("Applied");
+            details["removed"] = json!(removed);
+            details["retained"] = json!(retained.to_string());
+            details["more"] = json!(more);
+        }
+        Ok(ReceiptCollectionReply::PendingOrUnknown) => {
+            details["outcome"] = json!("PendingOrUnknown")
+        }
+        Ok(ReceiptCollectionReply::Refused(reason)) => {
+            details["outcome"] = json!("Refused");
+            details["reason"] = json!(format!("{reason:?}"));
+        }
+        Err(failure) => {
+            details["outcome"] = json!("ReadError");
+            if let Some((cause, _)) = failure.read {
+                details["cause"] = json!(cause.code());
+            }
+        }
+    }
+    details
+}
+
 fn control_response(
     store: &mut StoreBackend,
     request: ControlRequest,
@@ -3057,46 +3103,13 @@ fn control_response(
                 .map_err(|e| Failure::read(e, ReadPhase::Maintenance));
             #[cfg(feature = "test-hooks")]
             store.set_receipt_hook(None);
-            let mut details = collection_details(effective);
-            details["requested_limit"] = json!(collection.limit);
-            details["effect"] = json!(format!(
-                "{}/{}/{}",
-                effect.epoch.get(),
-                effect.owner.get(),
-                effect.sequence.get()
-            ));
-            match result {
-                Ok(ReceiptCollectionReply::Applied {
-                    closure,
-                    removed,
-                    retained,
-                    more,
-                }) => {
-                    returned_closure_details(&mut details, closure);
-                    details["outcome"] = json!("Applied");
-                    details["removed"] = json!(removed);
-                    details["retained"] = json!(retained.to_string());
-                    details["more"] = json!(more);
-                }
-                Ok(ReceiptCollectionReply::PendingOrUnknown) => {
-                    details["outcome"] = json!("PendingOrUnknown")
-                }
-                Ok(ReceiptCollectionReply::Refused(reason)) => {
-                    details["outcome"] = json!("Refused");
-                    details["reason"] = json!(format!("{reason:?}"));
-                }
-                Err(ref failure) => {
-                    details["outcome"] = json!("ReadError");
-                    if let Some((cause, _)) = failure.read {
-                        details["cause"] = json!(cause.code());
-                    }
-                }
-            }
             if events
-                .emit(
-                    "receipt_collection_result",
-                    json!({"command_kind":"ReceiptCollection","details":details}),
-                )
+                .emit_with("receipt_collection_result", || {
+                    json!({
+                        "command_kind": "ReceiptCollection",
+                        "details": collection_result_details(effective, collection, effect, &result),
+                    })
+                })
                 .is_err()
             {
                 cancel.store(true, Ordering::Relaxed);
@@ -3108,6 +3121,7 @@ fn control_response(
                     .as_ref()
                     .is_some_and(|d| consume_file(&d.join("drop-next-close-result")))
             {
+                let details = collection_result_details(effective, collection, effect, &result);
                 let _ = events.emit(
                     "receipt_collection_result_dropped",
                     json!({"command_kind":"ReceiptCollection","details":details}),
