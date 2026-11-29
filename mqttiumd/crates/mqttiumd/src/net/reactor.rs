@@ -78,11 +78,13 @@ pub(crate) trait Driven: Send {
     /// scratch buffers. An error is terminal.
     fn turn(&mut self, scratch: &mut super::ReactorScratch) -> Result<Turn, &'static str>;
     /// The poll reported the descriptor readable, closed for reading or in
-    /// error. Called before the turn that this readiness runs. A task that
-    /// reads only while readiness is owed (it observed EAGAIN since the last
-    /// such report) loses nothing under edge-triggered polling: every
-    /// arrival after that EAGAIN is reported again.
-    fn readable(&mut self) {}
+    /// error; `closed` for the last two. Called before the turn that this
+    /// readiness runs. A task that reads only while readiness is owed (it
+    /// observed EAGAIN since the last such report) loses nothing under
+    /// edge-triggered polling: every arrival after that EAGAIN is reported
+    /// again. An end or an error already queued when the event was taken
+    /// raises no later edge: it is reported here, as `closed`.
+    fn readable(&mut self, _closed: bool) {}
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
 }
@@ -740,7 +742,9 @@ impl Loop {
                     || event.is_error()
                     || event.is_priority()
                 {
-                    entry.task.readable();
+                    entry
+                        .task
+                        .readable(event.is_read_closed() || event.is_error());
                 }
                 if !entry.queued {
                     entry.queued = true;

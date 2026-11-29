@@ -3475,6 +3475,11 @@ struct Task {
     /// does not call `recv` on a socket it already drained.
     read_owed: bool,
     /// Single-owner mode: a short read ends the read debt (`input_turn`).
+    /// Sound while no edge reported the end of the stream or an error:
+    /// edge-triggered epoll queues a new edge for every arrival after the
+    /// event was taken, and an end or an error queued before it is in the
+    /// event itself (`EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR`), which clears
+    /// this rule for the rest of the task's life (`Driven::readable`).
     short_rests: bool,
     #[cfg(test)]
     paused: Option<Instant>,
@@ -3882,7 +3887,8 @@ impl Task {
         drop(source);
         // Single-owner mode: a short read proves the socket held no more at
         // that instant, and Linux edge-triggered epoll reports every later
-        // arrival again, so the proving EAGAIN read is not made.
+        // arrival again, so the proving EAGAIN read is not made. Not after
+        // an edge that reported the end or an error (`short_rests`).
         if drained || (source_short && self.short_rests) {
             self.read_owed = false;
         }
@@ -3913,8 +3919,14 @@ impl Driven for Task {
         self.core.stream.as_raw_fd()
     }
 
-    fn readable(&mut self) {
+    fn readable(&mut self, closed: bool) {
         self.read_owed = true;
+        // The edge carried the end of the stream or an error: the bytes
+        // before it and the end itself raise no further edge, so the task
+        // reads on to the end and no short read ends its debt (SO1).
+        if closed {
+            self.short_rests = false;
+        }
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -4304,7 +4316,7 @@ mod tests {
         peer.write_all(&[0x40, 2, 0, 9, 0xe0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
         // The event of this arrival (`Driven::readable`).
-        task.readable();
+        task.readable(false);
         turns(&mut task, &mut scratch);
         assert!(
             firsts(&connection).is_empty(),
@@ -5470,7 +5482,7 @@ mod tests {
         peer.write_all(&[0xc0, 0, 0xc0, 0, 0xc0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
         let before = connection.socket_reads();
-        task.readable();
+        task.readable(false);
         turn_until_rest(&mut task, &mut scratch);
         let reads = connection.socket_reads() - before;
         let mut incoming = VecDeque::new();
@@ -5522,7 +5534,7 @@ mod tests {
         rest_and_count(&mut task, &mut scratch, &connection);
         peer.write_all(&[0xc0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
-        task.readable();
+        task.readable(false);
         assert_eq!(
             rest_and_count(&mut task, &mut scratch, &connection),
             2,
@@ -5556,7 +5568,7 @@ mod tests {
         let burst: Vec<u8> = (0..total).flat_map(|_| [0xc0u8, 0]).collect();
         peer.write_all(&burst).unwrap();
         thread::sleep(Duration::from_millis(20));
-        task.readable();
+        task.readable(false);
         turn_until_rest(&mut task, &mut scratch);
         let mut incoming = VecDeque::new();
         let deadline = Instant::now() + Duration::from_secs(2);
