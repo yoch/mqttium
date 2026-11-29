@@ -570,7 +570,8 @@ of the plan for lots 13 to 18.
 
 ### Still open
 
-The owner marked both "to confirm, relevant".
+The owner marked items 1 and 3 "to confirm, relevant"; item 2 was raised by
+a second external review.
 
 1. **`--io-threads 1` as the default of the unsharded mode.** One I/O
    thread is cheaper below saturation on all three hosts and as fast at
@@ -578,7 +579,15 @@ The owner marked both "to confirm, relevant".
    and 7 % slower at 32 pairs with generator v2. The exception is bulk
    64 KiB traffic, where two I/O threads keep about twice the bandwidth
    (669–713 against 251–343 MiB/s).
-2. **Whether the sharded mode (`--delivery-shards K`, record 0066) leaves
+2. **What the I/O threads are for.** In the threaded mode MQTT decoding
+   and encoding run on the coordinator (record 0044 gives them to the I/O
+   threads; the code has overtaken the text, see the open conditions). An
+   external review compares Redis 8, where everything runs on the main
+   thread by default and the opt-in I/O threads also parse. For mqttiumd
+   that argues for the single-owner loop as the eventual default once it
+   is hardened, and for I/O threads that carry real work when enabled.
+   Owner decision, next to the I/O-thread default.
+3. **Whether the sharded mode (`--delivery-shards K`, record 0066) leaves
    "experimental".** Missions L14 and L15 size their barrier matrices and
    models on K = 2, so this decision gates L14 slice 3 and L15 slice 15.0.
 
@@ -610,7 +619,48 @@ plan and apply steps (`plan_change` 6.7k, `apply_draft` 6.5k,
   borrowed-submission design; a design that hands the adapter a mutable
   slot was challenged, because an adapter could lose a refused effect.
 
-Two claims of the external review are doubtful:
+- **Allocations on the hot path; candidate, not measured.** The sites are
+  confirmed in the code. `INLINE_FRAME_CAP` is 30 bytes (`net.rs`), so
+  every frame above 30 bytes takes `FrameBytes::try_zeroed`: a heap `Vec`
+  zero-filled before the socket read. `codec.rs` then copies the payload
+  out of that frame into a new `Arc<[u8]>` (`SharedBytes::copy_from`) and
+  the frame is freed; `FrozenRecipe::freeze` allocates an `Arc<Recipe>`
+  per command. Measured in round 8 (Pi, 4 pairs at 5,000/s): 5.41
+  `malloc` per delivery cost about 1,260 instructions per delivery in
+  total (about 115 per `malloc`/`free` pair), about 3 % of the user
+  instructions. At 256 bytes this is not a major lever, contrary to the
+  second external review's wording. For large payloads it is one
+  zero-fill and one copy of the whole payload per PUBLISH on top of the
+  socket read: two extra passes over 64 KiB. Candidates: read the frame
+  directly into the shared buffer the payload will reference (no
+  zero-fill, no second copy), a contract-visible change of `SharedBytes`
+  still to be designed; and a one-off control run with another global
+  allocator to bound what allocation costs (a measurement, not a
+  dependency decision).
+- **Decoding and encoding on the I/O threads; candidate, not measured,
+  for the peak-throughput profile only.** In the threaded mode the
+  coordinator decodes and encodes MQTT; moving that work (TLS stays there)
+  onto the I/O threads would let the hand-off buy coordinator time. It
+  removes no wake, so it does nothing for the cost below saturation. The
+  question of what the I/O threads are for is listed under "Still open"
+  (section 11).
+
+The second external review's projected gains (−12k to −15k instructions
+per delivery, a core at 11–14k with PGO) are estimates it does not
+support with a measurement, and are not taken up here.
+
+**Blind spots of the lot.**
+
+- *Receive Maximum is fixed at 8* (`receiving::MAXIMUM`). On a real
+  network one QoS 1 publisher is bounded by 8 / round-trip time: 400
+  messages/s at 20 ms, 160 at 50 ms. No loopback benchmark shows it.
+  Making it configurable is planned in L15 slice 15.4.
+- *Lot 12 measured the volatile mode only*, on a Pi, an Atom and a VM
+  without PMU. There is no bare-metal x86 server (the primary target) and
+  no durable mode (`.mlog`, SQLite, group commit); the bare-metal campaign
+  must include durable shapes.
+
+Two claims of the first external review are doubtful:
 
 - adding `#[inline]` to the volatile store's handle wrapper
   (`snapshot.rs`) is unlikely to help: the `dist` profile uses fat LTO
