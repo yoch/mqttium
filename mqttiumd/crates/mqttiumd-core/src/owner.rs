@@ -2224,12 +2224,15 @@ impl Owner {
                 0,
             );
         }
-        let change = match if self.revision.checked_next().is_ok() {
-            self.plan_change(input, draft, &mut oracle)
-        } else {
-            Err(Stop::Exhausted(Exhaustion::IdentityCounter))
+        // The plan reads `&self`: the revision it leads to is the one the
+        // apply installs.
+        let (change, revision) = match match self.revision.checked_next() {
+            Ok(next) => self
+                .plan_change(input, draft, &mut oracle)
+                .map(|change| (change, next)),
+            Err(_) => Err(Stop::Exhausted(Exhaustion::IdentityCounter)),
         } {
-            Ok(change) => change,
+            Ok(planned) => planned,
             Err(stop) => {
                 return (
                     match stop {
@@ -2364,6 +2367,7 @@ impl Owner {
         let progress = match self.apply_draft(
             draft,
             change,
+            revision,
             input_slot,
             reservation,
             direct_sink.is_some(),
@@ -4321,6 +4325,7 @@ impl Owner {
         &mut self,
         draft: &mut Draft,
         change: Change,
+        revision: Revision,
         input: &mut Option<Input>,
         reservation: Option<EffectReservation>,
         use_direct_sink: bool,
@@ -4348,10 +4353,6 @@ impl Owner {
                 return Err(CoreFault::ReservationOverrun);
             }
         }
-        let revision = self
-            .revision
-            .checked_next()
-            .map_err(|_| CoreFault::StalePlan)?;
 
         // A release that leaves its slot in place is applied first: the
         // change may remove a slot and move the last one. One that removes

@@ -94,9 +94,14 @@ impl Owner {
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let mut draft = plan.draft;
         let mut slot = Some(input);
+        let revision = self
+            .revision
+            .checked_next()
+            .map_err(|_| CoreFault::StalePlan)?;
         let progress = self.apply_draft(
             &mut draft,
             plan.change,
+            revision,
             &mut slot,
             reservation,
             false,
