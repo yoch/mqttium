@@ -1,6 +1,6 @@
 use super::*;
 use mqttiumd_contract::command::{Recipe, StartupNonce};
-use mqttiumd_contract::effects::OwnerAuthority;
+use mqttiumd_contract::effects::{OwnedEffect, OwnerAuthority};
 use mqttiumd_contract::ids::{
     DeliveryId, OperationSeq, PublicationId, PublicationSeq, RunEpoch, StoreIncarnation,
 };
