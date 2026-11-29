@@ -2129,3 +2129,54 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
     drop(sql_world);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Bitwise CRC-32C, the checksum of the journal's frames.
+fn crc32c_bitwise(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// A topic name replayed from the journal is the name of an outgoing
+/// PUBLISH: a frame whose admission carries an invalid one, its checksum
+/// intact, is refused at recovery, where the recipe is decoded.
+#[test]
+fn log_refuses_a_journal_admission_whose_topic_name_is_invalid() {
+    let log = closed_log("invalid-topic-name");
+    let topic = mqttiumd_lab::store::conformance::TOPIC;
+    let mut wal = std::fs::read(&log.wal_path).unwrap();
+    let at = wal[..log.valid_len as usize]
+        .windows(topic.len())
+        .rposition(|window| window == topic)
+        .expect("the last admission names its topic");
+    wal[at + topic.len() - 1] = b'+';
+    // Find the frame that holds it and give it back a valid checksum:
+    // `[body_len][body][body_crc][body_len][footer_crc][b"MLGE"]`.
+    let mut pos = 24usize;
+    loop {
+        let body_len = u32::from_be_bytes(wal[pos..pos + 4].try_into().unwrap()) as usize;
+        let end = pos + 4 + body_len;
+        if (pos..end).contains(&at) {
+            let crc = crc32c_bitwise(&wal[pos..end]);
+            wal[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+            break;
+        }
+        pos = end + 16;
+        assert!(pos < log.valid_len as usize, "the frame of the topic");
+    }
+    std::fs::write(&log.wal_path, &wal).unwrap();
+    let err = LogStore::open_or_create(&log.path, StoreIncarnation::new(9), log.limits, None, true)
+        .expect_err("an invalid topic name in the journal is refused");
+    assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
+    assert_eq!(std::fs::read(&log.wal_path).unwrap(), wal, "nothing is cut");
+    let _ = std::fs::remove_dir_all(&log.dir);
+}
