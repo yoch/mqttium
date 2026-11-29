@@ -2327,6 +2327,7 @@ fn spawn_plain(
         stalled: None,
         active: None,
         read_owed: true,
+        short_rests: reactor::inline_configured(),
         #[cfg(test)]
         paused: None,
     };
@@ -3473,6 +3474,8 @@ struct Task {
     /// to write, a returned credit with nothing left unread, a deadline)
     /// does not call `recv` on a socket it already drained.
     read_owed: bool,
+    /// Single-owner mode: a short read ends the read debt (`input_turn`).
+    short_rests: bool,
     #[cfg(test)]
     paused: Option<Instant>,
 }
@@ -3880,7 +3883,7 @@ impl Task {
         // Single-owner mode: a short read proves the socket held no more at
         // that instant, and Linux edge-triggered epoll reports every later
         // arrival again, so the proving EAGAIN read is not made.
-        if drained || (source_short && reactor::inline_configured()) {
+        if drained || (source_short && self.short_rests) {
             self.read_owed = false;
         }
         if heard_packet {
@@ -4505,6 +4508,7 @@ mod tests {
             stalled: None,
             active: None,
             read_owed: true,
+            short_rests: false,
             paused: None,
         };
         let (first, key) = correlation(1).unwrap();
@@ -4558,6 +4562,7 @@ mod tests {
             stalled: None,
             active: None,
             read_owed: true,
+            short_rests: false,
             paused: None,
         }
     }
@@ -5646,6 +5651,39 @@ mod tests {
         assert!(!connection.is_finished());
         connection.close();
         finish(&mut connection);
+    }
+
+    /// Single-owner mode (review SO1): a final packet and the end of file
+    /// queued before one `epoll_wait` raise one edge. The short read that
+    /// takes the packet does not prove the socket drained: the end of file
+    /// is still read, and the connection ends, with no further edge.
+    #[test]
+    fn a_final_packet_and_its_end_of_file_behind_one_edge_end_the_single_owner_task() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        task.short_rests = true;
+        let mut owner = reactor::InlineHarness::new(Box::new(task));
+        for _ in 0..4 {
+            owner.pass();
+        }
+        assert!(!owner.finished());
+        peer.write_all(&[0xc0, 0]).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        for _ in 0..16 {
+            owner.pass();
+        }
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        assert!(
+            matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
+            "the final packet was not read: {incoming:?}"
+        );
+        assert!(
+            owner.finished(),
+            "the end of file behind the final packet was never read"
+        );
+        assert_eq!(connection.terminal_reason(), Some("eof"));
     }
 
     /// A core that takes nothing slows the peer through its transport. The

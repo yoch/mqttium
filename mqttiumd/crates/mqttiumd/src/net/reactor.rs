@@ -980,6 +980,53 @@ pub(crate) const INLINE_BUDGET: Budget = Budget {
     bytes: 256 * 1024,
 };
 
+/// A loop of its own, stepped by a test as the single-owner pass steps the
+/// owner's: queued messages, the ready tasks within the inline budget, then
+/// one poll that does not block. Its poll is a real `epoll` instance.
+#[cfg(test)]
+pub(super) struct InlineHarness {
+    lp: Loop,
+    shared: Arc<Shared>,
+    link: Arc<Link>,
+}
+
+#[cfg(test)]
+impl InlineHarness {
+    pub(super) fn new(task: Box<dyn Driven>) -> Self {
+        let poll = Poll::new().unwrap();
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let link = Arc::new(Link {
+            shared: shared.clone(),
+            wake: Wake::new(),
+            slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+            dirty: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        shared.send(Message::Register(link.clone(), task));
+        Self {
+            lp: Loop::new(poll),
+            shared,
+            link,
+        }
+    }
+
+    /// One pass. Returns whether a task ran.
+    pub(super) fn pass(&mut self) -> bool {
+        assert!(self.lp.take(&self.shared));
+        let (ran, _) = self
+            .lp
+            .run_ready(Some((INLINE_BUDGET, Instant::now(), moved_bytes())));
+        assert!(self.lp.wait_with(&self.shared, None, &|| false).is_some());
+        ran
+    }
+
+    /// The task was retired.
+    pub(super) fn finished(&self) -> bool {
+        self.link.is_finished()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
