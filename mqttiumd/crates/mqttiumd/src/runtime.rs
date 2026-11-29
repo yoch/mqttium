@@ -2489,22 +2489,25 @@ impl Runtime<'_> {
             let progress_before_pass = self.progress;
             while steps_taken < step_budget {
                 steps_taken += 1;
-                let (from_retry, mut input) = if self.deferred_retries == 0
+                // The input is taken once into the slot the core steps in
+                // place: every check below borrows it there.
+                let (from_retry, mut input_slot) = if self.deferred_retries == 0
                     && self.control_inputs.is_empty()
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
                     && self.expiry_inputs.is_empty()
                     && self.message_expiry_input.is_none()
                 {
-                    let Some(input) = self.ack_inputs.pop_front().or_else(|| {
+                    let input = self.ack_inputs.pop_front().or_else(|| {
                         let popped = self.inputs.pop_front()?;
                         if let Input::WorkAvailable { session } = &popped {
                             self.queued_work_sessions.remove(session);
                         }
                         Some(popped)
-                    }) else {
+                    });
+                    if input.is_none() {
                         break;
-                    };
+                    }
                     (false, input)
                 } else {
                     // A wake serves the oldest packet that waits, ahead of
@@ -2521,7 +2524,7 @@ impl Runtime<'_> {
                     } else {
                         None
                     };
-                    let Some(input) = retried
+                    let input = retried
                         .or(control.inspect(|_| control_budget -= 1))
                         .or_else(|| {
                             if closing_budget > 0 {
@@ -2555,21 +2558,25 @@ impl Runtime<'_> {
                                 self.queued_work_sessions.remove(session);
                             }
                             Some(popped)
-                        })
-                    else {
+                        });
+                    if input.is_none() {
                         break;
-                    };
+                    }
                     (from_retry, input)
+                };
+                let Some(input) = input_slot.as_mut() else {
+                    break;
                 };
                 if !from_retry
                     && !self.deferred_by_conn.is_empty()
-                    && let Some(connection) = business_connection(&input)
+                    && let Some(connection) = business_connection(input)
                     && self.deferred_by_conn.contains_key(&connection)
                 {
+                    let input = input_slot.take().expect("taken above");
                     self.push_deferred_back(input);
                     continue;
                 }
-                match &mut input {
+                match input {
                     Input::ObservedPuback {
                         connection,
                         packet_id,
@@ -2657,7 +2664,7 @@ impl Runtime<'_> {
                 let has_outgoing_bindings = !self.outgoing_bindings.is_empty();
                 let has_timers = !self.timers.is_empty();
 
-                match &input {
+                match &*input {
                     Input::Packet {
                         connection, packet, ..
                     } => match packet {
@@ -2930,7 +2937,7 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                let observed_puback_meta = match &input {
+                let observed_puback_meta = match &*input {
                     Input::ObservedPuback {
                         connection,
                         packet_id,
@@ -2940,7 +2947,7 @@ impl Runtime<'_> {
                     _ => None,
                 };
                 let was_rejected_certain = matches!(
-                    &input,
+                    &*input,
                     Input::StoreResult {
                         reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(_)),
                         ..
@@ -2965,7 +2972,6 @@ impl Runtime<'_> {
                 let mut inline_accepted = 0usize;
                 let mut inline_changed: Option<AppliedSessionChange> = None;
                 let mut inline_error: Option<Failure> = None;
-                let mut input_slot = Some(input);
                 let step_outcome = if !cfg!(feature = "test-hooks")
                     && !zero_effect_step
                     && (!fast_batch_step || self.writer.is_direct())
