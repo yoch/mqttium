@@ -6381,8 +6381,7 @@ impl Runtime<'_> {
                 keys.push(generation);
             }
         }
-        self.keep_alive_due
-            .extend(later.drain(..).map(Reverse));
+        self.keep_alive_due.extend(later.drain(..).map(Reverse));
         self.scratch_keep_alive = later;
         if self.keep_alive_due.len() > 2 * self.peers.len() + 64 {
             let peers = &self.peers;
