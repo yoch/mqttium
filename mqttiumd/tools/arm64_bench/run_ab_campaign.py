@@ -14,15 +14,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import statistics
 import sys
 import tempfile
 import time
 
+from run_arm64_bench import DEFAULT_V2_WINDOW, check_cpu_sets, make_pki, mosquitto_identity, run_one, runner_guard_args
 from run_arm64_bench import ensure_driver as ensure_pairs_driver
-from run_arm64_bench import make_pki, mosquitto_identity, run_one
 from run_matrix_bench import SCENARIOS, run_case
 from run_matrix_bench import ensure_driver as ensure_matrix_driver
 
@@ -71,16 +70,49 @@ def _check_out_schema_compat(out: Path, expected_version: int = EXPECTED_SCHEMA_
             )
 
 
+def choose_window(received_maxima: dict[str, int | None], default: int) -> int:
+    """The one window every broker of the campaign keeps: the least Receive Maximum announced.
+
+    A broker that announces none (65535 by the protocol) does not bound it; Mosquitto's is the
+    max_inflight_messages the runner configures, so it follows the choice.
+    """
+    bounds = [rm for rm in received_maxima.values() if rm]
+    return min(bounds) if bounds else default
+
+
+def probe_receive_maxima(args: argparse.Namespace, targets, pairs_driver, mode: list[str]) -> dict[str, int | None]:
+    """Receive Maximum each mqttiumd target announces, from one short pairs run per target."""
+    found: dict[str, int | None] = {}
+    for label, path, extra in targets:
+        if label == "mosquitto":
+            continue
+        row = run_one(pairs_driver, "mqttiumd", path, [*mode, *extra], None, False, 1, 1, 200, 300, 64,
+                      args.broker_cpus, args.gen_cpus, work_dir=args.work_dir, send_window=65535,
+                      warmup_ms=0, allow_cpu_overlap=args.allow_cpu_overlap, settle_s=0.0)
+        found[label] = row.get("broker_receive_maximum")
+    return found
+
+
 def campaign(args: argparse.Namespace) -> int:
     targets = [parse_target(t) for t in args.target]
     mode = MODES[args.mode] + ["--io-threads", str(args.io_threads)]
     out = Path(args.out)
     _check_out_schema_compat(out, EXPECTED_SCHEMA_VERSION)
+    # Refuse an overlapping placement before building or starting anything.
+    check_cpu_sets(args.broker_cpus, args.gen_cpus, allow_overlap=args.allow_cpu_overlap)
+    build_dir = Path(args.build_dir) if args.build_dir else None
+    pairs_driver = ensure_pairs_driver(build_dir)
+    window_choice = {"requested": args.window, "compat_0050": args.compat_0050}
+    if args.window is None and not args.compat_0050:
+        maxima = probe_receive_maxima(args, targets, pairs_driver, mode)
+        args.window = choose_window(maxima, DEFAULT_V2_WINDOW)
+        window_choice.update({"probed_receive_maximum": maxima, "chosen": args.window})
+        print(f"window {args.window} for every target (Receive Maximum probed: {maxima})", flush=True)
     if args.driver == "pairs":
-        driver = ensure_pairs_driver(Path(args.build_dir))
+        driver = pairs_driver
         cases = [tuple(map(int, c.split(":"))) for c in args.cases.split(",")]
     else:
-        driver = ensure_matrix_driver()
+        driver = ensure_matrix_driver(build_dir)
         known = dict(SCENARIOS)
         cases = [c.strip() for c in args.cases.split(",") if c.strip()] or list(known)
         unknown = [c for c in cases if c.partition("@")[0] not in known]
@@ -90,6 +122,13 @@ def campaign(args: argparse.Namespace) -> int:
         label: mosquitto_identity(path) for label, path, _ in targets if label == "mosquitto"
     }
     any_invalid = False
+    guards = {
+        "gen_threads": args.gen_threads,
+        "allow_cpu_overlap": args.allow_cpu_overlap,
+        "max_host_busy": args.max_host_busy,
+        "max_foreign_busy": args.max_foreign_busy,
+        "settle_s": args.settle_s,
+    }
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="campaign-pki-") as td:
         pki = None
         if args.tls:
@@ -125,6 +164,8 @@ def campaign(args: argparse.Namespace) -> int:
                             warmup_ms=args.warmup_ms,
                             idle_conns=args.idle_conns,
                             keepalive_s=args.keepalive,
+                            gen_extra_args=args.gen_arg,
+                            **guards,
                         )
                         name = f"{pairs}:{qos}:{rate}"
                     else:
@@ -147,6 +188,7 @@ def campaign(args: argparse.Namespace) -> int:
                             send_connect_rm=(False if args.no_connect_rm else None),
                             idle_conns=args.idle_conns,
                             keepalive_s=args.keepalive,
+                            **guards,
                         )
                         name = case
                     row.update(
@@ -161,6 +203,7 @@ def campaign(args: argparse.Namespace) -> int:
                             "started": started,
                             "executable": str(path),
                             "broker_args": broker_args,
+                            "window_choice": window_choice,
                         }
                     )
                     if label in identities:
@@ -350,7 +393,7 @@ def summary(path: str, *, allow_legacy_v1: bool = False) -> int:
     return 1 if (warnings or any_invalid) else 0
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -378,9 +421,19 @@ def main() -> int:
     ap.add_argument("--work-dir", default="/var/tmp")
     ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid or windows mismatch")
     ap.add_argument(
-        "--build-dir", default=os.path.join(tempfile.gettempdir(), "mqttiumd-arm64-bench")
+        "--build-dir", default=None,
+        help="Directory the generator is built into from the current source (default: a fresh one)",
     )
+    ap.add_argument("--gen-threads", type=int, default=1, help="Generator threads (disjoint connections each)")
+    ap.add_argument("--gen-arg", action="append", default=[],
+                    help="Extra generator argument (pairs driver only, recorded in run_params), e.g. --gen-arg=--spin-below-us --gen-arg=1000")
+    runner_guard_args(ap)
     ap.add_argument("--out", default="")
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
     if args.summary:
         rc = summary(args.summary, allow_legacy_v1=args.allow_legacy_v1)

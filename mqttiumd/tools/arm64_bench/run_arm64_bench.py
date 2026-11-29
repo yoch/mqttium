@@ -97,6 +97,7 @@ def run_driver_with_sync(
     dcmd: list[str],
     broker_pid: int,
     timeout_s: float = 45.0,
+    watch: "HostWatch | None" = None,
 ) -> tuple[int, str, str, float, float, float, bool, str]:
     """Run a C driver with --sync-fd so broker CPU brackets [MEAS_START, MEAS_END] before drain.
 
@@ -143,8 +144,12 @@ def run_driver_with_sync(
                 tag = raw_line.decode("ascii", errors="ignore").strip()
                 if tag == "MEAS_START":
                     broker_meas_before, clock_source = process_cpu_with_source(broker_pid)
+                    if watch is not None:
+                        watch.window_start()
                 elif tag == "MEAS_END":
                     broker_meas_after, _ = process_cpu_with_source(broker_pid)
+                    if watch is not None:
+                        watch.window_end()
                 elif tag == "DRAIN_END":
                     broker_drain_after, _ = process_cpu_with_source(broker_pid)
     finally:
@@ -178,17 +183,254 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def ensure_driver(build_dir: Path | None = None) -> Path:
-    src = HERE / "arm64_bench.c"
-    out_dir = build_dir or Path(tempfile.gettempdir()) / "mqttiumd-arm64-bench"
+# ---------------------------------------------------------------------------
+# Generator binaries: always built from the current source, into a directory
+# the caller names (or a fresh one), and refused unless they report the
+# expected schema and the digest of the source they were built from.
+
+EXPECTED_DRIVER_SCHEMA = 2
+DEFAULT_V2_WINDOW = 8
+
+
+class DriverMismatch(RuntimeError):
+    """A generator binary that is not the one built from the current source."""
+
+
+def sha256_path(path: Path) -> str:
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def build_driver(src: Path, build_dir: Path | None, name: str, link: list[str]) -> Path:
+    """Compiles `src` into `build_dir/name` (a fresh directory when None), never reusing a binary."""
+    out_dir = Path(build_dir) if build_dir is not None else Path(tempfile.mkdtemp(prefix="gen-v2-build-"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    exe = out_dir / "arm64_bench"
-    if not exe.exists() or exe.stat().st_mtime < src.stat().st_mtime:
-        subprocess.run(
-            ["cc", "-O2", "-Wall", "-Wextra", str(src), "-lssl", "-lcrypto", "-o", str(exe)],
-            check=True,
-        )
+    exe = out_dir / name
+    digest = sha256_path(src)
+    tmp = out_dir / f".{name}.{os.getpid()}.tmp"
+    subprocess.run(
+        ["cc", "-O2", "-Wall", "-Wextra", "-pthread", f'-DGEN_SOURCE_SHA256="{digest}"',
+         str(src), *link, "-o", str(tmp)],
+        check=True,
+    )
+    os.replace(tmp, exe)
+    ident = driver_identity(exe)
+    if ident.get("source_sha256") != digest:
+        raise DriverMismatch(f"{exe} reports source {ident.get('source_sha256')!r}, built from {digest}")
     return exe
+
+
+_IDENTITIES: dict[tuple[str, int, int], dict] = {}
+
+
+def driver_identity(exe: Path | str, expect_source: Path | None = None) -> dict:
+    """`--version` of a generator: refused unless it is a schema-v2 build that names its source
+    (and, with `expect_source`, unless that source is the current one)."""
+    path = Path(exe).resolve()
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key in _IDENTITIES:
+        ident = _IDENTITIES[key]
+        _check_source(ident, path, expect_source)
+        return ident
+    proc = subprocess.run([str(path), "--version"], capture_output=True, text=True, timeout=10)
+    try:
+        ident = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 else None
+    except (json.JSONDecodeError, IndexError):
+        ident = None
+    if not isinstance(ident, dict):
+        raise DriverMismatch(f"{path} does not report a version (a v1 generator?): rc={proc.returncode}")
+    if ident.get("schema_version") != EXPECTED_DRIVER_SCHEMA:
+        raise DriverMismatch(f"{path} reports schema {ident.get('schema_version')!r}, expected {EXPECTED_DRIVER_SCHEMA}")
+    if not ident.get("source_sha256"):
+        raise DriverMismatch(f"{path} does not name the source it was built from")
+    ident = {**ident, "path": str(path), "sha256": sha256_path(path)}
+    _IDENTITIES[key] = ident
+    _check_source(ident, path, expect_source)
+    return ident
+
+
+def _check_source(ident: dict, path: Path, expect_source: Path | None) -> None:
+    if expect_source is not None and ident["source_sha256"] != sha256_path(expect_source):
+        raise DriverMismatch(f"{path} was built from {ident['source_sha256']}, not from the current {expect_source}")
+
+
+def ensure_driver(build_dir: Path | None = None) -> Path:
+    return build_driver(HERE / "arm64_bench.c", build_dir, "arm64_bench", ["-lssl", "-lcrypto"])
+
+
+# ---------------------------------------------------------------------------
+# Validity the runner owns: CPU placement, host load, equal windows.
+
+class CpuOverlapError(ValueError):
+    """The generator and the broker could share a CPU."""
+
+
+def parse_cpu_list(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def check_cpu_sets(broker_cpus: str, gen_cpus: str, *, allow_overlap: bool) -> list[str]:
+    """[] for disjoint pinned sets; refuses an overlap (or no pinning) unless overridden, then invalid."""
+    broker = parse_cpu_list(broker_cpus or "")
+    gen = parse_cpu_list(gen_cpus or "")
+    if broker and gen and not broker & gen:
+        return []
+    problem = f"shared CPUs {sorted(broker & gen)}" if broker and gen else "a side is not pinned"
+    if not allow_overlap:
+        raise CpuOverlapError(
+            f"generator CPUs {gen_cpus!r} and broker CPUs {broker_cpus!r}: {problem}; "
+            "pass --allow-cpu-overlap to run anyway (the run is then recorded invalid)"
+        )
+    return ["cpu_overlap"]
+
+
+def parse_proc_stat(text: str) -> dict[int, tuple[int, int]]:
+    """Per CPU (busy, total) jiffies; idle and iowait count as idle, guest time is inside user."""
+    out: dict[int, tuple[int, int]] = {}
+    for line in text.splitlines():
+        if not (line.startswith("cpu") and line[3:4].isdigit()):
+            continue
+        fields = line.split()
+        vals = [int(v) for v in fields[1:9]]
+        idle = vals[3] + vals[4]
+        total = sum(vals)
+        out[int(fields[0][3:])] = (total - idle, total)
+    return out
+
+
+def cpu_snapshot() -> dict[int, tuple[int, int]]:
+    return parse_proc_stat(Path("/proc/stat").read_text())
+
+
+def busy_cores(
+    before: dict[int, tuple[int, int]],
+    after: dict[int, tuple[int, int]],
+    exclude: set[int] | frozenset[int] = frozenset(),
+) -> float:
+    """Cores' worth of non-idle time between two snapshots, over the CPUs not excluded."""
+    total = 0.0
+    for cpu, (busy1, all1) in after.items():
+        if cpu in exclude or cpu not in before:
+            continue
+        busy0, all0 = before[cpu]
+        if all1 > all0:
+            total += (busy1 - busy0) / (all1 - all0)
+    return total
+
+
+def wait_host_quiet(max_busy: float, settle_s: float, sample_s: float = 1.0) -> float:
+    """Samples whole-host busy cores until at most `max_busy` or `settle_s` passed; the last sample."""
+    deadline = time.monotonic() + settle_s
+    while True:
+        a = cpu_snapshot()
+        time.sleep(sample_s)
+        busy = busy_cores(a, cpu_snapshot())
+        if busy <= max_busy or time.monotonic() >= deadline:
+            return busy
+
+
+def host_load_reasons(
+    pre_busy: float | None, foreign_busy: float | None, *, max_busy: float, max_foreign: float
+) -> list[str]:
+    if pre_busy is None or foreign_busy is None:
+        return ["host_load_unmeasured"]
+    reasons = []
+    if pre_busy > max_busy:
+        reasons.append("host_load_pre_run")
+    if foreign_busy > max_foreign:
+        reasons.append("host_load_during_run")
+    return reasons
+
+
+def window_reasons(
+    row: dict,
+    *,
+    requested: int,
+    qos: int,
+    compat_0050: bool,
+    requested_large: int | None = None,
+) -> list[str]:
+    """A v2 QoS 1 run is valid only when every publisher kept the window it asked for.
+
+    Equal requested windows then mean equal effective windows for every broker compared.
+    The compat-0050 profile reproduces the historical (unequal) windows and is not judged here.
+    """
+    if compat_0050 or qos == 0:
+        return []
+    reasons = []
+    if row.get("effective_window_min") != requested or row.get("effective_window_max") != requested:
+        reasons.append("window_clamped")
+    if requested_large is not None and int(row.get("large_pairs", 0) or 0) > 0:
+        if (row.get("effective_large_window_min") != requested_large
+                or row.get("effective_large_window_max") != requested_large):
+            reasons.append("large_window_clamped")
+    return reasons
+
+
+def apply_runner_validity(row: dict, reasons: list[str], checks: dict) -> dict:
+    """Records the runner's own checks in the row; any reason makes the row invalid."""
+    row["runner_checks"] = {**row.get("runner_checks", {}), **checks}
+    row["runner_invalid_reasons"] = sorted({*row.get("runner_invalid_reasons", []), *reasons})
+    if reasons:
+        row["valid"] = False
+        row["invalid_reasons"] = sorted({*row.get("invalid_reasons", []), *reasons})
+    return row
+
+
+class HostWatch:
+    """Host load before a run (with a settle wait) and on the CPUs outside broker and generator during it."""
+
+    def __init__(self, broker_cpus: str, gen_cpus: str, *, max_busy: float, max_foreign: float,
+                 settle_s: float) -> None:
+        self.own = parse_cpu_list(broker_cpus or "") | parse_cpu_list(gen_cpus or "")
+        self.max_busy = max_busy
+        self.max_foreign = max_foreign
+        self.settle_s = settle_s
+        self.pre_busy: float | None = None
+        self.foreign_busy: float | None = None
+        self._start: dict[int, tuple[int, int]] | None = None
+
+    def before(self) -> None:
+        self.pre_busy = wait_host_quiet(self.max_busy, self.settle_s)
+
+    def window_start(self) -> None:
+        self._start = cpu_snapshot()
+
+    def window_end(self) -> None:
+        if self._start is not None:
+            self.foreign_busy = busy_cores(self._start, cpu_snapshot(), exclude=self.own)
+
+    def reasons(self) -> list[str]:
+        return host_load_reasons(self.pre_busy, self.foreign_busy,
+                                 max_busy=self.max_busy, max_foreign=self.max_foreign)
+
+    def checks(self) -> dict:
+        return {"pre_run_busy_cores": self.pre_busy, "foreign_busy_cores": self.foreign_busy,
+                "max_busy_cores": self.max_busy, "max_foreign_busy_cores": self.max_foreign,
+                "own_cpus": sorted(self.own)}
+
+
+def runner_guard_args(ap) -> None:
+    """The runner-side validity options shared by every entry point."""
+    ap.add_argument("--allow-cpu-overlap", action="store_true",
+                    help="Run even when generator and broker CPUs overlap; such runs are recorded invalid")
+    ap.add_argument("--max-host-busy", type=float, default=0.5,
+                    help="Whole-host busy cores allowed before a run (1 s sample after the settle wait)")
+    ap.add_argument("--max-foreign-busy", type=float, default=0.3,
+                    help="Busy cores allowed during the window on CPUs outside broker and generator")
+    ap.add_argument("--settle-s", type=float, default=20.0,
+                    help="Longest wait for the host to become quiet before a run")
 
 
 def make_pki(root: Path, max_pairs: int, idle_conns: int = 0) -> Path:
@@ -254,7 +496,8 @@ def resolve_pairs_profile_params(
         eff_wu = 0 if warmup_ms is None else warmup_ms
         mode = "compat-0050"
     else:
-        eff_win = 256 if send_window is None else send_window
+        # 8 = the Receive Maximum mqttiumd announces: the largest window every compared broker keeps.
+        eff_win = DEFAULT_V2_WINDOW if send_window is None else send_window
         eff_mosq = eff_win if mosquitto_max_inflight is None else mosquitto_max_inflight
         eff_wu = 500 if warmup_ms is None else warmup_ms
         mode = "v2"
@@ -288,6 +531,12 @@ def run_one(
     warmup_ms: int | None = None,
     idle_conns: int = 0,
     keepalive_s: int = 30,
+    gen_threads: int = 1,
+    gen_extra_args: list[str] | None = None,
+    allow_cpu_overlap: bool = False,
+    max_host_busy: float = 0.5,
+    max_foreign_busy: float = 0.3,
+    settle_s: float = 20.0,
 ) -> dict:
     resolved = resolve_pairs_profile_params(
         compat_0050=compat_0050,
@@ -298,6 +547,11 @@ def run_one(
     eff_win = resolved["send_window"]
     eff_mosq = resolved["mosquitto_max_inflight"]
     eff_wu = resolved["warmup_ms"]
+    runner_reasons = check_cpu_sets(broker_cpus, gen_cpus, allow_overlap=allow_cpu_overlap)
+    driver_ident = driver_identity(driver, expect_source=HERE / "arm64_bench.c")
+    watch = HostWatch(broker_cpus, gen_cpus, max_busy=max_host_busy,
+                      max_foreign=max_foreign_busy, settle_s=settle_s)
+    watch.before()
 
     port = free_port()
     total_conns = 2 * pairs + idle_conns
@@ -402,6 +656,9 @@ def run_one(
                 ]
                 if idle_conns > 0:
                     dcmd += ["--idle-conns", str(idle_conns), "--keepalive", str(keepalive_s)]
+                if gen_threads > 1:
+                    dcmd += ["--threads", str(gen_threads)]
+                dcmd += list(gen_extra_args or [])
                 if gen_cpus:
                     dcmd = ["taskset", "-c", gen_cpus, *dcmd]
                 timeout_s = max(45.0, (eff_wu + duration_ms) / 1000.0 + 35.0)
@@ -414,10 +671,18 @@ def run_one(
                     gen_proc_cpu,
                     synced,
                     clock_source,
-                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s)
+                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s, watch=watch)
                 if rc != 0:
                     raise RuntimeError(f"driver failed ({rc}): {stderr}\n{log.read_text()}")
                 row = json.loads(stdout.strip())
+                runner_reasons += watch.reasons()
+                runner_reasons += window_reasons(row, requested=eff_win, qos=qos, compat_0050=compat_0050)
+                apply_runner_validity(row, runner_reasons, {
+                    **watch.checks(),
+                    "cpu_overlap_override": "cpu_overlap" in runner_reasons,
+                    "load_average_1m": float(Path("/proc/loadavg").read_text().split()[0]),
+                })
+                row["driver"] = driver_ident
                 row["broker"] = kind
                 # Distinct schema-v2 CPU keys (do not alias legacy lifetime broker_cpu_s / generator_cpu_s)
                 row["broker_cpu_window_s"] = broker_cpu_win
@@ -436,6 +701,8 @@ def run_one(
                     "keepalive_s": keepalive_s,
                     "broker_cpus": broker_cpus,
                     "gen_cpus": gen_cpus,
+                    "gen_threads": gen_threads,
+                    "gen_extra_args": list(gen_extra_args or []),
                 }
                 row["work_dir_backing"] = backing_info(d)
                 row["db_present"] = db_path.exists()
@@ -515,13 +782,16 @@ def main() -> None:
     ap.add_argument("--label", default="mqttiumd")
     ap.add_argument("--work-dir", default="/var/tmp")
     ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid")
+    ap.add_argument("--build-dir", default=None, help="Directory to build the generator into (default: a fresh one)")
+    ap.add_argument("--gen-threads", type=int, default=1)
+    runner_guard_args(ap)
     ap.add_argument(
         "--cases",
         default="4:0:60000,4:0:120000,32:0:60000,32:0:120000,4:1:3000,4:1:20000,32:1:3000,32:1:20000",
     )
     args = ap.parse_args()
 
-    driver = ensure_driver()
+    driver = ensure_driver(Path(args.build_dir) if args.build_dir else None)
     cases = [tuple(map(int, c.split(":"))) for c in args.cases.split(",")]
     max_pairs = max(p for p, _, _ in cases)
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="bench-pki-") as td:
@@ -557,6 +827,11 @@ def main() -> None:
                     warmup_ms=args.warmup_ms,
                     idle_conns=args.idle_conns,
                     keepalive_s=args.keepalive,
+                    gen_threads=args.gen_threads,
+                    allow_cpu_overlap=args.allow_cpu_overlap,
+                    max_host_busy=args.max_host_busy,
+                    max_foreign_busy=args.max_foreign_busy,
+                    settle_s=args.settle_s,
                 )
                 if kind == "mosquitto":
                     r["reference"] = reference

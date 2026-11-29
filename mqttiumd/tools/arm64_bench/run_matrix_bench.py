@@ -14,9 +14,17 @@ import tempfile
 import time
 
 from run_arm64_bench import (
+    DEFAULT_V2_WINDOW,
+    HostWatch,
     _fmt_ms,
+    apply_runner_validity,
+    build_driver,
+    check_cpu_sets,
+    driver_identity,
     mosquitto_identity,
     run_driver_with_sync,
+    runner_guard_args,
+    window_reasons,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -29,15 +37,9 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def ensure_driver() -> Path:
-    src = HERE / "arm64_matrix_bench.c"
-    out = Path("/tmp/arm64_matrix_bench")
-    if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
-        subprocess.run(
-            ["gcc", "-O2", "-Wall", "-Wextra", str(src), "-o", str(out)],
-            check=True,
-        )
-    return out
+def ensure_driver(build_dir: Path | None = None) -> Path:
+    """Always built from the current source into `build_dir` (a fresh directory when None)."""
+    return build_driver(HERE / "arm64_matrix_bench.c", build_dir, "arm64_matrix_bench", [])
 
 
 def wait_port(port: int, timeout: float = 5.0) -> None:
@@ -77,7 +79,7 @@ def resolve_matrix_profile_params(
         eff_rm = False if send_connect_rm is None else send_connect_rm
         mode = "compat-0050"
     else:
-        eff_win = 256 if send_window is None else send_window
+        eff_win = DEFAULT_V2_WINDOW if send_window is None else send_window
         eff_lwin = min(eff_win, 16) if large_window is None else large_window
         eff_mosq = eff_win if mosquitto_max_inflight is None else mosquitto_max_inflight
         eff_wu = 500 if warmup_ms is None else warmup_ms
@@ -113,7 +115,14 @@ def run_case(
     send_connect_rm: bool | None = None,
     idle_conns: int = 0,
     keepalive_s: int = 30,
+    gen_threads: int = 1,
+    allow_cpu_overlap: bool = False,
+    max_host_busy: float = 0.5,
+    max_foreign_busy: float = 0.3,
+    settle_s: float = 20.0,
 ) -> dict:
+    runner_reasons = check_cpu_sets(broker_cpus, gen_cpus, allow_overlap=allow_cpu_overlap)
+    driver_ident = driver_identity(driver, expect_source=HERE / "arm64_matrix_bench.c")
     resolved = resolve_matrix_profile_params(
         compat_0050=compat_0050,
         send_window=send_window,
@@ -134,6 +143,8 @@ def run_case(
         eff_args.append("--no-connect-rm")
     if idle_conns > 0 and "--idle-conns" not in eff_args:
         eff_args += ["--idle-conns", str(idle_conns), "--keepalive", str(keepalive_s)]
+    if gen_threads > 1 and "--threads" not in eff_args:
+        eff_args += ["--threads", str(gen_threads)]
 
     eff_warmup = _int_flag(eff_args, "--warmup-ms", resolved["warmup_ms"])
     eff_dur = _int_flag(eff_args, "--duration-ms", 2000)
@@ -145,11 +156,14 @@ def run_case(
     churners = _int_flag(eff_args, "--churners", 0)
     needed_conns = max(1024, groups * (pubs + subs) + 2 * large_pairs + churners + eff_idle + 128)
 
+    watch = HostWatch(broker_cpus, gen_cpus, max_busy=max_host_busy,
+                      max_foreign=max_foreign_busy, settle_s=settle_s)
+    watch.before()
     with tempfile.TemporaryDirectory(dir=work_dir, prefix=f"matrix-{label}-") as td:
         td_path = Path(td)
         if kind == "mqttiumd":
             cmd = [
-                "taskset", "-c", broker_cpus, str(binary),
+                *(["taskset", "-c", broker_cpus] if broker_cpus else []), str(binary),
                 "--listen", f"127.0.0.1:{port}",
                 "--events", str(td_path / "events.jsonl"),
                 "--event-level", "ops",
@@ -170,7 +184,7 @@ def run_case(
                 "persistence false\n"
                 "log_type error\n"
             )
-            cmd = ["taskset", "-c", broker_cpus, str(binary), "-c", str(conf)]
+            cmd = [*(["taskset", "-c", broker_cpus] if broker_cpus else []), str(binary), "-c", str(conf)]
 
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
@@ -178,7 +192,7 @@ def run_case(
         try:
             wait_port(port)
             gen_cmd = [
-                "taskset", "-c", gen_cpus, str(driver),
+                *(["taskset", "-c", gen_cpus] if gen_cpus else []), str(driver),
                 "--host", "127.0.0.1", "--port", str(port),
                 *eff_args,
             ]
@@ -192,10 +206,24 @@ def run_case(
                 gen_proc_cpu,
                 synced,
                 clock_source,
-            ) = run_driver_with_sync(gen_cmd, proc.pid, timeout_s=timeout_s)
+            ) = run_driver_with_sync(gen_cmd, proc.pid, timeout_s=timeout_s, watch=watch)
             if rc != 0:
                 raise RuntimeError(f"matrix driver failed ({rc}): {stderr}")
             data = json.loads(stdout.strip().splitlines()[-1])
+            runner_reasons += watch.reasons()
+            runner_reasons += window_reasons(
+                data,
+                requested=_int_flag(eff_args, "--window", resolved["send_window"]),
+                qos=_int_flag(eff_args, "--qos", 1),
+                compat_0050=compat_0050,
+                requested_large=_int_flag(eff_args, "--large-window", resolved["large_window"]),
+            )
+            apply_runner_validity(data, runner_reasons, {
+                **watch.checks(),
+                "cpu_overlap_override": "cpu_overlap" in runner_reasons,
+                "load_average_1m": float(Path("/proc/loadavg").read_text().split()[0]),
+            })
+            data["driver"] = driver_ident
             data["broker_cpu_window_s"] = broker_cpu_win
             data["broker_cpu_with_drain_s"] = broker_cpu_drain
             data["broker_cpu_synced"] = synced
@@ -209,6 +237,7 @@ def run_case(
                 "keepalive_s": keepalive_s,
                 "broker_cpus": broker_cpus,
                 "gen_cpus": gen_cpus,
+                "gen_threads": gen_threads,
             }
             data["label"] = label
             data["case"] = case_name
@@ -279,11 +308,14 @@ def main() -> None:
     ap.add_argument("--idle-conns", type=int, default=0)
     ap.add_argument("--keepalive", type=int, default=30)
     ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid")
+    ap.add_argument("--build-dir", default=None, help="Directory to build the generator into (default: a fresh one)")
+    ap.add_argument("--gen-threads", type=int, default=1)
+    runner_guard_args(ap)
     ap.add_argument("--cases", default="")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
-    driver = ensure_driver()
+    driver = ensure_driver(Path(args.build_dir) if args.build_dir else None)
     bin_path = Path(args.binary)
     mosq_path = Path(args.mosquitto)
     shard_args = ["--delivery-shards", str(args.delivery_shards)] if args.delivery_shards > 0 else []
@@ -316,6 +348,11 @@ def main() -> None:
                 send_connect_rm=(False if args.no_connect_rm else None),
                 idle_conns=args.idle_conns,
                 keepalive_s=args.keepalive,
+                gen_threads=args.gen_threads,
+                allow_cpu_overlap=args.allow_cpu_overlap,
+                max_host_busy=args.max_host_busy,
+                max_foreign_busy=args.max_foreign_busy,
+                settle_s=args.settle_s,
             )
             if kind == "mosquitto":
                 r["reference"] = reference

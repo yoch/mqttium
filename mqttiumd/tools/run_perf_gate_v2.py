@@ -648,7 +648,7 @@ def expand_profile_points(
                     rate_origin=origin,
                     window_ms=int(shape["window_ms"]),
                     warmup_ms=int(shape.get("warmup_ms", 500)),
-                    send_window=int(shape.get("send_window", 256)),
+                    send_window=int(shape.get("send_window", 8)),
                     params=params,
                 )
             )
@@ -676,7 +676,7 @@ def expand_profile_points(
                 ramp_rates=tuple(int(x) for x in r["ramp_rates"][host_class]),
                 step_duration_ms=int(r["step_duration_ms"]),
                 warmup_ms=int(r.get("warmup_ms", 500)),
-                send_window=int(r.get("send_window", 256)),
+                send_window=int(r.get("send_window", 8)),
                 max_e2e_p99_ms=float(r.get("max_e2e_p99_ms", 50.0)),
                 min_delivered_ratio=float(r.get("min_delivered_ratio", 0.99)),
                 params=params,
@@ -1684,7 +1684,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--broker-cpus", default="0,1,2")
     ap.add_argument("--gen-cpus", default="4,5")
     ap.add_argument("--work-dir", default="/var/tmp")
-    ap.add_argument("--build-dir", default=os.path.join(tempfile.gettempdir(), "mqttiumd-arm64-bench"))
+    ap.add_argument("--build-dir", default=None, help="Generator build directory (default: a fresh one)")
     ap.add_argument("--only", action="append", default=[], help="Filter by point_id, shape_id, or family")
     ap.add_argument("--out-json", default="", help="Write machine-readable JSON verdict file")
     ap.add_argument("--out-md", default="", help="Write Markdown table report")
@@ -1771,8 +1771,9 @@ def main(argv: list[str] | None = None) -> int:
         r.driver == "pairs" for r in ramps
     )
     need_matrix = any(p.driver == "matrix" for p in points) or any(r.driver == "matrix" for r in ramps)
-    pairs_driver = rb.ensure_driver(Path(args.build_dir)) if need_pairs else None
-    matrix_driver = rm.ensure_driver() if need_matrix else None
+    build_dir = Path(args.build_dir) if args.build_dir else None
+    pairs_driver = rb.ensure_driver(build_dir) if need_pairs else None
+    matrix_driver = rm.ensure_driver(build_dir) if need_matrix else None
 
     base_extra = ["--io-threads", str(args.io_threads), *args.base_extra]
     cand_extra = ["--io-threads", str(args.io_threads), *args.cand_extra]
