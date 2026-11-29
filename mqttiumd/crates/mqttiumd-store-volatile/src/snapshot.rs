@@ -139,18 +139,21 @@ impl VolatileHandle {
 
 impl Deref for VolatileHandle {
     type Target = VolatileStore;
+    #[inline]
     fn deref(&self) -> &Self::Target {
         &self.store
     }
 }
 
 impl DerefMut for VolatileHandle {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.store
     }
 }
 
 impl DurableStore for VolatileHandle {
+    #[inline]
     fn read_wills(
         &self,
         after: Option<OperationId>,
@@ -160,6 +163,7 @@ impl DurableStore for VolatileHandle {
         self.store.read_wills(after, limit, budget)
     }
 
+    #[inline]
     fn expire_messages(
         &mut self,
         now: MessageTime,
@@ -169,6 +173,7 @@ impl DurableStore for VolatileHandle {
         self.store.expire_messages(now, after, limit)
     }
 
+    #[inline]
     fn checkpoint_session_clock(
         &mut self,
         expected: Option<SessionClockAnchor>,
@@ -177,6 +182,7 @@ impl DurableStore for VolatileHandle {
         self.store.checkpoint_session_clock(expected, reading)
     }
 
+    #[inline]
     fn collect_receipts(
         &mut self,
         collection: ReceiptCollection,
@@ -184,10 +190,12 @@ impl DurableStore for VolatileHandle {
         self.store.collect_receipts(collection)
     }
 
+    #[inline]
     fn receipt_frontier(&self, origin: ReceiptOrigin) -> Result<Option<ReceiptClosure>, ReadError> {
         self.store.receipt_frontier(origin)
     }
 
+    #[inline]
     fn collect_closed_receipts(
         &mut self,
         collection: ClosedReceiptCollection,
@@ -195,30 +203,37 @@ impl DurableStore for VolatileHandle {
         self.store.collect_closed_receipts(collection)
     }
 
+    #[inline]
     fn ledger(&self) -> Result<EpochLedger, ReadError> {
         self.store.ledger()
     }
 
+    #[inline]
     fn open_epoch(&mut self, command: &OpenEpoch) -> Result<OpeningOutcome, ReadError> {
         self.store.open_epoch(command)
     }
 
+    #[inline]
     fn apply(&mut self, command: &Command) -> Applied {
         self.store.apply(command)
     }
 
+    #[inline]
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {
         self.store.established(operation)
     }
 
+    #[inline]
     fn resolve_and_fence(&mut self, operation: OperationId) -> Resolved {
         self.store.resolve_and_fence(operation)
     }
 
+    #[inline]
     fn admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused> {
         self.store.admin(command)
     }
 
+    #[inline]
     fn recover_with_budget(
         &self,
         cursor: Option<RecoveryCursor>,
@@ -228,6 +243,7 @@ impl DurableStore for VolatileHandle {
         self.store.recover_with_budget(cursor, limit, budget)
     }
 
+    #[inline]
     fn read_work_with_budget(
         &self,
         session: SessionId,
@@ -239,6 +255,7 @@ impl DurableStore for VolatileHandle {
             .read_work_with_budget(session, after, limit, budget)
     }
 
+    #[inline]
     fn snapshot_with_budget(&self, budget: ReadBudget) -> Result<DurableState, ReadError> {
         self.store.snapshot_with_budget(budget)
     }
