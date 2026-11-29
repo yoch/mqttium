@@ -753,9 +753,12 @@ const SEQ_RING_MAX: usize = 16_384;
 /// backed by a cold [`FlatMap`] overflow for rare wrap-around collisions.
 ///
 /// Allocates zero bytes when empty (no idle RSS cost). On steady-state
-/// monotonic keys, `insert`, `get`, `get_mut`, and `remove` perform a single
-/// bitmask array index with zero hashing, zero linear probing, and zero
-/// backward-shift deletion.
+/// monotonic keys whose live span fits the ring, `get`, `get_mut`,
+/// `remove` and `insert` perform a single bitmask array index with zero
+/// hashing, zero linear probing, and zero backward-shift deletion. Only
+/// `insert` grows the ring (up to its maximum) when collisions spill;
+/// [`Self::get_or_insert_default`] never does, so keys it inserts beyond
+/// the ring's occupancy live in the overflow map.
 #[derive(Clone, Debug)]
 pub struct SeqMap<K: SeqKey, V> {
     ring: Vec<Option<(K, V)>>,
@@ -918,6 +921,11 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         None
     }
 
+    /// The value of `key`, inserted as `V::default()` when absent. The
+    /// ring is created at its minimum size when empty and never grown
+    /// here: a key whose ring place holds another key goes to the overflow
+    /// map, where it is hashed and probed. Values stay correct either way;
+    /// growing on this path was measured to cost more cycles than it saved.
     pub fn get_or_insert_default(&mut self, key: K) -> &mut V
     where
         V: Default,
@@ -1446,6 +1454,56 @@ mod tests {
         }
         seq.clear();
         assert!(seq.is_empty());
+    }
+
+    /// Audit B10: default insertion, update and removal agree with a
+    /// `BTreeMap`; the path never grows the ring, so 256 consecutive live
+    /// keys inserted through it leave 192 in the overflow map.
+    #[test]
+    fn seq_map_default_insertion_matches_btree_and_keeps_its_ring() {
+        let mut seq: SeqMap<u64, u64> = SeqMap::new();
+        for key in 0..256u64 {
+            *seq.get_or_insert_default(key) += key;
+        }
+        assert_eq!(seq.len(), 256);
+        assert_eq!(seq.ring.len(), SEQ_RING_MIN);
+        assert_eq!(seq.overflow.len(), 256 - SEQ_RING_MIN);
+        for key in 0..256u64 {
+            assert_eq!(seq.get(&key), Some(&key));
+        }
+        let mut seq: SeqMap<u64, u64> = SeqMap::new();
+        let mut oracle: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut rng: u64 = 0x0b10_dead_beef_0b10;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            rng >> 20
+        };
+        for step in 1..40_000u64 {
+            let key = if step % 13 == 0 {
+                (next() % 16) * 64 + (step % 64)
+            } else {
+                step.saturating_sub(next() % 160)
+            };
+            match next() % 6 {
+                0 | 1 => {
+                    *seq.get_or_insert_default(key) += step;
+                    *oracle.entry(key).or_default() += step;
+                }
+                2 => assert_eq!(seq.insert(key, step), oracle.insert(key, step)),
+                3 | 4 => assert_eq!(seq.remove(&key), oracle.remove(&key)),
+                _ => {
+                    assert_eq!(seq.get(&key), oracle.get(&key));
+                    assert_eq!(seq.contains_key(&key), oracle.contains_key(&key));
+                }
+            }
+            assert_eq!(seq.len(), oracle.len());
+        }
+        for (k, v) in &oracle {
+            assert_eq!(seq.get(k), Some(v));
+        }
+        let mut seen: Vec<(u64, u64)> = seq.iter().map(|(k, v)| (*k, *v)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, oracle.into_iter().collect::<Vec<_>>());
     }
 
     #[test]
