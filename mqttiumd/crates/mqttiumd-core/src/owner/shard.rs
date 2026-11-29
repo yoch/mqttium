@@ -1305,8 +1305,34 @@ mod tests {
             );
             assert!(matches!(out, StepOutcome::Applied { .. }));
             assert_eq!(coord.pending_delegated_inline_count(SessionId::new(2)), 0);
-            let batch = coord.take_last_delegated_committed().unwrap();
+            // Audit B8: a step refused for want of work hands its input
+            // back and leaves the batch of the last applied step untaken.
+            let refused_input = || Input::WorkAvailable {
+                session: SessionId::new(2),
+            };
+            let (refused, _) = coord.step_and_dispatch_with_oracle(
+                refused_input(),
+                TurnGrant {
+                    work_limit: WorkUnits::ZERO,
+                },
+                &mut Taking(Vec::new()),
+                &mut oracle,
+            );
+            assert!(
+                matches!(&refused, StepOutcome::NeedCapacity { input, .. } if *input == refused_input()),
+                "{refused:?}"
+            );
+            let batch = coord
+                .take_last_delegated_committed()
+                .expect("a refused step cleared the batch of the last applied step");
             assert_eq!(batch.claims.len(), 2);
+            assert!(
+                batch
+                    .claims
+                    .iter()
+                    .all(|claim| claim.delivery.publication == pub_id),
+                "the batch is the one of the committed admission"
+            );
 
             // Hand off each claim to its owning shard.
             for claim in &batch.claims {
