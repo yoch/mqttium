@@ -53,7 +53,7 @@ python ../tools/formal/run_tlc.py --models-dir models/reactor-wake --list
 python ../tools/formal/run_tlc.py --models-dir models/reactor-wake
 ```
 
-49 configurations, the whole directory in about a minute and a half; the
+53 configurations, the whole directory in about a minute and a half; the
 largest explores 52,150 states.
 
 ## MWake
@@ -61,13 +61,60 @@ largest explores 52,150 states.
 A producer publishes its value, then calls `Wake::wake`:
 `pending.swap(true)`, and only when the flag was clear, lock,
 `notify_one`, unlock. The consumer makes passes and enters `Wake::wait`
-only after a pass without progress; `wait` locks, consumes `pending` with
+after a pass without progress, or after a productive pass that is
+settled (`Runtime::after_pass`); `wait` locks, consumes `pending` with
 `swap(false)` under the lock, and otherwise blocks in the condition
 variable, which releases the lock in the same step.
 
 Modelled: any number of producers, a bounded lane, the lock as a variable,
 the three producer steps and the consumer loop. A pass is one step that
-takes everything published or finds nothing.
+takes at most `PassBudget` of what is published, or finds nothing.
+
+### The settled wait
+
+Since 4abea1ef a productive pass of the core thread may wait without a
+confirming pass. The model states the rule: a pass that took values goes
+to `wait` at once only if it left none of what it read (`ConsumerPass`,
+guard `LaneLen > taken`); otherwise it makes another pass. What it left
+is the residue: its signal was consumed by the wait before the pass, and
+no producer announces it again. A value published after the pass read
+the lane is not residue: its producer swaps `pending` after publishing,
+so the next check under the lock finds it, whatever the pass decided.
+
+The model's one lane stands for every source of the core. The rule holds
+of the code only if the runtime counts as residue everything a pass can
+leave that no producer announces. That is an assumption of the model,
+checked by reading and by the tests below, not by TLC. The list, in
+`Runtime::settled` and `Runtime::after_pass`:
+
+- the core's input queues, deferred inputs and retries, queued work, the
+  outbox and the retained output;
+- answers the direct store left in its local queues (the threaded writer
+  and delivery shards keep the confirming pass);
+- peers left with queued input or pending work (`pending_peers`), pending
+  will connects, the stale-frame sweep;
+- an expiry scan that can go on at once: a message-expiry page that left
+  a cursor or must be asked again (`message_scan_left`), a session-expiry
+  scan stopped at its budget (`session_scan_left`); these two are checked
+  after an idle pass too;
+- a request accepted by the direct store counts as progress, so the pass
+  that sent it is productive and its answer is seen as residue.
+
+Wall-clock work that has no producer (connection deadlines, the 100 ms
+scans, receipt maintenance, counters) is bounded by the timeout of the
+wait, as after an idle pass; core deadlines bound it exactly.
+
+The mutant `WaitUnsettled` drops the guard: a pass whose budget left a
+value goes to wait, its producer has already signalled, and the value
+waits for the timeout (`NoLostWakeup`, `EveryValueConsumed`).
+`reach-settled-wait` shows a productive pass that waits without a
+confirming pass, `reach-residue-pass` one that left values no producer
+will announce and passes again. The counterexample is replayed
+deterministically in `crates/mqttiumd/src/runtime_tests/settled_wait.rs`:
+with `pending_peers` dropped from `Runtime::settled`,
+`a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait` fails; with
+`message_scan_left` dropped from `Runtime::after_pass`,
+`a_message_expiry_page_left_eligible_is_started_before_a_wait` fails.
 
 Abstracted away: the timeout of `wait` is absent, so a value that would
 need it is a violation here. Spurious returns of the condition variable
@@ -89,12 +136,16 @@ timer of the store worker for a reply lane its owner has not drained
 | `mut-wake-before-publish` | The producer signals, then publishes. | The consumer is woken, makes a pass that finds nothing and waits again; the value arrives with no signal left. |
 | `mut-check-outside-lock` | `wait` tests `pending` before it takes the lock and does not look again. | The producer sets `pending` and notifies between the test and the wait; nobody is waiting yet. |
 | `mut-clear-after-pass` | The consumer clears `pending` after its pass (`Wake::take`) instead of inside `wait`. | A value published after the pass looked at its source has its signal erased before the wait. |
+| `mut-wait-unsettled` | A productive pass waits although its budget left values. | Two values are published, their one signal is consumed, a pass takes one and waits; the other has no signal left. |
 
 Each mutant has a safety configuration (`NoLostWakeup`) and a liveness
-configuration (`EveryValueConsumed`). The three `reach-` configurations
+configuration (`EveryValueConsumed`). Five `reach-` configurations
 show that the passing ones are not vacuous: a signal raised during a pass
 is found by the check under the lock, a producer notifies a blocked
-consumer, and a producer finds `pending` set and skips the lock.
+consumer, a producer finds `pending` set and skips the lock, a productive
+pass waits without a confirming pass, and a pass that left values passes
+again. The passing and `reach-` configurations take one value per pass
+(`PassBudget = 1`), the earlier mutants the whole lane.
 
 ## MReactorWake
 
@@ -271,7 +322,7 @@ requirement.
 | `ProducerSwap` | `MWake`, `MReactorWake` | `pending.swap(true)` in `Wake::wake`; `dirty.swap(true)` in `Link::notify` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` (two signals, one consumed); `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked` (two notifications, at most two turns) |
 | `ProducerNotify` | `MWake` | lock, `notify_one`, unlock in `Wake::wake` | `a_signal_from_another_thread_ends_the_wait_early` |
 | `ProducerLate` | `MWake` | None: only the mutant `WakeBeforePublish` reaches it | No deterministic replay: the counterexample needs a chosen thread schedule |
-| `ConsumerPass` | `MWake` | `runtime.turn()` and the `progress` counter in `run_inner`; the request lanes of the worker loop in `writer.rs` | `no_published_item_waits_for_the_timeout` |
+| `ConsumerPass` | `MWake` | `runtime.turn()`, the `progress` counter and `Runtime::after_pass` (with `Runtime::settled`) in `run_inner`; the request lanes of the worker loop in `writer.rs` | `no_published_item_waits_for_the_timeout`; the guard of the settled wait: `a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait` and `a_message_expiry_page_left_eligible_is_started_before_a_wait` (`runtime_tests/settled_wait.rs`) |
 | `ConsumerClear` | `MWake` | None: only the mutant `ClearAfterPass` reaches it (`Wake::take` exists and is not called by the loops) | No deterministic replay |
 | `ConsumerLock`, `ConsumerCheck` | `MWake` | `lock.lock()` and `pending.swap(false)` in `Wake::wait` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` |
 | `ConsumerRelock` | `MWake` | The return of `ready.wait_timeout` in `Wake::wait` | `a_signal_from_another_thread_ends_the_wait_early` |

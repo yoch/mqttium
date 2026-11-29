@@ -1,11 +1,11 @@
 {
   "module": "MWake.tla",
   "status": "refinement",
-  "summary": "Wake (wake.rs), the signal a thread of the runtime waits on: a producer publishes then swaps `pending` and notifies under the lock, the one consumer re-checks `pending` under the lock before it blocks; no published value waits for the timeout, which the model does not contain. Checked against the two waiters of the default single-owner runtime, the core thread and the store worker. With --delivery-shards K >= 1 each shard worker waits on a Wake of its own with the same loop; that loop was read and has no replay.",
+  "summary": "Wake (wake.rs), the signal a thread of the runtime waits on: a producer publishes then swaps `pending` and notifies under the lock, the one consumer re-checks `pending` under the lock before it blocks; no published value waits for the timeout, which the model does not contain. The consumer waits after a pass without progress, and after a productive pass that left nothing of what it read (the settled wait of Runtime::after_pass, without a confirming pass); a pass takes at most PassBudget values. Checked against the two waiters of the default single-owner runtime, the core thread and the store worker. With --delivery-shards K >= 1 each shard worker waits on a Wake of its own with the same loop; that loop was read and has no replay.",
   "issues": [648],
-  "tests": ["mqttiumd/crates/mqttiumd/src/wake.rs"],
-  "replays": [{"file": "mqttiumd/crates/mqttiumd/src/wake.rs", "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"}, {"file": "mqttiumd/crates/mqttiumd/src/wake.rs", "test": "a_signal_from_another_thread_ends_the_wait_early"}, {"file": "mqttiumd/crates/mqttiumd/src/wake.rs", "test": "no_published_item_waits_for_the_timeout"}],
-  "not_replayed": "The three lost wake-up counterexamples (mut-*) need a chosen thread schedule; no deterministic test replays them. no_published_item_waits_for_the_timeout is a two-producer stress run of the property, not a replay of an interleaving.",
+  "tests": ["mqttiumd/crates/mqttiumd/src/wake.rs", "mqttiumd/crates/mqttiumd/src/runtime_tests/settled_wait.rs"],
+  "replays": [{"file": "mqttiumd/crates/mqttiumd/src/wake.rs", "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"}, {"file": "mqttiumd/crates/mqttiumd/src/wake.rs", "test": "a_signal_from_another_thread_ends_the_wait_early"}, {"file": "mqttiumd/crates/mqttiumd/src/wake.rs", "test": "no_published_item_waits_for_the_timeout"}, {"file": "mqttiumd/crates/mqttiumd/src/runtime_tests/settled_wait.rs", "test": "a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait"}, {"file": "mqttiumd/crates/mqttiumd/src/runtime_tests/settled_wait.rs", "test": "a_message_expiry_page_left_eligible_is_started_before_a_wait"}],
+  "not_replayed": "The three lost wake-up counterexamples (mut-*) need a chosen thread schedule; no deterministic test replays them. no_published_item_waits_for_the_timeout is a two-producer stress run of the property, not a replay of an interleaving. The counterexample of WaitUnsettled (a productive pass waits with values its budget left) is replayed deterministically by the settled_wait tests: with pending_peers dropped from Runtime::settled, or message_scan_left from Runtime::after_pass, the runtime waits with the residue of its pass.",
   "configs": [
     {"config": "MWake-safety.cfg", "expect": "pass", "invariants": ["TypeOK", "LaneBounded", "NoLostWakeup", "NoSleepOnSignal"]},
     {"config": "MWake-safety-three-producers.cfg", "expect": "pass", "invariants": ["TypeOK", "LaneBounded", "NoLostWakeup", "NoSleepOnSignal"]},
@@ -18,6 +18,10 @@
     {"config": "MWake-mut-check-outside-lock.cfg", "expect": "violation", "invariant": "NoLostWakeup"},
     {"config": "MWake-mut-check-outside-lock-liveness.cfg", "expect": "liveness", "property": "EveryValueConsumed"},
     {"config": "MWake-mut-clear-after-pass.cfg", "expect": "violation", "invariant": "NoLostWakeup"},
-    {"config": "MWake-mut-clear-after-pass-liveness.cfg", "expect": "liveness", "property": "EveryValueConsumed"}
+    {"config": "MWake-mut-clear-after-pass-liveness.cfg", "expect": "liveness", "property": "EveryValueConsumed"},
+    {"config": "MWake-reach-settled-wait.cfg", "expect": "violation", "invariant": "NoSettledWaitWitness"},
+    {"config": "MWake-reach-residue-pass.cfg", "expect": "violation", "invariant": "NoResiduePassWitness"},
+    {"config": "MWake-mut-wait-unsettled.cfg", "expect": "violation", "invariant": "NoLostWakeup"},
+    {"config": "MWake-mut-wait-unsettled-liveness.cfg", "expect": "liveness", "property": "EveryValueConsumed"}
   ]
 }

@@ -40,7 +40,8 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::owner::{Owner, OwnerConfig};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::net::{SocketAddr, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -80,6 +81,13 @@ const CAPACITY_WAIT: Duration = Duration::from_secs(5);
 /// A busy reactor reports its suppressed observations at this interval.
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_EXPIRY_RETRIES: u8 = 3;
+#[cfg(test)]
+thread_local! {
+    /// Whether `Runtime::settled` of this thread judges the state instead of
+    /// keeping every confirming pass: set only by the tests of the wait
+    /// decision, which use no std-channel peer.
+    static SETTLES_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 #[cfg(test)]
 const TERMINAL_INPUTS: usize = Limits::BOUNDED.terminal_inputs;
 #[cfg(test)]
@@ -317,6 +325,9 @@ struct Peer {
     pending: bool,
     will_managed: bool,
     has_opened_by: bool,
+    /// Listed in `Runtime::shrink_due`: active since its queues were last
+    /// shrunk.
+    shrink_listed: bool,
 }
 /// The packets kept behind a waiting publication: one more lane of them,
 /// and no more bytes than one packet of the largest size.
@@ -362,6 +373,24 @@ impl Peer {
     #[inline]
     fn last_packet_instant(&self, started: Instant) -> Instant {
         started + Duration::from_nanos(self.last_packet_ns)
+    }
+
+    /// The last packet the transport received, or the last the core took
+    /// for a transport that reported none: Keep Alive runs from it.
+    #[inline]
+    fn last_heard_or_packet(&self, started: Instant) -> Instant {
+        self.io
+            .last_heard()
+            .unwrap_or_else(|| self.last_packet_instant(started))
+    }
+
+    /// The instant after which a silent connection is closed for Keep
+    /// Alive: one and a half times its Keep Alive after the last packet.
+    fn keep_alive_deadline(&self, started: Instant) -> Option<Instant> {
+        (self.keep_alive != 0).then(|| {
+            self.last_heard_or_packet(started)
+                + Duration::from_millis(u64::from(self.keep_alive) * 1500)
+        })
     }
 
     #[inline]
@@ -752,6 +781,26 @@ struct Runtime<'a> {
     message_expiry_after: Option<PublicationId>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
+    /// A message-expiry scan can go on at once and no producer announces
+    /// it: a page left a cursor to the next one, or an unknown answer asks
+    /// for the page again. The next request clears it.
+    message_scan_left: bool,
+    /// The last session-expiry scan stopped at its budget before a due
+    /// session it did not queue.
+    session_scan_left: bool,
+    /// The clock reading of the pass in progress (`turn_at`), which the
+    /// pass's own interval checks use instead of reading the clock again.
+    pass_now: Option<Instant>,
+    /// Keep Alive deadlines, earliest first: one entry per connection with
+    /// a Keep Alive, never later than its deadline (the last packet only
+    /// moves it later). The 100 ms sweep takes the entries due and visits
+    /// only their connections; an entry whose connection was heard since
+    /// goes back with the deadline it has now.
+    keep_alive_due: BinaryHeap<Reverse<(Instant, ConnectionGeneration)>>,
+    scratch_keep_alive: Vec<(Instant, ConnectionGeneration)>,
+    /// Connections active since their queues were last shrunk: the sweep
+    /// visits them until they have been idle long enough to shrink.
+    shrink_due: Vec<ConnectionGeneration>,
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
@@ -969,12 +1018,16 @@ impl Runtime<'_> {
                         .map_err(event_failure)?;
                     return Err(Failure::plain("message_expiry_retry_exhausted"));
                 }
+                self.message_scan_left = false;
                 match self.writer.try_send_control(ControlRequest::MessageExpiry {
                     now,
                     after,
                     limit: MESSAGE_EXPIRY_PAGE_SIZE,
                 }) {
                     Ok(()) => {
+                        // An accepted request is progress: the direct
+                        // store's answer waits in its local queue, unsignalled.
+                        self.progress = self.progress.wrapping_add(1);
                         self.message_expiry_retry = false;
                         self.message_expiry_retry_attempts = self
                             .message_expiry_retry_attempts
@@ -1024,12 +1077,17 @@ impl Runtime<'_> {
             }
             now
         };
+        // A refused request is tried again after the tick, as before.
+        self.message_scan_left = false;
         match self.writer.try_send_control(ControlRequest::MessageExpiry {
             now,
             after,
             limit: MESSAGE_EXPIRY_PAGE_SIZE,
         }) {
             Ok(()) => {
+                // An accepted request is progress: the direct store's
+                // answer waits in its local queue, unsignalled.
+                self.progress = self.progress.wrapping_add(1);
                 self.message_expiry_request = Some((now, after));
                 self.message_expiry_observation = Some(now);
                 self.message_expiry_retry_attempts = 0;
@@ -1113,19 +1171,23 @@ impl Runtime<'_> {
     /// One keyed wakeup per live detached session, four due inputs per turn.
     /// The periodic work scan and socket controls retain their own budgets.
     fn expire_sessions(&mut self) -> Result<(), Failure> {
+        self.session_scan_left = false;
         if !self.expiry_timers.is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
             for timer in self.expiry_timers.values_mut() {
-                if budget == 0 {
-                    break;
-                }
                 if !timer.queued
                     && timer
                         .detached
                         .deadline
                         .is_some_and(|deadline| now >= deadline)
                 {
+                    if budget == 0 {
+                        // The next pass queues it: nothing else would
+                        // before the tick.
+                        self.session_scan_left = true;
+                        break;
+                    }
                     if self.expiry_inputs.len() >= crate::writer::SESSIONS {
                         return Err(Failure::plain("expiry_input_budget"));
                     }
@@ -1140,7 +1202,10 @@ impl Runtime<'_> {
             }
         }
         if !self.expiry_timers.is_empty()
-            && self.last_clock_checkpoint.elapsed() >= Duration::from_secs(30)
+            && self
+                .clock_now()
+                .saturating_duration_since(self.last_clock_checkpoint)
+                >= Duration::from_secs(30)
         {
             if self.clock_checkpoint.is_none() {
                 let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
@@ -1150,14 +1215,20 @@ impl Runtime<'_> {
                         expected: self.clock_anchor,
                         reading,
                     }) {
-                    Ok(()) => self.clock_checkpoint = Some((reading, Instant::now())),
+                    Ok(()) => {
+                        self.progress = self.progress.wrapping_add(1);
+                        self.clock_checkpoint = Some((reading, self.clock_now()));
+                    }
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => {
                         return Err(Failure::plain("writer_control_disconnected"));
                     }
                 }
             }
-            if self.last_clock_checkpoint.elapsed() > Duration::from_secs(31)
+            if self
+                .clock_now()
+                .saturating_duration_since(self.last_clock_checkpoint)
+                > Duration::from_secs(31)
                 && !self.checkpoint_degraded
             {
                 self.checkpoint_degraded = true;
@@ -1193,6 +1264,20 @@ impl Runtime<'_> {
     /// `now`, read once by the caller for the whole pass: the served loop
     /// reuses it for its own interval checks.
     fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
+        self.pass_now = Some(now);
+        let turned = self.turn_from(now);
+        self.pass_now = None;
+        turned
+    }
+
+    /// The clock reading of the pass in progress, or a fresh one outside a
+    /// pass. A check that uses it is at most one pass late.
+    #[inline]
+    fn clock_now(&self) -> Instant {
+        self.pass_now.unwrap_or_else(Instant::now)
+    }
+
+    fn turn_from(&mut self, now: Instant) -> Result<(), Failure> {
         // However many lanes the turn serves, each reactor thread is woken
         // once, when the turn ends.
         let _wakes = net::hold_wakes();
@@ -1340,8 +1425,11 @@ impl Runtime<'_> {
         if self.hooks.directory.is_some() {
             return false;
         }
-        !cfg!(test)
-            && self.shards.is_none()
+        #[cfg(test)]
+        if !SETTLES_IN_TESTS.with(std::cell::Cell::get) {
+            return false;
+        }
+        self.shards.is_none()
             && !self.writer.results_pending()
             && self.inputs.is_empty()
             && self.ack_inputs.is_empty()
@@ -1360,15 +1448,34 @@ impl Runtime<'_> {
             && self.retained_output.is_empty()
     }
 
-    /// How long an idle reactor may wait for a signal. A due core deadline
-    /// bounds it exactly. The connection deadlines, the expiry scans and the
-    /// file-polled test controls have no producer and are bounded by a tick.
-    fn idle_wait(&self) -> Duration {
+    /// What the served loop does after a pass: `None` makes another pass at
+    /// once, `Some(timeout)` waits at most that long for a signal. A pass
+    /// that made no progress waits; so does a productive pass that took
+    /// every accepted transport and left nothing behind (`settled`). An
+    /// expiry scan that can go on at once has no producer to announce it,
+    /// so it makes another pass whatever the pass achieved: the scan itself
+    /// clears the flag on its next step, so this cannot spin.
+    /// `now` is the clock reading of the pass.
+    fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> Option<Duration> {
+        if self.message_scan_left || self.session_scan_left {
+            return None;
+        }
+        (idle || (accepts_drained && self.settled())).then(|| self.idle_wait_at(now))
+    }
+
+    /// How long an idle reactor may wait for a signal, from `now`, the
+    /// clock reading of the pass. A due core deadline bounds it, late by at
+    /// most the time since `now`. The connection deadlines, the expiry scans
+    /// and the file-polled test controls have no producer and are bounded
+    /// by a tick.
+    fn idle_wait_at(&self, now: Instant) -> Duration {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
             return Duration::from_millis(1);
         }
-        let now = Instant::now();
+        if self.timers.is_empty() {
+            return IDLE_TICK;
+        }
         self.timers
             .values()
             .map(|due| due.saturating_duration_since(now))
@@ -1469,6 +1576,7 @@ impl Runtime<'_> {
                 pending: false,
                 will_managed: false,
                 has_opened_by: false,
+                shrink_listed: false,
             },
         );
         self.events
@@ -2512,7 +2620,7 @@ impl Runtime<'_> {
             if needs_clock {
                 let now = self.message_now()?;
                 self.message_clock_needed = false;
-                self.last_message_clock_sync = Instant::now();
+                self.last_message_clock_sync = self.clock_now();
                 if !matches!(
                     self.owner.step(
                         Input::MessageClock { now },
@@ -3188,7 +3296,7 @@ impl Runtime<'_> {
                         }
                         if wakes_business || returns_credit {
                             if self.capacity_waiters != 0 {
-                                self.credit_progress = Instant::now();
+                                self.credit_progress = self.clock_now();
                             }
                             if is_receipt_collected || !self.receipt_pressure_blocked {
                                 // What the deferred packets wait for may be there
@@ -3832,7 +3940,10 @@ impl Runtime<'_> {
         // low traffic or idle ticks (20ms), flush promptly at the contract trigger.
         let urgent = cfg!(any(test, feature = "test-hooks"))
             || self.receipt_pressure_blocked
-            || self.last_maintenance_flush.elapsed() >= IDLE_TICK
+            || self
+                .clock_now()
+                .saturating_duration_since(self.last_maintenance_flush)
+                >= IDLE_TICK
             || self.owner.receipt_status().is_some_and(|(_, span, _)| {
                 span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
             });
@@ -3847,7 +3958,7 @@ impl Runtime<'_> {
         {
             self.control_inputs.push_back(Input::MaintainReceipts);
             self.maintenance_needed = false;
-            self.last_maintenance_flush = Instant::now();
+            self.last_maintenance_flush = self.clock_now();
         }
     }
     fn due_deadlines(&mut self) -> Result<(), Failure> {
@@ -4184,6 +4295,7 @@ impl Runtime<'_> {
                     return self.ignore_message_expiry_result(now, after, "stale_unknown");
                 }
                 self.message_expiry_retry = true;
+                self.message_scan_left = true;
             }
             ControlResponse::MessageExpiry { now, after, result } => {
                 if self.message_expiry_request != Some((now, after))
@@ -4208,7 +4320,8 @@ impl Runtime<'_> {
                         .map_err(event_failure)?;
                 }
                 self.message_expiry_after = sweep.next;
-                self.message_expiry_scan = Instant::now();
+                self.message_scan_left = sweep.next.is_some();
+                self.message_expiry_scan = self.clock_now();
                 self.message_expiry_request = None;
                 self.message_expiry_retry = false;
                 self.message_expiry_retry_attempts = 0;
@@ -4236,7 +4349,7 @@ impl Runtime<'_> {
                 if self.clock_anchor.reading.domain == reading.domain
                     && self.clock_anchor.reading.tick >= reading.tick
                 {
-                    self.last_clock_checkpoint = Instant::now();
+                    self.last_clock_checkpoint = self.clock_now();
                     self.checkpoint_degraded = false;
                 }
                 self.events
@@ -4688,6 +4801,9 @@ impl Runtime<'_> {
             p.max_packet = connect.max_packet_size;
             p.receive_maximum = connect.receive_maximum;
             p.last_packet_ns = now_ns;
+            if let Some(deadline) = p.keep_alive_deadline(self.started) {
+                self.keep_alive_due.push(Reverse((deadline, generation)));
+            }
         }
         #[cfg(feature = "test-hooks")]
         if self.captured.is_none() {
@@ -4843,6 +4959,7 @@ impl Runtime<'_> {
                 Ok(()) => {
                     pending.awaiting = true;
                     sent = true;
+                    self.progress = self.progress.wrapping_add(1);
                 }
                 Err(TrySendError::Full(_)) => break,
                 Err(TrySendError::Disconnected(_)) => {
@@ -5547,26 +5664,25 @@ impl Runtime<'_> {
         let deadline_sweep = now.saturating_duration_since(self.last_peer_deadline_scan)
             >= Duration::from_millis(100);
         self.ready_peers.drain_into(&mut self.ready_raw);
+        keys.extend(self.pending_peers.iter().copied());
+        keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
+        #[cfg(test)]
+        for (&generation, peer) in self.peers.iter() {
+            if peer.io.uses_std_channel() {
+                keys.push(generation);
+            }
+        }
         if deadline_sweep {
+            // An idle connection is visited only when its Keep Alive is
+            // due or its queues may be shrunk: the sweep's cost does not
+            // grow with the idle connections.
             self.last_peer_deadline_scan = now;
-            self.ready_raw.clear();
-            keys.extend(self.peers.keys().copied());
-            if keys.len() > 1 {
-                keys.sort_unstable();
-            }
-        } else {
-            keys.extend(self.pending_peers.iter().copied());
-            keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
-            #[cfg(test)]
-            for (&generation, peer) in self.peers.iter() {
-                if peer.io.uses_std_channel() {
-                    keys.push(generation);
-                }
-            }
-            if keys.len() > 1 {
-                keys.sort_unstable();
-                keys.dedup();
-            }
+            self.keep_alive_due_at(now, &mut keys);
+            keys.extend(self.shrink_due.iter().copied());
+        }
+        if keys.len() > 1 {
+            keys.sort_unstable();
+            keys.dedup();
         }
         let active_peer_count = keys.len();
         let max_non_ack_per_peer = if active_peer_count > 16 {
@@ -6094,13 +6210,19 @@ impl Runtime<'_> {
                 if needs_deadline_check {
                     self.peer_deadline_check(generation, now, deadline_sweep, active)?;
                 }
-                match self.peers.get(&generation) {
-                    Some(peer)
-                        if peer.needs_poll() || !drained_incoming || peer.io.has_pending() =>
-                    {
-                        self.pending_peers.insert(generation);
+                match self.peers.get_mut(&generation) {
+                    Some(peer) => {
+                        if active && !peer.shrink_listed {
+                            peer.shrink_listed = true;
+                            self.shrink_due.push(generation);
+                        }
+                        if peer.needs_poll() || !drained_incoming || peer.io.has_pending() {
+                            self.pending_peers.insert(generation);
+                        } else if !self.pending_peers.is_empty() {
+                            self.pending_peers.remove(&generation);
+                        }
                     }
-                    _ => {
+                    None => {
                         if !self.pending_peers.is_empty() {
                             self.pending_peers.remove(&generation);
                         }
@@ -6109,6 +6231,11 @@ impl Runtime<'_> {
             }
             Ok(())
         })();
+        if deadline_sweep {
+            let peers = &self.peers;
+            self.shrink_due
+                .retain(|generation| peers.get(generation).is_some_and(|p| p.shrink_listed));
+        }
         if let Some(offset) = starved_offset {
             self.peer_cursor = cursor_start.wrapping_add(offset);
         }
@@ -6228,6 +6355,41 @@ impl Runtime<'_> {
         Ok(Some(backpressured || blocked_prefix))
     }
 
+    /// Adds to `keys` the connections whose Keep Alive deadline has passed
+    /// at `now`. An entry due whose connection was heard since goes back
+    /// with its deadline of now; one of a connection gone is dropped. The
+    /// entries of closed connections are pruned once they outnumber the
+    /// live ones.
+    fn keep_alive_due_at(&mut self, now: Instant, keys: &mut Vec<ConnectionGeneration>) {
+        let mut later = std::mem::take(&mut self.scratch_keep_alive);
+        while let Some(&Reverse((due, generation))) = self.keep_alive_due.peek() {
+            if due > now {
+                break;
+            }
+            self.keep_alive_due.pop();
+            let Some(deadline) = self
+                .peers
+                .get(&generation)
+                .and_then(|p| p.keep_alive_deadline(self.started))
+            else {
+                continue;
+            };
+            // Kept even when it has passed: the visit closes the
+            // connection, and an entry left behind is dropped later.
+            later.push((deadline, generation));
+            if now > deadline {
+                keys.push(generation);
+            }
+        }
+        self.keep_alive_due.extend(later.drain(..).map(Reverse));
+        self.scratch_keep_alive = later;
+        if self.keep_alive_due.len() > 2 * self.peers.len() + 64 {
+            let peers = &self.peers;
+            self.keep_alive_due
+                .retain(|Reverse((_, generation))| peers.contains_key(generation));
+        }
+    }
+
     /// The deadlines of a connection: its close timeout, the CONNECT
     /// deadline, a capacity wait and keep alive, then idle shrinking on a
     /// sweep (cold: a sweep every 100 ms, or a connection not yet plain).
@@ -6245,9 +6407,7 @@ impl Runtime<'_> {
         };
         let closing = p.closing();
         let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
-        let last_heard_or_pkt =
-            p.io.last_heard()
-                .unwrap_or_else(|| p.last_packet_instant(self.started));
+        let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing
             && now.saturating_duration_since(since) > Duration::from_millis(300)
         {
@@ -6282,6 +6442,7 @@ impl Runtime<'_> {
                 && now.saturating_duration_since(last_heard_or_pkt) >= Duration::from_millis(200)
             {
                 p.io.shrink_idle_queues();
+                p.shrink_listed = false;
                 if p.receiving.as_ref().is_some_and(|w| w.is_empty()) {
                     p.receiving = None;
                 }

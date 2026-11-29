@@ -1684,3 +1684,61 @@ fn a_burst_beyond_the_per_pass_budget_is_served_without_a_tick() {
         broker.refusals()
     );
 }
+
+/// Keep Alive among idle connections (MQTT-3.1.2-24): a client with Keep
+/// Alive 1 that goes silent is closed no earlier than one and a half Keep
+/// Alive after its last packet, and not much later, while 300 other
+/// connections stay idle under a Keep Alive of 60 s whose expiry is far.
+/// The upper bound is the 100 ms deadline sweep and the 20 ms tick of an
+/// idle coordinator, with a wide margin for a loaded machine.
+#[test]
+fn keep_alive_closes_a_silent_client_among_idle_ones_after_one_and_a_half_times() {
+    const IDLE: usize = 300;
+    // The test-hooks build sizes the bounded profile, sixteen connections.
+    let broker = Broker::start_with(
+        "keep-alive",
+        &["--storage-mode", "volatile", "--max-connections", "400"],
+    );
+    let idle: Vec<_> = (0..IDLE)
+        .map(|n| connect(broker.address, &format!("keep-alive-idle-{n}")))
+        .collect();
+    let mut closes = Vec::new();
+    for round in 0..3 {
+        let mut stream = TcpStream::connect(broker.address).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut body = Vec::new();
+        text("MQTT", &mut body);
+        // Level 5, Clean Start, Keep Alive 1 s, no properties.
+        body.extend_from_slice(&[5, 0x02, 0, 1, 0]);
+        text(&format!("keep-alive-silent-{round}"), &mut body);
+        stream.write_all(&packet(0x10, &body)).unwrap();
+        let (first, connack) = read_packet(&mut stream);
+        assert_eq!((first, connack[1]), (0x20, 0), "CONNACK expected");
+        // The last packet: a PINGREQ, answered, then silence.
+        stream.write_all(&[0xc0, 0]).unwrap();
+        let sent = Instant::now();
+        assert_eq!(read_packet(&mut stream).0, 0xd0, "PINGRESP expected");
+        let rest = read_until_close(&mut stream);
+        let closed = sent.elapsed();
+        assert!(
+            closed >= Duration::from_millis(1500),
+            "closed {closed:?} after its last packet with Keep Alive 1"
+        );
+        assert!(
+            closed < Duration::from_millis(2000),
+            "still open {closed:?} after its last packet with Keep Alive 1: {}",
+            broker.refusals()
+        );
+        // MQTT 5: the reason is Keep Alive timeout (0x8D).
+        assert!(
+            rest.is_empty() || (rest[0] == 0xe0 && rest.get(2) == Some(&0x8d)),
+            "unexpected bytes before the close: {rest:02x?}"
+        );
+        closes.push(closed);
+    }
+    eprintln!("Keep Alive 1 closes among {IDLE} idle connections: {closes:?}");
+    drop(idle);
+}

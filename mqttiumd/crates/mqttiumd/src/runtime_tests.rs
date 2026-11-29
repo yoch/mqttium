@@ -199,6 +199,12 @@ fn with_runtime_at(
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
         message_expiry_input: None,
+        message_scan_left: false,
+        session_scan_left: false,
+        pass_now: None,
+        keep_alive_due: std::collections::BinaryHeap::new(),
+        scratch_keep_alive: Vec::new(),
+        shrink_due: Vec::new(),
         message_last_time: None,
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
@@ -446,6 +452,7 @@ fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
             pending: false,
             will_managed: false,
             has_opened_by: false,
+            shrink_listed: false,
         },
     );
     (generation, client)
@@ -3813,6 +3820,67 @@ fn keep_alive_does_not_expire_a_peer_the_broker_keeps_hearing() {
         assert_eq!(
             runtime.peers[&generation].ingress, ingress,
             "the full lane took a packet"
+        );
+    });
+}
+
+/// The deadline sweep visits an idle connection only when its Keep Alive
+/// entry is due. Of two peers with Keep Alive 1, the one heard every
+/// 400 ms has its entry put back with its later deadline and stays open;
+/// the silent one is closed once one and a half Keep Alive have passed,
+/// and its entry goes with it.
+#[test]
+fn the_keep_alive_sweep_closes_the_silent_peer_and_keeps_the_heard_one() {
+    with_runtime(128, |runtime, _| {
+        let mut opened = Vec::new();
+        for name in [&b"sweep-silent"[..], b"sweep-heard"] {
+            let (generation, mut client) = peer(runtime);
+            runtime
+                .connect(
+                    generation,
+                    codec::Connect {
+                        keep_alive: 1,
+                        ..connect_packet(name)
+                    },
+                )
+                .unwrap();
+            until(runtime, |r| {
+                r.session_requests.is_empty() && r.frames.is_empty()
+            });
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            opened.push((generation, client));
+        }
+        let [(silent, _silent_client), (heard, mut heard_client)]: [_; 2] =
+            opened.try_into().ok().unwrap();
+        let started = Instant::now();
+        assert_eq!(runtime.keep_alive_due.len(), 2);
+        while started.elapsed() < Duration::from_millis(1900) {
+            heard_client.write_all(&[0xc0, 0]).unwrap();
+            let next = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < next {
+                pump(runtime);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let closing = runtime.peers.get(&silent).map(|peer| peer.closing());
+        assert!(
+            !matches!(closing, Some(None)),
+            "a peer silent for 1.9 s with Keep Alive 1 is still open"
+        );
+        assert!(
+            runtime
+                .peers
+                .get(&heard)
+                .is_some_and(|peer| peer.closing().is_none()),
+            "the peer heard every 400 ms was closed"
+        );
+        let now = Instant::now();
+        assert!(
+            runtime
+                .keep_alive_due
+                .iter()
+                .any(|std::cmp::Reverse((due, g))| *g == heard && *due > now),
+            "the heard peer has no entry with its later deadline"
         );
     });
 }
@@ -9124,6 +9192,12 @@ fn direct_runtime<'a>(
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
         message_expiry_input: None,
+        message_scan_left: false,
+        session_scan_left: false,
+        pass_now: None,
+        keep_alive_due: std::collections::BinaryHeap::new(),
+        scratch_keep_alive: Vec::new(),
+        shrink_due: Vec::new(),
         message_last_time: None,
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
@@ -9555,6 +9629,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
+#[path = "runtime_tests/settled_wait.rs"]
+mod settled_wait;
 #[path = "runtime_tests/sharded_faults.rs"]
 mod sharded_faults;
 #[path = "runtime_tests/sharded_lease.rs"]
