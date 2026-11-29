@@ -9,6 +9,8 @@ French content; it is an immutable archive.
 after Lot 11 and report `0050`, branch `perf/lot11-production-grade-and-cpu`,
 for the three-agent Herdr workflow); see `docs/missions/L11-optimisation.md`
 for the prior Lot 10 baseline and reserve definitions (R1 to R10).
+The missions of lots 13 to 15 and the proposed order of lots 13 to 18
+are indexed at the end of `docs/missions/README.md`.
 
 ## Checks
 
