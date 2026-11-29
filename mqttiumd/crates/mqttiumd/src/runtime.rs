@@ -2578,19 +2578,13 @@ impl Runtime<'_> {
                     } => {
                         let (conn, pi, rsn) = (*connection, *packet_id, *reason);
                         if !self.queued_generation_is_current(conn.generation)? {
-                            self.events
-                                .emit(
-                                    "puback_ignored",
-                                    puback_fields(
-                                        conn,
-                                        pi,
-                                        rsn,
-                                        *target,
-                                        None,
-                                        "connection_closed",
-                                    ),
-                                )
-                                .map_err(event_failure)?;
+                            self.journal_puback_ignored(
+                                conn,
+                                pi,
+                                rsn,
+                                *target,
+                                "connection_closed",
+                            )?;
                             continue;
                         }
                         #[cfg(feature = "test-hooks")]
@@ -2598,19 +2592,13 @@ impl Runtime<'_> {
                             *target = self.owner.puback_target(conn, pi);
                         }
                         if target.is_none() {
-                            self.events
-                                .emit(
-                                    "puback_ignored",
-                                    puback_fields(
-                                        conn,
-                                        pi,
-                                        rsn,
-                                        *target,
-                                        None,
-                                        "no_current_matching_occurrence",
-                                    ),
-                                )
-                                .map_err(event_failure)?;
+                            self.journal_puback_ignored(
+                                conn,
+                                pi,
+                                rsn,
+                                None,
+                                "no_current_matching_occurrence",
+                            )?;
                         }
                     }
                     Input::Packet {
@@ -3096,25 +3084,8 @@ impl Runtime<'_> {
                         if wakes_business && self.owner.collection_ready() {
                             self.maintenance_needed = true;
                         }
-                        if let Some((collection, closure, removed, retained, more)) = collected {
-                            if more
-                                || self.owner.receipt_status().is_some_and(|(_, span, holes)| {
-                                    span >= mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER
-                                        && span > holes
-                                })
-                            {
-                                self.maintenance_needed = true;
-                            }
-                            self.events
-                                .emit_with("receipt_collection_applied", || {
-                                    let mut details = crate::writer::collection_details(collection);
-                                    crate::writer::returned_closure_details(&mut details, closure);
-                                    details["removed"] = json!(removed);
-                                    details["retained"] = json!(retained.to_string());
-                                    details["more"] = json!(more);
-                                    json!({"command_kind":"ReceiptCollection","details":details})
-                                })
-                                .map_err(event_failure)?;
+                        if let Some(collected) = collected {
+                            self.receipt_collection_applied(collected)?;
                         }
                         if let Some((id, delivery)) = finish {
                             self.events
@@ -3149,13 +3120,7 @@ impl Runtime<'_> {
                         return Err(Failure::plain("core_exhausted"));
                     }
                     mqttiumd_core::owner::StepResult::Fatal(fault) => {
-                        self.events
-                            .emit(
-                                "core_fault",
-                                json!({"details":{"code":format!("{fault:?}")}}),
-                            )
-                            .map_err(event_failure)?;
-                        return Err(Failure::plain("core_fault"));
+                        return Err(self.core_fault(fault));
                     }
                 }
                 if applied {
@@ -3165,19 +3130,13 @@ impl Runtime<'_> {
                     if let Some((connection, packet_id, reason, target)) = observed_puback_meta
                         && self.owner.last_observed_puback_ignored()
                     {
-                        self.events
-                            .emit(
-                                "puback_ignored",
-                                puback_fields(
-                                    connection,
-                                    packet_id,
-                                    reason,
-                                    Some(target),
-                                    None,
-                                    "no_current_matching_occurrence",
-                                ),
-                            )
-                            .map_err(event_failure)?;
+                        self.journal_puback_ignored(
+                            connection,
+                            packet_id,
+                            reason,
+                            Some(target),
+                            "no_current_matching_occurrence",
+                        )?;
                     }
                     self.session_cardinality_dirty = true;
                     if may_change_bindings {
@@ -3372,28 +3331,104 @@ impl Runtime<'_> {
         self.schedule_maintenance();
         let deferred = self.owner.will_status().deferred;
         if deferred != self.last_will_deferred {
-            if let Some((id, reason)) = deferred {
-                let code = match reason {
-                    mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
-                    mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
-                    mqttiumd_core::owner::WillDeferredReason::PayloadLimit => "payload_limit",
-                    mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
-                };
-                self.events
-                    .emit(
-                        "will_deferred",
-                        json!({
-                            "operation": operation(id),
-                            "details": {"code": code, "durable_intention_preserved": true},
-                        }),
-                    )
-                    .map_err(event_failure)?;
-            }
-            self.last_will_deferred = deferred;
+            self.will_deferred_changed(deferred)?;
         }
         self.emit_session_cardinality()?;
         Ok(())
     }
+    /// A PUBACK the owner ignored, journalled (cold).
+    #[cold]
+    #[inline(never)]
+    fn journal_puback_ignored(
+        &self,
+        connection: ConnectionKey,
+        packet_id: OutboundPacketId,
+        reason: u8,
+        target: Option<PubackTarget>,
+        code: &'static str,
+    ) -> Result<(), Failure> {
+        self.events
+            .emit(
+                "puback_ignored",
+                puback_fields(connection, packet_id, reason, target, None, code),
+            )
+            .map_err(event_failure)
+    }
+
+    /// An applied receipt collection: more maintenance when it asks for
+    /// it, then its journal line (cold).
+    #[cold]
+    #[inline(never)]
+    fn receipt_collection_applied(
+        &mut self,
+        (collection, closure, removed, retained, more): (
+            ReceiptCollection,
+            ReceiptClosure,
+            u16,
+            u64,
+            bool,
+        ),
+    ) -> Result<(), Failure> {
+        if more
+            || self.owner.receipt_status().is_some_and(|(_, span, holes)| {
+                span >= mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER && span > holes
+            })
+        {
+            self.maintenance_needed = true;
+        }
+        self.events
+            .emit_with("receipt_collection_applied", || {
+                let mut details = crate::writer::collection_details(collection);
+                crate::writer::returned_closure_details(&mut details, closure);
+                details["removed"] = json!(removed);
+                details["retained"] = json!(retained.to_string());
+                details["more"] = json!(more);
+                json!({"command_kind":"ReceiptCollection","details":details})
+            })
+            .map_err(event_failure)
+    }
+
+    /// A fault of the core, journalled; the run stops (cold).
+    #[cold]
+    #[inline(never)]
+    fn core_fault(&self, fault: mqttiumd_contract::step::CoreFault) -> Failure {
+        if let Err(error) = self.events.emit(
+            "core_fault",
+            json!({"details":{"code":format!("{fault:?}")}}),
+        ) {
+            return event_failure(error);
+        }
+        Failure::plain("core_fault")
+    }
+
+    /// The will the owner defers changed (cold).
+    #[cold]
+    #[inline(never)]
+    fn will_deferred_changed(
+        &mut self,
+        deferred: Option<(OperationId, mqttiumd_core::owner::WillDeferredReason)>,
+    ) -> Result<(), Failure> {
+        if let Some((id, reason)) = deferred {
+            let code = match reason {
+                mqttiumd_core::owner::WillDeferredReason::Fanout => "fanout_capacity",
+                mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
+                mqttiumd_core::owner::WillDeferredReason::PayloadLimit => "payload_limit",
+                mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
+            };
+            self.events
+                .emit(
+                    "will_deferred",
+                    json!({
+                        "operation": operation(id),
+                        "details": {"code": code, "durable_intention_preserved": true},
+                    }),
+                )
+                .map_err(event_failure)?;
+        }
+        self.last_will_deferred = deferred;
+        Ok(())
+    }
+
     /// The delegated batches a step of a sharded owner left: sent to the
     /// shards, then their held claims and barriers (cold: no shards).
     #[cold]
