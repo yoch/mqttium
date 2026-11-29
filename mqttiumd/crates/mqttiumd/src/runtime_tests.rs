@@ -4986,6 +4986,14 @@ fn a_failed_shard_does_not_mask_one_left_past_its_shutdown_deadline() {
         "a clean stopped was journalled although a shard was not joined"
     );
     assert!(journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
+    // The deadline is the outcome; the joined shard's own fault is still
+    // journalled, so the diagnosis is not lost (round 5).
+    assert!(
+        journal
+            .iter()
+            .any(|e| e.to_string().contains("delivery_shard_panicked")),
+        "the joined shard's panic is journalled nowhere: {journal:?}"
+    );
 }
 
 #[test]
