@@ -416,6 +416,7 @@ impl Owner {
             return ShardAckProgress::Settled;
         };
         let mut progress = ShardAckProgress::Settled;
+        let mut held_qos0 = 0usize;
         for index in session.all.iter() {
             let d = self.pubsub.deliveries.row(index);
             if d.retired {
@@ -423,6 +424,9 @@ impl Owner {
             }
             let early = d.early_puback || d.early_pubrec.is_some();
             match d.phase {
+                Phase::Qos0Ready(_, key) if key.generation == connection.generation => {
+                    held_qos0 += 1;
+                }
                 Phase::FinishPending(_) | Phase::PubrelPending(_) => {
                     progress = ShardAckProgress::Waiting;
                 }
@@ -437,6 +441,15 @@ impl Owner {
                 }
                 _ => {}
             }
+        }
+        // The detach drops each held QoS 0 delivery of the generation with
+        // a `Qos0Dropped`: it waits until the box has room for all of them
+        // (reserve before mutating), and a freed place re-drives the fence.
+        if progress == ShardAckProgress::Settled
+            && held_qos0 != 0
+            && self.outbox.free_slots() < held_qos0
+        {
+            progress = ShardAckProgress::Waiting;
         }
         progress
     }

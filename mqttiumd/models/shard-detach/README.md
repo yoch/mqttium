@@ -17,6 +17,16 @@ and generation detach fence (`Runtime::finish_close`,
 - Can a replacement generation attach before the previous generation completes
   detach? (`NoOverlapWithNextGen`, `TerminalConsistent`)
 
+A committed QoS 0 delivery held in `Qos0Ready` for the generation is
+pending work too while the shard's effect box has no room for the
+`Qos0Dropped` the detach publishes for it: `Owner::shard_ack_progress`
+reads `Waiting` (reserve before mutating, audit B3), and the shard's next
+pass after a dispatch frees a place re-reads the fence. The model does not
+represent the effect box; this only narrows when `ShardFinishDetach` is
+enabled, so the invariants above are unaffected. Replay:
+`held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close`
+(case 2b).
+
 ## Configurations
 
 | Configuration | Mutation | Expected |
