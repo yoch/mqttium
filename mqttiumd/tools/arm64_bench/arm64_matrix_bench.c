@@ -1354,10 +1354,15 @@ static void matrix_prepare(struct bench *b, matrix_hook_fn hook, void *hook_ctx)
     b->large_meas_count = (b->n_large_pubs > 0) ? (b->rate_large * b->duration_ms / 1000ULL) : 0;
     b->scheduled_large = b->large_meas_count;
     {
-        unsigned subs = 0;
-        for (unsigned i = 0; i < b->nconns; i++) subs += (b->conns[i].role == ROLE_SUB_FAST);
+        /* Each message reaches the fast subscribers of its group: at most the largest group's. */
+        unsigned subs_max = 0;
+        for (unsigned i = 0; i < b->nconns; i++) {
+            if (b->conns[i].role != ROLE_PUB_FAST) continue;
+            unsigned n = fast_subs_for_group(b, b->conns[i].group);
+            if (n > subs_max) subs_max = n;
+        }
         size_t pubs_n = (size_t)(b->fast_meas_count + b->fast_warmup_count) + 16;
-        size_t del_n = (size_t)(b->fast_meas_count + b->fast_warmup_count) * (subs ? subs : 1) / (b->n_fast_pubs ? b->n_fast_pubs : 1) + 16;
+        size_t del_n = pubs_n * (subs_max ? subs_max : 1);
         u64_vec_reserve(&b->lat_deliv_fast_co, del_n);
         u64_vec_reserve(&b->lat_deliv_fast_sub, del_n);
         u64_vec_reserve(&b->lat_ack_fast_co, pubs_n);
