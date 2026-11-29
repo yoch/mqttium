@@ -11,11 +11,14 @@ non-aggregated per-cell Mosquitto stop rules, capacity ramps, and report output.
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 
 import run_perf_gate_v2 as gate
 
@@ -528,6 +531,296 @@ class RunnerReviewInvariants(unittest.TestCase):
         t1, _ = rb.process_cpu_with_source(os.getpid())
         self.assertIn(src, ("clock_getcpuclockid", "proc_schedstat"))
         self.assertGreater(t1, t0)
+
+
+class PgoManifestAndFamilyOverlap(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = gate.load_config()
+        self.manifest = json.loads(gate.DEFAULT_PGO_MANIFEST.read_text())
+
+    def test_real_pgo_manifest_shares_families_and_has_zero_overlap(self) -> None:
+        summary = gate.validate_pgo_manifest(self.manifest, self.cfg)
+        self.assertEqual(summary["overlap"], [])
+        self.assertGreater(summary["saturation_shapes"], 0)
+        self.assertGreater(summary["sub_saturation_shapes"], 0)
+        self.assertEqual(
+            set(summary["trained_families"]) & set(summary["held_out_families"]),
+            set(),
+        )
+        # Every held-out family in perf_gate_shapes.json is gated by pgo-release
+        points, _, _ = gate.expand_profile_points(self.cfg, "pgo-release", "x86-atom")
+        gated_families = {p.family for p in points}
+        self.assertEqual(gated_families, set(self.cfg["pgo_families"]["held_out"]))
+
+    def test_family_overlap_between_training_manifest_and_held_out_gate_fails(self) -> None:
+        for held_fam in ("slow-sub", "idle-heavy", "churn", "mixed-payload", "log-restart"):
+            broken = copy.deepcopy(self.manifest)
+            broken["training"][0]["family"] = held_fam
+            with self.assertRaisesRegex(ValueError, "PGO family overlap"):
+                gate.validate_pgo_manifest(broken, self.cfg)
+
+    def test_undeclared_family_and_uncovered_held_out_family_fail(self) -> None:
+        broken_m = copy.deepcopy(self.manifest)
+        broken_m["training"][0]["family"] = "unlisted-family"
+        with self.assertRaisesRegex(ValueError, "undeclared family"):
+            gate.validate_pgo_manifest(broken_m, self.cfg)
+
+        broken_cfg = copy.deepcopy(self.cfg)
+        broken_cfg["pgo_families"]["held_out"].append("uncovered-family")
+        with self.assertRaisesRegex(ValueError, "without any Tier-1 gate shape"):
+            gate.validate_pgo_manifest(self.manifest, broken_cfg)
+
+    def test_disguised_held_out_case_or_idle_flag_in_training_argv_fails(self) -> None:
+        # Sneaking a held-out matrix case under a training family label must fail
+        broken_case = copy.deepcopy(self.manifest)
+        for entry in broken_case["training"]:
+            if entry["family"] == "fanout":
+                entry["runs"][0]["argv"] = [
+                    a.replace("fanout-1x16-q1", "mixed-256b-64k@20000") for a in entry["runs"][0]["argv"]
+                ]
+                break
+        with self.assertRaisesRegex(ValueError, "PGO family overlap"):
+            gate.validate_pgo_manifest(broken_case, self.cfg)
+
+        # Sneaking --idle-conns under a pairs training family must fail
+        broken_idle = copy.deepcopy(self.manifest)
+        broken_idle["training"][0]["runs"][0]["argv"].extend(["--idle-conns", "500"])
+        with self.assertRaisesRegex(ValueError, "idle-heavy"):
+            gate.validate_pgo_manifest(broken_idle, self.cfg)
+
+    def test_manifest_without_sub_saturation_shapes_fails(self) -> None:
+        sat_only = copy.deepcopy(self.manifest)
+        for entry in sat_only["training"]:
+            entry["regime"] = "saturation"
+        with self.assertRaisesRegex(ValueError, "sub-saturation"):
+            gate.validate_pgo_manifest(sat_only, self.cfg)
+
+    def test_cli_validate_pgo_passes_clean_and_fails_on_overlap(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gate.main(["--validate-pgo"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["overlap"], [])
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_path = Path(td) / "bad-manifest.json"
+            bad = copy.deepcopy(self.manifest)
+            bad["training"][0]["family"] = "slow-sub"
+            bad_path.write_text(json.dumps(bad))
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc_bad = gate.main(["--validate-pgo", "--pgo-manifest", str(bad_path)])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("PGO family overlap", err.getvalue())
+
+
+class PgoReleaseVerdictsAndArtifact(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = gate.load_config()
+        self.manifest = json.loads(gate.DEFAULT_PGO_MANIFEST.read_text())
+        self.points, self.ramps, self.prof = gate.expand_profile_points(
+            self.cfg, "pgo-release", "x86-atom"
+        )
+        self.rules = self.prof["rules"]
+
+    def test_pgo_release_passes_when_all_held_out_families_within_cpu_p99_and_capacity(self) -> None:
+        verdicts: list[gate.CellVerdict] = []
+        for pt in self.points:
+            base = [_parsed(100.0, p99=2.0) for _ in range(6)]
+            cand = [_parsed(102.5, p99=2.0) for _ in range(6)]  # 1.025 <= 1.03, p99 equal
+            verdicts.append(
+                gate.evaluate_matched_cell(
+                    pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
+                    base, cand, self.rules, aa_eps=0.015,
+                )
+            )
+        for ramp in self.ramps:
+            verdicts.append(
+                gate.evaluate_capacity_cell(
+                    ramp.ramp_id, ramp.family, ramp.host_class,
+                    [40000.0, 40000.0], [40500.0, 40500.0], self.rules,
+                )
+            )
+        self.assertTrue(all(v.status == "PASS" for v in verdicts))
+        self.assertEqual(
+            gate.overall_verdict(verdicts, inconclusive_fails_closed=self.rules["inconclusive_fails_closed"]),
+            ("PASS", 0),
+        )
+
+    def test_pgo_release_cpu_above_103_fails_immediately_without_confirm(self) -> None:
+        pt = self.points[0]
+        base = [_parsed(100.0, p99=2.0) for _ in range(6)]
+        cand = [_parsed(103.5, p99=1.9) for _ in range(6)]  # 1.035 > 1.03
+        v = gate.evaluate_matched_cell(
+            pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
+            base, cand, self.rules, aa_eps=0.01, confirmed=False,
+        )
+        self.assertEqual(v.status, "FAIL")
+        self.assertTrue(any("cpu_regressed" in r for r in v.reasons))
+        self.assertEqual(
+            gate.overall_verdict([v], inconclusive_fails_closed=self.rules["inconclusive_fails_closed"]),
+            ("FAIL", 1),
+        )
+
+    def test_pgo_release_fails_on_worse_p99_even_when_cpu_is_much_faster(self) -> None:
+        pt = self.points[0]
+        # 5.0ms -> 5.35ms (+7%, passes fast/full's 1.10x, fails pgo-release's 1.05x)
+        base = [_parsed(100.0, p99=5.0) for _ in range(6)]
+        cand = [_parsed(85.0, p99=5.35) for _ in range(6)]
+        v = gate.evaluate_matched_cell(
+            pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
+            base, cand, self.rules, aa_eps=0.01,
+        )
+        self.assertEqual(v.status, "FAIL")
+        self.assertTrue(any("p99_regressed" in r for r in v.reasons))
+        self.assertEqual(
+            gate.overall_verdict([v], inconclusive_fails_closed=self.rules["inconclusive_fails_closed"]),
+            ("FAIL", 1),
+        )
+
+    def test_pgo_release_inconclusive_and_uncalibrated_aa_fail_closed(self) -> None:
+        pt = self.points[0]
+        base = [_parsed(100.0, p99=2.0) for _ in range(6)]
+        cand = [_parsed(85.0, p99=1.5) for _ in range(6)]  # great numbers, noisy A/A
+
+        v_noisy = gate.evaluate_matched_cell(
+            pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
+            base, cand, self.rules, aa_eps=0.045,
+        )
+        self.assertEqual(v_noisy.status, "INCONCLUSIVE")
+        self.assertEqual(
+            gate.overall_verdict([v_noisy], inconclusive_fails_closed=self.rules["inconclusive_fails_closed"]),
+            ("INCONCLUSIVE", 1),
+        )
+
+        # Unacceptable A/A entry with eps_aa=None (0 valid pairs) must NOT be skipped
+        aa_bad = {pt.point_id: {"eps_aa": None, "acceptable": False}}
+        eps, reason = gate.resolve_aa_eps(aa_bad, pt.point_id)
+        self.assertIsNone(eps)
+        self.assertEqual(reason, "aa_calibration_unacceptable")
+        v_uncal = gate.evaluate_matched_cell(
+            pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
+            base, cand, self.rules, aa_eps=eps, aa_uncalibrated_reason=reason,
+        )
+        self.assertEqual(v_uncal.status, "INCONCLUSIVE")
+        self.assertEqual(
+            gate.overall_verdict([v_uncal], inconclusive_fails_closed=self.rules["inconclusive_fails_closed"]),
+            ("INCONCLUSIVE", 1),
+        )
+
+        # Missing point in a non-empty --aa-file must also be INCONCLUSIVE -> fail closed
+        eps_m, reason_m = gate.resolve_aa_eps({"other@1000": {"eps_aa": 0.01, "acceptable": True}}, pt.point_id)
+        self.assertIsNone(eps_m)
+        self.assertEqual(reason_m, "aa_point_missing")
+
+    def test_pgo_artifact_provenance_verification_and_gate_result_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            art = root / "pgo-out"
+            art.mkdir()
+            base_bin = root / "mqttiumd-normal"
+            pgo_bin = art / "mqttiumd"
+            prof_file = art / "merged.profdata"
+            man_file = art / "manifest.json"
+            shapes_file = art / "perf_gate_shapes.json"
+            tc_file = art / "toolchain.txt"
+
+            base_bin.write_bytes(b"normal-dist-elf-bytes")
+            pgo_bin.write_bytes(b"pgo-dist-elf-bytes")
+            prof_file.write_bytes(b"fake-llvm-profdata-payload")
+            man_file.write_text(gate.DEFAULT_PGO_MANIFEST.read_text())
+            shapes_file.write_text(gate.DEFAULT_CONFIG.read_text())
+            tc_text = "rustc 1.97.0 (pinned)\ncargo 1.97.0\nLLVM version 22.1.6\n"
+            tc_file.write_text(tc_text)
+
+            rev = "0123456789abcdef0123456789abcdef01234567"
+            prov = {
+                "schema": "mqttiumd-pgo-provenance/1",
+                "revision": rev,
+                "dirty": False,
+                "toolchain": tc_text,
+                "sha256": {
+                    "mqttiumd": gate.sha256_file(pgo_bin),
+                    "merged.profdata": gate.sha256_file(prof_file),
+                    "manifest.json": gate.sha256_file(man_file),
+                    "perf_gate_shapes.json": gate.sha256_file(shapes_file),
+                },
+            }
+            (art / "PROVENANCE.json").write_text(json.dumps(prov, indent=2) + "\n")
+
+            meta = gate.inspect_pgo_artifact(
+                art,
+                cand_path=pgo_bin,
+                base_path=base_bin,
+                manifest_path=man_file,
+                gate_cfg_path=shapes_file,
+                base_revision=rev,
+            )
+            self.assertTrue(meta["same_revision_verified"])
+            self.assertEqual(meta["profile_sha256"], prov["sha256"]["merged.profdata"])
+            self.assertEqual(meta["manifest_sha256"], prov["sha256"]["manifest.json"])
+            self.assertEqual(meta["toolchain"], tc_text.strip())
+
+            pt = self.points[0]
+            v_pass = gate.evaluate_matched_cell(
+                pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
+                [_parsed(100.0, p99=2.0) for _ in range(6)],
+                [_parsed(92.0, p99=1.8) for _ in range(6)],
+                self.rules, aa_eps=0.01,
+            )
+            fam_summary = gate.validate_pgo_manifest(self.manifest, self.cfg)
+            report = gate.build_report_dict(
+                profile="pgo-release", host_class="x86-atom",
+                base=str(base_bin), cand=str(pgo_bin), mosquitto="",
+                rules=self.rules, verdicts=[v_pass], raw_runs=[],
+                inconclusive_fails_closed=True,
+                pgo_artifact=meta, pgo_families_checked=fam_summary,
+            )
+            g_json, g_md = gate.write_pgo_gate_result(art, meta, report, fam_summary)
+            self.assertEqual(g_json, art / "GATE_RESULT.json")
+            self.assertEqual(g_md, art / "GATE_RESULT.md")
+
+            rec = json.loads(g_json.read_text())
+            self.assertEqual(rec["schema"], gate.PGO_GATE_RESULT_SCHEMA)
+            self.assertEqual(rec["revision"], rev)
+            self.assertTrue(rec["same_revision_verified"])
+            self.assertEqual(rec["profile_sha256"], prov["sha256"]["merged.profdata"])
+            self.assertEqual(rec["manifest_sha256"], prov["sha256"]["manifest.json"])
+            self.assertEqual(rec["toolchain"], tc_text.strip())
+            self.assertEqual(rec["families_checked"]["overlap"], [])
+            self.assertEqual(rec["gate_result"]["overall_status"], "PASS")
+            self.assertEqual(rec["gate_result"]["exit_code"], 0)
+
+            md_text = g_md.read_text()
+            self.assertIn(prov["sha256"]["merged.profdata"], md_text)
+            self.assertIn(prov["sha256"]["manifest.json"], md_text)
+            self.assertIn("rustc 1.97.0 (pinned)", md_text)
+
+            # Revision mismatch must fail closed
+            with self.assertRaisesRegex(ValueError, "same revision"):
+                gate.inspect_pgo_artifact(
+                    art, cand_path=pgo_bin, base_path=base_bin,
+                    manifest_path=man_file, gate_cfg_path=shapes_file,
+                    base_revision="deadbeef" * 5,
+                )
+
+            # Identical base and cand binaries must fail closed
+            with self.assertRaisesRegex(ValueError, "identical"):
+                gate.inspect_pgo_artifact(
+                    art, cand_path=pgo_bin, base_path=pgo_bin,
+                    manifest_path=man_file, gate_cfg_path=shapes_file,
+                    base_revision=rev,
+                )
+
+            # Tampered merged.profdata must fail closed
+            prof_file.write_bytes(b"tampered-profile")
+            with self.assertRaisesRegex(ValueError, "merged.profdata sha256 mismatch"):
+                gate.inspect_pgo_artifact(
+                    art, cand_path=pgo_bin, base_path=base_bin,
+                    manifest_path=man_file, gate_cfg_path=shapes_file,
+                    base_revision=rev,
+                )
 
 
 if __name__ == "__main__":
