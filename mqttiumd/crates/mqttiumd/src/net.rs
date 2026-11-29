@@ -3350,6 +3350,24 @@ impl Active {
         }
     }
 
+    /// Moves into `reports`, in order, the receipts of the frames of a
+    /// coalesced batch whose every byte left: they were written, whatever
+    /// happens to the rest (SO3). The frames left are the unwritten ones.
+    fn retire_written(&mut self, reports: &mut Vec<Report>) {
+        let mut end = 0usize;
+        let whole = self
+            .batch
+            .iter()
+            .take_while(|&&(_, _, bytes)| {
+                end += bytes;
+                end <= self.offset
+            })
+            .count();
+        for (correlation, report, bytes) in self.batch.drain(..whole) {
+            Task::push_completion(reports, correlation, report, bytes);
+        }
+    }
+
     fn correlations(self) -> Vec<Option<(EffectId, ConnectionKey)>> {
         if self.batch.is_empty() {
             vec![self.frame.correlation]
@@ -3961,12 +3979,29 @@ impl Driven for Task {
     }
 
     fn finish(self: Box<Self>, code: &'static str) {
-        let task = *self;
+        let mut task = *self;
         task.core.stop(code);
-        let active = task
-            .active
-            .map(|act| act.correlations())
-            .unwrap_or_default();
+        let active = match task.active.take() {
+            Some(mut act) if !act.batch.is_empty() => {
+                // The whole frames of a batch the socket took in part are
+                // reported written, before the failures of the rest.
+                let mut written = Vec::new();
+                act.retire_written(&mut written);
+                if !written.is_empty() {
+                    task.stalled
+                        .get_or_insert_with(Default::default)
+                        .reports
+                        .extend(written);
+                }
+                if act.batch.is_empty() {
+                    Vec::new()
+                } else {
+                    act.correlations()
+                }
+            }
+            Some(act) => act.correlations(),
+            None => Vec::new(),
+        };
         task.core.finish_task(task.stalled, code, active);
     }
 }
