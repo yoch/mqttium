@@ -844,11 +844,27 @@ thread_local! {
     static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// This test thread counts as the owner does (`note_read`).
+    static COUNT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the calling test thread count as the single-owner thread does.
+#[cfg(test)]
+pub(super) fn count_reads_for_test() {
+    COUNT_READS.with(|count| count.set(true));
+}
+
 /// Counts the socket bytes this thread read (single-owner mode: a
 /// transport step that read nothing only wrote).
 #[inline]
 pub(crate) fn note_read(count: usize) {
-    if INLINE.load(Ordering::Relaxed) {
+    #[cfg(test)]
+    let counting = INLINE.load(Ordering::Relaxed) || COUNT_READS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let counting = INLINE.load(Ordering::Relaxed);
+    if counting {
         READ.with(|read| read.set(read.get().wrapping_add(count as u64)));
     }
 }

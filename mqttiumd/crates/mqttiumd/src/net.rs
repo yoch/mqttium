@@ -5595,6 +5595,41 @@ mod tests {
         }
     }
 
+    /// Review SO4: the single-owner pass tells a transport step that only
+    /// wrote from one that published input by `read_bytes`. A step that
+    /// publishes an input without a `recv` (a held packet and the leftover
+    /// behind it, once the core returned credit) counts as input.
+    #[test]
+    fn an_input_published_without_a_read_counts_as_input() {
+        reactor::count_reads_for_test();
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        turn_until_rest(&mut task, &mut scratch);
+        let total = INPUT_SLOTS + 4;
+        let burst: Vec<u8> = (0..total).flat_map(|_| [0xc0u8, 0]).collect();
+        peer.write_all(&burst).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        task.readable(false);
+        turn_until_rest(&mut task, &mut scratch);
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, total);
+        assert_eq!(incoming.len(), INPUT_SLOTS, "the lane is full");
+        let (before, reads) = (reactor::read_bytes(), connection.socket_reads());
+        // The core returned credit: the task runs again, no event.
+        turn_until_rest(&mut task, &mut scratch);
+        connection.drain_incoming(&mut incoming, total);
+        assert_eq!(incoming.len(), total, "the rest was not published");
+        assert!(
+            connection.socket_reads() - reads <= 1,
+            "the rest was read from the socket, not from the task"
+        );
+        assert!(
+            reactor::read_bytes() > before,
+            "inputs published without a recv were not counted"
+        );
+    }
+
     /// Through a reactor: what arrives after the task rested is read on the
     /// event it raises, and a frame written in between costs no read.
     #[test]
