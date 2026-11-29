@@ -274,6 +274,7 @@ impl SessionDeliveries {
         }
     }
 
+    #[inline]
     pub(super) fn sent_on(
         &self,
         generation: ConnectionGeneration,
@@ -286,14 +287,25 @@ impl SessionDeliveries {
                 0
             }
         } else {
-            self.all
-                .iter()
-                .filter(|&idx| {
-                    let d = &deliveries[idx];
-                    Deliveries::sent_gen(d).is_some_and(|(_, g)| g == generation)
-                })
-                .count()
+            self.sent_on_mixed(generation, deliveries)
         }
+    }
+
+    /// Sends on several generations at once: only across a takeover.
+    #[cold]
+    #[inline(never)]
+    fn sent_on_mixed(
+        &self,
+        generation: ConnectionGeneration,
+        deliveries: &BoundedSlab<Delivery>,
+    ) -> usize {
+        self.all
+            .iter()
+            .filter(|&idx| {
+                let d = &deliveries[idx];
+                Deliveries::sent_gen(d).is_some_and(|(_, g)| g == generation)
+            })
+            .count()
     }
 
     fn add_pi(&mut self, packet_id: OutboundPacketId) {

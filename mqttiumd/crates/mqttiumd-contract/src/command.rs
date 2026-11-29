@@ -759,7 +759,24 @@ impl Recipe {
     }
 
     /// Checks the internal consistency the canonical layout relies on.
+    #[inline]
     pub fn check(&self) -> Result<(), RecipeError> {
+        match self {
+            Self::ClaimDelivery(_)
+            | Self::FinishDelivery(_)
+            | Self::PreparePubrel(_)
+            | Self::ConsumeDelivery(_)
+            | Self::MarkDeliveryStarted(_) => Ok(()),
+            Self::AdmitPublication(admit) => admit.check_retained(),
+            Self::ClaimedPublication(claimed) => claimed.check(),
+            _ => self.check_other(),
+        }
+    }
+
+    /// The recipes a steady stream of publications does not use.
+    #[cold]
+    #[inline(never)]
+    fn check_other(&self) -> Result<(), RecipeError> {
         match self {
             Self::AnnotatedPublication(value) => value.check(),
             Self::WillPublication(value) => value.check(),
