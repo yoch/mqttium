@@ -474,8 +474,11 @@ run-to-run noise (about 3–5 %).
 ## A10. Callgrind of the one-pass coordinator (Xeon VM)
 
 `34703d7b`, `--io-threads 0`, coordinator instructions per delivery: 33.1k
-saturated and 45.6k at 1,000/s with wakes (about 14.6k per wake, as
-reported); Mosquitto 9.7k and 9.8k. Inclusive entries at saturation:
+saturated and 45.6k at 1,000/s with wakes; Mosquitto 9.7k and 9.8k. The
+run's figure of about 14.6k instructions per wake is consistent with these:
+it is the instructions added per delivery between the two rates (+12.5k)
+divided by the 0.84 wakes per delivery of the 1,000/s run, which gives
+about 14.9k from the rounded figures above, within 2 %. Inclusive entries at saturation:
 
 | Entry | Instructions per delivery |
 | - | -: |

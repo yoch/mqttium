@@ -1,9 +1,10 @@
 # Lot 12 — CPU below saturation (draft, lot in progress)
 
 **Draft of 29 November 2026, amended the same evening** with the results of
-the single-owner mode (section 5). The lot is not closed: the final
-verification of its branch is in progress (`lot12-final`), and this report
-will be amended when it ends. Long tables are in the
+the single-owner mode (section 5), then with the decisions taken after an
+external review (section 11) and the next lever (section 12). The lot is
+not closed: the final verification of its branch is in progress
+(`lot12-final`), and this report will be amended when it ends. Long tables are in the
 [annex](0051-annex-measurements.md); raw outputs and helper scripts stay
 outside the repository.
 
@@ -495,40 +496,131 @@ file was touched); cross-host and slow-disk runs. The matched figures of
 the Pi and the VM use the old generator, valid there in CPU per delivery
 (open loop checked, window effect at most about 3 %) but not in latency.
 
-Open decisions for the owner:
+### Decided on 29 November 2026
 
-1. **CPU per delivery against peak throughput.** The single-owner mode buys
-   CPU per delivery (1.40–1.66x Mosquitto on the VM against 2.44–4.07x
-   threaded) at the price of peak throughput (−3 to −52 % by host and
-   shape). The next lot must choose between two static modes (the operator
-   picks threaded or single-owner) and an adaptive hand-off of the reactor
-   (single owner at low load, I/O threads when one core no longer
-   suffices); either needs its guarantees proved.
-2. **The default number of I/O threads.** One is cheaper below saturation
-   on all three hosts and as fast at saturation on the VM; on the Atom it
-   was faster with the old generator and 7 % slower at 32 pairs with
-   generator v2; two keep about twice the bandwidth for bulk large payloads
-   (64 KiB flood: 669–713 against 251–343 MiB/s).
-3. **PGO in the release path** (a proposed record: profile regenerated in
-   the release job, profile, manifest and toolchain digests archived beside
-   the artefact; `[profile.release]` stays non-PGO). Its gain below
-   saturation is 9–16 % threaded and 19–28 % single-owner; a release
-   profile for the single-owner loop needs its own training shapes and a
-   held-out gate.
-4. **Restating the stop rule at a matched offered rate:** at most 1.5x
-   Mosquitto's CPU per delivery at rates both sustain, with a p99 guard
-   (110 % of the threaded build) and a peak-throughput guard (95 % of the
-   threaded peak), under generator v2's validity rules and per-host limits.
-   No configuration meets it today (section 6).
-5. **Next lever: per-message work in the core.** Without wakes the
-   coordinator executes 3.4x Mosquitto's instructions per delivery (VM),
-   and per-delivery work is the larger part of the remaining gap; the
-   per-message entries are listed in annex A10.
-6. The acknowledgement order of a PUBLISH received again on the same
-   connection while its first copy is unanswered: today the answer takes
-   the place of the copy (`[8, 7]`, witnessed by `845fc3b7`); record 0050
-   does not say which reception places it.
-7. The journal-loss policy: since `ce797e94` a lost record of any kind
-   fails the run, including records that were ignored on purpose before.
-8. A9 and the wording of record 0068 (a per-file salt in `footer_crc` was
-   proposed).
+The owner took these decisions after an external review of this report and
+of the plan for lots 13 to 18.
+
+1. **The stop rule is restated as two profiles**, since no single
+   configuration meets all three guards today (section 6):
+   - *efficiency profile*, single-owner mode: CPU per delivery at most 1.5x
+     Mosquitto's at a matched offered rate below saturation, with a p99
+     guard;
+   - *peak-throughput profile*, threaded mode: sustained peak throughput.
+
+   The stop rule of 29 November in the missions index is superseded on
+   this point; how each profile's guard is set (the p99 reference, the
+   peak reference, generator v2's validity rules per host) is still to be
+   written down with the rule.
+2. **No adaptive hand-off of the reactor at run time in the next lot.**
+   Two static modes: threaded, the default, and single-owner, opt-in, to
+   be completed properly: TLS, a model of its wait and short-read rules,
+   and E3c's deferred write completion either proved or removed. This is
+   the coordinator's decision under the owner's delegation, following the
+   external review and the team reviewer's earlier position. Shipping the
+   single-owner mode as a supported option needs a decision record; none
+   is written here.
+3. **All work is pushed to the repository's remote.** Only a merge into a
+   production branch needs the owner's consent.
+
+### Decided on 29 November 2026 by the coordinator under the owner's delegation, after an independent review
+
+1. **Record 0068 (`.mlog` v2 backward footer, still proposed, format not
+   released): the forged-footer case is closed by authenticating the
+   footer with a per-file secret**, not by a salted CRC. The case (A9): a
+   client payload carrying a valid-looking footer makes recovery refuse a
+   genuine torn tail. The reviewer showed that a salt in the 16-bit flags
+   field gives only 65,536 values, and that CRC32C is linear with a 32-bit
+   tag. Decision:
+   - a random 128-bit per-file key, generated when the file is created
+     and stored in the header;
+   - a keyed MAC over the frame offset and length, with a tag of at least
+     96 bits, in place of `footer_crc`;
+   - the header's integrity is verified before recovery may truncate, so
+     that a damaged key cannot make every genuine footer fail and be read
+     as a torn tail;
+   - the format version stays 2, since nothing was released;
+   - the physically ambiguous straddling cases remain a documented limit.
+
+   This needs a revision of record 0068's text (the owner accepts
+   records) and an implementation, both assigned to the next lot. Open
+   implementation point: the MAC primitive must respect the store crate's
+   dependency rules.
+2. **Record 0050 (acknowledgements keep the order of reception on a
+   connection): the answer of a duplicate PUBLISH received while the first
+   reception of that identifier is still unanswered keeps the first
+   reception's place.** This is the opposite of today's behaviour, which
+   places it at the copy and lets the acknowledgement of a later
+   publication leave first (`[8, 7]` for 7, 8, then 7 again). The
+   reviewer's reasons: record 0050 exists to protect clients that match
+   acknowledgements against their oldest outstanding publication, and such
+   a client can reject PUBACK 8, or complete 7 while its admission is
+   still unknown; MQTT 3.1.1 orders retransmissions relative to one
+   another, so retrying 7 after sending 8 is no violation. The original
+   ordering position is kept separately from the latest receipt serial;
+   refreshing that serial consumes no extra Receive Maximum slot. Today's
+   order is therefore a defect, to be fixed test first in the core at the
+   start of the next lot: the witness committed in Lot 12 (`845fc3b7`)
+   documents the current order and will be inverted. Record 0050 needs a
+   clarifying amendment (the owner accepts records).
+3. **A lost journal record fails the run by default** (`events_unavailable`,
+   no clean `stopped`), as since `ce797e94` (B5), including records that
+   were ignored on purpose before. Kept as is; an explicitly selected
+   tolerant mode is left to the policy lot.
+
+### Still open
+
+The owner marked both "to confirm, relevant".
+
+1. **`--io-threads 1` as the default of the unsharded mode.** One I/O
+   thread is cheaper below saturation on all three hosts and as fast at
+   saturation on the VM; on the Atom it was faster with the old generator
+   and 7 % slower at 32 pairs with generator v2. The exception is bulk
+   64 KiB traffic, where two I/O threads keep about twice the bandwidth
+   (669–713 against 251–343 MiB/s).
+2. **Whether the sharded mode (`--delivery-shards K`, record 0066) leaves
+   "experimental".** Missions L14 and L15 size their barrier matrices and
+   models on K = 2, so this decision gates L14 slice 3 and L15 slice 15.0.
+
+PGO in the release path (a proposed record: profile regenerated in the
+release job, profile, manifest and toolchain digests archived beside the
+artefact; `[profile.release]` stays non-PGO) also stays open. Its gain
+below saturation is 9–16 % threaded and 19–28 % single-owner; a release
+profile for the single-owner loop needs its own training shapes and a
+held-out gate.
+
+## 12. Next lever and what was set aside
+
+**The next lever is the per-message work of the core.** Without wakes the
+coordinator executes 3.4x Mosquitto's instructions per delivery on the
+Xeon VM (33.1k against 9.7k, annex A10). The chain
+`Outbox::dispatch_immediate` (8.6k) + `Sink::try_submit` (7.6k) and the
+plan and apply steps (`plan_change` 6.7k, `apply_draft` 6.5k,
+`apply_change` 4.7k, inclusive and overlapping) carry most of it.
+
+- **Candidate: a steady-state QoS 1 fast path**, proven equivalent to the
+  general path by differential tests. The lot's differential harness for
+  the "immediate reply" experiment (section 6: 11 scenarios, a mutant
+  caught by 6) exists and can be its basis. It is a structuring change of
+  the core and is to be argued before it is built: an earlier fusion
+  proposal was rejected as "two state machines to prove".
+- **Compacting `Input` and `Effect`** to remove value moves (the 113
+  `memcpy` calls per delivery, annex A10) has a ceiling of about 10 % of
+  the coordinator's instructions. It needs a contract decision with a
+  borrowed-submission design; a design that hands the adapter a mutable
+  slot was challenged, because an adapter could lose a refused effect.
+
+Two claims of the external review are doubtful:
+
+- adding `#[inline]` to the volatile store's handle wrapper
+  (`snapshot.rs`) is unlikely to help: the `dist` profile uses fat LTO
+  with one codegen unit, and the profile already attributes that code as
+  inlined;
+- "minor contract change" understates the effect-submission change, which
+  changes how every adapter receives and may refuse an effect.
+
+**Set aside:** an adaptive hand-off (decision 2 above); io_uring (the
+single-owner loop already makes 6 syscalls per delivery, and the
+remaining cost is in user space); further isolated inlining (section 6:
+−9.4 % Ir for −2..−5 % CPU at saturation); E3b (fails the fairness test)
+and E3d (empty 99 % of the time).
