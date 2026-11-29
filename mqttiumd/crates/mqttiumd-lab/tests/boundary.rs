@@ -141,8 +141,9 @@ const ALLOWED_MACROS: [&str; 8] = [
 
 /// The attributes a pure crate may use. `cfg` and `cfg_attr` are further
 /// restricted to three exact forms.
-const ALLOWED_ATTRIBUTES: [&str; 9] = [
-    "allow", "cfg", "cfg_attr", "derive", "doc", "expect", "forbid", "must_use", "test",
+const ALLOWED_ATTRIBUTES: [&str; 11] = [
+    "allow", "cfg", "cfg_attr", "cold", "derive", "doc", "expect", "forbid", "inline", "must_use",
+    "test",
 ];
 
 /// What a variable of a local macro may capture. A token tree, a path, a
@@ -467,6 +468,11 @@ fn the_allowed_forms_are_accepted() {
         "#[ cfg ( test ) ]\nmod tests { fn f() {} }",
         "fn f() { let r#async = 1; let r#unsafe = r#async; let _ = r#unsafe; }",
         "use alloc::vec::Vec;\npub fn f() -> Vec<u8> { Vec::new() }",
+        // Optimisation hints (ADR 0007, amendment of 29 November 2026).
+        "#[inline]\npub fn f() {}",
+        "#[inline(always)]\npub fn f() {}",
+        "#[inline(never)]\npub fn f() {}",
+        "#[cold]\npub fn f() {}",
     ] {
         assert_eq!(
             violations(source),
@@ -764,6 +770,24 @@ fn pure_crates_keep_their_source_rules() {
             let found = violations(&source);
             assert!(found.is_empty(), "{}: {found:?}", file.display());
         }
+    }
+}
+
+#[test]
+fn the_optimisation_hints_admit_no_neighbour() {
+    // `inline` and `cold` are listed (ADR 0007, amendment of 29 November
+    // 2026); attributes that change linkage or symbols are still refused.
+    for source in [
+        "#[no_mangle]\npub fn f() {}",
+        "#[link_section = \".text.hot\"]\npub fn f() {}",
+        "#[target_feature(enable = \"lse\")]\npub fn f() {}",
+        "#[track_caller]\npub fn f() {}",
+    ] {
+        assert_ne!(
+            violations(source),
+            Vec::<String>::new(),
+            "accepted: {source}"
+        );
     }
 }
 

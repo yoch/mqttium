@@ -97,6 +97,24 @@ record that names it and its scope. It is then added to the allow-list of
 `tests/boundary.rs`. DEM-021 allows discarding an unsuitable tool with
 justification; Kani needs only `cfg(kani)`.
 
+### Attributes `inline` and `cold` (amendment of 29 November 2026)
+
+Accepted by the owner of the repository on 29 November 2026. The
+attribute list gains `inline` and `cold`: the forms `#[inline]`,
+`#[inline(always)]`, `#[inline(never)]` and `#[cold]`. Nothing else is
+added.
+
+They are optimisation hints. They cannot introduce a file, a socket, a
+clock, randomness or `unsafe`, and they do not change what a function
+computes; the closed list had simply never named them. The need is
+measured: lot 12 found that the small accessors of the pure crates that
+every publication calls are not inlined without profile guidance, and a
+profile-guided build of the same sources recovers most of its gain from
+inlining them (`docs/missions/L12-herdr-handoff.md` names the lot; its
+report has the figures). Attributes that change linkage, symbols or
+target features stay refused, and a test of `tests/boundary.rs` keeps
+four of them as counterexamples.
+
 ## Consequences
 
 Files, sockets, clocks, threads and `HashMap` are unavailable by

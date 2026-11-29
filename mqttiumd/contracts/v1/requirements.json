@@ -62,7 +62,7 @@
     {
       "decision": "0007",
       "path": "docs/decisions/0007-pure-crate-boundary.md",
-      "sha256": "b3fbc138669c73b3c14da9e9d6aa649f7c097dde209eccaf5571dcea117cc3f3"
+      "sha256": "a3a5a0c943d96b0f92c9308dc29061d60e00a6d052ec4188341624693a4b9eec"
     },
     {
       "decision": "0008",
