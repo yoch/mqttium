@@ -298,6 +298,8 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow(&mut self, min_cap: usize) {
         let new_cap = min_cap.max(MIN_CAPACITY).next_power_of_two();
         let mask = new_cap - 1;
@@ -313,6 +315,7 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         self.slots = new_slots;
     }
 
+    #[inline]
     fn ensure_capacity_for_insert(&mut self) {
         let cap = self.slots.len();
         if cap == 0 {
@@ -322,6 +325,7 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
+    #[inline]
     fn find_slot(&self, key: K) -> Option<usize> {
         let cap = self.slots.len();
         if cap == 0 || self.len == 0 {
@@ -338,23 +342,27 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
         self.find_slot(*key).is_some()
     }
 
+    #[inline]
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
         let idx = self.find_slot(*key)?;
         self.slots[idx].as_ref().map(|(_, v)| v)
     }
 
+    #[inline]
     #[must_use]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let idx = self.find_slot(*key)?;
         self.slots[idx].as_mut().map(|(_, v)| v)
     }
 
+    #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         self.ensure_capacity_for_insert();
         let mask = self.slots.len() - 1;
@@ -374,6 +382,7 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
+    #[inline]
     pub fn get_or_insert_with(&mut self, key: K, f: impl FnOnce() -> V) -> &mut V {
         self.ensure_capacity_for_insert();
         let mask = self.slots.len() - 1;
@@ -402,14 +411,22 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         self.get_or_insert_with(key, V::default)
     }
 
+    #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let idx = self.find_slot(*key)?;
         let removed = self.slots[idx].take().map(|(_, v)| v);
         self.len -= 1;
-        self.backward_shift_from(idx);
+        // At the load the map keeps, the next place is mostly empty and
+        // nothing moves back.
+        let mask = self.slots.len() - 1;
+        if self.slots[(idx + 1) & mask].is_some() {
+            self.backward_shift_from(idx);
+        }
         removed
     }
 
+    #[cold]
+    #[inline(never)]
     fn backward_shift_from(&mut self, mut hole: usize) {
         let mask = self.slots.len() - 1;
         let mut curr = (hole + 1) & mask;
@@ -524,6 +541,8 @@ impl<K: FlatKey, V> core::ops::Index<&K> for FlatMap<K, V> {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn unreachable_slot() -> ! {
     panic!("flat_map slot populated above")
 }
