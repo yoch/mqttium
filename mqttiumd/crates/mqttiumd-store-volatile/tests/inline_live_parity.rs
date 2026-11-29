@@ -9,6 +9,12 @@
 //! and after the subscriber's PUBACK, across snapshot reopen, takeover,
 //! duplicate retries, message expiry and `LogStore` replay.
 //!
+//! Each test also checks, through `VolatileStore::compact_live_rows`, that
+//! the volatile store really held those claims as single inline rows. The
+//! first admission of a scope is never strictly fresh (it sets the scope's
+//! high-water mark), so it stays general; a test that needs its first claim
+//! compact admits a general row first.
+//!
 //! Fixture trap: `World::admission` builds QoS 2 admissions, which hold an
 //! inbound exchange slot; `qos1_admission` below rewrites them to QoS 1 with
 //! no inbound exchange cost so the claimed row is the one-to-one QoS 1 shape.
@@ -516,13 +522,17 @@ impl Trio {
 fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
     let mut t = Trio::new("pages");
     let (b, c) = (t.vol.b, t.vol.c);
+    // The first admission of the scope stays general; the separate claim
+    // (a command that moves inline rows to the general tables) comes before
+    // the compact rows so that they stay compact.
     t.commit(&claimed(&t.vol, 1, 11, b"compact-one", b));
     t.commit(&qos1_admission(&t.vol, 2, b"general-two", &[b, c]));
-    t.commit(&claimed(&t.vol, 3, 12, b"compact-three", b));
     t.commit(&claim_delivery(&t.vol, 4, 2, 0, b, 13));
+    t.commit(&claimed(&t.vol, 3, 12, b"compact-three", b));
     t.commit(&claimed(&t.vol, 5, 14, b"compact-five", c));
     t.commit(&qos1_admission(&t.vol, 6, b"general-six", &[b]));
     t.commit(&claimed(&t.vol, 7, 15, b"compact-seven-longer", b));
+    assert_eq!(t.vol.store.compact_live_rows(), 3, "compact path not taken");
 
     for round in 0..4 {
         for limit in [1, 2] {
@@ -544,6 +554,7 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
         match round {
             0 => {
                 t.commit(&finish(&t.vol, 20, 3, b, 12));
+                assert_eq!(t.vol.store.compact_live_rows(), 2, "finished in place");
             }
             1 => {
                 let f = frozen(
@@ -559,6 +570,7 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
                 );
                 t.commit(&f);
                 t.commit(&finish(&t.vol, 22, 5, c, 14));
+                assert_eq!(t.vol.store.compact_live_rows(), 1);
             }
             2 => {
                 t.commit(&finish(&t.vol, 23, 1, b, 11));
@@ -570,6 +582,7 @@ fn live_inline_claims_page_recover_and_snapshot_like_sqlite_and_memory() {
     let state = t.same();
     assert!(state.outbound.is_empty());
     assert_eq!(state.accounts.exchange_slots, ExchangeSlots::ZERO);
+    assert_eq!(t.vol.store.compact_live_rows(), 0);
 }
 
 /// A snapshot taken before the subscriber's PUBACK reopens as SQLite and as
@@ -587,8 +600,8 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     let mut mem = World::with_limits(&MemoryStore::create, limits);
     let (b, c) = (vol.b, vol.c);
     let commands = [
-        claimed(&vol, 1, 11, b"before-puback", b),
-        qos1_admission(&vol, 2, b"general", &[b, c]),
+        qos1_admission(&vol, 1, b"general", &[b, c]),
+        claimed(&vol, 2, 11, b"before-puback", b),
         claimed(&vol, 3, 11, b"other-target", c),
     ];
     for command in &commands {
@@ -596,6 +609,7 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
         assert!(reply.committed_now, "{reply:?}");
         assert_eq!(reply, mem.store.apply(command));
     }
+    assert_eq!(vol.store.compact_live_rows(), 2, "compact path not taken");
     let expected = vol.store.snapshot().expect("snapshot");
     assert_eq!(Ok(&expected), mem.store.snapshot().as_ref());
     vol.store.save_snapshot().expect("save snapshot");
@@ -619,12 +633,12 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
         assert_eq!(page, mem.store.read_work(session, None, 8));
     }
     let page = reopened.read_work(b, None, 8).expect("work");
-    let item = &page.items.as_slice()[0];
-    assert_eq!(item.delivery, delivery(publication_id(epoch, 1), 0));
+    let item = &page.items.as_slice()[1];
+    assert_eq!(item.delivery, delivery(publication_id(epoch, 2), 0));
     assert_eq!(item.payload.as_slice(), b"before-puback");
     let claim = item.claim.expect("inline claim survives the snapshot");
     assert_eq!(claim.packet_id, packet(11));
-    assert_eq!(claim.operation, operation_id(epoch, 1));
+    assert_eq!(claim.operation, operation_id(epoch, 2));
     assert_eq!(
         reopened.recover(None, 64),
         sql.recover(None, 64),
@@ -634,11 +648,11 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     let fin = frozen(
         Recipe::FinishDelivery(FinishDelivery {
             operation: operation_id(epoch, 10),
-            delivery: delivery(publication_id(epoch, 1), 0),
+            delivery: delivery(publication_id(epoch, 2), 0),
             target: b,
             target_revision: Revision::new(1),
             packet_id: packet(11),
-            claim: operation_id(epoch, 1),
+            claim: operation_id(epoch, 2),
         }),
         None,
     );
@@ -685,6 +699,7 @@ fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
     t.commit(&claimed(&t.vol, 2, 11, b"to-c", c));
     t.commit(&qos1_admission(&t.vol, 3, b"to-both", &[b, c]));
     t.commit(&claimed(&t.vol, 4, 12, b"to-b-again", b));
+    assert_eq!(t.vol.store.compact_live_rows(), 2, "compact path not taken");
     t.commit(&open(
         &t.vol,
         5,
@@ -791,9 +806,11 @@ fn takeover_refuses_a_stale_ack_and_clean_start_cancels_only_its_target() {
 #[test]
 fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
     let mut t = Trio::new("retry");
-    let b = t.vol.b;
-    let original = claimed(&t.vol, 1, 11, b"retry-body", b);
+    let (b, c) = (t.vol.b, t.vol.c);
+    t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
+    let original = claimed(&t.vol, 2, 11, b"retry-body", b);
     let facts = t.commit(&original);
+    assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
     let check_retry = |t: &mut Trio, facts: CommitFacts, live: bool| {
         let again = t.apply(&original);
         assert!(!again.committed_now);
@@ -822,7 +839,7 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
                 StoreReply::Outcome(StoreOutcome::Committed(facts))
             );
         }
-        let changed_field = claimed(&t.vol, 1, 12, b"retry-body", b);
+        let changed_field = claimed(&t.vol, 2, 12, b"retry-body", b);
         let reply = t.apply(&changed_field);
         assert_eq!(
             reply.reply,
@@ -832,18 +849,25 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
     check_retry(&mut t, facts, true);
     // Collision on (b, 11) while live.
     t.refuse(
-        &claimed(&t.vol, 2, 11, b"collides", b),
+        &claimed(&t.vol, 3, 11, b"collides", b),
         RejectReason::PreconditionFailed,
+    );
+    assert_eq!(
+        t.vol.store.compact_live_rows(),
+        1,
+        "retries kept the inline row"
     );
     t.refuse(
-        &claim_delivery(&t.vol, 3, 1, 0, b, 12),
+        &claim_delivery(&t.vol, 4, 2, 0, b, 12),
         RejectReason::PreconditionFailed,
     );
-    t.commit(&finish(&t.vol, 4, 1, b, 11));
+    t.commit(&finish(&t.vol, 5, 2, b, 11));
     check_retry(&mut t, facts, false);
     // Reuse of the released packet identifier.
-    t.commit(&claimed(&t.vol, 5, 11, b"reuses", b));
-    t.commit(&finish(&t.vol, 6, 5, b, 11));
+    t.commit(&claimed(&t.vol, 6, 11, b"reuses", b));
+    assert_eq!(t.vol.store.compact_live_rows(), 1, "reuse is compact again");
+    t.commit(&finish(&t.vol, 7, 6, b, 11));
+    assert_eq!(t.vol.store.compact_live_rows(), 0, "finished in place");
 }
 
 /// Every command but the finish addressed to a live inline delivery is
@@ -851,14 +875,16 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
 #[test]
 fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
     let mut t = Trio::new("refusals");
-    let b = t.vol.b;
+    let (b, c) = (t.vol.b, t.vol.c);
     t.clock(at(0));
-    t.commit(&claimed(&t.vol, 1, 11, b"live", b));
-    let d = delivery(publication_id(t.vol.epoch, 1), 0);
-    let fin = finish_recipe(&t.vol, 2, 1, b, 11, 1);
+    t.commit(&qos1_admission(&t.vol, 1, b"sets-the-scope", &[c]));
+    t.commit(&claimed(&t.vol, 2, 11, b"live", b));
+    assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
+    let d = delivery(publication_id(t.vol.epoch, 2), 0);
+    let fin = finish_recipe(&t.vol, 8, 2, b, 11, 2);
     let epoch = t.vol.epoch;
     let commands = [
-        claim_delivery(&t.vol, 3, 1, 0, b, 12),
+        claim_delivery(&t.vol, 3, 2, 0, b, 12),
         frozen(
             Recipe::MarkDeliveryStarted(MarkDeliveryStarted {
                 operation: operation_id(epoch, 4),
@@ -866,7 +892,7 @@ fn other_delivery_commands_on_a_live_inline_claim_are_refused_like_sqlite() {
                 target: b,
                 target_revision: Revision::new(1),
                 packet_id: packet(11),
-                claim: operation_id(epoch, 1),
+                claim: operation_id(epoch, 2),
             }),
             None,
         ),
@@ -930,6 +956,7 @@ fn expiry_pages_cross_inline_and_expiring_rows_like_sqlite_and_memory() {
     t.commit(&expiring(&t.vol, 4, b"short-4", &[b, c], short));
     t.commit(&claimed(&t.vol, 5, 12, b"compact-5", b));
     t.commit(&expiring(&t.vol, 6, b"long-6", &[c], long));
+    assert_eq!(t.vol.store.compact_live_rows(), 2, "compact path not taken");
     for now in [at(1), at(5)] {
         for limit in [1, 2] {
             let mut after = None;
@@ -987,6 +1014,11 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
         assert!(reply.committed_now, "{reply:?}");
         assert_eq!(reply, sql.store.apply(command));
     }
+    assert_eq!(
+        log.store.store().compact_live_rows(),
+        2,
+        "compact path not taken"
+    );
     let expected = sql.store.snapshot().expect("sqlite snapshot");
     assert_eq!(log.store.snapshot().as_ref(), Ok(&expected));
     let epoch = log.epoch;
