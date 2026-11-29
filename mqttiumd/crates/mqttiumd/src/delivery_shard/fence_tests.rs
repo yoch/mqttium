@@ -1497,6 +1497,130 @@ fn shard_write_report_for_another_connection_is_frame_connection_mismatch() {
     }
 }
 
+/// Review finding P2 (follow-up of R6): every write report is checked
+/// before it changes anything. The frame's key, the key the report names
+/// and the generation of the route it came by must agree; otherwise the
+/// report is `frame_connection_mismatch`, the frame stays pending, and no
+/// terminal input or journal entry is made. Covered: a started write for
+/// another connection, a failed write of a retained frame for another
+/// connection, completed and not-started writes for another connection,
+/// and a correct correlation that arrives by another connection's route.
+#[test]
+fn shard_write_report_is_checked_before_it_changes_anything() {
+    let queued = ConnectionKey {
+        session: SessionId::new(1),
+        generation: ConnectionGeneration::new(10),
+    };
+    let other = ConnectionKey {
+        session: SessionId::new(1),
+        generation: ConnectionGeneration::new(11),
+    };
+    type Case = (
+        &'static str,
+        ConnectionGeneration,
+        fn(EffectId, ConnectionKey) -> Written,
+        ConnectionKey,
+    );
+    let cases: [Case; 6] = [
+        (
+            "started-other-key",
+            other.generation,
+            |e, k| Written::Started {
+                correlation: Some((e, k)),
+            },
+            other,
+        ),
+        (
+            "failed-retained-other-key",
+            other.generation,
+            |e, k| Written::Failed {
+                correlation: Some((e, k)),
+                code: "write_io",
+            },
+            other,
+        ),
+        (
+            "complete-other-key",
+            other.generation,
+            |e, k| Written::Complete {
+                correlation: Some((e, k)),
+                bytes: 4,
+            },
+            other,
+        ),
+        (
+            "not-started-other-key",
+            other.generation,
+            |e, k| Written::NotStarted {
+                correlation: Some((e, k)),
+                reason: mqttiumd_contract::message_expiry::MessageExpiryBlock::Expired,
+            },
+            other,
+        ),
+        (
+            "complete-other-route",
+            other.generation,
+            |e, k| Written::Complete {
+                correlation: Some((e, k)),
+                bytes: 4,
+            },
+            queued,
+        ),
+        (
+            "failed-other-route",
+            other.generation,
+            |e, k| Written::Failed {
+                correlation: Some((e, k)),
+                code: "write_io",
+            },
+            queued,
+        ),
+    ];
+    for (name, route, written, reported) in cases {
+        let Harness {
+            epoch,
+            mut worker,
+            events,
+            ..
+        } = harness(name);
+        let effect = EffectId {
+            epoch,
+            owner: LogicalOwnerId::new(1),
+            sequence: mqttiumd_contract::ids::EffectSeq::new(7),
+        };
+        worker.frames.insert(
+            effect,
+            ShardPendingFrame {
+                connection: queued,
+                kind: FrameKind::Pubrel,
+                packet_kind: "PUBREL",
+                packet_id: 3,
+                was_retained: true,
+            },
+        );
+        let before = std::fs::read_to_string(&events).unwrap();
+        let result = worker.handle_written(route, written(effect, reported));
+        assert_eq!(
+            result.err().map(|failure| failure.code),
+            Some("frame_connection_mismatch"),
+            "{name}: a write report that does not match its frame must be a fault"
+        );
+        assert!(
+            worker.terminal_inputs.is_empty(),
+            "{name}: a mismatched write report reached the core"
+        );
+        assert!(
+            worker.frames.contains_key(&effect),
+            "{name}: a mismatched write report removed its frame"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&events).unwrap(),
+            before,
+            "{name}: a mismatched write report was journalled"
+        );
+    }
+}
+
 /// Review follow-up: a frame the shard retained on a full output queue
 /// (`effect_retained`) and whose socket write then fails ends with a
 /// `frame_failed` entry carrying the write's code, as the coordinator's
