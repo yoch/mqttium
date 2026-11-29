@@ -3005,6 +3005,10 @@ impl Owner {
     /// Submits a frozen command and arms the deadline of its result, in
     /// that order: the box dispatches in order, so the delay starts only
     /// once the store adapter accepted the command (ADR 0001).
+    /// Freezes `recipe` where the caller built it and submits it. Inlined
+    /// into each caller with `FrozenRecipe::freeze`, the recipe is moved
+    /// once, into its `Arc`, instead of through two by-value calls.
+    #[inline(always)]
     fn plan_submission(
         &self,
         operation: OperationId,
@@ -3012,14 +3016,24 @@ impl Owner {
         payload: Option<SharedBytes>,
         draft: &mut Draft,
     ) -> Result<InFlight, Stop> {
-        self.prepare_receipt_entry(&recipe, draft)?;
-        let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
-            return Err(IMPOSSIBLE);
-        };
         let recipe = FrozenRecipe::freeze(recipe).map_err(|error| match error {
             RecipeError::AllocationFailed => Stop::from(AllocationFailed),
             _ => IMPOSSIBLE,
         })?;
+        self.plan_frozen_submission(operation, recipe, payload, draft)
+    }
+
+    fn plan_frozen_submission(
+        &self,
+        operation: OperationId,
+        recipe: FrozenRecipe,
+        payload: Option<SharedBytes>,
+        draft: &mut Draft,
+    ) -> Result<InFlight, Stop> {
+        self.prepare_receipt_entry(recipe.get(), draft)?;
+        let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
+            return Err(IMPOSSIBLE);
+        };
         let persist = draft.emit(Effect::Persist {
             command: Command { recipe, payload },
         })?;

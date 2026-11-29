@@ -1403,9 +1403,12 @@ fn encode_admit_body_stack<const N: usize>(out: &mut StackBuf<N>, admit: &AdmitP
 
 impl FrozenRecipe {
     /// Freezes a well-formed recipe after validating its canonical invariants.
+    #[inline]
     pub fn freeze(recipe: Recipe) -> Result<Self, RecipeError> {
+        // Moved once, into its allocation, then checked there.
+        let recipe = Arc::new(recipe);
         recipe.check()?;
-        Ok(Self(Arc::new(recipe)))
+        Ok(Self(recipe))
     }
 
     /// The frozen recipe.
