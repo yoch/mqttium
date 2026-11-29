@@ -283,7 +283,11 @@ independent review:
 
 **Lot 13** is not run as one block. Slices 1 and 2 first: prove the gate,
 and fix the wrong packet-budget citations. Slices 3 to 5 run in the
-background or in waves alongside Lot 15.
+background or in waves alongside Lot 15. To evaluate in slice 1
+(candidate only): mutants selectable at run time inside one test-only
+build instead of one build per mutant, to remove the compile-time cost
+that drives the 31–55 day estimate. The rule that a mutant must fail on
+the exact assertion is unchanged.
 
 **Lot 14.** Slices 1 and 2 now: the shard shutdown deadline (partly done
 by the Lot 12 audit fix of B11) and the indeterminate SQLite opens. Slices
@@ -294,13 +298,23 @@ mode are settled.
 in-flight obligation or an armed Will (R1-B and R3-B, no contract change).
 The retained-message author key (R2-A, the check of the publisher's write
 right) goes into schema 16 from the start, to avoid a second schema break.
+A configurable Receive Maximum (slice 15.4) is a candidate to pull
+forward: fixed at 8, it bounds one QoS 1 publisher to 8 / round-trip time
+on a real network (400 messages/s at 20 ms), which no loopback benchmark
+shows; the open issue on representative-network validation (issue 679)
+covers the measurement.
 
 **Gates on these lots.** Whether the sharded mode (`--delivery-shards K`,
 record 0066) leaves "experimental" is still open; L14 and L15 size their
 barrier matrices and models on K = 2, so this decision gates L14 slice 3
 and L15 slice 15.0. The reactor's I/O ownership is decided in principle
 (two static modes, no adaptive hand-off); the default number of I/O
-threads is still open.
+threads is still open, and so is what the I/O threads are for (decoding
+and encoding run on the coordinator today; report 0051, section 11).
+
+**Measurement.** The bare-metal x86 campaign, the primary target that Lot
+12 did not measure, includes durable shapes (`.mlog`, SQLite, group
+commit) as well as the volatile mode.
 
 **Open item, no lot assigned: a schema migration path.** L15 introduces
 schema 16 while no migration from earlier schemas exists: a store of
