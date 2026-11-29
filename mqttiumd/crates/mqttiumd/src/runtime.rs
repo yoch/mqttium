@@ -2649,6 +2649,9 @@ impl Runtime<'_> {
         let mut control_budget = crate::writer::CONTROL_QUEUE;
         // The writer's mode is fixed for the run: read once per pass.
         let direct_writer = self.writer.is_direct();
+        // So is the event level: without the record, a step only marks the
+        // cardinality, and the end of the pass clears the mark.
+        let cardinality_records = self.events.records("session_cardinality");
         // Work per pass, not a capacity: each of these inputs can leave an
         // effect in the core's box, which the dispatch after the step empties.
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
@@ -3415,7 +3418,9 @@ impl Runtime<'_> {
                     }
                     if inline_accepted != 0 || had_close_or_change {
                         self.session_cardinality_dirty = true;
-                        self.emit_session_cardinality()?;
+                        if cardinality_records {
+                            self.emit_session_cardinality()?;
+                        }
                     }
                     outbox_len_at_dispatch = self.owner.outbox().len();
                     dispatch_blocked = inline_accepted == 0 && outbox_len_at_dispatch > 0;
