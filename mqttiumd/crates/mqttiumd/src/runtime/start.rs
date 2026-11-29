@@ -184,9 +184,9 @@ pub fn run(config: Config) -> Result<(), Failure> {
 /// Accepts on its own thread so that the reactor never polls the listener.
 /// The lane is bounded: a reactor that does not take connections leaves
 /// them in the kernel backlog.
-struct Acceptor {
+pub(super) struct Acceptor {
     accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
-    handle: thread::JoinHandle<()>,
+    pub(super) handle: thread::JoinHandle<()>,
 }
 
 impl Acceptor {
@@ -336,6 +336,18 @@ fn before_shard_stop(
         seam(&mut pool);
     }
     pool
+}
+
+/// What a test does on the serving loop of a run once that loop has read
+/// the cancel flag clear and before it reads the acceptor's lane.
+#[cfg(test)]
+pub(super) type ServeSeam = Box<dyn FnMut(&Acceptor, SocketAddr)>;
+
+#[cfg(test)]
+thread_local! {
+    /// The serving-loop seam of the `run_inner` of its thread (`ServeSeam`).
+    pub(super) static AFTER_SERVE_CANCEL_CHECK: std::cell::RefCell<Option<ServeSeam>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -994,6 +1006,12 @@ pub(super) fn run_inner(
         let served = (|| {
             let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
             while !cancel.load(Ordering::Relaxed) {
+                #[cfg(test)]
+                AFTER_SERVE_CANCEL_CHECK.with(|seam| {
+                    if let Some(seam) = seam.borrow_mut().as_mut() {
+                        seam(&acceptor, address);
+                    }
+                });
                 let before = runtime.progress;
                 for _ in 0..32 {
                     if !runtime.admits_handshake() {

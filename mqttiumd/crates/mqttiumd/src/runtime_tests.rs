@@ -4628,6 +4628,135 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
     );
 }
 
+/// Audit B4: an operator stop that lands after the serving loop read the
+/// cancel flag clear lets the acceptor end first. The lane it closes is the
+/// stop, not an accept failure: the run ends in order and its zero-expiry
+/// session is finished durably before the writer is released.
+#[test]
+fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let injected = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path.clone(),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        0,
+    )
+    .unwrap();
+    let (result, client) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let address = loop {
+                assert!(Instant::now() < deadline, "the run never became ready");
+                let ready = std::fs::read_to_string(&event_path)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .find(|e| e["kind"] == "ready");
+                if let Some(ready) = ready {
+                    break ready["details"]["address"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<SocketAddr>()
+                        .unwrap();
+                }
+                thread::sleep(Duration::from_millis(2));
+            };
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // MQTT 3.1.1, Clean Session: the session ends with its binding.
+            let id = b"b4-zero";
+            let mut body = vec![
+                0,
+                4,
+                b'M',
+                b'Q',
+                b'T',
+                b'T',
+                4,
+                0x02,
+                0,
+                60,
+                0,
+                id.len() as u8,
+            ];
+            body.extend_from_slice(id);
+            let mut connect = vec![0x10, body.len() as u8];
+            connect.extend_from_slice(&body);
+            client.write_all(&connect).unwrap();
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            armed.store(true, Ordering::Release);
+            client
+        });
+        let seam_cancel = cancel.clone();
+        let seam_armed = armed.clone();
+        let seam_injected = injected.clone();
+        super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(
+                move |acceptor: &super::start::Acceptor, address: SocketAddr| {
+                    if seam_injected.load(Ordering::Relaxed) || !seam_armed.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    seam_injected.store(true, Ordering::Relaxed);
+                    seam_cancel.store(true, Ordering::Relaxed);
+                    // One connection ends the blocking accept; the acceptor
+                    // reads the stop and closes its lane without sending.
+                    let _ = TcpStream::connect_timeout(&address, Duration::from_millis(200));
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !acceptor.handle.is_finished() && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(acceptor.handle.is_finished(), "the acceptor did not stop");
+                },
+            ));
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            0,
+        );
+        super::start::AFTER_SERVE_CANCEL_CHECK.with(|seam| seam.borrow_mut().take());
+        (result, watcher.join().unwrap())
+    });
+    finish_startup_writer(&mut writer);
+    assert!(
+        injected.load(Ordering::Relaxed),
+        "the stop was not injected between the cancel check and the lane read"
+    );
+    assert!(
+        result.is_ok(),
+        "an operator stop seen first by the acceptor failed the run: {:?}",
+        result.err()
+    );
+    let journal = std::fs::read_to_string(&event_path).unwrap();
+    assert!(journal.contains("\"kind\":\"session_shutdown_completed\""));
+    let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+    assert!(
+        durable.sessions.is_empty(),
+        "the zero-expiry session survived an orderly stop: {:?}",
+        durable.sessions.keys().collect::<Vec<_>>()
+    );
+    drop(client);
+}
+
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
     with_runtime(8, |runtime, path| {
