@@ -118,9 +118,11 @@ guards, which the gate makes unreachable.
   rows waiting for room are not modelled; nor is Receive Maximum: the
   shard sends whenever it holds an unsent row.
 - The coordinator steps the answers of the store in their order. In the
-  runtime an answer the core cannot apply for want of capacity goes back
-  to the end of its lane; a later answer may then be stepped first. That
-  case is not modelled.
+  runtime an answer the core cannot apply for want of capacity keeps its
+  place at the head of its lane (`Runtime::requeue_needing_capacity`), so
+  no later answer is stepped first; replayed by
+  `a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one`
+  (audit B1).
 - The lease's atomics are modelled as one step each, and so are the
   coordinator's step and what the runtime does after it.
 - QoS 2, message expiry, QoS 0 and identifiers above the lease's bitmap

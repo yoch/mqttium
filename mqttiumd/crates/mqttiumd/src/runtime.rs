@@ -3142,7 +3142,13 @@ impl Runtime<'_> {
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
+                        let keeps_place = matches!(input, Input::StoreResult { .. });
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
+                        if keeps_place {
+                            // The result waits at the head of its lane for
+                            // the dispatch that ends this pass.
+                            break;
+                        }
                     }
                     mqttiumd_core::owner::StepResult::Exhausted { .. } => {
                         return Err(Failure::plain("core_exhausted"));
@@ -3719,6 +3725,16 @@ impl Runtime<'_> {
             other if self.maintenance_input(&other) => self.control_inputs.push_back(other),
             other @ (Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }) => {
                 self.ack_inputs.push_back(other);
+            }
+            // A result of the store keeps its place: the results queued
+            // behind it are applied after it, as their commands were
+            // submitted. Applied later, a publication's claim and its
+            // acknowledgement would overtake those of an earlier one.
+            result @ Input::StoreResult { .. } => {
+                if need.resource == Resource::EffectSlots {
+                    self.effects_awaited = true;
+                }
+                self.inputs.push_front(result);
             }
             other => {
                 if let Input::WorkAvailable { session } = &other {
