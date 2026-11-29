@@ -680,9 +680,8 @@ fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused()
         assert!(runtime.frames.contains_key(&effect), "not collected yet");
         runtime.close(generation, "shutdown").unwrap();
         let refused = |lane: &VecDeque<Input>| {
-            lane.iter().any(|i| {
-                matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect)
-            })
+            lane.iter()
+                .any(|i| matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect))
         };
         assert!(
             !refused(&runtime.terminal_inputs) && !refused(&runtime.inputs),

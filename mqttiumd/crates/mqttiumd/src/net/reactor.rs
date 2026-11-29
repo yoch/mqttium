@@ -1627,7 +1627,10 @@ mod tests {
         let first = inline_drive(&start);
         let turns = order.lock().unwrap().len();
         assert!(first.ran && turns >= 1);
-        assert!(first.spent, "the drive that spent the pass budget did not say so");
+        assert!(
+            first.spent,
+            "the drive that spent the pass budget did not say so"
+        );
         // The coordinator's step, then the drive that flushes its writes.
         let second = inline_drive(&start);
         assert_eq!(
