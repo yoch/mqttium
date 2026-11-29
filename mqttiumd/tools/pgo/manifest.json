@@ -123,7 +123,7 @@
         },
         {
           "check": "campaign",
-          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "log", "--cases", "fanin-32x1-q1", "--passes", "1", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs-matrix.jsonl"]
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "log", "--cases", "fanin-32x1-q1", "--passes", "1", "--no-connect-rm", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs-matrix.jsonl"]
         }
       ]
     },
