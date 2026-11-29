@@ -1,0 +1,227 @@
+{
+  "schema": "mqttiumd-pgo-manifest/1",
+  "description": "Training workload of the opt-in profile-guided dist build (tools/build_pgo_dist.sh) and the held-out shapes a PGO binary is validated on. Every argv runs from mqttiumd/ with the drivers already in tools/. Placeholders: {python} the interpreter, {bin} the instrumented executable, {bin_pinned} a wrapper that execs it under taskset on {broker_cpus} (for the drivers that start the broker themselves), {work} a scratch directory for broker stores, {out} the shape's own output directory, {broker_cpus} and {gen_cpus} the CPU lists of the broker and of the load generator. Held-out argv also use {targets} (one or more --target LABEL=EXECUTABLE pairs), {passes}, {baseline} and {candidate}. The script runs only the training list; the held-out list is never trained on and a training argv may not equal a held-out argv. A weight is applied after each shape's profile is scaled so that its maximum function count equals the largest one of all shapes; weights sum to 100.",
+  "training": [
+    {
+      "id": "T1-pairs-volatile-q1",
+      "weight": 25,
+      "covers": "MQTT 5 QoS 1 between publisher/subscriber pairs, volatile store, TCP, 256-byte payloads, 2, 4 and 32 pairs (4, 8 and 64 connections)",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "2:1:300000,4:1:300000,32:1:200000", "--passes", "1", "--duration-ms", "3000", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "T2-pairs-volatile-q0",
+      "weight": 5,
+      "covers": "MQTT 5 QoS 0 between pairs, volatile store, TCP, 4 and 32 pairs",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "4:0:300000,32:0:200000", "--passes", "1", "--duration-ms", "3000", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "T3-qos0-bursts-x4",
+      "weight": 10,
+      "covers": "QoS 0 bursts of 100 fenced by PINGREQ, one publisher fanned out to 4 subscribers, 64-byte payloads, durable store (the tool default; QoS 0 is not stored, so only session paths reach SQLite)",
+      "runs": [
+        {
+          "check": "qos0",
+          "taskset": "gen",
+          "argv": ["{python}", "tools/measure_qos0_delivery.py", "--binary", "{bin_pinned}", "--shape", "bursts", "--messages", "100000", "--subscribers", "4"]
+        }
+      ]
+    },
+    {
+      "id": "T4-qos1-window-x2",
+      "weight": 5,
+      "covers": "QoS 1 pairs with a window of 8 (the broker's Receive Maximum), 2 pairs, 64-byte payloads, volatile store",
+      "runs": [
+        {
+          "check": "qos1",
+          "taskset": "gen",
+          "argv": ["{python}", "tools/measure_qos1_pairs.py", "--binary", "{bin_pinned}", "--pairs", "2", "--messages", "20000"]
+        }
+      ]
+    },
+    {
+      "id": "T5-fanout-volatile",
+      "weight": 10,
+      "covers": "fan-out 1 to 16 at QoS 1 and QoS 0 (2 groups, 34 connections), volatile store",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "volatile", "--cases", "fanout-1x16-q1,fanout-1x16-q0", "--passes", "1", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "T6-log-q1",
+      "weight": 15,
+      "covers": "log store: QoS 1 pairs at 4 and 32 pairs and fan-in 32 to 1",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "log", "--cases", "4:1:300000,32:1:200000", "--passes", "1", "--duration-ms", "3000", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        },
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "log", "--cases", "fanin-32x1-q1", "--passes", "1", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs-matrix.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "T7-mtls-pairs-q1",
+      "weight": 10,
+      "covers": "TLS 1.3 with client certificates and the identity policy (mTLS), QoS 1, 4 pairs, volatile store",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--tls", "--cases", "4:1:80000", "--passes", "1", "--duration-ms", "3000", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "T8-mtls-connect-close",
+      "weight": 5,
+      "covers": "mTLS handshake, MQTT 3.1.1 CONNECT/CONNACK and DISCONNECT, 100 connections in turn",
+      "runs": [
+        {
+          "check": "profile",
+          "taskset": "gen",
+          "argv": ["{python}", "tools/runtime_load/profiles.py", "close", "--binary", "{bin}", "--tls", "--rounds", "100", "--idle-seconds", "1", "--broker-cpus", "{broker_cpus}", "--out", "{out}/close"]
+        }
+      ]
+    },
+    {
+      "id": "T9-qos2-inbound",
+      "weight": 15,
+      "covers": "MQTT 3.1.1 inbound QoS 2 (PUBLISH, PUBREC, PUBREL, PUBCOMP) pipelined 12 deep to a QoS 0 subscriber, and 64 sessions each holding 8 QoS 2 exchanges, volatile store",
+      "runs": [
+        {
+          "check": "profile",
+          "taskset": "gen",
+          "argv": ["{python}", "tools/runtime_load/profiles.py", "waiting", "--binary", "{bin}", "--depth", "12", "--rounds", "200", "--broker-cpus", "{broker_cpus}", "--out", "{out}/waiting"]
+        },
+        {
+          "check": "profile",
+          "taskset": "gen",
+          "argv": ["{python}", "tools/runtime_load/profiles.py", "bounds", "--binary", "{bin}", "--sessions", "64", "--broker-cpus", "{broker_cpus}", "--out", "{out}/bounds"]
+        }
+      ]
+    }
+  ],
+  "not_trained": [
+    "QoS 2 in log or durable mode, and outbound QoS 2: no existing driver produces them (the C drivers speak QoS 0 and 1; tools/runtime_load/profiles.py runs the volatile store and subscribes at QoS 0)",
+    "QoS 1 or QoS 2 publications on the durable (SQLite) store",
+    "TLS without client certificates: every TLS driver presents one"
+  ],
+  "held_out": [
+    {
+      "id": "H1-pairs-16",
+      "untrained": "pair count 16 (training: 2, 4, 32)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "16:1:200000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H2-pairs-128",
+      "untrained": "128 pairs, 256 connections (training: at most 64 connections in a pairs shape)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "128:1:200000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H3-pairs-8-1k",
+      "untrained": "1024-byte payload and pair count 8 (training: 64 and 256 bytes; 2, 4, 32 pairs)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--payload", "1024", "--cases", "8:1:200000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H4-pairs-16-q0",
+      "untrained": "QoS 0 pairs at 16 pairs (training: QoS 0 pairs at 4 and 32)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "16:0:200000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H5-fanout-1x4",
+      "untrained": "fan-out width 4, 4 groups (training: width 16, 2 groups)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "volatile", "--cases", "fanout-1x4-q1", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H6-adversarial-volatile",
+      "untrained": "a slow subscriber (backpressure), connection churn, and 64 KiB payloads mixed with 256-byte ones",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "volatile", "--cases", "slow-sub-q1,churn-q1,mixed-256b-64k", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H7-durable-16",
+      "untrained": "QoS 1 publications on the durable (SQLite) store (training reaches SQLite only through QoS 0 session paths)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "durable", "--cases", "16:1:50000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H8-log-16-and-fanout",
+      "untrained": "log store at 16 pairs and at fan-out width 4 (training: log at 4 and 32 pairs, fan-in 32 to 1)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "log", "--cases", "16:1:200000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        },
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "log", "--cases", "fanout-1x4-q1", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs-matrix.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H9-mtls-16",
+      "untrained": "mTLS at 16 pairs (training: mTLS at 4 pairs)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--tls", "--cases", "16:1:80000", "--passes", "{passes}", "--io-threads", "2", "--work-dir", "{work}", "--broker-cpus", "{broker_cpus}", "--gen-cpus", "{gen_cpus}", "{targets}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "H10-perf-gate",
+      "untrained": "the release perf gate: QoS 0 bursts and blasts to 1 and 8 subscribers, QoS 1 pairs x1 and x8 (training: 4 subscribers, 2 pairs, no blast)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/run_perf_gate.py", "{baseline}", "{candidate}", "--passes", "{passes}", "--broker-cpus", "{broker_cpus}", "--client-cpus", "{gen_cpus}"]
+        }
+      ]
+    },
+    {
+      "id": "H11-qos2-depth-32",
+      "untrained": "inbound QoS 2 pipelined 32 deep (training: 12 deep)",
+      "runs": [
+        {
+          "argv": ["{python}", "tools/runtime_load/profiles.py", "waiting", "--binary", "{bin}", "--depth", "32", "--rounds", "100", "--broker-cpus", "{broker_cpus}", "--out", "{out}/waiting"]
+        }
+      ]
+    }
+  ]
+}
