@@ -956,16 +956,20 @@ impl Outbox {
         sink: &mut S,
     ) -> Result<usize, ReservationError> {
         let mut accepted = 0usize;
+        // Only this loop changes the box: it stays empty and unreserved
+        // until the first effect it queues.
+        let mut direct = self.queue.is_empty() && self.reserved == 0;
         for slot in effects.iter_mut() {
             let Some(effect) = slot.take() else {
                 continue;
             };
-            if self.queue.is_empty() && self.reserved == 0 {
+            if direct {
                 match sink.try_submit(effect) {
                     SubmitResult::Accepted => {
                         accepted += 1;
                     }
                     SubmitResult::NotSubmitted { effect, .. } => {
+                        direct = false;
                         if self.push_back_tracked(effect).is_err() {
                             return Err(ReservationError::Inconsistent);
                         }
