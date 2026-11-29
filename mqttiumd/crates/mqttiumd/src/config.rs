@@ -1074,7 +1074,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                 );
             }
             "mqttiumd_io_threads" => match rest.parse::<usize>() {
-                Ok(n) if (1..=32).contains(&n) => {
+                Ok(n) if (0..=32).contains(&n) => {
                     acc.io_threads = Some(n);
                     acc.record(
                         path,
@@ -1089,7 +1089,7 @@ fn parse_file(acc: &mut Accumulator, path: &Path, depth: usize) -> Result<(), St
                     line_no,
                     directive,
                     DirectiveStatus::Blocking,
-                    "mqttiumd_io_threads expects 1..=32",
+                    "mqttiumd_io_threads expects 0..=32 (0: single-owner)",
                 ),
             },
             "mqttiumd_delivery_shards" => match rest.parse::<usize>() {
@@ -1372,6 +1372,29 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// `mqttiumd_io_threads 0` selects the single-owner mode, as
+    /// `--io-threads 0` does.
+    #[test]
+    fn io_threads_zero_is_the_single_owner_mode() {
+        let dir = temp_dir("io-threads-zero");
+        let conf = dir.join("mosquitto.conf");
+        fs::write(
+            &conf,
+            "listener 1884 127.0.0.1\nallow_anonymous true\nmqttiumd_io_threads 0\n",
+        )
+        .unwrap();
+        let (report, parsed) = check_file(&conf).unwrap();
+        assert!(report.ok, "unexpected errors: {:?}", report.errors);
+        assert_eq!(parsed.unwrap().io_threads, Some(0));
+        fs::write(
+            &conf,
+            "listener 1884 127.0.0.1\nallow_anonymous true\nmqttiumd_io_threads 33\n",
+        )
+        .unwrap();
+        let (report, _) = check_file(&conf).unwrap();
+        assert!(!report.ok);
     }
 
     #[test]

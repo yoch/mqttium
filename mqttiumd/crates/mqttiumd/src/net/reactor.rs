@@ -231,6 +231,12 @@ impl Shared {
         polled
     }
 
+    /// A poll that does not block: `sleeping` stays clear, so a producer
+    /// writes no eventfd for it (single-owner mode).
+    fn poll_now(&self, poll: &mut Poll, events: &mut Events) -> io::Result<()> {
+        poll.poll(events, Some(Duration::ZERO))
+    }
+
     /// Interrupts the owner's poll if it sleeps (single-owner mode).
     fn alert(&self) {
         if self.sleeping.load(Ordering::SeqCst) {
@@ -617,6 +623,17 @@ impl Loop {
                         if turn + 1 == TURNS {
                             entry.queued = true;
                         }
+                        // The inline budget is spent inside one busy task
+                        // too: it goes to the back of the line and the
+                        // pass ends, so the coordinator's own step and its
+                        // timers run before this task's next turn.
+                        if let (Some(budget), Some((at, bytes))) = (budget, start)
+                            && (at.elapsed() >= budget.time
+                                || moved_bytes().wrapping_sub(bytes) >= budget.bytes)
+                        {
+                            entry.queued = true;
+                            break;
+                        }
                     }
                     Err(code) => {
                         ended = Some(code);
@@ -664,7 +681,21 @@ impl Loop {
     /// holds), then queues the tasks the poll reported and, every `TICK`,
     /// those holding a time-bound state. `false`: the loop ends.
     fn wait(&mut self, shared: &Shared, timeout: Duration, also: &dyn Fn() -> bool) -> bool {
-        let polled = shared.sleep(&mut self.poll, &mut self.events, timeout, also);
+        self.wait_with(shared, Some(timeout), also)
+    }
+
+    /// `wait`, or with `None` a poll that does not block and does not
+    /// advertise sleep (`Shared::poll_now`).
+    fn wait_with(
+        &mut self,
+        shared: &Shared,
+        timeout: Option<Duration>,
+        also: &dyn Fn() -> bool,
+    ) -> bool {
+        let polled = match timeout {
+            Some(timeout) => shared.sleep(&mut self.poll, &mut self.events, timeout, also),
+            None => shared.poll_now(&mut self.poll, &mut self.events),
+        };
         if let Err(error) = polled
             && error.kind() != io::ErrorKind::Interrupted
         {
@@ -758,7 +789,9 @@ thread_local! {
 /// Counts the socket bytes this thread moved (the inline pass budget).
 #[inline]
 pub(crate) fn note_bytes(count: usize) {
-    MOVED.with(|moved| moved.set(moved.get().wrapping_add(count as u64)));
+    if INLINE.load(Ordering::Relaxed) {
+        MOVED.with(|moved| moved.set(moved.get().wrapping_add(count as u64)));
+    }
 }
 
 fn moved_bytes() -> u64 {
@@ -778,6 +811,7 @@ pub(crate) fn install_inline(wake: &Wake) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("the single-owner loop is not available"))?;
     let alert = shared.clone();
     wake.set_alert(Arc::new(move || alert.alert()));
+    crate::wake::mark_owner();
     OWNED.with(|owned| {
         *owned.borrow_mut() = Some(Owned {
             lp: Loop::new(poll),
@@ -805,7 +839,7 @@ pub(crate) fn inline_drive(budget: Budget) -> bool {
             return false;
         }
         let ran = owned.lp.run_ready(Some(budget));
-        let _ = owned.lp.wait(&owned.shared, Duration::ZERO, &|| false);
+        let _ = owned.lp.wait_with(&owned.shared, None, &|| false);
         ran
     })
 }

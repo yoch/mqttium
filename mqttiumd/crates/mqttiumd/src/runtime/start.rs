@@ -392,6 +392,11 @@ pub(super) fn run_inner(
     delivery_shards: usize,
 ) -> Result<(), Failure> {
     let _ = &hooks;
+    // The single-owner prototype serves plain TCP without delivery shards
+    // (the command line refuses the rest; a library caller is refused here).
+    if crate::net::single_owner() && (security.is_some() || delivery_shards > 0) {
+        return Err(Failure::plain("single_owner_unsupported"));
+    }
     let (boot, wake) = match (&mut writer, direct_boot) {
         (StoreHandle::Direct(_), Some(boot)) => (boot, crate::wake::Wake::new()),
         (StoreHandle::Threaded(w), None) => {
@@ -1051,12 +1056,6 @@ pub(super) fn run_inner(
                 });
                 let before = runtime.progress;
                 let mut moved = false;
-                if inline {
-                    // Consumed before the pass: a signal raised from here on
-                    // keeps the owner from sleeping (`inline_wait`).
-                    let _ = runtime.wake.take();
-                    moved |= crate::net::inline_drive(crate::net::INLINE_BUDGET);
-                }
                 for _ in 0..32 {
                     if !runtime.admits_handshake() {
                         break;
@@ -1081,7 +1080,10 @@ pub(super) fn run_inner(
                 }
                 runtime.turn()?;
                 if inline {
-                    // What this pass queued leaves in the same wake-up.
+                    // One bounded transport pass per coordinator pass: what
+                    // this pass queued leaves in the same wake-up, and the
+                    // next coordinator pass (timers included) runs between
+                    // two transport passes.
                     moved |= crate::net::inline_drive(crate::net::INLINE_BUDGET);
                 }
                 let idle = runtime.progress == before && !moved;

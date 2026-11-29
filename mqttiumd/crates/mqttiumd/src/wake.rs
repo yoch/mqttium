@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default)]
 pub struct Wake(Arc<Inner>);
 
+thread_local! {
+    /// This thread owns the single-owner loop (`net::reactor::install_inline`).
+    static OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as the owner of the single-owner loop: a signal
+/// it raises itself sets `pending` and takes no lock, notifies nobody and
+/// writes no eventfd, since it is not waiting.
+pub(crate) fn mark_owner() {
+    OWNER.with(|owner| owner.set(true));
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     pending: AtomicBool,
@@ -51,6 +63,10 @@ impl Wake {
     #[inline]
     pub fn wake(&self) {
         if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
+            // Single-owner mode: the owner signalling itself is awake.
+            if self.0.alert.0.get().is_some() && OWNER.with(std::cell::Cell::get) {
+                return;
+            }
             // The waiter checks `pending` under this lock and releases it
             // only by waiting, so the notification cannot fall between its
             // check and its wait.
