@@ -1277,6 +1277,12 @@ pub fn decode_frame(
     }
     frame_admitted(first, frame.len(), bounds)?;
     let valid = valid_publish(version, first, frame, bounds, topic_cache)?;
+    // Checked before the frame is taken, so that no refusal empties it
+    // (`valid_publish` refuses this already; this keeps the promise if it
+    // ever stops to).
+    if frame.len() - valid.payload_start > bounds.max_payload {
+        return Err(oversized("PayloadTooLarge"));
+    }
     let payload = if valid.shares_frame(frame.len()) {
         SharedBytes::tail_of(
             std::mem::take(frame),
