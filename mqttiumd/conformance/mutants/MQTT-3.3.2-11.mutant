@@ -1,0 +1,24 @@
+diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+index 8fc3f11b..aa92fedd 100644
+--- a/mqttiumd/crates/mqttiumd/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+@@ -1811,8 +1811,10 @@ fn encode_publication_segments(
+         p.check()
+             .map_err(|_| protocol("InvalidOutgoingProperties"))?;
+     }
++    // MUTANT MQTT-3.3.2-11: Topic Alias 2 on every PUBLISH, above a maximum of 1 (the topic name stays).
+     let prop_bytes = (if remaining.is_some() { 5usize } else { 0usize })
+-        .checked_add(props.map_or(0, PublishProperties::wire_len))
++        .checked_add(3)
++        .and_then(|n| n.checked_add(props.map_or(0, PublishProperties::wire_len)))
+         .ok_or_else(|| oversized("PacketTooLarge"))?;
+     let prop_section = if version == Version::V5 {
+         varint_len(prop_bytes)
+@@ -1850,6 +1852,7 @@ fn encode_publication_segments(
+     }
+     let expiry_value_offset = if version == Version::V5 {
+         push_varint_frame(&mut header, prop_bytes);
++        header.extend_from_slice(&[0x23, 0, 2]);
+         let offset = if let Some(remaining) = remaining {
+             header.push(0x02);
+             let at = header.len();

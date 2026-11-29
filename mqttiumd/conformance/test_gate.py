@@ -1,0 +1,374 @@
+"""Selftests of the conformance gate: the loader, the checks, the runner's
+verdicts and the checker refuse what they claim to refuse. No broker, no
+build.
+
+    python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
+"""
+from __future__ import annotations
+
+import copy
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import check  # noqa: E402
+import run  # noqa: E402
+import wire_witness  # noqa: E402
+
+WITNESS = HERE / "witnesses" / "properties-outgoing-information-and-aliases-v5.toml"
+
+GOOD = """
+scenario = "properties/gate-selftest-v5"
+doc = "A selftest witness."
+
+[[step]]
+do = "connect"
+conn = "s"
+client_id = "c"
+properties = { topic_alias_maximum = 1 }
+stimulus = "connect-s"
+mark = "connack-s"
+
+[[step]]
+do = "subscribe"
+conn = "s"
+packet_id = 1
+filters = [["t", 1]]
+
+[[step]]
+do = "connect"
+conn = "p"
+client_id = "p"
+
+[[step]]
+do = "publish"
+conn = "p"
+topic = "t"
+payload = "a"
+qos = 0
+stimulus = "sent-a"
+
+[[step]]
+do = "drain"
+conn = "s"
+count = 1
+mark = "got-s"
+
+[[assertion]]
+name = "within"
+statement = "MQTT-3.3.2-11"
+requires = "One line."
+check = "outbound-aliases"
+rule = "within-maximum"
+sent = ["sent-a"]
+subscribers = [["connect-s", "got-s"]]
+"""
+
+
+def write(directory: Path, text: str) -> Path:
+    path = directory / "w.toml"
+    path.write_text(text)
+    return path
+
+
+class Loader(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def refused(self, text: str, message: str):
+        with self.assertRaises(wire_witness.WitnessError) as caught:
+            wire_witness.load(write(self.dir, text))
+        self.assertIn(message, str(caught.exception))
+
+    def test_the_repository_witness_and_a_minimal_one_load(self):
+        witness = wire_witness.load(WITNESS)
+        self.assertEqual(witness.version, "5.0")
+        self.assertEqual(sorted(witness.assertions), ["alias-never-zero", "alias-within-maximum",
+                                                      "no-alias-without-maximum", "no-response-information"])
+        wire_witness.load(write(self.dir, GOOD))
+
+    def test_refusals(self):
+        cases = [
+            (GOOD.replace('doc = "A selftest witness."', 'doc = "x"\nextra = 1'), "unknown field(s) ['extra']"),
+            (GOOD.replace('do = "drain"', 'do = "sleep"'), "unknown action 'sleep'"),
+            (GOOD.replace("count = 1\n", "count = 1\ntimeout = 3\n"), "unknown field(s) ['timeout'] for drain"),
+            (GOOD.replace('mark = "got-s"', 'mark = "connack-s"'), "mark 'connack-s' is used twice"),
+            (GOOD.replace("topic_alias_maximum = 1", "topic_alias_max = 1"), "unknown property 'topic_alias_max'"),
+            (GOOD.replace("properties-v5", "x").replace("gate-selftest-v5", "gate-selftest-v4"),
+             "properties exist at protocol level 5 only"),
+            (GOOD.replace('scenario = "properties/', 'scenario = "conformance/'), "unknown area"),
+            (GOOD.replace('rule = "within-maximum"', 'rule = "below"'), "rule is one of"),
+            (GOOD.replace('check = "outbound-aliases"', 'check = "anything"'), "unknown check 'anything'"),
+            (GOOD.replace('sent = ["sent-a"]', 'sent = ["sent-b"]'), "reads marks no step sets: ['sent-b']"),
+            (GOOD.replace('filters = [["t", 1]]', 'filters = [["t", 300]]'), "options byte"),
+            (GOOD.replace('conn = "p"\ntopic', 'conn = "q"\ntopic'), "q is used before its connect step"),
+            ("scenario = [", "not readable TOML"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                self.refused(text, message)
+
+    def test_an_unknown_statement_is_refused(self):
+        with self.assertRaises(wire_witness.WitnessError):
+            wire_witness.load(write(self.dir, GOOD), {"5.0": ["MQTT-1.0.0-1"]})
+
+
+def transcript(alias_packets, maximum=1, sent=(("t", "a"),), connack=None, end="ok"):
+    props = {} if maximum is None else {"topic_alias_maximum": maximum}
+    records = [
+        {"conn": "s", "op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": props},
+         "mark": "connect-s"},
+        {"conn": "s", "op": "recv", "got": [connack or {"type": "CONNACK", "reason": 0}], "end": "ok",
+         "mark": "connack-s"},
+    ]
+    for index, (topic, payload) in enumerate(sent):
+        records.append({"conn": "p", "op": "send", "packet": {"type": "PUBLISH", "topic": topic,
+                                                             "payload": payload}, "mark": f"sent-{index}"})
+    records.append({"conn": "s", "op": "drain", "got": alias_packets, "end": end, "mark": "got-s"})
+    return records
+
+
+def publish(topic, payload, alias=None):
+    packet = {"type": "PUBLISH", "topic": topic, "payload": payload, "qos": 0}
+    if alias is not None:
+        packet["properties"] = {"topic_alias": alias}
+    return packet
+
+
+class Checks(unittest.TestCase):
+    def witness(self, rule):
+        text = GOOD.replace('rule = "within-maximum"', f'rule = "{rule}"').replace('"sent-a"', '"sent-0"')
+        return wire_witness.load(write(Path(tempfile.mkdtemp()), text))
+
+    def verdict(self, rule, packets, **kw):
+        witness = self.witness(rule)
+        return wire_witness.evaluate(witness, witness.assertions["within"], transcript(packets, **kw))
+
+    def test_aliases(self):
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "a")]).reason, "ok")
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "a", 1)]).reason, "ok")
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "a", 2)]).reason, "rule:within-maximum")
+        self.assertEqual(self.verdict("nonzero", [publish("t", "a", 0)]).reason, "rule:nonzero")
+        self.assertEqual(self.verdict("none", [publish("t", "a", 1)], maximum=None).reason, "rule:none")
+        self.assertEqual(self.verdict("none", [publish("t", "a")], maximum=0).reason, "ok")
+        # An alias without a topic that nothing bound, or a wrong payload.
+        self.assertEqual(self.verdict("within-maximum", [publish("", "a", 1)]).reason, "consistency")
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "b")]).reason, "consistency")
+
+    def test_a_guard_not_reached_grades_nothing(self):
+        for packets, kw in (([], {}), ([publish("t", "a")], {"end": "idle"}),
+                            ([{"type": "UNDECODABLE"}], {})):
+            verdict = self.verdict("within-maximum", packets, **kw)
+            self.assertFalse(verdict.guard)
+            self.assertIsNone(verdict.passed)
+
+    def test_connack_omits(self):
+        witness = wire_witness.load(WITNESS)
+        assertion = witness.assertions["no-response-information"]
+        base = []
+        for name in ("absent", "zero", "one", "two"):
+            base += [{"op": "send", "packet": {"type": "CONNECT", "level": 5}, "mark": f"connect-{name}"},
+                     {"op": "recv", "got": [{"type": "CONNACK", "reason": 0}], "end": "ok",
+                      "mark": f"connack-{name}"}]
+        self.assertEqual(wire_witness.evaluate(witness, assertion, base).reason, "ok")
+        bad = copy.deepcopy(base)
+        bad[3]["got"][0]["properties"] = {"response_information": "r"}
+        self.assertEqual(wire_witness.evaluate(witness, assertion, bad).reason, "property-present")
+        refused = copy.deepcopy(base)
+        refused[1]["got"][0]["reason"] = 0x87
+        self.assertFalse(wire_witness.evaluate(witness, assertion, refused).guard)
+
+
+NATIVE = "owner::tests::a_test"
+
+
+def output(status, panic=""):
+    text = f"running 1 test\ntest {NATIVE} ... {status}\n"
+    if panic:
+        text += f"thread 'x' panicked at src/owner/tests.rs:1:1:\n{panic}\n"
+    return text
+
+
+class Verdicts(unittest.TestCase):
+    def test_native(self):
+        v = run.native_verdict
+        self.assertEqual(v(output("ok"), 0, "a_test", "x")["result"], "passed")
+        self.assertEqual(v(output("FAILED", "conformance-assert: x (dup true)"), 101, "a_test", "x")["result"],
+                         "failed-at-assertion")
+        self.assertEqual(v(output("FAILED", "conformance-guard: first-refusal"), 101, "a_test", "x")["result"],
+                         "guard-not-reached")
+        self.assertEqual(v(output("FAILED", "index out of bounds"), 101, "a_test", "x")["result"],
+                         "unrelated-failure")
+        self.assertEqual(v(output("FAILED", "conformance-assert: y"), 101, "a_test", "x")["result"],
+                         "unrelated-failure")
+        self.assertEqual(v("", None, "a_test", "x", timed_out=True)["result"], "timeout")
+        self.assertEqual(v("", -9, "a_test", "x")["result"], "crash")
+        self.assertEqual(v("running 0 tests\n", 0, "a_test", "x")["result"], "not-exactly-one-test")
+        self.assertEqual(v(output("ignored"), 0, "a_test", "x")["result"], "skipped")
+
+    def test_wire(self):
+        ok = {"guard": True, "passed": True, "reason": "ok", "observed": ""}
+        killed = {"guard": True, "passed": False, "reason": "rule:none", "observed": ""}
+        other = {"guard": True, "passed": False, "reason": "consistency", "observed": ""}
+        unreached = {"guard": False, "passed": None, "reason": "drain idle", "observed": ""}
+        self.assertEqual(run.wire_verdict(ok, [], "rule:none")["result"], "passed")
+        self.assertEqual(run.wire_verdict(killed, [], "rule:none")["result"], "failed-at-assertion")
+        self.assertEqual(run.wire_verdict(other, [], "rule:none")["result"], "unrelated-failure")
+        self.assertEqual(run.wire_verdict(unreached, [], "rule:none")["result"], "guard-not-reached")
+        self.assertEqual(run.wire_verdict(killed, ["panic"], "rule:none")["result"], "crash")
+
+    def test_certified_is_recomputed_from_the_results(self):
+        good = {"baseline": {"build_ok": True, "result": "passed"},
+                "mutant": {"applied": True, "scope_errors": [], "build_ok": True, "result": "failed-at-assertion"},
+                "certified": True}
+        self.assertTrue(run.certified(good)[0])
+        for change, why in (
+            ({"mutant": {**good["mutant"], "result": "passed"}}, "survived"),
+            ({"mutant": {**good["mutant"], "result": "timeout"}}, "not killed"),
+            ({"mutant": {**good["mutant"], "result": "crash"}}, "not killed"),
+            ({"mutant": {**good["mutant"], "result": "unrelated-failure"}}, "not killed"),
+            ({"mutant": {**good["mutant"], "result": "guard-not-reached"}}, "not killed"),
+            ({"mutant": {**good["mutant"], "build_ok": False}}, "did not build"),
+            ({"baseline": {"build_ok": True, "result": "guard-not-reached"}}, "baseline did not pass"),
+            ({"mutant": {**good["mutant"], "scope_errors": ["x"]}}, "product-only"),
+        ):
+            receipt = {**good, **change}  # the recorded flag stays True: it is never read
+            ok, reason = run.certified(receipt)
+            self.assertFalse(ok)
+            self.assertIn(why, reason)
+
+    def test_a_mutant_touches_product_source_only(self):
+        patch = "--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-a\n+b\n"
+        self.assertEqual(run.check_mutant(patch.format("mqttiumd/crates/mqttiumd/src/codec.rs")), [])
+        for path in ("mqttiumd/crates/mqttiumd-core/src/owner/tests.rs", "mqttiumd/crates/mqttiumd/tests/x.rs",
+                     "mqttiumd/conformance/run.py", "mqttiumd/crates/mqttiumd/src/runtime_tests.rs"):
+            self.assertTrue(run.check_mutant(patch.format(path)), path)
+        self.assertTrue(run.check_mutant(""))
+
+
+class Checker(unittest.TestCase):
+    """check.py on a copy of the conformance directory in a scratch git tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        # The maintained tree as it stands (tracked and new files), in a
+        # scratch git repository of its own: digests are computed there.
+        cls.base = Path(tempfile.mkdtemp()) / "repo"
+        cls.base.mkdir()
+        real = HERE.parents[1]
+        files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard", "mqttiumd", "docs/spec"],
+                               cwd=real, check=True, capture_output=True).stdout
+        subprocess.run(f"tar cf - --null -T - | tar xf - -C {cls.base}", shell=True, cwd=real, input=files,
+                       check=True)
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
+            subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.base.parent, ignore_errors=True)
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "repo"
+        subprocess.run(["cp", "-a", str(self.base), str(self.root)], check=True)
+        self.claims = json.loads((self.root / check.CLAIMS).read_text())["claims"]
+
+    def tearDown(self):
+        shutil.rmtree(self.root.parent, ignore_errors=True)
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+
+    def errors(self, receipts=None):
+        _, errors = check.validate(self.root, receipts)
+        return errors
+
+    def receipt_dir(self, change=None):
+        directory = Path(tempfile.mkdtemp())
+        for claim in self.claims:
+            key = f"{claim['version']}:{claim['statement']}:{check.claim_witness(claim)}:{claim['assertion']}"
+            receipt = {"schema": run.SCHEMA, "claim": key, "digests": run.digests(claim, root=self.root),
+                       "baseline": {"build_ok": True, "result": "passed"},
+                       "mutant": {"applied": True, "scope_errors": [], "build_ok": True,
+                                  "result": "failed-at-assertion"}, "certified": True}
+            if change:
+                change(receipt)
+            (directory / (claim["statement"] + claim["assertion"] + ".json")).write_text(json.dumps(receipt))
+        return directory
+
+    def test_the_register_and_its_receipts_are_accepted(self):
+        self.assertEqual(self.errors(), [])
+        self.assertEqual(self.errors(self.receipt_dir()), [])
+
+    def test_a_receipt_that_does_not_certify_is_refused(self):
+        def survived(receipt):
+            receipt["mutant"]["result"] = "passed"
+        self.assertTrue(any("the mutant survived" in e for e in self.errors(self.receipt_dir(survived))))
+
+        def timeout(receipt):
+            receipt["mutant"]["result"] = "timeout"
+        self.assertTrue(any("not killed" in e for e in self.errors(self.receipt_dir(timeout))))
+
+    def test_a_stale_or_missing_receipt_is_refused(self):
+        directory = self.receipt_dir()
+        codec = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        codec.write_text("fn x() { changed() }\n")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "product changed")
+        self.assertTrue(any("stale (crates_tree" in e for e in self.errors(directory)))
+        empty = Path(tempfile.mkdtemp())
+        self.assertTrue(any("missing from" in e for e in self.errors(empty)))
+
+    def test_a_certified_row_needs_a_claim_per_citation(self):
+        register_path = self.root / check.REGISTER
+        register = json.loads(register_path.read_text())
+        rows = [e for e in register["versions"]["5.0"] if e.get("certification") == "certified"]
+        self.assertTrue(rows, "the register certifies nothing")
+        saved = rows[0]["evidence"]
+        rows[0]["evidence"] = [{key: item[key] for key in ("file", "test")} for item in saved if "file" in item]
+        rows[0]["evidence"] = rows[0]["evidence"] or [{"file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+                                                       "test": "a_refused_qos2_publish_identifier_can_start_a_new_admission"}]
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("cites at least one claim" in e for e in self.errors()))
+        rows[0]["evidence"] = saved
+        rows[0]["evidence"].append({"file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+                                    "test": "a_refused_qos2_publish_identifier_can_start_a_new_admission",
+                                    "assertion": "unknown"})
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("no claim in" in e for e in self.errors()))
+        rows[0]["evidence"].pop()
+        rows[0]["evidence_kind"] = "partial"
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("only a covered direct statement is certified" in e for e in self.errors()))
+
+    def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
+        register_path = self.root / check.REGISTER
+        register = json.loads(register_path.read_text())
+        row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
+        del row["certification"]
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("the row is not certified" in e for e in self.errors()))
+
+    def test_a_claim_whose_mutant_touches_a_test_is_refused(self):
+        claims_path = self.root / check.CLAIMS
+        data = json.loads(claims_path.read_text())
+        mutant = self.root / data["claims"][0]["mutant"]
+        mutant.write_text(mutant.read_text().replace("mqttiumd/crates/mqttiumd/src/codec.rs",
+                                                     "mqttiumd/crates/mqttiumd/tests/codec.rs"))
+        self.assertTrue(any("is not product source" in e for e in self.errors()))
+
+    def test_a_claim_for_an_assertion_the_witness_lacks_is_refused(self):
+        claims_path = self.root / check.CLAIMS
+        data = json.loads(claims_path.read_text())
+        data["claims"][0]["assertion"] = "no-such-assertion"
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("the witness has no assertion no-such-assertion" in e for e in self.errors()))
+
+
+if __name__ == "__main__":
+    unittest.main()

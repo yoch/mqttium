@@ -626,8 +626,8 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "note": "The broker never sends a Topic Alias. A delivered PUBLISH carries the Message Expiry Interval and the properties record 0053 forwards (Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Properties): the type that holds them has no Topic Alias, and an incoming one is refused before admission (Topic Alias Maximum 0). The cited tests compare whole packets without forwarded properties; `publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311` (`crates/mqttiumd/tests/publish_properties.rs`) reads the forwarded ones on a socket.",
-        "evidence_kind": "partial"
+        "evidence_kind": "partial",
+        "note": "The broker never sends a Topic Alias. A delivered PUBLISH carries the Message Expiry Interval and the properties record 0053 forwards (Payload Format Indicator, Content Type, Response Topic, Correlation Data, User Properties): the type that holds them has no Topic Alias, and an incoming one is refused before admission (Topic Alias Maximum 0). The cited tests compare whole packets without forwarded properties; `publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311` (`crates/mqttiumd/tests/publish_properties.rs`) reads the forwarded ones on a socket."
       },
       {
         "id": "MQTT-3.1.2-27",
@@ -635,6 +635,10 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "wire": "properties/outgoing-information-and-aliases-v5",
+            "assertion": "no-alias-without-maximum"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
@@ -644,7 +648,9 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "note": "The broker never sends a Topic Alias: `encode_publication` writes no property or the Message Expiry Interval only, and the encoder tests compare whole packets."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "The encoder tests stay as complementary evidence: the encoder writes no Topic Alias. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#no-alias-without-maximum` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias to the subscribers whose maximum is absent or 0. Its mutant (`conformance/mutants/MQTT-3.1.2-27.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.1.2-28",
@@ -653,11 +659,13 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
+            "wire": "properties/outgoing-information-and-aliases-v5",
+            "assertion": "no-response-information"
           }
         ],
-        "note": "The CONNACK is a fixed layout without Response Information. A CONNECT with Request Response Information 1 is accepted and gets none, which the statement allows (`information_the_broker_may_leave_unused_does_not_refuse_its_packet`)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "The former citation(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` were wrong (standalone encoders, no client CONNECT) and are removed. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#no-response-information` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no CONNACK carries Response Information. Its mutant (`conformance/mutants/MQTT-3.1.2-28.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.1.2-29",
@@ -1181,35 +1189,17 @@
         "id": "MQTT-3.2.2-19",
         "feature": "connack",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "session_refusal_never_invents_a_session_or_a_success_reason"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features`, `session_refusal_never_invents_a_session_or_a_success_reason` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole."
       },
       {
         "id": "MQTT-3.2.2-20",
         "feature": "connack",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "session_refusal_never_invents_a_session_or_a_success_reason"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features`, `session_refusal_never_invents_a_session_or_a_success_reason` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole."
       },
       {
         "id": "MQTT-3.2.2-21",
@@ -1567,6 +1557,10 @@
         "status": "covered",
         "evidence": [
           {
+            "wire": "properties/outgoing-information-and-aliases-v5",
+            "assertion": "alias-never-zero"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
@@ -1575,7 +1569,9 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "note": "The broker never sends a Topic Alias: `encode_publication` writes no property or the Message Expiry Interval only, and the encoder tests compare whole packets."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "The encoder tests stay as complementary evidence: the encoder writes no Topic Alias. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#alias-never-zero` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias 0 (no alias at all) to the subscribers with a positive maximum. Its mutant (`conformance/mutants/MQTT-3.3.2-8.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.3.2-9",
@@ -1600,15 +1596,13 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
+            "wire": "properties/outgoing-information-and-aliases-v5",
+            "assertion": "alias-within-maximum"
           }
         ],
-        "note": "The broker never sends a Topic Alias: `encode_publication` writes no property or the Message Expiry Interval only, and the encoder tests compare whole packets."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "The former citation(s) `qos0_has_no_mqtt_identifier_ack_or_duplicate_flag`, `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` were wrong (standalone encoders, no client CONNECT) and are removed. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#alias-within-maximum` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias at all (omission is valid), so none above the maxima 1 and 2. Its mutant (`conformance/mutants/MQTT-3.3.2-11.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.3.2-12",
@@ -1891,27 +1885,17 @@
         "id": "MQTT-3.4.2-2",
         "feature": "qos1",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `puback_encodes_only_reasons_valid_for_its_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole."
       },
       {
         "id": "MQTT-3.4.2-3",
         "feature": "qos1",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `puback_encodes_only_reasons_valid_for_its_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole."
       },
       {
         "id": "MQTT-3.5.2-1",
@@ -1934,27 +1918,17 @@
         "id": "MQTT-3.5.2-2",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole."
       },
       {
         "id": "MQTT-3.5.2-3",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole."
       },
       {
         "id": "MQTT-3.6.1-1",
@@ -2275,27 +2249,17 @@
         "id": "MQTT-3.9.2-1",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole."
       },
       {
         "id": "MQTT-3.9.2-2",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole."
       },
       {
         "id": "MQTT-3.9.3-1",
@@ -2400,14 +2364,9 @@
         "id": "MQTT-3.10.4-3",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-            "test": "product_pubsub_filter_replacement_and_removal_preserve_preexisting_work"
-          }
-        ],
-        "note": "Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent."
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -2612,35 +2571,17 @@
         "id": "MQTT-3.14.2-3",
         "feature": "disconnect",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "session_refusal_never_invents_a_session_or_a_success_reason"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "a_refusal_never_sends_a_reason_from_the_wrong_packet_role"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `session_refusal_never_invents_a_session_or_a_success_reason`, `a_refusal_never_sends_a_reason_from_the_wrong_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole."
       },
       {
         "id": "MQTT-3.14.2-4",
         "feature": "disconnect",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "session_refusal_never_invents_a_session_or_a_success_reason"
-          },
-          {
-            "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
-            "test": "a_refusal_never_sends_a_reason_from_the_wrong_packet_role"
-          }
-        ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `session_refusal_never_invents_a_session_or_a_success_reason`, `a_refusal_never_sends_a_reason_from_the_wrong_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole."
       },
       {
         "id": "MQTT-3.14.4-1",
@@ -3003,6 +2944,11 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+            "test": "a_refused_qos2_publish_identifier_can_start_a_new_admission",
+            "assertion": "second-use-admitted"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "rule_inbound_qos2_admission_pending_rejected_refuse"
           },
           {
@@ -3010,7 +2956,9 @@
             "test": "a_negative_pubrec_and_puback_reclaim_their_exact_receive_credit"
           }
         ],
-        "note": "After a refusing PUBREC the identifier is free and its receive credit returned."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
       },
       {
         "id": "MQTT-4.3.3-10",
@@ -4977,14 +4925,9 @@
         "id": "MQTT-3.10.4-3",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
-            "test": "product_pubsub_filter_replacement_and_removal_preserve_preexisting_work"
-          }
-        ],
-        "note": "Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent."
+        "status": "open",
+        "evidence": [],
+        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent."
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -5319,12 +5262,12 @@
             "test": "held_acknowledgements_leave_one_after_the_other_with_the_receipts"
           }
         ],
-        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBACK that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the SQLite store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build). The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it.",
         "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_held_release",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:must_wait"
-        ]
+        ],
+        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBACK that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the SQLite store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build). The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it."
       },
       {
         "id": "MQTT-4.6.0-3",
@@ -5349,12 +5292,12 @@
             "test": "a_pubrec_waits_for_that_of_an_earlier_publication_whose_result_is_late"
           }
         ],
-        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBREC that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the SQLite store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build); on the bench, scenario ORDER-A through the real core on both stores. The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it.",
         "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_held_release",
           "mqttiumd/crates/mqttiumd-core/src/owner.rs:must_wait"
-        ]
+        ],
+        "note": "Written for the Client; MQTT-4.6.0-6 extends 'the rules listed above' to a Server. Record 0050 keeps the order whatever the reading: the core holds a PUBREC that would overtake the answer of an earlier publication of the same connection and releases it in its turn. Asserted in the core with the results of two admissions applied in reverse order, and with a chain of three released by the receipts; on real sockets, with the committed result of the first admission kept unknown by a test barrier and then resolved by the SQLite store, no acknowledgement leaves before that of the first publication, in both protocol versions (instrumented build); on the bench, scenario ORDER-A through the real core on both stores. The independent audit of 8e4303d, 21 November 2026, had observed 8 then 7 for publications received as 7 then 8. Partial: the order is that of one connection; across a takeover by another connection each has its own, and the oracle has no assertion on it."
       },
       {
         "id": "MQTT-4.6.0-4",

@@ -1,0 +1,201 @@
+# Wire witness, design 10 of the conformance fix plan: Response Information
+# and Topic Alias against the subscriber's own CONNECT.
+#
+# Four fresh MQTT 5 subscribers send Request Response Information = 0 and a
+# Topic Alias Maximum that is absent, 0, 1 and 2. A separate publisher sends
+# QoS 0 and QoS 1 messages on a repeated and changing sequence of topics.
+# Every outgoing PUBLISH is decoded on the subscriber and resolved through an
+# alias map the checker keeps itself, from the recorded stimulus only.
+# Loaded by conformance/wire_witness.py (its docstring is the format).
+
+scenario = "properties/outgoing-information-and-aliases-v5"
+doc = """Four subscribers announce Request Response Information 0 and a Topic Alias
+Maximum absent, 0, 1 and 2; a publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0
+and 1. No CONNACK carries Response Information; no PUBLISH carries alias 0, an alias
+to a subscriber that allowed none, or one above its maximum; every effective topic
+and payload is the one sent."""
+
+[[step]]
+do = "connect"
+conn = "s-absent"
+client_id = "w10-absent"
+properties = { request_response_information = 0 }
+stimulus = "connect-absent"
+mark = "connack-absent"
+
+[[step]]
+do = "connect"
+conn = "s-zero"
+client_id = "w10-zero"
+properties = { request_response_information = 0, topic_alias_maximum = 0 }
+stimulus = "connect-zero"
+mark = "connack-zero"
+
+[[step]]
+do = "connect"
+conn = "s-one"
+client_id = "w10-one"
+properties = { request_response_information = 0, topic_alias_maximum = 1 }
+stimulus = "connect-one"
+mark = "connack-one"
+
+[[step]]
+do = "connect"
+conn = "s-two"
+client_id = "w10-two"
+properties = { request_response_information = 0, topic_alias_maximum = 2 }
+stimulus = "connect-two"
+mark = "connack-two"
+
+[[step]]
+do = "subscribe"
+conn = "s-absent"
+packet_id = 1
+filters = [["a/+", 1]]
+mark = "suback-absent"
+
+[[step]]
+do = "subscribe"
+conn = "s-zero"
+packet_id = 1
+filters = [["a/+", 1]]
+mark = "suback-zero"
+
+[[step]]
+do = "subscribe"
+conn = "s-one"
+packet_id = 1
+filters = [["a/+", 1]]
+mark = "suback-one"
+
+[[step]]
+do = "subscribe"
+conn = "s-two"
+packet_id = 1
+filters = [["a/+", 1]]
+mark = "suback-two"
+
+[[step]]
+do = "connect"
+conn = "pub"
+client_id = "w10-pub"
+
+[[step]]
+do = "publish"
+conn = "pub"
+topic = "a/x"
+payload = "m0"
+qos = 0
+stimulus = "sent-0"
+
+[[step]]
+do = "publish"
+conn = "pub"
+topic = "a/y"
+payload = "m1"
+qos = 1
+packet_id = 11
+stimulus = "sent-1"
+
+[[step]]
+do = "publish"
+conn = "pub"
+topic = "a/x"
+payload = "m2"
+qos = 1
+packet_id = 12
+stimulus = "sent-2"
+
+[[step]]
+do = "publish"
+conn = "pub"
+topic = "a/z"
+payload = "m3"
+qos = 0
+stimulus = "sent-3"
+
+[[step]]
+do = "publish"
+conn = "pub"
+topic = "a/x"
+payload = "m4"
+qos = 0
+stimulus = "sent-4"
+
+[[step]]
+do = "publish"
+conn = "pub"
+topic = "a/y"
+payload = "m5"
+qos = 1
+packet_id = 13
+stimulus = "sent-5"
+
+[[step]]
+do = "drain"
+conn = "s-absent"
+count = 6
+mark = "deliveries-absent"
+
+[[step]]
+do = "drain"
+conn = "s-zero"
+count = 6
+mark = "deliveries-zero"
+
+[[step]]
+do = "drain"
+conn = "s-one"
+count = 6
+mark = "deliveries-one"
+
+[[step]]
+do = "drain"
+conn = "s-two"
+count = 6
+mark = "deliveries-two"
+
+# Each assertion is one claim, keyed (version, statement, witness, assertion).
+# Its guard must hold on the baseline and on the statement's mutant: the
+# stimulus was sent as declared and the packets it judges arrived, decoded
+# whole at level 5. Its check must pass on the baseline and fail on the mutant.
+
+[[assertion]]
+name = "no-response-information"
+statement = "MQTT-3.1.2-28"
+requires = "A successful CONNACK to a CONNECT with Request Response Information 0 carries no Response Information"
+check = "connack-omits"
+property = "response_information"
+connections = [
+  ["connect-absent", "connack-absent"],
+  ["connect-zero", "connack-zero"],
+  ["connect-one", "connack-one"],
+  ["connect-two", "connack-two"],
+]
+
+[[assertion]]
+name = "no-alias-without-maximum"
+statement = "MQTT-3.1.2-27"
+requires = "A PUBLISH to a client whose Topic Alias Maximum is absent or 0 carries no Topic Alias"
+check = "outbound-aliases"
+rule = "none"
+sent = ["sent-0", "sent-1", "sent-2", "sent-3", "sent-4", "sent-5"]
+subscribers = [["connect-absent", "deliveries-absent"], ["connect-zero", "deliveries-zero"]]
+
+[[assertion]]
+name = "alias-never-zero"
+statement = "MQTT-3.3.2-8"
+requires = "No PUBLISH carries a Topic Alias of 0"
+check = "outbound-aliases"
+rule = "nonzero"
+sent = ["sent-0", "sent-1", "sent-2", "sent-3", "sent-4", "sent-5"]
+subscribers = [["connect-one", "deliveries-one"], ["connect-two", "deliveries-two"]]
+
+[[assertion]]
+name = "alias-within-maximum"
+statement = "MQTT-3.3.2-11"
+requires = "No PUBLISH carries a Topic Alias greater than the client's Topic Alias Maximum"
+check = "outbound-aliases"
+rule = "within-maximum"
+sent = ["sent-0", "sent-1", "sent-2", "sent-3", "sent-4", "sent-5"]
+subscribers = [["connect-one", "deliveries-one"], ["connect-two", "deliveries-two"]]

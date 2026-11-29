@@ -16,6 +16,11 @@ there by its `id`.
 | `server-statements.json` | The register. Maintained by hand |
 | `check.py` | Checks the register and every citation in it; rewrites `SUMMARY.md` |
 | `SUMMARY.md` | Generated: counts (the `covered` rows also by the kind of their evidence), then the `open` and `profile-refused` rows by feature. These two lists are the conformance backlog of version 0.1 |
+| `claims.json` | The certification claims: each keyed (version, statement, witness, assertion), with its mutant. Maintained by hand |
+| `witnesses/*.toml` | Wire witnesses, a strict TOML subset compiled into the compatibility bench's steps by `wire_witness.py` (its docstring is the format) |
+| `mutants/*.mutant` | One statement-scoped, product-only patch per claim |
+| `run.py` | Plays a claim's witness on the product built from HEAD and on its mutant, in detached worktrees, and writes a receipt |
+| `test_gate.py` | Selftests of the loader, the checks, the runner's verdicts and the checker's certification rules |
 
 ## What it is not
 
@@ -72,6 +77,7 @@ the source index.
 | `status` | One of the five values below |
 | `evidence` | For `covered` only: a list of `{"file", "test"}`, a repository-relative path and the exact name of a test function in it. Empty for every other status |
 | `evidence_kind` | Optional, for `covered` only: `direct` or `partial`, the result of comparing the cited tests with the statement (see below). Absent when the row has not been reviewed that way |
+| `certification` | Optional, `"certified"` on a `covered` `direct` row whose claims were witnessed end to end (see *Certification*). A `direct` row without it is pending certification |
 | `code` | A list of `"path:symbol"`: a repository-relative file and a function or constant in it. Required for `implemented-untested` and `profile-refused`, optional elsewhere. The symbol may be omitted |
 | `note` | What the test asserts, what it leaves out, or what a client observes |
 
@@ -125,9 +131,55 @@ the cited tests change and the row was not read again.
   (ADR 0044). They may be named in a note and are refused as evidence.
 - A compatibility scenario under `mqttiumd/tests/compat/` is not a test
   function: what it observes on a socket, and the expectations it carries,
-  may be named in a note and are not cited as evidence.
+  may be named in a note and are not cited as evidence. A wire witness of
+  `witnesses/` is cited only as a certified claim (see *Certification*).
 - Cite only a test that was read, and that would fail without the
   behaviour. A test whose name sounds right is not evidence.
+
+## Certification
+
+`direct` records a reading; it is not evidence that the cited test would
+fail without the behaviour. A row is **certified** only when, for at least
+one of its citations, a claim of `claims.json` keyed (version, statement,
+witness, assertion) was witnessed end to end by `run.py --verify-mutants`:
+
+1. HEAD, unmodified, built in a detached worktree: the witness reaches its
+   guard (the stimulus was sent as declared, and the packets or the
+   transition it judges were reached and decoded) and passes its assertion;
+2. the claim's own mutant, applied with `git apply` in another detached
+   worktree of HEAD (never in the working tree; product source only, never a
+   test, a witness or the gate), builds cleanly, reaches the same guard and
+   fails at that assertion: for a wire witness its check fails for the
+   reason of that assertion (not a timeout, a crash, a guard not reached or
+   another field); for a native witness exactly one test runs and panics
+   with `conformance-assert: <assertion>`.
+
+The witness and the judge always come from HEAD. A certified row cites its
+claims as `{"wire": "<scenario>", "assertion": "..."}` or `{"file": ...,
+"test": ..., "assertion": "..."}`; other citations may stay beside them as
+complementary evidence and certify nothing. The pinned Mosquitto may be
+played beside a wire witness (`--reference`); agreement with it, a
+normalized transcript and an entry of `expectations-open.json` never certify
+a row.
+
+```bash
+python3 mqttiumd/conformance/run.py --only 5.0:MQTT-3.1.2-28 --verify-mutants \
+    --reference /tmp/mosquitto-reference --out /tmp/certify
+python3 mqttiumd/conformance/check.py --check --receipts /tmp/certify
+python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
+```
+
+A receipt (`<out>/receipts/*.json`, beside the raw transcripts, test output
+and build logs) records HEAD, the git trees of `mqttiumd/crates` and
+`Cargo.lock`, the sha256 of the witness, the mutant, the claim, `run.py`
+and the helpers it imports, the build commands and `rustc -Vv`, and every
+result. `check.py --receipts DIR` recomputes the certification from those
+results (a hand-edited success flag is never read) and refuses a receipt
+that is missing, not certified, or stale against the current tree. Without
+`--receipts`, `check.py --check` verifies the claims statically: each
+certified citation has a claim, each claim's witness defines that assertion
+for that statement, and each mutant is product-only. Receipts are artifacts
+of a run, not committed; a product change makes them stale.
 
 ## Updating it
 
@@ -182,3 +234,8 @@ the summary counts the covered rows by kind.
 - every `implemented-untested` and `profile-refused` entry cites code, and
   every cited file exists and contains the cited symbol;
 - `SUMMARY.md` is what the register generates.
+- a `certification` sits on a `covered` `direct` row that cites at least one
+  claim, every citation with an assertion matches a claim of `claims.json`,
+  each claim's witness defines that assertion for its statement and protocol
+  version, and each mutant touches product source only; with `--receipts`,
+  every such claim has a current receipt that certifies it.
