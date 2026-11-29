@@ -1024,6 +1024,12 @@ pub(super) fn run_inner(
                         }
                         Ok(Err(())) => return Err(Failure::plain("accept_failed")),
                         Err(TryRecvError::Empty) => break,
+                        // The acceptor closes its lane when it reads the
+                        // stop, possibly after this loop read it clear: a
+                        // closed lane under a stop is the stop itself.
+                        Err(TryRecvError::Disconnected) if cancel.load(Ordering::Relaxed) => {
+                            return Ok(());
+                        }
                         Err(TryRecvError::Disconnected) => {
                             return Err(Failure::plain("accept_failed"));
                         }
