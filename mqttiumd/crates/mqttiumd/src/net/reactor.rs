@@ -1575,6 +1575,56 @@ mod tests {
         );
     }
 
+    /// Review SO6: once a single-owner pass has spent its budget, no
+    /// transport turn runs before the next poll. A drive whose slow turns
+    /// spent it says so, and a later drive of the same pass (after a
+    /// coordinator step) runs nothing.
+    #[test]
+    fn a_spent_single_owner_pass_runs_no_further_transport_turn() {
+        let shared = install_test_owner();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut peers = Vec::new();
+        for id in [1u8, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            peers.push(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let link = Arc::new(Link {
+                shared: shared.clone(),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            });
+            shared.send(Message::Register(
+                link,
+                Box::new(Spinner {
+                    stream,
+                    id,
+                    order: order.clone(),
+                    stop: stop.clone(),
+                }),
+            ));
+        }
+        let start = inline_pass_start(Instant::now());
+        let first = inline_drive(&start);
+        let turns = order.lock().unwrap().len();
+        assert!(first.ran && turns >= 1);
+        assert!(first.spent, "the drive that spent the pass budget did not say so");
+        // The coordinator's step, then the drive that flushes its writes.
+        let second = inline_drive(&start);
+        assert_eq!(
+            order.lock().unwrap().len(),
+            turns,
+            "a transport turn ran after the pass budget was spent"
+        );
+        assert!(second.spent);
+        stop.store(true, Ordering::SeqCst);
+        OWNED.with(|owned| owned.borrow_mut().take());
+    }
+
     /// Audit B9: a pool whose second worker cannot start leaves no worker
     /// running: the first is stopped and joined before the error returns.
     #[test]
