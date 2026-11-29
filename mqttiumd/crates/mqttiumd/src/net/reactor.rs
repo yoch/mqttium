@@ -856,8 +856,11 @@ pub(super) fn count_reads_for_test() {
     COUNT_READS.with(|count| count.set(true));
 }
 
-/// Counts the socket bytes this thread read (single-owner mode: a
-/// transport step that read nothing only wrote).
+/// Counts the inputs this thread published to the core, a terminal fact
+/// included (single-owner mode: a transport step that published none only
+/// wrote). Counted where an input is published, not where bytes are read:
+/// a held packet or a leftover is published without a `recv`, and a read
+/// of part of a packet publishes nothing (SO4).
 #[inline]
 pub(crate) fn note_read(count: usize) {
     #[cfg(test)]
@@ -869,7 +872,7 @@ pub(crate) fn note_read(count: usize) {
     }
 }
 
-/// The bytes this thread read so far.
+/// The inputs this thread published so far.
 pub(crate) fn read_bytes() -> u64 {
     READ.with(std::cell::Cell::get)
 }

@@ -1357,6 +1357,7 @@ impl ConnCore {
                 for item in batch.drain(cursor..cursor + take) {
                     state.incoming.push_back(item);
                 }
+                reactor::note_read(take);
                 self.in_pending.store(true, Ordering::Release);
                 drop(state);
                 #[cfg(test)]
@@ -1397,6 +1398,7 @@ impl ConnCore {
             let pushed = take != 0;
             if pushed {
                 self.in_pending.store(true, Ordering::Release);
+                reactor::note_read(take);
             }
             drop(state);
             if pushed {
@@ -2957,7 +2959,6 @@ fn read_some(
             }
             Ok(count) => {
                 reactor::note_bytes(count);
-                reactor::note_read(count);
                 return Ok((count, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
