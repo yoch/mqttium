@@ -178,7 +178,7 @@ def figures(row: dict) -> dict:
         submit_latency = row.get("deliv_fast_submit_ms")
         refused = row["acked_refused_fast"]
         loss = row["loss_fast_pct"]
-        deliveries = row["delivered_fast"] + row["delivered_large"]
+        reconciled_deliveries = row["delivered_fast"] + row["delivered_large"]
         submitted_late = row.get("submitted_late_fast", 0)
         dropped_by_window = row.get("dropped_by_window_fast", 0) + row.get(
             "dropped_by_window_large", 0
@@ -188,10 +188,21 @@ def figures(row: dict) -> dict:
         latency = row["deliv_ms"]
         submit_latency = row.get("deliv_submit_ms")
         refused = row["acked_refused"]
-        loss = 100.0 * (1.0 - row["delivered_after_drain"] / max(1, row["submitted"]))
-        deliveries = row["delivered_after_drain"]
+        if "shortfall_pct" in row:
+            loss = row["shortfall_pct"]
+        else:
+            loss = 100.0 * (1.0 - row["delivered_after_drain"] / max(1, row["submitted"]))
+        reconciled_deliveries = row["delivered_after_drain"]
         submitted_late = row.get("submitted_late", 0)
         dropped_by_window = row.get("dropped_by_window", 0)
+
+    # Match broker_cpu_s (bracketed over [MEAS_START, MEAS_END] before drain) with
+    # deliveries completed in the exact same interval when synced; fall back to
+    # post-drain reconciled deliveries for legacy v1 rows.
+    if row.get("broker_cpu_synced") and row.get("window_deliveries", 0) > 0:
+        cpu_deliveries = row["window_deliveries"]
+    else:
+        cpu_deliveries = reconciled_deliveries
 
     out = {
         "deliv_per_s": round(delivered_per_s),
@@ -209,7 +220,7 @@ def figures(row: dict) -> dict:
         out["dropped_by_window"] = dropped_by_window
     out["refused"] = refused
     out["loss_pct"] = round(loss, 2)
-    out["broker_cpu_us_per_delivery"] = round(1e6 * row["broker_cpu_s"] / max(1, deliveries), 2)
+    out["broker_cpu_us_per_delivery"] = round(1e6 * row["broker_cpu_s"] / max(1, cpu_deliveries), 2)
     out["generator_cpu_s"] = round(row["generator_cpu_s"], 2)
     if "generator_cpu_util" in row:
         out["gen_cpu_util"] = round(row["generator_cpu_util"], 3)

@@ -239,8 +239,11 @@ struct bench_stats {
     uint64_t ack_missing;
     uint64_t received;
     uint64_t in_window;
+    uint64_t window_deliveries; /* all deliveries with recv_ns in [meas_start, end] */
     uint64_t duplicates;
     uint64_t ack_no_deliv;
+    double shortfall_pct;       /* vs scheduled */
+    double submit_loss_pct;     /* vs submitted */
 
     double deliv_ms[4];        /* CO-free: recv_ns - scheduled_ns */
     double deliv_submit_ms[4]; /* Legacy:  recv_ns - submitted_ns */
@@ -785,7 +788,7 @@ static uint64_t next_idle_ping_deadline(const struct bench *b) {
     return b->conns[2 * b->pairs + b->idle_ping_cursor].next_ping_ns;
 }
 
-static void compute_stats(const struct bench *b, uint64_t end_ns,
+static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_t end_ns,
                           double gen_cpu_win_s, double gen_cpu_steady_s,
                           double gen_cpu_util, struct bench_stats *st) {
     memset(st, 0, sizeof(*st));
@@ -799,7 +802,12 @@ static void compute_stats(const struct bench *b, uint64_t end_ns,
         const struct msg_rec *r = &b->recs[i];
         if (r->submitted_ns) st->warmup_submitted++;
         else st->warmup_dropped_by_window++;
-        if (r->recv_ns) st->warmup_delivered++;
+        if (r->recv_ns) {
+            st->warmup_delivered++;
+            if (r->recv_ns >= meas_start_ns && r->recv_ns <= end_ns) {
+                st->window_deliveries++;
+            }
+        }
     }
 
     size_t cap = (size_t)(b->meas_count ? b->meas_count : 1);
@@ -845,13 +853,23 @@ static void compute_stats(const struct bench *b, uint64_t end_ns,
 
         if (r->recv_ns) {
             st->received++;
-            if (r->recv_ns <= end_ns) st->in_window++;
+            if (r->recv_ns <= end_ns) {
+                st->in_window++;
+                if (r->recv_ns >= meas_start_ns) st->window_deliveries++;
+            }
             if (r->submitted_ns) {
                 if (r->recv_ns >= r->scheduled_ns) deliv_co[deliv_co_n++] = r->recv_ns - r->scheduled_ns;
                 if (r->recv_ns >= r->submitted_ns) deliv_sub[deliv_sub_n++] = r->recv_ns - r->submitted_ns;
             }
             if (r->copies > 1) st->duplicates += r->copies - 1;
         }
+    }
+
+    if (st->scheduled > 0 && st->received < st->scheduled) {
+        st->shortfall_pct = 100.0 * (double)(st->scheduled - st->received) / (double)st->scheduled;
+    }
+    if (st->submitted > 0 && st->received < st->submitted) {
+        st->submit_loss_pct = 100.0 * (double)(st->submitted - st->received) / (double)st->submitted;
     }
 
     qsort(deliv_co, deliv_co_n, sizeof(uint64_t), cmp_u64);
@@ -925,6 +943,7 @@ static void print_stats_json(const struct bench *b, const struct bench_stats *st
            "\"warmup_delivered\":%" PRIu64 ",\"warmup_dropped_by_window\":%" PRIu64 ","
            "\"acked_ok\":%" PRIu64 ",\"acked_refused\":%" PRIu64 ",\"ack_missing\":%" PRIu64 ","
            "\"received\":%" PRIu64 ",\"delivered_after_drain\":%" PRIu64 ",\"in_window\":%" PRIu64 ","
+           "\"window_deliveries\":%" PRIu64 ",\"shortfall_pct\":%.3f,\"submit_loss_pct\":%.3f,"
            "\"delivered_mps\":%.1f,\"wire_mps\":%.1f,\"duplicates\":%" PRIu64 ","
            "\"ack_no_deliv\":%" PRIu64 ",\"invalid\":%" PRIu64 ",\"stray_ack\":%" PRIu64 ","
            "\"disconnects\":%" PRIu64 ","
@@ -951,6 +970,7 @@ static void print_stats_json(const struct bench *b, const struct bench_stats *st
            st->warmup_delivered, st->warmup_dropped_by_window,
            st->acked_ok, st->acked_refused, st->ack_missing,
            st->received, st->received, st->in_window,
+           st->window_deliveries, st->shortfall_pct, st->submit_loss_pct,
            (double)st->received / dur_s, (double)st->in_window / dur_s, st->duplicates,
            st->ack_no_deliv, b->invalid, b->stray_ack,
            b->disconnects,
@@ -1115,7 +1135,7 @@ static int run_sim_echo_case(unsigned pairs, unsigned rate, unsigned warmup_ms,
         vnow = (next_ev > vnow) ? next_ev : vnow;
     }
 
-    compute_stats(b, end, fake_gen_util * ((double)duration_ms / 1000.0),
+    compute_stats(b, meas_start, end, fake_gen_util * ((double)duration_ms / 1000.0),
                   fake_gen_util * ((double)duration_ms / 1000.0), fake_gen_util, out_stats);
     free(in_flight);
     bench_free(b);
@@ -1165,6 +1185,12 @@ static int run_selftest(void) {
         CHECK(st.submitted + st.dropped_by_window + st.dropped_failed == st.scheduled,
               "healthy conservation");
         CHECK(st.warmup_scheduled == 200 && st.warmup_delivered == 200, "warmup tracked");
+        /* window_deliveries counts all deliveries arriving during [meas_start, end],
+         * matching the pre-drain [MEAS_START, MEAS_END] broker CPU interval. */
+        CHECK(st.window_deliveries >= 495 && st.window_deliveries <= 585,
+              "window_deliveries reflects in-window work");
+        CHECK(abs_d(st.shortfall_pct) < 1e-6 && abs_d(st.submit_loss_pct) < 1e-6,
+              "healthy zero shortfall and submit loss");
         CHECK(abs_d(st.deliv_ms[0] - 3.0) < 1e-3, "healthy CO-free p50 == 3ms");
         CHECK(abs_d(st.deliv_ms[3] - 3.0) < 1e-3, "warmup 80ms delay excluded from p99.9");
         CHECK(abs_d(st.deliv_submit_ms[3] - 3.0) < 1e-3, "healthy submit p99.9 == 3ms");
@@ -1181,6 +1207,8 @@ static int run_selftest(void) {
               "window-full conservation (no silent skips)");
         CHECK(st.submitted > 0 && st.submitted < 100, "window-full throttled submission");
         CHECK(st.dropped_by_window > 100, "window-full dropped_by_window counted");
+        CHECK(st.shortfall_pct > 50.0 && abs_d(st.submit_loss_pct) < 1e-6,
+              "shortfall_pct exposes skipped arrivals while submit_loss_pct is 0");
         CHECK(st.submitted_late > 0, "window-full submitted_late > 0");
         /* Submit-based latency hides the queue wait (stays ~20ms); CO-free captures full wait (>150ms) */
         CHECK(abs_d(st.deliv_submit_ms[2] - 20.0) < 1e-3, "submit p99 stays 20ms");
@@ -1263,7 +1291,7 @@ static int run_selftest(void) {
         CHECK(b->idle_pings_sent >= 250 && b->idle_pings_sent <= 260, "staggered idle pings sent");
         CHECK(b->idle_ping_timeouts >= 2, "missed PINGRESP on idle conn 0 detected");
         struct bench_stats st;
-        compute_stats(b, t0 + 2500ULL * NS_PER_MS, 0.01, 0.01, 0.01, &st);
+        compute_stats(b, t0, t0 + 2500ULL * NS_PER_MS, 0.01, 0.01, 0.01, &st);
         CHECK(st.flag_idle_ping_missed && !st.valid, "idle_ping_missed invalidates run");
         bench_free(b);
     }
@@ -1307,7 +1335,7 @@ static int run_selftest(void) {
         conn_close(b, &b->conns[1]);
         schedule_enqueue_due(b, &next_idx, end - 1, t0, end, &wf);
         struct bench_stats st;
-        compute_stats(b, end, 0.01, 0.01, 0.05, &st);
+        compute_stats(b, t0, end, 0.01, 0.01, 0.05, &st);
         CHECK(st.submitted == 0 && st.dropped_by_window == 0 && st.dropped_failed == 20,
               "all 20 slots accounted as dropped_failed");
         CHECK(st.submitted + st.dropped_by_window + st.dropped_failed == st.scheduled,
@@ -1529,6 +1557,7 @@ int main(int argc, char **argv) {
             meas_ended = true;
             meas_wall_end = now;
             gen_cpu_win_end = proc_cpu_ns();
+            sync_emit(b->sync_fd, "MEAS_END\n");
         }
 
         step_idle_pings(b, now, true);
@@ -1626,8 +1655,9 @@ int main(int argc, char **argv) {
     if (!meas_ended) {
         meas_wall_end = now_ns();
         gen_cpu_win_end = gen_cpu_drain_end;
+        sync_emit(b->sync_fd, "MEAS_END\n");
     }
-    sync_emit(b->sync_fd, "MEAS_END\n");
+    sync_emit(b->sync_fd, "DRAIN_END\n");
 
     double dur_s = (double)duration_ms / 1000.0;
     double wall_win_s = (meas_wall_end > meas_wall_start)
@@ -1638,7 +1668,7 @@ int main(int argc, char **argv) {
     double gen_cpu_util = (wall_win_s > 0.0) ? (gen_cpu_win_s / wall_win_s) : 0.0;
 
     struct bench_stats st;
-    compute_stats(b, end, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util, &st);
+    compute_stats(b, meas_wall_start, meas_wall_end, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util, &st);
     print_stats_json(b, &st, dur_s);
 
     for (unsigned i = 0; i < b->total_conns; i++) {

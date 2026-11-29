@@ -45,11 +45,13 @@ def run_driver_with_sync(
     dcmd: list[str],
     broker_pid: int,
     timeout_s: float = 45.0,
-) -> tuple[int, str, str, float, float, bool]:
-    """Run a C driver with --sync-fd so broker CPU strictly brackets [MEAS_START, MEAS_END].
+) -> tuple[int, str, str, float, float, float, bool]:
+    """Run a C driver with --sync-fd so broker CPU brackets [MEAS_START, MEAS_END] before drain.
 
-    Excludes connect/TLS handshakes, warm-up traffic, and disconnect teardown from broker_cpu_s.
-    Falls back to process-lifetime bracketing if the driver exits before emitting markers.
+    Returns (rc, stdout, stderr, broker_cpu_window_s, broker_cpu_with_drain_s,
+    gen_proc_cpu_s, synced). Excludes connect/TLS handshakes, warm-up traffic,
+    post-window drain, and disconnect teardown from broker_cpu_window_s, while
+    also recording broker_cpu_with_drain_s through DRAIN_END for reconciliation.
     """
     r_fd, w_fd = os.pipe()
     os.set_inheritable(w_fd, True)
@@ -57,6 +59,7 @@ def run_driver_with_sync(
     gen_before = children_cpu_seconds()
     broker_meas_before: float | None = None
     broker_meas_after: float | None = None
+    broker_drain_after: float | None = None
 
     proc_gen = subprocess.Popen(
         [*dcmd, "--sync-fd", str(w_fd)],
@@ -92,6 +95,8 @@ def run_driver_with_sync(
                     broker_meas_before = process_cpu_seconds(broker_pid)
                 elif tag == "MEAS_END":
                     broker_meas_after = process_cpu_seconds(broker_pid)
+                elif tag == "DRAIN_END":
+                    broker_drain_after = process_cpu_seconds(broker_pid)
     finally:
         os.close(r_fd)
 
@@ -99,12 +104,21 @@ def run_driver_with_sync(
     stdout, stderr = proc_gen.communicate(timeout=rem)
     gen_proc_cpu = children_cpu_seconds() - gen_before
     synced = broker_meas_before is not None and broker_meas_after is not None
-    if broker_meas_after is None:
-        broker_meas_after = process_cpu_seconds(broker_pid)
-    broker_cpu = broker_meas_after - (
-        broker_meas_before if broker_meas_before is not None else broker_fallback_before
+    broker_end_fallback = process_cpu_seconds(broker_pid)
+    start_cpu = broker_meas_before if broker_meas_before is not None else broker_fallback_before
+    win_end_cpu = broker_meas_after if broker_meas_after is not None else broker_end_fallback
+    drain_end_cpu = broker_drain_after if broker_drain_after is not None else broker_end_fallback
+    broker_cpu_window = win_end_cpu - start_cpu
+    broker_cpu_with_drain = drain_end_cpu - start_cpu
+    return (
+        proc_gen.returncode,
+        stdout,
+        stderr,
+        broker_cpu_window,
+        broker_cpu_with_drain,
+        gen_proc_cpu,
+        synced,
     )
-    return proc_gen.returncode, stdout, stderr, broker_cpu, gen_proc_cpu, synced
 
 
 def free_port() -> int:
@@ -304,19 +318,26 @@ def run_one(
                 if gen_cpus:
                     dcmd = ["taskset", "-c", gen_cpus, *dcmd]
                 timeout_s = max(45.0, (warmup_ms + duration_ms) / 1000.0 + 35.0)
-                rc, stdout, stderr, broker_cpu, gen_proc_cpu, synced = run_driver_with_sync(
-                    dcmd, proc.pid, timeout_s=timeout_s
-                )
+                (
+                    rc,
+                    stdout,
+                    stderr,
+                    broker_cpu,
+                    broker_cpu_with_drain,
+                    gen_proc_cpu,
+                    synced,
+                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s)
                 if rc != 0:
                     raise RuntimeError(f"driver failed ({rc}): {stderr}\n{log.read_text()}")
                 row = json.loads(stdout.strip())
                 row["broker"] = kind
-                # Steady-state broker CPU strictly between MEAS_START and MEAS_END
-                # (excludes connect/TLS handshakes, warm-up, and disconnect teardown).
+                # Steady-state broker CPU strictly between MEAS_START and MEAS_END (before drain),
+                # matching window_deliveries; broker_cpu_with_drain_s spans through DRAIN_END.
                 row["broker_cpu_s"] = broker_cpu
+                row["broker_cpu_with_drain_s"] = broker_cpu_with_drain
                 row["broker_cpu_synced"] = synced
                 row["generator_cpu_process_s"] = gen_proc_cpu
-                row["generator_cpu_s"] = row.get("generator_cpu_steady_s", gen_proc_cpu)
+                row["generator_cpu_s"] = row.get("generator_cpu_window_s", gen_proc_cpu)
                 row["work_dir_backing"] = backing_info(d)
                 row["db_present"] = db_path.exists()
                 row["db_bytes"] = db_path.stat().st_size if db_path.exists() else 0

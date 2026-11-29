@@ -306,8 +306,15 @@ struct bench {
     uint64_t delivered_fast;
     uint64_t delivered_large;
     uint64_t delivered_slow;
+    uint64_t window_deliveries_fast;
+    uint64_t window_deliveries_large;
+    uint64_t meas_window_start_ns;
+    uint64_t meas_window_end_ns;
+    bool meas_window_active;
     uint64_t expected_fast_deliveries;
+    uint64_t expected_submitted_fast_deliveries;
     uint64_t expected_large_deliveries;
+    uint64_t expected_submitted_large_deliveries;
     uint64_t disconnects_fast;
     uint64_t disconnects_slow;
     uint64_t invalid;
@@ -341,7 +348,8 @@ struct matrix_summary {
 
     double pub_mps;
     double deliv_fast_mps;
-    double loss_fast_pct;
+    double loss_fast_pct;        /* shortfall vs scheduled expected deliveries */
+    double submit_loss_fast_pct; /* loss vs submitted expected deliveries */
     double generator_cpu_window_s;
     double generator_cpu_steady_s;
     double generator_cpu_util;
@@ -704,6 +712,13 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t hdr, const ui
             uint8_t flags = body[pos + 16];
             bool is_large = (flags & 1) != 0;
             bool is_warmup = (flags & 2) != 0;
+            bool in_meas_win = b->meas_window_active &&
+                               now >= b->meas_window_start_ns &&
+                               (b->meas_window_end_ns == 0 || now <= b->meas_window_end_ns);
+            if (in_meas_win && c->role != ROLE_SUB_SLOW) {
+                if (is_large) b->window_deliveries_large++;
+                else b->window_deliveries_fast++;
+            }
             if (is_warmup) {
                 if (!is_large && c->role != ROLE_SUB_SLOW) b->warmup_delivered_fast++;
                 return;
@@ -932,12 +947,29 @@ static void account_unsubmitted_tail(struct bench *b, struct slot_q *q, uint64_t
     }
 }
 
+static uint64_t calc_expected_scheduled_fast(const struct bench *b) {
+    if (b->n_fast_pubs == 0 || b->scheduled_fast == 0) return 0;
+    unsigned g0_fast_subs =
+        (b->subs_per_group > b->slow_subs) ? (b->subs_per_group - b->slow_subs) : 0;
+    if (b->groups <= 1) return b->scheduled_fast * g0_fast_subs;
+    uint64_t p = b->pubs_per_group ? b->pubs_per_group : 1;
+    uint64_t n = (uint64_t)b->n_fast_pubs;
+    uint64_t cycles = b->scheduled_fast / n;
+    uint64_t tail = b->scheduled_fast % n;
+    uint64_t g0_slots = cycles * p + (tail < p ? tail : p);
+    uint64_t other_slots = b->scheduled_fast - g0_slots;
+    return g0_slots * g0_fast_subs + other_slots * b->subs_per_group;
+}
+
 static void compute_summary(struct bench *b, double gen_cpu_win_s, double gen_cpu_steady_s,
                             double gen_cpu_util, struct matrix_summary *s) {
     memset(s, 0, sizeof(*s));
     s->generator_cpu_window_s = gen_cpu_win_s;
     s->generator_cpu_steady_s = gen_cpu_steady_s;
     s->generator_cpu_util = gen_cpu_util;
+
+    b->expected_fast_deliveries = calc_expected_scheduled_fast(b);
+    b->expected_large_deliveries = b->scheduled_large;
 
     if (b->lat_deliv_fast_co.len > 1) {
         qsort(b->lat_deliv_fast_co.data, b->lat_deliv_fast_co.len, sizeof(uint64_t), cmp_u64);
@@ -969,16 +1001,22 @@ static void compute_summary(struct bench *b, double gen_cpu_win_s, double gen_cp
         s->loss_fast_pct = 100.0 * (double)(b->expected_fast_deliveries - b->delivered_fast) /
                            (double)b->expected_fast_deliveries;
     }
+    if (b->expected_submitted_fast_deliveries > 0 &&
+        b->delivered_fast < b->expected_submitted_fast_deliveries) {
+        s->submit_loss_fast_pct =
+            100.0 * (double)(b->expected_submitted_fast_deliveries - b->delivered_fast) /
+            (double)b->expected_submitted_fast_deliveries;
+    }
 
     bool under_fast = (b->scheduled_fast > 0 &&
                        (double)b->submitted_fast < b->min_submit_ratio * (double)b->scheduled_fast);
     bool under_large = (b->scheduled_large > 0 &&
                         (double)b->submitted_large < b->min_submit_ratio * (double)b->scheduled_large);
     bool incomp_fast = (b->qos == 1) &&
-                       (b->delivered_fast < b->expected_fast_deliveries ||
+                       (b->delivered_fast < b->expected_submitted_fast_deliveries ||
                         b->acked_ok_fast + b->acked_refused_fast < b->submitted_fast);
     bool incomp_large = (b->qos == 1 && b->submitted_large > 0) &&
-                        (b->delivered_large < b->expected_large_deliveries ||
+                        (b->delivered_large < b->expected_submitted_large_deliveries ||
                          b->acked_ok_large + b->acked_refused_large < b->submitted_large);
 
     s->flag_generator_saturated = (s->generator_cpu_util > b->max_gen_util);
@@ -1120,6 +1158,9 @@ static int run_matrix_sim_case(unsigned pubs, unsigned subs_per_group, uint64_t 
             if (evs[i].complete_ns <= vnow) {
                 struct conn *pub = &b->conns[evs[i].pub_idx];
                 pub->inflight--;
+                if (evs[i].complete_ns >= meas_start && evs[i].complete_ns <= end_ns) {
+                    b->window_deliveries_fast += evs[i].fanout;
+                }
                 if (evs[i].is_warmup) {
                     b->warmup_delivered_fast += evs[i].fanout;
                 } else {
@@ -1161,7 +1202,7 @@ static int run_matrix_sim_case(unsigned pubs, unsigned subs_per_group, uint64_t 
                     b->warmup_submitted_fast++;
                 } else {
                     b->submitted_fast++;
-                    b->expected_fast_deliveries += subs_per_group;
+                    b->expected_submitted_fast_deliveries += subs_per_group;
                     uint64_t lag = (vnow >= it.scheduled_ns) ? (vnow - it.scheduled_ns) : 0;
                     u64_vec_push(&b->lat_sched_lag, lag);
                     if (lag > b->max_sched_lag_ns) b->max_sched_lag_ns = lag;
@@ -1242,6 +1283,11 @@ static int run_selftest(void) {
         CHECK(b->scheduled_fast == 500 && b->submitted_fast == 500, "healthy submitted == scheduled");
         CHECK(b->submitted_late_fast == 0 && b->dropped_by_window_fast == 0, "no late or dropped");
         CHECK(b->expected_fast_deliveries == 2000 && b->delivered_fast == 2000, "1x4 fan-out exact");
+        CHECK(b->expected_submitted_fast_deliveries == 2000, "submitted expected matches scheduled");
+        CHECK(b->window_deliveries_fast >= 1980 && b->window_deliveries_fast <= 2340,
+              "window_deliveries_fast tracks in-window deliveries");
+        CHECK(abs_d(s.loss_fast_pct) < 1e-6 && abs_d(s.submit_loss_fast_pct) < 1e-6,
+              "zero loss on healthy fan-out");
         CHECK(b->warmup_submitted_fast == 200 && b->warmup_delivered_fast == 800, "warmup accounted");
         CHECK(abs_d(s.deliv_fast_ms[3] - 3.0) < 1e-3, "80ms warmup excluded from p99.9");
         CHECK(abs_d(s.deliv_fast_submit_ms[3] - 3.0) < 1e-3, "submit p99.9 == 3ms");
@@ -1249,16 +1295,19 @@ static int run_selftest(void) {
         bench_free(b);
     }
 
-    /* 3. Full window + slow echo: zero silent skips, CO-free divergence, invalidation */
+    /* 3. Full window + slow echo: zero silent skips, scheduled expected deliveries, CO-free divergence */
     {
         struct bench *b = NULL;
         struct matrix_summary s;
         run_matrix_sim_case(1, 2, 500, 0, 400, 4, 20 * NS_PER_MS, 20 * NS_PER_MS, 0.10, &b, &s);
         CHECK(b->scheduled_fast == 200, "window-full scheduled == 200");
+        CHECK(b->expected_fast_deliveries == 400, "expected_fast_deliveries computed from scheduled");
         CHECK(b->submitted_fast + b->dropped_by_window_fast + b->dropped_failed_fast == b->scheduled_fast,
               "window-full conservation");
         CHECK(b->submitted_fast > 0 && b->submitted_fast < 100, "throttled submission");
         CHECK(b->dropped_by_window_fast > 100, "dropped_by_window counted");
+        CHECK(s.loss_fast_pct > 50.0 && abs_d(s.submit_loss_fast_pct) < 1e-6,
+              "loss_fast_pct exposes scheduled shortfall while submit_loss_fast_pct is 0");
         CHECK(b->submitted_late_fast > 0, "submitted_late > 0");
         CHECK(abs_d(s.deliv_fast_submit_ms[2] - 20.0) < 1e-3, "submit p99 hides backlog (20ms)");
         CHECK(s.deliv_fast_ms[2] > 150.0, "CO-free p99 exposes backlog (>150ms)");
@@ -1589,12 +1638,17 @@ int main(int argc, char **argv) {
         if (!meas_started && now >= meas_start) {
             meas_started = true;
             meas_wall_start = now;
+            b->meas_window_start_ns = now;
+            b->meas_window_active = true;
             gen_cpu_start = proc_cpu_ns();
             sync_emit(b->sync_fd, "MEAS_START\n");
         }
         if (now >= end_ns) {
             meas_wall_end = now;
+            b->meas_window_end_ns = now;
+            b->meas_window_active = false;
             gen_cpu_win_end = proc_cpu_ns();
+            sync_emit(b->sync_fd, "MEAS_END\n");
             break;
         }
 
@@ -1638,7 +1692,7 @@ int main(int argc, char **argv) {
                         } else {
                             b->submitted_fast++;
                             unsigned fast_subs = b->subs_per_group - (pub->group == 0 ? b->slow_subs : 0);
-                            b->expected_fast_deliveries += fast_subs;
+                            b->expected_submitted_fast_deliveries += fast_subs;
                             uint64_t lag = (sub_ts >= it.scheduled_ns) ? (sub_ts - it.scheduled_ns) : 0;
                             u64_vec_push(&b->lat_sched_lag, lag);
                             if (lag > b->max_sched_lag_ns) b->max_sched_lag_ns = lag;
@@ -1676,7 +1730,7 @@ int main(int argc, char **argv) {
                         (void)sq_pop(&large_pq);
                         if (!it.is_warmup) {
                             b->submitted_large++;
-                            b->expected_large_deliveries += 1;
+                            b->expected_submitted_large_deliveries += 1;
                             uint64_t lag = (sub_ts >= it.scheduled_ns) ? (sub_ts - it.scheduled_ns) : 0;
                             if (it.delayed_by_window || lag > b->late_threshold_ns) {
                                 b->submitted_late_large++;
@@ -1750,8 +1804,8 @@ int main(int argc, char **argv) {
         bool acks_done = (b->qos == 0) ||
                          (b->acked_ok_fast + b->acked_refused_fast >= b->submitted_fast &&
                           b->acked_ok_large + b->acked_refused_large >= b->submitted_large);
-        bool delivs_done = (b->delivered_fast >= b->expected_fast_deliveries &&
-                            b->delivered_large >= b->expected_large_deliveries);
+        bool delivs_done = (b->delivered_fast >= b->expected_submitted_fast_deliveries &&
+                            b->delivered_large >= b->expected_submitted_large_deliveries);
         if (acks_done && delivs_done) break;
         if (now >= drain_end) break;
         if (b->qos == 0 && (now - last_progress) > 250ULL * NS_PER_MS) break;
@@ -1768,7 +1822,7 @@ int main(int argc, char **argv) {
         meas_wall_start = meas_start;
         gen_cpu_start = gen_cpu_drain_end;
     }
-    sync_emit(b->sync_fd, "MEAS_END\n");
+    sync_emit(b->sync_fd, "DRAIN_END\n");
 
     double dur_s = (double)b->duration_ms / 1000.0;
     double wall_win_s = (meas_wall_end > meas_wall_start)
@@ -1792,8 +1846,12 @@ int main(int argc, char **argv) {
            "\"warmup_dropped_by_window_fast\":%" PRIu64 ","
            "\"acked_ok_fast\":%" PRIu64 ",\"acked_refused_fast\":%" PRIu64 ","
            "\"refused_0x80\":%" PRIu64 ",\"refused_0x97\":%" PRIu64 ",\"refused_other\":%" PRIu64 ","
-           "\"expected_fast_deliveries\":%" PRIu64 ",\"delivered_fast\":%" PRIu64 ","
-           "\"pub_mps\":%.1f,\"deliv_fast_mps\":%.1f,\"loss_fast_pct\":%.3f,"
+           "\"expected_fast_deliveries\":%" PRIu64 ",\"expected_submitted_fast_deliveries\":%" PRIu64 ","
+           "\"delivered_fast\":%" PRIu64 ","
+           "\"window_deliveries\":%" PRIu64 ",\"window_deliveries_fast\":%" PRIu64 ","
+           "\"window_deliveries_large\":%" PRIu64 ","
+           "\"pub_mps\":%.1f,\"deliv_fast_mps\":%.1f,"
+           "\"loss_fast_pct\":%.3f,\"submit_loss_fast_pct\":%.3f,"
            "\"scheduled_large\":%" PRIu64 ",\"submitted_large\":%" PRIu64 ","
            "\"submitted_late_large\":%" PRIu64 ",\"dropped_by_window_large\":%" PRIu64 ","
            "\"dropped_failed_large\":%" PRIu64 ","
@@ -1825,8 +1883,10 @@ int main(int argc, char **argv) {
            b->warmup_submitted_fast, b->warmup_delivered_fast, b->warmup_dropped_by_window_fast,
            b->acked_ok_fast, b->acked_refused_fast,
            b->refused_0x80, b->refused_0x97, b->refused_other,
-           b->expected_fast_deliveries, b->delivered_fast,
-           s.pub_mps, s.deliv_fast_mps, s.loss_fast_pct,
+           b->expected_fast_deliveries, b->expected_submitted_fast_deliveries, b->delivered_fast,
+           b->window_deliveries_fast + b->window_deliveries_large,
+           b->window_deliveries_fast, b->window_deliveries_large,
+           s.pub_mps, s.deliv_fast_mps, s.loss_fast_pct, s.submit_loss_fast_pct,
            b->scheduled_large, b->submitted_large,
            b->submitted_late_large, b->dropped_by_window_large, b->dropped_failed_large,
            b->acked_ok_large, b->acked_refused_large,
