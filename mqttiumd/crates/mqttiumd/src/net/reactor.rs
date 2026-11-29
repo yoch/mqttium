@@ -285,7 +285,12 @@ impl Reactors {
         fail_at: Option<usize>,
         observed: &mut Vec<Arc<Shared>>,
     ) -> io::Result<Self> {
-        let mut started = Vec::new();
+        // The pool exists before its first worker: a worker that cannot
+        // start drops it, and its `Drop` stops and joins those that did.
+        let mut pool = Self {
+            threads: Vec::with_capacity(threads.max(1)),
+            next: AtomicUsize::new(0),
+        };
         for index in 0..threads.max(1) {
             if fail_at == Some(index) {
                 return Err(io::Error::other("reactor start refused"));
@@ -300,12 +305,9 @@ impl Reactors {
                     worker.leave();
                 })?;
             observed.push(shared.clone());
-            started.push((shared, Some(handle)));
+            pool.threads.push((shared, Some(handle)));
         }
-        Ok(Self {
-            threads: started,
-            next: AtomicUsize::new(0),
-        })
+        Ok(pool)
     }
 
     /// The pool of the process. A pool that could not be started is an
