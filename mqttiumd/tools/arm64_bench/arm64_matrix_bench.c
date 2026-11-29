@@ -6,7 +6,9 @@
  *  - Falsifiable explicit slot dispositions:
  *    scheduled == submitted + dropped_by_window + dropped_by_wbuf +
  *                 dropped_failed + unreached_at_end  (unclassified_slots == 0).
- *  - Per-packet receive timestamps (no stale epoll-batch clock).
+ *  - Receive timestamps taken when recv() returns the bytes (one clock read per recv,
+ *    never a stale epoll-batch clock); a short read ends the reads of a wake-up.
+ *  - epoll interest is changed only when it changes (no epoll_ctl per message).
  *  - Per-subscriber deduplication bitset so duplicate redeliveries are flagged and
  *    cannot hide lost deliveries.
  *  - Coordinated-omission-free latency over ALL expected scheduled fast deliveries
@@ -15,6 +17,11 @@
  *  - Reports effective min/max publisher window after CONNACK Receive Maximum clamp
  *    and supports --no-connect-rm / --large-window for --compat-0050 parity.
  *  - Real-loop socketpair fake-broker self-tests (--selftest).
+ *  - --threads N: N generator threads, each owning a disjoint block of groups (thread 0
+ *    also owns the large pairs, churners and idle connections) and its share of the one
+ *    global fast schedule (slot i -> publisher i % P at start + i/rate). Latency samples
+ *    are merged; CPU utilisation and schedule lag are judged per thread.
+ *  - --version prints the schema version and the digest of the source it was built from.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -23,6 +30,8 @@
 #include <inttypes.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -30,6 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,6 +49,10 @@
 #define SCHEMA_VERSION 2
 #define IO_BUF_SIZE 65536
 #define MAX_IDLE_CONNS 65536
+#define MAX_THREADS 16
+#ifndef GEN_SOURCE_SHA256
+#define GEN_SOURCE_SHA256 "unknown"
+#endif
 
 static const uint64_t NS_PER_SEC = 1000000000ULL;
 static const uint64_t NS_PER_MS = 1000000ULL;
@@ -52,6 +68,24 @@ static uint64_t proc_cpu_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
     return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t thread_cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+/* A partition owns publishers [q0, q0 + m) of P. Slot i of the global schedule belongs to
+ * publisher i % P, so the partition's slots are, in time order, j -> (j / m) * P + q0 + j % m. */
+static uint64_t part_global(uint64_t j, unsigned P, unsigned q0, unsigned m) {
+    return (j / m) * (uint64_t)P + q0 + (j % m);
+}
+
+static uint64_t part_count(uint64_t n, unsigned P, unsigned q0, unsigned m) {
+    uint64_t rem = n % P;
+    uint64_t extra = (rem > q0) ? ((rem - q0 < m) ? rem - q0 : m) : 0;
+    return (n / P) * m + extra;
 }
 
 static void die(const char *msg) {
@@ -149,6 +183,18 @@ static void u64_vec_push(struct u64_vec *v, uint64_t val) {
     }
     v->data[v->len++] = val;
 }
+
+/* Allocated and written once before the run, so the loop neither reallocates nor faults. */
+static void u64_vec_reserve(struct u64_vec *v, size_t n) {
+    if (n <= v->cap) return;
+    uint64_t *nd = realloc(v->data, n * sizeof(*nd));
+    if (!nd) die("reserve u64_vec");
+    memset(nd + v->len, 0, (n - v->len) * sizeof(*nd));
+    v->data = nd;
+    v->cap = n;
+}
+
+static bool g_mlocked = false;
 
 static void u64_vec_free(struct u64_vec *v) {
     free(v->data);
@@ -262,6 +308,7 @@ struct conn {
     size_t wlen;
     size_t wcap;
     bool want_write;
+    uint32_t ep_events; /* the interest registered with epoll */
 
     /* Churn worker state */
     unsigned churn_seq;
@@ -384,6 +431,18 @@ struct bench {
     struct u64_vec lat_ack_fast_sub;
     struct u64_vec lat_sched_lag;
     uint64_t max_sched_lag_ns;
+
+    /* Partition of the global fast schedule (0 = this engine owns all of it). */
+    unsigned fast_gpubs;
+    unsigned fast_q0;
+    unsigned thread_idx;
+    bool emit_drain_end;
+    uint64_t meas_wall_start;
+    uint64_t meas_wall_end;
+    uint64_t cpu_win_ns;
+    uint64_t cpu_drain_ns;
+    bool coalesce_writes;
+    long nivcsw, minflt;
 };
 
 struct matrix_summary {
@@ -410,7 +469,12 @@ struct matrix_summary {
     double submit_loss_fast_pct;
     double generator_cpu_window_s;
     double generator_cpu_steady_s;
-    double generator_cpu_util;
+    double generator_cpu_util; /* the highest thread's, each normalised to one core */
+    double generator_cpu_util_sum;
+    unsigned generator_threads;
+    double thread_util[MAX_THREADS];
+    double thread_lag_p99_ms[MAX_THREADS];
+    long nivcsw, minflt;
 
     bool valid;
     bool flag_generator_saturated;
@@ -468,6 +532,8 @@ static void update_epoll(struct bench *b, struct conn *c) {
     bool want_w = (c->wlen > c->woff);
     if (want_w) ev.events |= EPOLLOUT;
     c->want_write = want_w;
+    if (ev.events == c->ep_events) return; /* unchanged: no syscall */
+    c->ep_events = ev.events;
     epoll_ctl(b->epfd, EPOLL_CTL_MOD, c->fd, &ev);
 }
 
@@ -593,7 +659,8 @@ static bool send_publish(struct bench *b, struct conn *c, uint64_t scheduled_ns,
     hdr[p++] = 0;
     conn_append(c, hdr, p);
     conn_append(c, tmpl, plen);
-    update_epoll(b, c);
+    /* No epoll change here: the engine flushes every publisher right after its batch and
+     * asks for EPOLLOUT only if bytes remain. */
     return true;
 }
 
@@ -644,6 +711,7 @@ static void attach_conn_fd(struct bench *b, struct conn *c, int fd) {
     ev.data.ptr = c;
     ev.events = (c->read_paused ? 0 : EPOLLIN) | EPOLLOUT | EPOLLERR | EPOLLHUP;
     c->want_write = true;
+    c->ep_events = ev.events;
     if (epoll_ctl(b->epfd, EPOLL_CTL_ADD, fd, &ev) < 0) die("epoll_ctl add");
 }
 
@@ -661,8 +729,9 @@ static int open_nonblocking_socket(struct bench *b, struct conn *c) {
     return 0;
 }
 
-/* Per-packet now_ns() stamping (never reusing a stale epoll batch timestamp). */
-static void handle_packet(struct bench *b, struct conn *c, uint8_t hdr, const uint8_t *body, size_t len) {
+/* rx_ns: the time recv() returned the bytes of this packet (never a stale epoll batch clock). */
+static void handle_packet(struct bench *b, struct conn *c, uint8_t hdr, const uint8_t *body, size_t len,
+                          uint64_t rx_ns) {
     uint8_t ptype = hdr & 0xf0;
     if (ptype == 0x20) { /* CONNACK */
         if (len < 2 || body[1] != 0) {
@@ -738,7 +807,7 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t hdr, const ui
             b->invalid++;
             return;
         }
-        uint64_t now = now_ns();
+        uint64_t now = rx_ns;
         uint16_t pid = ((uint16_t)body[0] << 8) | body[1];
         uint8_t reason = (len >= 3) ? body[2] : 0;
         if (!c->pid_meta || !c->pid_meta[pid].active) {
@@ -765,7 +834,7 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t hdr, const ui
             else b->refused_other++;
         }
     } else if (ptype == 0x30) { /* PUBLISH */
-        uint64_t now = now_ns();
+        uint64_t now = rx_ns;
         uint8_t qos = (hdr >> 1) & 0x03;
         if (len < 2) { b->invalid++; return; }
         size_t tlen = ((size_t)body[0] << 8) | body[1];
@@ -785,8 +854,7 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t hdr, const ui
         }
         pos += prop_len;
         if (qos == 1) {
-            send_puback(c, pid);
-            update_epoll(b, c);
+            send_puback(c, pid); /* flushed at the end of pump_io */
         }
         if (pos + 25 <= len) {
             uint64_t sched_ns = 0, sub_ns = 0, msg_seq = 0;
@@ -870,6 +938,7 @@ static void pump_io(struct bench *b, struct conn *c, uint32_t events) {
         if (c->fd < 0) return;
     }
     if ((events & EPOLLIN) && !c->read_paused) {
+        uint64_t rx_ns = 0;
         for (;;) {
             if (c->rlen + 16384 > c->rcap) {
                 size_t ncap = c->rcap ? c->rcap * 2 : IO_BUF_SIZE;
@@ -878,9 +947,13 @@ static void pump_io(struct bench *b, struct conn *c, uint32_t events) {
                 if (!c->rbuf) die("realloc rbuf");
                 c->rcap = ncap;
             }
-            ssize_t n = recv(c->fd, c->rbuf + c->rlen, c->rcap - c->rlen, 0);
+            size_t space = c->rcap - c->rlen;
+            ssize_t n = recv(c->fd, c->rbuf + c->rlen, space, 0);
             if (n > 0) {
                 c->rlen += (size_t)n;
+                rx_ns = now_ns();
+                /* A short read emptied the socket; level-triggered epoll reports the next bytes. */
+                if ((size_t)n < space) break;
             } else if (n == 0) {
                 close_conn(b, c, true);
                 return;
@@ -904,7 +977,7 @@ static void pump_io(struct bench *b, struct conn *c, uint32_t events) {
                 mult *= 128;
             }
             if (!ok || pos + rlen > c->rlen) break;
-            handle_packet(b, c, hdr, c->rbuf + pos, rlen);
+            handle_packet(b, c, hdr, c->rbuf + pos, rlen, rx_ns);
             if (c->fd < 0) return;
             off = pos + rlen;
         }
@@ -978,6 +1051,18 @@ static uint64_t stream_slot_ns(uint64_t idx, uint64_t warmup_count, uint64_t rat
     return meas_start + ((idx - warmup_count) * NS_PER_SEC) / rate;
 }
 
+/* The scheduled time of this engine's local slot idx: the large stream and an unpartitioned
+ * fast stream are the global schedule; a partitioned fast stream maps idx to its global slot. */
+static uint64_t slot_ns_for(const struct bench *b, uint64_t idx, uint64_t warmup_count, uint64_t rate,
+                            uint64_t warmup_start, uint64_t meas_start, bool is_large) {
+    if (is_large || b->fast_gpubs == 0) return stream_slot_ns(idx, warmup_count, rate, warmup_start, meas_start);
+    if (idx < warmup_count) {
+        return warmup_start + (part_global(idx, b->fast_gpubs, b->fast_q0, b->n_fast_pubs) * NS_PER_SEC) / rate;
+    }
+    return meas_start +
+           (part_global(idx - warmup_count, b->fast_gpubs, b->fast_q0, b->n_fast_pubs) * NS_PER_SEC) / rate;
+}
+
 /* Per-publisher open-loop enqueue: slot idx ALWAYS belongs to pub_indices[idx % n_pubs].
  * Zero cross-group diversion: offered load per group is strictly broker-independent. */
 static void enqueue_stream_per_pub(struct bench *b, const unsigned *pub_indices, unsigned n_pubs,
@@ -1003,7 +1088,7 @@ static void enqueue_stream_per_pub(struct bench *b, const unsigned *pub_indices,
     }
 
     while (*next_idx < total && now < end_ns) {
-        uint64_t sched = stream_slot_ns(*next_idx, warmup_count, rate, warmup_start, meas_start);
+        uint64_t sched = slot_ns_for(b, *next_idx, warmup_count, rate, warmup_start, meas_start, is_large);
         if (sched > now) break;
         uint64_t idx = (*next_idx)++;
         bool is_wu = (idx < warmup_count);
@@ -1255,16 +1340,30 @@ typedef void (*matrix_hook_fn)(void *ctx, uint64_t now);
 
 /* Real production matrix engine: handshake + per-publisher open-loop + drain + stats.
  * Shared verbatim between real TCP runs (hook=NULL) and socketpair selftests. */
-static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
-                              matrix_hook_fn hook, void *hook_ctx,
-                              struct matrix_summary *out_s) {
+/* Schedule counts, dedup bitsets, CONNACK/SUBACK wait, slow subscribers paused. */
+static void matrix_prepare(struct bench *b, matrix_hook_fn hook, void *hook_ctx) {
     /* Allocate per-subscriber dedup bitsets once schedule counts are known */
     b->fast_warmup_count = (b->n_fast_pubs > 0) ? (b->rate_fast * b->warmup_ms / 1000ULL) : 0;
     b->fast_meas_count = (b->n_fast_pubs > 0) ? (b->rate_fast * b->duration_ms / 1000ULL) : 0;
+    if (b->fast_gpubs > 0 && b->n_fast_pubs > 0) {
+        b->fast_warmup_count = part_count(b->fast_warmup_count, b->fast_gpubs, b->fast_q0, b->n_fast_pubs);
+        b->fast_meas_count = part_count(b->fast_meas_count, b->fast_gpubs, b->fast_q0, b->n_fast_pubs);
+    }
     b->scheduled_fast = b->fast_meas_count;
     b->large_warmup_count = (b->n_large_pubs > 0) ? (b->rate_large * b->warmup_ms / 1000ULL) : 0;
     b->large_meas_count = (b->n_large_pubs > 0) ? (b->rate_large * b->duration_ms / 1000ULL) : 0;
     b->scheduled_large = b->large_meas_count;
+    {
+        unsigned subs = 0;
+        for (unsigned i = 0; i < b->nconns; i++) subs += (b->conns[i].role == ROLE_SUB_FAST);
+        size_t pubs_n = (size_t)(b->fast_meas_count + b->fast_warmup_count) + 16;
+        size_t del_n = (size_t)(b->fast_meas_count + b->fast_warmup_count) * (subs ? subs : 1) / (b->n_fast_pubs ? b->n_fast_pubs : 1) + 16;
+        u64_vec_reserve(&b->lat_deliv_fast_co, del_n);
+        u64_vec_reserve(&b->lat_deliv_fast_sub, del_n);
+        u64_vec_reserve(&b->lat_ack_fast_co, pubs_n);
+        u64_vec_reserve(&b->lat_ack_fast_sub, pubs_n);
+        u64_vec_reserve(&b->lat_sched_lag, pubs_n);
+    }
 
     for (unsigned i = 0; i < b->nconns; i++) {
         struct conn *c = &b->conns[i];
@@ -1305,8 +1404,11 @@ static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
             update_epoll(b, c);
         }
     }
+}
 
-    uint64_t warmup_start = now_ns() + lead_in_ns;
+/* Open-loop send + drain of this engine's share of the schedule that starts at warmup_start;
+ * records the window and this thread's CPU over it in b. */
+static void matrix_loop(struct bench *b, uint64_t warmup_start, matrix_hook_fn hook, void *hook_ctx) {
     uint64_t meas_start = warmup_start + b->warmup_ms * NS_PER_MS;
     uint64_t end_ns = meas_start + b->duration_ms * NS_PER_MS;
 
@@ -1322,6 +1424,7 @@ static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
     bool meas_started = false;
     uint64_t meas_wall_start = 0, meas_wall_end = 0;
     uint64_t gen_cpu_start = 0, gen_cpu_win_end = 0;
+    struct rusage ru0 = {0}, ru1 = {0};
 
     for (;;) {
         uint64_t now = now_ns();
@@ -1331,14 +1434,18 @@ static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
             meas_wall_start = now;
             b->meas_window_start_ns = now;
             b->meas_window_active = true;
-            gen_cpu_start = proc_cpu_ns();
+            gen_cpu_start = thread_cpu_ns();
+            getrusage(RUSAGE_THREAD, &ru0);
             sync_emit(b->sync_fd, "MEAS_START\n");
         }
         if (now >= end_ns) {
             meas_wall_end = now;
             b->meas_window_end_ns = now;
             b->meas_window_active = false;
-            gen_cpu_win_end = proc_cpu_ns();
+            gen_cpu_win_end = thread_cpu_ns();
+            getrusage(RUSAGE_THREAD, &ru1);
+            b->nivcsw = ru1.ru_nivcsw - ru0.ru_nivcsw;
+            b->minflt = ru1.ru_minflt - ru0.ru_minflt;
             sync_emit(b->sync_fd, "MEAS_END\n");
             break;
         }
@@ -1366,15 +1473,17 @@ static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
                                    b->fast_warmup_count, b->fast_meas_count, b->rate_fast,
                                    warmup_start, meas_start, end_ns, now, &fast_wu_flushed, false);
             unsigned sent_batch = 0;
+            /* One clock read per round: the round's publishes leave in the flushes below. */
+            uint64_t sub_ts = now_ns();
             while (sent_batch < 256) {
                 bool progress = false;
                 for (unsigned k = 0; k < b->n_fast_pubs && sent_batch < 256; k++) {
                     struct conn *pub = &b->conns[b->fast_pub_indices[(fast_rr + k) % b->n_fast_pubs]];
                     if (pub->pq.len == 0 || !can_send_publish(b, pub, false)) continue;
                     struct slot_item it = sq_peek(&pub->pq);
-                    uint64_t sub_ts = now_ns();
                     if (send_publish(b, pub, it.scheduled_ns, sub_ts, it.msg_seq, false, it.is_warmup != 0)) {
                         (void)sq_pop(&pub->pq);
+                        if (!b->coalesce_writes) flush_conn(b, pub); /* this PUBLISH in its own send() */
                         sent_batch++;
                         progress = true;
                         if (it.is_warmup) {
@@ -1445,7 +1554,7 @@ static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
             uint64_t deadline = end_ns;
             if (!meas_started && meas_start < deadline) deadline = meas_start;
             if (b->n_fast_pubs > 0 && fast_next < b->fast_warmup_count + b->fast_meas_count) {
-                uint64_t s = stream_slot_ns(fast_next, b->fast_warmup_count, b->rate_fast, warmup_start, meas_start);
+                uint64_t s = slot_ns_for(b, fast_next, b->fast_warmup_count, b->rate_fast, warmup_start, meas_start, false);
                 if (s < deadline) deadline = s;
             }
             if (b->n_large_pubs > 0 && large_next < b->large_warmup_count + b->large_meas_count) {
@@ -1504,22 +1613,217 @@ static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
         poll_once_ns(b, (dl > now) ? (int64_t)(dl - now) : 0);
     }
 
-    uint64_t gen_cpu_drain_end = proc_cpu_ns();
+    uint64_t gen_cpu_drain_end = thread_cpu_ns();
     if (!meas_started) {
         meas_wall_start = meas_start;
         gen_cpu_start = gen_cpu_drain_end;
     }
-    sync_emit(b->sync_fd, "DRAIN_END\n");
+    if (b->emit_drain_end) sync_emit(b->sync_fd, "DRAIN_END\n");
+    b->meas_wall_start = meas_wall_start;
+    b->meas_wall_end = meas_wall_end;
+    b->cpu_win_ns = gen_cpu_win_end - gen_cpu_start;
+    b->cpu_drain_ns = gen_cpu_drain_end - gen_cpu_start;
+}
 
+static double matrix_util(const struct bench *b) {
     double dur_s = (double)b->duration_ms / 1000.0;
-    double wall_win_s = (meas_wall_end > meas_wall_start)
-                            ? (double)(meas_wall_end - meas_wall_start) / 1e9
+    double wall_win_s = (b->meas_wall_end > b->meas_wall_start)
+                            ? (double)(b->meas_wall_end - b->meas_wall_start) / 1e9
                             : dur_s;
-    double gen_cpu_win_s = (double)(gen_cpu_win_end - gen_cpu_start) / 1e9;
-    double gen_cpu_steady_s = (double)(gen_cpu_drain_end - gen_cpu_start) / 1e9;
-    double gen_cpu_util = (wall_win_s > 0.0) ? (gen_cpu_win_s / wall_win_s) : 0.0;
+    return (wall_win_s > 0.0) ? ((double)b->cpu_win_ns / 1e9) / wall_win_s : 0.0;
+}
 
-    compute_summary(b, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util, out_s);
+static double lag_p99_ms(const struct u64_vec *v) {
+    struct u64_vec c = {0};
+    for (size_t i = 0; i < v->len; i++) u64_vec_push(&c, v->data[i]);
+    if (c.len > 1) qsort(c.data, c.len, sizeof(uint64_t), cmp_u64);
+    double q = quantile_u64_ms(c.data, c.len, 990);
+    u64_vec_free(&c);
+    return q;
+}
+
+/* Per-thread figures added to a summary; lag and saturation are judged per thread. */
+static void summary_threads(struct matrix_summary *s, struct bench **bs, unsigned n, const struct bench *cfg) {
+    s->generator_threads = n;
+    s->generator_cpu_util = 0.0;
+    s->generator_cpu_util_sum = 0.0;
+    double max_lag = 0.0;
+    for (unsigned t = 0; t < n && t < MAX_THREADS; t++) {
+        s->thread_util[t] = matrix_util(bs[t]);
+        s->thread_lag_p99_ms[t] = lag_p99_ms(&bs[t]->lat_sched_lag);
+        s->nivcsw += bs[t]->nivcsw;
+        s->minflt += bs[t]->minflt;
+        s->generator_cpu_util_sum += s->thread_util[t];
+        if (s->thread_util[t] > s->generator_cpu_util) s->generator_cpu_util = s->thread_util[t];
+        if (s->thread_lag_p99_ms[t] > max_lag) max_lag = s->thread_lag_p99_ms[t];
+    }
+    s->flag_generator_saturated = (s->generator_cpu_util > cfg->max_gen_util);
+    s->flag_schedule_lag_exceeded = (s->schedule_lag_ms[2] > cfg->max_lag_ms || max_lag > cfg->max_lag_ms);
+    s->valid = !(s->flag_generator_saturated || s->flag_schedule_lag_exceeded ||
+                 s->flag_under_submitted || s->flag_dropped_by_window ||
+                 s->flag_dropped_by_wbuf || s->flag_delivery_incomplete ||
+                 s->flag_duplicates || s->flag_refusals ||
+                 s->flag_disconnects || s->flag_invalid_packets ||
+                 s->flag_idle_ping_missed || s->flag_accounting_error);
+}
+
+static void run_matrix_engine(struct bench *b, uint64_t lead_in_ns,
+                              matrix_hook_fn hook, void *hook_ctx,
+                              struct matrix_summary *out_s) {
+    matrix_prepare(b, hook, hook_ctx);
+    b->emit_drain_end = true;
+    matrix_loop(b, now_ns() + lead_in_ns, hook, hook_ctx);
+    compute_summary(b, (double)b->cpu_win_ns / 1e9, (double)b->cpu_drain_ns / 1e9, matrix_util(b), out_s);
+    summary_threads(out_s, &b, 1, b);
+}
+
+/* ---------------- Several generator threads over one schedule ---------------- */
+
+#define MATRIX_COUNTERS(X) \
+    X(fast_warmup_count) X(fast_meas_count) X(large_warmup_count) X(large_meas_count) \
+    X(scheduled_fast) X(submitted_fast) X(submitted_late_fast) X(dropped_by_window_fast) \
+    X(dropped_by_wbuf_fast) X(dropped_failed_fast) X(unreached_at_end_fast) \
+    X(scheduled_large) X(submitted_large) X(submitted_late_large) X(dropped_by_window_large) \
+    X(dropped_by_wbuf_large) X(dropped_failed_large) X(unreached_at_end_large) \
+    X(warmup_submitted_fast) X(warmup_delivered_fast) X(warmup_dropped_by_window_fast) \
+    X(acked_ok_fast) X(acked_refused_fast) X(acked_ok_large) X(acked_refused_large) \
+    X(refused_0x80) X(refused_0x97) X(refused_other) \
+    X(delivered_fast) X(delivered_large) X(delivered_slow) X(duplicates_fast) X(duplicates_large) \
+    X(window_deliveries_fast) X(window_deliveries_large) \
+    X(expected_fast_deliveries) X(expected_submitted_fast_deliveries) \
+    X(expected_large_deliveries) X(expected_submitted_large_deliveries) \
+    X(disconnects_fast) X(disconnects_slow) X(invalid) X(stray_ack) X(churn_completed) \
+    X(idle_pings_sent) X(idle_pings_recv) X(idle_ping_timeouts) X(idle_disconnects)
+
+/* A bench that only holds the sum of the threads' counters, their concatenated samples and
+ * copies of their publishers (for the effective windows); freed by merged_free(). */
+static struct bench *matrix_merge(struct bench **bs, unsigned n) {
+    struct bench *m = calloc(1, sizeof(*m));
+    if (!m) die("calloc merged");
+    *m = *bs[0];
+#define ZERO(f) m->f = 0;
+    MATRIX_COUNTERS(ZERO)
+#undef ZERO
+    m->max_sched_lag_ns = 0;
+    memset(&m->lat_deliv_fast_co, 0, sizeof(m->lat_deliv_fast_co));
+    memset(&m->lat_deliv_fast_sub, 0, sizeof(m->lat_deliv_fast_sub));
+    memset(&m->lat_ack_fast_co, 0, sizeof(m->lat_ack_fast_co));
+    memset(&m->lat_ack_fast_sub, 0, sizeof(m->lat_ack_fast_sub));
+    memset(&m->lat_sched_lag, 0, sizeof(m->lat_sched_lag));
+    unsigned npubs = 0;
+    for (unsigned t = 0; t < n; t++) npubs += bs[t]->n_fast_pubs + bs[t]->n_large_pubs;
+    m->conns = calloc(npubs + 1, sizeof(*m->conns));
+    m->fast_pub_indices = calloc(npubs + 1, sizeof(unsigned));
+    m->large_pub_indices = calloc(npubs + 1, sizeof(unsigned));
+    if (!m->conns || !m->fast_pub_indices || !m->large_pub_indices) die("alloc merged");
+    m->nconns = m->n_fast_pubs = m->n_large_pubs = 0;
+    for (unsigned t = 0; t < n; t++) {
+        const struct bench *b = bs[t];
+#define SUM(f) m->f += b->f;
+        MATRIX_COUNTERS(SUM)
+#undef SUM
+        if (b->max_sched_lag_ns > m->max_sched_lag_ns) m->max_sched_lag_ns = b->max_sched_lag_ns;
+        for (size_t i = 0; i < b->lat_deliv_fast_co.len; i++) u64_vec_push(&m->lat_deliv_fast_co, b->lat_deliv_fast_co.data[i]);
+        for (size_t i = 0; i < b->lat_deliv_fast_sub.len; i++) u64_vec_push(&m->lat_deliv_fast_sub, b->lat_deliv_fast_sub.data[i]);
+        for (size_t i = 0; i < b->lat_ack_fast_co.len; i++) u64_vec_push(&m->lat_ack_fast_co, b->lat_ack_fast_co.data[i]);
+        for (size_t i = 0; i < b->lat_ack_fast_sub.len; i++) u64_vec_push(&m->lat_ack_fast_sub, b->lat_ack_fast_sub.data[i]);
+        for (size_t i = 0; i < b->lat_sched_lag.len; i++) u64_vec_push(&m->lat_sched_lag, b->lat_sched_lag.data[i]);
+        for (unsigned i = 0; i < b->n_fast_pubs; i++) {
+            m->conns[m->nconns] = b->conns[b->fast_pub_indices[i]];
+            m->fast_pub_indices[m->n_fast_pubs++] = m->nconns++;
+        }
+        for (unsigned i = 0; i < b->n_large_pubs; i++) {
+            m->conns[m->nconns] = b->conns[b->large_pub_indices[i]];
+            m->large_pub_indices[m->n_large_pubs++] = m->nconns++;
+        }
+    }
+    m->churn_indices = NULL;
+    m->payload_fast = m->payload_large = NULL;
+    m->epfd = -1;
+    return m;
+}
+
+static void merged_free(struct bench *m) {
+    free(m->conns); /* shallow copies: their buffers belong to the threads' benches */
+    free(m->fast_pub_indices);
+    free(m->large_pub_indices);
+    u64_vec_free(&m->lat_deliv_fast_co);
+    u64_vec_free(&m->lat_deliv_fast_sub);
+    u64_vec_free(&m->lat_ack_fast_co);
+    u64_vec_free(&m->lat_ack_fast_sub);
+    u64_vec_free(&m->lat_sched_lag);
+    free(m);
+}
+
+struct mt_shared {
+    pthread_barrier_t barrier;
+    uint64_t lead_in_ns;
+    uint64_t warmup_start;
+    int cpus[CPU_SETSIZE];
+    int ncpus;
+};
+
+struct mt_thread {
+    pthread_t tid;
+    struct bench *b;
+    struct mt_shared *mt;
+    matrix_hook_fn hook;
+    void *hook_ctx;
+};
+
+static void *mt_thread_main(void *arg) {
+    struct mt_thread *th = arg;
+    struct bench *b = th->b;
+    struct mt_shared *mt = th->mt;
+    if (mt->ncpus > 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(mt->cpus[b->thread_idx % (unsigned)mt->ncpus], &set);
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+    matrix_prepare(b, th->hook, th->hook_ctx);
+    pthread_barrier_wait(&mt->barrier);
+    if (b->thread_idx == 0) mt->warmup_start = now_ns() + mt->lead_in_ns;
+    pthread_barrier_wait(&mt->barrier);
+    matrix_loop(b, mt->warmup_start, th->hook, th->hook_ctx);
+    return NULL;
+}
+
+/* Runs n engines over one shared start; returns the merged bench (merged_free() it). */
+static struct bench *run_matrix_threads(struct bench **bs, unsigned n, uint64_t lead_in_ns, bool pin,
+                                        matrix_hook_fn hook, void **ctxs, int drain_fd,
+                                        struct matrix_summary *out_s) {
+    struct mt_shared mt;
+    memset(&mt, 0, sizeof(mt));
+    mt.lead_in_ns = lead_in_ns;
+    if (pin) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+            for (int c = 0; c < CPU_SETSIZE; c++) {
+                if (CPU_ISSET(c, &set)) mt.cpus[mt.ncpus++] = c;
+            }
+        }
+    }
+    if (pthread_barrier_init(&mt.barrier, NULL, n) != 0) die("pthread_barrier_init");
+    struct mt_thread th[MAX_THREADS];
+    for (unsigned t = 0; t < n; t++) {
+        th[t] = (struct mt_thread){.b = bs[t], .mt = &mt, .hook = hook, .hook_ctx = ctxs ? ctxs[t] : NULL};
+        bs[t]->emit_drain_end = false;
+        if (pthread_create(&th[t].tid, NULL, mt_thread_main, &th[t]) != 0) die("pthread_create");
+    }
+    for (unsigned t = 0; t < n; t++) pthread_join(th[t].tid, NULL);
+    pthread_barrier_destroy(&mt.barrier);
+    sync_emit(drain_fd, "DRAIN_END\n");
+    struct bench *m = matrix_merge(bs, n);
+    double cpu_win = 0.0, cpu_steady = 0.0;
+    for (unsigned t = 0; t < n; t++) {
+        cpu_win += (double)bs[t]->cpu_win_ns / 1e9;
+        cpu_steady += (double)bs[t]->cpu_drain_ns / 1e9;
+    }
+    compute_summary(m, cpu_win, cpu_steady, 0.0, out_s);
+    summary_threads(out_s, bs, n, bs[0]);
+    return m;
 }
 
 /* ---------------- Broker-free real-loop socketpair self-tests ---------------- */
@@ -1813,6 +2117,100 @@ static int run_matrix_socketpair_case(unsigned groups, unsigned pubs_per_group,
     return 0;
 }
 
+/* Several real matrix engines on threads, each over its block of groups with its own
+ * in-process fake broker; returns the merged bench and leaves the thread benches in bs. */
+static struct bench *run_matrix_socketpair_mt(unsigned threads, unsigned groups, unsigned subs_per_group,
+                                              uint64_t rate_fast, uint64_t warmup_ms, uint64_t duration_ms,
+                                              int drop_thread, unsigned drop_every_n,
+                                              struct bench **bs, struct mfake_broker *fbs,
+                                              struct matrix_summary *out_s, char *sync_out, size_t sync_cap) {
+    int sync_pipe[2] = {-1, -1};
+    if (sync_out && pipe(sync_pipe) != 0) die("pipe");
+    void *ctxs[MAX_THREADS];
+    unsigned gbase = groups / threads, gextra = groups % threads, g0 = 0;
+    for (unsigned t = 0; t < threads; t++) {
+        unsigned g1 = g0 + gbase + (t < gextra ? 1 : 0);
+        struct bench *b = calloc(1, sizeof(*b));
+        if (!b) die("calloc mt matrix");
+        bs[t] = b;
+        b->epfd = epoll_create1(0);
+        if (b->epfd < 0) die("epoll_create1");
+        b->groups = groups;
+        b->pubs_per_group = 1;
+        b->subs_per_group = subs_per_group;
+        b->qos = 1;
+        b->payload_size = 64;
+        b->large_payload_size = 64;
+        b->send_window = 64;
+        b->large_window = 4;
+        b->send_connect_rm = true;
+        b->max_wbuf_fast = 256 * 1024;
+        b->max_wbuf_large = 256 * 1024;
+        b->rate_fast = rate_fast;
+        b->warmup_ms = warmup_ms;
+        b->duration_ms = duration_ms;
+        b->drain_ms = 150;
+        b->keepalive_s = 30;
+        b->late_threshold_ns = NS_PER_MS;
+        b->max_gen_util = 0.70;
+        b->max_lag_ms = 15.0;
+        b->min_submit_ratio = 0.99;
+        b->thread_idx = t;
+        b->fast_gpubs = groups;
+        b->fast_q0 = g0;
+        b->sync_fd = (t == 0) ? sync_pipe[1] : -1;
+        b->conns_cap = (g1 - g0) * (1 + subs_per_group);
+        b->conns = calloc(b->conns_cap, sizeof(*b->conns));
+        b->fast_pub_indices = calloc(g1 - g0 + 1, sizeof(unsigned));
+        b->payload_fast = calloc(1, b->payload_size);
+        b->payload_large = calloc(1, b->large_payload_size);
+        struct mfake_broker *fb = &fbs[t];
+        memset(fb, 0, sizeof(*fb));
+        fb->peers = calloc(b->conns_cap, sizeof(struct mfake_peer));
+        fb->drop_every_n = ((int)t == drop_thread) ? drop_every_n : 0;
+        if (!b->conns || !b->fast_pub_indices || !fb->peers) die("alloc mt matrix");
+        for (unsigned g = g0; g < g1; g++) {
+            for (unsigned k = 0; k <= subs_per_group; k++) {
+                int sv[2];
+                if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) die("socketpair");
+                struct conn *c = &b->conns[b->nconns];
+                c->idx = b->nconns++;
+                c->group = g;
+                c->role = (k < subs_per_group) ? ROLE_SUB_FAST : ROLE_PUB_FAST;
+                snprintf(c->client_id, sizeof(c->client_id), "%s-g%u-%u", (k < subs_per_group) ? "sub" : "pub", g, k);
+                snprintf(c->topic, sizeof(c->topic), "bench/g%u", g);
+                c->topic_len = strlen(c->topic);
+                if (c->role == ROLE_PUB_FAST) {
+                    c->max_inflight = 64;
+                    c->pid_meta = calloc(65536, sizeof(*c->pid_meta));
+                    b->fast_pub_indices[b->n_fast_pubs++] = c->idx;
+                }
+                fb->peers[fb->npeers++] = (struct mfake_peer){.fd = sv[1], .role = c->role, .group = g};
+                attach_conn_fd(b, c, sv[0]);
+                send_connect(b, c);
+                update_epoll(b, c);
+            }
+        }
+        ctxs[t] = fb;
+        g0 = g1;
+    }
+    struct bench *m = run_matrix_threads(bs, threads, 2ULL * NS_PER_MS, false, mfb_step, ctxs, sync_pipe[1], out_s);
+    if (sync_pipe[1] >= 0) close(sync_pipe[1]);
+    if (sync_pipe[0] >= 0) {
+        ssize_t n = read(sync_pipe[0], sync_out, sync_cap - 1);
+        sync_out[n > 0 ? (size_t)n : 0] = '\0';
+        close(sync_pipe[0]);
+    }
+    for (unsigned t = 0; t < threads; t++) {
+        for (unsigned i = 0; i < fbs[t].npeers; i++) {
+            if (fbs[t].peers[i].fd >= 0) close(fbs[t].peers[i].fd);
+        }
+        free(fbs[t].peers);
+        fbs[t].peers = NULL;
+    }
+    return m;
+}
+
 static int run_selftest(void) {
     /* 1. Nearest-rank quantile & +inf undelivered math */
     {
@@ -1933,102 +2331,134 @@ static int run_selftest(void) {
         bench_free(b);
     }
 
-    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_matrix_bench\",\"tests\":7}\n");
-    return 0;
-}
-
-int main(int argc, char **argv) {
-    signal(SIGPIPE, SIG_IGN);
-    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
-        return run_selftest();
-    }
-
-    const char *host = "127.0.0.1";
-    int port = 1883;
-    struct bench *b = calloc(1, sizeof(*b));
-    if (!b) die("calloc bench");
-    b->epfd = -1;
-    b->groups = 1;
-    b->pubs_per_group = 1;
-    b->subs_per_group = 1;
-    b->qos = 1;
-    b->payload_size = 256;
-    b->large_payload_size = 65536;
-    b->send_window = 64;
-    b->large_window = 0; /* 0 = auto min(send_window, 16) */
-    b->send_connect_rm = true;
-    b->rate_fast = 20000;
-    b->rate_large = 500;
-    b->warmup_ms = 0;
-    b->duration_ms = 2000;
-    b->keepalive_s = 30;
-    b->sync_fd = -1;
-    double late_ms = 1.0;
-    b->max_gen_util = 0.70;
-    b->max_lag_ms = 2.0;
-    b->min_submit_ratio = 0.99;
-    b->max_qos0_loss_pct = 0.0;
-
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
-        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--groups") && i + 1 < argc) b->groups = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--pubs-per-group") && i + 1 < argc) b->pubs_per_group = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--subs-per-group") && i + 1 < argc) b->subs_per_group = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--slow-subs") && i + 1 < argc) b->slow_subs = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--large-pairs") && i + 1 < argc) b->large_pairs = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--churners") && i + 1 < argc) b->churners = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--idle-conns") && i + 1 < argc) b->idle_conns = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--keepalive") && i + 1 < argc) b->keepalive_s = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--qos") && i + 1 < argc) b->qos = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--payload") && i + 1 < argc) b->payload_size = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--large-payload") && i + 1 < argc) b->large_payload_size = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--window") && i + 1 < argc) b->send_window = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--large-window") && i + 1 < argc) b->large_window = (unsigned)atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--no-connect-rm")) b->send_connect_rm = false;
-        else if (!strcmp(argv[i], "--rate") && i + 1 < argc) b->rate_fast = (uint64_t)atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--large-rate") && i + 1 < argc) b->rate_large = (uint64_t)atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--warmup-ms") && i + 1 < argc) b->warmup_ms = (uint64_t)atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--duration-ms") && i + 1 < argc) b->duration_ms = (uint64_t)atoll(argv[++i]);
-        else if (!strcmp(argv[i], "--sync-fd") && i + 1 < argc) b->sync_fd = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--late-ms") && i + 1 < argc) late_ms = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--max-gen-util") && i + 1 < argc) b->max_gen_util = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--max-lag-ms") && i + 1 < argc) b->max_lag_ms = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--min-submit-ratio") && i + 1 < argc) b->min_submit_ratio = atof(argv[++i]);
-        else if (!strcmp(argv[i], "--max-qos0-loss-pct") && i + 1 < argc) b->max_qos0_loss_pct = atof(argv[++i]);
-        else {
-            fprintf(stderr, "unknown option: %s\n", argv[i]);
-            bench_free(b);
-            return 2;
+    /* 8. The partition of the global fast schedule: every slot exactly once, in time order. */
+    {
+        for (unsigned P = 1; P <= 9; P++) {
+            for (unsigned n = 1; n <= P; n++) {
+                for (uint64_t N = 0; N <= 3 * P + 2; N++) {
+                    uint8_t seen[64] = {0};
+                    uint64_t total = 0;
+                    unsigned base = P / n, extra = P % n, q0 = 0;
+                    for (unsigned t = 0; t < n; t++) {
+                        unsigned m = base + (t < extra ? 1 : 0);
+                        uint64_t cnt = part_count(N, P, q0, m);
+                        total += cnt;
+                        uint64_t prev = 0;
+                        for (uint64_t j = 0; j < cnt; j++) {
+                            uint64_t g = part_global(j, P, q0, m);
+                            CHECK(g < N && !seen[g] && (j == 0 || g > prev), "slot once, in order");
+                            CHECK(g % P >= q0 && g % P < q0 + m, "slot of an owned publisher");
+                            seen[g] = 1;
+                            prev = g;
+                        }
+                        q0 += m;
+                    }
+                    CHECK(total == N, "partitions cover the schedule");
+                }
+            }
         }
     }
 
-    if (b->payload_size < 32 || b->large_payload_size < 32 || b->duration_ms == 0 ||
-        b->send_window == 0 || b->idle_conns > MAX_IDLE_CONNS) {
-        die("invalid args");
+    /* 9. Two real engines on threads over 5 groups (blocks of 3 and 2): one schedule, merged exactly. */
+    {
+        struct bench *bs[MAX_THREADS];
+        struct mfake_broker fbs[MAX_THREADS];
+        struct matrix_summary s;
+        char markers[128] = {0};
+        struct bench *m = run_matrix_socketpair_mt(2, 5, 2, 2000, 30, 150, -1, 0, bs, fbs, &s,
+                                                   markers, sizeof(markers));
+        CHECK(strcmp(markers, "MEAS_START\nMEAS_END\nDRAIN_END\n") == 0, "markers emitted once by the threads");
+        CHECK(s.generator_threads == 2, "two threads reported");
+        CHECK(m->scheduled_fast == 300 && m->submitted_fast == 300, "the whole schedule submitted");
+        CHECK(bs[0]->scheduled_fast == 180 && bs[1]->scheduled_fast == 120, "each block gets its publishers' share");
+        CHECK(m->expected_fast_deliveries == 600 && m->delivered_fast == 600, "fan-out of 2 delivered");
+        CHECK(m->fast_warmup_count == 60, "warm-up split exactly");
+        CHECK(s.unclassified_fast == 0 && !s.flag_accounting_error, "merged accounting exact");
+        struct u64_vec all = {0};
+        double umax = 0.0;
+        for (unsigned t = 0; t < 2; t++) {
+            for (size_t i = 0; i < bs[t]->lat_deliv_fast_co.len; i++) u64_vec_push(&all, bs[t]->lat_deliv_fast_co.data[i]);
+            if (s.thread_util[t] > umax) umax = s.thread_util[t];
+        }
+        if (all.len > 1) qsort(all.data, all.len, sizeof(uint64_t), cmp_u64);
+        double q[4];
+        fill_quantiles_with_inf(all.data, all.len, (size_t)m->expected_fast_deliveries, q);
+        for (int k = 0; k < 4; k++) CHECK(abs_d(q[k] - s.deliv_fast_ms[k]) < 1e-9, "merged quantiles from samples");
+        CHECK(s.generator_cpu_util == umax, "reported utilisation is the highest thread's");
+        u64_vec_free(&all);
+        if (!s.valid) fprintf(stderr, "Test 9 invalid: lag_p99=%.3f gen_u=%.3f\n", s.schedule_lag_ms[2], s.generator_cpu_util);
+        CHECK(s.valid, "healthy multi-thread matrix run valid");
+        merged_free(m);
+        bench_free(bs[0]);
+        bench_free(bs[1]);
     }
-    if (b->large_window == 0) b->large_window = (b->send_window < 16) ? b->send_window : 16;
-    if (b->keepalive_s < 1) b->keepalive_s = 1;
-    if (b->keepalive_s > 65535) b->keepalive_s = 65535;
-    b->late_threshold_ns = (uint64_t)(late_ms * 1e6);
-    b->max_wbuf_fast = (4ULL * (b->payload_size + 128ULL) > 256ULL * 1024ULL)
-                           ? (size_t)(4ULL * (b->payload_size + 128ULL))
-                           : (256ULL * 1024ULL);
-    b->max_wbuf_large = (4ULL * (b->large_payload_size + 128ULL) > 512ULL * 1024ULL)
-                            ? (size_t)(4ULL * (b->large_payload_size + 128ULL))
-                            : (512ULL * 1024ULL);
 
+    /* 10. Validity holds per thread: one thread's loss, saturation or lag invalidates the run. */
+    {
+        struct bench *bs[MAX_THREADS];
+        struct mfake_broker fbs[MAX_THREADS];
+        struct matrix_summary s;
+        struct bench *m = run_matrix_socketpair_mt(2, 2, 1, 1000, 0, 100, 1, 10, bs, fbs, &s, NULL, 0);
+        CHECK(s.flag_delivery_incomplete && !s.valid, "one thread's broker losing invalidates the run");
+        merged_free(m);
+        bench_free(bs[0]);
+        bench_free(bs[1]);
+
+        struct bench quiet = {0}, busy = {0};
+        quiet.max_gen_util = busy.max_gen_util = 0.70;
+        quiet.max_lag_ms = busy.max_lag_ms = 2.0;
+        quiet.duration_ms = busy.duration_ms = 1000;
+        quiet.meas_wall_start = busy.meas_wall_start = 0;
+        quiet.meas_wall_end = busy.meas_wall_end = NS_PER_SEC;
+        quiet.cpu_win_ns = NS_PER_SEC / 10;
+        busy.cpu_win_ns = 9 * NS_PER_SEC / 10;
+        struct bench *pair[2] = {&quiet, &busy};
+        memset(&s, 0, sizeof(s));
+        summary_threads(&s, pair, 2, &quiet);
+        CHECK(abs_d(s.generator_cpu_util_sum / 2.0 - 0.50) < 1e-9, "mean utilisation 0.50");
+        CHECK(s.flag_generator_saturated && abs_d(s.generator_cpu_util - 0.90) < 1e-9 && !s.valid,
+              "busiest thread decides saturation");
+
+        busy.cpu_win_ns = NS_PER_SEC / 10;
+        for (int i = 0; i < 5; i++) u64_vec_push(&quiet.lat_sched_lag, 5 * NS_PER_MS);
+        for (int i = 0; i < 1000; i++) u64_vec_push(&busy.lat_sched_lag, 0);
+        memset(&s, 0, sizeof(s));
+        s.schedule_lag_ms[2] = 0.0; /* the merged p99 of 1005 samples, 5 of them late */
+        summary_threads(&s, pair, 2, &quiet);
+        CHECK(s.thread_lag_p99_ms[0] > 4.9 && s.flag_schedule_lag_exceeded && !s.valid,
+              "the late thread's own lag p99 invalidates the run");
+        u64_vec_free(&quiet.lat_sched_lag);
+        u64_vec_free(&busy.lat_sched_lag);
+    }
+
+    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_matrix_bench\",\"tests\":10}\n");
+    return 0;
+}
+
+/* A bench for groups [g0, g1) (and, with extras, the large pairs, churners and idle
+ * connections), connected and with its CONNECTs queued; cfg holds the parsed options. */
+static struct bench *matrix_build_thread(const struct bench *cfg, unsigned g0, unsigned g1, bool extras,
+                                         unsigned t, unsigned threads) {
+    struct bench *b = calloc(1, sizeof(*b));
+    if (!b) die("calloc bench");
+    *b = *cfg;
+    b->thread_idx = t;
+    b->sync_fd = (t == 0) ? cfg->sync_fd : -1;
+    b->fast_gpubs = (threads > 1) ? cfg->groups * cfg->pubs_per_group : 0;
+    b->fast_q0 = g0 * cfg->pubs_per_group;
+    b->large_pairs = extras ? cfg->large_pairs : 0;
+    b->churners = extras ? cfg->churners : 0;
+    b->idle_conns = extras ? cfg->idle_conns : 0;
+    b->nconns = b->n_fast_pubs = b->n_large_pubs = b->n_churn = 0;
     b->epfd = epoll_create1(0);
     if (b->epfd < 0) die("epoll_create1");
-    b->addr.sin_family = AF_INET;
-    b->addr.sin_port = htons((uint16_t)port);
-    if (inet_pton(AF_INET, host, &b->addr.sin_addr) != 1) die("inet_pton");
 
-    b->conns_cap = b->groups * (b->pubs_per_group + b->subs_per_group) +
+    unsigned ngroups = g1 - g0;
+    b->conns_cap = ngroups * (b->pubs_per_group + b->subs_per_group) +
                    2 * b->large_pairs + b->churners + b->idle_conns;
     if (b->conns_cap == 0) die("zero connections");
     b->conns = calloc(b->conns_cap, sizeof(*b->conns));
-    b->fast_pub_indices = calloc(b->groups * b->pubs_per_group + 1, sizeof(unsigned));
+    b->fast_pub_indices = calloc(ngroups * b->pubs_per_group + 1, sizeof(unsigned));
     b->large_pub_indices = calloc(b->large_pairs + 1, sizeof(unsigned));
     b->churn_indices = calloc(b->churners + 1, sizeof(unsigned));
     b->payload_fast = malloc(b->payload_size);
@@ -2040,7 +2470,7 @@ int main(int argc, char **argv) {
     memset(b->payload_fast, 'F', b->payload_size);
     memset(b->payload_large, 'L', b->large_payload_size);
 
-    for (unsigned g = 0; g < b->groups; g++) {
+    for (unsigned g = g0; g < g1; g++) {
         for (unsigned s = 0; s < b->subs_per_group; s++) {
             struct conn *c = &b->conns[b->nconns];
             c->fd = -1;
@@ -2123,9 +2553,132 @@ int main(int argc, char **argv) {
         update_epoll(b, c);
         if ((k & 31) == 31) poll_once_ns(b, NS_PER_MS);
     }
+    return b;
+}
 
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0); /* least timer slack; inherited by threads */
+    if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
+        return run_selftest();
+    }
+    if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("{\"schema_version\":%u,\"suite\":\"arm64_matrix_bench\",\"source_sha256\":\"%s\","
+               "\"max_threads\":%u}\n", SCHEMA_VERSION, GEN_SOURCE_SHA256, MAX_THREADS);
+        return 0;
+    }
+
+    const char *host = "127.0.0.1";
+    int port = 1883;
+    struct bench *b = calloc(1, sizeof(*b));
+    if (!b) die("calloc bench");
+    b->epfd = -1;
+    b->groups = 1;
+    b->pubs_per_group = 1;
+    b->subs_per_group = 1;
+    b->qos = 1;
+    b->payload_size = 256;
+    b->large_payload_size = 65536;
+    b->send_window = 64;
+    b->large_window = 0; /* 0 = auto min(send_window, 16) */
+    b->send_connect_rm = true;
+    b->rate_fast = 20000;
+    b->rate_large = 500;
+    b->warmup_ms = 0;
+    b->duration_ms = 2000;
+    b->keepalive_s = 30;
+    b->sync_fd = -1;
+    double late_ms = 1.0;
+    b->max_gen_util = 0.70;
+    b->max_lag_ms = 2.0;
+    b->min_submit_ratio = 0.99;
+    b->max_qos0_loss_pct = 0.0;
+    unsigned threads = 1;
+    bool pin_threads = true;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--host") && i + 1 < argc) host = argv[++i];
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--groups") && i + 1 < argc) b->groups = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--pubs-per-group") && i + 1 < argc) b->pubs_per_group = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--subs-per-group") && i + 1 < argc) b->subs_per_group = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--slow-subs") && i + 1 < argc) b->slow_subs = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--large-pairs") && i + 1 < argc) b->large_pairs = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--churners") && i + 1 < argc) b->churners = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--idle-conns") && i + 1 < argc) b->idle_conns = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--keepalive") && i + 1 < argc) b->keepalive_s = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--qos") && i + 1 < argc) b->qos = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--payload") && i + 1 < argc) b->payload_size = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--large-payload") && i + 1 < argc) b->large_payload_size = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--window") && i + 1 < argc) b->send_window = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--large-window") && i + 1 < argc) b->large_window = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--no-connect-rm")) b->send_connect_rm = false;
+        else if (!strcmp(argv[i], "--rate") && i + 1 < argc) b->rate_fast = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--large-rate") && i + 1 < argc) b->rate_large = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--warmup-ms") && i + 1 < argc) b->warmup_ms = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--duration-ms") && i + 1 < argc) b->duration_ms = (uint64_t)atoll(argv[++i]);
+        else if (!strcmp(argv[i], "--sync-fd") && i + 1 < argc) b->sync_fd = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--late-ms") && i + 1 < argc) late_ms = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--max-gen-util") && i + 1 < argc) b->max_gen_util = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--max-lag-ms") && i + 1 < argc) b->max_lag_ms = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--min-submit-ratio") && i + 1 < argc) b->min_submit_ratio = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--max-qos0-loss-pct") && i + 1 < argc) b->max_qos0_loss_pct = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = (unsigned)atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--no-pin")) pin_threads = false;
+        else if (!strcmp(argv[i], "--write-mode") && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (!strcmp(m, "coalesced")) b->coalesce_writes = true;
+            else if (!strcmp(m, "per-message")) b->coalesce_writes = false;
+            else die("--write-mode per-message|coalesced");
+        }
+        else {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            bench_free(b);
+            return 2;
+        }
+    }
+
+    if (b->payload_size < 32 || b->large_payload_size < 32 || b->duration_ms == 0 ||
+        b->send_window == 0 || b->idle_conns > MAX_IDLE_CONNS) {
+        die("invalid args");
+    }
+    if (b->large_window == 0) b->large_window = (b->send_window < 16) ? b->send_window : 16;
+    if (b->keepalive_s < 1) b->keepalive_s = 1;
+    if (b->keepalive_s > 65535) b->keepalive_s = 65535;
+    b->late_threshold_ns = (uint64_t)(late_ms * 1e6);
+    b->max_wbuf_fast = (4ULL * (b->payload_size + 128ULL) > 256ULL * 1024ULL)
+                           ? (size_t)(4ULL * (b->payload_size + 128ULL))
+                           : (256ULL * 1024ULL);
+    b->max_wbuf_large = (4ULL * (b->large_payload_size + 128ULL) > 512ULL * 1024ULL)
+                            ? (size_t)(4ULL * (b->large_payload_size + 128ULL))
+                            : (512ULL * 1024ULL);
+
+    if (threads < 1 || threads > MAX_THREADS || threads > b->groups) die("--threads must be 1..min(16, GROUPS)");
+    b->addr.sin_family = AF_INET;
+    b->addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &b->addr.sin_addr) != 1) die("inet_pton");
+
+    /* b holds the parsed configuration; each thread gets a bench of its own. */
+    struct bench *bs[MAX_THREADS] = {0};
+    unsigned gbase = b->groups / threads, gextra = b->groups % threads, g0 = 0;
+    for (unsigned t = 0; t < threads; t++) {
+        unsigned g1 = g0 + gbase + (t < gextra ? 1 : 0);
+        bs[t] = matrix_build_thread(b, g0, g1, t == 0, t, threads);
+        g0 = g1;
+    }
+
+    g_mlocked = (mlockall(MCL_CURRENT) == 0);
     struct matrix_summary s;
-    run_matrix_engine(b, 20ULL * NS_PER_MS, NULL, NULL, &s);
+    struct bench *merged = NULL;
+    if (threads == 1) {
+        run_matrix_engine(bs[0], 20ULL * NS_PER_MS, NULL, NULL, &s);
+    } else {
+        merged = run_matrix_threads(bs, threads, 20ULL * NS_PER_MS, pin_threads, NULL, NULL, b->sync_fd, &s);
+    }
+    struct bench *cfg_b = b;
+    b = merged ? merged : bs[0];
+    b->groups = cfg_b->groups;
+    b->idle_conns = cfg_b->idle_conns;
 
     printf("{\"schema_version\":%u,\"groups\":%u,\"pubs_per_group\":%u,\"subs_per_group\":%u,"
            "\"slow_subs\":%u,\"large_pairs\":%u,\"churners\":%u,"
@@ -2201,6 +2754,14 @@ int main(int argc, char **argv) {
     fputs(",\"ack_fast_ms\":", stdout); print_lat4_json(s.ack_fast_ms);
     fputs(",\"ack_fast_submit_ms\":", stdout); print_lat4_json(s.ack_fast_submit_ms);
     fputs(",\"schedule_lag_ms\":", stdout); print_lat4_json(s.schedule_lag_ms);
+    printf(",\"generator_threads\":%u,\"generator_cpu_util_threads\":[", s.generator_threads);
+    for (unsigned t = 0; t < s.generator_threads && t < MAX_THREADS; t++) printf("%s%.4f", t ? "," : "", s.thread_util[t]);
+    fputs("],\"schedule_lag_p99_ms_threads\":[", stdout);
+    for (unsigned t = 0; t < s.generator_threads && t < MAX_THREADS; t++) printf("%s%.3f", t ? "," : "", s.thread_lag_p99_ms[t]);
+    printf("],\"generator_cpu_util_sum\":%.4f", s.generator_cpu_util_sum);
+    printf(",\"write_mode\":\"%s\",\"timer_slack_ns\":%d,\"mlockall\":%s,\"involuntary_switches\":%ld,\"minor_faults\":%ld",
+           b->coalesce_writes ? "coalesced" : "per-message", prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0),
+           g_mlocked ? "true" : "false", s.nivcsw, s.minflt);
     printf(",\"schedule_lag_max_ms\":%.3f,"
            "\"generator_cpu_window_s\":%.4f,\"generator_cpu_steady_s\":%.4f,"
            "\"generator_cpu_util\":%.4f,"
@@ -2230,13 +2791,18 @@ int main(int argc, char **argv) {
     print_invalid_reasons_json(&s);
     printf("}\n");
 
-    for (unsigned i = 0; i < b->nconns; i++) {
-        struct conn *c = &b->conns[i];
-        if (c->fd >= 0 && !c->failed) {
-            send_disconnect(c);
-            flush_conn(b, c);
+    for (unsigned t = 0; t < threads; t++) {
+        struct bench *tb = bs[t];
+        for (unsigned i = 0; i < tb->nconns; i++) {
+            struct conn *c = &tb->conns[i];
+            if (c->fd >= 0 && !c->failed) {
+                send_disconnect(c);
+                flush_conn(tb, c);
+            }
         }
+        bench_free(tb);
     }
-    bench_free(b);
+    if (merged) merged_free(merged);
+    bench_free(cfg_b);
     return 0;
 }

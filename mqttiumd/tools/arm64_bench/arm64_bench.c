@@ -14,6 +14,11 @@
  *    excluded warm-up (--warmup-ms), pre-drain MEAS_START/MEAS_END + DRAIN_END
  *    markers (--sync-fd), idle keep-alive connections (--idle-conns, --keepalive),
  *    and real-loop socketpair fake-broker self-tests (--selftest).
+ *  - --threads N: N generator threads, each owning a disjoint set of pairs with its
+ *    own epoll set and its share of the one global schedule (slot i -> pair i % P at
+ *    start + i/rate, exactly as with one thread). Latency percentiles are merged from
+ *    the threads' samples; CPU utilisation and schedule lag are judged per thread.
+ *  - --version prints the schema version and the digest of the source it was built from.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -24,6 +29,8 @@
 #include <netinet/tcp.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,6 +38,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,6 +50,10 @@
 #define MAX_IDLE_CONNS 65536
 #define MAX_EVENTS 8000000
 #define IO_BUF_SIZE 65536
+#define MAX_THREADS 16
+#ifndef GEN_SOURCE_SHA256
+#define GEN_SOURCE_SHA256 "unknown"
+#endif
 
 static const uint64_t NS_PER_SEC = 1000000000ULL;
 static const uint64_t NS_PER_MS = 1000000ULL;
@@ -54,6 +68,38 @@ static uint64_t proc_cpu_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
     return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t thread_cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+/* A partition owns pairs [p0, p0 + m) of P. Slot i of the global schedule belongs to
+ * pair i % P, so the partition's slots are, in time order, j -> (j / m) * P + p0 + j % m. */
+static uint64_t part_global(uint64_t j, unsigned P, unsigned p0, unsigned m) {
+    return (j / m) * (uint64_t)P + p0 + (j % m);
+}
+
+/* Number of the first n global slots that belong to the partition. */
+static uint64_t part_count(uint64_t n, unsigned P, unsigned p0, unsigned m) {
+    uint64_t rem = n % P;
+    uint64_t extra = (rem > p0) ? ((rem - p0 < m) ? rem - p0 : m) : 0;
+    return (n / P) * m + extra;
+}
+
+static bool g_mlocked = false;
+
+/* The generator's own wake-up lateness is counted as latency from the scheduled time, so
+ * timers fire with the least slack (default 50 us) and memory is locked when allowed. */
+static void prepare_process_timing(void) {
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0); /* inherited by the threads created later */
+}
+
+/* After every buffer is allocated and written once (no page fault in the loop). */
+static void lock_memory(void) {
+    g_mlocked = (mlockall(MCL_CURRENT) == 0);
 }
 
 static void die(const char *msg) {
@@ -237,6 +283,32 @@ struct bench {
     uint64_t invalid;
     uint64_t disconnects;
     uint64_t stray_ack;
+
+    /* Partition of the global schedule (single thread: gpairs == pairs, p0 == 0). */
+    unsigned gpairs;
+    unsigned p0;
+    unsigned thread_idx;
+    bool emit_drain_end;
+    /* Diagnostic: poll without sleeping when the next deadline is closer than this (v1's
+     * busy wait); 0 = always sleep. Burns CPU: a run with it is generator-saturated. */
+    uint64_t spin_below_ns;
+    /* One send() per PUBLISH (a client per publisher, the old generator's load) or one per
+     * publisher per round (coalesced). */
+    bool coalesce_writes;
+    uint64_t last_wake_ns;
+
+    /* Stall diagnostics over the window, this thread: longest busy stretch of the loop,
+     * latest wake-up past its deadline, preemptions, page faults. */
+    uint64_t loop_work_max_ns;
+    uint64_t wake_late_max_ns;
+    uint64_t lag_over_1ms;
+    long nivcsw, nvcsw, minflt, majflt;
+
+    /* This engine's measurement window and its thread's CPU over it. */
+    uint64_t meas_wall_start;
+    uint64_t meas_wall_end;
+    uint64_t cpu_win_ns;
+    uint64_t cpu_drain_ns;
 };
 
 /* Sentinel representing +inf (undelivered at this percentile; printed as JSON null). */
@@ -286,7 +358,23 @@ struct bench_stats {
 
     double generator_cpu_window_s;
     double generator_cpu_steady_s;
-    double generator_cpu_util;
+    double generator_cpu_util; /* the highest thread's, each normalised to one core */
+    double generator_cpu_util_sum;
+    unsigned generator_threads;
+    double thread_util[MAX_THREADS];
+    double thread_lag_p99_ms[MAX_THREADS];
+    double loop_work_max_ms;
+    double wake_late_max_ms;
+    uint64_t lag_over_1ms;
+    long nivcsw, nvcsw, minflt, majflt;
+
+    uint64_t invalid;
+    uint64_t stray_ack;
+    uint64_t disconnects;
+    uint64_t idle_pings_sent;
+    uint64_t idle_pings_recv;
+    uint64_t idle_ping_timeouts;
+    uint64_t idle_disconnects;
 
     bool valid;
     bool flag_generator_saturated;
@@ -548,7 +636,9 @@ static bool send_publish(struct bench *b, struct conn *c, uint64_t idx, uint64_t
     return true;
 }
 
-static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const uint8_t *body, size_t len) {
+/* rx_ns: the time recv() returned the bytes of this packet (one clock read per recv). */
+static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const uint8_t *body, size_t len,
+                          uint64_t rx_ns) {
     uint8_t ptype = first >> 4;
     if (ptype == 2) { /* CONNACK */
         if (len >= 2 && body[1] == 0) {
@@ -605,7 +695,7 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const 
         c->pid_to_idx[pid] = 0;
         if (c->inflight > 0) c->inflight--;
         struct msg_rec *r = &b->recs[idx1 - 1];
-        r->ack_ns = now_ns();
+        r->ack_ns = rx_ns;
         r->ack_reason = reason;
     } else if (ptype == 3) { /* PUBLISH */
         uint8_t qos = (first >> 1) & 3;
@@ -635,7 +725,7 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const 
         }
         struct msg_rec *r = &b->recs[idx];
         if (r->copies++ == 0) {
-            r->recv_ns = now_ns();
+            r->recv_ns = rx_ns;
         }
         if (qos == 1) {
             uint8_t ack[4] = {0x40, 2, (uint8_t)(pid >> 8), (uint8_t)(pid & 0xff)};
@@ -660,8 +750,10 @@ static void conn_read(struct bench *b, struct conn *c) {
             c->rcap = ncap;
         }
         ssize_t n;
+        size_t space = c->rcap - c->rlen;
+        bool drained = false;
         if (c->use_tls) {
-            n = SSL_read(c->ssl, c->rbuf + c->rlen, (int)(c->rcap - c->rlen));
+            n = SSL_read(c->ssl, c->rbuf + c->rlen, (int)space);
             if (n <= 0) {
                 int err = SSL_get_error(c->ssl, (int)n);
                 if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) break;
@@ -669,7 +761,7 @@ static void conn_read(struct bench *b, struct conn *c) {
                 return;
             }
         } else {
-            n = recv(c->fd, c->rbuf + c->rlen, c->rcap - c->rlen, 0);
+            n = recv(c->fd, c->rbuf + c->rlen, space, 0);
             if (n < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
                 conn_close(b, c);
@@ -679,7 +771,11 @@ static void conn_read(struct bench *b, struct conn *c) {
                 conn_close(b, c);
                 return;
             }
+            /* A short read emptied the socket: level-triggered epoll reports the next
+             * bytes, so the recv that would only return EAGAIN is not made. */
+            drained = ((size_t)n < space);
         }
+        uint64_t rx_ns = now_ns();
         c->rlen += (size_t)n;
         size_t off = 0;
         while (off + 2 <= c->rlen) {
@@ -698,7 +794,7 @@ static void conn_read(struct bench *b, struct conn *c) {
             }
             if (!complete_hdr) break;
             if (pos + rem > c->rlen) break;
-            handle_packet(b, c, first, c->rbuf + pos, rem);
+            handle_packet(b, c, first, c->rbuf + pos, rem, rx_ns);
             if (c->failed) return;
             off = pos + rem;
         }
@@ -706,6 +802,7 @@ static void conn_read(struct bench *b, struct conn *c) {
             if (off < c->rlen) memmove(c->rbuf, c->rbuf + off, c->rlen - off);
             c->rlen -= off;
         }
+        if (drained) break;
     }
     if (!c->failed && c->wlen > c->woff) conn_flush(b, c);
 }
@@ -777,6 +874,7 @@ static void poll_once_ns(struct bench *b, int64_t timeout_ns) {
             n = epoll_wait(b->epfd, evs, 256, ms);
         }
     }
+    b->last_wake_ns = now_ns();
     if (n < 0) return;
     for (int i = 0; i < n; i++) {
         struct conn *c = evs[i].data.ptr;
@@ -895,27 +993,89 @@ static uint64_t next_idle_ping_deadline(const struct bench *b) {
     return b->conns[2 * b->pairs + b->idle_ping_cursor].next_ping_ns;
 }
 
-static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_t end_ns,
-                          double gen_cpu_win_s, double gen_cpu_steady_s,
-                          double gen_cpu_util, struct bench_stats *st) {
-    memset(st, 0, sizeof(*st));
-    st->scheduled = b->meas_count;
-    st->warmup_scheduled = b->warmup_count;
-    st->generator_cpu_window_s = gen_cpu_win_s;
-    st->generator_cpu_steady_s = gen_cpu_steady_s;
-    st->generator_cpu_util = gen_cpu_util;
+struct u64v {
+    uint64_t *data;
+    size_t len;
+    size_t cap;
+};
+
+static void u64v_push(struct u64v *v, uint64_t x) {
+    if (v->len == v->cap) {
+        size_t ncap = v->cap ? v->cap * 2 : 4096;
+        uint64_t *nd = realloc(v->data, ncap * sizeof(*nd));
+        if (!nd) die("realloc u64v");
+        v->data = nd;
+        v->cap = ncap;
+    }
+    v->data[v->len++] = x;
+}
+
+static void u64v_sort(struct u64v *v) {
+    if (v->len > 1) qsort(v->data, v->len, sizeof(uint64_t), cmp_u64);
+}
+
+static void u64v_free(struct u64v *v) {
+    free(v->data);
+    v->data = NULL;
+    v->len = v->cap = 0;
+}
+
+/* Statistics of one or several engines (threads): counters add, latency samples are
+ * concatenated, so merged percentiles are exact over the union of the samples. */
+struct stats_acc {
+    struct bench_stats st;
+    struct u64v deliv_co, deliv_sub, ack_co, ack_sub, lag;
+    uint64_t max_lag_ns;
+    unsigned wmin, wmax, brm;
+    double max_thread_lag_p99_ms;
+};
+
+static void stats_acc_init(struct stats_acc *a) {
+    memset(a, 0, sizeof(*a));
+    a->wmin = UINT32_MAX;
+}
+
+static void stats_acc_free(struct stats_acc *a) {
+    u64v_free(&a->deliv_co);
+    u64v_free(&a->deliv_sub);
+    u64v_free(&a->ack_co);
+    u64v_free(&a->ack_sub);
+    u64v_free(&a->lag);
+}
+
+static void stats_add(struct stats_acc *a, const struct bench *b, uint64_t meas_start_ns, uint64_t end_ns,
+                      double gen_cpu_win_s, double gen_cpu_steady_s, double gen_cpu_util) {
+    struct bench_stats *st = &a->st;
+    st->scheduled += b->meas_count;
+    st->warmup_scheduled += b->warmup_count;
+    st->generator_cpu_window_s += gen_cpu_win_s;
+    st->generator_cpu_steady_s += gen_cpu_steady_s;
+    st->generator_cpu_util_sum += gen_cpu_util;
+    if (gen_cpu_util > st->generator_cpu_util) st->generator_cpu_util = gen_cpu_util;
+    unsigned t = st->generator_threads++;
+    if (t < MAX_THREADS) st->thread_util[t] = gen_cpu_util;
+
+    if ((double)b->loop_work_max_ns / 1e6 > st->loop_work_max_ms) st->loop_work_max_ms = (double)b->loop_work_max_ns / 1e6;
+    if ((double)b->wake_late_max_ns / 1e6 > st->wake_late_max_ms) st->wake_late_max_ms = (double)b->wake_late_max_ns / 1e6;
+    st->nivcsw += b->nivcsw;
+    st->nvcsw += b->nvcsw;
+    st->minflt += b->minflt;
+    st->majflt += b->majflt;
+    st->invalid += b->invalid;
+    st->stray_ack += b->stray_ack;
+    st->disconnects += b->disconnects;
+    st->idle_pings_sent += b->idle_pings_sent;
+    st->idle_pings_recv += b->idle_pings_recv;
+    st->idle_ping_timeouts += b->idle_ping_timeouts;
+    st->idle_disconnects += b->idle_disconnects;
 
     if (b->pairs > 0 && b->conns) {
-        unsigned wmin = UINT32_MAX, wmax = 0, brm = 0;
         for (unsigned p = 0; p < b->pairs; p++) {
             const struct conn *pub = &b->conns[b->pairs + p];
-            if (pub->max_inflight < wmin) wmin = pub->max_inflight;
-            if (pub->max_inflight > wmax) wmax = pub->max_inflight;
-            if (pub->broker_rm > 0 && (brm == 0 || pub->broker_rm < brm)) brm = pub->broker_rm;
+            if (pub->max_inflight < a->wmin) a->wmin = pub->max_inflight;
+            if (pub->max_inflight > a->wmax) a->wmax = pub->max_inflight;
+            if (pub->broker_rm > 0 && (a->brm == 0 || pub->broker_rm < a->brm)) a->brm = pub->broker_rm;
         }
-        st->effective_window_min = (wmin == UINT32_MAX) ? b->send_window : wmin;
-        st->effective_window_max = wmax;
-        st->broker_receive_maximum = brm;
     }
 
     for (uint64_t i = 0; i < b->warmup_count; i++) {
@@ -930,25 +1090,16 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
         }
     }
 
-    size_t cap = (size_t)(b->meas_count ? b->meas_count : 1);
-    uint64_t *deliv_co = malloc(cap * sizeof(uint64_t));
-    uint64_t *deliv_sub = malloc(cap * sizeof(uint64_t));
-    uint64_t *ack_co = malloc(cap * sizeof(uint64_t));
-    uint64_t *ack_sub = malloc(cap * sizeof(uint64_t));
-    uint64_t *sched_lag = malloc(cap * sizeof(uint64_t));
-    if (!deliv_co || !deliv_sub || !ack_co || !ack_sub || !sched_lag) die("malloc lat arrays");
-
-    size_t deliv_co_n = 0, deliv_sub_n = 0, ack_co_n = 0, ack_sub_n = 0, lag_n = 0;
-    uint64_t max_lag_ns = 0;
-
+    struct u64v lag_t = {0};
     for (uint64_t i = b->warmup_count; i < b->total_count; i++) {
         const struct msg_rec *r = &b->recs[i];
         switch (r->disp) {
             case DISP_SUBMITTED: {
                 st->submitted++;
                 uint64_t lag = (r->submitted_ns >= r->scheduled_ns) ? (r->submitted_ns - r->scheduled_ns) : 0;
-                sched_lag[lag_n++] = lag;
-                if (lag > max_lag_ns) max_lag_ns = lag;
+                u64v_push(&lag_t, lag);
+                if (lag > a->max_lag_ns) a->max_lag_ns = lag;
+                if (lag > NS_PER_MS) st->lag_over_1ms++;
                 if (r->delayed_by_window || lag > b->late_threshold_ns) {
                     st->submitted_late++;
                 }
@@ -956,8 +1107,8 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
                     if (r->ack_ns) {
                         if (r->ack_reason < 128) {
                             st->acked_ok++;
-                            if (r->ack_ns >= r->scheduled_ns) ack_co[ack_co_n++] = r->ack_ns - r->scheduled_ns;
-                            if (r->ack_ns >= r->submitted_ns) ack_sub[ack_sub_n++] = r->ack_ns - r->submitted_ns;
+                            if (r->ack_ns >= r->scheduled_ns) u64v_push(&a->ack_co, r->ack_ns - r->scheduled_ns);
+                            if (r->ack_ns >= r->submitted_ns) u64v_push(&a->ack_sub, r->ack_ns - r->submitted_ns);
                             if (!r->recv_ns) st->ack_no_deliv++;
                         } else {
                             st->acked_refused++;
@@ -992,12 +1143,27 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
                 if (r->recv_ns >= meas_start_ns) st->window_deliveries++;
             }
             if (r->submitted_ns) {
-                if (r->recv_ns >= r->scheduled_ns) deliv_co[deliv_co_n++] = r->recv_ns - r->scheduled_ns;
-                if (r->recv_ns >= r->submitted_ns) deliv_sub[deliv_sub_n++] = r->recv_ns - r->submitted_ns;
+                if (r->recv_ns >= r->scheduled_ns) u64v_push(&a->deliv_co, r->recv_ns - r->scheduled_ns);
+                if (r->recv_ns >= r->submitted_ns) u64v_push(&a->deliv_sub, r->recv_ns - r->submitted_ns);
             }
             if (r->copies > 1) st->duplicates += r->copies - 1;
         }
     }
+    /* Schedule lag is judged per thread: a lagging thread is not hidden by a quiet one. */
+    u64v_sort(&lag_t);
+    double lag_p99 = quantile_u64_ms(lag_t.data, lag_t.len, 990);
+    if (t < MAX_THREADS) st->thread_lag_p99_ms[t] = lag_p99;
+    if (lag_p99 > a->max_thread_lag_p99_ms) a->max_thread_lag_p99_ms = lag_p99;
+    for (size_t k = 0; k < lag_t.len; k++) u64v_push(&a->lag, lag_t.data[k]);
+    u64v_free(&lag_t);
+}
+
+/* cfg: the configuration and thresholds (any thread's engine). */
+static void stats_finish(struct stats_acc *a, const struct bench *cfg, struct bench_stats *out) {
+    struct bench_stats *st = &a->st;
+    st->effective_window_min = (a->wmin == UINT32_MAX) ? cfg->send_window : a->wmin;
+    st->effective_window_max = a->wmax;
+    st->broker_receive_maximum = a->brm;
 
     st->undelivered = (st->scheduled > st->received) ? (st->scheduled - st->received) : 0;
     if (st->scheduled > 0) {
@@ -1008,44 +1174,39 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
         st->submit_loss_pct = 100.0 * (double)(st->submitted - st->received) / (double)st->submitted;
     }
 
-    qsort(deliv_co, deliv_co_n, sizeof(uint64_t), cmp_u64);
-    qsort(deliv_sub, deliv_sub_n, sizeof(uint64_t), cmp_u64);
-    qsort(ack_co, ack_co_n, sizeof(uint64_t), cmp_u64);
-    qsort(ack_sub, ack_sub_n, sizeof(uint64_t), cmp_u64);
-    qsort(sched_lag, lag_n, sizeof(uint64_t), cmp_u64);
+    u64v_sort(&a->deliv_co);
+    u64v_sort(&a->deliv_sub);
+    u64v_sort(&a->ack_co);
+    u64v_sort(&a->ack_sub);
+    u64v_sort(&a->lag);
 
     /* CO-free delivery percentiles over ALL scheduled slots (undelivered = +inf / null) */
-    fill_quantiles_with_inf(deliv_co, deliv_co_n, (size_t)st->scheduled, st->deliv_ms);
-    fill_quantiles(deliv_sub, deliv_sub_n, st->deliv_submit_ms);
-    fill_quantiles(ack_co, ack_co_n, st->ack_ms);
-    fill_quantiles(ack_sub, ack_sub_n, st->ack_submit_ms);
-    fill_quantiles(sched_lag, lag_n, st->schedule_lag_ms);
-    st->schedule_lag_max_ms = (double)max_lag_ns / 1e6;
+    fill_quantiles_with_inf(a->deliv_co.data, a->deliv_co.len, (size_t)st->scheduled, st->deliv_ms);
+    fill_quantiles(a->deliv_sub.data, a->deliv_sub.len, st->deliv_submit_ms);
+    fill_quantiles(a->ack_co.data, a->ack_co.len, st->ack_ms);
+    fill_quantiles(a->ack_sub.data, a->ack_sub.len, st->ack_submit_ms);
+    fill_quantiles(a->lag.data, a->lag.len, st->schedule_lag_ms);
+    st->schedule_lag_max_ms = (double)a->max_lag_ns / 1e6;
 
-    free(deliv_co);
-    free(deliv_sub);
-    free(ack_co);
-    free(ack_sub);
-    free(sched_lag);
-
-    st->flag_generator_saturated = (st->generator_cpu_util > b->max_gen_util);
-    st->flag_schedule_lag_exceeded = (st->schedule_lag_ms[2] > b->max_lag_ms);
+    st->flag_generator_saturated = (st->generator_cpu_util > cfg->max_gen_util);
+    st->flag_schedule_lag_exceeded =
+        (st->schedule_lag_ms[2] > cfg->max_lag_ms || a->max_thread_lag_p99_ms > cfg->max_lag_ms);
     st->flag_under_submitted =
-        (st->scheduled > 0 && (double)st->submitted < b->min_submit_ratio * (double)st->scheduled);
+        (st->scheduled > 0 && (double)st->submitted < cfg->min_submit_ratio * (double)st->scheduled);
     st->flag_dropped_by_window = (st->dropped_by_window > 0);
     st->flag_dropped_by_wbuf = (st->dropped_by_wbuf > 0);
-    if (b->qos == 1) {
+    if (cfg->qos == 1) {
         st->flag_delivery_incomplete =
             (st->received < st->submitted || st->ack_missing > 0 || st->ack_no_deliv > 0);
     } else {
         /* QoS 0 loss invalidates a run whenever undelivered_pct exceeds threshold (default 0%). */
-        st->flag_delivery_incomplete = (st->undelivered_pct > b->max_qos0_loss_pct);
+        st->flag_delivery_incomplete = (st->undelivered_pct > cfg->max_qos0_loss_pct);
     }
     st->flag_duplicates = (st->duplicates > 0);
     st->flag_refusals = (st->acked_refused > 0);
-    st->flag_disconnects = (b->disconnects > 0 || st->dropped_failed > 0);
-    st->flag_invalid_packets = (b->invalid > 0 || b->stray_ack > 0);
-    st->flag_idle_ping_missed = (b->idle_disconnects > 0 || b->idle_ping_timeouts > 0);
+    st->flag_disconnects = (st->disconnects > 0 || st->dropped_failed > 0);
+    st->flag_invalid_packets = (st->invalid > 0 || st->stray_ack > 0);
+    st->flag_idle_ping_missed = (st->idle_disconnects > 0 || st->idle_ping_timeouts > 0);
     st->flag_accounting_error =
         (st->unclassified_slots > 0 ||
          st->submitted + st->dropped_by_window + st->dropped_by_wbuf +
@@ -1058,6 +1219,17 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
                   st->flag_duplicates || st->flag_refusals ||
                   st->flag_disconnects || st->flag_invalid_packets ||
                   st->flag_idle_ping_missed || st->flag_accounting_error);
+    *out = *st;
+}
+
+static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_t end_ns,
+                          double gen_cpu_win_s, double gen_cpu_steady_s,
+                          double gen_cpu_util, struct bench_stats *st) {
+    struct stats_acc a;
+    stats_acc_init(&a);
+    stats_add(&a, b, meas_start_ns, end_ns, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util);
+    stats_finish(&a, b, st);
+    stats_acc_free(&a);
 }
 
 static void print_invalid_reasons_json(const struct bench_stats *st) {
@@ -1128,15 +1300,30 @@ static void print_stats_json(const struct bench *b, const struct bench_stats *st
            st->window_deliveries, st->undelivered,
            st->undelivered_pct, st->shortfall_pct, st->submit_loss_pct,
            (double)st->received / dur_s, (double)st->in_window / dur_s, st->duplicates,
-           st->ack_no_deliv, b->invalid, b->stray_ack,
-           b->disconnects,
-           b->idle_pings_sent, b->idle_pings_recv,
-           b->idle_ping_timeouts, b->idle_disconnects);
+           st->ack_no_deliv, st->invalid, st->stray_ack,
+           st->disconnects,
+           st->idle_pings_sent, st->idle_pings_recv,
+           st->idle_ping_timeouts, st->idle_disconnects);
     fputs("\"deliv_ms\":", stdout); print_lat4_json(st->deliv_ms);
     fputs(",\"deliv_submit_ms\":", stdout); print_lat4_json(st->deliv_submit_ms);
     fputs(",\"ack_ms\":", stdout); print_lat4_json(st->ack_ms);
     fputs(",\"ack_submit_ms\":", stdout); print_lat4_json(st->ack_submit_ms);
     fputs(",\"schedule_lag_ms\":", stdout); print_lat4_json(st->schedule_lag_ms);
+    printf(",\"spin_below_us\":%" PRIu64 ",\"write_mode\":\"%s\",\"timer_slack_ns\":%d,\"mlockall\":%s",
+           (uint64_t)(b->spin_below_ns / 1000ULL), b->coalesce_writes ? "coalesced" : "per-message",
+           prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0), g_mlocked ? "true" : "false");
+    printf(",\"loop_work_max_ms\":%.3f,\"wake_late_max_ms\":%.3f,\"lag_over_1ms\":%" PRIu64
+           ",\"involuntary_switches\":%ld,\"voluntary_switches\":%ld,\"minor_faults\":%ld,\"major_faults\":%ld",
+           st->loop_work_max_ms, st->wake_late_max_ms, st->lag_over_1ms, st->nivcsw, st->nvcsw, st->minflt, st->majflt);
+    printf(",\"generator_threads\":%u,\"generator_cpu_util_threads\":[", st->generator_threads);
+    for (unsigned t = 0; t < st->generator_threads && t < MAX_THREADS; t++) {
+        printf("%s%.4f", t ? "," : "", st->thread_util[t]);
+    }
+    fputs("],\"schedule_lag_p99_ms_threads\":[", stdout);
+    for (unsigned t = 0; t < st->generator_threads && t < MAX_THREADS; t++) {
+        printf("%s%.3f", t ? "," : "", st->thread_lag_p99_ms[t]);
+    }
+    printf("],\"generator_cpu_util_sum\":%.4f", st->generator_cpu_util_sum);
     printf(",\"schedule_lag_max_ms\":%.3f,"
            "\"generator_cpu_window_s\":%.4f,\"generator_cpu_steady_s\":%.4f,"
            "\"generator_cpu_util\":%.4f,"
@@ -1191,11 +1378,8 @@ static void bench_free(struct bench *b) {
 
 typedef void (*loop_hook_fn)(void *ctx, uint64_t now);
 
-/* Real production handshake + open-loop send + drain + stats engine.
- * Driven identically by real TCP/TLS runs (hook=NULL) and socketpair selftests. */
-static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
-                             loop_hook_fn hook, void *hook_ctx,
-                             struct bench_stats *out_stats) {
+/* Waits for every connection's CONNACK (and SUBACK for subscribers). */
+static void engine_handshake(struct bench *b, loop_hook_fn hook, void *hook_ctx) {
     uint64_t ready_deadline = now_ns() + 30ULL * NS_PER_SEC;
     while (now_ns() < ready_deadline) {
         if (hook) hook(hook_ctx, now_ns());
@@ -1212,18 +1396,24 @@ static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
         struct conn *c = &b->conns[i];
         if (!c->connected || (c->role == ROLE_SUB && !c->subscribed)) die("handshake timeout");
     }
+}
 
-    uint64_t warmup_start = now_ns() + lead_in_ns;
+/* Open-loop send + drain of this engine's partition of the schedule that starts at
+ * warmup_start. Records the window and this thread's CPU over it in b. */
+static void engine_loop(struct bench *b, uint64_t warmup_start, loop_hook_fn hook, void *hook_ctx) {
     uint64_t meas_start = warmup_start + (uint64_t)b->warmup_ms * NS_PER_MS;
     uint64_t end = meas_start + (uint64_t)b->duration_ms * NS_PER_MS;
     uint64_t drain_ms = b->drain_ms ? b->drain_ms : ((b->qos == 1) ? 15000ULL : 800ULL);
     uint64_t stop = end + drain_ms * NS_PER_MS;
+    unsigned gpairs = b->gpairs ? b->gpairs : b->pairs;
 
     for (uint64_t i = 0; i < b->warmup_count; i++) {
-        b->recs[i].scheduled_ns = warmup_start + (i * NS_PER_SEC) / b->rate;
+        uint64_t g = part_global(i, gpairs, b->p0, b->pairs);
+        b->recs[i].scheduled_ns = warmup_start + (g * NS_PER_SEC) / b->rate;
     }
     for (uint64_t i = 0; i < b->meas_count; i++) {
-        b->recs[b->warmup_count + i].scheduled_ns = meas_start + (i * NS_PER_SEC) / b->rate;
+        uint64_t g = part_global(i, gpairs, b->p0, b->pairs);
+        b->recs[b->warmup_count + i].scheduled_ns = meas_start + (g * NS_PER_SEC) / b->rate;
     }
 
     init_idle_ping_ring(b, warmup_start);
@@ -1236,22 +1426,31 @@ static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
     bool finalized_tail = false;
     uint64_t meas_wall_start = 0, meas_wall_end = 0;
     uint64_t gen_cpu_start = 0, gen_cpu_win_end = 0;
+    struct rusage ru0 = {0}, ru1 = {0};
+    uint64_t wake_deadline = 0; /* deadline of the last sleep with a timeout, 0 = none */
 
     while (true) {
         uint64_t now = now_ns();
         if (hook) hook(hook_ctx, now);
         if (now >= stop) break;
+        bool in_window = meas_started && !meas_ended;
+        if (in_window && wake_deadline && b->last_wake_ns > wake_deadline &&
+            b->last_wake_ns - wake_deadline > b->wake_late_max_ns) {
+            b->wake_late_max_ns = b->last_wake_ns - wake_deadline;
+        }
 
         if (!meas_started && now >= meas_start) {
             meas_started = true;
             meas_wall_start = now;
-            gen_cpu_start = proc_cpu_ns();
+            gen_cpu_start = thread_cpu_ns();
+            getrusage(RUSAGE_THREAD, &ru0);
             sync_emit(b->sync_fd, "MEAS_START\n");
         }
         if (meas_started && !meas_ended && now >= end) {
             meas_ended = true;
             meas_wall_end = now;
-            gen_cpu_win_end = proc_cpu_ns();
+            gen_cpu_win_end = thread_cpu_ns();
+            getrusage(RUSAGE_THREAD, &ru1);
             sync_emit(b->sync_fd, "MEAS_END\n");
             finalize_unsubmitted_slots(b, next_idx);
             finalized_tail = true;
@@ -1263,6 +1462,8 @@ static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
             schedule_enqueue_due(b, &next_idx, now, meas_start, end, &warmup_flushed);
             unsigned sent_batch = 0;
             bool flushed_any = false;
+            /* One clock read per round: every publish of the round leaves in the same send(). */
+            uint64_t submit_ts = now_ns();
             while (sent_batch < 256) {
                 bool progress = false;
                 for (unsigned k = 0; k < b->pairs && sent_batch < 256; k++) {
@@ -1270,12 +1471,15 @@ static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
                     struct conn *pub = &b->conns[b->pairs + p];
                     if (pub->pq.len == 0 || !can_send_publish(b, pub)) continue;
                     uint64_t idx = pq_peek(&pub->pq);
-                    uint64_t submit_ts = now_ns();
                     if (send_publish(b, pub, idx, submit_ts)) {
                         (void)pq_pop(&pub->pq);
                         sent_batch++;
                         flushed_any = true;
                         progress = true;
+                        if (!b->coalesce_writes) {
+                            conn_flush(b, pub); /* this PUBLISH in its own send() */
+                            submit_ts = now_ns();
+                        }
                     }
                 }
                 pub_rr = (pub_rr + 1) % b->pairs;
@@ -1340,12 +1544,18 @@ static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
             if (ping_dl < deadline) deadline = ping_dl;
             timeout_ns = (deadline > now) ? (int64_t)(deadline - now) : 0;
             if (hook && timeout_ns > (int64_t)(NS_PER_MS / 2)) timeout_ns = (int64_t)(NS_PER_MS / 2);
+            if (b->spin_below_ns && now < end && timeout_ns < (int64_t)b->spin_below_ns) timeout_ns = 0;
         }
+        if (in_window) {
+            uint64_t work = now_ns() - now;
+            if (work > b->loop_work_max_ns) b->loop_work_max_ns = work;
+        }
+        wake_deadline = (timeout_ns > 0) ? now + (uint64_t)timeout_ns : 0;
         poll_once_ns(b, timeout_ns);
     }
 
     if (!finalized_tail) finalize_unsubmitted_slots(b, next_idx);
-    uint64_t gen_cpu_drain_end = proc_cpu_ns();
+    uint64_t gen_cpu_drain_end = thread_cpu_ns();
     if (!meas_started) {
         meas_wall_start = meas_start;
         gen_cpu_start = gen_cpu_drain_end;
@@ -1353,19 +1563,115 @@ static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
     if (!meas_ended) {
         meas_wall_end = now_ns();
         gen_cpu_win_end = gen_cpu_drain_end;
+        getrusage(RUSAGE_THREAD, &ru1);
         sync_emit(b->sync_fd, "MEAS_END\n");
     }
-    sync_emit(b->sync_fd, "DRAIN_END\n");
+    b->nivcsw = ru1.ru_nivcsw - ru0.ru_nivcsw;
+    b->nvcsw = ru1.ru_nvcsw - ru0.ru_nvcsw;
+    b->minflt = ru1.ru_minflt - ru0.ru_minflt;
+    b->majflt = ru1.ru_majflt - ru0.ru_majflt;
+    if (b->emit_drain_end) sync_emit(b->sync_fd, "DRAIN_END\n");
+    b->meas_wall_start = meas_wall_start;
+    b->meas_wall_end = meas_wall_end;
+    b->cpu_win_ns = gen_cpu_win_end - gen_cpu_start;
+    b->cpu_drain_ns = gen_cpu_drain_end - gen_cpu_start;
+}
 
+static void engine_add_stats(struct stats_acc *a, const struct bench *b) {
     double dur_s = (double)b->duration_ms / 1000.0;
-    double wall_win_s = (meas_wall_end > meas_wall_start)
-                            ? (double)(meas_wall_end - meas_wall_start) / 1e9
+    double wall_win_s = (b->meas_wall_end > b->meas_wall_start)
+                            ? (double)(b->meas_wall_end - b->meas_wall_start) / 1e9
                             : dur_s;
-    double gen_cpu_win_s = (double)(gen_cpu_win_end - gen_cpu_start) / 1e9;
-    double gen_cpu_steady_s = (double)(gen_cpu_drain_end - gen_cpu_start) / 1e9;
-    double gen_cpu_util = (wall_win_s > 0.0) ? (gen_cpu_win_s / wall_win_s) : 0.0;
+    double cpu_win_s = (double)b->cpu_win_ns / 1e9;
+    double util = (wall_win_s > 0.0) ? (cpu_win_s / wall_win_s) : 0.0;
+    stats_add(a, b, b->meas_wall_start, b->meas_wall_end, cpu_win_s, (double)b->cpu_drain_ns / 1e9, util);
+}
 
-    compute_stats(b, meas_wall_start, meas_wall_end, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util, out_stats);
+/* Real production handshake + open-loop send + drain + stats engine.
+ * Driven identically by real TCP/TLS runs (hook=NULL) and socketpair selftests. */
+static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
+                             loop_hook_fn hook, void *hook_ctx,
+                             struct bench_stats *out_stats) {
+    engine_handshake(b, hook, hook_ctx);
+    b->emit_drain_end = true;
+    engine_loop(b, now_ns() + lead_in_ns, hook, hook_ctx);
+    struct stats_acc a;
+    stats_acc_init(&a);
+    engine_add_stats(&a, b);
+    stats_finish(&a, b, out_stats);
+    stats_acc_free(&a);
+}
+
+/* ---------------- Several generator threads over one schedule ---------------- */
+
+struct mt_shared {
+    pthread_barrier_t barrier;
+    uint64_t lead_in_ns;
+    uint64_t warmup_start;
+    int cpus[CPU_SETSIZE];
+    int ncpus; /* > 0: thread t is pinned to cpus[t % ncpus] */
+};
+
+struct mt_thread {
+    pthread_t tid;
+    struct bench *b;
+    struct mt_shared *mt;
+    loop_hook_fn hook;
+    void *hook_ctx;
+};
+
+static void *mt_thread_main(void *arg) {
+    struct mt_thread *th = arg;
+    struct bench *b = th->b;
+    struct mt_shared *mt = th->mt;
+    if (mt->ncpus > 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(mt->cpus[b->thread_idx % (unsigned)mt->ncpus], &set);
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+    engine_handshake(b, th->hook, th->hook_ctx);
+    pthread_barrier_wait(&mt->barrier);
+    if (b->thread_idx == 0) mt->warmup_start = now_ns() + mt->lead_in_ns;
+    pthread_barrier_wait(&mt->barrier);
+    engine_loop(b, mt->warmup_start, th->hook, th->hook_ctx);
+    return NULL;
+}
+
+/* Runs n engines (one per thread, each already connected) over one shared start; only
+ * benches[0] emits MEAS_START / MEAS_END, and DRAIN_END is emitted here once all are done.
+ * hooks/ctxs may be NULL (real broker). */
+static void run_threads(struct bench **benches, unsigned n, uint64_t lead_in_ns, bool pin,
+                        loop_hook_fn hook, void **hook_ctxs, int drain_fd,
+                        struct bench_stats *out_stats) {
+    struct mt_shared mt;
+    memset(&mt, 0, sizeof(mt));
+    mt.lead_in_ns = lead_in_ns;
+    if (pin) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+            for (int c = 0; c < CPU_SETSIZE; c++) {
+                if (CPU_ISSET(c, &set)) mt.cpus[mt.ncpus++] = c;
+            }
+        }
+    }
+    if (pthread_barrier_init(&mt.barrier, NULL, n) != 0) die("pthread_barrier_init");
+    struct mt_thread th[MAX_THREADS];
+    for (unsigned t = 0; t < n; t++) {
+        th[t] = (struct mt_thread){.b = benches[t], .mt = &mt, .hook = hook,
+                                   .hook_ctx = hook_ctxs ? hook_ctxs[t] : NULL};
+        benches[t]->emit_drain_end = false;
+        if (pthread_create(&th[t].tid, NULL, mt_thread_main, &th[t]) != 0) die("pthread_create");
+    }
+    for (unsigned t = 0; t < n; t++) pthread_join(th[t].tid, NULL);
+    pthread_barrier_destroy(&mt.barrier);
+    sync_emit(drain_fd, "DRAIN_END\n");
+    struct stats_acc a;
+    stats_acc_init(&a);
+    for (unsigned t = 0; t < n; t++) engine_add_stats(&a, benches[t]);
+    stats_finish(&a, benches[0], out_stats);
+    stats_acc_free(&a);
 }
 
 /* ---------------- Broker-free real-loop socketpair self-tests ---------------- */
@@ -1624,6 +1930,102 @@ static int run_socketpair_case(unsigned pairs, unsigned idle_conns, unsigned kee
     return 0;
 }
 
+/* Several real engines on threads, each with its own in-process fake broker over its
+ * own socketpairs, sharing one start: the multi-thread path of main() minus TCP. The
+ * benches are returned (caller frees) so that merged statistics can be checked
+ * against their samples. drop_thread/drop_every_n: that thread's broker drops. */
+static int run_socketpair_mt(unsigned threads, unsigned pairs, unsigned rate, unsigned warmup_ms,
+                             unsigned duration_ms, int drop_thread, unsigned drop_every_n,
+                             struct bench **benches, struct fake_broker *fbs,
+                             struct bench_stats *out_stats, char *sync_out, size_t sync_cap) {
+    int sync_pipe[2] = {-1, -1};
+    if (sync_out && pipe(sync_pipe) != 0) die("pipe");
+    uint64_t g_warm = (uint64_t)rate * warmup_ms / 1000ULL;
+    uint64_t g_meas = (uint64_t)rate * duration_ms / 1000ULL;
+    unsigned base = pairs / threads, extra = pairs % threads, p0 = 0;
+    void *ctxs[MAX_THREADS];
+    for (unsigned t = 0; t < threads; t++) {
+        unsigned m = base + (t < extra ? 1 : 0);
+        struct bench *b = calloc(1, sizeof(*b));
+        if (!b) die("calloc mt bench");
+        benches[t] = b;
+        b->epfd = epoll_create1(0);
+        if (b->epfd < 0) die("epoll_create1");
+        b->pairs = m;
+        b->gpairs = pairs;
+        b->p0 = p0;
+        b->thread_idx = t;
+        b->keepalive_s = 30;
+        b->qos = 1;
+        b->rate = rate;
+        b->warmup_ms = warmup_ms;
+        b->duration_ms = duration_ms;
+        b->drain_ms = 150;
+        b->payload_size = 64;
+        b->send_window = 64;
+        b->max_wbuf_bytes = 256 * 1024;
+        b->late_threshold_ns = NS_PER_MS;
+        b->max_gen_util = 0.70;
+        b->max_lag_ms = 15.0; /* in-process fake brokers share the threads */
+        b->min_submit_ratio = 0.99;
+        b->sync_fd = (t == 0) ? sync_pipe[1] : -1;
+        b->warmup_count = part_count(g_warm, pairs, p0, m);
+        b->meas_count = part_count(g_meas, pairs, p0, m);
+        b->total_count = b->warmup_count + b->meas_count;
+        b->total_conns = 2 * m;
+        b->recs = calloc(b->total_count ? b->total_count : 1, sizeof(*b->recs));
+        b->conns = calloc(b->total_conns, sizeof(*b->conns));
+        b->payload_template = calloc(1, b->payload_size);
+        if (!b->recs || !b->conns || !b->payload_template) die("alloc mt");
+        for (uint64_t i = 0; i < b->total_count; i++) b->recs[i].ack_reason = -1;
+        struct fake_broker *fb = &fbs[t];
+        *fb = (struct fake_broker){
+            .peers = calloc(b->total_conns, sizeof(struct fake_peer)),
+            .npeers = b->total_conns,
+            .pairs = m,
+            .advertise_rm = 0,
+            .drop_every_n = ((int)t == drop_thread) ? drop_every_n : 0,
+        };
+        if (!fb->peers) die("calloc mt peers");
+        for (unsigned i = 0; i < b->total_conns; i++) {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) die("socketpair");
+            struct conn *c = &b->conns[i];
+            c->fd = -1;
+            c->role = (i < m) ? ROLE_SUB : ROLE_PUB;
+            c->pair = (i < m) ? i : i - m;
+            snprintf(c->client_id, sizeof(c->client_id), "%s-%u", (i < m) ? "dashboard" : "sensor", p0 + c->pair);
+            snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", p0 + c->pair);
+            c->topic_len = strlen(c->topic);
+            fb->peers[i].fd = sv[1];
+            fb->peers[i].role = c->role;
+            fb->peers[i].pair = c->pair;
+            attach_conn_fd(b, c, sv[0]);
+            send_connect(b, c);
+        }
+        ctxs[t] = fb;
+        p0 += m;
+    }
+    run_threads(benches, threads, 2ULL * NS_PER_MS, false, fb_step, ctxs, sync_pipe[1], out_stats);
+    if (sync_pipe[1] >= 0) close(sync_pipe[1]);
+    if (sync_pipe[0] >= 0) {
+        ssize_t n = read(sync_pipe[0], sync_out, sync_cap - 1);
+        sync_out[n > 0 ? (size_t)n : 0] = '\0';
+        close(sync_pipe[0]);
+    }
+    return 0;
+}
+
+static void free_socketpair_mt(unsigned threads, struct bench **benches, struct fake_broker *fbs) {
+    for (unsigned t = 0; t < threads; t++) {
+        for (unsigned i = 0; i < fbs[t].npeers; i++) {
+            if (fbs[t].peers[i].fd >= 0) close(fbs[t].peers[i].fd);
+        }
+        free(fbs[t].peers);
+        bench_free(benches[t]);
+    }
+}
+
 struct sim_inflight {
     uint64_t idx;
     unsigned pub_idx;
@@ -1877,11 +2279,166 @@ static int run_selftest(void) {
         uint64_t wall = now_ns() - start;
         qsort(lags, 25, sizeof(uint64_t), cmp_u64);
         CHECK(quantile_u64_ms(lags, 25, 990) < 2.0, "epoll_pwait2 lag p99 < 2ms");
+        CHECK(prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0) == 1, "timer slack at its minimum");
+        /* The same sleeps with the kernel's default 50 us slack wake measurably later. */
+        double p50_min = quantile_u64_ms(lags, 25, 500);
+        prctl(PR_SET_TIMERSLACK, 50000UL, 0, 0, 0);
+        uint64_t lags50[25];
+        uint64_t start50 = now_ns() + NS_PER_MS;
+        for (unsigned i = 0; i < 25; i++) {
+            uint64_t due = start50 + (uint64_t)i * NS_PER_MS;
+            uint64_t now = now_ns();
+            while (now < due) {
+                poll_once_ns(b, (int64_t)(due - now));
+                now = now_ns();
+            }
+            lags50[i] = now - due;
+        }
+        prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+        qsort(lags50, 25, sizeof(uint64_t), cmp_u64);
+        double p50_def = quantile_u64_ms(lags50, 25, 500);
+        if (!(p50_def - p50_min > 0.025)) fprintf(stderr, "slack 1 ns p50 %.3f ms, 50 us p50 %.3f ms\n", p50_min, p50_def);
+        CHECK(p50_def - p50_min > 0.025, "minimum slack wakes at least 25 us earlier than the default");
         CHECK((double)(cpu1 - cpu0) / (double)(wall ? wall : 1) < 0.25, "no busy-spin");
         bench_free(b);
     }
 
-    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_bench\",\"tests\":9}\n");
+    /* 10. The partition of the global schedule: every slot exactly once, in time order. */
+    {
+        for (unsigned P = 1; P <= 9; P++) {
+            for (unsigned n = 1; n <= P; n++) {
+                for (uint64_t N = 0; N <= 3 * P + 2; N++) {
+                    uint8_t seen[64] = {0};
+                    uint64_t total = 0;
+                    unsigned base = P / n, extra = P % n, p0 = 0;
+                    for (unsigned t = 0; t < n; t++) {
+                        unsigned m = base + (t < extra ? 1 : 0);
+                        uint64_t cnt = part_count(N, P, p0, m);
+                        total += cnt;
+                        uint64_t prev = 0;
+                        for (uint64_t j = 0; j < cnt; j++) {
+                            uint64_t g = part_global(j, P, p0, m);
+                            CHECK(g < N && !seen[g], "partition slot inside the schedule, once");
+                            CHECK(j == 0 || g > prev, "partition slots in time order");
+                            CHECK(g % P >= p0 && g % P < p0 + m, "slot belongs to an owned pair");
+                            seen[g] = 1;
+                            prev = g;
+                        }
+                        p0 += m;
+                    }
+                    CHECK(total == N, "partitions cover the schedule");
+                }
+            }
+        }
+    }
+
+    /* 11. Three real engines on threads: one schedule, merged exactly, markers once. */
+    {
+        struct bench *bs[MAX_THREADS];
+        struct fake_broker fbs[MAX_THREADS];
+        struct bench_stats st;
+        char markers[128] = {0};
+        run_socketpair_mt(3, 5, 3000, 30, 150, -1, 0, bs, fbs, &st, markers, sizeof(markers));
+        CHECK(strcmp(markers, "MEAS_START\nMEAS_END\nDRAIN_END\n") == 0, "markers emitted once by the threads");
+        CHECK(st.generator_threads == 3, "three threads reported");
+        CHECK(st.scheduled == 450 && st.submitted == 450 && st.received == 450, "threads delivered the whole schedule");
+        CHECK(st.warmup_scheduled == 90, "warm-up split exactly");
+        CHECK(bs[0]->meas_count == 180 && bs[1]->meas_count == 180 && bs[2]->meas_count == 90,
+              "each thread gets its pairs' share of the schedule");
+        CHECK(!st.flag_accounting_error && st.unclassified_slots == 0, "merged accounting exact");
+        /* The merged percentiles are those of the union of the threads' samples. */
+        struct u64v all = {0};
+        double umax = 0.0;
+        for (unsigned t = 0; t < 3; t++) {
+            for (uint64_t i = bs[t]->warmup_count; i < bs[t]->total_count; i++) {
+                const struct msg_rec *r = &bs[t]->recs[i];
+                if (r->recv_ns && r->recv_ns >= r->scheduled_ns) u64v_push(&all, r->recv_ns - r->scheduled_ns);
+            }
+            CHECK(abs_d(st.thread_util[t] - (double)bs[t]->cpu_win_ns /
+                        ((double)(bs[t]->meas_wall_end - bs[t]->meas_wall_start))) < 1e-9,
+                  "per-thread utilisation normalised to one core");
+            if (st.thread_util[t] > umax) umax = st.thread_util[t];
+        }
+        u64v_sort(&all);
+        double q[4];
+        fill_quantiles_with_inf(all.data, all.len, (size_t)st.scheduled, q);
+        for (int k = 0; k < 4; k++) CHECK(abs_d(q[k] - st.deliv_ms[k]) < 1e-9, "merged quantiles from samples");
+        CHECK(st.generator_cpu_util == umax, "reported utilisation is the highest thread's");
+        /* Interleaving: the threads' scheduled times are the one-thread schedule. */
+        uint64_t t0 = UINT64_MAX;
+        for (unsigned t = 0; t < 3; t++) {
+            if (bs[t]->recs[bs[t]->warmup_count].scheduled_ns < t0) t0 = bs[t]->recs[bs[t]->warmup_count].scheduled_ns;
+        }
+        unsigned p0 = 0;
+        for (unsigned t = 0; t < 3; t++) {
+            for (uint64_t j = 0; j < bs[t]->meas_count; j++) {
+                uint64_t g = part_global(j, 5, p0, bs[t]->pairs);
+                CHECK(bs[t]->recs[bs[t]->warmup_count + j].scheduled_ns == t0 + (g * NS_PER_SEC) / 3000,
+                      "thread slot at its global time");
+            }
+            p0 += bs[t]->pairs;
+        }
+        u64v_free(&all);
+        if (!st.valid) {
+            fprintf(stderr, "Test 11 invalid: lag_p99=%.3f gen_u=%.3f\n", st.schedule_lag_ms[2], st.generator_cpu_util);
+        }
+        CHECK(st.valid, "healthy multi-thread run valid");
+        free_socketpair_mt(3, bs, fbs);
+    }
+
+    /* 12. Validity holds per thread: one thread's loss, saturation or lag invalidates the run. */
+    {
+        struct bench *bs[MAX_THREADS];
+        struct fake_broker fbs[MAX_THREADS];
+        struct bench_stats st;
+        run_socketpair_mt(2, 4, 2000, 0, 100, 1, 10, bs, fbs, &st, NULL, 0);
+        CHECK(st.flag_delivery_incomplete && !st.valid, "one thread's broker losing invalidates the run");
+        free_socketpair_mt(2, bs, fbs);
+
+        /* Saturation: utilisations 0.90 and 0.10 average 0.50 but one thread is saturated. */
+        struct bench quiet = {0}, busy = {0};
+        quiet.pairs = busy.pairs = 1;
+        quiet.qos = busy.qos = 1;
+        quiet.max_gen_util = busy.max_gen_util = 0.70;
+        quiet.max_lag_ms = busy.max_lag_ms = 2.0;
+        quiet.min_submit_ratio = busy.min_submit_ratio = 0.99;
+        quiet.late_threshold_ns = busy.late_threshold_ns = NS_PER_MS;
+        struct stats_acc a;
+        stats_acc_init(&a);
+        stats_add(&a, &quiet, 0, 1, 0.1, 0.1, 0.10);
+        stats_add(&a, &busy, 0, 1, 0.9, 0.9, 0.90);
+        stats_finish(&a, &quiet, &st);
+        stats_acc_free(&a);
+        CHECK(abs_d(st.generator_cpu_util_sum / 2.0 - 0.50) < 1e-9, "mean utilisation 0.50");
+        CHECK(st.flag_generator_saturated && st.generator_cpu_util == 0.90, "busiest thread decides saturation");
+
+        /* Lag: a thread whose every send is 5 ms late beside a thread 200x larger on time. */
+        struct msg_rec late_recs[5], fine_recs[1000];
+        memset(late_recs, 0, sizeof(late_recs));
+        memset(fine_recs, 0, sizeof(fine_recs));
+        for (int i = 0; i < 5; i++) {
+            late_recs[i] = (struct msg_rec){.scheduled_ns = 1000, .submitted_ns = 1000 + 5 * NS_PER_MS,
+                                            .ack_ns = 9 * NS_PER_MS, .recv_ns = 9 * NS_PER_MS,
+                                            .copies = 1, .disp = DISP_SUBMITTED};
+        }
+        for (int i = 0; i < 1000; i++) {
+            fine_recs[i] = (struct msg_rec){.scheduled_ns = 1000, .submitted_ns = 1000, .ack_ns = 2000,
+                                            .recv_ns = 2000, .copies = 1, .disp = DISP_SUBMITTED};
+        }
+        struct bench late = quiet, fine = quiet;
+        late.recs = late_recs; late.meas_count = late.total_count = 5;
+        fine.recs = fine_recs; fine.meas_count = fine.total_count = 1000;
+        stats_acc_init(&a);
+        stats_add(&a, &late, 0, 10 * NS_PER_MS, 0.1, 0.1, 0.1);
+        stats_add(&a, &fine, 0, 10 * NS_PER_MS, 0.1, 0.1, 0.1);
+        stats_finish(&a, &quiet, &st);
+        stats_acc_free(&a);
+        CHECK(st.schedule_lag_ms[2] < 2.0, "merged lag p99 hides the late thread");
+        CHECK(st.thread_lag_p99_ms[0] > 4.9 && st.flag_schedule_lag_exceeded && !st.valid,
+              "the late thread's own lag p99 invalidates the run");
+    }
+
+    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_bench\",\"tests\":12}\n");
     return 0;
 }
 
@@ -1899,13 +2456,23 @@ static void usage(void) {
             "  --max-gen-util F        1-core generator CPU util threshold (default 0.70)\n"
             "  --max-lag-ms MS         schedule lag p99 threshold (default 2.0)\n"
             "  --min-submit-ratio F    submitted/scheduled threshold (default 0.99)\n"
-            "  --max-qos0-loss-pct F   QoS 0 undelivered%% invalidation threshold (default 0.0)\n");
+            "  --max-qos0-loss-pct F   QoS 0 undelivered%% invalidation threshold (default 0.0)\n"
+            "  --threads N             generator threads, each owning a disjoint set of pairs (default 1)\n"
+            "  --no-pin                do not pin thread t to the t-th CPU of the affinity mask\n"
+            "  --spin-below-us N       diagnostic: busy-poll when the next deadline is < N us away\n"
+            "  --write-mode M          per-message (default: one send() per PUBLISH) or coalesced\n");
 }
 
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
+    prepare_process_timing();
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
         return run_selftest();
+    }
+    if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
+        printf("{\"schema_version\":%u,\"suite\":\"arm64_bench\",\"source_sha256\":\"%s\","
+               "\"max_threads\":%u}\n", SCHEMA_VERSION, GEN_SOURCE_SHA256, MAX_THREADS);
+        return 0;
     }
     if (argc < 8) {
         usage();
@@ -1931,6 +2498,10 @@ int main(int argc, char **argv) {
     double max_lag_ms = 2.0;
     double min_submit_ratio = 0.99;
     double max_qos0_loss_pct = 0.0;
+    unsigned threads = 1;
+    bool pin_threads = true;
+    unsigned spin_below_us = 0;
+    bool coalesce = false;
 
     int arg_i = 8;
     if (arg_i < argc && argv[arg_i][0] != '-') {
@@ -1958,6 +2529,17 @@ int main(int argc, char **argv) {
             min_submit_ratio = atof(argv[++arg_i]);
         } else if (!strcmp(argv[arg_i], "--max-qos0-loss-pct") && arg_i + 1 < argc) {
             max_qos0_loss_pct = atof(argv[++arg_i]);
+        } else if (!strcmp(argv[arg_i], "--threads") && arg_i + 1 < argc) {
+            threads = (unsigned)atoi(argv[++arg_i]);
+        } else if (!strcmp(argv[arg_i], "--no-pin")) {
+            pin_threads = false;
+        } else if (!strcmp(argv[arg_i], "--write-mode") && arg_i + 1 < argc) {
+            const char *m = argv[++arg_i];
+            if (!strcmp(m, "coalesced")) coalesce = true;
+            else if (!strcmp(m, "per-message")) coalesce = false;
+            else die("--write-mode per-message|coalesced");
+        } else if (!strcmp(argv[arg_i], "--spin-below-us") && arg_i + 1 < argc) {
+            spin_below_us = (unsigned)atoi(argv[++arg_i]);
         } else {
             fprintf(stderr, "unknown option: %s\n", argv[arg_i]);
             usage();
@@ -1969,91 +2551,121 @@ int main(int argc, char **argv) {
         payload_size < 8 || rate == 0 || duration_ms == 0 || send_window == 0) {
         die("invalid args");
     }
+    if (threads < 1 || threads > MAX_THREADS || threads > pairs) die("--threads must be 1..min(16, PAIRS)");
     if (keepalive_s < 1) keepalive_s = 1;
     if (keepalive_s > 65535) keepalive_s = 65535;
 
-    uint64_t warmup_count = (uint64_t)rate * warmup_ms / 1000ULL;
-    uint64_t meas_count = (uint64_t)rate * duration_ms / 1000ULL;
-    uint64_t total_count = warmup_count + meas_count;
-    if (meas_count == 0 || total_count > MAX_EVENTS) die("invalid count");
+    uint64_t g_warmup_count = (uint64_t)rate * warmup_ms / 1000ULL;
+    uint64_t g_meas_count = (uint64_t)rate * duration_ms / 1000ULL;
+    if (g_meas_count == 0 || g_warmup_count + g_meas_count > MAX_EVENTS) die("invalid count");
 
-    struct bench *b = calloc(1, sizeof(*b));
-    if (!b) die("calloc bench");
-    b->epfd = epoll_create1(0);
-    if (b->epfd < 0) die("epoll_create1");
-    b->use_tls = use_tls;
-    b->pairs = pairs;
-    b->idle_conns = idle_conns;
-    b->keepalive_s = keepalive_s;
-    b->qos = qos;
-    b->rate = rate;
-    b->warmup_ms = warmup_ms;
-    b->duration_ms = duration_ms;
-    b->payload_size = payload_size;
-    b->send_window = send_window;
-    b->max_wbuf_bytes = (4ULL * (payload_size + 128ULL) > 256ULL * 1024ULL)
-                            ? (size_t)(4ULL * (payload_size + 128ULL))
-                            : (256ULL * 1024ULL);
-    b->sync_fd = sync_fd;
-    b->late_threshold_ns = (uint64_t)(late_ms * 1e6);
-    b->max_gen_util = max_gen_util;
-    b->max_lag_ms = max_lag_ms;
-    b->min_submit_ratio = min_submit_ratio;
-    b->max_qos0_loss_pct = max_qos0_loss_pct;
-    b->warmup_count = warmup_count;
-    b->meas_count = meas_count;
-    b->total_count = total_count;
-    b->total_conns = 2 * pairs + idle_conns;
-
-    b->recs = calloc(total_count, sizeof(*b->recs));
-    b->conns = calloc(b->total_conns, sizeof(*b->conns));
-    b->payload_template = malloc(payload_size);
-    if (!b->recs || !b->conns || !b->payload_template) die("alloc bench buffers");
-    memset(b->payload_template, 'A', payload_size);
-    for (uint64_t i = 0; i < total_count; i++) b->recs[i].ack_reason = -1;
-
+    SSL_CTX *pub_ctx = NULL, *sub_ctx = NULL;
     if (use_tls) {
-        b->pub_ctx = make_tls_ctx(pki, "sensor");
-        b->sub_ctx = make_tls_ctx(pki, "dashboard");
+        pub_ctx = make_tls_ctx(pki, "sensor");
+        sub_ctx = make_tls_ctx(pki, "dashboard");
     }
 
-    for (unsigned i = 0; i < b->total_conns; i++) {
-        struct conn *c = &b->conns[i];
-        c->fd = -1;
-        if (i < pairs) {
-            c->role = ROLE_SUB;
-            c->pair = i;
-            snprintf(c->client_id, sizeof(c->client_id), "dashboard-%u", c->pair);
-            snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", c->pair);
-            c->topic_len = strlen(c->topic);
-        } else if (i < 2 * pairs) {
-            c->role = ROLE_PUB;
-            c->pair = i - pairs;
-            snprintf(c->client_id, sizeof(c->client_id), "sensor-%u", c->pair);
-            snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", c->pair);
-            c->topic_len = strlen(c->topic);
-        } else {
-            unsigned idle_idx = i - 2 * pairs;
-            c->role = ROLE_IDLE;
-            c->pair = idle_idx;
-            snprintf(c->client_id, sizeof(c->client_id), "idle-%u", idle_idx);
+    struct bench *benches[MAX_THREADS] = {0};
+    unsigned base = pairs / threads, extra = pairs % threads, p0 = 0;
+    for (unsigned t = 0; t < threads; t++) {
+        unsigned m = base + (t < extra ? 1 : 0);
+        unsigned idle_here = (t == 0) ? idle_conns : 0; /* idle connections all live on thread 0 */
+        struct bench *b = calloc(1, sizeof(*b));
+        if (!b) die("calloc bench");
+        benches[t] = b;
+        b->epfd = epoll_create1(0);
+        if (b->epfd < 0) die("epoll_create1");
+        b->use_tls = use_tls;
+        b->pairs = m;
+        b->gpairs = pairs;
+        b->p0 = p0;
+        b->thread_idx = t;
+        b->idle_conns = idle_here;
+        b->keepalive_s = keepalive_s;
+        b->qos = qos;
+        b->rate = rate; /* the global rate: slots are placed by their global index */
+        b->warmup_ms = warmup_ms;
+        b->duration_ms = duration_ms;
+        b->payload_size = payload_size;
+        b->send_window = send_window;
+        b->max_wbuf_bytes = (4ULL * (payload_size + 128ULL) > 256ULL * 1024ULL)
+                                ? (size_t)(4ULL * (payload_size + 128ULL))
+                                : (256ULL * 1024ULL);
+        b->sync_fd = (t == 0) ? sync_fd : -1;
+        b->spin_below_ns = (uint64_t)spin_below_us * 1000ULL;
+        b->coalesce_writes = coalesce;
+        b->late_threshold_ns = (uint64_t)(late_ms * 1e6);
+        b->max_gen_util = max_gen_util;
+        b->max_lag_ms = max_lag_ms;
+        b->min_submit_ratio = min_submit_ratio;
+        b->max_qos0_loss_pct = max_qos0_loss_pct;
+        b->warmup_count = part_count(g_warmup_count, pairs, p0, m);
+        b->meas_count = part_count(g_meas_count, pairs, p0, m);
+        b->total_count = b->warmup_count + b->meas_count;
+        b->total_conns = 2 * m + idle_here;
+        b->pub_ctx = pub_ctx;
+        b->sub_ctx = sub_ctx;
+
+        b->recs = calloc(b->total_count ? b->total_count : 1, sizeof(*b->recs));
+        b->conns = calloc(b->total_conns, sizeof(*b->conns));
+        b->payload_template = malloc(payload_size);
+        if (!b->recs || !b->conns || !b->payload_template) die("alloc bench buffers");
+        memset(b->payload_template, 'A', payload_size);
+        for (uint64_t i = 0; i < b->total_count; i++) b->recs[i].ack_reason = -1;
+
+        for (unsigned i = 0; i < b->total_conns; i++) {
+            struct conn *c = &b->conns[i];
+            c->fd = -1;
+            if (i < m) {
+                c->role = ROLE_SUB;
+                c->pair = i;
+                snprintf(c->client_id, sizeof(c->client_id), "dashboard-%u", p0 + i);
+                snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", p0 + i);
+                c->topic_len = strlen(c->topic);
+            } else if (i < 2 * m) {
+                c->role = ROLE_PUB;
+                c->pair = i - m;
+                snprintf(c->client_id, sizeof(c->client_id), "sensor-%u", p0 + c->pair);
+                snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", p0 + c->pair);
+                c->topic_len = strlen(c->topic);
+            } else {
+                unsigned idle_idx = i - 2 * m;
+                c->role = ROLE_IDLE;
+                c->pair = idle_idx;
+                snprintf(c->client_id, sizeof(c->client_id), "idle-%u", idle_idx);
+            }
+            connect_blocking_then_nonblock(b, c, port);
+            send_connect(b, c);
+            if ((i & 15) == 15) poll_once_ns(b, NS_PER_MS);
         }
-        connect_blocking_then_nonblock(b, c, port);
-        send_connect(b, c);
-        if ((i & 15) == 15) poll_once_ns(b, NS_PER_MS);
+        p0 += m;
     }
 
+    lock_memory();
     struct bench_stats st;
-    run_bench_engine(b, 20ULL * NS_PER_MS, NULL, NULL, &st);
-    print_stats_json(b, &st, (double)duration_ms / 1000.0);
-
-    for (unsigned i = 0; i < b->total_conns; i++) {
-        if (b->conns[i].fd >= 0 && !b->conns[i].failed) {
-            uint8_t disc[2] = {0xe0, 0};
-            conn_append(&b->conns[i], disc, 2);
-            conn_flush(b, &b->conns[i]);
-        }
+    if (threads == 1) {
+        run_bench_engine(benches[0], 20ULL * NS_PER_MS, NULL, NULL, &st);
+    } else {
+        run_threads(benches, threads, 20ULL * NS_PER_MS, pin_threads, NULL, NULL, sync_fd, &st);
     }
-    bench_free(b);
+    struct bench cfg = *benches[0];
+    cfg.pairs = pairs;
+    cfg.idle_conns = idle_conns;
+    print_stats_json(&cfg, &st, (double)duration_ms / 1000.0);
+
+    for (unsigned t = 0; t < threads; t++) {
+        struct bench *b = benches[t];
+        for (unsigned i = 0; i < b->total_conns; i++) {
+            if (b->conns[i].fd >= 0 && !b->conns[i].failed) {
+                uint8_t disc[2] = {0xe0, 0};
+                conn_append(&b->conns[i], disc, 2);
+                conn_flush(b, &b->conns[i]);
+            }
+        }
+        b->pub_ctx = b->sub_ctx = NULL; /* shared, freed below */
+        bench_free(b);
+    }
+    if (pub_ctx) SSL_CTX_free(pub_ctx);
+    if (sub_ctx) SSL_CTX_free(sub_ctx);
     return 0;
 }
