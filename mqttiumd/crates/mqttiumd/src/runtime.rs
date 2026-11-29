@@ -759,6 +759,13 @@ struct Runtime<'a> {
     message_expiry_after: Option<PublicationId>,
     message_expiry_scan: Instant,
     message_expiry_input: Option<Input>,
+    /// A message-expiry scan can go on at once and no producer announces
+    /// it: a page left a cursor to the next one, or an unknown answer asks
+    /// for the page again. The next request clears it.
+    message_scan_left: bool,
+    /// The last session-expiry scan stopped at its budget before a due
+    /// session it did not queue.
+    session_scan_left: bool,
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
@@ -976,12 +983,16 @@ impl Runtime<'_> {
                         .map_err(event_failure)?;
                     return Err(Failure::plain("message_expiry_retry_exhausted"));
                 }
+                self.message_scan_left = false;
                 match self.writer.try_send_control(ControlRequest::MessageExpiry {
                     now,
                     after,
                     limit: MESSAGE_EXPIRY_PAGE_SIZE,
                 }) {
                     Ok(()) => {
+                        // An accepted request is progress: the direct
+                        // store's answer waits in its local queue, unsignalled.
+                        self.progress = self.progress.wrapping_add(1);
                         self.message_expiry_retry = false;
                         self.message_expiry_retry_attempts = self
                             .message_expiry_retry_attempts
@@ -1031,12 +1042,17 @@ impl Runtime<'_> {
             }
             now
         };
+        // A refused request is tried again after the tick, as before.
+        self.message_scan_left = false;
         match self.writer.try_send_control(ControlRequest::MessageExpiry {
             now,
             after,
             limit: MESSAGE_EXPIRY_PAGE_SIZE,
         }) {
             Ok(()) => {
+                // An accepted request is progress: the direct store's
+                // answer waits in its local queue, unsignalled.
+                self.progress = self.progress.wrapping_add(1);
                 self.message_expiry_request = Some((now, after));
                 self.message_expiry_observation = Some(now);
                 self.message_expiry_retry_attempts = 0;
@@ -1120,19 +1136,23 @@ impl Runtime<'_> {
     /// One keyed wakeup per live detached session, four due inputs per turn.
     /// The periodic work scan and socket controls retain their own budgets.
     fn expire_sessions(&mut self) -> Result<(), Failure> {
+        self.session_scan_left = false;
         if !self.expiry_timers.is_empty() {
             let now = self.session_now()?;
             let mut budget = SESSION_EXPIRY_PER_TURN;
             for timer in self.expiry_timers.values_mut() {
-                if budget == 0 {
-                    break;
-                }
                 if !timer.queued
                     && timer
                         .detached
                         .deadline
                         .is_some_and(|deadline| now >= deadline)
                 {
+                    if budget == 0 {
+                        // The next pass queues it: nothing else would
+                        // before the tick.
+                        self.session_scan_left = true;
+                        break;
+                    }
                     if self.expiry_inputs.len() >= crate::writer::SESSIONS {
                         return Err(Failure::plain("expiry_input_budget"));
                     }
@@ -1157,7 +1177,10 @@ impl Runtime<'_> {
                         expected: self.clock_anchor,
                         reading,
                     }) {
-                    Ok(()) => self.clock_checkpoint = Some((reading, Instant::now())),
+                    Ok(()) => {
+                        self.progress = self.progress.wrapping_add(1);
+                        self.clock_checkpoint = Some((reading, Instant::now()));
+                    }
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => {
                         return Err(Failure::plain("writer_control_disconnected"));
@@ -1373,8 +1396,14 @@ impl Runtime<'_> {
     /// What the served loop does after a pass: `None` makes another pass at
     /// once, `Some(timeout)` waits at most that long for a signal. A pass
     /// that made no progress waits; so does a productive pass that took
-    /// every accepted transport and left nothing behind (`settled`).
+    /// every accepted transport and left nothing behind (`settled`). An
+    /// expiry scan that can go on at once has no producer to announce it,
+    /// so it makes another pass whatever the pass achieved: the scan itself
+    /// clears the flag on its next step, so this cannot spin.
     fn after_pass(&self, idle: bool, accepts_drained: bool) -> Option<Duration> {
+        if self.message_scan_left || self.session_scan_left {
+            return None;
+        }
         (idle || (accepts_drained && self.settled())).then(|| self.idle_wait())
     }
 
@@ -4202,6 +4231,7 @@ impl Runtime<'_> {
                     return self.ignore_message_expiry_result(now, after, "stale_unknown");
                 }
                 self.message_expiry_retry = true;
+                self.message_scan_left = true;
             }
             ControlResponse::MessageExpiry { now, after, result } => {
                 if self.message_expiry_request != Some((now, after))
@@ -4226,6 +4256,7 @@ impl Runtime<'_> {
                         .map_err(event_failure)?;
                 }
                 self.message_expiry_after = sweep.next;
+                self.message_scan_left = sweep.next.is_some();
                 self.message_expiry_scan = Instant::now();
                 self.message_expiry_request = None;
                 self.message_expiry_retry = false;
@@ -4861,6 +4892,7 @@ impl Runtime<'_> {
                 Ok(()) => {
                     pending.awaiting = true;
                     sent = true;
+                    self.progress = self.progress.wrapping_add(1);
                 }
                 Err(TrySendError::Full(_)) => break,
                 Err(TrySendError::Disconnected(_)) => {

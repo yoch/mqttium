@@ -258,3 +258,29 @@ fn a_message_expiry_page_left_eligible_is_started_before_a_wait() {
         );
     });
 }
+
+#[test]
+fn a_connect_with_a_will_is_opened_before_a_wait() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        quiesce(runtime);
+        // The Will's barrier is a read of the store, asked by a pass that
+        // may have nothing else to do; its answer has no signal.
+        runtime
+            .connect(
+                generation,
+                will_connect(b"will-barrier", SessionExpiry::OnDisconnect),
+            )
+            .unwrap();
+        let passes = passes_until_wait(runtime);
+        assert!(
+            runtime.will_connects.is_empty()
+                && runtime.session_requests.is_empty()
+                && runtime.peers[&generation].connected,
+            "a wait after {passes} passes left the CONNECT unanswered: will_connects={} requests={}",
+            runtime.will_connects.len(),
+            runtime.session_requests.len()
+        );
+        assert_eq!(read_frame(&mut client).0, 0x20);
+    });
+}

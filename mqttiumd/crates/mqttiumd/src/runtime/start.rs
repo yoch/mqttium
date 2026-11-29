@@ -493,6 +493,8 @@ pub(super) fn run_inner(
         message_expiry_after: None,
         message_expiry_scan: Instant::now(),
         message_expiry_input: None,
+        message_scan_left: false,
+        session_scan_left: false,
         message_last_time: None,
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
