@@ -2572,6 +2572,22 @@ impl Connection {
             .collect()
     }
 
+    /// The payload of each frame waiting in the output queue, in order.
+    #[cfg(test)]
+    pub fn queued_payloads(&self) -> Vec<Vec<u8>> {
+        let state = self.core.outgoing.lock().unwrap();
+        state
+            .queue
+            .iter()
+            .map(|frame| {
+                frame
+                    .payload
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.as_slice().to_vec())
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub fn pause_wire_progress(&self, pause: bool) {
         self.core.pause_progress.store(pause, Ordering::Release);

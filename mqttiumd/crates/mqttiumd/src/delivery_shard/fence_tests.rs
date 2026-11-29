@@ -1750,3 +1750,131 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
     assert_eq!(failed[0]["details"]["packet_kind"], "PUBLISH");
     assert_eq!(failed[0]["connection"], generation.get().to_string());
 }
+
+/// Audit B2: a retained replay the socket refused waits in the shard's
+/// replay output for its generation. A step that dispatches its effects at
+/// once must not hand a later frame of that generation to the socket
+/// before it: the next place on the socket is the replay's.
+#[test]
+fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection() {
+    struct Backpressure;
+    impl EffectSink for Backpressure {
+        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+            SubmitResult::NotSubmitted {
+                effect,
+                reason: SubmitBlock::TransportBackpressure,
+            }
+        }
+    }
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes,
+    } = harness("b2-replay-order");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    socket.hold_output(true);
+    let session = SessionId::new(1);
+    let generation = ConnectionGeneration::new(10);
+    let connection = ConnectionKey {
+        session,
+        generation,
+    };
+    worker.notices.attach(generation);
+    commands
+        .send(CoordToShard::Attach {
+            session,
+            revision: Revision::new(1),
+            generation,
+            receive_maximum: 8,
+            maximum_packet_size: 1024,
+            version: Version::V5,
+            outgoing: socket.outgoing_handle(),
+            lease: InlineClaimLease::new(),
+            dirty_seq: 1,
+        })
+        .unwrap();
+    worker.drain_coord_messages().unwrap();
+    // One free place for a correlated write on this connection.
+    assert!(socket.install_shard_route(ShardIoRoute::new(
+        LogicalOwnerId::new(1),
+        connection,
+        ShardInbox::new(Wake::new(), 8, 1),
+    )));
+    let source = LogicalOwnerId::new(0);
+    let bytes = |s: &[u8]| SharedBytes::copy_from(s, 1024).unwrap();
+    // A: a retained replay the full socket refused, held for its generation.
+    let replay = OwnedEffect::new(
+        EffectId {
+            epoch,
+            owner: LogicalOwnerId::new(1),
+            sequence: mqttiumd_contract::ids::EffectSeq::new(900),
+        },
+        Effect::EmitQos0 {
+            connection,
+            origin: Qos0Origin::Consumed {
+                delivery: DeliveryId {
+                    publication: PublicationId::new(
+                        incarnation,
+                        epoch,
+                        source,
+                        PublicationSeq::new(1),
+                    ),
+                    index: 0,
+                },
+                operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+            },
+            cause: DeliveryCause::RetainedReplay,
+            retain: true,
+            expiry: None,
+            properties: None,
+            topic: bytes(b"t"),
+            payload: bytes(b"A"),
+        },
+    );
+    assert_eq!(
+        worker
+            .retained_output
+            .sink(&mut Backpressure)
+            .try_submit(replay),
+        SubmitResult::Accepted
+    );
+    assert_eq!(worker.retained_output.pending(generation), 1);
+    // B: a later frame of the same generation, dispatched by its step.
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim: DelegatedClaim {
+            delivery: DeliveryId {
+                publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(2)),
+                index: 0,
+            },
+            target: session,
+            target_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(2)),
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            generation,
+        },
+        topic: bytes(b"t"),
+        payload: bytes(b"B"),
+        properties: None,
+    });
+    assert!(socket.outgoing_handle().has_write_receipt_credit());
+    worker.drain_pending_inline().unwrap();
+    worker.dispatch().unwrap();
+    let queued = socket.queued_payloads();
+    assert_eq!(
+        queued.first(),
+        Some(&b"A".to_vec()),
+        "the frame dispatched by its step took the replay's place: {queued:?}"
+    );
+    assert!(
+        queued == [b"A".to_vec(), b"B".to_vec()] || !worker.owner.outbox_is_empty(),
+        "the later frame was lost: {queued:?}"
+    );
+    let _ = std::fs::remove_file(&events);
+    socket.close();
+}
