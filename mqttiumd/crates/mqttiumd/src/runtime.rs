@@ -40,7 +40,8 @@ use mqttiumd_contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::owner::{Owner, OwnerConfig};
 use mqttiumd_store_api::{ReadError, ReadPhase, SessionClockAnchor, SessionClockReading};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::net::{SocketAddr, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -324,6 +325,9 @@ struct Peer {
     pending: bool,
     will_managed: bool,
     has_opened_by: bool,
+    /// Listed in `Runtime::shrink_due`: active since its queues were last
+    /// shrunk.
+    shrink_listed: bool,
 }
 /// The packets kept behind a waiting publication: one more lane of them,
 /// and no more bytes than one packet of the largest size.
@@ -369,6 +373,24 @@ impl Peer {
     #[inline]
     fn last_packet_instant(&self, started: Instant) -> Instant {
         started + Duration::from_nanos(self.last_packet_ns)
+    }
+
+    /// The last packet the transport received, or the last the core took
+    /// for a transport that reported none: Keep Alive runs from it.
+    #[inline]
+    fn last_heard_or_packet(&self, started: Instant) -> Instant {
+        self.io
+            .last_heard()
+            .unwrap_or_else(|| self.last_packet_instant(started))
+    }
+
+    /// The instant after which a silent connection is closed for Keep
+    /// Alive: one and a half times its Keep Alive after the last packet.
+    fn keep_alive_deadline(&self, started: Instant) -> Option<Instant> {
+        (self.keep_alive != 0).then(|| {
+            self.last_heard_or_packet(started)
+                + Duration::from_millis(u64::from(self.keep_alive) * 1500)
+        })
     }
 
     #[inline]
@@ -769,6 +791,16 @@ struct Runtime<'a> {
     /// The clock reading of the pass in progress (`turn_at`), which the
     /// pass's own interval checks use instead of reading the clock again.
     pass_now: Option<Instant>,
+    /// Keep Alive deadlines, earliest first: one entry per connection with
+    /// a Keep Alive, never later than its deadline (the last packet only
+    /// moves it later). The 100 ms sweep takes the entries due and visits
+    /// only their connections; an entry whose connection was heard since
+    /// goes back with the deadline it has now.
+    keep_alive_due: BinaryHeap<Reverse<(Instant, ConnectionGeneration)>>,
+    scratch_keep_alive: Vec<(Instant, ConnectionGeneration)>,
+    /// Connections active since their queues were last shrunk: the sweep
+    /// visits them until they have been idle long enough to shrink.
+    shrink_due: Vec<ConnectionGeneration>,
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
@@ -1544,6 +1576,7 @@ impl Runtime<'_> {
                 pending: false,
                 will_managed: false,
                 has_opened_by: false,
+                shrink_listed: false,
             },
         );
         self.events
@@ -4768,6 +4801,9 @@ impl Runtime<'_> {
             p.max_packet = connect.max_packet_size;
             p.receive_maximum = connect.receive_maximum;
             p.last_packet_ns = now_ns;
+            if let Some(deadline) = p.keep_alive_deadline(self.started) {
+                self.keep_alive_due.push(Reverse((deadline, generation)));
+            }
         }
         #[cfg(feature = "test-hooks")]
         if self.captured.is_none() {
@@ -5628,26 +5664,25 @@ impl Runtime<'_> {
         let deadline_sweep = now.saturating_duration_since(self.last_peer_deadline_scan)
             >= Duration::from_millis(100);
         self.ready_peers.drain_into(&mut self.ready_raw);
+        keys.extend(self.pending_peers.iter().copied());
+        keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
+        #[cfg(test)]
+        for (&generation, peer) in self.peers.iter() {
+            if peer.io.uses_std_channel() {
+                keys.push(generation);
+            }
+        }
         if deadline_sweep {
+            // An idle connection is visited only when its Keep Alive is
+            // due or its queues may be shrunk: the sweep's cost does not
+            // grow with the idle connections.
             self.last_peer_deadline_scan = now;
-            self.ready_raw.clear();
-            keys.extend(self.peers.keys().copied());
-            if keys.len() > 1 {
-                keys.sort_unstable();
-            }
-        } else {
-            keys.extend(self.pending_peers.iter().copied());
-            keys.extend(self.ready_raw.drain(..).map(ConnectionGeneration::new));
-            #[cfg(test)]
-            for (&generation, peer) in self.peers.iter() {
-                if peer.io.uses_std_channel() {
-                    keys.push(generation);
-                }
-            }
-            if keys.len() > 1 {
-                keys.sort_unstable();
-                keys.dedup();
-            }
+            self.keep_alive_due_at(now, &mut keys);
+            keys.extend(self.shrink_due.iter().copied());
+        }
+        if keys.len() > 1 {
+            keys.sort_unstable();
+            keys.dedup();
         }
         let active_peer_count = keys.len();
         let max_non_ack_per_peer = if active_peer_count > 16 {
@@ -6175,13 +6210,19 @@ impl Runtime<'_> {
                 if needs_deadline_check {
                     self.peer_deadline_check(generation, now, deadline_sweep, active)?;
                 }
-                match self.peers.get(&generation) {
-                    Some(peer)
-                        if peer.needs_poll() || !drained_incoming || peer.io.has_pending() =>
-                    {
-                        self.pending_peers.insert(generation);
+                match self.peers.get_mut(&generation) {
+                    Some(peer) => {
+                        if active && !peer.shrink_listed {
+                            peer.shrink_listed = true;
+                            self.shrink_due.push(generation);
+                        }
+                        if peer.needs_poll() || !drained_incoming || peer.io.has_pending() {
+                            self.pending_peers.insert(generation);
+                        } else if !self.pending_peers.is_empty() {
+                            self.pending_peers.remove(&generation);
+                        }
                     }
-                    _ => {
+                    None => {
                         if !self.pending_peers.is_empty() {
                             self.pending_peers.remove(&generation);
                         }
@@ -6190,6 +6231,11 @@ impl Runtime<'_> {
             }
             Ok(())
         })();
+        if deadline_sweep {
+            let peers = &self.peers;
+            self.shrink_due
+                .retain(|generation| peers.get(generation).is_some_and(|p| p.shrink_listed));
+        }
         if let Some(offset) = starved_offset {
             self.peer_cursor = cursor_start.wrapping_add(offset);
         }
@@ -6309,6 +6355,42 @@ impl Runtime<'_> {
         Ok(Some(backpressured || blocked_prefix))
     }
 
+    /// Adds to `keys` the connections whose Keep Alive deadline has passed
+    /// at `now`. An entry due whose connection was heard since goes back
+    /// with its deadline of now; one of a connection gone is dropped. The
+    /// entries of closed connections are pruned once they outnumber the
+    /// live ones.
+    fn keep_alive_due_at(&mut self, now: Instant, keys: &mut Vec<ConnectionGeneration>) {
+        let mut later = std::mem::take(&mut self.scratch_keep_alive);
+        while let Some(&Reverse((due, generation))) = self.keep_alive_due.peek() {
+            if due > now {
+                break;
+            }
+            self.keep_alive_due.pop();
+            let Some(deadline) = self
+                .peers
+                .get(&generation)
+                .and_then(|p| p.keep_alive_deadline(self.started))
+            else {
+                continue;
+            };
+            // Kept even when it has passed: the visit closes the
+            // connection, and an entry left behind is dropped later.
+            later.push((deadline, generation));
+            if now > deadline {
+                keys.push(generation);
+            }
+        }
+        self.keep_alive_due
+            .extend(later.drain(..).map(|entry| Reverse(entry)));
+        self.scratch_keep_alive = later;
+        if self.keep_alive_due.len() > 2 * self.peers.len() + 64 {
+            let peers = &self.peers;
+            self.keep_alive_due
+                .retain(|Reverse((_, generation))| peers.contains_key(generation));
+        }
+    }
+
     /// The deadlines of a connection: its close timeout, the CONNECT
     /// deadline, a capacity wait and keep alive, then idle shrinking on a
     /// sweep (cold: a sweep every 100 ms, or a connection not yet plain).
@@ -6326,9 +6408,7 @@ impl Runtime<'_> {
         };
         let closing = p.closing();
         let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
-        let last_heard_or_pkt =
-            p.io.last_heard()
-                .unwrap_or_else(|| p.last_packet_instant(self.started));
+        let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing
             && now.saturating_duration_since(since) > Duration::from_millis(300)
         {
@@ -6363,6 +6443,7 @@ impl Runtime<'_> {
                 && now.saturating_duration_since(last_heard_or_pkt) >= Duration::from_millis(200)
             {
                 p.io.shrink_idle_queues();
+                p.shrink_listed = false;
                 if p.receiving.as_ref().is_some_and(|w| w.is_empty()) {
                     p.receiving = None;
                 }
