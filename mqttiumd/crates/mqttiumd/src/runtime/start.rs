@@ -385,6 +385,22 @@ thread_local! {
     /// The serving-loop seam of the `run_inner` of its thread (`ServeSeam`).
     pub(super) static AFTER_SERVE_CANCEL_CHECK: std::cell::RefCell<Option<ServeSeam>> =
         const { std::cell::RefCell::new(None) };
+    /// The `run_inner` of this thread installs the single-owner loop and
+    /// fails to, as a poll that cannot be taken does (review SO8).
+    pub(super) static INSTALL_INLINE_FAILS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes this thread the owner of the single-owner loop.
+fn install_owner(wake: &crate::wake::Wake) -> Result<(), Failure> {
+    #[cfg(test)]
+    if INSTALL_INLINE_FAILS.with(std::cell::Cell::get) {
+        // A failure that takes a while (the pool's poll is created on first
+        // use): a thread spawned before it reaches whatever it blocks in.
+        thread::sleep(Duration::from_millis(50));
+        return Err(Failure::plain("single_owner_unavailable"));
+    }
+    crate::net::install_inline(wake).map_err(|_| Failure::plain("single_owner_unavailable"))
 }
 
 /// Takes up to 32 accepted transports. `Some(true)`: the lane was found
@@ -425,6 +441,22 @@ const OWNER_STEPS: usize = 8;
 /// The longest a write completion deferred to the next pass waits for it.
 const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
+/// The wait the single-owner loop asks of its next `epoll_wait`. A
+/// blocking wait reads the clock after the pass, not the one read after
+/// the previous poll: a deadline the pass crossed is due now (SO5). A pass
+/// that left work polls without blocking and reads no clock.
+pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) -> Duration {
+    if leftover {
+        return Duration::ZERO;
+    }
+    let idle = runtime.idle_wait_at(Instant::now());
+    if deferred {
+        idle.min(DEFERRED_WAIT)
+    } else {
+        idle
+    }
+}
+
 /// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
 ///
 /// `epoll_wait` (blocking, with the coordinator's own timeout, or none
@@ -445,7 +477,6 @@ fn serve_single_owner(
     cancel: &AtomicBool,
 ) -> Result<(), Failure> {
     let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
-    let mut now = Instant::now();
     let mut leftover = true;
     // Write completions left for the next pass (in `ready_peers`).
     let mut deferred = false;
@@ -456,17 +487,8 @@ fn serve_single_owner(
                 seam(acceptor, address);
             }
         });
-        let timeout = if leftover {
-            Duration::ZERO
-        } else {
-            let idle = runtime.idle_wait_at(now);
-            if deferred {
-                idle.min(DEFERRED_WAIT)
-            } else {
-                idle
-            }
-        };
-        now = crate::net::inline_wait(timeout);
+        let timeout = owner_wait(runtime, leftover, deferred);
+        let now = crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))?;
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),
@@ -1175,6 +1197,16 @@ pub(super) fn run_inner(
                 }),
             )
             .map_err(event_failure)?;
+        // Single-owner mode: this thread owns the poll of every connection.
+        // Installed before readiness is announced and before the acceptor
+        // starts: a run that cannot serve is never ready, and leaves no
+        // thread holding its listener (SO8).
+        let inline = crate::net::single_owner();
+        #[cfg(test)]
+        let inline = inline || INSTALL_INLINE_FAILS.with(std::cell::Cell::get);
+        if inline {
+            install_owner(&runtime.wake)?;
+        }
         events.emit("ready", readiness).map_err(event_failure)?;
         // The sharded mode has no model of its own protocol yet and known
         // open conditions (record 0066): the operator is told.
@@ -1205,12 +1237,6 @@ pub(super) fn run_inner(
             }
         }
         let acceptor = Acceptor::spawn(listener, cancel.clone(), runtime.wake.clone())?;
-        // Single-owner mode: this thread owns the poll of every connection.
-        let inline = crate::net::single_owner();
-        if inline {
-            crate::net::install_inline(&runtime.wake)
-                .map_err(|_| Failure::plain("single_owner_unavailable"))?;
-        }
         let served = (|| {
             if inline {
                 return serve_single_owner(&mut runtime, &acceptor, address, &cancel);

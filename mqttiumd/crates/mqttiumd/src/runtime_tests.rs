@@ -594,6 +594,13 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
             .unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x90);
+        // The test holds the output: the frame is never written, so the
+        // close has no completion to report and refuses it.
+        let (lane, _held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
+            lane.into(),
+        );
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
@@ -621,6 +628,66 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
             "closed transport must not retain a write receipt forever"
         );
         assert!(runtime.terminal_inputs.iter().any(|i|matches!(i,Input::Qos0EmitRefused{effect:e,connection,reason:Qos0DropReason::ConnectionClosed} if *e==effect && connection.generation==generation)),"the owner must receive exact terminal loss, not lose an accepted effect silently");
+        runtime.drain_inputs().unwrap();
+    });
+}
+
+/// Review SO2: the transport wrote a QoS 0 frame and published its
+/// completion, which the coordinator has not collected yet (the
+/// single-owner mode parks it for the next pass; a reactor thread publishes
+/// it at any instant). A close before the next visit of the peer (orderly
+/// shutdown, a takeover) reports the frame written, never refused.
+#[test]
+fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"qos0-written-close"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90);
+        until(runtime, |r| r.frames.is_empty());
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        for _ in 0..8 {
+            runtime.drain_inputs().unwrap();
+            if runtime
+                .frames
+                .values()
+                .any(|f| f.kind == FrameKind::Publish0)
+            {
+                break;
+            }
+        }
+        let effect = runtime
+            .frames
+            .iter()
+            .find(|(_, f)| f.kind == FrameKind::Publish0)
+            .expect("actual adapter accepted QoS0 attempt")
+            .0;
+        assert_eq!(read_frame(&mut client).0, 0x30, "the frame was written");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !runtime.peers[&generation].io.has_pending_written() {
+            assert!(Instant::now() < deadline, "no completion was published");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.frames.contains_key(&effect), "not collected yet");
+        runtime.close(generation, "shutdown").unwrap();
+        let refused = |lane: &VecDeque<Input>| {
+            lane.iter()
+                .any(|i| matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect))
+        };
+        assert!(
+            !refused(&runtime.terminal_inputs) && !refused(&runtime.inputs),
+            "a QoS 0 frame the transport wrote was reported refused"
+        );
+        assert!(!runtime.frames.contains_key(&effect));
         runtime.drain_inputs().unwrap();
     });
 }
@@ -4563,6 +4630,84 @@ fn cancelled_startup_never_announces_ready_and_releases_its_opened_epoch() {
                 |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] == "ready"
             ),
         "a stop request before startup cannot publish a transient Ready observation"
+    );
+}
+
+/// Review SO5: the single-owner wait is computed after the pass. A
+/// deadline 5 ms after the poll returned, crossed by a 6 ms pass, is due:
+/// the next poll does not block.
+#[test]
+fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
+    with_runtime(128, |runtime, _| {
+        let polled_at = Instant::now();
+        runtime.timers.insert(
+            mqttiumd_contract::ids::DeadlineToken::new(u64::MAX),
+            polled_at + Duration::from_millis(5),
+        );
+        // The pass.
+        thread::sleep(Duration::from_millis(6));
+        let wait = super::start::owner_wait(runtime, false, false);
+        assert_eq!(wait, Duration::ZERO, "the next poll would sleep {wait:?}");
+        runtime.timers.clear();
+    });
+}
+
+/// Review SO8: a single-owner start that cannot install its loop never
+/// announces readiness and leaves no acceptor holding the listener: the
+/// address can be bound again as soon as the run returns.
+#[test]
+fn a_single_owner_start_that_cannot_install_its_loop_is_never_ready_and_frees_its_address() {
+    let directory = Directory::new();
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open(&event_path).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn(
+        directory.0.join("store.sqlite"),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+    )
+    .unwrap();
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    super::start::INSTALL_INLINE_FAILS.with(|fails| fails.set(true));
+    let result = run_inner(
+        &address,
+        Hooks::default(),
+        &events,
+        cancel,
+        StoreHandle::Threaded(&mut writer),
+        None,
+        None,
+        Limits::BOUNDED,
+        0,
+    );
+    super::start::INSTALL_INLINE_FAILS.with(|fails| fails.set(false));
+    finish_startup_writer(&mut writer);
+    assert!(
+        matches!(
+            result,
+            Err(Failure {
+                code: "single_owner_unavailable",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err(),
+        "an acceptor still listens after the run returned"
+    );
+    assert!(
+        !std::fs::read_to_string(event_path)
+            .unwrap()
+            .lines()
+            .any(
+                |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] == "ready"
+            ),
+        "readiness was announced for a run that could not serve"
     );
 }
 

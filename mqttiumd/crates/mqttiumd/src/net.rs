@@ -1357,6 +1357,7 @@ impl ConnCore {
                 for item in batch.drain(cursor..cursor + take) {
                     state.incoming.push_back(item);
                 }
+                reactor::note_read(take);
                 self.in_pending.store(true, Ordering::Release);
                 drop(state);
                 #[cfg(test)]
@@ -1397,6 +1398,7 @@ impl ConnCore {
             let pushed = take != 0;
             if pushed {
                 self.in_pending.store(true, Ordering::Release);
+                reactor::note_read(take);
             }
             drop(state);
             if pushed {
@@ -2327,6 +2329,7 @@ fn spawn_plain(
         stalled: None,
         active: None,
         read_owed: true,
+        short_rests: reactor::inline_configured(),
         #[cfg(test)]
         paused: None,
     };
@@ -2956,7 +2959,6 @@ fn read_some(
             }
             Ok(count) => {
                 reactor::note_bytes(count);
-                reactor::note_read(count);
                 return Ok((count, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -3348,6 +3350,24 @@ impl Active {
         }
     }
 
+    /// Moves into `reports`, in order, the receipts of the frames of a
+    /// coalesced batch whose every byte left: they were written, whatever
+    /// happens to the rest (SO3). The frames left are the unwritten ones.
+    fn retire_written(&mut self, reports: &mut Vec<Report>) {
+        let mut end = 0usize;
+        let whole = self
+            .batch
+            .iter()
+            .take_while(|&&(_, _, bytes)| {
+                end += bytes;
+                end <= self.offset
+            })
+            .count();
+        for (correlation, report, bytes) in self.batch.drain(..whole) {
+            Task::push_completion(reports, correlation, report, bytes);
+        }
+    }
+
     fn correlations(self) -> Vec<Option<(EffectId, ConnectionKey)>> {
         if self.batch.is_empty() {
             vec![self.frame.correlation]
@@ -3473,6 +3493,13 @@ struct Task {
     /// to write, a returned credit with nothing left unread, a deadline)
     /// does not call `recv` on a socket it already drained.
     read_owed: bool,
+    /// Single-owner mode: a short read ends the read debt (`input_turn`).
+    /// Sound while no edge reported the end of the stream or an error:
+    /// edge-triggered epoll queues a new edge for every arrival after the
+    /// event was taken, and an end or an error queued before it is in the
+    /// event itself (`EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR`), which clears
+    /// this rule for the rest of the task's life (`Driven::readable`).
+    short_rests: bool,
     #[cfg(test)]
     paused: Option<Instant>,
 }
@@ -3879,8 +3906,9 @@ impl Task {
         drop(source);
         // Single-owner mode: a short read proves the socket held no more at
         // that instant, and Linux edge-triggered epoll reports every later
-        // arrival again, so the proving EAGAIN read is not made.
-        if drained || (source_short && reactor::inline_configured()) {
+        // arrival again, so the proving EAGAIN read is not made. Not after
+        // an edge that reported the end or an error (`short_rests`).
+        if drained || (source_short && self.short_rests) {
             self.read_owed = false;
         }
         if heard_packet {
@@ -3910,8 +3938,14 @@ impl Driven for Task {
         self.core.stream.as_raw_fd()
     }
 
-    fn readable(&mut self) {
+    fn readable(&mut self, closed: bool) {
         self.read_owed = true;
+        // The edge carried the end of the stream or an error: the bytes
+        // before it and the end itself raise no further edge, so the task
+        // reads on to the end and no short read ends its debt (SO1).
+        if closed {
+            self.short_rests = false;
+        }
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -3945,12 +3979,29 @@ impl Driven for Task {
     }
 
     fn finish(self: Box<Self>, code: &'static str) {
-        let task = *self;
+        let mut task = *self;
         task.core.stop(code);
-        let active = task
-            .active
-            .map(|act| act.correlations())
-            .unwrap_or_default();
+        let active = match task.active.take() {
+            Some(mut act) if !act.batch.is_empty() => {
+                // The whole frames of a batch the socket took in part are
+                // reported written, before the failures of the rest.
+                let mut written = Vec::new();
+                act.retire_written(&mut written);
+                if !written.is_empty() {
+                    task.stalled
+                        .get_or_insert_with(Default::default)
+                        .reports
+                        .extend(written);
+                }
+                if act.batch.is_empty() {
+                    Vec::new()
+                } else {
+                    act.correlations()
+                }
+            }
+            Some(act) => act.correlations(),
+            None => Vec::new(),
+        };
         task.core.finish_task(task.stalled, code, active);
     }
 }
@@ -4301,7 +4352,7 @@ mod tests {
         peer.write_all(&[0x40, 2, 0, 9, 0xe0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
         // The event of this arrival (`Driven::readable`).
-        task.readable();
+        task.readable(false);
         turns(&mut task, &mut scratch);
         assert!(
             firsts(&connection).is_empty(),
@@ -4505,6 +4556,7 @@ mod tests {
             stalled: None,
             active: None,
             read_owed: true,
+            short_rests: false,
             paused: None,
         };
         let (first, key) = correlation(1).unwrap();
@@ -4545,6 +4597,47 @@ mod tests {
         );
     }
 
+    /// Review SO3: a coalesced batch the socket took in part, its first
+    /// frame whole. When the next write fails, the first frame is reported
+    /// written and only the second failed, each once.
+    #[test]
+    fn a_failed_write_after_a_partial_batch_reports_its_whole_frames_written() {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let (first, key) = correlation(1).unwrap();
+        let (second, _) = correlation(2).unwrap();
+        // The active batch as a write that took exactly the first frame
+        // leaves it (`output_turn`, coalesced path).
+        let mut active = Active::new(Write {
+            correlation: None,
+            bytes: FrameBytes::from(vec![0xd0, 0, 0xd0, 0]),
+            payload: None,
+            expiry: None,
+            report: WriteReport::None,
+        });
+        active.batch = vec![
+            (Some((first, key)), WriteReport::Complete, 2),
+            (Some((second, key)), WriteReport::Complete, 2),
+        ];
+        active.offset = 2;
+        task.active = Some(Box::new(active));
+        connection.core.stream.shutdown(Shutdown::Write).unwrap();
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert!(
+            matches!(
+                written.as_slice(),
+                [
+                    Written::Complete { correlation: Some((a, _)), bytes: 2 },
+                    Written::Failed { correlation: Some((b, _)), .. },
+                ] if *a == first && *b == second
+            ),
+            "{written:?}"
+        );
+    }
+
     // The tests below drive one plain task by hand, with no route to a
     // shard: the coordinator is the only producer of frames and the only
     // consumer of receipts (models/transport-credit, models/takeover).
@@ -4558,6 +4651,7 @@ mod tests {
             stalled: None,
             active: None,
             read_owed: true,
+            short_rests: false,
             paused: None,
         }
     }
@@ -5465,7 +5559,7 @@ mod tests {
         peer.write_all(&[0xc0, 0, 0xc0, 0, 0xc0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
         let before = connection.socket_reads();
-        task.readable();
+        task.readable(false);
         turn_until_rest(&mut task, &mut scratch);
         let reads = connection.socket_reads() - before;
         let mut incoming = VecDeque::new();
@@ -5517,7 +5611,7 @@ mod tests {
         rest_and_count(&mut task, &mut scratch, &connection);
         peer.write_all(&[0xc0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
-        task.readable();
+        task.readable(false);
         assert_eq!(
             rest_and_count(&mut task, &mut scratch, &connection),
             2,
@@ -5551,7 +5645,7 @@ mod tests {
         let burst: Vec<u8> = (0..total).flat_map(|_| [0xc0u8, 0]).collect();
         peer.write_all(&burst).unwrap();
         thread::sleep(Duration::from_millis(20));
-        task.readable();
+        task.readable(false);
         turn_until_rest(&mut task, &mut scratch);
         let mut incoming = VecDeque::new();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -5576,6 +5670,41 @@ mod tests {
             assert!(retryable(&io::Error::from(kind)));
             assert_eq!(clears_read_debt(&io::Error::from(kind)), clears, "{kind:?}");
         }
+    }
+
+    /// Review SO4: the single-owner pass tells a transport step that only
+    /// wrote from one that published input by `read_bytes`. A step that
+    /// publishes an input without a `recv` (a held packet and the leftover
+    /// behind it, once the core returned credit) counts as input.
+    #[test]
+    fn an_input_published_without_a_read_counts_as_input() {
+        reactor::count_reads_for_test();
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let mut scratch = ReactorScratch::new();
+        turn_until_rest(&mut task, &mut scratch);
+        let total = INPUT_SLOTS + 4;
+        let burst: Vec<u8> = (0..total).flat_map(|_| [0xc0u8, 0]).collect();
+        peer.write_all(&burst).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        task.readable(false);
+        turn_until_rest(&mut task, &mut scratch);
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, total);
+        assert_eq!(incoming.len(), INPUT_SLOTS, "the lane is full");
+        let (before, reads) = (reactor::read_bytes(), connection.socket_reads());
+        // The core returned credit: the task runs again, no event.
+        turn_until_rest(&mut task, &mut scratch);
+        connection.drain_incoming(&mut incoming, total);
+        assert_eq!(incoming.len(), total, "the rest was not published");
+        assert!(
+            connection.socket_reads() - reads <= 1,
+            "the rest was read from the socket, not from the task"
+        );
+        assert!(
+            reactor::read_bytes() > before,
+            "inputs published without a recv were not counted"
+        );
     }
 
     /// Through a reactor: what arrives after the task rested is read on the
@@ -5646,6 +5775,39 @@ mod tests {
         assert!(!connection.is_finished());
         connection.close();
         finish(&mut connection);
+    }
+
+    /// Single-owner mode (review SO1): a final packet and the end of file
+    /// queued before one `epoll_wait` raise one edge. The short read that
+    /// takes the packet does not prove the socket drained: the end of file
+    /// is still read, and the connection ends, with no further edge.
+    #[test]
+    fn a_final_packet_and_its_end_of_file_behind_one_edge_end_the_single_owner_task() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        task.short_rests = true;
+        let mut owner = reactor::InlineHarness::new(Box::new(task));
+        for _ in 0..4 {
+            owner.pass();
+        }
+        assert!(!owner.finished());
+        peer.write_all(&[0xc0, 0]).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        for _ in 0..16 {
+            owner.pass();
+        }
+        let mut incoming = VecDeque::new();
+        connection.drain_incoming(&mut incoming, 8);
+        assert!(
+            matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
+            "the final packet was not read: {incoming:?}"
+        );
+        assert!(
+            owner.finished(),
+            "the end of file behind the final packet was never read"
+        );
+        assert_eq!(connection.terminal_reason(), Some("eof"));
     }
 
     /// A core that takes nothing slows the peer through its transport. The

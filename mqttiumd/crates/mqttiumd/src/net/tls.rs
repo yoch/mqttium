@@ -848,7 +848,7 @@ impl Driven for Task {
         self.core.stream.as_raw_fd()
     }
 
-    fn readable(&mut self) {
+    fn readable(&mut self, _closed: bool) {
         self.machine.read_owed = true;
     }
 

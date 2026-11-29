@@ -78,11 +78,13 @@ pub(crate) trait Driven: Send {
     /// scratch buffers. An error is terminal.
     fn turn(&mut self, scratch: &mut super::ReactorScratch) -> Result<Turn, &'static str>;
     /// The poll reported the descriptor readable, closed for reading or in
-    /// error. Called before the turn that this readiness runs. A task that
-    /// reads only while readiness is owed (it observed EAGAIN since the last
-    /// such report) loses nothing under edge-triggered polling: every
-    /// arrival after that EAGAIN is reported again.
-    fn readable(&mut self) {}
+    /// error; `closed` for the last two. Called before the turn that this
+    /// readiness runs. A task that reads only while readiness is owed (it
+    /// observed EAGAIN since the last such report) loses nothing under
+    /// edge-triggered polling: every arrival after that EAGAIN is reported
+    /// again. An end or an error already queued when the event was taken
+    /// raises no later edge: it is reported here, as `closed`.
+    fn readable(&mut self, _closed: bool) {}
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
 }
@@ -543,6 +545,9 @@ struct Loop {
     scratch: super::ReactorScratch,
     waiting: usize,
     last_tick: Instant,
+    /// The start of the single-owner pass whose budget a drive found spent:
+    /// the later drives of that pass run no task (SO6).
+    spent_pass: Option<Instant>,
 }
 
 /// The bound of one inline pass over the ready tasks: it stops before the
@@ -568,6 +573,7 @@ impl Loop {
             scratch: super::ReactorScratch::new(),
             waiting: 0,
             last_tick: Instant::now(),
+            spent_pass: None,
         }
     }
 
@@ -602,6 +608,9 @@ impl Loop {
         let mut ran = false;
         let mut spent = false;
         let mut tasks = 0usize;
+        if start.is_some() && self.spent_pass == Some(pass) {
+            return (false, true);
+        }
         while let Some(slot) = self.ready.pop_front() {
             // The pass budget is checked between tasks: bytes always, the
             // clock every fourth task (each task bounds its own burst).
@@ -643,6 +652,9 @@ impl Loop {
                             || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
                         {
                             entry.queued = true;
+                            // The inline budget's time is the burst time,
+                            // counted from the same start: it is spent too.
+                            spent |= start.is_some() && turn + 1 != TURNS;
                             break;
                         }
                         // The inline budget is spent inside one busy task
@@ -688,6 +700,9 @@ impl Loop {
                 break;
             }
         }
+        if spent && start.is_some() {
+            self.spent_pass = Some(pass);
+        }
         (ran, spent)
     }
 
@@ -721,12 +736,22 @@ impl Loop {
             Some(timeout) => shared.sleep(&mut self.poll, &mut self.events, timeout, also),
             None => shared.poll_now(&mut self.poll, &mut self.events),
         };
+        #[cfg(test)]
+        let polled = if FAIL_POLL.with(|fail| fail.replace(false)) {
+            Err(io::Error::other("injected poll failure"))
+        } else {
+            polled
+        };
         if let Err(error) = polled
             && error.kind() != io::ErrorKind::Interrupted
         {
             for entry in self.slots.drain(..).flatten() {
                 retire(&self.poll, entry, "reactor_poll");
             }
+            // No index outlives the slots it named.
+            self.free.clear();
+            self.ready.clear();
+            self.waiting = 0;
             return None;
         }
         // The one clock reading after the poll serves the tick and the
@@ -740,7 +765,9 @@ impl Loop {
                     || event.is_error()
                     || event.is_priority()
                 {
-                    entry.task.readable();
+                    entry
+                        .task
+                        .readable(event.is_read_closed() || event.is_error());
                 }
                 if !entry.queued {
                     entry.queued = true;
@@ -830,16 +857,35 @@ thread_local! {
     static READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts the socket bytes this thread read (single-owner mode: a
-/// transport step that read nothing only wrote).
+#[cfg(test)]
+thread_local! {
+    /// This test thread counts as the owner does (`note_read`).
+    static COUNT_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the calling test thread count as the single-owner thread does.
+#[cfg(test)]
+pub(super) fn count_reads_for_test() {
+    COUNT_READS.with(|count| count.set(true));
+}
+
+/// Counts the inputs this thread published to the core, a terminal fact
+/// included (single-owner mode: a transport step that published none only
+/// wrote). Counted where an input is published, not where bytes are read:
+/// a held packet or a leftover is published without a `recv`, and a read
+/// of part of a packet publishes nothing (SO4).
 #[inline]
 pub(crate) fn note_read(count: usize) {
-    if INLINE.load(Ordering::Relaxed) {
+    #[cfg(test)]
+    let counting = INLINE.load(Ordering::Relaxed) || COUNT_READS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let counting = INLINE.load(Ordering::Relaxed);
+    if counting {
         READ.with(|read| read.set(read.get().wrapping_add(count as u64)));
     }
 }
 
-/// The bytes this thread read so far.
+/// The inputs this thread published so far.
 pub(crate) fn read_bytes() -> u64 {
     READ.with(std::cell::Cell::get)
 }
@@ -945,20 +991,31 @@ pub(crate) fn inline_has_work() -> bool {
 /// operations one side sees the other: either the owner does not block, or
 /// the producer writes the eventfd, which is readable until the poll
 /// returns it.
-pub(crate) fn inline_wait(timeout: Duration) -> Instant {
+///
+/// An unrecoverable poll error ends the loop as it ends a reactor thread
+/// (SO7): its tasks are finished, the owner gives the loop up, a later
+/// registration is refused (`Shared::leave`), and the error is returned.
+pub(crate) fn inline_wait(timeout: Duration) -> io::Result<Instant> {
     OWNED.with(|owned| {
         let mut guard = owned.borrow_mut();
-        let Some(owned) = guard.as_mut() else {
-            return Instant::now();
+        let Some(state) = guard.as_mut() else {
+            return Err(io::Error::other("the single-owner loop is not installed"));
         };
-        let timeout = timeout.min(owned.lp.timeout());
-        let wake = owned.wake.clone();
-        let now = owned
+        let timeout = timeout.min(state.lp.timeout());
+        let wake = state.wake.clone();
+        let now = state
             .lp
-            .wait_with(&owned.shared, Some(timeout), &|| wake.is_pending())
-            .unwrap_or_else(Instant::now);
+            .wait_with(&state.shared, Some(timeout), &|| wake.is_pending());
         let _ = wake.take();
-        now
+        match now {
+            Some(now) => Ok(now),
+            None => {
+                if let Some(state) = guard.take() {
+                    state.shared.leave();
+                }
+                Err(io::Error::other("single-owner poll failed"))
+            }
+        }
     })
 }
 
@@ -979,6 +1036,77 @@ pub(crate) const INLINE_BUDGET: Budget = Budget {
     time: Duration::from_micros(500),
     bytes: 256 * 1024,
 };
+// A burst that ends on its time ends the pass budget too (`run_ready`).
+const _: () = assert!(INLINE_BUDGET.time.as_nanos() == BURST_TIME.as_nanos());
+
+#[cfg(test)]
+thread_local! {
+    /// The next poll of this thread fails as an unrecoverable one does.
+    static FAIL_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the calling test thread the owner of a single-owner loop of its
+/// own (a fresh poll, not the pool's), as `install_inline` does.
+#[cfg(test)]
+fn install_test_owner() -> Arc<Shared> {
+    let poll = Poll::new().unwrap();
+    let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+    OWNED.with(|owned| {
+        *owned.borrow_mut() = Some(Owned {
+            lp: Loop::new(poll),
+            shared: shared.clone(),
+            wake: Wake::new(),
+        });
+    });
+    shared
+}
+
+/// A loop of its own, stepped by a test as the single-owner pass steps the
+/// owner's: queued messages, the ready tasks within the inline budget, then
+/// one poll that does not block. Its poll is a real `epoll` instance.
+#[cfg(test)]
+pub(super) struct InlineHarness {
+    lp: Loop,
+    shared: Arc<Shared>,
+    link: Arc<Link>,
+}
+
+#[cfg(test)]
+impl InlineHarness {
+    pub(super) fn new(task: Box<dyn Driven>) -> Self {
+        let poll = Poll::new().unwrap();
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let link = Arc::new(Link {
+            shared: shared.clone(),
+            wake: Wake::new(),
+            slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+            dirty: AtomicBool::new(false),
+            owed: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        });
+        shared.send(Message::Register(link.clone(), task));
+        Self {
+            lp: Loop::new(poll),
+            shared,
+            link,
+        }
+    }
+
+    /// One pass. Returns whether a task ran.
+    pub(super) fn pass(&mut self) -> bool {
+        assert!(self.lp.take(&self.shared));
+        let (ran, _) = self
+            .lp
+            .run_ready(Some((INLINE_BUDGET, Instant::now(), moved_bytes())));
+        assert!(self.lp.wait_with(&self.shared, None, &|| false).is_some());
+        ran
+    }
+
+    /// The task was retired.
+    pub(super) fn finished(&self) -> bool {
+        self.link.is_finished()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1462,6 +1590,59 @@ mod tests {
         );
     }
 
+    /// Review SO6: once a single-owner pass has spent its budget, no
+    /// transport turn runs before the next poll. A drive whose slow turns
+    /// spent it says so, and a later drive of the same pass (after a
+    /// coordinator step) runs nothing.
+    #[test]
+    fn a_spent_single_owner_pass_runs_no_further_transport_turn() {
+        let shared = install_test_owner();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut peers = Vec::new();
+        for id in [1u8, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            peers.push(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let link = Arc::new(Link {
+                shared: shared.clone(),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            });
+            shared.send(Message::Register(
+                link,
+                Box::new(Spinner {
+                    stream,
+                    id,
+                    order: order.clone(),
+                    stop: stop.clone(),
+                }),
+            ));
+        }
+        let start = inline_pass_start(Instant::now());
+        let first = inline_drive(&start);
+        let turns = order.lock().unwrap().len();
+        assert!(first.ran && turns >= 1);
+        assert!(
+            first.spent,
+            "the drive that spent the pass budget did not say so"
+        );
+        // The coordinator's step, then the drive that flushes its writes.
+        let second = inline_drive(&start);
+        assert_eq!(
+            order.lock().unwrap().len(),
+            turns,
+            "a transport turn ran after the pass budget was spent"
+        );
+        assert!(second.spent);
+        stop.store(true, Ordering::SeqCst);
+        OWNED.with(|owned| owned.borrow_mut().take());
+    }
+
     /// Audit B9: a pool whose second worker cannot start leaves no worker
     /// running: the first is stopped and joined before the error returns.
     #[test]
@@ -1472,6 +1653,70 @@ mod tests {
         assert!(
             started[0].dead.load(Ordering::SeqCst),
             "the first worker still runs after the pool failed to start"
+        );
+    }
+
+    /// Review SO7: an unrecoverable poll error ends the single-owner loop as
+    /// it ends a reactor thread. Its tasks are finished, the owner's wait
+    /// reports the failure, and a later registration (into a slot the loop
+    /// had recycled) is refused, not served by a loop that no longer polls.
+    #[test]
+    fn a_fatal_poll_error_ends_the_single_owner_loop_and_refuses_later_registrations() {
+        let shared = install_test_owner();
+        let task = |shared: &Arc<Shared>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let (sender, ended) = mpsc::channel();
+            let link = Arc::new(Link {
+                shared: shared.clone(),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            });
+            shared.send(Message::Register(
+                link.clone(),
+                Box::new(Echo {
+                    stream,
+                    turns: Arc::new(AtomicUsize::new(0)),
+                    ended: sender,
+                    hold: Arc::new(AtomicBool::new(false)),
+                }),
+            ));
+            (peer, link, ended)
+        };
+        let pass = || {
+            let _ = inline_wait(Duration::ZERO);
+            let _ = inline_drive(&inline_pass_start(Instant::now()));
+        };
+        let (first, _, first_ended) = task(&shared);
+        let (_second, _, second_ended) = task(&shared);
+        pass();
+        // The first task ends: its slot is recycled.
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first_ended.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the first task did not end");
+            pass();
+            thread::sleep(Duration::from_millis(1));
+        }
+        FAIL_POLL.with(|fail| fail.set(true));
+        let _ = inline_wait(Duration::ZERO);
+        assert_eq!(second_ended.try_recv(), Ok("reactor_poll"));
+        let (_third, third_link, third_ended) = task(&shared);
+        let _ = inline_drive(&inline_pass_start(Instant::now()));
+        assert_eq!(
+            third_ended.try_recv(),
+            Ok("reactor_unavailable"),
+            "a registration after the fatal poll error was not refused"
+        );
+        assert!(third_link.is_finished());
+        assert!(
+            !inline_installed(),
+            "the owner still holds a loop that no longer polls"
         );
     }
 
