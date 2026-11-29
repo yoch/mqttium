@@ -259,6 +259,57 @@ fn a_shard_sheds_pending_qos0_behind_need_capacity_on_shutdown() {
     });
 }
 
+/// Review follow-up P1: more QoS 0 deliveries parked behind `NeedCapacity`
+/// than one drain pass sheds (1,024), with the broker's cancellation set
+/// before the shards are stopped, as production sets it. The shard sheds
+/// every one of them with its own `qos0_dropped` entry before it exits: a
+/// clean stop leaves no delivery unaccounted for.
+#[test]
+fn a_cancelled_shard_sheds_every_parked_qos0_beyond_one_drain_budget() {
+    const PARKED: u64 = 1_025;
+    sharded(|runtime, directory| {
+        let shards = runtime.shards.as_mut().unwrap();
+        for ingress_order in 0..PARKED {
+            let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+                publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                    source: ConnectionKey {
+                        session: SessionId::new(1),
+                        generation: ConnectionGeneration::new(1),
+                    },
+                    ingress_order,
+                },
+            };
+            shards.send_for_test(
+                0,
+                ShardTest::ParkQos0BehindNeedCapacity {
+                    origin,
+                    target: SessionId::new(9),
+                },
+            );
+        }
+        shards.cancel_for_test().store(true, Ordering::Relaxed);
+        let shards = runtime.shards.take().unwrap();
+        let stopped = shards.shutdown(Duration::from_secs(3));
+        assert!(
+            stopped.is_ok(),
+            "a cancelled stop with parked QoS 0 must exit cleanly, got {:?}",
+            stopped.err().map(|f| f.code)
+        );
+        let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let origins: std::collections::BTreeSet<String> = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|e| e["kind"] == "qos0_dropped" && e["details"]["target"] == "9")
+            .map(|e| e["details"]["origin"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            origins.len() as u64,
+            PARKED,
+            "each parked QoS 0 delivery is shed with one qos0_dropped entry"
+        );
+    });
+}
+
 /// A committed inline claim parked in `pending_inline` behind
 /// `NeedCapacity` at shutdown must not turn a clean stop into
 /// `shard_shutdown_deadline`: the claim is a row of the store already

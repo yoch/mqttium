@@ -322,6 +322,10 @@ pub(crate) struct ShardPool {
     /// their admissions; at most the lease's room per session.
     held_claims: FlatMap<SessionId, Vec<HeldClaim>>,
     last_fatal: Option<Failure>,
+    /// The broker's cancellation, which a test sets as production does
+    /// before it stops the shards.
+    #[cfg(test)]
+    cancel: Arc<AtomicBool>,
 }
 
 /// A committed inline claim the coordinator holds back.
@@ -444,6 +448,8 @@ impl ShardPool {
             pending_dirty_barriers: FlatMap::new(),
             held_claims: FlatMap::new(),
             last_fatal: None,
+            #[cfg(test)]
+            cancel,
         })
     }
 
@@ -779,6 +785,12 @@ impl ShardPool {
     #[cfg(test)]
     pub(crate) fn send_for_test(&mut self, shard_idx: usize, test: ShardTest) {
         self.send_to(shard_idx, CoordToShard::Test(test));
+    }
+
+    /// The cancellation the shards read, as production sets it at stop.
+    #[cfg(test)]
+    pub(crate) fn cancel_for_test(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     #[cfg(all(test, feature = "test-hooks"))]
