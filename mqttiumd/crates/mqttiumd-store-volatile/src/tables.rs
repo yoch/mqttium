@@ -534,8 +534,14 @@ impl<V> OriginOpTable<V> {
         if self.cold.is_empty() {
             None
         } else {
-            self.cold.get(key)
+            self.get_cold(key)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_cold(&self, key: &OperationId) -> Option<&V> {
+        self.cold.get(key)
     }
 
     #[inline]
@@ -543,8 +549,28 @@ impl<V> OriginOpTable<V> {
         self.get(key).is_some()
     }
 
+    /// The common insertion appends the next sequence of a hot owner while
+    /// nothing is cold; every other case is `insert_slow`.
     #[inline]
     pub(crate) fn insert(&mut self, key: OperationId, value: V) -> Option<V> {
+        if self.cold.is_empty()
+            && let Some(idx) = self.find_hot(key.scope())
+        {
+            let owner_ring = &mut self.hot[idx];
+            let end = owner_ring.base.saturating_add(owner_ring.ring.len() as u64);
+            if !owner_ring.ring.is_empty() && key.sequence().get() == end {
+                owner_ring.ring.push_back(Some(value));
+                owner_ring.len += 1;
+                self.hot_len += 1;
+                return None;
+            }
+        }
+        self.insert_slow(key, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_slow(&mut self, key: OperationId, value: V) -> Option<V> {
         let scope = key.scope();
         let seq = key.sequence().get();
         let idx = if let Some(idx) = self.find_hot(scope) {
