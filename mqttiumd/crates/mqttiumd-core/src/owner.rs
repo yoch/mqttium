@@ -1018,6 +1018,7 @@ struct Draft {
 
 impl Draft {
     /// Adds an effect under the next effect identity.
+    #[inline]
     fn emit(&mut self, effect: Effect) -> Result<EffectId, Stop> {
         let Some(place) = self.effects.items.get_mut(self.effects.count) else {
             return Err(Stop::Fatal(CoreFault::ReservationOverrun));
@@ -2110,6 +2111,7 @@ impl Owner {
         }
     }
 
+    #[inline]
     fn return_scratch_effects(&mut self, mut effects: alloc::boxed::Box<Effects>) {
         if effects.count != 0 {
             effects.clear();
