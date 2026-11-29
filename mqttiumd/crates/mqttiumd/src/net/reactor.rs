@@ -35,11 +35,13 @@ use crate::wake::Wake;
 const TICK: Duration = Duration::from_millis(5);
 /// Upper bound of a wait with no such task: nothing depends on it.
 const REST: Duration = Duration::from_secs(1);
-/// Consecutive turns one task may take before the others are served.
+/// Consecutive turns one task may take before the others are served, if
+/// the pass has not spent [`BURST_TIME`] first.
 pub(super) const TURNS: usize = 64;
-/// Time one task may take in consecutive turns before the others are
-/// served: a turn that moves large publications costs milliseconds.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Time a pass over the ready tasks may take before a task that still
+/// advances yields its thread: a turn that moves large publications costs
+/// milliseconds, and 64 of them kept the other tasks of the thread waiting
+/// for 350 ms. A task always gets its first turn of a pass.
 const BURST_TIME: Duration = Duration::from_micros(500);
 const WAKER: Token = Token(usize::MAX);
 const UNREGISTERED_GEN: u64 = u64::MAX;
@@ -516,6 +518,7 @@ fn run(mut poll: Poll, shared: &Shared) {
                 return;
             }
         }
+        let pass = Instant::now();
         while let Some(slot) = ready.pop_front() {
             let Some(entry) = slots.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
@@ -533,8 +536,11 @@ fn run(mut poll: Poll, shared: &Shared) {
                         if !done.progress {
                             break;
                         }
-                        if turn + 1 == TURNS {
+                        // A turn that advanced moved bytes: its cost dwarfs
+                        // reading the clock.
+                        if turn + 1 == TURNS || pass.elapsed() >= BURST_TIME {
                             entry.queued = true;
+                            break;
                         }
                     }
                     Err(code) => {
