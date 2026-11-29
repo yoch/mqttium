@@ -2589,6 +2589,52 @@ fn held_qos0_ready_emits_drop_and_closes_receipt_on_close_and_shard_close() {
         );
     }
 
+    // Case 2b (audit B3): the same detach while the effect box is full.
+    // The fence waits: the held delivery is pending work of its generation
+    // until the box has room for its drop. Once one place is free, the
+    // detach publishes exactly that drop.
+    {
+        use crate::owner::ShardAckProgress;
+        let (mut owner, _, _, _, cmd2) = setup_held_qos0_ready();
+        let op2 = cmd2.recipe.operation();
+        let key = ConnectionKey {
+            session: TARGET,
+            generation: CONNECTION,
+        };
+        let free = core::num::NonZeroUsize::new(owner.outbox.free_slots()).unwrap();
+        let held = owner.outbox.reserve(free).unwrap();
+        assert_eq!(
+            owner.shard_ack_progress(key),
+            ShardAckProgress::Waiting,
+            "a detach without room for the drop of a held QoS 0 delivery would lose it"
+        );
+        owner.outbox.release(held).unwrap();
+        let free = owner.outbox.free_slots();
+        let held = owner
+            .outbox
+            .reserve(core::num::NonZeroUsize::new(free - 1).unwrap())
+            .unwrap();
+        assert_ne!(owner.shard_ack_progress(key), ShardAckProgress::Waiting);
+        owner.shard_detach_session(TARGET, CONNECTION).unwrap();
+        owner.outbox.release(held).unwrap();
+        let drained = drain(&mut owner);
+        let drops: Vec<_> = drained
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Effect::Qos0Dropped { origin, .. } => Some(*origin),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            drops,
+            alloc::vec![Qos0Origin::Consumed {
+                delivery: id(2),
+                operation: op2,
+            }],
+            "the drop of held delivery 2 once one place was free: {drained:?}"
+        );
+    }
+
     // Case 3: Shard owner shard_attach_session replacing the connection generation.
     {
         let (mut owner, eff1, cmd1, _, cmd2) = setup_held_qos0_ready();
