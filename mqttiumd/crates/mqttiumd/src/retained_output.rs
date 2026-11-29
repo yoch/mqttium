@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use mqttiumd_contract::command::DeliveryCause;
-use mqttiumd_contract::effects::{Effect, EffectSink, OwnedEffect, SubmitBlock, SubmitResult};
+use mqttiumd_contract::effects::{
+    Effect, EffectOffer, EffectSink, OwnedEffect, SubmitBlock, SubmitDecision, SubmitResult,
+};
 use mqttiumd_contract::ids::ConnectionGeneration;
 use mqttiumd_contract::pubsub::WORK_PAGE_LIMIT;
 use mqttiumd_core::owner::QOS0_CONSUMED_WINDOW;
@@ -60,18 +62,18 @@ pub(crate) struct ReplaySink<'a, S> {
 
 impl<S: EffectSink> EffectSink for ReplaySink<'_, S> {
     #[inline]
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+    fn offer<'o>(&mut self, offer: EffectOffer<'o>) -> SubmitDecision<'o> {
         let replay = matches!(
-            effect.effect(),
+            offer.effect().effect(),
             Effect::EmitQos0 {
                 cause: DeliveryCause::RetainedReplay,
                 ..
             }
         );
         if !replay && self.held.is_empty() {
-            return self.inner.try_submit(effect);
+            return self.inner.offer(offer);
         }
-        self.try_submit_slow(effect, replay)
+        offer.submit_with(|effect| self.try_submit_slow(effect, replay))
     }
 }
 

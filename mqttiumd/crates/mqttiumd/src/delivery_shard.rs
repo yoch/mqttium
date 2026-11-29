@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_contract::command::DeliveryCause;
 use mqttiumd_contract::effects::{
-    CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, OwnedEffect, SubmitBlock,
-    SubmitResult,
+    CloseReason, Effect, EffectSink, FrameProgress, Input, Outbox, SubmitBlock, SubmitResult,
 };
 use mqttiumd_contract::flat_map::{FlatMap, FlatSet, ScopedFlatMap};
 use mqttiumd_contract::ids::{
@@ -2703,7 +2702,11 @@ impl ShardSink<'_> {
 }
 
 impl EffectSink for ShardSink<'_> {
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+    fn offer<'o>(
+        &mut self,
+        offer: mqttiumd_contract::effects::EffectOffer<'o>,
+    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
         let id = effect.id();
         let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
         if self.error.is_some() {
@@ -3304,6 +3307,7 @@ impl EffectSink for ShardSink<'_> {
                 SubmitResult::Accepted
             }
         }
+    })
     }
 }
 

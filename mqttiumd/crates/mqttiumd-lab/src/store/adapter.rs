@@ -1446,7 +1446,11 @@ impl<S: DurableStore> EffectSink for SimStore<S> {
     /// Takes `Persist` and `ResolveAndFence`. Any other effect belongs
     /// to another adapter and comes back untouched, as from a closed
     /// sink; so does an effect whose identity is already in flight.
-    fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+    fn offer<'o>(
+        &mut self,
+        offer: mqttiumd_contract::effects::EffectOffer<'o>,
+    ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
         let store_effect = matches!(
             effect.effect(),
             Effect::Persist { .. } | Effect::ResolveAndFence { .. }
@@ -1481,5 +1485,6 @@ impl<S: DurableStore> EffectSink for SimStore<S> {
         };
         self.accept(id, ticket, work);
         SubmitResult::Accepted
+    })
     }
 }

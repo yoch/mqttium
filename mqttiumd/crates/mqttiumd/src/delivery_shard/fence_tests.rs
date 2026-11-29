@@ -1759,11 +1759,16 @@ fn shard_journals_frame_failed_for_a_retained_frame_whose_write_fails() {
 fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection() {
     struct Backpressure;
     impl EffectSink for Backpressure {
-        fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
+        fn offer<'o>(
+            &mut self,
+            offer: mqttiumd_contract::effects::EffectOffer<'o>,
+        ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
+            offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
             SubmitResult::NotSubmitted {
                 effect,
                 reason: SubmitBlock::TransportBackpressure,
             }
+        })
         }
     }
     let Harness {
