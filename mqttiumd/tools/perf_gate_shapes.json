@@ -18,6 +18,7 @@
       "pairs-q1",
       "pairs-q0",
       "fanout",
+      "log-fresh",
       "mtls",
       "qos0-bursts",
       "qos2"
@@ -505,7 +506,7 @@
       }
     },
     "pgo-release": {
-      "description": "Release PGO verification: normal vs PGO across all held-out workload families at matched rates + one-sided capacity >= 1.00x.",
+      "description": "Release PGO verification: normal vs PGO of the same revision at matched rates across every held-out workload family (CPU <= 1.03x, no worse p99, fail-closed INCONCLUSIVE) + one-sided capacity >= 1.00x.",
       "passes": 6,
       "confirm_passes": 12,
       "tier1_selection": "held_out",

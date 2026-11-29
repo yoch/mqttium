@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import statistics
 import subprocess
@@ -37,6 +40,20 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 BENCH_DIR = HERE / "arm64_bench"
 DEFAULT_CONFIG = HERE / "perf_gate_shapes.json"
+DEFAULT_PGO_MANIFEST = HERE / "pgo" / "manifest.json"
+PGO_MANIFEST_SCHEMA = "mqttiumd-pgo-manifest/2"
+PGO_GATE_RESULT_SCHEMA = "mqttiumd-pgo-gate-result/1"
+PGO_TRAINING_PLACEHOLDERS = {
+    "python",
+    "bin",
+    "bin_pinned",
+    "work",
+    "out",
+    "broker_cpus",
+    "gen_cpus",
+}
+PGO_ALLOWED_CHECKS = {"campaign", "qos0", "qos1", "profile"}
+PGO_ALLOWED_REGIMES = {"saturation", "sub-saturation"}
 
 STORAGE_ARGS: dict[str, list[str]] = {
     "volatile": ["--storage-mode", "volatile", "--no-db"],
@@ -220,6 +237,330 @@ def validate_config(cfg: dict[str, Any]) -> None:
         for rid in prof.get("tier2_ramps", []):
             if rid not in ramps_by_id:
                 raise ValueError(f"profile {pname} references unknown ramp {rid!r}")
+
+    held_shape_fams = {
+        s["family"] for s in cfg.get("tier1_shapes", []) if s.get("pgo_role") == "held_out"
+    }
+    uncovered_held = held_fams - held_shape_fams
+    if uncovered_held:
+        raise ValueError(
+            f"PGO held_out families without any Tier-1 gate shape: {sorted(uncovered_held)}"
+        )
+
+
+def _argv_placeholders(argv: list[str]) -> set[str]:
+    return {h for arg in argv for h in re.findall(r"\{([a-z_]+)\}", arg)}
+
+
+def _cases_in_argv(argv: list[str]) -> list[str]:
+    cases: list[str] = []
+    for idx, token in enumerate(argv):
+        if token == "--cases" and idx + 1 < len(argv):
+            for item in argv[idx + 1].split(","):
+                name = item.strip().partition("@")[0]
+                if name:
+                    cases.append(name)
+        elif token.startswith("--cases="):
+            for item in token.split("=", 1)[1].split(","):
+                name = item.strip().partition("@")[0]
+                if name:
+                    cases.append(name)
+    return cases
+
+
+def validate_pgo_manifest(
+    manifest: dict[str, Any],
+    gate_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate a PGO training manifest against the single family definition in perf_gate_shapes.json.
+
+    Fails if any family is both trained and used as a held-out gate shape, if a
+    training entry invents an undeclared family, if a training argv exercises a
+    held-out workload, or if sub-saturation training shapes are missing.
+    """
+    validate_config(gate_cfg)
+    if manifest.get("schema") != PGO_MANIFEST_SCHEMA:
+        raise ValueError(
+            f"unsupported PGO manifest schema: {manifest.get('schema')!r} (expected {PGO_MANIFEST_SCHEMA!r})"
+        )
+    families_source = manifest.get("families_source")
+    if not isinstance(families_source, str) or not families_source.strip():
+        raise ValueError("PGO manifest must declare families_source pointing to perf_gate_shapes.json")
+
+    held_profile = manifest.get("held_out_gate_profile")
+    profiles = gate_cfg.get("profiles", {})
+    if not isinstance(held_profile, str) or held_profile not in profiles:
+        raise ValueError(f"PGO manifest held_out_gate_profile {held_profile!r} not in gate profiles")
+    if profiles[held_profile].get("tier1_selection") != "held_out":
+        raise ValueError(
+            f"PGO manifest held_out_gate_profile {held_profile!r} must use tier1_selection='held_out'"
+        )
+
+    train_fams = set(gate_cfg["pgo_families"]["training"])
+    held_fams = set(gate_cfg["pgo_families"]["held_out"])
+    held_shapes = [s for s in gate_cfg["tier1_shapes"] if s["pgo_role"] == "held_out"]
+    held_gate_fams = {s["family"] for s in held_shapes}
+    forbidden_cases = {s["id"] for s in held_shapes}
+    if "slow-sub" in held_fams:
+        forbidden_cases.update({"slow-sub-q0", "slow-sub-q1"})
+    if "churn" in held_fams:
+        forbidden_cases.add("churn-q1")
+    if "mixed-payload" in held_fams:
+        forbidden_cases.add("mixed-256b-64k")
+
+    training = manifest.get("training")
+    if not isinstance(training, list) or not training:
+        raise ValueError("PGO manifest training list must be non-empty")
+
+    seen_ids: set[str] = set()
+    weights: list[int] = []
+    trained_fams: set[str] = set()
+    train_argvs: set[tuple[str, ...]] = set()
+    sat_count = 0
+    sub_sat_count = 0
+
+    for entry in training:
+        sid = entry.get("id", "")
+        if not isinstance(sid, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", sid):
+            raise ValueError(f"invalid PGO training shape id: {sid!r}")
+        if sid in seen_ids:
+            raise ValueError(f"duplicate PGO training shape id: {sid!r}")
+        seen_ids.add(sid)
+
+        weight = entry.get("weight")
+        if not isinstance(weight, int) or isinstance(weight, bool) or weight <= 0:
+            raise ValueError(f"PGO training shape {sid!r} weight must be a positive integer")
+        weights.append(weight)
+
+        regime = entry.get("regime")
+        if regime not in PGO_ALLOWED_REGIMES:
+            raise ValueError(
+                f"PGO training shape {sid!r} invalid regime {regime!r}; expected one of {sorted(PGO_ALLOWED_REGIMES)}"
+            )
+        if regime == "saturation":
+            sat_count += 1
+        else:
+            sub_sat_count += 1
+
+        fam = entry.get("family")
+        if not isinstance(fam, str) or not fam:
+            raise ValueError(f"PGO training shape {sid!r} must declare a workload family")
+        if fam in held_fams or fam in held_gate_fams:
+            raise ValueError(
+                f"PGO family overlap: training shape {sid!r} trains held-out gate family {fam!r}"
+            )
+        if fam not in train_fams:
+            raise ValueError(
+                f"PGO training shape {sid!r} uses undeclared family {fam!r}; expected one of {sorted(train_fams)}"
+            )
+        trained_fams.add(fam)
+
+        runs = entry.get("runs")
+        if not isinstance(runs, list) or not runs:
+            raise ValueError(f"PGO training shape {sid!r} must declare at least one run")
+        for run in runs:
+            if run.get("check") not in PGO_ALLOWED_CHECKS:
+                raise ValueError(f"PGO training shape {sid!r} unknown check: {run.get('check')!r}")
+            if run.get("taskset", "gen") != "gen":
+                raise ValueError(f"PGO training shape {sid!r} unknown taskset: {run.get('taskset')!r}")
+            argv = run.get("argv")
+            if not isinstance(argv, list) or not argv:
+                raise ValueError(f"PGO training shape {sid!r} run argv must be non-empty")
+            unknown_holes = _argv_placeholders(argv) - PGO_TRAINING_PLACEHOLDERS
+            if unknown_holes:
+                raise ValueError(f"PGO training shape {sid!r} unknown placeholders: {sorted(unknown_holes)}")
+            if "idle-heavy" in held_fams and any(
+                a == "--idle-conns" or a.startswith("--idle-conns=") for a in argv
+            ):
+                raise ValueError(
+                    f"PGO family overlap: training shape {sid!r} argv uses --idle-conns (held-out family 'idle-heavy')"
+                )
+            leaked_cases = sorted(set(_cases_in_argv(argv)) & forbidden_cases)
+            if leaked_cases:
+                raise ValueError(
+                    f"PGO family overlap: training shape {sid!r} argv runs held-out cases {leaked_cases}"
+                )
+            train_argvs.add(tuple(argv))
+
+    if sum(weights) != 100:
+        raise ValueError(f"PGO training weights sum to {sum(weights)}, expected 100")
+    if sub_sat_count == 0:
+        raise ValueError("PGO manifest must include at least one sub-saturation training shape")
+
+    # Defensive check if an explicit held_out list is also supplied in the manifest.
+    for entry in manifest.get("held_out", []):
+        hid = entry.get("id", "<held_out>")
+        hfam = entry.get("family")
+        if hfam in trained_fams:
+            raise ValueError(f"PGO family overlap: held_out {hid!r} shares trained family {hfam!r}")
+        for run in entry.get("runs", []):
+            if tuple(run.get("argv", [])) in train_argvs:
+                raise ValueError(f"PGO held_out {hid!r} repeats a training argv")
+
+    overlap = sorted(trained_fams & (held_fams | held_gate_fams))
+    if overlap:
+        raise ValueError(f"PGO family overlap between training and held-out gate shapes: {overlap}")
+
+    return {
+        "schema": manifest["schema"],
+        "families_source": families_source,
+        "held_out_gate_profile": held_profile,
+        "training_shapes": len(training),
+        "saturation_shapes": sat_count,
+        "sub_saturation_shapes": sub_sat_count,
+        "trained_families": sorted(trained_fams),
+        "held_out_families": sorted(held_fams),
+        "overlap": overlap,
+    }
+
+
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def inspect_pgo_artifact(
+    artifact_dir: Path | None,
+    *,
+    cand_path: Path,
+    base_path: Path,
+    manifest_path: Path,
+    gate_cfg_path: Path,
+    base_revision: str = "",
+) -> dict[str, Any]:
+    """Verify and collect PGO artifact provenance (profile/manifest/binary digests, toolchain, revision)."""
+    binary_sha = sha256_file(cand_path) if cand_path.is_file() else None
+    base_sha = sha256_file(base_path) if base_path.is_file() else None
+    if binary_sha is not None and base_sha is not None and binary_sha == base_sha:
+        raise ValueError("base and candidate binaries are identical (same sha256)")
+
+    manifest_sha = sha256_file(manifest_path) if manifest_path.is_file() else None
+    shapes_sha = sha256_file(gate_cfg_path) if gate_cfg_path.is_file() else None
+
+    revision: str | None = None
+    dirty: bool | None = None
+    profile_sha: str | None = None
+    toolchain: str | None = None
+    same_revision_verified = False
+
+    if artifact_dir is not None:
+        prov_path = artifact_dir / "PROVENANCE.json"
+        if not prov_path.is_file():
+            raise ValueError(f"missing {prov_path} in PGO artifact directory")
+        prov = json.loads(prov_path.read_text())
+
+        prof_path = artifact_dir / "merged.profdata"
+        if not prof_path.is_file():
+            raise ValueError(f"missing {prof_path} in PGO artifact directory")
+        profile_sha = sha256_file(prof_path)
+
+        tc_path = artifact_dir / "toolchain.txt"
+        toolchain = tc_path.read_text().strip() if tc_path.is_file() else str(prov.get("toolchain", "")).strip()
+        if not toolchain:
+            raise ValueError(f"missing toolchain metadata in PGO artifact directory {artifact_dir}")
+
+        prov_sha = prov.get("sha256", {})
+        if binary_sha is not None and prov_sha.get("mqttiumd") and prov_sha["mqttiumd"] != binary_sha:
+            raise ValueError(
+                f"PGO binary sha256 mismatch vs PROVENANCE.json: {binary_sha} != {prov_sha['mqttiumd']}"
+            )
+        if prov_sha.get("merged.profdata") and prov_sha["merged.profdata"] != profile_sha:
+            raise ValueError(
+                f"merged.profdata sha256 mismatch vs PROVENANCE.json: {profile_sha} != {prov_sha['merged.profdata']}"
+            )
+        art_manifest = artifact_dir / "manifest.json"
+        if art_manifest.is_file():
+            art_manifest_sha = sha256_file(art_manifest)
+            if prov_sha.get("manifest.json") and prov_sha["manifest.json"] != art_manifest_sha:
+                raise ValueError(
+                    f"manifest.json sha256 mismatch vs PROVENANCE.json: {art_manifest_sha} != {prov_sha['manifest.json']}"
+                )
+            if manifest_sha is not None and manifest_sha != art_manifest_sha:
+                raise ValueError(
+                    f"validated manifest sha256 ({manifest_sha}) does not match artifact manifest.json ({art_manifest_sha})"
+                )
+            manifest_sha = art_manifest_sha
+        elif prov_sha.get("manifest.json") and manifest_sha != prov_sha["manifest.json"]:
+            raise ValueError(
+                f"manifest.json sha256 mismatch vs PROVENANCE.json: {manifest_sha} != {prov_sha['manifest.json']}"
+            )
+        if (
+            shapes_sha is not None
+            and prov_sha.get("perf_gate_shapes.json")
+            and prov_sha["perf_gate_shapes.json"] != shapes_sha
+        ):
+            raise ValueError(
+                f"perf_gate_shapes.json sha256 mismatch vs PROVENANCE.json: {shapes_sha} != {prov_sha['perf_gate_shapes.json']}"
+            )
+
+        revision = str(prov.get("revision", "")) or None
+        dirty = bool(prov["dirty"]) if "dirty" in prov else None
+        if base_revision:
+            if not revision or revision != base_revision:
+                raise ValueError(
+                    f"PGO and normal builds are not from the same revision: base={base_revision!r} vs PGO={revision!r}"
+                )
+            same_revision_verified = True
+
+    return {
+        "artifact_dir": str(artifact_dir) if artifact_dir is not None else None,
+        "revision": revision,
+        "base_revision": base_revision or None,
+        "same_revision_verified": same_revision_verified,
+        "dirty": dirty,
+        "binary_sha256": binary_sha,
+        "base_binary_sha256": base_sha,
+        "profile_sha256": profile_sha,
+        "manifest_sha256": manifest_sha,
+        "shapes_catalog_sha256": shapes_sha,
+        "toolchain": toolchain,
+    }
+
+
+def write_pgo_gate_result(
+    artifact_dir: Path,
+    pgo_meta: dict[str, Any],
+    report: dict[str, Any],
+    family_summary: dict[str, Any],
+) -> tuple[Path, Path]:
+    """Record profile digest, manifest digest, toolchain, and gate result beside the PGO artifact."""
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema": PGO_GATE_RESULT_SCHEMA,
+        "recorded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "profile": report["profile"],
+        "host_class": report["host_class"],
+        "revision": pgo_meta.get("revision"),
+        "base_revision": pgo_meta.get("base_revision"),
+        "same_revision_verified": bool(pgo_meta.get("same_revision_verified", False)),
+        "dirty": pgo_meta.get("dirty"),
+        "binary_sha256": pgo_meta.get("binary_sha256"),
+        "base_binary_sha256": pgo_meta.get("base_binary_sha256"),
+        "profile_sha256": pgo_meta.get("profile_sha256"),
+        "manifest_sha256": pgo_meta.get("manifest_sha256"),
+        "shapes_catalog_sha256": pgo_meta.get("shapes_catalog_sha256"),
+        "toolchain": pgo_meta.get("toolchain"),
+        "families_checked": {
+            "training": family_summary["trained_families"],
+            "held_out": family_summary["held_out_families"],
+            "overlap": family_summary["overlap"],
+        },
+        "gate_result": {
+            "overall_status": report["overall_status"],
+            "exit_code": report["exit_code"],
+            "inconclusive_fails_closed": report["inconclusive_fails_closed"],
+            "rules": report["rules"],
+            "verdicts": report["verdicts"],
+            "aa_noise": report["aa_noise"],
+        },
+    }
+    json_path = artifact_dir / "GATE_RESULT.json"
+    md_path = artifact_dir / "GATE_RESULT.md"
+    json_path.write_text(json.dumps(record, indent=2) + "\n")
+    report_with_meta = dict(report)
+    report_with_meta["pgo_artifact"] = pgo_meta
+    md_path.write_text(render_markdown_report(report_with_meta) + "\n")
+    return json_path, md_path
 
 
 def _shape_rate_points(
@@ -639,6 +980,27 @@ def _effective_window_mismatch(a_runs: list[ParsedRun], b_runs: list[ParsedRun])
     return None
 
 
+def resolve_aa_eps(aa_map: dict[str, Any], point_id: str) -> tuple[float | None, str | None]:
+    """Resolve per-point A/A noise epsilon from a loaded --aa-file map.
+
+    When --aa-file is provided, a missing point or an unacceptable calibration
+    (e.g. 0 valid pairs -> eps_aa=None, acceptable=False) returns a non-None
+    reason so the cell becomes INCONCLUSIVE rather than silently skipping A/A.
+    """
+    if not aa_map:
+        return (None, None)
+    if point_id not in aa_map:
+        return (None, "aa_point_missing")
+    entry = aa_map[point_id]
+    if not isinstance(entry, dict):
+        return (None, "aa_entry_malformed")
+    if entry.get("eps_aa") is not None:
+        return (float(entry["eps_aa"]), None)
+    if entry.get("acceptable") is False:
+        return (None, "aa_calibration_unacceptable")
+    return (None, "aa_eps_missing")
+
+
 def evaluate_matched_cell(
     point_id: str,
     shape_id: str,
@@ -650,6 +1012,7 @@ def evaluate_matched_cell(
     rules: dict[str, Any],
     aa_eps: float | None = None,
     confirmed: bool = False,
+    aa_uncalibrated_reason: str | None = None,
 ) -> CellVerdict:
     """Compute a standalone per-shape/rate/host verdict for base vs candidate."""
     base_cpu = [r.broker_cpu_us_per_delivery for r in base_runs]
@@ -702,6 +1065,8 @@ def evaluate_matched_cell(
         return _make("INVALID", [win_mm])
 
     max_aa_eps = float(rules.get("max_aa_eps", 0.03))
+    if aa_uncalibrated_reason:
+        return _make("INCONCLUSIVE", [aa_uncalibrated_reason])
     if aa_eps is not None and aa_eps > max_aa_eps:
         return _make("INCONCLUSIVE", [f"aa_noise_exceeded:{aa_eps:.4f}>{max_aa_eps:.4f}"])
 
@@ -738,6 +1103,7 @@ def evaluate_stop_rule_cell(
     rules: dict[str, Any],
     aa_eps: float | None = None,
     baseline_runs: list[ParsedRun] | None = None,
+    aa_uncalibrated_reason: str | None = None,
 ) -> CellVerdict:
     """Enforce <= 1.50x Mosquitto CPU/delivery on one (shape, rate, host) cell."""
     mosq_cpu = [r.broker_cpu_us_per_delivery for r in mosq_runs]
@@ -790,6 +1156,8 @@ def evaluate_stop_rule_cell(
         return _make("INVALID", [win_mm])
 
     max_aa_eps = float(rules.get("max_aa_eps", 0.03))
+    if aa_uncalibrated_reason:
+        return _make("INCONCLUSIVE", [aa_uncalibrated_reason])
     if aa_eps is not None and aa_eps > max_aa_eps:
         return _make("INCONCLUSIVE", [f"aa_noise_exceeded:{aa_eps:.4f}>{max_aa_eps:.4f}"])
 
@@ -900,6 +1268,20 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     ]
     if report.get("mosquitto"):
         lines.append(f"- **Mosquitto:** `{report['mosquitto']}`")
+    pgo_meta = report.get("pgo_artifact")
+    if isinstance(pgo_meta, dict):
+        if pgo_meta.get("revision"):
+            rev_note = " (same revision verified)" if pgo_meta.get("same_revision_verified") else ""
+            lines.append(f"- **Revision:** `{pgo_meta['revision']}`{rev_note}")
+        if pgo_meta.get("profile_sha256"):
+            lines.append(f"- **Profile SHA-256:** `{pgo_meta['profile_sha256']}`")
+        if pgo_meta.get("manifest_sha256"):
+            lines.append(f"- **Manifest SHA-256:** `{pgo_meta['manifest_sha256']}`")
+        if pgo_meta.get("binary_sha256"):
+            lines.append(f"- **PGO Binary SHA-256:** `{pgo_meta['binary_sha256']}`")
+        if pgo_meta.get("toolchain"):
+            tc_first = str(pgo_meta["toolchain"]).splitlines()[0]
+            lines.append(f"- **Toolchain:** `{tc_first}`")
     lines.append("")
 
     t1 = [v for v in report["verdicts"] if v["tier"].startswith("tier1")]
@@ -964,9 +1346,11 @@ def build_report_dict(
     raw_runs: list[dict[str, Any]],
     aa_map: dict[str, Any] | None = None,
     inconclusive_fails_closed: bool = True,
+    pgo_artifact: dict[str, Any] | None = None,
+    pgo_families_checked: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     status, code = overall_verdict(verdicts, inconclusive_fails_closed)
-    return {
+    out: dict[str, Any] = {
         "schema_version": 2,
         "profile": profile,
         "host_class": host_class,
@@ -981,6 +1365,11 @@ def build_report_dict(
         "aa_noise": aa_map or {},
         "raw_runs": raw_runs,
     }
+    if pgo_artifact is not None:
+        out["pgo_artifact"] = pgo_artifact
+    if pgo_families_checked is not None:
+        out["pgo_families_checked"] = pgo_families_checked
+    return out
 
 
 # ---------------- Live Execution Helpers (require real brokers) ----------------
@@ -1258,11 +1647,32 @@ def _run_capacity_ramp(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", default=str(DEFAULT_CONFIG))
-    ap.add_argument("--host-class", required=True, choices=("x86-atom", "x86-xeon", "arm64-pi"))
+    ap.add_argument("--host-class", default="", choices=("", "x86-atom", "x86-xeon", "arm64-pi"))
     ap.add_argument("--profile", default="fast", choices=("fast", "full", "release", "pgo-release", "stop-rule"))
     ap.add_argument("--base", default="", help="Reference mqttiumd binary (or baseline for stop-rule p99)")
-    ap.add_argument("--cand", default="", help="Candidate mqttiumd binary")
+    ap.add_argument("--cand", default="", help="Candidate mqttiumd binary (defaults to <pgo-artifact-dir>/mqttiumd)")
     ap.add_argument("--mosquitto", default="", help="Mosquitto binary (required for --profile stop-rule)")
+    ap.add_argument("--pgo-manifest", default="", help="PGO training manifest JSON (default: tools/pgo/manifest.json)")
+    ap.add_argument(
+        "--pgo-artifact-dir",
+        default="",
+        help="PGO build output dir (tools/build_pgo_dist.sh); verifies digests and writes GATE_RESULT.json/.md there",
+    )
+    ap.add_argument(
+        "--base-revision",
+        default="",
+        help="Expected git revision of --base; verified equal to PROVENANCE.json revision on pgo-release",
+    )
+    ap.add_argument(
+        "--no-record-artifact",
+        action="store_true",
+        help="Do not write GATE_RESULT.json/.md beside the PGO artifact",
+    )
+    ap.add_argument(
+        "--validate-pgo",
+        action="store_true",
+        help="Validate shared workload families between --config and --pgo-manifest without running brokers",
+    )
     ap.add_argument("--aa", action="store_true", help="Run A/A noise calibration of --base against itself")
     ap.add_argument("--aa-file", default="", help="Load per-point A/A noise JSON (or write if --aa)")
     ap.add_argument("--aa-out", default="", help="Write A/A noise JSON when running --aa")
@@ -1282,6 +1692,23 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
+    if args.validate_pgo:
+        manifest_path = Path(args.pgo_manifest) if args.pgo_manifest else DEFAULT_PGO_MANIFEST
+        try:
+            manifest = json.loads(manifest_path.read_text())
+            summary = validate_pgo_manifest(manifest, cfg)
+        except (OSError, ValueError) as exc:
+            print(f"pgo validation failed: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if not args.host_class:
+        ap.error("--host-class is required")
+
+    if args.pgo_artifact_dir and not args.cand:
+        args.cand = str(Path(args.pgo_artifact_dir) / "mqttiumd")
+
     points, ramps, prof = expand_profile_points(cfg, args.profile, args.host_class, only=args.only or None)
     thresholds = dict(cfg["validity_thresholds"])
     rules = dict(prof["rules"])
@@ -1298,6 +1725,39 @@ def main(argv: list[str] | None = None) -> int:
     else:
         if not args.base or not args.cand:
             ap.error(f"--profile {args.profile} requires --base and --cand")
+
+    pgo_artifact_dir: Path | None = None
+    pgo_meta: dict[str, Any] | None = None
+    pgo_family_summary: dict[str, Any] | None = None
+    if args.profile == "pgo-release" and not args.aa:
+        if args.pgo_artifact_dir:
+            pgo_artifact_dir = Path(args.pgo_artifact_dir).resolve()
+        else:
+            cand_parent = Path(args.cand).resolve().parent
+            if (cand_parent / "PROVENANCE.json").is_file():
+                pgo_artifact_dir = cand_parent
+
+        if args.pgo_manifest:
+            manifest_path = Path(args.pgo_manifest)
+        elif pgo_artifact_dir is not None and (pgo_artifact_dir / "manifest.json").is_file():
+            manifest_path = pgo_artifact_dir / "manifest.json"
+        else:
+            manifest_path = DEFAULT_PGO_MANIFEST
+
+        try:
+            manifest = json.loads(manifest_path.read_text())
+            pgo_family_summary = validate_pgo_manifest(manifest, cfg)
+            pgo_meta = inspect_pgo_artifact(
+                pgo_artifact_dir,
+                cand_path=Path(args.cand),
+                base_path=Path(args.base),
+                manifest_path=manifest_path,
+                gate_cfg_path=Path(args.config),
+                base_revision=args.base_revision,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"pgo-release preflight failed: {exc}", file=sys.stderr)
+            return 1
 
     aa_map: dict[str, Any] = {}
     if not args.aa and args.aa_file:
@@ -1358,8 +1818,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # Tier-1 matched-rate campaign
         for pt in points:
-            aa_entry = aa_map.get(pt.point_id)
-            aa_eps = float(aa_entry["eps_aa"]) if (isinstance(aa_entry, dict) and aa_entry.get("eps_aa") is not None) else None
+            aa_eps, aa_uncal = resolve_aa_eps(aa_map, pt.point_id)
 
             if rules["mode"] == "stop_rule":
                 targets = [("mosquitto", "mosquitto", args.mosquitto, []), ("cand", "mqttiumd", args.cand, cand_extra)]
@@ -1379,6 +1838,7 @@ def main(argv: list[str] | None = None) -> int:
                     pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
                     by_side["mosquitto"], by_side["cand"], rules, aa_eps=aa_eps,
                     baseline_runs=by_side.get("baseline"),
+                    aa_uncalibrated_reason=aa_uncal,
                 )
                 verdicts.append(v)
             else:
@@ -1395,6 +1855,7 @@ def main(argv: list[str] | None = None) -> int:
                 v = evaluate_matched_cell(
                     pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
                     by_side["base"], by_side["cand"], rules, aa_eps=aa_eps, confirmed=False,
+                    aa_uncalibrated_reason=aa_uncal,
                 )
                 if v.status == "CONFIRM":
                     c_side: dict[str, list[ParsedRun]] = {"base": [], "cand": []}
@@ -1409,6 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
                     v = evaluate_matched_cell(
                         pt.point_id, pt.shape_id, pt.family, pt.host_class, pt.offered_rate,
                         c_side["base"], c_side["cand"], rules, aa_eps=aa_eps, confirmed=True,
+                        aa_uncalibrated_reason=aa_uncal,
                     )
                 verdicts.append(v)
 
@@ -1444,6 +1906,8 @@ def main(argv: list[str] | None = None) -> int:
         raw_runs=raw_runs,
         aa_map=aa_map,
         inconclusive_fails_closed=fail_closed,
+        pgo_artifact=pgo_meta,
+        pgo_families_checked=pgo_family_summary,
     )
     md = render_markdown_report(report)
     print(md)
@@ -1451,6 +1915,14 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.out_json).write_text(json.dumps(report, indent=2) + "\n")
     if args.out_md:
         Path(args.out_md).write_text(md + "\n")
+    if (
+        pgo_artifact_dir is not None
+        and pgo_meta is not None
+        and pgo_family_summary is not None
+        and not args.no_record_artifact
+    ):
+        g_json, g_md = write_pgo_gate_result(pgo_artifact_dir, pgo_meta, report, pgo_family_summary)
+        print(f"Recorded PGO gate result beside artifact: {g_json} and {g_md}", flush=True)
     return int(report["exit_code"])
 
 
