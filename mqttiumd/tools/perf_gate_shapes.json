@@ -1,0 +1,541 @@
+{
+  "schema_version": 2,
+  "description": "Performance Gate v2 shape catalog: frozen baseline S fractions + fixed absolute production rates, whole-family PGO hold-outs, Tier-2 capacity ramps, and profile rules.",
+  "host_classes": [
+    "x86-atom",
+    "x86-xeon",
+    "arm64-pi"
+  ],
+  "validity_thresholds": {
+    "max_gen_util": 0.70,
+    "max_lag_p99_ms": 2.0,
+    "min_submit_ratio": 0.99,
+    "max_pre_run_load": 0.50,
+    "max_aa_eps": 0.03
+  },
+  "pgo_families": {
+    "training": [
+      "pairs-q1",
+      "pairs-q0",
+      "fanout",
+      "log-fresh",
+      "mtls",
+      "qos0-bursts",
+      "qos2"
+    ],
+    "held_out": [
+      "idle-heavy",
+      "slow-sub",
+      "churn",
+      "mixed-payload",
+      "log-restart"
+    ]
+  },
+  "tier1_shapes": [
+    {
+      "id": "pairs-4-q1",
+      "family": "pairs-q1",
+      "pgo_role": "training",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "pairs": 4,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "fractions": [0.25, 0.50, 0.80],
+      "frozen_s": {
+        "x86-atom": 25000,
+        "x86-xeon": 60000,
+        "arm64-pi": 18000
+      },
+      "absolute_rates": {
+        "x86-atom": [5000, 15000],
+        "x86-xeon": [10000, 30000],
+        "arm64-pi": [4000, 10000]
+      }
+    },
+    {
+      "id": "pairs-32-q1",
+      "family": "pairs-q1",
+      "pgo_role": "training",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "pairs": 32,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "fractions": [0.25, 0.50, 0.80],
+      "frozen_s": {
+        "x86-atom": 26000,
+        "x86-xeon": 80000,
+        "arm64-pi": 20000
+      },
+      "absolute_rates": {
+        "x86-atom": [10000, 21000],
+        "x86-xeon": [20000, 50000],
+        "arm64-pi": [5000, 15000]
+      }
+    },
+    {
+      "id": "pairs-16-q1-1k",
+      "family": "pairs-q1",
+      "pgo_role": "training",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "pairs": 16,
+      "qos": 1,
+      "payload_bytes": 1024,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 25000,
+        "x86-xeon": 65000,
+        "arm64-pi": 18000
+      },
+      "absolute_rates": {
+        "x86-atom": [15000],
+        "x86-xeon": [35000],
+        "arm64-pi": [10000]
+      }
+    },
+    {
+      "id": "idle-heavy-q1",
+      "family": "idle-heavy",
+      "pgo_role": "held_out",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "pairs": 8,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 1000,
+      "window_ms": 40000,
+      "keepalive_s": 30,
+      "idle_conns": {
+        "x86-atom": 2000,
+        "x86-xeon": 4000,
+        "arm64-pi": 1000
+      },
+      "fractions": [],
+      "frozen_s": {
+        "x86-atom": 5000,
+        "x86-xeon": 10000,
+        "arm64-pi": 3000
+      },
+      "absolute_rates": {
+        "x86-atom": [2000],
+        "x86-xeon": [5000],
+        "arm64-pi": [1000]
+      }
+    },
+    {
+      "id": "fanout-1x4-q1",
+      "family": "fanout",
+      "pgo_role": "training",
+      "driver": "matrix",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "matrix_args": [
+        "--groups", "4",
+        "--pubs-per-group", "1",
+        "--subs-per-group", "4",
+        "--qos", "1"
+      ],
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 9000,
+        "x86-xeon": 25000,
+        "arm64-pi": 7000
+      },
+      "absolute_rates": {
+        "x86-atom": [2000],
+        "x86-xeon": [10000],
+        "arm64-pi": [2000]
+      }
+    },
+    {
+      "id": "slow-sub-q1",
+      "family": "slow-sub",
+      "pgo_role": "held_out",
+      "driver": "matrix",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "matrix_args": [
+        "--groups", "2",
+        "--pubs-per-group", "1",
+        "--subs-per-group", "4",
+        "--slow-subs", "1",
+        "--qos", "1"
+      ],
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 10000,
+        "x86-xeon": 25000,
+        "arm64-pi": 7000
+      },
+      "absolute_rates": {
+        "x86-atom": [5000],
+        "x86-xeon": [12000],
+        "arm64-pi": [3500]
+      }
+    },
+    {
+      "id": "churn-q1",
+      "family": "churn",
+      "pgo_role": "held_out",
+      "driver": "matrix",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "matrix_args": [
+        "--groups", "8",
+        "--pubs-per-group", "1",
+        "--subs-per-group", "1",
+        "--churners", "4",
+        "--qos", "1"
+      ],
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 18000,
+        "x86-xeon": 45000,
+        "arm64-pi": 12000
+      },
+      "absolute_rates": {
+        "x86-atom": [10000],
+        "x86-xeon": [25000],
+        "arm64-pi": [6000]
+      }
+    },
+    {
+      "id": "mixed-256b-64k",
+      "family": "mixed-payload",
+      "pgo_role": "held_out",
+      "driver": "matrix",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "matrix_args": [
+        "--groups", "16",
+        "--pubs-per-group", "1",
+        "--subs-per-group", "1",
+        "--large-pairs", "2",
+        "--qos", "1",
+        "--large-rate", "400"
+      ],
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 25000,
+        "x86-xeon": 60000,
+        "arm64-pi": 16000
+      },
+      "absolute_rates": {
+        "x86-atom": [20000],
+        "x86-xeon": [35000],
+        "arm64-pi": [10000]
+      }
+    },
+    {
+      "id": "log-restart-16-q1",
+      "family": "log-restart",
+      "pgo_role": "held_out",
+      "driver": "pairs_log_restart",
+      "storage_mode": "log",
+      "mosquitto_comparable": false,
+      "pairs": 16,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "seed_messages": 50000,
+      "seed_rate": 25000,
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 25000,
+        "x86-xeon": 60000,
+        "arm64-pi": 15000
+      },
+      "absolute_rates": {
+        "x86-atom": [15000],
+        "x86-xeon": [30000],
+        "arm64-pi": [9000]
+      }
+    },
+    {
+      "id": "mtls-16-q1",
+      "family": "mtls",
+      "pgo_role": "training",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "pairs": 16,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": true,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "fractions": [0.60],
+      "frozen_s": {
+        "x86-atom": 24000,
+        "x86-xeon": 55000,
+        "arm64-pi": 14000
+      },
+      "absolute_rates": {
+        "x86-atom": [10000],
+        "x86-xeon": [25000],
+        "arm64-pi": [8000]
+      }
+    },
+    {
+      "id": "qos0-bursts",
+      "family": "qos0-bursts",
+      "pgo_role": "training",
+      "driver": "qos0_bursts",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": false,
+      "warmup_ms": 0,
+      "window_ms": 5000,
+      "tool_args": [
+        "--shape", "bursts",
+        "--messages", "150000",
+        "--burst", "100",
+        "--subscribers", "4"
+      ],
+      "fractions": [],
+      "frozen_s": {
+        "x86-atom": 150000,
+        "x86-xeon": 150000,
+        "arm64-pi": 150000
+      },
+      "absolute_rates": {
+        "x86-atom": [0],
+        "x86-xeon": [0],
+        "arm64-pi": [0]
+      }
+    },
+    {
+      "id": "qos2-waiting",
+      "family": "qos2",
+      "pgo_role": "training",
+      "driver": "qos2_waiting",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": false,
+      "warmup_ms": 0,
+      "window_ms": 5000,
+      "tool_args": [
+        "waiting",
+        "--depth", "32",
+        "--rounds", "100"
+      ],
+      "fractions": [],
+      "frozen_s": {
+        "x86-atom": 3200,
+        "x86-xeon": 3200,
+        "arm64-pi": 3200
+      },
+      "absolute_rates": {
+        "x86-atom": [0],
+        "x86-xeon": [0],
+        "arm64-pi": [0]
+      }
+    }
+  ],
+  "tier2_capacity_ramps": [
+    {
+      "id": "cap-pairs-4-q1",
+      "family": "pairs-q1",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "pairs": 4,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "step_duration_ms": 2000,
+      "max_e2e_p99_ms": 50.0,
+      "min_delivered_ratio": 0.99,
+      "ramp_rates": {
+        "x86-atom": [10000, 20000, 25000, 30000, 40000, 50000, 60000],
+        "x86-xeon": [25000, 50000, 75000, 100000, 125000, 150000],
+        "arm64-pi": [8000, 15000, 20000, 25000, 35000, 45000]
+      }
+    },
+    {
+      "id": "cap-pairs-32-q1",
+      "family": "pairs-q1",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "pairs": 32,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "step_duration_ms": 2000,
+      "max_e2e_p99_ms": 50.0,
+      "min_delivered_ratio": 0.99,
+      "ramp_rates": {
+        "x86-atom": [10000, 20000, 26000, 35000, 45000, 55000, 65000],
+        "x86-xeon": [30000, 60000, 90000, 120000, 150000, 180000],
+        "arm64-pi": [8000, 15000, 22000, 30000, 40000, 50000]
+      }
+    },
+    {
+      "id": "cap-fanout-1x4-q1",
+      "family": "fanout",
+      "driver": "matrix",
+      "storage_mode": "volatile",
+      "send_window": 8,
+      "warmup_ms": 500,
+      "step_duration_ms": 2000,
+      "max_e2e_p99_ms": 50.0,
+      "min_delivered_ratio": 0.99,
+      "matrix_args": [
+        "--groups", "4",
+        "--pubs-per-group", "1",
+        "--subs-per-group", "4",
+        "--qos", "1"
+      ],
+      "ramp_rates": {
+        "x86-atom": [4000, 8000, 12000, 16000, 20000, 25000],
+        "x86-xeon": [10000, 20000, 30000, 40000, 50000],
+        "arm64-pi": [3000, 6000, 9000, 12000, 16000]
+      }
+    },
+    {
+      "id": "cap-pairs-16-q0",
+      "family": "pairs-q0",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "pairs": 16,
+      "qos": 0,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "step_duration_ms": 2000,
+      "max_e2e_p99_ms": 50.0,
+      "min_delivered_ratio": 0.99,
+      "ramp_rates": {
+        "x86-atom": [50000, 100000, 150000, 200000, 250000],
+        "x86-xeon": [100000, 200000, 300000, 400000, 500000],
+        "arm64-pi": [40000, 80000, 120000, 160000, 200000]
+      }
+    }
+  ],
+  "profiles": {
+    "fast": {
+      "description": "Pre-merge minimum: 4 alternating passes on 4-pair sparse + 32-pair near-knee + 1 capacity ramp.",
+      "passes": 4,
+      "confirm_passes": 8,
+      "tier1_selection": [
+        {"shape_id": "pairs-4-q1", "fractions": [0.50], "include_absolute": false},
+        {"shape_id": "pairs-32-q1", "fractions": [0.80], "include_absolute": false}
+      ],
+      "tier2_ramps": ["cap-pairs-32-q1"],
+      "rules": {
+        "mode": "build_vs_build",
+        "max_cpu_ratio": 1.03,
+        "confirm_cpu_ratio": 1.05,
+        "max_p99_ratio": 1.10,
+        "p99_floor_ms": 0.20,
+        "min_capacity_ratio": 0.95,
+        "max_aa_eps": 0.03,
+        "inconclusive_fails_closed": false
+      }
+    },
+    "full": {
+      "description": "Full Tier-1 matched-rate + Tier-2 capacity build-vs-build gate (fail-closed on INCONCLUSIVE).",
+      "passes": 6,
+      "confirm_passes": 12,
+      "tier1_selection": "all",
+      "tier2_ramps": ["cap-pairs-4-q1", "cap-pairs-32-q1", "cap-fanout-1x4-q1", "cap-pairs-16-q0"],
+      "rules": {
+        "mode": "build_vs_build",
+        "max_cpu_ratio": 1.03,
+        "confirm_cpu_ratio": 1.05,
+        "max_p99_ratio": 1.10,
+        "p99_floor_ms": 0.20,
+        "min_capacity_ratio": 0.95,
+        "max_aa_eps": 0.03,
+        "inconclusive_fails_closed": true
+      }
+    },
+    "release": {
+      "description": "Release gate alias of full with fail-closed INCONCLUSIVE enforcement.",
+      "passes": 6,
+      "confirm_passes": 12,
+      "tier1_selection": "all",
+      "tier2_ramps": ["cap-pairs-4-q1", "cap-pairs-32-q1", "cap-fanout-1x4-q1", "cap-pairs-16-q0"],
+      "rules": {
+        "mode": "build_vs_build",
+        "max_cpu_ratio": 1.03,
+        "confirm_cpu_ratio": 1.05,
+        "max_p99_ratio": 1.10,
+        "p99_floor_ms": 0.20,
+        "min_capacity_ratio": 0.95,
+        "max_aa_eps": 0.03,
+        "inconclusive_fails_closed": true
+      }
+    },
+    "pgo-release": {
+      "description": "Release PGO verification: normal vs PGO of the same revision at matched rates across every held-out workload family (CPU <= 1.03x, no worse p99, fail-closed INCONCLUSIVE) + one-sided capacity >= 1.00x.",
+      "passes": 6,
+      "confirm_passes": 12,
+      "tier1_selection": "held_out",
+      "tier2_ramps": ["cap-pairs-4-q1", "cap-pairs-32-q1", "cap-fanout-1x4-q1", "cap-pairs-16-q0"],
+      "rules": {
+        "mode": "build_vs_build",
+        "max_cpu_ratio": 1.03,
+        "confirm_cpu_ratio": 1.03,
+        "max_p99_ratio": 1.05,
+        "p99_floor_ms": 0.20,
+        "min_capacity_ratio": 1.00,
+        "max_aa_eps": 0.03,
+        "inconclusive_fails_closed": true
+      }
+    },
+    "stop-rule": {
+      "description": "Mosquitto stop rule: <= 1.50x CPU/delivery per comparable shape, offered rate, and host (equivalent durability, never aggregated).",
+      "passes": 6,
+      "confirm_passes": 12,
+      "tier1_selection": "mosquitto_comparable",
+      "tier2_ramps": [],
+      "rules": {
+        "mode": "stop_rule",
+        "max_mosquitto_ratio": 1.50,
+        "max_p99_ratio": 1.10,
+        "p99_floor_ms": 0.20,
+        "max_aa_eps": 0.03,
+        "inconclusive_fails_closed": true
+      }
+    }
+  }
+}
