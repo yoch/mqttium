@@ -896,7 +896,9 @@ impl Owner {
             {
                 let qos0_room =
                     self.pubsub.qos0_consumed_in_flight(session, generation) < QOS0_CONSUMED_WINDOW;
-                if delivery.phase == Phase::Queued && delivery.qos == Qos::AtMostOnce && !qos0_room
+                if matches!(delivery.phase, Phase::Queued)
+                    && delivery.qos == Qos::AtMostOnce
+                    && !qos0_room
                 {
                     // Held until a write of the connection ends (record 0063).
                     return None;
@@ -1735,7 +1737,7 @@ impl Owner {
         let change = match progress {
             FrameProgress::Started
                 if d.expiry.is_some()
-                    && d.phase == Phase::AwaitPuback
+                    && matches!(d.phase, Phase::AwaitPuback)
                     && !d
                         .claim
                         .is_some_and(|claim| claim.started || claim.await_pubcomp) =>
@@ -1747,7 +1749,7 @@ impl Owner {
             }
             FrameProgress::NotStarted {
                 reason: MessageExpiryBlock::Expired,
-            } if d.phase == Phase::AwaitPuback
+            } if matches!(d.phase, Phase::AwaitPuback)
                 && d.certain_never_started
                 && !d.early_puback
                 && d.expiry().is_some_and(|expiry| {
@@ -1760,7 +1762,7 @@ impl Owner {
                     in_flight: self.submit_expiry(d, draft)?,
                 }
             }
-            FrameProgress::NotStarted { .. } if d.phase == Phase::AwaitPuback => {
+            FrameProgress::NotStarted { .. } if matches!(d.phase, Phase::AwaitPuback) => {
                 Change::NotStarted { slot }
             }
             FrameProgress::Written { confirmed, total } if confirmed > 0 && confirmed <= total => {
@@ -1865,7 +1867,9 @@ impl Owner {
                         delivery.phase,
                         Phase::AwaitPuback | Phase::StartPending(_) | Phase::StartRetry
                     ),
-                    Qos2Ack::Pubcomp => claim.await_pubcomp && delivery.phase == Phase::AwaitPuback,
+                    Qos2Ack::Pubcomp => {
+                        claim.await_pubcomp && matches!(delivery.phase, Phase::AwaitPuback)
+                    }
                 }
         })
     }
@@ -2422,7 +2426,7 @@ impl Owner {
         else {
             return Ok(None);
         };
-        let change = if d.phase == Phase::StartRetry {
+        let change = if matches!(d.phase, Phase::StartRetry) {
             Change::Start {
                 slot,
                 in_flight: self.submit_start(d, draft)?,
@@ -2564,7 +2568,7 @@ impl Owner {
         if claim_target.is_none()
             && consume_target.is_none()
             && let Some((slot, d)) = next
-            && d.phase == Phase::AwaitPuback
+            && matches!(d.phase, Phase::AwaitPuback)
             && d.ready_to_send(generation, room)
         {
             match self.plan_delivery_emit(d, draft)? {
@@ -2594,7 +2598,9 @@ impl Owner {
         let consume_candidate = consume_target.or_else(|| {
             if claim_target.is_none() {
                 next.filter(|(_, d)| {
-                    d.phase == Phase::Queued && d.qos == Qos::AtMostOnce && d.payload.is_some()
+                    matches!(d.phase, Phase::Queued)
+                        && d.qos == Qos::AtMostOnce
+                        && d.payload.is_some()
                 })
             } else {
                 None
@@ -2628,7 +2634,7 @@ impl Owner {
         }
         let claim_candidate = claim_target.or_else(|| {
             if room {
-                next.filter(|(_, d)| d.phase == Phase::Queued && d.payload.is_some())
+                next.filter(|(_, d)| matches!(d.phase, Phase::Queued) && d.payload.is_some())
             } else {
                 None
             }

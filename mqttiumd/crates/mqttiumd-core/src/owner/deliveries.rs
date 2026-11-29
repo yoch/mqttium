@@ -471,7 +471,7 @@ impl Deliveries {
     pub(super) fn is_control_candidate(d: &Delivery) -> bool {
         !d.retired
             && (matches!(d.phase, Phase::StartRetry | Phase::ExpireRetry)
-                || (d.phase == Phase::AwaitPuback
+                || (matches!(d.phase, Phase::AwaitPuback)
                     && (d.early_pubrec.is_some()
                         || d.early_puback
                         || (d.certain_never_started && d.frame.is_none() && d.expiry.is_some()))))
@@ -485,7 +485,7 @@ impl Deliveries {
     }
 
     pub(super) fn sent_gen(d: &Delivery) -> Option<(SessionId, ConnectionGeneration)> {
-        if !d.retired && d.phase == Phase::AwaitPuback {
+        if !d.retired && matches!(d.phase, Phase::AwaitPuback) {
             d.frame.map(|(_, key)| (d.target, key.generation))
         } else {
             None
@@ -512,13 +512,13 @@ impl Deliveries {
     }
 
     fn is_queued_delivery(d: &Delivery) -> bool {
-        !d.retired && d.phase == Phase::Queued
+        !d.retired && matches!(d.phase, Phase::Queued)
     }
 
     fn is_unsent_delivery(d: &Delivery) -> bool {
         !d.retired
             && !Self::is_busy_delivery(d)
-            && !(d.phase == Phase::AwaitPuback && d.frame.is_some())
+            && !(matches!(d.phase, Phase::AwaitPuback) && d.frame.is_some())
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1047,7 +1047,7 @@ impl Deliveries {
     pub(super) fn start_finish(&mut self, index: usize, in_flight: InFlight) {
         let d = &self.rows[index];
         if !d.retired
-            && d.phase == Phase::AwaitPuback
+            && matches!(d.phase, Phase::AwaitPuback)
             && !d.early_puback
             && d.early_pubrec.is_none()
             && d.expiry.is_none()
@@ -1287,7 +1287,7 @@ impl Deliveries {
             .filter(|&idx| {
                 let d = &self.rows[idx];
                 d.claim.is_none()
-                    && d.phase == Phase::Queued
+                    && matches!(d.phase, Phase::Queued)
                     && d.expiry()
                         .is_some_and(|expiry| expiry.state(now) == Ok(ExpiryState::Expired))
             })
@@ -1430,7 +1430,7 @@ impl Deliveries {
             (Some((_, p)), Some((_, r)))
                 if p.id < r.id
                     && (p.ready_to_send(generation, room)
-                        || (room && p.phase == Phase::AwaitPuback)) =>
+                        || (room && matches!(p.phase, Phase::AwaitPuback))) =>
             {
                 publish
             }
