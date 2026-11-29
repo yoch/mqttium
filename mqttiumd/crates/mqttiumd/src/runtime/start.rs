@@ -441,18 +441,15 @@ const OWNER_STEPS: usize = 8;
 /// The longest a write completion deferred to the next pass waits for it.
 const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
-/// The wait the single-owner loop asks of its next `epoll_wait`, from the
-/// clock read after the previous one.
-pub(super) fn owner_wait(
-    runtime: &Runtime<'_>,
-    leftover: bool,
-    deferred: bool,
-    polled_at: Instant,
-) -> Duration {
+/// The wait the single-owner loop asks of its next `epoll_wait`. A
+/// blocking wait reads the clock after the pass, not the one read after
+/// the previous poll: a deadline the pass crossed is due now (SO5). A pass
+/// that left work polls without blocking and reads no clock.
+pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) -> Duration {
     if leftover {
         return Duration::ZERO;
     }
-    let idle = runtime.idle_wait_at(polled_at);
+    let idle = runtime.idle_wait_at(Instant::now());
     if deferred {
         idle.min(DEFERRED_WAIT)
     } else {
@@ -480,7 +477,6 @@ fn serve_single_owner(
     cancel: &AtomicBool,
 ) -> Result<(), Failure> {
     let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
-    let mut now = Instant::now();
     let mut leftover = true;
     // Write completions left for the next pass (in `ready_peers`).
     let mut deferred = false;
@@ -491,8 +487,8 @@ fn serve_single_owner(
                 seam(acceptor, address);
             }
         });
-        let timeout = owner_wait(runtime, leftover, deferred, now);
-        now = crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))?;
+        let timeout = owner_wait(runtime, leftover, deferred);
+        let now = crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))?;
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),
