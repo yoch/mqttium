@@ -4768,6 +4768,10 @@ impl Runtime<'_> {
         })
     }
     fn pump_will_connects(&mut self) -> Result<(), Failure> {
+        // Every pass calls this; nothing is pending in the common case.
+        if self.will_connects.is_empty() {
+            return Ok(());
+        }
         let ready: Vec<_> = self
             .will_connects
             .iter()
