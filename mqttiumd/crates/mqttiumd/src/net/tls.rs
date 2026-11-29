@@ -39,6 +39,10 @@ pub(super) struct Machine {
     /// The transport reported its end; the TLS state names the reason.
     eof: bool,
     eof_reported: bool,
+    /// Readiness to read is owed (`net::Task::read_owed`): an active turn
+    /// calls `recv` only while it is set; EAGAIN clears it, a readiness
+    /// report of the reactor sets it.
+    read_owed: bool,
 }
 
 impl Machine {
@@ -53,6 +57,7 @@ impl Machine {
             output: None,
             control_pending: None,
             unsealed: Vec::new(),
+            read_owed: true,
             eof: false,
             eof_reported: false,
         }
@@ -309,7 +314,7 @@ impl Task {
         limit: usize,
         handshake: bool,
     ) -> Result<(usize, bool), &'static str> {
-        if !self.state.wants_read() {
+        if !self.state.wants_read() || (!handshake && !self.machine.read_owed) {
             return Ok((0, false));
         }
         let mut reader = Ciphertext {
@@ -333,7 +338,10 @@ impl Task {
                 }
                 Ok((count, reader.short))
             }
-            Err(error) if retryable(&error) => Ok((0, false)),
+            Err(error) if retryable(&error) => {
+                self.machine.read_owed = false;
+                Ok((0, false))
+            }
             Err(_) => Err("tls_read_io"),
         }
     }
@@ -835,6 +843,10 @@ impl Task {
 impl Driven for Task {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
+    }
+
+    fn readable(&mut self) {
+        self.machine.read_owed = true;
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {

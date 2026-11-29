@@ -72,7 +72,10 @@ pub(crate) trait Driven: Send {
     /// scratch buffers. An error is terminal.
     fn turn(&mut self, scratch: &mut super::ReactorScratch) -> Result<Turn, &'static str>;
     /// The poll reported the descriptor readable, closed for reading or in
-    /// error, before the turn this readiness runs.
+    /// error. Called before the turn that this readiness runs. A task that
+    /// reads only while readiness is owed (it observed EAGAIN since the last
+    /// such report) loses nothing under edge-triggered polling: every
+    /// arrival after that EAGAIN is reported again.
     fn readable(&mut self) {}
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
@@ -579,11 +582,18 @@ fn run(mut poll: Poll, shared: &Shared) {
         }
         for event in &events {
             let slot = event.token().0;
-            if let Some(Some(entry)) = slots.get_mut(slot)
-                && !entry.queued
-            {
-                entry.queued = true;
-                ready.push_back(slot);
+            if let Some(Some(entry)) = slots.get_mut(slot) {
+                if event.is_readable()
+                    || event.is_read_closed()
+                    || event.is_error()
+                    || event.is_priority()
+                {
+                    entry.task.readable();
+                }
+                if !entry.queued {
+                    entry.queued = true;
+                    ready.push_back(slot);
+                }
             }
         }
         if waiting != 0 && last_tick.elapsed() >= TICK {

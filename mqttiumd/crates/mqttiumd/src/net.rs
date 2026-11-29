@@ -2299,6 +2299,7 @@ fn spawn_plain(
         parser: Parser::default(),
         stalled: None,
         active: None,
+        read_owed: true,
         #[cfg(test)]
         paused: None,
     };
@@ -2820,6 +2821,11 @@ struct ScratchSource<'a> {
     /// rests: the task never rests on readiness it has not drained, as
     /// edge-triggered polling requires.
     short: bool,
+    /// The task owes a read (`Task::read_owed`); without it the source
+    /// reads its leftover only and never calls `recv`.
+    may_read: bool,
+    /// A read of this turn returned EAGAIN: the socket is drained.
+    drained: bool,
 }
 
 impl ScratchSource<'_> {
@@ -2851,7 +2857,7 @@ impl ScratchSource<'_> {
     /// unless an earlier read of this turn was short.
     #[inline]
     fn read(&mut self, partial: bool, direct: Option<&mut [u8]>) -> Result<usize, &'static str> {
-        if self.short {
+        if self.short || !self.may_read {
             return Ok(0);
         }
         let into = match direct {
@@ -2861,6 +2867,7 @@ impl ScratchSource<'_> {
         let asked = into.len();
         let count = read_some(self.core, into, partial)?;
         self.short = count != 0 && count < asked;
+        self.drained |= count == 0;
         Ok(count)
     }
 }
@@ -3409,6 +3416,12 @@ struct Task {
     parser: Parser,
     stalled: Option<Box<StalledState>>,
     active: Option<Box<Active>>,
+    /// Readiness to read is owed: set when the task starts and whenever its
+    /// reactor reports the socket readable (`Driven::readable`), cleared
+    /// when a read returns EAGAIN. A turn run for another reason (a frame
+    /// to write, a returned credit with nothing left unread, a deadline)
+    /// does not call `recv` on a socket it already drained.
+    read_owed: bool,
     #[cfg(test)]
     paused: Option<Instant>,
 }
@@ -3764,6 +3777,8 @@ impl Task {
             scratch_start: 0,
             scratch_end: 0,
             short: false,
+            may_read: self.read_owed,
+            drained: false,
         };
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
@@ -3791,7 +3806,11 @@ impl Task {
             }
         }
         progressed |= source.short;
+        let drained = source.drained;
         drop(source);
+        if drained {
+            self.read_owed = false;
+        }
         if heard_packet {
             record_heard(&self.core);
         }
@@ -3817,6 +3836,10 @@ impl Task {
 impl Driven for Task {
     fn descriptor(&self) -> RawFd {
         self.core.stream.as_raw_fd()
+    }
+
+    fn readable(&mut self) {
+        self.read_owed = true;
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -4206,6 +4229,8 @@ mod tests {
         // behind it.
         peer.write_all(&[0x40, 2, 0, 9, 0xe0, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
+        // The event of this arrival (`Driven::readable`).
+        task.readable();
         turns(&mut task, &mut scratch);
         assert!(
             firsts(&connection).is_empty(),
@@ -4408,6 +4433,7 @@ mod tests {
             parser: Parser::default(),
             stalled: None,
             active: None,
+            read_owed: true,
             paused: None,
         };
         let (first, key) = correlation(1).unwrap();
@@ -4460,6 +4486,7 @@ mod tests {
             parser: Parser::default(),
             stalled: None,
             active: None,
+            read_owed: true,
             paused: None,
         }
     }
