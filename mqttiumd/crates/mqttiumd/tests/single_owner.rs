@@ -133,6 +133,14 @@ fn subscribe(stream: &TcpStream, topic: &[u8]) {
     assert_eq!(suback, [0x90, 3, 0, 1, 0], "SUBACK");
 }
 
+/// The bytes per second a flood offers an unoptimised broker (`flood`);
+/// an optimised one is offered all it takes.
+const DEBUG_FLOOD_RATE: Option<u64> = if cfg!(debug_assertions) {
+    Some(32 << 20)
+} else {
+    None
+};
+
 /// A flooding QoS 0 publisher and its subscriber, run until `stop`.
 fn flood(addr: SocketAddr, stop: Arc<AtomicBool>, payload: usize) -> Vec<thread::JoinHandle<u64>> {
     let subscriber = connect(addr, b"flood-sub", 0);
@@ -164,11 +172,22 @@ fn flood(addr: SocketAddr, stop: Arc<AtomicBool>, payload: usize) -> Vec<thread:
     });
     let writer = thread::spawn(move || {
         let mut sent = 0u64;
+        let began = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             if (&publisher).write_all(&burst).is_err() {
                 break;
             }
             sent += burst.len() as u64;
+            // An unoptimised broker takes a 64 KiB publication in about a
+            // millisecond, a turn of the flood in tens: there the offered
+            // load is capped, so that the flood loads the broker without
+            // saturating it, and the bounds below keep their meaning.
+            if let Some(rate) = DEBUG_FLOOD_RATE {
+                let due = Duration::from_secs_f64(sent as f64 / rate as f64);
+                if let Some(ahead) = due.checked_sub(began.elapsed()) {
+                    thread::sleep(ahead);
+                }
+            }
         }
         sent
     });
