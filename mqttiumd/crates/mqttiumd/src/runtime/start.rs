@@ -52,6 +52,14 @@ pub fn run(config: Config) -> Result<(), Failure> {
         return Err(Failure::plain("events_db_path_collision"));
     }
     let events = Events::open_at(&config.events, config.event_level).map_err(event_failure)?;
+    // The experimental single-owner mode (`configure_single_owner`) serves
+    // plain TCP without delivery shards: a library caller is refused here,
+    // before anything is opened, as the command line refuses it.
+    if crate::net::single_owner() && (config.tls.is_some() || config.delivery_shards > 0) {
+        let failure = Failure::plain("single_owner_unsupported");
+        let _ = events.emit("startup_or_runtime_refused", failure.fields());
+        return Err(failure);
+    }
     let security = match &config.tls {
         Some(files) => Security::load(files).map(Some).map_err(Failure::plain),
         None if config.listen.ip().is_loopback() => Ok(None),
@@ -414,7 +422,7 @@ fn accept_some(
 /// Coordinator steps one single-owner pass may take after its first
 /// transport step before it yields to the next `epoll_wait`.
 const OWNER_STEPS: usize = 8;
-/// E3c: the longest a deferred write completion waits for the next pass.
+/// The longest a write completion deferred to the next pass waits for it.
 const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
 /// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
@@ -439,13 +447,8 @@ fn serve_single_owner(
     let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
     let mut now = Instant::now();
     let mut leftover = true;
-    let defer = crate::net::e3(crate::net::E3C);
-    let repoll = crate::net::e3(crate::net::E3D);
-    // E3c: write completions left for the next pass (in `ready_peers`).
+    // Write completions left for the next pass (in `ready_peers`).
     let mut deferred = false;
-    // E3d: the previous pass wrote and the wait after it may poll once
-    // without blocking.
-    let mut wrote = false;
     while !cancel.load(Ordering::Relaxed) {
         #[cfg(test)]
         AFTER_SERVE_CANCEL_CHECK.with(|seam| {
@@ -463,22 +466,12 @@ fn serve_single_owner(
                 idle
             }
         };
-        // E3d: after a pass that wrote, one poll without blocking first.
-        let polled = if wrote && repoll && !timeout.is_zero() {
-            crate::net::inline_peek()
-        } else {
-            None
-        };
-        now = match polled {
-            Some(at) => at,
-            None => crate::net::inline_wait(timeout),
-        };
+        now = crate::net::inline_wait(timeout);
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),
         };
         let start = crate::net::inline_pass_start(now);
-        let written0 = crate::net::moved_bytes().wrapping_sub(crate::net::read_bytes());
         // The sockets the poll reported are read first, so that the
         // coordinator step below takes what they carried.
         // A pass whose reads spent the budget still takes one coordinator
@@ -504,12 +497,10 @@ fn serve_single_owner(
                 break;
             }
             let turned = runtime.progress != before;
-            // E3c: a transport step that only wrote published write
-            // completions and no input; they wait in `ready_peers` for the
-            // next pass (bounded by DEFERRED_WAIT) unless the core has
-            // other work.
-            if defer
-                && drive.ran
+            // A transport step that only wrote published write completions
+            // and no input; they wait in `ready_peers` for the next pass
+            // (bounded by DEFERRED_WAIT) unless the core has other work.
+            if drive.ran
                 && crate::net::read_bytes() == read0
                 && (!turned || runtime.settled_but_peers())
             {
@@ -524,7 +515,6 @@ fn serve_single_owner(
                 break;
             }
         }
-        wrote = crate::net::moved_bytes().wrapping_sub(crate::net::read_bytes()) != written0;
         // An expiry scan that can go on has no producer to announce it.
         leftover |= !accepts_drained
             || runtime.message_scan_left
@@ -1119,6 +1109,7 @@ pub(super) fn run_inner(
                 json!(storage_mode.snapshot_interval_secs()),
             );
             details.insert("delivery_shards".into(), json!(delivery_shards));
+            details.insert("single_owner".into(), json!(crate::net::single_owner()));
             details.insert(
                 "outgoing_packet_identifier_bitmap_bits".into(),
                 json!(pi_bitmap_bits),
@@ -1187,8 +1178,12 @@ pub(super) fn run_inner(
         events.emit("ready", readiness).map_err(event_failure)?;
         // The sharded mode has no model of its own protocol yet and known
         // open conditions (record 0066): the operator is told.
+        // So is the single-owner mode (`--io-threads 0`): no model of its
+        // pass and no full-suite proof of its own.
         let shards = if delivery_shards > 0 {
             format!(", delivery_shards={delivery_shards} experimental")
+        } else if crate::net::single_owner() {
+            ", io_threads=0 single-owner experimental".to_owned()
         } else {
             String::new()
         };

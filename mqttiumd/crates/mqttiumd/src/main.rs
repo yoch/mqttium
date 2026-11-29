@@ -240,16 +240,21 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
         }
     }
 
-    // `--io-threads 0` is the opt-in single-owner prototype: plain TCP and
+    // `--io-threads 0` is the opt-in, experimental single-owner mode: plain TCP and
     // no delivery shards, any storage mode (the writer thread of the log and
     // durable modes signals the owner through its Wake). The rest is
     // refused, not half supported.
     if io_threads == Some(0) {
         if cert.is_some() || key.is_some() || client_ca.is_some() || identities.is_some() {
-            return Err("--io-threads 0 (single-owner) does not support TLS".to_owned());
+            return Err(
+                "--io-threads 0 (single-owner, experimental) does not support TLS".to_owned(),
+            );
         }
         if delivery_shards > 0 {
-            return Err("--io-threads 0 (single-owner) requires --delivery-shards 0".to_owned());
+            return Err(
+                "--io-threads 0 (single-owner, experimental) requires --delivery-shards 0"
+                    .to_owned(),
+            );
         }
         mqttiumd::net::configure_single_owner();
     } else if let Some(threads) = io_threads {
@@ -415,7 +420,7 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!(
-                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS --events NEW_JSONL_PATH [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N] [--delivery-shards N] [--max-connections N] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
+                "mqttiumd: {e}\nusage: mqttiumd [-c CONFIG_PATH] (--db PATH | --existing-db PATH) --listen ADDRESS --events NEW_JSONL_PATH [--storage-mode durable|log|volatile] [--snapshot-interval SECS] [--io-threads N (0: single-owner, experimental, plain TCP without delivery shards)] [--delivery-shards N (experimental when N >= 1)] [--max-connections N] [--event-level audit|ops] [--tls-cert PATH --tls-key PATH --client-ca PATH --identities PATH]"
             );
             std::process::exit(2);
         }

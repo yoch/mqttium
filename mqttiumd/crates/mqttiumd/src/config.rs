@@ -1313,6 +1313,23 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
         acc.persistence_file.clone().map(PathBuf::from)
     };
 
+    // The experimental single-owner mode serves plain TCP without delivery
+    // shards; the rest is refused, not half supported.
+    if acc.io_threads == Some(0) {
+        if tls.is_some() {
+            acc.errors.push(
+                "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS"
+                    .to_owned(),
+            );
+        }
+        if acc.delivery_shards.is_some_and(|shards| shards > 0) {
+            acc.errors.push(
+                "mqttiumd_io_threads 0 (single-owner, experimental) requires mqttiumd_delivery_shards 0"
+                    .to_owned(),
+            );
+        }
+    }
+
     let ok = !acc.has_blocking();
     let mut report = ConfigReport {
         ok,
@@ -1395,6 +1412,23 @@ mod tests {
         .unwrap();
         let (report, _) = check_file(&conf).unwrap();
         assert!(!report.ok);
+        // The experimental mode refuses delivery shards in the file too.
+        fs::write(
+            &conf,
+            "listener 1884 127.0.0.1\nallow_anonymous true\nmqttiumd_io_threads 0\nmqttiumd_delivery_shards 1\n",
+        )
+        .unwrap();
+        let (report, parsed) = check_file(&conf).unwrap();
+        assert!(!report.ok);
+        assert!(parsed.is_none());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("single-owner, experimental")),
+            "{:?}",
+            report.errors
+        );
     }
 
     #[test]

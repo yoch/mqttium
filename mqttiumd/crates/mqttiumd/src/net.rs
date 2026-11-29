@@ -2234,8 +2234,8 @@ pub fn single_owner() -> bool {
 }
 
 pub(crate) use reactor::{
-    E3B, E3C, E3D, e3, inline_drive, inline_has_work, inline_pass_start, inline_peek, inline_wait,
-    install_inline, moved_bytes, pause, read_bytes,
+    inline_drive, inline_has_work, inline_pass_start, inline_wait, install_inline, pause,
+    read_bytes,
 };
 
 /// Defers the wake-ups of the reactor threads until the guard is dropped.
@@ -3941,11 +3941,6 @@ impl Driven for Task {
         Ok(Turn {
             progress,
             waiting: self.active.is_some() || self.parser.is_partial() || stalled,
-            more: self.read_owed
-                || stalled
-                || self.leftover.is_some()
-                || self.active.is_some()
-                || self.core.outgoing_pending.load(Ordering::Acquire),
         })
     }
 

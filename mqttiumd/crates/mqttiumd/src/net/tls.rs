@@ -404,7 +404,6 @@ impl Task {
             if sent == 0 && read == 0 {
                 return Ok(Turn {
                     progress,
-                    more: true,
                     waiting: true,
                 });
             }
@@ -443,7 +442,6 @@ impl Task {
         // Application data may already be decrypted: the next turn reads it.
         Ok(Turn {
             progress: true,
-            more: true,
             waiting: true,
         })
     }
@@ -837,7 +835,6 @@ impl Task {
         progress |= self.input_turn(scratch)?;
         Ok(Turn {
             progress,
-            more: true,
             waiting: self.machine.output.is_some()
                 || self.machine.control_pending.is_some()
                 || self.machine.parser.is_partial()

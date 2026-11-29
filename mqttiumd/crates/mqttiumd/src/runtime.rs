@@ -1407,6 +1407,13 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// `settled` but for the peers listed as pending: in the single-owner
+    /// mode they are visited on the next pass, at most `DEFERRED_WAIT`
+    /// later.
+    pub(super) fn settled_but_peers(&self) -> bool {
+        self.settled_core()
+    }
+
     /// Whether the pass that just ran left nothing that only another pass
     /// would find. The served loop then waits at once instead of making a
     /// pass that confirms idleness: whatever a producer publishes after its
@@ -1420,12 +1427,6 @@ impl Runtime<'_> {
     /// (whose std-channel peers are polled every pass) and file-polled test
     /// controls keep the confirming pass. Wall-clock work is bounded by
     /// `idle_wait`, as after an idle pass.
-    /// `settled` but for the peers listed as pending (E3c): they are
-    /// visited on the next pass, at most `DEFERRED_WAIT` later.
-    pub(super) fn settled_but_peers(&self) -> bool {
-        self.settled_core()
-    }
-
     fn settled(&self) -> bool {
         self.pending_peers.is_empty() && self.settled_core()
     }
