@@ -1050,6 +1050,9 @@ pub(super) fn run_inner(
                     }
                 });
                 let before = runtime.progress;
+                // Whether this pass took every accepted transport: only then
+                // may the pass end in a wait without a confirming pass.
+                let mut accepts_drained = false;
                 for _ in 0..32 {
                     if !runtime.admits_handshake() {
                         break;
@@ -1060,7 +1063,10 @@ pub(super) fn run_inner(
                             let _ = runtime.accept(stream)?;
                         }
                         Ok(Err(())) => return Err(Failure::plain("accept_failed")),
-                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Empty) => {
+                            accepts_drained = true;
+                            break;
+                        }
                         // The acceptor closes its lane when it reads the
                         // stop, possibly after this loop read it clear: a
                         // closed lane under a stop is the stop itself.
@@ -1083,7 +1089,9 @@ pub(super) fn run_inner(
                     runtime.events.flush_tallies().map_err(event_failure)?;
                     counters_due = now + COUNTERS_INTERVAL;
                 }
-                if idle {
+                // A pass that made progress but left nothing behind needs no
+                // confirming pass (`Runtime::settled`).
+                if idle || (accepts_drained && runtime.settled()) {
                     // Nothing was runnable. Every producer signals after it
                     // publishes; the timeout only bounds the wall-clock
                     // checks that have no producer.
