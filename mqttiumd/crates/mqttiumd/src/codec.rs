@@ -954,13 +954,24 @@ impl ValidPublish {
         }
     }
 
-    /// Whether the payload keeps the frame's allocation instead of a copy:
-    /// it does when the bytes before it are no more than the payload, so
-    /// the frame holds at most twice the payload's bytes alive.
+    /// Whether the payload keeps the frame's allocation instead of a copy.
+    /// The bytes before the payload (topic, packet identifier, properties)
+    /// then live as long as the payload does, in queues and retained
+    /// messages, while every budget counts payload bytes only. The frame
+    /// is shared only when they are at most `SHARED_PREFIX_BYTES` (64) or
+    /// at most a quarter of the payload, so the memory no budget counts is
+    /// at most max(64 bytes, 25 % of the payload) per message; otherwise
+    /// the payload is copied.
     fn shares_frame(&self, frame_len: usize) -> bool {
-        self.payload_start <= frame_len - self.payload_start
+        let prefix = self.payload_start;
+        let payload = frame_len - prefix;
+        prefix <= SHARED_PREFIX_BYTES || prefix <= payload / 4
     }
 }
+
+/// The bytes before a payload a shared frame may keep alive whatever the
+/// payload's length (`ValidPublish::shares_frame`).
+const SHARED_PREFIX_BYTES: usize = 64;
 
 fn publish(
     version: Version,
@@ -3408,10 +3419,10 @@ mod tests {
         assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
         assert!(frame.is_empty(), "the frame became the payload");
 
-        // A payload smaller than what precedes it is copied: the frame is
-        // not kept alive for it.
-        let mut body = b"\0\x20".to_vec();
-        body.extend_from_slice(&[b'a'; 32]);
+        // A payload smaller than what precedes it is copied when that
+        // prefix is more than 64 bytes: the frame is not kept alive for it.
+        let mut body = b"\0\x50".to_vec();
+        body.extend_from_slice(&[b'a'; 80]);
         body.extend_from_slice(b"\0\x01\0p");
         let mut frame = FrameBytes::from(body.clone());
         let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
@@ -3424,5 +3435,48 @@ mod tests {
         let mut frame = FrameBytes::from(body.clone());
         assert!(decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).is_err());
         assert_eq!(frame.as_slice(), body.as_slice());
+    }
+    /// A PUBLISH body of `prefix` bytes before a payload of `payload`
+    /// bytes: a topic of `prefix - 5` bytes, Packet Identifier 1, no
+    /// property (MQTT 5).
+    fn publish_body(prefix: usize, payload: usize) -> Vec<u8> {
+        let topic = prefix - 5;
+        let mut body = u16::try_from(topic).unwrap().to_be_bytes().to_vec();
+        body.extend(std::iter::repeat_n(b'a', topic));
+        body.extend_from_slice(b"\0\x01\0");
+        assert_eq!(body.len(), prefix);
+        body.extend(std::iter::repeat_n(7, payload));
+        body
+    }
+
+    /// Whether `decode_frame` shared the frame with the payload (it took
+    /// the frame) or copied the payload (it left the frame whole).
+    fn shared(prefix: usize, payload: usize) -> bool {
+        let body = publish_body(prefix, payload);
+        let mut frame = FrameBytes::from(body.clone());
+        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
+        assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
+        frame.is_empty()
+    }
+
+    /// Review Q1: a shared frame keeps its prefix alive with the payload,
+    /// and budgets count the payload only. A prefix of at most 64 bytes is
+    /// shared whatever the payload, even an empty one.
+    #[test]
+    fn a_prefix_of_at_most_64_bytes_is_shared_with_any_payload() {
+        assert!(shared(64, 1));
+        assert!(shared(64, 0));
+        assert!(shared(6, 0));
+        assert!(!shared(65, 259), "65 bytes is past 64 and past a quarter");
+    }
+
+    /// Review Q1: past 64 bytes the prefix is shared only when it is at
+    /// most a quarter of the payload; otherwise the payload is copied.
+    #[test]
+    fn a_longer_prefix_is_shared_only_with_four_times_its_payload() {
+        assert!(shared(100, 400));
+        assert!(shared(100, 401));
+        assert!(!shared(100, 399));
+        assert!(!shared(100, 100));
     }
 }

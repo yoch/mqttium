@@ -124,9 +124,12 @@ impl SharedBytes {
 
     /// Takes `frame` and shares its bytes from `start` to its end, without
     /// copying them, refusing more than `max`. The frame's whole
-    /// allocation stays alive as long as a clone does, so a caller keeps
-    /// this for a frame whose bytes before `start` are few. A `start`
-    /// beyond the end gives the empty content.
+    /// allocation stays alive as long as a clone does, while budgets count
+    /// only the shared content. The broker's decoder (`decode_frame`)
+    /// therefore shares a frame only when the bytes before `start` are at
+    /// most 64 or at most a quarter of the content: the memory no budget
+    /// counts is bounded by max(64 bytes, 25 % of the content) per frame.
+    /// A `start` beyond the end gives the empty content.
     pub fn tail_of(frame: Vec<u8>, start: usize, max: usize) -> Result<Self, TooLarge> {
         let len = frame.len().saturating_sub(start);
         if len > max {
