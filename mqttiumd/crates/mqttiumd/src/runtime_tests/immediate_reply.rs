@@ -690,6 +690,22 @@ fn lose_first_answer_of_7() -> impl FnMut(&Recipe) -> ScriptedReply {
     }
 }
 
+/// A script: the first answer for packet identifier `id` is lost (the
+/// command commits), every other command executes.
+fn lose_first_answer_of(id: u16) -> impl Fn() -> Box<dyn FnMut(&Recipe) -> ScriptedReply> {
+    move || {
+        let mut lost = false;
+        Box::new(move |recipe| {
+            if source_packet_id(recipe) == Some(id) && !lost {
+                lost = true;
+                ScriptedReply::LoseAnswer
+            } else {
+                ScriptedReply::Execute
+            }
+        })
+    }
+}
+
 fn publication(version: codec::Version, id: u16, payload: u8) -> Vec<u8> {
     let properties: &[u8] = if version == codec::Version::V5 {
         &[0]
@@ -739,8 +755,8 @@ fn an_uncontended_admission_and_finish_take_the_shortcut() {
 /// lost (committed, but unknown to the core) while 8 commits. Neither
 /// acknowledgement leaves while 7 is unknown; after the resolution they
 /// leave 7 then 8. A second connection publishing its own 7 meanwhile is
-/// acknowledged without waiting. With a duplicate of 7 received while 7 is
-/// unknown, the current order is witnessed: 8 leaves first, then 7.
+/// acknowledged without waiting. A duplicate of 7 received while 7 is
+/// unknown keeps the place of its first reception: 7 still leaves first.
 fn late_seven_then_eight(version: codec::Version, qos: u8, duplicate: bool) {
     with_twins(TwinConfig::default(), |pair| {
         let case = format!("{version:?} QoS {qos} duplicate {duplicate}");
@@ -777,42 +793,24 @@ fn late_seven_then_eight(version: codec::Version, qos: u8, duplicate: bool) {
             [7],
             "{case}: the independent connection progresses"
         );
-        if duplicate {
-            // Witness, not a decision (round 6): PUBLISH 7 received again
-            // while its answer is unknown takes a new place in the order of
-            // its connection (owner.rs, plan of a replayed PUBLISH), after
-            // 8, so the held answer of 8 leaves first. Record 0050 orders
-            // the answers by reception and places the PUBREC of a copy
-            // whose admission is committed after the copy; it does not say
-            // which reception places the one answer of a copy received
-            // while the admission is pending. Question for the owner.
-            assert_eq!(
-                pair.ids(publisher, ack),
-                [8],
-                "{case}: the current order before the resolution"
-            );
-        } else {
-            assert_eq!(pair.ids(publisher, ack), Vec::<u16>::new(), "{case}");
-        }
+        // A duplicate of 7 keeps the place of the first reception of 7:
+        // the held answer of 8 still waits for it.
+        assert_eq!(
+            pair.ids(publisher, ack),
+            Vec::<u16>::new(),
+            "{case}: an ack left while 7 was unknown"
+        );
         pair.both("deadlines", |t| t.fire_deadlines());
         for _ in 0..6 {
             pair.pass().unwrap();
             pair.report(publisher, 8);
             pair.report(subscriber, 8);
         }
-        if duplicate {
-            assert_eq!(
-                pair.ids(publisher, ack),
-                [8, 7],
-                "{case}: the current order after the resolution (witness)"
-            );
-        } else {
-            assert_eq!(
-                pair.ids(publisher, ack),
-                [7, 8],
-                "{case}: the order of reception"
-            );
-        }
+        assert_eq!(
+            pair.ids(publisher, ack),
+            [7, 8],
+            "{case}: the order of first reception"
+        );
         if qos == 2 {
             pair.packet(publisher, 0x62, &[0, 7]);
             pair.packet(publisher, 0x62, &[0, 8]);
@@ -839,6 +837,95 @@ fn acknowledgements_keep_reception_order_when_an_earlier_result_is_unknown() {
         (V311, 2, true),
     ] {
         late_seven_then_eight(version, qos, duplicate);
+    }
+}
+
+/// Publications 7, 8 and 9 arrive; the answer of 8's admission is lost
+/// while 7 and 9 commit. 7 is answered at once; 9 is held behind 8. A
+/// duplicate of 8 (DUP) then arrives: it keeps the place of the first
+/// reception of 8, so 9 stays held, and after the resolution the wire
+/// shows 7, 8, 9. The answer of 8 carries the serial of its latest
+/// reception: it frees the one Receive Maximum slot of 8, and the window
+/// of the publisher ends empty.
+fn late_middle_of_three_duplicated(version: codec::Version, qos: u8) {
+    with_twins(TwinConfig::default(), |pair| {
+        let case = format!("{version:?} QoS {qos}");
+        let subscriber = pair.open(b"sub", version, 64);
+        pair.subscribe(subscriber, version, qos);
+        let publisher = pair.open(b"pub", version, 64);
+        pair.script(lose_first_answer_of(8));
+        let header = 0x30 | (qos << 1);
+        let ack = if qos == 1 { 0x40 } else { 0x50 };
+        for (id, payload) in [(7, b'A'), (8, b'B'), (9, b'C')] {
+            pair.packet(publisher, header, &publication(version, id, payload));
+        }
+        for _ in 0..4 {
+            pair.pass().unwrap();
+            pair.report(publisher, 8);
+            pair.report(subscriber, 8);
+        }
+        assert_eq!(pair.ids(publisher, ack), [7], "{case}: 9 waits for 8");
+        let first_serial = pair.both("serial of 8", |t| {
+            t.rt.peers[&publisher].receiving_serial(8)
+        });
+        assert!(first_serial.is_some(), "{case}: 8 holds a receive slot");
+        pair.packet(publisher, header | 0x08, &publication(version, 8, b'B'));
+        for _ in 0..3 {
+            pair.pass().unwrap();
+            pair.report(publisher, 8);
+        }
+        assert_eq!(
+            pair.ids(publisher, ack),
+            [7],
+            "{case}: the duplicate of 8 keeps its first place, before 9"
+        );
+        let refreshed = pair.both("credits after the duplicate", |t| {
+            let peer = &t.rt.peers[&publisher];
+            (
+                peer.receiving_serial(8),
+                (1..=16u16)
+                    .filter(|id| peer.receiving_serial(*id).is_some())
+                    .count(),
+            )
+        });
+        assert_ne!(refreshed.0, first_serial, "{case}: the serial is refreshed");
+        assert_eq!(refreshed.1, 2, "{case}: 8 and 9 hold one slot each");
+        pair.both("deadlines", |t| t.fire_deadlines());
+        for _ in 0..6 {
+            pair.pass().unwrap();
+            pair.report(publisher, 8);
+            pair.report(subscriber, 8);
+        }
+        assert_eq!(
+            pair.ids(publisher, ack),
+            [7, 8, 9],
+            "{case}: the order of first reception"
+        );
+        if qos == 2 {
+            for id in [7u16, 8, 9] {
+                pair.packet(publisher, 0x62, &id.to_be_bytes());
+            }
+            for _ in 0..4 {
+                pair.pass().unwrap();
+                pair.report(publisher, 8);
+            }
+            assert_eq!(pair.ids(publisher, 0x70), [7, 8, 9], "{case}: PUBCOMP order");
+        }
+        let left = pair.both("credits at the end", |t| {
+            let peer = &t.rt.peers[&publisher];
+            (1..=16u16)
+                .filter(|id| peer.receiving_serial(*id).is_some())
+                .count()
+        });
+        assert_eq!(left, 0, "{case}: every receive slot is freed");
+    });
+}
+
+#[test]
+fn a_duplicate_of_the_middle_of_three_keeps_its_first_place() {
+    use codec::Version::{V5, V311};
+    for (version, qos) in [(V5, 1), (V5, 2), (V311, 1), (V311, 2)] {
+        late_middle_of_three_duplicated(version, qos);
     }
 }
 
