@@ -574,6 +574,54 @@ impl VolatileStore {
         }
     }
 
+    /// Moves the inline rows `moves` selects to the general tables and keeps
+    /// the others inline. Representation only, like `spill_inline_live`.
+    fn spill_inline_where(&mut self, mut moves: impl FnMut(PublicationId, &InlineLive) -> bool) {
+        if self.inline_live.is_empty() {
+            return;
+        }
+        let mut rows = core::mem::take(&mut self.inline_live);
+        rows.retain(|publication, row| {
+            if moves(publication, row) {
+                self.paths.spilled += 1;
+                self.materialize_inline(publication, row.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.inline_live = rows;
+    }
+
+    /// Moves the inline rows a session lifecycle command can observe: those
+    /// whose target is the session it opens, takes over, detaches, expires or
+    /// closes. Such a command reads and ends only that session's deliveries
+    /// (`preflight_cancel_session`, `cancel_session_in_place`) and its Will;
+    /// it reads no other session's delivery, no publication source and no
+    /// payload. A Will that is published, or a store that is not validated
+    /// (where the current session is found by a scan), moves every row.
+    fn spill_inline_for_session(&mut self, command: &SessionLifecycle) {
+        let session = match &command.action {
+            SessionAction::Open { client_id, .. }
+            | SessionAction::OpenAt { client_id, .. }
+            | SessionAction::OpenWillAt { client_id, .. } => {
+                if !self.validated {
+                    return self.spill_inline_live();
+                }
+                match self.active_by_client.get(client_id.as_slice()) {
+                    Some(&session) => session,
+                    None => return,
+                }
+            }
+            SessionAction::EndWill { publish: true, .. } => return self.spill_inline_live(),
+            SessionAction::EndWill { guard, .. }
+            | SessionAction::Detach { guard, .. }
+            | SessionAction::Expire { guard, .. }
+            | SessionAction::Close { guard, .. } => guard.session,
+        };
+        self.spill_inline_where(|_, row| row.target == session);
+    }
+
     /// Moves the inline row of `publication`, if any, to the general tables.
     fn spill_inline_one(&mut self, publication: &PublicationId) {
         if let Some(row) = self.inline_live.remove(publication) {
@@ -585,7 +633,12 @@ impl VolatileStore {
     /// Whether `recipe` is answered without first moving the inline rows to
     /// the general tables: admissions (which move them themselves when they
     /// are not strictly fresh), finishes (which finish an inline row in place
-    /// or move it) and inbound releases (which only reach QoS 2 rows).
+    /// or move it), inbound releases (which only reach QoS 2 rows) and
+    /// subscription changes. A subscription change reads and writes routes,
+    /// the session and the accounts; with a replay it also reads retained
+    /// publications (never inline) and inserts new publications whose
+    /// identities `identity_was_used` checked, having moved any inline row
+    /// in that identity range first.
     fn handles_inline_rows(recipe: &Recipe) -> bool {
         matches!(
             recipe,
@@ -598,6 +651,10 @@ impl VolatileStore {
                 | Recipe::ExpiringPublication(_)
                 | Recipe::FinishDelivery(_)
                 | Recipe::ReleaseInbound(_)
+                | Recipe::ChangeSubscriptions(_)
+                | Recipe::UpdateSubscriptions(_)
+                | Recipe::ReplaySubscriptions(_)
+                | Recipe::TimedReplaySubscriptions(_)
         )
     }
 
@@ -1126,19 +1183,24 @@ impl VolatileStore {
             return Ok(false);
         }
         // Inline rows only hold identities of the hot scope; an identity of
-        // another scope cannot meet them.
+        // another scope cannot meet them. The checks below read publications
+        // in [first, last] and the incoming payload only, so only the inline
+        // rows holding one of those move to the general tables.
         if !self.inline_live.is_empty() {
             let hot = self.hot_scope;
             let in_hot = |scope: (StoreIncarnation, RunEpoch, LogicalOwnerId)| hot == Some(scope);
             let pub_scope = |id: PublicationId| (id.incarnation(), id.epoch(), id.owner());
-            if in_hot(pub_scope(incoming.first))
-                || in_hot(pub_scope(incoming.last))
-                || pub_scope(incoming.first) != pub_scope(incoming.last)
+            if pub_scope(incoming.first) != pub_scope(incoming.last) {
+                self.spill_inline_live();
+            } else if in_hot(pub_scope(incoming.first))
                 || incoming
                     .payload
                     .is_some_and(|p| in_hot((p.incarnation(), p.epoch(), p.owner())))
             {
-                self.spill_inline_live();
+                let (first, last, payload) = (incoming.first, incoming.last, incoming.payload);
+                self.spill_inline_where(|publication, row| {
+                    (publication >= first && publication <= last) || payload == Some(row.payload_id)
+                });
             }
         }
         let operation = recipe.operation();
@@ -1665,14 +1727,25 @@ impl VolatileStore {
         let strictly_fresh =
             self.is_strictly_fresh_in_hot_scope(admit.publication, Some(admit.payload.id));
         // The guards below read the general tables for identities that are
-        // not strictly fresh or deliveries of another publication.
+        // not strictly fresh or deliveries of another publication: this
+        // admission's publication and payload, and each target's delivery
+        // (obligations, outbound). Only the inline rows holding one of those
+        // move to the general tables; another owner's admission or a
+        // non-fresh retry leaves the other rows inline.
         if !self.inline_live.is_empty()
             && (!strictly_fresh
                 || targets
                     .iter()
                     .any(|target| target.delivery.publication != admit.publication))
         {
-            self.spill_inline_live();
+            let (own, payload) = (admit.publication, admit.payload.id);
+            self.spill_inline_where(|publication, row| {
+                publication == own
+                    || row.payload_id == payload
+                    || targets
+                        .iter()
+                        .any(|target| target.delivery.publication == publication)
+            });
         }
         if !strictly_fresh
             && (self.publications.contains_key(&admit.publication)
@@ -3292,7 +3365,10 @@ impl VolatileStore {
             ));
         }
         if !self.inline_live.is_empty() && !Self::handles_inline_rows(frozen.get()) {
-            self.spill_inline_live();
+            match frozen.get() {
+                Recipe::SessionLifecycle(command) => self.spill_inline_for_session(command),
+                _ => self.spill_inline_live(),
+            }
         }
         match self.identity_was_used(frozen.get()) {
             Ok(false) => {}
@@ -4064,6 +4140,16 @@ impl DurableStore for VolatileStore {
             }
             if let Ok(next_rev) = self.next_revision() {
                 self.ledger = ledger;
+                // No identity of the epoch just opened exists in any table:
+                // the core mints them only in an open epoch, and a command of
+                // an epoch not yet open was rejected without executing. Its
+                // scopes are therefore as clean as those of a created store,
+                // whatever this store was reopened from; the first admission
+                // of the epoch sets the high-water marks again.
+                self.hot_scope_clean = true;
+                self.hot_scope = None;
+                self.hot_max_pub_seq = 0;
+                self.hot_max_payload_seq = 0;
                 for intent in self.wills.values_mut() {
                     intent.state = WillState::Pending;
                 }

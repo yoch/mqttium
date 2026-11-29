@@ -1549,8 +1549,8 @@ fn a_second_owner_in_the_same_epoch_matches_sqlite() {
 
 /// Owner 0's rows still compact after owner 1's admissions (parity is
 /// asserted separately): owner 1 is never strictly fresh, and its
-/// admissions moved owner 0's earlier row.
-const EXPECTED_SECOND_OWNER_COMPACT: usize = 1;
+/// admissions move only the inline rows they read.
+const EXPECTED_SECOND_OWNER_COMPACT: usize = 2;
 
 /// SUBSCRIBE and CONNECT traffic of other sessions, interleaved with compact
 /// rows: a subscription change, a new client's open, the takeover of `c`
@@ -1637,7 +1637,7 @@ fn other_sessions_subscribe_and_connect_traffic_matches_sqlite() {
 
 /// What `other_sessions_subscribe_and_connect_traffic_matches_sqlite`
 /// observes of the representation (parity is asserted separately).
-const EXPECTED_OTHER_TRAFFIC_COMPACT: (usize, usize, usize, usize) = (0, 0, 0, 1);
+const EXPECTED_OTHER_TRAFFIC_COMPACT: (usize, usize, usize, usize) = (2, 2, 2, 3);
 
 /// Admissions of an epoch opened on a live store, compact rows of the old
 /// epoch still unfinished: parity with SQLite and the reference store, and
@@ -1683,7 +1683,7 @@ fn an_epoch_opened_on_a_live_store_matches_sqlite() {
     );
 }
 
-const EXPECTED_NEW_EPOCH_COMPACT: u64 = 0;
+const EXPECTED_NEW_EPOCH_COMPACT: u64 = 2;
 
 /// A volatile store reopened from a snapshot, then an epoch opening and new
 /// admissions: parity with SQLite opened on the same snapshot.
@@ -1871,5 +1871,5 @@ fn a_log_store_reopened_then_opened_matches_sqlite() {
 
 /// Compact admissions after a reopen and an epoch opening (the first
 /// admission of the new epoch is never compact: it sets the scope).
-const EXPECTED_SNAPSHOT_REOPEN_COMPACT: u64 = 0;
-const EXPECTED_LOG_REOPEN_COMPACT: u64 = 0;
+const EXPECTED_SNAPSHOT_REOPEN_COMPACT: u64 = 3;
+const EXPECTED_LOG_REOPEN_COMPACT: u64 = 2;
