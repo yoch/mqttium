@@ -3186,11 +3186,15 @@ impl Runtime<'_> {
                 {
                     dispatched_inline = true;
                     let shards_active = self.shards.is_some();
-                    self.sink_close.clear();
-                    self.sink_mark_pending.clear();
-                    self.sink_work_targets.clear();
-                    self.sink_attach_ready.clear();
-                    self.sink_suback_ready.clear();
+                    // Each consumer drains its vector after the step that filled
+                    // it, also when it stops on an error.
+                    debug_assert!(
+                        self.sink_close.is_empty()
+                            && self.sink_mark_pending.is_empty()
+                            && self.sink_work_targets.is_empty()
+                            && self.sink_attach_ready.is_empty()
+                            && self.sink_suback_ready.is_empty()
+                    );
                     let mut sink = Sink {
                         writer: &mut self.writer,
                         limits: self.limits,
