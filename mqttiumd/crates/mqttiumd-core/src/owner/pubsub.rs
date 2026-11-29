@@ -2012,13 +2012,9 @@ impl Owner {
                 return Ok(super::Change::Nothing);
             }
             if matches!(delivery.phase, Phase::StartPending(_) | Phase::StartRetry) {
-                return if delivery.early_pubrec().is_none() {
+                return if delivery.early_pubrec.is_none() {
                     let rank = if reason < 0x80 {
-                        Some(
-                            delivery
-                                .pubrec_rank()
-                                .unwrap_or(self.pubsub.next_pubrec_rank),
-                        )
+                        Some(delivery.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank))
                     } else {
                         None
                     };
@@ -2050,9 +2046,7 @@ impl Owner {
                 self.plan_submission(operation, Recipe::FinishDelivery(guarded), None, draft)?;
             return Ok(Change::Finish { slot, in_flight });
         }
-        let rank = delivery
-            .pubrec_rank()
-            .unwrap_or(self.pubsub.next_pubrec_rank);
+        let rank = delivery.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank);
         let in_flight =
             self.plan_submission(operation, Recipe::PreparePubrel(guarded), None, draft)?;
         Ok(Change::PreparePubrel {
@@ -2433,7 +2427,7 @@ impl Owner {
                 slot,
                 in_flight: self.submit_start(d, draft)?,
             }
-        } else if let Some(reason) = d.early_pubrec() {
+        } else if let Some(reason) = d.early_pubrec {
             self.after_pubrec(slot, d, reason, draft)?
         } else if d.early_puback && d.claim.is_some_and(|claim| claim.started) {
             let operation = self.operation(draft)?;
@@ -2804,7 +2798,7 @@ impl Owner {
                     || (known.topic.is_some()
                         && (known.retain != item.retain
                             || known.cause != item.cause
-                            || *known.properties() != item.properties))
+                            || known.properties != item.properties))
                     || known
                         .topic
                         .as_ref()
@@ -2917,7 +2911,7 @@ impl Owner {
             topic,
             payload,
             d.expiry(),
-            d.properties().as_deref(),
+            d.properties.as_deref(),
         ) {
             Some(Qos0DropReason::PacketTooLarge)
         } else {
@@ -2942,7 +2936,7 @@ impl Owner {
             topic: topic.clone(),
             payload: payload.clone(),
             expiry: d.expiry.clone(),
-            properties: d.properties().clone(),
+            properties: d.properties.clone(),
         })?;
         Ok((Some((effect, connection)), None))
     }
@@ -3029,7 +3023,7 @@ impl Owner {
             true,
             delivery.expiry.is_some(),
             delivery
-                .properties()
+                .properties
                 .as_deref()
                 .map_or(0, crate::contract::properties::PublishProperties::wire_len),
         )
@@ -3049,7 +3043,7 @@ impl Owner {
             dup: delivery.may_have_started,
             retain: delivery.retain,
             expiry: delivery.expiry.clone(),
-            properties: delivery.properties().clone(),
+            properties: delivery.properties.clone(),
             started: claim.started,
         })?;
         Ok(Emission::Frame(effect, connection))
@@ -3184,7 +3178,7 @@ impl Owner {
                                 draft,
                             )?,
                         )))
-                    } else if let Some(reason) = d.early_pubrec()
+                    } else if let Some(reason) = d.early_pubrec
                         && self.receipts.control_available()
                     {
                         let operation = self.operation(draft)?;
@@ -3199,7 +3193,7 @@ impl Owner {
                                 )?,
                             )))
                         } else {
-                            let rank = d.pubrec_rank().unwrap_or(self.pubsub.next_pubrec_rank);
+                            let rank = d.pubrec_rank.unwrap_or(self.pubsub.next_pubrec_rank);
                             Some(alloc::boxed::Box::new(StartFollowUp::PreparePubrel {
                                 in_flight: self.plan_submission(
                                     operation,
@@ -3870,7 +3864,7 @@ impl Owner {
         d.certain_never_started = true;
         d.topic = Some(topic);
         d.payload = Some(payload);
-        d.set_properties(properties);
+        d.properties = properties;
         self.pubsub.deliveries.push(d)?;
         if self.inline_claim_enabled
             && self
@@ -4086,7 +4080,7 @@ impl Owner {
                     self.pubsub.deliveries.mutate(slot, |d| {
                         d.phase =
                             Phase::Qos0Ready(alloc::boxed::Box::new(finished.clone()), connection);
-                        d.set_claim_result(finished);
+                        d.claim_result = Some(alloc::boxed::Box::new(finished));
                         d.frame = None;
                     });
                 } else if emission.is_none() {
@@ -4095,7 +4089,7 @@ impl Owner {
                 } else {
                     self.pubsub.deliveries.mutate(slot, |d| {
                         d.phase = Phase::Qos0Writing(alloc::boxed::Box::new(finished.clone()));
-                        d.set_claim_result(finished);
+                        d.claim_result = Some(alloc::boxed::Box::new(finished));
                         d.frame = emission;
                     });
                 }
@@ -4190,7 +4184,7 @@ impl Owner {
                                 self.pubsub.deliveries.rewrite(i, |d| {
                                     d.cause = item.cause;
                                     d.retain = item.retain;
-                                    d.set_properties(item.properties.clone());
+                                    d.properties = item.properties.clone();
                                     d.topic = Some(item.topic.clone());
                                     d.payload = Some(item.payload.clone());
                                 });
@@ -4204,7 +4198,7 @@ impl Owner {
                                 item.claim,
                             );
                             d.expiry = item.expiry.map(alloc::boxed::Box::new);
-                            d.set_properties(item.properties.clone());
+                            d.properties = item.properties.clone();
                             d.cause = item.cause;
                             d.retain = item.retain;
                             d.topic = Some(item.topic.clone());
@@ -4265,7 +4259,7 @@ impl Owner {
                     return Err(stale);
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.set_claim_result(finished);
+                    d.claim_result = Some(alloc::boxed::Box::new(finished));
                     d.phase = Phase::AwaitPuback;
                     if let Some((effect, connection)) = emission {
                         d.window = Some(connection.generation);
@@ -4325,9 +4319,9 @@ impl Owner {
                 }
                 let mut advance_rank = false;
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.set_early_pubrec(None);
-                    if d.pubrec_rank().is_none() {
-                        d.set_pubrec_rank(rank);
+                    d.early_pubrec = None;
+                    if d.pubrec_rank.is_none() {
+                        d.pubrec_rank = Some(rank);
                         advance_rank = true;
                     }
                     d.phase = Phase::PubrelPending(in_flight);
@@ -4364,11 +4358,11 @@ impl Owner {
                     let row = self.pubsub.deliveries.row(slot);
                     (row.target, row.id, row.claim.map(|c| c.packet_id))
                 };
-                let claim_result = self.pubsub.deliveries.row(slot).claim_result().cloned();
+                let claim_result = self.pubsub.deliveries.row(slot).claim_result.clone();
                 if let Some(known) = claim_result
                     && known.operation != finished.operation
                 {
-                    self.remember_finished(known)?;
+                    self.remember_finished(*known)?;
                 }
                 self.remember_finished(finished)?;
                 self.pubsub.deliveries.remove(slot);
@@ -4464,11 +4458,11 @@ impl Owner {
                 }
                 let mut advance_rank = false;
                 self.pubsub.deliveries.mutate(slot, |d| {
-                    d.set_early_pubrec(Some(reason));
+                    d.early_pubrec = Some(reason);
                     if let Some(rank) = rank
-                        && d.pubrec_rank().is_none()
+                        && d.pubrec_rank.is_none()
                     {
-                        d.set_pubrec_rank(rank);
+                        d.pubrec_rank = Some(rank);
                         advance_rank = true;
                     }
                 });
@@ -4508,13 +4502,13 @@ impl Owner {
                         None => d.phase = Phase::AwaitPuback,
                         Some(StartFollowUp::Finish(in_flight)) => {
                             d.early_puback = false;
-                            d.set_early_pubrec(None);
+                            d.early_pubrec = None;
                             d.phase = Phase::FinishPending(in_flight);
                         }
                         Some(StartFollowUp::PreparePubrel { in_flight, rank }) => {
-                            d.set_early_pubrec(None);
-                            if d.pubrec_rank().is_none() {
-                                d.set_pubrec_rank(rank);
+                            d.early_pubrec = None;
+                            if d.pubrec_rank.is_none() {
+                                d.pubrec_rank = Some(rank);
                                 advance_rank = Some(rank);
                             }
                             d.phase = Phase::PubrelPending(in_flight);

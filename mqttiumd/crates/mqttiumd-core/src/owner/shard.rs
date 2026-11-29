@@ -421,7 +421,7 @@ impl Owner {
             if d.retired {
                 continue;
             }
-            let early = d.early_puback || d.early_pubrec().is_some();
+            let early = d.early_puback || d.early_pubrec.is_some();
             match d.phase {
                 Phase::FinishPending(_) | Phase::PubrelPending(_) => {
                     progress = ShardAckProgress::Waiting;
@@ -616,7 +616,7 @@ impl Owner {
                 self.pubsub.deliveries.rewrite(existing_slot, |d| {
                     d.topic = Some(topic);
                     d.payload = Some(payload);
-                    d.set_properties(properties);
+                    d.properties = properties;
                 });
             }
             self.revision = next_revision;
@@ -657,7 +657,7 @@ impl Owner {
         delivery.certain_never_started = true;
         delivery.topic = Some(topic);
         delivery.payload = Some(payload);
-        delivery.set_properties(properties);
+        delivery.properties = properties;
 
         let mut draft = self.new_draft();
         let outcome = (|| {

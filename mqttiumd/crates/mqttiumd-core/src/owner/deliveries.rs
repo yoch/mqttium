@@ -47,13 +47,12 @@ pub(super) struct Delivery {
     pub(super) cause: DeliveryCause,
     pub(super) retain: bool,
     pub(super) expiry: Option<alloc::boxed::Box<MessageExpiry>>,
+    pub(super) properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
     pub(super) claim: Option<DeliveryClaim>,
     pub(super) topic: Option<SharedBytes>,
     pub(super) payload: Option<SharedBytes>,
     pub(super) phase: Phase,
-    /// What the plain QoS 1 live path never holds: properties, the result
-    /// of a claim command, and QoS 2 PUBREC state. `None` when all are.
-    cold: Option<alloc::boxed::Box<DeliveryCold>>,
+    pub(super) claim_result: Option<alloc::boxed::Box<Finished>>,
     /// Send quota reserved for a PUBLISH on this generation. Its PUBREL
     /// retains this reservation through PUBCOMP. A resumed PUBREL has none.
     pub(super) window: Option<ConnectionGeneration>,
@@ -64,102 +63,15 @@ pub(super) struct Delivery {
     /// can turn an exact first-frame NotStarted observation into deletion.
     pub(super) certain_never_started: bool,
     pub(super) early_puback: bool,
-    pub(super) retired: bool,
-}
-
-/// The out-of-line part of a [`Delivery`], allocated only when one of its
-/// fields is present.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct DeliveryCold {
-    properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
-    claim_result: Option<Finished>,
-    early_pubrec: Option<u8>,
+    pub(super) early_pubrec: Option<u8>,
     /// Monotone rank assigned on the first positive PUBREC observed for this
     /// delivery, even while `StartPending` / `StartRetry` is still running
     /// (MQTT-4.6.0-4 / MQTT-4.6.0-6).
-    pubrec_rank: Option<u64>,
+    pub(super) pubrec_rank: Option<u64>,
+    pub(super) retired: bool,
 }
-
-impl DeliveryCold {
-    fn is_empty(&self) -> bool {
-        self.properties.is_none()
-            && self.claim_result.is_none()
-            && self.early_pubrec.is_none()
-            && self.pubrec_rank.is_none()
-    }
-}
-
-const NO_PROPERTIES: &Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>> =
-    &None;
 
 impl Delivery {
-    /// Applies `f` to the out-of-line part, allocating it only when `f`
-    /// leaves a field present, and releasing it when none is.
-    fn update_cold(&mut self, f: impl FnOnce(&mut DeliveryCold)) {
-        match self.cold.as_deref_mut() {
-            Some(cold) => {
-                f(cold);
-                if cold.is_empty() {
-                    self.cold = None;
-                }
-            }
-            None => {
-                let mut cold = DeliveryCold::default();
-                f(&mut cold);
-                if !cold.is_empty() {
-                    self.cold = Some(alloc::boxed::Box::new(cold));
-                }
-            }
-        }
-    }
-
-    pub(super) fn properties(
-        &self,
-    ) -> &Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>> {
-        self.cold
-            .as_deref()
-            .map_or(NO_PROPERTIES, |cold| &cold.properties)
-    }
-
-    pub(super) fn set_properties(
-        &mut self,
-        properties: Option<alloc::sync::Arc<crate::contract::properties::PublishProperties>>,
-    ) {
-        if properties.is_none() && self.cold.is_none() {
-            return;
-        }
-        self.update_cold(|cold| cold.properties = properties);
-    }
-
-    pub(super) fn claim_result(&self) -> Option<&Finished> {
-        self.cold
-            .as_deref()
-            .and_then(|cold| cold.claim_result.as_ref())
-    }
-
-    pub(super) fn set_claim_result(&mut self, finished: Finished) {
-        self.update_cold(|cold| cold.claim_result = Some(finished));
-    }
-
-    pub(super) fn early_pubrec(&self) -> Option<u8> {
-        self.cold.as_deref().and_then(|cold| cold.early_pubrec)
-    }
-
-    pub(super) fn set_early_pubrec(&mut self, reason: Option<u8>) {
-        if reason.is_none() && self.cold.is_none() {
-            return;
-        }
-        self.update_cold(|cold| cold.early_pubrec = reason);
-    }
-
-    pub(super) fn pubrec_rank(&self) -> Option<u64> {
-        self.cold.as_deref().and_then(|cold| cold.pubrec_rank)
-    }
-
-    pub(super) fn set_pubrec_rank(&mut self, rank: u64) {
-        self.update_cold(|cold| cold.pubrec_rank = Some(rank));
-    }
-
     pub(super) fn expiry(&self) -> Option<MessageExpiry> {
         self.expiry.as_deref().copied()
     }
@@ -224,7 +136,7 @@ impl Delivery {
             && match self.phase {
                 Phase::StartRetry => true,
                 Phase::AwaitPuback
-                    if self.early_pubrec().is_some()
+                    if self.early_pubrec.is_some()
                         || (self.early_puback && self.claim.is_some_and(|claim| claim.started)) =>
                 {
                     true
@@ -233,7 +145,7 @@ impl Delivery {
                     self.certain_never_started
                         && self.frame.is_none()
                         && !self.early_puback
-                        && self.early_pubrec().is_none()
+                        && self.early_pubrec.is_none()
                         && self.expiry().is_some_and(|expiry| {
                             now.is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
                         })
@@ -283,6 +195,7 @@ impl Delivery {
             cause: DeliveryCause::LiveExact,
             retain: false,
             expiry: None,
+            properties: None,
             claim,
             topic: None,
             payload: None,
@@ -291,13 +204,15 @@ impl Delivery {
             } else {
                 Phase::Queued
             },
-            cold: None,
+            claim_result: None,
             window: None,
             frame: None,
             local_write_completed: false,
             may_have_started: claim.is_some(),
             certain_never_started: claim.is_none(),
             early_puback: false,
+            early_pubrec: None,
+            pubrec_rank: None,
             retired: false,
         }
     }
@@ -557,7 +472,7 @@ impl Deliveries {
         !d.retired
             && (matches!(d.phase, Phase::StartRetry | Phase::ExpireRetry)
                 || (d.phase == Phase::AwaitPuback
-                    && (d.early_pubrec().is_some()
+                    && (d.early_pubrec.is_some()
                         || d.early_puback
                         || (d.certain_never_started && d.frame.is_none() && d.expiry.is_some()))))
     }
@@ -566,7 +481,7 @@ impl Deliveries {
         !d.retired
             && !d.awaits_pubcomp()
             && (matches!(d.phase, Phase::PubrelPending(_))
-                || d.early_pubrec().is_some_and(|reason| reason < 0x80))
+                || d.early_pubrec.is_some_and(|reason| reason < 0x80))
     }
 
     pub(super) fn sent_gen(d: &Delivery) -> Option<(SessionId, ConnectionGeneration)> {
@@ -696,7 +611,7 @@ impl Deliveries {
         self.by_claim_result_op
             .get(&operation)
             .and_then(|&idx| self.rows.get(idx))
-            .and_then(|d| d.claim_result())
+            .and_then(|d| d.claim_result.as_deref())
     }
 
     pub(super) fn qos0_consumed_in_flight(
@@ -770,7 +685,7 @@ impl Deliveries {
                 self.by_target_pi.insert((d.target, claim.packet_id), index);
             }
         }
-        if let Some(res) = d.claim_result() {
+        if let Some(res) = d.claim_result.as_deref() {
             self.by_claim_result_op.insert(res.operation, index);
         }
         if let Some(generation) = d.window {
@@ -843,7 +758,7 @@ impl Deliveries {
         } else {
             None
         };
-        if let Some(res) = d.claim_result() {
+        if let Some(res) = d.claim_result.as_deref() {
             self.by_claim_result_op.remove(&res.operation);
         }
         if let Some(generation) = d.window
@@ -933,7 +848,7 @@ impl Deliveries {
         let old_target_pi = (!d.retired)
             .then(|| d.claim.map(|c| (d.target, c.packet_id)))
             .flatten();
-        let old_claim_res = d.claim_result().map(|r| r.operation);
+        let old_claim_res = d.claim_result.as_deref().map(|r| r.operation);
         let old_window = d.window;
         let old_sent = Self::sent_gen(d).map(|(_, g)| g);
         let old_busy = Self::is_busy_delivery(d);
@@ -955,7 +870,7 @@ impl Deliveries {
         let new_target_pi = (!d.retired)
             .then(|| d.claim.map(|c| (d.target, c.packet_id)))
             .flatten();
-        let new_claim_res = d.claim_result().map(|r| r.operation);
+        let new_claim_res = d.claim_result.as_deref().map(|r| r.operation);
         let new_window = d.window;
         let new_sent = Self::sent_gen(d).map(|(_, g)| g);
         let new_busy = Self::is_busy_delivery(d);
@@ -1134,7 +1049,7 @@ impl Deliveries {
         if !d.retired
             && d.phase == Phase::AwaitPuback
             && !d.early_puback
-            && d.early_pubrec().is_none()
+            && d.early_pubrec.is_none()
             && d.expiry.is_none()
         {
             let target = d.target;
@@ -1155,7 +1070,7 @@ impl Deliveries {
         } else {
             self.mutate(index, |d| {
                 d.early_puback = false;
-                d.set_early_pubrec(None);
+                d.early_pubrec = None;
                 d.phase = Phase::FinishPending(in_flight);
             });
         }
@@ -1176,7 +1091,7 @@ impl Deliveries {
             && d.window.is_none()
             && d.expiry.is_none()
             && !d.early_puback
-            && d.early_pubrec().is_none()
+            && d.early_pubrec.is_none()
         {
             let target = d.target;
             let row = &mut self.rows[index];
@@ -1347,7 +1262,7 @@ impl Deliveries {
                     {
                         d.payload = None;
                     }
-                    d.set_properties(None);
+                    d.properties = None;
                 });
             } else {
                 let (delivery_id, target) = (self.rows[index].id, self.rows[index].target);
@@ -1483,14 +1398,14 @@ impl Deliveries {
                 .filter_map(|idx| {
                     let d = &self.rows[idx];
                     if Self::is_pubrec_pending(d) {
-                        d.pubrec_rank()
+                        d.pubrec_rank
                     } else {
                         None
                     }
                 })
                 .min()
         };
-        let received = |delivery: &Delivery| delivery.pubrec_rank();
+        let received = |delivery: &Delivery| delivery.pubrec_rank;
         for index in sd.waiting_candidates(generation) {
             let delivery = &self.rows[index];
             if !delivery.waiting_to_send(generation, now) {
@@ -1786,6 +1701,7 @@ mod tests {
             cause: DeliveryCause::LiveExact,
             retain: false,
             expiry: None,
+            properties: None,
             claim: Some(DeliveryClaim {
                 operation: OperationId::new(
                     StoreIncarnation::new(1),
@@ -1800,20 +1716,24 @@ mod tests {
             topic: None,
             payload: None,
             phase: Phase::AwaitPuback,
-            cold: None,
+            claim_result: None,
             window: None,
             frame: None,
             local_write_completed: false,
             may_have_started: false,
             certain_never_started: false,
             early_puback: false,
+            early_pubrec: None,
+            pubrec_rank: None,
             retired: false,
         }
     }
 
     /// The parts of a delivery its row holds out of line.
     fn heap_parts(delivery: &Delivery) -> usize {
-        usize::from(delivery.expiry.is_some()) + usize::from(delivery.cold.is_some())
+        usize::from(delivery.expiry.is_some())
+            + usize::from(delivery.properties.is_some())
+            + usize::from(delivery.claim_result.is_some())
     }
 
     /// A delivery row stays within its size bound, and a plain QoS 1
