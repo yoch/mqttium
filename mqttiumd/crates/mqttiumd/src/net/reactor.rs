@@ -723,6 +723,12 @@ impl Loop {
             Some(timeout) => shared.sleep(&mut self.poll, &mut self.events, timeout, also),
             None => shared.poll_now(&mut self.poll, &mut self.events),
         };
+        #[cfg(test)]
+        let polled = if FAIL_POLL.with(|fail| fail.replace(false)) {
+            Err(io::Error::other("injected poll failure"))
+        } else {
+            polled
+        };
         if let Err(error) = polled
             && error.kind() != io::ErrorKind::Interrupted
         {
@@ -983,6 +989,28 @@ pub(crate) const INLINE_BUDGET: Budget = Budget {
     time: Duration::from_micros(500),
     bytes: 256 * 1024,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// The next poll of this thread fails as an unrecoverable one does.
+    static FAIL_POLL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the calling test thread the owner of a single-owner loop of its
+/// own (a fresh poll, not the pool's), as `install_inline` does.
+#[cfg(test)]
+fn install_test_owner() -> Arc<Shared> {
+    let poll = Poll::new().unwrap();
+    let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+    OWNED.with(|owned| {
+        *owned.borrow_mut() = Some(Owned {
+            lp: Loop::new(poll),
+            shared: shared.clone(),
+            wake: Wake::new(),
+        });
+    });
+    shared
+}
 
 /// A loop of its own, stepped by a test as the single-owner pass steps the
 /// owner's: queued messages, the ready tasks within the inline budget, then
@@ -1523,6 +1551,70 @@ mod tests {
         assert!(
             started[0].dead.load(Ordering::SeqCst),
             "the first worker still runs after the pool failed to start"
+        );
+    }
+
+    /// Review SO7: an unrecoverable poll error ends the single-owner loop as
+    /// it ends a reactor thread. Its tasks are finished, the owner's wait
+    /// reports the failure, and a later registration (into a slot the loop
+    /// had recycled) is refused, not served by a loop that no longer polls.
+    #[test]
+    fn a_fatal_poll_error_ends_the_single_owner_loop_and_refuses_later_registrations() {
+        let shared = install_test_owner();
+        let task = |shared: &Arc<Shared>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let (sender, ended) = mpsc::channel();
+            let link = Arc::new(Link {
+                shared: shared.clone(),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicBool::new(false),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+            });
+            shared.send(Message::Register(
+                link.clone(),
+                Box::new(Echo {
+                    stream,
+                    turns: Arc::new(AtomicUsize::new(0)),
+                    ended: sender,
+                    hold: Arc::new(AtomicBool::new(false)),
+                }),
+            ));
+            (peer, link, ended)
+        };
+        let pass = || {
+            let _ = inline_wait(Duration::ZERO);
+            let _ = inline_drive(&inline_pass_start(Instant::now()));
+        };
+        let (first, _, first_ended) = task(&shared);
+        let (_second, _, second_ended) = task(&shared);
+        pass();
+        // The first task ends: its slot is recycled.
+        drop(first);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first_ended.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "the first task did not end");
+            pass();
+            thread::sleep(Duration::from_millis(1));
+        }
+        FAIL_POLL.with(|fail| fail.set(true));
+        let _ = inline_wait(Duration::ZERO);
+        assert_eq!(second_ended.try_recv(), Ok("reactor_poll"));
+        let (_third, third_link, third_ended) = task(&shared);
+        let _ = inline_drive(&inline_pass_start(Instant::now()));
+        assert_eq!(
+            third_ended.try_recv(),
+            Ok("reactor_unavailable"),
+            "a registration after the fatal poll error was not refused"
+        );
+        assert!(third_link.is_finished());
+        assert!(
+            !inline_installed(),
+            "the owner still holds a loop that no longer polls"
         );
     }
 
