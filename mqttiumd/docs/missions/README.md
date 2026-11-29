@@ -225,3 +225,34 @@ afterwards, the evidence it touches is run again.
   hand-over after Lot 11 (`perf/lot11-production-grade-and-cpu`, report
   [`0050`](../reports/0050-lot11-production-grade-and-cpu.md)) for the
   three-agent Herdr workflow (Architect, Implementation, Reviewer).
+
+## After Lot 12: lots 13 to 18
+
+The order below was drafted on 29 November 2026 from the positions of the
+designer and the reviewer, who agreed that conformance comes first, that
+deterministic schedules and trace checks against the TLA+ models come
+before standalone Loom work, and that listeners, authentication, ACL,
+limits and reload form one policy plane rather than five changes. The
+owner has not accepted it yet.
+
+The rule set for the CPU work on the same day: it stops when the distributed build (with
+profile-guided optimisation) spends at most 1.5 times Mosquitto's CPU per
+delivery on x86-64 at matched throughput, with a p99 latency guard, or
+earlier if two structural experiments in a row each save less than 5 %;
+the CPU gates stay on afterwards. If that build misses 1.5 times, the next
+experiment is a single-owner and a threaded epoll loop on the same binary;
+no lot is planned for io_uring unless a profile shows system calls
+dominating.
+
+| Lot | Subject | Mission |
+| - | - | - |
+| 13 | Conformance evidence: certify register rows with witnesses that a statement-scoped mutant fails | [L13](L13-conformance-evidence.md), annex [L13-annex-regrade](L13-annex-regrade.md) |
+| 14 | Concurrency guarantees of the modes shipped (K = 0 and K >= 1): shutdown outcomes, schedules, trace checks, targeted Loom | [L14](L14-concurrency-guarantees.md) |
+| 15 | One policy plane: listeners, authentication, ACL, limits and a fenced reload | [L15](L15-policy-plane.md) |
+| 16 | Will parity: QoS 0 and 2, Will properties, delayed publication with its cancellation | No mission document yet |
+| 17 | MQTT 5.0 routing parity: shared subscriptions, subscription identifiers, topic aliases | No mission document yet |
+| 18 | WebSocket listeners, `$SYS` topics, migration from Mosquitto | No mission document yet |
+
+The three missions were challenged by an independent reviewer on
+29 November 2026 and none is started. Each names the decision records it
+needs; they are the owner's to accept.
