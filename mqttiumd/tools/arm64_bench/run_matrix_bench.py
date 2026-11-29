@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adversarial & balanced ARM64 load matrix runner:
+"""Adversarial & balanced ARM64 load matrix runner (schema v2):
    fan-out (1:N), fan-in (N:1), slow-subscriber isolation, session churn under QoS 1,
    idle keep-alive connections, and mixed 256B + 64KiB workloads across mqttiumd and Mosquitto.
 """
@@ -14,6 +14,7 @@ import tempfile
 import time
 
 from run_arm64_bench import (
+    _fmt_ms,
     mosquitto_identity,
     run_driver_with_sync,
 )
@@ -58,6 +59,40 @@ def _int_flag(args: list[str], flag: str, default: int) -> int:
     return default
 
 
+def resolve_matrix_profile_params(
+    *,
+    compat_0050: bool = False,
+    send_window: int | None = None,
+    large_window: int | None = None,
+    mosquitto_max_inflight: int | None = None,
+    warmup_ms: int | None = None,
+    send_connect_rm: bool | None = None,
+) -> dict:
+    """Resolve explicit matrix parameters for either v2 or --compat-0050."""
+    if compat_0050:
+        eff_win = 8 if send_window is None else send_window
+        eff_lwin = 4 if large_window is None else large_window
+        eff_mosq = 64 if mosquitto_max_inflight is None else mosquitto_max_inflight
+        eff_wu = 0 if warmup_ms is None else warmup_ms
+        eff_rm = False if send_connect_rm is None else send_connect_rm
+        mode = "compat-0050"
+    else:
+        eff_win = 256 if send_window is None else send_window
+        eff_lwin = min(eff_win, 16) if large_window is None else large_window
+        eff_mosq = eff_win if mosquitto_max_inflight is None else mosquitto_max_inflight
+        eff_wu = 500 if warmup_ms is None else warmup_ms
+        eff_rm = True if send_connect_rm is None else send_connect_rm
+        mode = "v2"
+    return {
+        "profile_mode": mode,
+        "send_window": eff_win,
+        "large_window": eff_lwin,
+        "mosquitto_max_inflight": eff_mosq,
+        "warmup_ms": eff_wu,
+        "send_connect_rm": eff_rm,
+    }
+
+
 def run_case(
     driver: Path,
     label: str,
@@ -70,22 +105,37 @@ def run_case(
     broker_cpus: str,
     gen_cpus: str,
     *,
-    send_window: int = 256,
-    warmup_ms: int = 500,
+    compat_0050: bool = False,
+    send_window: int | None = None,
+    large_window: int | None = None,
+    mosquitto_max_inflight: int | None = None,
+    warmup_ms: int | None = None,
+    send_connect_rm: bool | None = None,
     idle_conns: int = 0,
     keepalive_s: int = 30,
 ) -> dict:
+    resolved = resolve_matrix_profile_params(
+        compat_0050=compat_0050,
+        send_window=send_window,
+        large_window=large_window,
+        mosquitto_max_inflight=mosquitto_max_inflight,
+        warmup_ms=warmup_ms,
+        send_connect_rm=send_connect_rm,
+    )
     port = free_port()
     eff_args = list(case_args)
     if "--window" not in eff_args:
-        eff_args += ["--window", str(send_window)]
+        eff_args += ["--window", str(resolved["send_window"])]
+    if "--large-window" not in eff_args:
+        eff_args += ["--large-window", str(resolved["large_window"])]
     if "--warmup-ms" not in eff_args:
-        eff_args += ["--warmup-ms", str(warmup_ms)]
+        eff_args += ["--warmup-ms", str(resolved["warmup_ms"])]
+    if not resolved["send_connect_rm"] and "--no-connect-rm" not in eff_args:
+        eff_args.append("--no-connect-rm")
     if idle_conns > 0 and "--idle-conns" not in eff_args:
         eff_args += ["--idle-conns", str(idle_conns), "--keepalive", str(keepalive_s)]
 
-    eff_window = _int_flag(eff_args, "--window", send_window)
-    eff_warmup = _int_flag(eff_args, "--warmup-ms", warmup_ms)
+    eff_warmup = _int_flag(eff_args, "--warmup-ms", resolved["warmup_ms"])
     eff_dur = _int_flag(eff_args, "--duration-ms", 2000)
     eff_idle = _int_flag(eff_args, "--idle-conns", idle_conns)
     groups = _int_flag(eff_args, "--groups", 1)
@@ -114,7 +164,7 @@ def run_case(
             conf.write_text(
                 f"listener {port} 127.0.0.1\n"
                 "max_connections -1\n"
-                f"max_inflight_messages {eff_window}\n"
+                f"max_inflight_messages {resolved['mosquitto_max_inflight']}\n"
                 "max_queued_messages 0\n"
                 "allow_anonymous true\n"
                 "persistence false\n"
@@ -137,19 +187,29 @@ def run_case(
                 rc,
                 stdout,
                 stderr,
-                broker_cpu,
-                broker_cpu_with_drain,
+                broker_cpu_win,
+                broker_cpu_drain,
                 gen_proc_cpu,
                 synced,
+                clock_source,
             ) = run_driver_with_sync(gen_cmd, proc.pid, timeout_s=timeout_s)
             if rc != 0:
                 raise RuntimeError(f"matrix driver failed ({rc}): {stderr}")
             data = json.loads(stdout.strip().splitlines()[-1])
-            data["broker_cpu_s"] = broker_cpu
-            data["broker_cpu_with_drain_s"] = broker_cpu_with_drain
+            data["broker_cpu_window_s"] = broker_cpu_win
+            data["broker_cpu_with_drain_s"] = broker_cpu_drain
             data["broker_cpu_synced"] = synced
+            data["broker_cpu_clock_source"] = clock_source
             data["generator_cpu_process_s"] = gen_proc_cpu
-            data["generator_cpu_s"] = data.get("generator_cpu_window_s", gen_proc_cpu)
+            data["run_params"] = {
+                **resolved,
+                "case": case_name,
+                "case_args": eff_args,
+                "idle_conns": eff_idle,
+                "keepalive_s": keepalive_s,
+                "broker_cpus": broker_cpus,
+                "gen_cpus": gen_cpus,
+            }
             data["label"] = label
             data["case"] = case_name
             return data
@@ -180,17 +240,23 @@ def format_matrix_line(label: str, r: dict) -> str:
     ds = r.get("deliv_fast_submit_ms", d)
     lag = r.get("schedule_lag_ms", [0.0, 0.0, 0.0, 0.0])
     gen_u = r.get("generator_cpu_util", 0.0)
-    valid = r.get("valid", True)
-    reasons = ",".join(r.get("invalid_reasons", []))
-    status = "ok" if valid else f"INVALID({reasons})"
+    shortfall = r.get("shortfall_fast_pct", r.get("loss_fast_pct", 0.0))
+    sub_loss = r.get("submit_loss_fast_pct", r.get("loss_fast_pct", 0.0))
+    eff_w = f"{r.get('effective_window_min', r.get('window', '?'))}"
+    if "valid" not in r:
+        status = "UNVERSIONED"
+    elif r["valid"]:
+        status = "ok"
+    else:
+        status = f"INVALID({','.join(r.get('invalid_reasons', []))})"
     return (
         f"{label:16s} pub={r['pub_mps']:8.0f}/s deliv={r['deliv_fast_mps']:8.0f}/s "
         f"sub={r['submitted_fast']:6d}/{r.get('scheduled_fast', r['submitted_fast']):6d} "
-        f"late={r.get('submitted_late_fast', 0):5d} wdrop={r.get('dropped_by_window_fast', 0):5d} "
-        f"ok={r['acked_ok_fast']:6d} ref={r['acked_refused_fast']:4d}(80:{r['refused_0x80']},97:{r['refused_0x97']}) "
-        f"loss={r['loss_fast_pct']:5.2f}% disc={r['disconnects_fast']} churn={r['churn_completed']:3d} "
-        f"co_p50/p99/p99.9={d[0]:5.2f}/{d[2]:5.2f}/{p999:5.2f}ms sub_p99={ds[2]:5.2f}ms "
-        f"lag_p99={lag[2]:4.2f}ms gen_u={gen_u:.2f} {status}"
+        f"late={r.get('submitted_late_fast', 0):5d} wdrop={r.get('dropped_by_window_fast', 0):5d} eff_w={eff_w} "
+        f"shortfall={shortfall:5.2f}% sub_loss={sub_loss:5.2f}% dup={r.get('duplicates_fast', 0)} "
+        f"disc={r['disconnects_fast']} churn={r['churn_completed']:3d} "
+        f"co_p50/p99/p99.9={_fmt_ms(d[0])}/{_fmt_ms(d[2])}/{_fmt_ms(p999)}ms "
+        f"sub_p99={_fmt_ms(ds[2])}ms lag_p99={_fmt_ms(lag[2])}ms gen_u={gen_u:.2f} {status}"
     )
 
 
@@ -204,8 +270,12 @@ def main() -> None:
     ap.add_argument("--only", choices=["all", "volatile", "log", "mosquitto"], default="all")
     ap.add_argument("--delivery-shards", type=int, default=0)
     ap.add_argument("--io-threads", type=int, default=2)
-    ap.add_argument("--window", type=int, default=256)
-    ap.add_argument("--warmup-ms", type=int, default=500)
+    ap.add_argument("--compat-0050", action="store_true", help="Reproduce report 0050 defaults (window 8, large 4, Mosquitto inflight 64, no CONNECT RM, no warm-up)")
+    ap.add_argument("--window", type=int, default=None)
+    ap.add_argument("--large-window", type=int, default=None)
+    ap.add_argument("--mosquitto-max-inflight", type=int, default=None)
+    ap.add_argument("--warmup-ms", type=int, default=None)
+    ap.add_argument("--no-connect-rm", action="store_true")
     ap.add_argument("--idle-conns", type=int, default=0)
     ap.add_argument("--keepalive", type=int, default=30)
     ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid")
@@ -238,15 +308,19 @@ def main() -> None:
             r = run_case(
                 driver, label, kind, binary, extra, case_name, case_args,
                 args.work_dir, args.broker_cpus, args.gen_cpus,
+                compat_0050=args.compat_0050,
                 send_window=args.window,
+                large_window=args.large_window,
+                mosquitto_max_inflight=args.mosquitto_max_inflight,
                 warmup_ms=args.warmup_ms,
+                send_connect_rm=(False if args.no_connect_rm else None),
                 idle_conns=args.idle_conns,
                 keepalive_s=args.keepalive,
             )
             if kind == "mosquitto":
                 r["reference"] = reference
             rows.append(r)
-            if not r.get("valid", True):
+            if r.get("valid") is not True:
                 any_invalid = True
             print(format_matrix_line(label, r), flush=True)
     if args.out:

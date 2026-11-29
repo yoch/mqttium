@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Reproducible ARM64 benchmark runner: mqttiumd vs Mosquitto reference."""
+"""Reproducible ARM64 benchmark runner: mqttiumd vs Mosquitto reference (schema v2)."""
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -19,6 +20,23 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 
 
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+_LIBC = None
+
+
+def _get_libc():
+    global _LIBC
+    if _LIBC is None:
+        try:
+            _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+        except OSError:
+            _LIBC = False
+    return _LIBC or None
+
+
 def mosquitto_identity(binary: Path | str) -> dict:
     path = Path(binary).resolve()
     help_text = subprocess.run([str(path), "-h"], capture_output=True, text=True, check=True).stdout
@@ -29,10 +47,44 @@ def mosquitto_identity(binary: Path | str) -> dict:
         return {"version": version.group(1), "sha256": hashlib.file_digest(source, "sha256").hexdigest()}
 
 
-def process_cpu_seconds(pid: int) -> float:
-    """User and system CPU seconds of a live process (all threads), from /proc."""
+def process_cpu_with_source(pid: int) -> tuple[float, str]:
+    """Nanosecond user+system CPU seconds of a live process across all threads.
+
+    Prefers POSIX clock_getcpuclockid(pid) (nanosecond resolution, includes live
+    and exited threads via thread_group_cputime in 1 syscall), falls back to
+    summing /proc/<pid>/task/*/schedstat (nanoseconds), then /proc/<pid>/stat
+    (CLK_TCK ticks).
+    """
+    libc = _get_libc()
+    if libc is not None:
+        cid = ctypes.c_int(0)
+        if libc.clock_getcpuclockid(ctypes.c_int(pid), ctypes.byref(cid)) == 0:
+            ts = _Timespec()
+            if libc.clock_gettime(cid, ctypes.byref(ts)) == 0:
+                return (ts.tv_sec + ts.tv_nsec * 1e-9, "clock_getcpuclockid")
+
+    task_dir = Path(f"/proc/{pid}/task")
+    try:
+        total_ns = 0
+        count = 0
+        for p in task_dir.glob("*/schedstat"):
+            try:
+                total_ns += int(p.read_text().split()[0])
+                count += 1
+            except (OSError, ValueError, IndexError):
+                continue
+        if count > 0:
+            return (total_ns * 1e-9, "proc_schedstat")
+    except OSError:
+        pass
+
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    return ((int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), "proc_stat")
+
+
+def process_cpu_seconds(pid: int) -> float:
+    """User and system CPU seconds of a live process (all threads)."""
+    return process_cpu_with_source(pid)[0]
 
 
 def children_cpu_seconds() -> float:
@@ -45,17 +97,15 @@ def run_driver_with_sync(
     dcmd: list[str],
     broker_pid: int,
     timeout_s: float = 45.0,
-) -> tuple[int, str, str, float, float, float, bool]:
+) -> tuple[int, str, str, float, float, float, bool, str]:
     """Run a C driver with --sync-fd so broker CPU brackets [MEAS_START, MEAS_END] before drain.
 
     Returns (rc, stdout, stderr, broker_cpu_window_s, broker_cpu_with_drain_s,
-    gen_proc_cpu_s, synced). Excludes connect/TLS handshakes, warm-up traffic,
-    post-window drain, and disconnect teardown from broker_cpu_window_s, while
-    also recording broker_cpu_with_drain_s through DRAIN_END for reconciliation.
+    gen_proc_cpu_s, synced, clock_source).
     """
     r_fd, w_fd = os.pipe()
     os.set_inheritable(w_fd, True)
-    broker_fallback_before = process_cpu_seconds(broker_pid)
+    broker_fallback_before, clock_source = process_cpu_with_source(broker_pid)
     gen_before = children_cpu_seconds()
     broker_meas_before: float | None = None
     broker_meas_after: float | None = None
@@ -92,11 +142,11 @@ def run_driver_with_sync(
                 raw_line, buf = buf.split(b"\n", 1)
                 tag = raw_line.decode("ascii", errors="ignore").strip()
                 if tag == "MEAS_START":
-                    broker_meas_before = process_cpu_seconds(broker_pid)
+                    broker_meas_before, clock_source = process_cpu_with_source(broker_pid)
                 elif tag == "MEAS_END":
-                    broker_meas_after = process_cpu_seconds(broker_pid)
+                    broker_meas_after, _ = process_cpu_with_source(broker_pid)
                 elif tag == "DRAIN_END":
-                    broker_drain_after = process_cpu_seconds(broker_pid)
+                    broker_drain_after, _ = process_cpu_with_source(broker_pid)
     finally:
         os.close(r_fd)
 
@@ -104,12 +154,12 @@ def run_driver_with_sync(
     stdout, stderr = proc_gen.communicate(timeout=rem)
     gen_proc_cpu = children_cpu_seconds() - gen_before
     synced = broker_meas_before is not None and broker_meas_after is not None
-    broker_end_fallback = process_cpu_seconds(broker_pid)
+    broker_end_fallback, _ = process_cpu_with_source(broker_pid)
     start_cpu = broker_meas_before if broker_meas_before is not None else broker_fallback_before
     win_end_cpu = broker_meas_after if broker_meas_after is not None else broker_end_fallback
     drain_end_cpu = broker_drain_after if broker_drain_after is not None else broker_end_fallback
-    broker_cpu_window = win_end_cpu - start_cpu
-    broker_cpu_with_drain = drain_end_cpu - start_cpu
+    broker_cpu_window = max(0.0, win_end_cpu - start_cpu)
+    broker_cpu_with_drain = max(0.0, drain_end_cpu - start_cpu)
     return (
         proc_gen.returncode,
         stdout,
@@ -118,6 +168,7 @@ def run_driver_with_sync(
         broker_cpu_with_drain,
         gen_proc_cpu,
         synced,
+        clock_source,
     )
 
 
@@ -189,6 +240,32 @@ def backing_info(path: Path) -> dict:
     }
 
 
+def resolve_pairs_profile_params(
+    *,
+    compat_0050: bool = False,
+    send_window: int | None = None,
+    mosquitto_max_inflight: int | None = None,
+    warmup_ms: int | None = None,
+) -> dict:
+    """Resolve explicit pairs parameters for either v2 or --compat-0050."""
+    if compat_0050:
+        eff_win = 64 if send_window is None else send_window
+        eff_mosq = 64 if mosquitto_max_inflight is None else mosquitto_max_inflight
+        eff_wu = 0 if warmup_ms is None else warmup_ms
+        mode = "compat-0050"
+    else:
+        eff_win = 256 if send_window is None else send_window
+        eff_mosq = eff_win if mosquitto_max_inflight is None else mosquitto_max_inflight
+        eff_wu = 500 if warmup_ms is None else warmup_ms
+        mode = "v2"
+    return {
+        "profile_mode": mode,
+        "send_window": eff_win,
+        "mosquitto_max_inflight": eff_mosq,
+        "warmup_ms": eff_wu,
+    }
+
+
 def run_one(
     driver: Path,
     kind: str,
@@ -205,11 +282,23 @@ def run_one(
     gen_cpus: str,
     work_dir: str = "/var/tmp",
     *,
-    send_window: int = 256,
-    warmup_ms: int = 500,
+    compat_0050: bool = False,
+    send_window: int | None = None,
+    mosquitto_max_inflight: int | None = None,
+    warmup_ms: int | None = None,
     idle_conns: int = 0,
     keepalive_s: int = 30,
 ) -> dict:
+    resolved = resolve_pairs_profile_params(
+        compat_0050=compat_0050,
+        send_window=send_window,
+        mosquitto_max_inflight=mosquitto_max_inflight,
+        warmup_ms=warmup_ms,
+    )
+    eff_win = resolved["send_window"]
+    eff_mosq = resolved["mosquitto_max_inflight"]
+    eff_wu = resolved["warmup_ms"]
+
     port = free_port()
     total_conns = 2 * pairs + idle_conns
     with tempfile.TemporaryDirectory(dir=work_dir, prefix=f"bench-{kind}-") as td:
@@ -224,7 +313,7 @@ def run_one(
             lines = [
                 f"listener {port} 127.0.0.1",
                 "max_connections -1",
-                f"max_inflight_messages {send_window}",
+                f"max_inflight_messages {eff_mosq}",
                 "max_queued_messages 0",
             ]
             if tls:
@@ -245,8 +334,6 @@ def run_one(
             else:
                 lines += ["allow_anonymous true"]
             if os.geteuid() == 0:
-                # Run as root, Mosquitto would drop to `nobody` and could not
-                # read the ACL and keys of this private directory.
                 lines += ["user root"]
             lines += ["persistence false", "log_type error", ""]
             config_text = "\n".join(lines)
@@ -309,35 +396,47 @@ def run_one(
                     str(duration_ms),
                     str(payload_bytes),
                     "--window",
-                    str(send_window),
+                    str(eff_win),
                     "--warmup-ms",
-                    str(warmup_ms),
+                    str(eff_wu),
                 ]
                 if idle_conns > 0:
                     dcmd += ["--idle-conns", str(idle_conns), "--keepalive", str(keepalive_s)]
                 if gen_cpus:
                     dcmd = ["taskset", "-c", gen_cpus, *dcmd]
-                timeout_s = max(45.0, (warmup_ms + duration_ms) / 1000.0 + 35.0)
+                timeout_s = max(45.0, (eff_wu + duration_ms) / 1000.0 + 35.0)
                 (
                     rc,
                     stdout,
                     stderr,
-                    broker_cpu,
-                    broker_cpu_with_drain,
+                    broker_cpu_win,
+                    broker_cpu_drain,
                     gen_proc_cpu,
                     synced,
+                    clock_source,
                 ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s)
                 if rc != 0:
                     raise RuntimeError(f"driver failed ({rc}): {stderr}\n{log.read_text()}")
                 row = json.loads(stdout.strip())
                 row["broker"] = kind
-                # Steady-state broker CPU strictly between MEAS_START and MEAS_END (before drain),
-                # matching window_deliveries; broker_cpu_with_drain_s spans through DRAIN_END.
-                row["broker_cpu_s"] = broker_cpu
-                row["broker_cpu_with_drain_s"] = broker_cpu_with_drain
+                # Distinct schema-v2 CPU keys (do not alias legacy lifetime broker_cpu_s / generator_cpu_s)
+                row["broker_cpu_window_s"] = broker_cpu_win
+                row["broker_cpu_with_drain_s"] = broker_cpu_drain
                 row["broker_cpu_synced"] = synced
+                row["broker_cpu_clock_source"] = clock_source
                 row["generator_cpu_process_s"] = gen_proc_cpu
-                row["generator_cpu_s"] = row.get("generator_cpu_window_s", gen_proc_cpu)
+                row["run_params"] = {
+                    **resolved,
+                    "pairs": pairs,
+                    "qos": qos,
+                    "rate": rate,
+                    "duration_ms": duration_ms,
+                    "payload_bytes": payload_bytes,
+                    "idle_conns": idle_conns,
+                    "keepalive_s": keepalive_s,
+                    "broker_cpus": broker_cpus,
+                    "gen_cpus": gen_cpus,
+                }
                 row["work_dir_backing"] = backing_info(d)
                 row["db_present"] = db_path.exists()
                 row["db_bytes"] = db_path.stat().st_size if db_path.exists() else 0
@@ -359,24 +458,40 @@ def run_one(
                         proc.wait()
 
 
+def _fmt_ms(val: float | None) -> str:
+    return "inf" if val is None else f"{val:.2f}"
+
+
 def format_run_line(kind: str, tls: bool, pairs: int, qos: int, rate: int, r: dict) -> str:
-    loss = 100.0 * (1.0 - r["delivered_after_drain"] / max(1, r["submitted"]))
+    shortfall = r.get("shortfall_pct")
+    if shortfall is None:
+        shortfall = 100.0 * (1.0 - r["delivered_after_drain"] / max(1, r["scheduled"]))
+    sub_loss = r.get("submit_loss_pct")
+    if sub_loss is None:
+        sub_loss = 100.0 * (1.0 - r["delivered_after_drain"] / max(1, r["submitted"]))
     lat = r["deliv_ms"]
     p999 = lat[3] if len(lat) > 3 else lat[2]
     sub_lat = r.get("deliv_submit_ms", lat)
     lag = r.get("schedule_lag_ms", [0.0, 0.0, 0.0, 0.0])
     gen_u = r.get("generator_cpu_util", 0.0)
-    valid = r.get("valid", True)
-    reasons = ",".join(r.get("invalid_reasons", []))
-    status = "ok" if valid else f"INVALID({reasons})"
+    eff_w = f"{r.get('effective_window_min', r.get('window', '?'))}"
+    if r.get("effective_window_max") != r.get("effective_window_min"):
+        eff_w = f"{r.get('effective_window_min')}..{r.get('effective_window_max')}"
+    if "valid" not in r:
+        status = "UNVERSIONED"
+    elif r["valid"]:
+        status = "ok"
+    else:
+        status = f"INVALID({','.join(r.get('invalid_reasons', []))})"
     return (
         f"{kind:16s} tls={int(tls)} p={pairs:3d} q={qos} offer={rate:7d}/s -> "
         f"deliv={r['delivered_mps']:8.0f}/s wire={r['wire_mps']:8.0f}/s "
         f"sub={r['submitted']:6d}/{r['scheduled']:6d} late={r.get('submitted_late', 0):5d} "
-        f"wdrop={r.get('dropped_by_window', 0):5d} ack={r['acked_ok']:6d} ref={r['acked_refused']:5d} "
-        f"deliv_n={r['delivered_after_drain']:6d} loss={loss:5.1f}% disc={r['disconnects']} "
-        f"inv={r['invalid']} co_ms(p50/p99/p99.9)={lat[0]:.2f}/{lat[2]:.2f}/{p999:.2f} "
-        f"sub_p99={sub_lat[2]:.2f} lag_p99={lag[2]:.2f} gen_u={gen_u:.2f} {status}"
+        f"wdrop={r.get('dropped_by_window', 0):5d} eff_w={eff_w} "
+        f"shortfall={shortfall:5.2f}% sub_loss={sub_loss:5.2f}% "
+        f"dup={r.get('duplicates', 0)} disc={r['disconnects']} inv={r['invalid']} "
+        f"co_ms(p50/p99/p99.9)={_fmt_ms(lat[0])}/{_fmt_ms(lat[2])}/{_fmt_ms(p999)} "
+        f"sub_p99={_fmt_ms(sub_lat[2])} lag_p99={_fmt_ms(lag[2])} gen_u={gen_u:.2f} {status}"
     )
 
 
@@ -388,8 +503,10 @@ def main() -> None:
     ap.add_argument("--broker-cpus", default="0,1,2")
     ap.add_argument("--gen-cpus", default="3")
     ap.add_argument("--duration-ms", type=int, default=2000)
-    ap.add_argument("--warmup-ms", type=int, default=500)
-    ap.add_argument("--window", type=int, default=256)
+    ap.add_argument("--compat-0050", action="store_true", help="Reproduce report 0050 defaults (window 64, Mosquitto inflight 64, no warm-up)")
+    ap.add_argument("--warmup-ms", type=int, default=None)
+    ap.add_argument("--window", type=int, default=None)
+    ap.add_argument("--mosquitto-max-inflight", type=int, default=None)
     ap.add_argument("--idle-conns", type=int, default=0)
     ap.add_argument("--keepalive", type=int, default=30)
     ap.add_argument("--payload", type=int, default=256)
@@ -434,7 +551,9 @@ def main() -> None:
                     args.broker_cpus,
                     args.gen_cpus,
                     work_dir=args.work_dir,
+                    compat_0050=args.compat_0050,
                     send_window=args.window,
+                    mosquitto_max_inflight=args.mosquitto_max_inflight,
                     warmup_ms=args.warmup_ms,
                     idle_conns=args.idle_conns,
                     keepalive_s=args.keepalive,
@@ -442,7 +561,7 @@ def main() -> None:
                 if kind == "mosquitto":
                     r["reference"] = reference
                 results.append(r)
-                if not r.get("valid", True):
+                if r.get("valid") is not True:
                     any_invalid = True
                 print(format_run_line(kind, args.tls, pairs, qos, rate, r), flush=True)
         print(json.dumps(results))
