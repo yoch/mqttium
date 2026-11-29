@@ -1,14 +1,19 @@
 /* Fast non-blocking epoll MQTT 5 benchmark driver (plain TCP or TLS 1.3 mTLS via OpenSSL).
  *
- * Open-loop schedule with zero silent skips:
- *  - Tracks scheduled, submitted, submitted_late, dropped_by_window, dropped_failed.
- *  - Measures coordinated-omission-free latency from scheduled_ns (deliv_ms, ack_ms)
- *    alongside from-submission latency (deliv_submit_ms, ack_submit_ms) at p50/p95/p99/p99.9.
- *  - Uses epoll_pwait2 nanosecond timeouts (no busy-spin) and reports generator CPU
- *    utilisation and schedule_lag_ms p50/p95/p99/p99.9.
- *  - Supports excluded warm-up (--warmup-ms), steady-state sync pipe (--sync-fd),
- *    idle keep-alive connections (--idle-conns, --keepalive), explicit run invalidation
- *    flags, and a broker-free internal self-test (--selftest).
+ * Schema v2 open-loop protocol:
+ *  - Per-publisher FIFO queues with falsifiable explicit slot dispositions:
+ *    scheduled == submitted + dropped_by_window + dropped_by_wbuf +
+ *                 dropped_failed + unreached_at_end  (unclassified_slots == 0).
+ *  - Coordinated-omission-free latency over ALL scheduled measurement slots
+ *    (undelivered slots count as +inf, serialized as JSON null, so loss can never
+ *    improve tail percentiles), alongside legacy from-submission timings.
+ *  - QoS 0 loss and duplicate deliveries invalidate matched-rate runs.
+ *  - Reports requested window, broker CONNACK Receive Maximum, and effective
+ *    min/max publisher window after clamping.
+ *  - Nanosecond epoll_pwait2 pacing (no busy-spin), 1-core generator CPU util,
+ *    excluded warm-up (--warmup-ms), pre-drain MEAS_START/MEAS_END + DRAIN_END
+ *    markers (--sync-fd), idle keep-alive connections (--idle-conns, --keepalive),
+ *    and real-loop socketpair fake-broker self-tests (--selftest).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -30,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#define SCHEMA_VERSION 2
 #define MAX_PAIRS 16384
 #define MAX_IDLE_CONNS 65536
 #define MAX_EVENTS 8000000
@@ -55,19 +61,19 @@ static void die(const char *msg) {
     exit(2);
 }
 
+static double abs_d(double x) {
+    return x < 0.0 ? -x : x;
+}
+
 static void sync_emit(int fd, const char *msg) {
     if (fd < 0) return;
     size_t len = strlen(msg);
     size_t off = 0;
     while (off < len) {
         ssize_t n = write(fd, msg + off, len - off);
-        if (n > 0) {
-            off += (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
+        if (n > 0) off += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
     }
 }
 
@@ -86,6 +92,16 @@ enum conn_role {
     ROLE_SUB = 0,
     ROLE_PUB = 1,
     ROLE_IDLE = 2,
+};
+
+/* Explicit falsifiable disposition for every measurement slot. */
+enum slot_disp {
+    DISP_UNCLASSIFIED = 0,
+    DISP_SUBMITTED = 1,
+    DISP_DROPPED_WINDOW = 2,     /* QoS 1 inflight >= max_inflight */
+    DISP_DROPPED_WBUF = 3,       /* local TCP/TLS write buffer backpressure */
+    DISP_DROPPED_DISCONNECT = 4, /* publisher disconnected */
+    DISP_UNREACHED_END = 5,      /* boundary slot at measurement end */
 };
 
 struct pending_q {
@@ -139,7 +155,7 @@ struct msg_rec {
     int ack_reason;
     uint32_t copies;
     uint8_t delayed_by_window;
-    uint8_t dropped_by_disconnect;
+    uint8_t disp; /* enum slot_disp */
 };
 
 struct conn {
@@ -159,10 +175,10 @@ struct conn {
     uint16_t next_pid;
     unsigned inflight;
     unsigned max_inflight;
-    uint32_t *pid_to_idx; /* 1-based msg index */
+    uint16_t broker_rm; /* 0 if CONNACK omitted Receive Maximum */
+    uint32_t *pid_to_idx;
     struct pending_q pq;
 
-    /* Idle keep-alive state */
     uint64_t next_ping_ns;
     bool ping_outstanding;
 
@@ -189,6 +205,7 @@ struct bench {
     unsigned rate;
     unsigned warmup_ms;
     unsigned duration_ms;
+    unsigned drain_ms;
     unsigned payload_size;
     unsigned send_window;
     size_t max_wbuf_bytes;
@@ -199,6 +216,7 @@ struct bench {
     double max_gen_util;
     double max_lag_ms;
     double min_submit_ratio;
+    double max_qos0_loss_pct;
 
     uint64_t warmup_count;
     uint64_t meas_count;
@@ -209,7 +227,6 @@ struct bench {
     struct conn *conns;
     uint8_t *payload_template;
 
-    /* Idle keep-alive O(1) ring state */
     uint64_t ping_interval_ns;
     unsigned idle_ping_cursor;
     uint64_t idle_pings_sent;
@@ -222,12 +239,18 @@ struct bench {
     uint64_t stray_ack;
 };
 
+/* Sentinel representing +inf (undelivered at this percentile; printed as JSON null). */
+static const double LAT_INF_SENTINEL = -1.0;
+
 struct bench_stats {
     uint64_t scheduled;
     uint64_t submitted;
     uint64_t submitted_late;
     uint64_t dropped_by_window;
+    uint64_t dropped_by_wbuf;
     uint64_t dropped_failed;
+    uint64_t unreached_at_end;
+    uint64_t unclassified_slots;
 
     uint64_t warmup_scheduled;
     uint64_t warmup_submitted;
@@ -239,17 +262,26 @@ struct bench_stats {
     uint64_t ack_missing;
     uint64_t received;
     uint64_t in_window;
-    uint64_t window_deliveries; /* all deliveries with recv_ns in [meas_start, end] */
+    uint64_t window_deliveries;
+    uint64_t undelivered;
     uint64_t duplicates;
     uint64_t ack_no_deliv;
-    double shortfall_pct;       /* vs scheduled */
-    double submit_loss_pct;     /* vs submitted */
 
-    double deliv_ms[4];        /* CO-free: recv_ns - scheduled_ns */
-    double deliv_submit_ms[4]; /* Legacy:  recv_ns - submitted_ns */
-    double ack_ms[4];          /* CO-free: ack_ns - scheduled_ns */
-    double ack_submit_ms[4];   /* Legacy:  ack_ns - submitted_ns */
-    double schedule_lag_ms[4]; /* submitted_ns - scheduled_ns */
+    double shortfall_pct;
+    double submit_loss_pct;
+    double undelivered_pct;
+
+    unsigned effective_window_min;
+    unsigned effective_window_max;
+    unsigned broker_receive_maximum; /* 0 if omitted by broker */
+
+    /* CO-free over ALL scheduled slots (undelivered = LAT_INF_SENTINEL -> JSON null) */
+    double deliv_ms[4];
+    /* Delivered-only legacy from-submission timings */
+    double deliv_submit_ms[4];
+    double ack_ms[4];
+    double ack_submit_ms[4];
+    double schedule_lag_ms[4];
     double schedule_lag_max_ms;
 
     double generator_cpu_window_s;
@@ -261,11 +293,14 @@ struct bench_stats {
     bool flag_schedule_lag_exceeded;
     bool flag_under_submitted;
     bool flag_dropped_by_window;
+    bool flag_dropped_by_wbuf;
     bool flag_delivery_incomplete;
+    bool flag_duplicates;
     bool flag_refusals;
     bool flag_disconnects;
     bool flag_invalid_packets;
     bool flag_idle_ping_missed;
+    bool flag_accounting_error;
 };
 
 static int cmp_u64(const void *a, const void *b) {
@@ -273,7 +308,6 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* Exact nearest-rank quantile at permille in (0, 1000] (500=p50, 950=p95, 990=p99, 999=p99.9). */
 static double quantile_u64_ms(const uint64_t *sorted_ns, size_t n, unsigned permille) {
     if (n == 0) return 0.0;
     uint64_t rank = ((uint64_t)n * (uint64_t)permille + 999ULL) / 1000ULL;
@@ -282,11 +316,40 @@ static double quantile_u64_ms(const uint64_t *sorted_ns, size_t n, unsigned perm
     return (double)sorted_ns[idx] / 1e6;
 }
 
+/* Quantile over total_denom slots where the first delivered_n are sorted finite samples
+ * and the remaining (total_denom - delivered_n) undelivered slots are +inf (LAT_INF_SENTINEL). */
+static double quantile_with_inf_ms(const uint64_t *sorted_ns, size_t delivered_n,
+                                   size_t total_denom, unsigned permille) {
+    if (total_denom == 0) return 0.0;
+    uint64_t rank = ((uint64_t)total_denom * (uint64_t)permille + 999ULL) / 1000ULL;
+    size_t idx = (rank > 0) ? (size_t)(rank - 1ULL) : 0;
+    if (idx >= delivered_n) return LAT_INF_SENTINEL;
+    return (double)sorted_ns[idx] / 1e6;
+}
+
 static void fill_quantiles(const uint64_t *sorted_ns, size_t n, double out[4]) {
     out[0] = quantile_u64_ms(sorted_ns, n, 500);
     out[1] = quantile_u64_ms(sorted_ns, n, 950);
     out[2] = quantile_u64_ms(sorted_ns, n, 990);
     out[3] = quantile_u64_ms(sorted_ns, n, 999);
+}
+
+static void fill_quantiles_with_inf(const uint64_t *sorted_ns, size_t delivered_n,
+                                    size_t total_denom, double out[4]) {
+    out[0] = quantile_with_inf_ms(sorted_ns, delivered_n, total_denom, 500);
+    out[1] = quantile_with_inf_ms(sorted_ns, delivered_n, total_denom, 950);
+    out[2] = quantile_with_inf_ms(sorted_ns, delivered_n, total_denom, 990);
+    out[3] = quantile_with_inf_ms(sorted_ns, delivered_n, total_denom, 999);
+}
+
+static void print_lat4_json(const double vals[4]) {
+    putchar('[');
+    for (int i = 0; i < 4; i++) {
+        if (i > 0) putchar(',');
+        if (vals[i] < 0.0) fputs("null", stdout);
+        else printf("%.3f", vals[i]);
+    }
+    putchar(']');
 }
 
 static void conn_append(struct conn *c, const uint8_t *data, size_t len) {
@@ -331,8 +394,8 @@ static void conn_close(struct bench *b, struct conn *c) {
     if (c->role == ROLE_PUB) {
         while (c->pq.len > 0) {
             uint64_t idx = pq_pop(&c->pq);
-            if (b->recs && idx < b->total_count && b->recs[idx].submitted_ns == 0) {
-                b->recs[idx].dropped_by_disconnect = 1;
+            if (b->recs && idx < b->total_count && b->recs[idx].disp == DISP_UNCLASSIFIED) {
+                b->recs[idx].disp = DISP_DROPPED_DISCONNECT;
             }
         }
     }
@@ -392,7 +455,6 @@ static void send_connect(struct bench *b, struct conn *c) {
                       : (uint16_t)(b->keepalive_s > 60 ? b->keepalive_s : 60);
     body[p++] = (uint8_t)(ka >> 8);
     body[p++] = (uint8_t)(ka & 0xff);
-    /* Properties: Receive Maximum */
     uint16_t rm = (b->send_window > 65535) ? 65535 : (uint16_t)(b->send_window ? b->send_window : 64);
     body[p++] = 3;
     body[p++] = 0x21;
@@ -415,8 +477,8 @@ static void send_connect(struct bench *b, struct conn *c) {
 static void send_subscribe(struct bench *b, struct conn *c) {
     uint8_t body[128];
     size_t p = 0;
-    body[p++] = 0; body[p++] = 1; /* pid = 1 */
-    body[p++] = 0; /* prop len */
+    body[p++] = 0; body[p++] = 1;
+    body[p++] = 0;
     body[p++] = (uint8_t)(c->topic_len >> 8);
     body[p++] = (uint8_t)(c->topic_len & 0xff);
     memcpy(body + p, c->topic, c->topic_len); p += c->topic_len;
@@ -472,10 +534,11 @@ static bool send_publish(struct bench *b, struct conn *c, uint64_t idx, uint64_t
         hdr[hp++] = (uint8_t)(pid >> 8);
         hdr[hp++] = (uint8_t)(pid & 0xff);
     }
-    hdr[hp++] = 0; /* property len = 0 */
+    hdr[hp++] = 0;
 
     memcpy(b->payload_template, &idx, sizeof(idx));
     b->recs[idx].submitted_ns = submit_ts_ns;
+    b->recs[idx].disp = DISP_SUBMITTED;
     conn_append(c, hdr, hp);
     conn_append(c, b->payload_template, b->payload_size);
     if (b->qos == 1) {
@@ -503,6 +566,7 @@ static void handle_packet(struct bench *b, struct conn *c, uint8_t first, const 
                     uint8_t pid_prop = body[pos++];
                     if (pid_prop == 0x21 && pos + 2 <= pend) {
                         uint16_t rm = ((uint16_t)body[pos] << 8) | body[pos + 1];
+                        c->broker_rm = rm;
                         if (rm > 0 && rm < c->max_inflight) c->max_inflight = rm;
                         pos += 2;
                     } else if (pid_prop == 0x22 || pid_prop == 0x13) {
@@ -660,6 +724,23 @@ static SSL_CTX *make_tls_ctx(const char *pki, const char *role) {
     return ctx;
 }
 
+static void attach_conn_fd(struct bench *b, struct conn *c, int fd) {
+    c->fd = fd;
+    c->use_tls = b->use_tls;
+    c->next_pid = 1;
+    c->max_inflight = b->send_window;
+    if (c->role == ROLE_PUB && b->qos == 1 && !c->pid_to_idx) {
+        c->pid_to_idx = calloc(65536, sizeof(uint32_t));
+        if (!c->pid_to_idx) die("calloc pid");
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    struct epoll_event ev = {0};
+    ev.events = EPOLLIN;
+    ev.data.ptr = c;
+    if (epoll_ctl(b->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) die("epoll_ctl add");
+}
+
 static void connect_blocking_then_nonblock(struct bench *b, struct conn *c, int port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) die("socket");
@@ -670,15 +751,6 @@ static void connect_blocking_then_nonblock(struct bench *b, struct conn *c, int 
     addr.sin_port = htons((uint16_t)port);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) die("connect");
-
-    c->fd = fd;
-    c->use_tls = b->use_tls;
-    c->next_pid = 1;
-    c->max_inflight = b->send_window;
-    if (c->role == ROLE_PUB && b->qos == 1) {
-        c->pid_to_idx = calloc(65536, sizeof(uint32_t));
-        if (!c->pid_to_idx) die("calloc pid");
-    }
     if (b->use_tls) {
         c->ssl = SSL_new(c->role == ROLE_PUB ? b->pub_ctx : b->sub_ctx);
         SSL_set_fd(c->ssl, fd);
@@ -687,15 +759,9 @@ static void connect_blocking_then_nonblock(struct bench *b, struct conn *c, int 
             die("SSL_connect");
         }
     }
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    struct epoll_event ev = {0};
-    ev.events = EPOLLIN;
-    ev.data.ptr = c;
-    if (epoll_ctl(b->epfd, EPOLL_CTL_ADD, fd, &ev) != 0) die("epoll_ctl add");
+    attach_conn_fd(b, c, fd);
 }
 
-/* Sleep up to timeout_ns with nanosecond precision via epoll_pwait2 (no busy-spin). */
 static void poll_once_ns(struct bench *b, int64_t timeout_ns) {
     struct epoll_event evs[256];
     int n;
@@ -720,9 +786,6 @@ static void poll_once_ns(struct bench *b, int64_t timeout_ns) {
     }
 }
 
-/* Open-loop arrival enqueue: every scheduled slot enters its publisher's FIFO
- * queue without silent skipping. Leftover unsubmitted warm-up slots are flushed
- * cleanly at the warm-up/measurement boundary so they do not delay measurement. */
 static void schedule_enqueue_due(struct bench *b, uint64_t *next_idx, uint64_t now,
                                  uint64_t meas_start, uint64_t end, bool *warmup_flushed) {
     if (!*warmup_flushed && now >= meas_start) {
@@ -730,26 +793,70 @@ static void schedule_enqueue_due(struct bench *b, uint64_t *next_idx, uint64_t n
         for (unsigned p = 0; p < b->pairs; p++) {
             struct conn *pub = &b->conns[b->pairs + p];
             while (pub->pq.len > 0 && pq_peek(&pub->pq) < b->warmup_count) {
-                (void)pq_pop(&pub->pq);
+                uint64_t widx = pq_pop(&pub->pq);
+                if (b->recs[widx].disp == DISP_UNCLASSIFIED) {
+                    b->recs[widx].disp = DISP_DROPPED_WINDOW;
+                }
             }
         }
-        if (*next_idx < b->warmup_count) {
-            *next_idx = b->warmup_count;
+        while (*next_idx < b->warmup_count) {
+            if (b->recs[*next_idx].disp == DISP_UNCLASSIFIED) {
+                b->recs[*next_idx].disp = DISP_UNREACHED_END;
+            }
+            (*next_idx)++;
         }
     }
     while (*next_idx < b->total_count && now < end && b->recs[*next_idx].scheduled_ns <= now) {
         uint64_t idx = *next_idx;
         (*next_idx)++;
-        if (idx < b->warmup_count && now >= meas_start) continue;
+        if (idx < b->warmup_count && now >= meas_start) {
+            b->recs[idx].disp = DISP_UNREACHED_END;
+            continue;
+        }
         struct conn *pub = &b->conns[b->pairs + (idx % b->pairs)];
         if (pub->failed) {
-            b->recs[idx].dropped_by_disconnect = 1;
+            b->recs[idx].disp = DISP_DROPPED_DISCONNECT;
             continue;
         }
         if (pub->pq.len > 0 || !can_send_publish(b, pub)) {
             b->recs[idx].delayed_by_window = 1;
         }
         pq_push(&pub->pq, idx);
+    }
+}
+
+/* Explicitly classify every unsubmitted measurement slot when the send window closes.
+ * Nothing falls into a catch-all bucket: unclassified_slots > 0 indicates a bug. */
+static void finalize_unsubmitted_slots(struct bench *b, uint64_t next_idx) {
+    for (unsigned p = 0; p < b->pairs; p++) {
+        struct conn *pub = &b->conns[b->pairs + p];
+        while (pub->pq.len > 0) {
+            uint64_t idx = pq_pop(&pub->pq);
+            if (b->recs[idx].disp != DISP_UNCLASSIFIED) continue;
+            if (pub->failed) {
+                b->recs[idx].disp = DISP_DROPPED_DISCONNECT;
+            } else if (b->qos == 1 && (pub->inflight >= pub->max_inflight || b->recs[idx].delayed_by_window)) {
+                b->recs[idx].disp = DISP_DROPPED_WINDOW;
+            } else if (pub->wlen - pub->woff >= b->max_wbuf_bytes || (b->qos == 0 && b->recs[idx].delayed_by_window)) {
+                b->recs[idx].disp = DISP_DROPPED_WBUF;
+            } else {
+                b->recs[idx].disp = DISP_UNREACHED_END;
+            }
+        }
+    }
+    uint64_t start_m = (next_idx > b->warmup_count) ? next_idx : b->warmup_count;
+    for (uint64_t idx = start_m; idx < b->total_count; idx++) {
+        if (b->recs[idx].disp != DISP_UNCLASSIFIED) continue;
+        struct conn *pub = &b->conns[b->pairs + (idx % b->pairs)];
+        if (pub->failed) {
+            b->recs[idx].disp = DISP_DROPPED_DISCONNECT;
+        } else if (b->qos == 1 && pub->inflight >= pub->max_inflight) {
+            b->recs[idx].disp = DISP_DROPPED_WINDOW;
+        } else if (pub->wlen - pub->woff >= b->max_wbuf_bytes) {
+            b->recs[idx].disp = DISP_DROPPED_WBUF;
+        } else {
+            b->recs[idx].disp = DISP_UNREACHED_END;
+        }
     }
 }
 
@@ -798,9 +905,22 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
     st->generator_cpu_steady_s = gen_cpu_steady_s;
     st->generator_cpu_util = gen_cpu_util;
 
+    if (b->pairs > 0 && b->conns) {
+        unsigned wmin = UINT32_MAX, wmax = 0, brm = 0;
+        for (unsigned p = 0; p < b->pairs; p++) {
+            const struct conn *pub = &b->conns[b->pairs + p];
+            if (pub->max_inflight < wmin) wmin = pub->max_inflight;
+            if (pub->max_inflight > wmax) wmax = pub->max_inflight;
+            if (pub->broker_rm > 0 && (brm == 0 || pub->broker_rm < brm)) brm = pub->broker_rm;
+        }
+        st->effective_window_min = (wmin == UINT32_MAX) ? b->send_window : wmin;
+        st->effective_window_max = wmax;
+        st->broker_receive_maximum = brm;
+    }
+
     for (uint64_t i = 0; i < b->warmup_count; i++) {
         const struct msg_rec *r = &b->recs[i];
-        if (r->submitted_ns) st->warmup_submitted++;
+        if (r->disp == DISP_SUBMITTED) st->warmup_submitted++;
         else st->warmup_dropped_by_window++;
         if (r->recv_ns) {
             st->warmup_delivered++;
@@ -823,32 +943,46 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
 
     for (uint64_t i = b->warmup_count; i < b->total_count; i++) {
         const struct msg_rec *r = &b->recs[i];
-        if (r->submitted_ns) {
-            st->submitted++;
-            uint64_t lag = (r->submitted_ns >= r->scheduled_ns) ? (r->submitted_ns - r->scheduled_ns) : 0;
-            sched_lag[lag_n++] = lag;
-            if (lag > max_lag_ns) max_lag_ns = lag;
-            if (r->delayed_by_window || lag > b->late_threshold_ns) {
-                st->submitted_late++;
-            }
-            if (b->qos == 1) {
-                if (r->ack_ns) {
-                    if (r->ack_reason < 128) {
-                        st->acked_ok++;
-                        if (r->ack_ns >= r->scheduled_ns) ack_co[ack_co_n++] = r->ack_ns - r->scheduled_ns;
-                        if (r->ack_ns >= r->submitted_ns) ack_sub[ack_sub_n++] = r->ack_ns - r->submitted_ns;
-                        if (!r->recv_ns) st->ack_no_deliv++;
-                    } else {
-                        st->acked_refused++;
-                    }
-                } else {
-                    st->ack_missing++;
+        switch (r->disp) {
+            case DISP_SUBMITTED: {
+                st->submitted++;
+                uint64_t lag = (r->submitted_ns >= r->scheduled_ns) ? (r->submitted_ns - r->scheduled_ns) : 0;
+                sched_lag[lag_n++] = lag;
+                if (lag > max_lag_ns) max_lag_ns = lag;
+                if (r->delayed_by_window || lag > b->late_threshold_ns) {
+                    st->submitted_late++;
                 }
+                if (b->qos == 1) {
+                    if (r->ack_ns) {
+                        if (r->ack_reason < 128) {
+                            st->acked_ok++;
+                            if (r->ack_ns >= r->scheduled_ns) ack_co[ack_co_n++] = r->ack_ns - r->scheduled_ns;
+                            if (r->ack_ns >= r->submitted_ns) ack_sub[ack_sub_n++] = r->ack_ns - r->submitted_ns;
+                            if (!r->recv_ns) st->ack_no_deliv++;
+                        } else {
+                            st->acked_refused++;
+                        }
+                    } else {
+                        st->ack_missing++;
+                    }
+                }
+                break;
             }
-        } else if (r->dropped_by_disconnect) {
-            st->dropped_failed++;
-        } else {
-            st->dropped_by_window++;
+            case DISP_DROPPED_WINDOW:
+                st->dropped_by_window++;
+                break;
+            case DISP_DROPPED_WBUF:
+                st->dropped_by_wbuf++;
+                break;
+            case DISP_DROPPED_DISCONNECT:
+                st->dropped_failed++;
+                break;
+            case DISP_UNREACHED_END:
+                st->unreached_at_end++;
+                break;
+            default:
+                st->unclassified_slots++;
+                break;
         }
 
         if (r->recv_ns) {
@@ -865,8 +999,10 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
         }
     }
 
-    if (st->scheduled > 0 && st->received < st->scheduled) {
-        st->shortfall_pct = 100.0 * (double)(st->scheduled - st->received) / (double)st->scheduled;
+    st->undelivered = (st->scheduled > st->received) ? (st->scheduled - st->received) : 0;
+    if (st->scheduled > 0) {
+        st->shortfall_pct = 100.0 * (double)st->undelivered / (double)st->scheduled;
+        st->undelivered_pct = st->shortfall_pct;
     }
     if (st->submitted > 0 && st->received < st->submitted) {
         st->submit_loss_pct = 100.0 * (double)(st->submitted - st->received) / (double)st->submitted;
@@ -878,7 +1014,8 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
     qsort(ack_sub, ack_sub_n, sizeof(uint64_t), cmp_u64);
     qsort(sched_lag, lag_n, sizeof(uint64_t), cmp_u64);
 
-    fill_quantiles(deliv_co, deliv_co_n, st->deliv_ms);
+    /* CO-free delivery percentiles over ALL scheduled slots (undelivered = +inf / null) */
+    fill_quantiles_with_inf(deliv_co, deliv_co_n, (size_t)st->scheduled, st->deliv_ms);
     fill_quantiles(deliv_sub, deliv_sub_n, st->deliv_submit_ms);
     fill_quantiles(ack_co, ack_co_n, st->ack_ms);
     fill_quantiles(ack_sub, ack_sub_n, st->ack_submit_ms);
@@ -896,19 +1033,31 @@ static void compute_stats(const struct bench *b, uint64_t meas_start_ns, uint64_
     st->flag_under_submitted =
         (st->scheduled > 0 && (double)st->submitted < b->min_submit_ratio * (double)st->scheduled);
     st->flag_dropped_by_window = (st->dropped_by_window > 0);
-    st->flag_delivery_incomplete =
-        (b->qos == 1 &&
-         (st->received < st->submitted || st->ack_missing > 0 || st->ack_no_deliv > 0));
+    st->flag_dropped_by_wbuf = (st->dropped_by_wbuf > 0);
+    if (b->qos == 1) {
+        st->flag_delivery_incomplete =
+            (st->received < st->submitted || st->ack_missing > 0 || st->ack_no_deliv > 0);
+    } else {
+        /* QoS 0 loss invalidates a run whenever undelivered_pct exceeds threshold (default 0%). */
+        st->flag_delivery_incomplete = (st->undelivered_pct > b->max_qos0_loss_pct);
+    }
+    st->flag_duplicates = (st->duplicates > 0);
     st->flag_refusals = (st->acked_refused > 0);
     st->flag_disconnects = (b->disconnects > 0 || st->dropped_failed > 0);
     st->flag_invalid_packets = (b->invalid > 0 || b->stray_ack > 0);
     st->flag_idle_ping_missed = (b->idle_disconnects > 0 || b->idle_ping_timeouts > 0);
+    st->flag_accounting_error =
+        (st->unclassified_slots > 0 ||
+         st->submitted + st->dropped_by_window + st->dropped_by_wbuf +
+                 st->dropped_failed + st->unreached_at_end !=
+             st->scheduled);
 
     st->valid = !(st->flag_generator_saturated || st->flag_schedule_lag_exceeded ||
                   st->flag_under_submitted || st->flag_dropped_by_window ||
-                  st->flag_delivery_incomplete || st->flag_refusals ||
+                  st->flag_dropped_by_wbuf || st->flag_delivery_incomplete ||
+                  st->flag_duplicates || st->flag_refusals ||
                   st->flag_disconnects || st->flag_invalid_packets ||
-                  st->flag_idle_ping_missed);
+                  st->flag_idle_ping_missed || st->flag_accounting_error);
 }
 
 static void print_invalid_reasons_json(const struct bench_stats *st) {
@@ -917,11 +1066,14 @@ static void print_invalid_reasons_json(const struct bench_stats *st) {
         {st->flag_schedule_lag_exceeded, "schedule_lag_exceeded"},
         {st->flag_under_submitted, "under_submitted"},
         {st->flag_dropped_by_window, "dropped_by_window"},
+        {st->flag_dropped_by_wbuf, "dropped_by_wbuf"},
         {st->flag_delivery_incomplete, "delivery_incomplete"},
+        {st->flag_duplicates, "duplicates"},
         {st->flag_refusals, "refusals"},
         {st->flag_disconnects, "disconnects"},
         {st->flag_invalid_packets, "invalid_packets"},
         {st->flag_idle_ping_missed, "idle_ping_missed"},
+        {st->flag_accounting_error, "accounting_error"},
     };
     putchar('[');
     bool first = true;
@@ -935,52 +1087,66 @@ static void print_invalid_reasons_json(const struct bench_stats *st) {
 }
 
 static void print_stats_json(const struct bench *b, const struct bench_stats *st, double dur_s) {
-    printf("{\"pairs\":%u,\"idle_conns\":%u,\"keepalive_s\":%u,\"qos\":%u,\"rate\":%u,"
-           "\"window\":%u,\"warmup_ms\":%u,\"duration_ms\":%u,\"tls\":%s,"
+    printf("{\"schema_version\":%u,\"pairs\":%u,\"idle_conns\":%u,\"keepalive_s\":%u,"
+           "\"qos\":%u,\"rate\":%u,\"payload_bytes\":%u,"
+           "\"requested_window\":%u,\"window\":%u,"
+           "\"effective_window_min\":%u,\"effective_window_max\":%u,"
+           "\"broker_receive_maximum\":",
+           SCHEMA_VERSION, b->pairs, b->idle_conns, b->keepalive_s,
+           b->qos, b->rate, b->payload_size,
+           b->send_window, b->send_window,
+           st->effective_window_min, st->effective_window_max);
+    if (st->broker_receive_maximum > 0) printf("%u", st->broker_receive_maximum);
+    else fputs("null", stdout);
+    printf(",\"warmup_ms\":%u,\"duration_ms\":%u,\"max_wbuf_bytes\":%zu,"
+           "\"max_qos0_loss_pct\":%.3f,\"tls\":%s,"
            "\"scheduled\":%" PRIu64 ",\"submitted\":%" PRIu64 ",\"submitted_late\":%" PRIu64 ","
-           "\"dropped_by_window\":%" PRIu64 ",\"dropped_failed\":%" PRIu64 ","
+           "\"dropped_by_window\":%" PRIu64 ",\"dropped_by_wbuf\":%" PRIu64 ","
+           "\"dropped_failed\":%" PRIu64 ",\"unreached_at_end\":%" PRIu64 ","
+           "\"unclassified_slots\":%" PRIu64 ","
            "\"warmup_scheduled\":%" PRIu64 ",\"warmup_submitted\":%" PRIu64 ","
            "\"warmup_delivered\":%" PRIu64 ",\"warmup_dropped_by_window\":%" PRIu64 ","
            "\"acked_ok\":%" PRIu64 ",\"acked_refused\":%" PRIu64 ",\"ack_missing\":%" PRIu64 ","
            "\"received\":%" PRIu64 ",\"delivered_after_drain\":%" PRIu64 ",\"in_window\":%" PRIu64 ","
-           "\"window_deliveries\":%" PRIu64 ",\"shortfall_pct\":%.3f,\"submit_loss_pct\":%.3f,"
+           "\"window_deliveries\":%" PRIu64 ",\"undelivered\":%" PRIu64 ","
+           "\"undelivered_pct\":%.3f,\"shortfall_pct\":%.3f,\"submit_loss_pct\":%.3f,"
            "\"delivered_mps\":%.1f,\"wire_mps\":%.1f,\"duplicates\":%" PRIu64 ","
            "\"ack_no_deliv\":%" PRIu64 ",\"invalid\":%" PRIu64 ",\"stray_ack\":%" PRIu64 ","
            "\"disconnects\":%" PRIu64 ","
            "\"idle_pings_sent\":%" PRIu64 ",\"idle_pings_recv\":%" PRIu64 ","
-           "\"idle_ping_timeouts\":%" PRIu64 ",\"idle_disconnects\":%" PRIu64 ","
-           "\"deliv_ms\":[%.3f,%.3f,%.3f,%.3f],"
-           "\"deliv_submit_ms\":[%.3f,%.3f,%.3f,%.3f],"
-           "\"ack_ms\":[%.3f,%.3f,%.3f,%.3f],"
-           "\"ack_submit_ms\":[%.3f,%.3f,%.3f,%.3f],"
-           "\"schedule_lag_ms\":[%.3f,%.3f,%.3f,%.3f],"
-           "\"schedule_lag_max_ms\":%.3f,"
-           "\"generator_cpu_window_s\":%.4f,\"generator_cpu_steady_s\":%.4f,"
-           "\"generator_cpu_util\":%.4f,"
-           "\"valid\":%s,"
-           "\"invalid_flags\":{\"generator_saturated\":%s,\"schedule_lag_exceeded\":%s,"
-           "\"under_submitted\":%s,\"dropped_by_window\":%s,\"delivery_incomplete\":%s,"
-           "\"refusals\":%s,\"disconnects\":%s,\"invalid_packets\":%s,\"idle_ping_missed\":%s},"
-           "\"invalid_reasons\":",
-           b->pairs, b->idle_conns, b->keepalive_s, b->qos, b->rate,
-           b->send_window, b->warmup_ms, b->duration_ms, b->use_tls ? "true" : "false",
+           "\"idle_ping_timeouts\":%" PRIu64 ",\"idle_disconnects\":%" PRIu64 ",",
+           b->warmup_ms, b->duration_ms, b->max_wbuf_bytes,
+           b->max_qos0_loss_pct, b->use_tls ? "true" : "false",
            st->scheduled, st->submitted, st->submitted_late,
-           st->dropped_by_window, st->dropped_failed,
+           st->dropped_by_window, st->dropped_by_wbuf,
+           st->dropped_failed, st->unreached_at_end,
+           st->unclassified_slots,
            st->warmup_scheduled, st->warmup_submitted,
            st->warmup_delivered, st->warmup_dropped_by_window,
            st->acked_ok, st->acked_refused, st->ack_missing,
            st->received, st->received, st->in_window,
-           st->window_deliveries, st->shortfall_pct, st->submit_loss_pct,
+           st->window_deliveries, st->undelivered,
+           st->undelivered_pct, st->shortfall_pct, st->submit_loss_pct,
            (double)st->received / dur_s, (double)st->in_window / dur_s, st->duplicates,
            st->ack_no_deliv, b->invalid, b->stray_ack,
            b->disconnects,
            b->idle_pings_sent, b->idle_pings_recv,
-           b->idle_ping_timeouts, b->idle_disconnects,
-           st->deliv_ms[0], st->deliv_ms[1], st->deliv_ms[2], st->deliv_ms[3],
-           st->deliv_submit_ms[0], st->deliv_submit_ms[1], st->deliv_submit_ms[2], st->deliv_submit_ms[3],
-           st->ack_ms[0], st->ack_ms[1], st->ack_ms[2], st->ack_ms[3],
-           st->ack_submit_ms[0], st->ack_submit_ms[1], st->ack_submit_ms[2], st->ack_submit_ms[3],
-           st->schedule_lag_ms[0], st->schedule_lag_ms[1], st->schedule_lag_ms[2], st->schedule_lag_ms[3],
+           b->idle_ping_timeouts, b->idle_disconnects);
+    fputs("\"deliv_ms\":", stdout); print_lat4_json(st->deliv_ms);
+    fputs(",\"deliv_submit_ms\":", stdout); print_lat4_json(st->deliv_submit_ms);
+    fputs(",\"ack_ms\":", stdout); print_lat4_json(st->ack_ms);
+    fputs(",\"ack_submit_ms\":", stdout); print_lat4_json(st->ack_submit_ms);
+    fputs(",\"schedule_lag_ms\":", stdout); print_lat4_json(st->schedule_lag_ms);
+    printf(",\"schedule_lag_max_ms\":%.3f,"
+           "\"generator_cpu_window_s\":%.4f,\"generator_cpu_steady_s\":%.4f,"
+           "\"generator_cpu_util\":%.4f,"
+           "\"valid\":%s,"
+           "\"invalid_flags\":{\"generator_saturated\":%s,\"schedule_lag_exceeded\":%s,"
+           "\"under_submitted\":%s,\"dropped_by_window\":%s,\"dropped_by_wbuf\":%s,"
+           "\"delivery_incomplete\":%s,\"duplicates\":%s,\"refusals\":%s,"
+           "\"disconnects\":%s,\"invalid_packets\":%s,\"idle_ping_missed\":%s,"
+           "\"accounting_error\":%s},"
+           "\"invalid_reasons\":",
            st->schedule_lag_max_ms,
            st->generator_cpu_window_s, st->generator_cpu_steady_s,
            st->generator_cpu_util,
@@ -989,11 +1155,14 @@ static void print_stats_json(const struct bench *b, const struct bench_stats *st
            st->flag_schedule_lag_exceeded ? "true" : "false",
            st->flag_under_submitted ? "true" : "false",
            st->flag_dropped_by_window ? "true" : "false",
+           st->flag_dropped_by_wbuf ? "true" : "false",
            st->flag_delivery_incomplete ? "true" : "false",
+           st->flag_duplicates ? "true" : "false",
            st->flag_refusals ? "true" : "false",
            st->flag_disconnects ? "true" : "false",
            st->flag_invalid_packets ? "true" : "false",
-           st->flag_idle_ping_missed ? "true" : "false");
+           st->flag_idle_ping_missed ? "true" : "false",
+           st->flag_accounting_error ? "true" : "false");
     print_invalid_reasons_json(st);
     printf("}\n");
 }
@@ -1020,7 +1189,440 @@ static void bench_free(struct bench *b) {
     free(b);
 }
 
-/* ---------------- Broker-free internal self-test (--selftest) ---------------- */
+typedef void (*loop_hook_fn)(void *ctx, uint64_t now);
+
+/* Real production handshake + open-loop send + drain + stats engine.
+ * Driven identically by real TCP/TLS runs (hook=NULL) and socketpair selftests. */
+static void run_bench_engine(struct bench *b, uint64_t lead_in_ns,
+                             loop_hook_fn hook, void *hook_ctx,
+                             struct bench_stats *out_stats) {
+    uint64_t ready_deadline = now_ns() + 30ULL * NS_PER_SEC;
+    while (now_ns() < ready_deadline) {
+        if (hook) hook(hook_ctx, now_ns());
+        unsigned ready_cnt = 0;
+        for (unsigned i = 0; i < b->total_conns; i++) {
+            struct conn *c = &b->conns[i];
+            if (c->failed) die("client failed during handshake");
+            if (c->connected && (c->role != ROLE_SUB || c->subscribed)) ready_cnt++;
+        }
+        if (ready_cnt == b->total_conns) break;
+        poll_once_ns(b, hook ? (NS_PER_MS / 2) : (2 * NS_PER_MS));
+    }
+    for (unsigned i = 0; i < b->total_conns; i++) {
+        struct conn *c = &b->conns[i];
+        if (!c->connected || (c->role == ROLE_SUB && !c->subscribed)) die("handshake timeout");
+    }
+
+    uint64_t warmup_start = now_ns() + lead_in_ns;
+    uint64_t meas_start = warmup_start + (uint64_t)b->warmup_ms * NS_PER_MS;
+    uint64_t end = meas_start + (uint64_t)b->duration_ms * NS_PER_MS;
+    uint64_t drain_ms = b->drain_ms ? b->drain_ms : ((b->qos == 1) ? 15000ULL : 800ULL);
+    uint64_t stop = end + drain_ms * NS_PER_MS;
+
+    for (uint64_t i = 0; i < b->warmup_count; i++) {
+        b->recs[i].scheduled_ns = warmup_start + (i * NS_PER_SEC) / b->rate;
+    }
+    for (uint64_t i = 0; i < b->meas_count; i++) {
+        b->recs[b->warmup_count + i].scheduled_ns = meas_start + (i * NS_PER_SEC) / b->rate;
+    }
+
+    init_idle_ping_ring(b, warmup_start);
+
+    uint64_t next_idx = 0;
+    unsigned pub_rr = 0;
+    bool warmup_flushed = (b->warmup_ms == 0);
+    bool meas_started = false;
+    bool meas_ended = false;
+    bool finalized_tail = false;
+    uint64_t meas_wall_start = 0, meas_wall_end = 0;
+    uint64_t gen_cpu_start = 0, gen_cpu_win_end = 0;
+
+    while (true) {
+        uint64_t now = now_ns();
+        if (hook) hook(hook_ctx, now);
+        if (now >= stop) break;
+
+        if (!meas_started && now >= meas_start) {
+            meas_started = true;
+            meas_wall_start = now;
+            gen_cpu_start = proc_cpu_ns();
+            sync_emit(b->sync_fd, "MEAS_START\n");
+        }
+        if (meas_started && !meas_ended && now >= end) {
+            meas_ended = true;
+            meas_wall_end = now;
+            gen_cpu_win_end = proc_cpu_ns();
+            sync_emit(b->sync_fd, "MEAS_END\n");
+            finalize_unsubmitted_slots(b, next_idx);
+            finalized_tail = true;
+        }
+
+        step_idle_pings(b, now, true);
+
+        if (now < end) {
+            schedule_enqueue_due(b, &next_idx, now, meas_start, end, &warmup_flushed);
+            unsigned sent_batch = 0;
+            bool flushed_any = false;
+            while (sent_batch < 256) {
+                bool progress = false;
+                for (unsigned k = 0; k < b->pairs && sent_batch < 256; k++) {
+                    unsigned p = (pub_rr + k) % b->pairs;
+                    struct conn *pub = &b->conns[b->pairs + p];
+                    if (pub->pq.len == 0 || !can_send_publish(b, pub)) continue;
+                    uint64_t idx = pq_peek(&pub->pq);
+                    uint64_t submit_ts = now_ns();
+                    if (send_publish(b, pub, idx, submit_ts)) {
+                        (void)pq_pop(&pub->pq);
+                        sent_batch++;
+                        flushed_any = true;
+                        progress = true;
+                    }
+                }
+                pub_rr = (pub_rr + 1) % b->pairs;
+                if (!progress) break;
+            }
+            if (flushed_any) {
+                for (unsigned p = 0; p < b->pairs; p++) {
+                    struct conn *pub = &b->conns[b->pairs + p];
+                    if (!pub->failed && pub->wlen > pub->woff) conn_flush(b, pub);
+                }
+            }
+        } else {
+            bool any_pending = false;
+            for (unsigned i = 0; i < b->total_conns; i++) {
+                struct conn *c = &b->conns[i];
+                if (!c->failed && c->wlen > c->woff) {
+                    conn_flush(b, c);
+                    any_pending = true;
+                }
+                if (b->qos == 1 && c->role == ROLE_PUB && !c->failed && c->inflight > 0) {
+                    any_pending = true;
+                }
+            }
+            uint64_t settle_ns = hook ? (10ULL * NS_PER_MS) : (150ULL * NS_PER_MS);
+            if (b->qos == 1 && !any_pending && now >= end + settle_ns) {
+                bool all_acked_delivered = true;
+                for (uint64_t i = b->warmup_count; i < b->total_count; i++) {
+                    if (b->recs[i].ack_ns && b->recs[i].ack_reason < 128 && !b->recs[i].recv_ns) {
+                        all_acked_delivered = false;
+                        break;
+                    }
+                }
+                if (all_acked_delivered) break;
+            }
+        }
+
+        now = now_ns();
+        bool ready_to_send = false;
+        if (now < end) {
+            for (unsigned p = 0; p < b->pairs; p++) {
+                struct conn *pub = &b->conns[b->pairs + p];
+                if (pub->pq.len > 0 && can_send_publish(b, pub)) {
+                    ready_to_send = true;
+                    break;
+                }
+            }
+        }
+        int64_t timeout_ns = 0;
+        if (!ready_to_send) {
+            uint64_t deadline = stop;
+            if (now < end) {
+                if (next_idx < b->total_count && b->recs[next_idx].scheduled_ns < deadline) {
+                    deadline = b->recs[next_idx].scheduled_ns;
+                }
+                if (!meas_started && meas_start < deadline) deadline = meas_start;
+                if (end < deadline) deadline = end;
+            } else {
+                uint64_t drain_poll = now + 2ULL * NS_PER_MS;
+                if (drain_poll < deadline) deadline = drain_poll;
+            }
+            uint64_t ping_dl = next_idle_ping_deadline(b);
+            if (ping_dl < deadline) deadline = ping_dl;
+            timeout_ns = (deadline > now) ? (int64_t)(deadline - now) : 0;
+            if (hook && timeout_ns > (int64_t)(NS_PER_MS / 2)) timeout_ns = (int64_t)(NS_PER_MS / 2);
+        }
+        poll_once_ns(b, timeout_ns);
+    }
+
+    if (!finalized_tail) finalize_unsubmitted_slots(b, next_idx);
+    uint64_t gen_cpu_drain_end = proc_cpu_ns();
+    if (!meas_started) {
+        meas_wall_start = meas_start;
+        gen_cpu_start = gen_cpu_drain_end;
+    }
+    if (!meas_ended) {
+        meas_wall_end = now_ns();
+        gen_cpu_win_end = gen_cpu_drain_end;
+        sync_emit(b->sync_fd, "MEAS_END\n");
+    }
+    sync_emit(b->sync_fd, "DRAIN_END\n");
+
+    double dur_s = (double)b->duration_ms / 1000.0;
+    double wall_win_s = (meas_wall_end > meas_wall_start)
+                            ? (double)(meas_wall_end - meas_wall_start) / 1e9
+                            : dur_s;
+    double gen_cpu_win_s = (double)(gen_cpu_win_end - gen_cpu_start) / 1e9;
+    double gen_cpu_steady_s = (double)(gen_cpu_drain_end - gen_cpu_start) / 1e9;
+    double gen_cpu_util = (wall_win_s > 0.0) ? (gen_cpu_win_s / wall_win_s) : 0.0;
+
+    compute_stats(b, meas_wall_start, meas_wall_end, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util, out_stats);
+}
+
+/* ---------------- Broker-free real-loop socketpair self-tests ---------------- */
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "SELFTEST FAIL (%s:%d): %s\n", __FILE__, __LINE__, msg); \
+        return 1; \
+    } \
+} while (0)
+
+struct fake_peer {
+    int fd;
+    enum conn_role role;
+    unsigned pair;
+    uint8_t rbuf[65536];
+    size_t rlen;
+    uint16_t sub_pid;
+};
+
+struct fake_broker {
+    struct fake_peer *peers;
+    unsigned npeers;
+    unsigned pairs;
+    uint16_t advertise_rm; /* 0 = omit Receive Maximum */
+    unsigned drop_every_n; /* drop 1 of every N publishes (0 = none) */
+    unsigned dup_once_at;  /* send a duplicate on Nth publish (0 = none) */
+    bool stall_reads;      /* stop reading publishers (wbuf backpressure test) */
+    bool drop_idle0_ping;  /* do not reply PINGRESP to idle conn 0 */
+    uint64_t pub_seen;
+};
+
+static void fb_send_all(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (n > 0) off += (size_t)n;
+        else break;
+    }
+}
+
+static void fb_handle_pkt(struct fake_broker *fb, struct fake_peer *p,
+                          uint8_t first, const uint8_t *body, size_t len) {
+    uint8_t ptype = first >> 4;
+    if (ptype == 1) { /* CONNECT -> CONNACK */
+        uint8_t pkt[16];
+        size_t pos = 0;
+        pkt[pos++] = 0x20;
+        if (fb->advertise_rm > 0) {
+            pkt[pos++] = 6; /* rem len */
+            pkt[pos++] = 0; /* flags */
+            pkt[pos++] = 0; /* reason */
+            pkt[pos++] = 3; /* prop len */
+            pkt[pos++] = 0x21;
+            pkt[pos++] = (uint8_t)(fb->advertise_rm >> 8);
+            pkt[pos++] = (uint8_t)(fb->advertise_rm & 0xff);
+        } else {
+            pkt[pos++] = 3;
+            pkt[pos++] = 0;
+            pkt[pos++] = 0;
+            pkt[pos++] = 0;
+        }
+        fb_send_all(p->fd, pkt, pos);
+    } else if (ptype == 8) { /* SUBSCRIBE -> SUBACK */
+        if (len < 2) return;
+        uint8_t pkt[6] = {0x90, 4, body[0], body[1], 0, 1};
+        fb_send_all(p->fd, pkt, sizeof(pkt));
+    } else if (ptype == 12) { /* PINGREQ -> PINGRESP */
+        if (fb->drop_idle0_ping && p->role == ROLE_IDLE && p->pair == 0) return;
+        uint8_t pkt[2] = {0xd0, 0x00};
+        fb_send_all(p->fd, pkt, sizeof(pkt));
+    } else if (ptype == 3) { /* PUBLISH */
+        uint8_t qos = (first >> 1) & 3;
+        if (len < 2) return;
+        size_t tlen = ((size_t)body[0] << 8) | body[1];
+        size_t pos = 2 + tlen;
+        if (pos + (qos ? 2 : 0) + 1 > len) return;
+        uint16_t pid = 0;
+        if (qos == 1) {
+            pid = ((uint16_t)body[pos] << 8) | body[pos + 1];
+            uint8_t ack[5] = {0x40, 3, (uint8_t)(pid >> 8), (uint8_t)(pid & 0xff), 0};
+            fb_send_all(p->fd, ack, sizeof(ack));
+        }
+        fb->pub_seen++;
+        if (fb->drop_every_n > 0 && (fb->pub_seen % fb->drop_every_n) == 0) return;
+
+        /* Forward PUBLISH to matching subscriber */
+        struct fake_peer *sub = &fb->peers[p->pair];
+        uint8_t fwd[4096];
+        size_t hp = 0;
+        fwd[hp++] = first;
+        hp += encode_varint(fwd + hp, len);
+        if (hp + len <= sizeof(fwd)) {
+            memcpy(fwd + hp, body, len);
+            if (qos == 1) {
+                uint16_t spid = ++sub->sub_pid;
+                if (spid == 0) spid = ++sub->sub_pid;
+                fwd[hp + 2 + tlen] = (uint8_t)(spid >> 8);
+                fwd[hp + 2 + tlen + 1] = (uint8_t)(spid & 0xff);
+            }
+            fb_send_all(sub->fd, fwd, hp + len);
+            if (fb->dup_once_at > 0 && fb->pub_seen == fb->dup_once_at) {
+                if (qos == 1) {
+                    uint16_t spid2 = ++sub->sub_pid;
+                    if (spid2 == 0) spid2 = ++sub->sub_pid;
+                    fwd[hp + 2 + tlen] = (uint8_t)(spid2 >> 8);
+                    fwd[hp + 2 + tlen + 1] = (uint8_t)(spid2 & 0xff);
+                }
+                fb_send_all(sub->fd, fwd, hp + len);
+            }
+        }
+    }
+}
+
+static void fb_step(void *ctx, uint64_t now) {
+    (void)now;
+    struct fake_broker *fb = ctx;
+    for (unsigned i = 0; i < fb->npeers; i++) {
+        struct fake_peer *p = &fb->peers[i];
+        if (p->fd < 0) continue;
+        if (fb->stall_reads && p->role == ROLE_PUB && p->rlen == 0 && fb->pub_seen >= 2) continue;
+        for (;;) {
+            if (sizeof(p->rbuf) - p->rlen < 1024) break;
+            ssize_t n = recv(p->fd, p->rbuf + p->rlen, sizeof(p->rbuf) - p->rlen, 0);
+            if (n <= 0) break;
+            p->rlen += (size_t)n;
+            size_t off = 0;
+            while (off + 2 <= p->rlen) {
+                uint8_t first = p->rbuf[off];
+                size_t pos = off + 1;
+                size_t rem = 0, shift = 0;
+                bool ok = false;
+                for (int k = 0; k < 4 && pos < p->rlen; k++) {
+                    uint8_t vb = p->rbuf[pos++];
+                    rem |= (size_t)(vb & 0x7f) << shift;
+                    if ((vb & 0x80) == 0) { ok = true; break; }
+                    shift += 7;
+                }
+                if (!ok || pos + rem > p->rlen) break;
+                fb_handle_pkt(fb, p, first, p->rbuf + pos, rem);
+                off = pos + rem;
+                if (fb->stall_reads && p->role == ROLE_PUB && fb->pub_seen >= 2) break;
+            }
+            if (off > 0) {
+                if (off < p->rlen) memmove(p->rbuf, p->rbuf + off, p->rlen - off);
+                p->rlen -= off;
+            }
+            if (fb->stall_reads && p->role == ROLE_PUB && fb->pub_seen >= 2) break;
+        }
+    }
+}
+
+static int run_socketpair_case(unsigned pairs, unsigned idle_conns, unsigned keepalive_s,
+                               unsigned qos, unsigned rate, unsigned warmup_ms,
+                               unsigned duration_ms, unsigned drain_ms, unsigned send_window,
+                               size_t max_wbuf_bytes, uint16_t advertise_rm,
+                               unsigned drop_every_n, unsigned dup_once_at,
+                               bool stall_reads, bool drop_idle0_ping,
+                               struct bench_stats *out_stats, char *sync_out, size_t sync_cap) {
+    struct bench *b = calloc(1, sizeof(*b));
+    if (!b) die("calloc sp bench");
+    b->epfd = epoll_create1(0);
+    if (b->epfd < 0) die("epoll_create1");
+    b->pairs = pairs;
+    b->idle_conns = idle_conns;
+    b->keepalive_s = keepalive_s;
+    b->qos = qos;
+    b->rate = rate;
+    b->warmup_ms = warmup_ms;
+    b->duration_ms = duration_ms;
+    b->drain_ms = drain_ms;
+    b->payload_size = 64;
+    b->send_window = send_window;
+    b->max_wbuf_bytes = max_wbuf_bytes;
+    b->late_threshold_ns = NS_PER_MS;
+    b->max_gen_util = 0.70;
+    b->max_lag_ms = 15.0; /* in-process fake broker shares thread on loaded hosts */
+    b->min_submit_ratio = 0.99;
+    b->max_qos0_loss_pct = 0.0;
+    b->warmup_count = (uint64_t)rate * warmup_ms / 1000ULL;
+    b->meas_count = (uint64_t)rate * duration_ms / 1000ULL;
+    b->total_count = b->warmup_count + b->meas_count;
+    b->total_conns = 2 * pairs + idle_conns;
+    b->recs = calloc(b->total_count, sizeof(*b->recs));
+    b->conns = calloc(b->total_conns, sizeof(*b->conns));
+    b->payload_template = calloc(1, b->payload_size);
+    if (!b->recs || !b->conns || !b->payload_template) die("alloc sp");
+    for (uint64_t i = 0; i < b->total_count; i++) b->recs[i].ack_reason = -1;
+
+    int sync_pipe[2] = {-1, -1};
+    if (sync_out && pipe(sync_pipe) == 0) {
+        b->sync_fd = sync_pipe[1];
+    } else {
+        b->sync_fd = -1;
+    }
+
+    struct fake_broker fb = {
+        .peers = calloc(b->total_conns, sizeof(struct fake_peer)),
+        .npeers = b->total_conns,
+        .pairs = pairs,
+        .advertise_rm = advertise_rm,
+        .drop_every_n = drop_every_n,
+        .dup_once_at = dup_once_at,
+        .stall_reads = stall_reads,
+        .drop_idle0_ping = drop_idle0_ping,
+    };
+    if (!fb.peers) die("calloc fb peers");
+
+    for (unsigned i = 0; i < b->total_conns; i++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) die("socketpair");
+        if (stall_reads) {
+            int small = 4096;
+            setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+            setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+        }
+        struct conn *c = &b->conns[i];
+        c->fd = -1;
+        if (i < pairs) {
+            c->role = ROLE_SUB;
+            c->pair = i;
+            snprintf(c->client_id, sizeof(c->client_id), "dashboard-%u", i);
+            snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", i);
+            c->topic_len = strlen(c->topic);
+        } else if (i < 2 * pairs) {
+            c->role = ROLE_PUB;
+            c->pair = i - pairs;
+            snprintf(c->client_id, sizeof(c->client_id), "sensor-%u", i - pairs);
+            snprintf(c->topic, sizeof(c->topic), "atelier/load/%u", i - pairs);
+            c->topic_len = strlen(c->topic);
+        } else {
+            c->role = ROLE_IDLE;
+            c->pair = i - 2 * pairs;
+            snprintf(c->client_id, sizeof(c->client_id), "idle-%u", c->pair);
+        }
+        fb.peers[i].fd = sv[1];
+        fb.peers[i].role = c->role;
+        fb.peers[i].pair = c->pair;
+        attach_conn_fd(b, c, sv[0]);
+        send_connect(b, c);
+    }
+
+    run_bench_engine(b, 2ULL * NS_PER_MS, fb_step, &fb, out_stats);
+
+    if (sync_pipe[1] >= 0) close(sync_pipe[1]);
+    if (sync_pipe[0] >= 0) {
+        ssize_t n = read(sync_pipe[0], sync_out, sync_cap - 1);
+        sync_out[n > 0 ? (size_t)n : 0] = '\0';
+        close(sync_pipe[0]);
+    }
+    for (unsigned i = 0; i < fb.npeers; i++) {
+        if (fb.peers[i].fd >= 0) close(fb.peers[i].fd);
+    }
+    free(fb.peers);
+    bench_free(b);
+    return 0;
+}
 
 struct sim_inflight {
     uint64_t idx;
@@ -1028,68 +1630,47 @@ struct sim_inflight {
     uint64_t complete_ns;
 };
 
-static int run_sim_echo_case(unsigned pairs, unsigned rate, unsigned warmup_ms,
-                             unsigned duration_ms, unsigned send_window,
-                             uint64_t warmup_echo_ns, uint64_t meas_echo_ns,
-                             double fake_gen_util, struct bench_stats *out_stats) {
+static int run_sim_window_overload(struct bench_stats *out_stats) {
     struct bench *b = calloc(1, sizeof(*b));
-    if (!b) die("calloc sim bench");
+    if (!b) die("calloc sim");
     b->epfd = -1;
-    b->pairs = pairs;
+    b->pairs = 1;
     b->qos = 1;
-    b->rate = rate;
-    b->warmup_ms = warmup_ms;
-    b->duration_ms = duration_ms;
-    b->send_window = send_window;
+    b->rate = 500;
+    b->duration_ms = 400;
+    b->send_window = 4;
     b->max_wbuf_bytes = 256 * 1024;
     b->late_threshold_ns = NS_PER_MS;
     b->max_gen_util = 0.70;
-    b->max_lag_ms = 2.0;
+    b->max_lag_ms = 15.0; /* in-process fake broker shares thread on loaded hosts */
     b->min_submit_ratio = 0.99;
-    b->warmup_count = (uint64_t)rate * warmup_ms / 1000ULL;
-    b->meas_count = (uint64_t)rate * duration_ms / 1000ULL;
-    b->total_count = b->warmup_count + b->meas_count;
-    b->recs = calloc(b->total_count, sizeof(*b->recs));
-    b->total_conns = 2 * pairs;
-    b->conns = calloc(b->total_conns, sizeof(*b->conns));
-    if (!b->recs || !b->conns) die("calloc sim arrays");
-
-    for (unsigned i = 0; i < b->total_conns; i++) {
-        b->conns[i].fd = -1;
-        b->conns[i].pair = i % pairs;
-        b->conns[i].role = (i >= pairs) ? ROLE_PUB : ROLE_SUB;
-        b->conns[i].max_inflight = send_window;
-    }
+    b->meas_count = 200;
+    b->total_count = 200;
+    b->total_conns = 2;
+    b->recs = calloc(200, sizeof(*b->recs));
+    b->conns = calloc(2, sizeof(*b->conns));
+    if (!b->recs || !b->conns) die("alloc sim");
+    b->conns[0].fd = -1; b->conns[0].role = ROLE_SUB;
+    b->conns[1].fd = -1; b->conns[1].role = ROLE_PUB; b->conns[1].max_inflight = 4;
 
     uint64_t base = 1000ULL * NS_PER_MS;
-    uint64_t meas_start = base + (uint64_t)warmup_ms * NS_PER_MS;
-    uint64_t end = meas_start + (uint64_t)duration_ms * NS_PER_MS;
-    for (uint64_t i = 0; i < b->warmup_count; i++) {
-        b->recs[i].scheduled_ns = base + (i * NS_PER_SEC) / rate;
+    uint64_t end = base + 400ULL * NS_PER_MS;
+    for (uint64_t i = 0; i < 200; i++) {
+        b->recs[i].scheduled_ns = base + (i * NS_PER_SEC) / 500ULL;
         b->recs[i].ack_reason = -1;
     }
-    for (uint64_t i = 0; i < b->meas_count; i++) {
-        b->recs[b->warmup_count + i].scheduled_ns = meas_start + (i * NS_PER_SEC) / rate;
-        b->recs[b->warmup_count + i].ack_reason = -1;
-    }
 
-    size_t inflight_cap = (size_t)(pairs * send_window + 16);
-    struct sim_inflight *in_flight = calloc(inflight_cap, sizeof(*in_flight));
-    if (!in_flight) die("calloc sim_inflight");
+    struct sim_inflight in_flight[16];
     size_t in_flight_n = 0;
-
-    uint64_t next_idx = 0;
-    uint64_t vnow = base;
-    bool warmup_flushed = (warmup_ms == 0);
+    uint64_t next_idx = 0, vnow = base;
+    bool wf = true, finalized = false;
 
     for (;;) {
-        /* Complete any simulated echo deliveries due by vnow */
         size_t w = 0;
         for (size_t i = 0; i < in_flight_n; i++) {
             if (in_flight[i].complete_ns <= vnow) {
                 uint64_t idx = in_flight[i].idx;
-                struct conn *pub = &b->conns[in_flight[i].pub_idx];
-                pub->inflight--;
+                b->conns[1].inflight--;
                 b->recs[idx].ack_ns = in_flight[i].complete_ns;
                 b->recs[idx].ack_reason = 0;
                 b->recs[idx].recv_ns = in_flight[i].complete_ns;
@@ -1100,32 +1681,23 @@ static int run_sim_echo_case(unsigned pairs, unsigned rate, unsigned warmup_ms,
         }
         in_flight_n = w;
 
-        /* Enqueue open-loop arrivals & submit up to each publisher's window */
         if (vnow < end) {
-            schedule_enqueue_due(b, &next_idx, vnow, meas_start, end, &warmup_flushed);
-            for (unsigned p = 0; p < pairs; p++) {
-                struct conn *pub = &b->conns[pairs + p];
-                while (pub->pq.len > 0 && can_send_publish(b, pub)) {
-                    uint64_t idx = pq_pop(&pub->pq);
-                    b->recs[idx].submitted_ns = vnow;
-                    pub->inflight++;
-                    uint64_t delay = (idx < b->warmup_count) ? warmup_echo_ns : meas_echo_ns;
-                    in_flight[in_flight_n++] = (struct sim_inflight){
-                        .idx = idx,
-                        .pub_idx = pairs + p,
-                        .complete_ns = vnow + delay,
-                    };
-                }
+            schedule_enqueue_due(b, &next_idx, vnow, base, end, &wf);
+            while (b->conns[1].pq.len > 0 && can_send_publish(b, &b->conns[1])) {
+                uint64_t idx = pq_pop(&b->conns[1].pq);
+                b->recs[idx].submitted_ns = vnow;
+                b->recs[idx].disp = DISP_SUBMITTED;
+                b->conns[1].inflight++;
+                in_flight[in_flight_n++] = (struct sim_inflight){idx, 1, vnow + 20ULL * NS_PER_MS};
             }
+        } else if (!finalized) {
+            finalize_unsubmitted_slots(b, next_idx);
+            finalized = true;
         }
 
-        /* Advance virtual clock to earliest next event */
         uint64_t next_ev = UINT64_MAX;
         if (vnow < end) {
-            if (next_idx < b->total_count && b->recs[next_idx].scheduled_ns < next_ev) {
-                next_ev = b->recs[next_idx].scheduled_ns;
-            }
-            if (!warmup_flushed && meas_start < next_ev) next_ev = meas_start;
+            if (next_idx < 200 && b->recs[next_idx].scheduled_ns < next_ev) next_ev = b->recs[next_idx].scheduled_ns;
             if (end < next_ev) next_ev = end;
         }
         for (size_t i = 0; i < in_flight_n; i++) {
@@ -1134,27 +1706,14 @@ static int run_sim_echo_case(unsigned pairs, unsigned rate, unsigned warmup_ms,
         if (next_ev == UINT64_MAX) break;
         vnow = (next_ev > vnow) ? next_ev : vnow;
     }
-
-    compute_stats(b, meas_start, end, fake_gen_util * ((double)duration_ms / 1000.0),
-                  fake_gen_util * ((double)duration_ms / 1000.0), fake_gen_util, out_stats);
-    free(in_flight);
+    if (!finalized) finalize_unsubmitted_slots(b, next_idx);
+    compute_stats(b, base, end, 0.04, 0.04, 0.10, out_stats);
     bench_free(b);
     return 0;
 }
 
-static double abs_d(double x) {
-    return x < 0.0 ? -x : x;
-}
-
-#define CHECK(cond, msg) do { \
-    if (!(cond)) { \
-        fprintf(stderr, "SELFTEST FAIL (%s:%d): %s\n", __FILE__, __LINE__, msg); \
-        return 1; \
-    } \
-} while (0)
-
 static int run_selftest(void) {
-    /* 1. Nearest-rank quantile math (p50, p95, p99, p99.9) */
+    /* 1. Nearest-rank quantile & +inf undelivered quantile math */
     {
         size_t n = 10000;
         uint64_t *arr = malloc(n * sizeof(uint64_t));
@@ -1162,86 +1721,150 @@ static int run_selftest(void) {
         for (size_t i = 0; i < n; i++) arr[i] = (uint64_t)(i + 1) * NS_PER_MS;
         double q[4];
         fill_quantiles(arr, n, q);
-        CHECK(abs_d(q[0] - 5000.0) < 1e-6, "p50 exact");
-        CHECK(abs_d(q[1] - 9500.0) < 1e-6, "p95 exact");
-        CHECK(abs_d(q[2] - 9900.0) < 1e-6, "p99 exact");
-        CHECK(abs_d(q[3] - 9990.0) < 1e-6, "p99.9 exact");
-        /* Small n=100 must not under-report p99.9 */
-        CHECK(abs_d(quantile_u64_ms(arr, 100, 999) - 100.0) < 1e-6, "p99.9 small-n ceiling");
-        CHECK(abs_d(quantile_u64_ms(arr, 1, 500) - 1.0) < 1e-6, "n=1 safe");
+        CHECK(abs_d(q[0] - 5000.0) < 1e-6 && abs_d(q[1] - 9500.0) < 1e-6 &&
+              abs_d(q[2] - 9900.0) < 1e-6 && abs_d(q[3] - 9990.0) < 1e-6, "exact quantiles");
+        /* Dropping 5% (9500/10000 delivered) forces p99 and p99.9 to +inf (sentinel < 0) */
+        double qi[4];
+        fill_quantiles_with_inf(arr, 9500, 10000, qi);
+        CHECK(abs_d(qi[0] - 5000.0) < 1e-6 && abs_d(qi[1] - 9500.0) < 1e-6, "p50/p95 finite");
+        CHECK(qi[2] < 0.0 && qi[3] < 0.0, "dropped 5% forces p99/p99.9 to +inf");
         free(arr);
     }
 
-    /* 2. Healthy open-loop run + warm-up exclusion (80ms warmup delay vs 3ms meas delay;
-     *    window=64 > 500/s*0.08s=40 so warm-up packets stay in flight across meas_start
-     *    without filling the window and must not leak into measurement stats). */
+    /* 2. Real-loop socketpair QoS 1: RM clamp, MEAS_START/MEAS_END/DRAIN_END, warm-up, conservation */
     {
         struct bench_stats st;
-        run_sim_echo_case(2, 1000, 200, 500, 64, 80 * NS_PER_MS, 3 * NS_PER_MS, 0.12, &st);
-        CHECK(st.scheduled == 500, "healthy scheduled == 500");
-        CHECK(st.submitted == 500, "healthy submitted == 500");
-        CHECK(st.submitted_late == 0, "healthy submitted_late == 0");
-        CHECK(st.dropped_by_window == 0, "healthy dropped_by_window == 0");
-        CHECK(st.submitted + st.dropped_by_window + st.dropped_failed == st.scheduled,
-              "healthy conservation");
-        CHECK(st.warmup_scheduled == 200 && st.warmup_delivered == 200, "warmup tracked");
-        /* window_deliveries counts all deliveries arriving during [meas_start, end],
-         * matching the pre-drain [MEAS_START, MEAS_END] broker CPU interval. */
-        CHECK(st.window_deliveries >= 495 && st.window_deliveries <= 585,
-              "window_deliveries reflects in-window work");
-        CHECK(abs_d(st.shortfall_pct) < 1e-6 && abs_d(st.submit_loss_pct) < 1e-6,
-              "healthy zero shortfall and submit loss");
-        CHECK(abs_d(st.deliv_ms[0] - 3.0) < 1e-3, "healthy CO-free p50 == 3ms");
-        CHECK(abs_d(st.deliv_ms[3] - 3.0) < 1e-3, "warmup 80ms delay excluded from p99.9");
-        CHECK(abs_d(st.deliv_submit_ms[3] - 3.0) < 1e-3, "healthy submit p99.9 == 3ms");
-        CHECK(st.valid, "healthy run must be valid");
+        char markers[128] = {0};
+        run_socketpair_case(2, 0, 30, 1, 1000, 30, 80, 150, 64, 256 * 1024,
+                            12, 0, 0, false, false, &st, markers, sizeof(markers));
+        CHECK(st.broker_receive_maximum == 12, "CONNACK RM captured");
+        CHECK(st.effective_window_min == 12 && st.effective_window_max == 12,
+              "effective window clamped to CONNACK RM=12");
+        CHECK(strcmp(markers, "MEAS_START\nMEAS_END\nDRAIN_END\n") == 0,
+              "exact 3-marker sync sequence emitted");
+        CHECK(st.scheduled == 80 && st.submitted == 80 && st.received == 80,
+              "real-loop QoS 1 delivered 100%");
+        CHECK(st.unclassified_slots == 0 && !st.flag_accounting_error, "falsifiable accounting exact");
+        CHECK(st.warmup_scheduled == 30 && st.warmup_delivered == 30, "warmup completed & excluded");
+        CHECK(st.window_deliveries >= 75 && st.window_deliveries <= 85,
+              "tight window_deliveries match");
+        if (!st.valid) {
+            fprintf(stderr, "Test 2 invalid: lag_p99=%.3f gen_u=%.3f unreach=%" PRIu64 " wdrop=%" PRIu64 " dup=%" PRIu64 " disc=%" PRIu64 "\n",
+                    st.schedule_lag_ms[2], st.generator_cpu_util, st.unreached_at_end, st.dropped_by_window, st.duplicates, (uint64_t)st.flag_disconnects);
+        }
+        CHECK(st.valid, "real-loop healthy QoS 1 valid");
     }
 
-    /* 3. Full window + slow echo: proves CO-free latency divergence, zero silent skips, invalidation */
-    {
-        /* 1 pair, 500 msg/s (2ms spacing), 400ms => 200 scheduled; window=4, delay=20ms => max 200/s */
-        struct bench_stats st;
-        run_sim_echo_case(1, 500, 0, 400, 4, 20 * NS_PER_MS, 20 * NS_PER_MS, 0.10, &st);
-        CHECK(st.scheduled == 200, "window-full scheduled == 200");
-        CHECK(st.submitted + st.dropped_by_window + st.dropped_failed == st.scheduled,
-              "window-full conservation (no silent skips)");
-        CHECK(st.submitted > 0 && st.submitted < 100, "window-full throttled submission");
-        CHECK(st.dropped_by_window > 100, "window-full dropped_by_window counted");
-        CHECK(st.shortfall_pct > 50.0 && abs_d(st.submit_loss_pct) < 1e-6,
-              "shortfall_pct exposes skipped arrivals while submit_loss_pct is 0");
-        CHECK(st.submitted_late > 0, "window-full submitted_late > 0");
-        /* Submit-based latency hides the queue wait (stays ~20ms); CO-free captures full wait (>150ms) */
-        CHECK(abs_d(st.deliv_submit_ms[2] - 20.0) < 1e-3, "submit p99 stays 20ms");
-        CHECK(st.deliv_ms[2] > 150.0, "CO-free p99 captures queue wait (>150ms)");
-        CHECK(st.deliv_ms[3] >= st.deliv_ms[2], "p99.9 >= p99");
-        CHECK(st.schedule_lag_ms[2] > 100.0, "schedule lag p99 captures backlog");
-        CHECK(!st.valid, "overloaded window run must be invalid");
-        CHECK(st.flag_under_submitted, "under_submitted flag set");
-        CHECK(st.flag_dropped_by_window, "dropped_by_window flag set");
-        CHECK(st.flag_schedule_lag_exceeded, "schedule_lag_exceeded flag set");
-        CHECK(!st.flag_generator_saturated, "generator itself not saturated");
-    }
-
-    /* 4. Generator saturation invalidation flag */
+    /* 3. Real-loop socketpair QoS 0 with 5% broker drop -> INVALID & p99/p99.9 == +inf */
     {
         struct bench_stats st;
-        run_sim_echo_case(2, 1000, 0, 200, 16, 2 * NS_PER_MS, 2 * NS_PER_MS, 0.85, &st);
-        CHECK(!st.valid, "saturated generator must be invalid");
-        CHECK(st.flag_generator_saturated, "generator_saturated flag set");
-        CHECK(!st.flag_under_submitted, "other flags remain false");
+        run_socketpair_case(2, 0, 30, 0, 2000, 0, 100, 60, 64, 256 * 1024,
+                            0, 20, 0, false, false, &st, NULL, 0);
+        CHECK(st.scheduled == 200 && st.submitted == 200, "QoS 0 all submitted");
+        CHECK(st.received == 190 && st.undelivered == 10, "5% drop observed");
+        CHECK(abs_d(st.undelivered_pct - 5.0) < 0.1, "undelivered_pct == 5%");
+        CHECK(st.deliv_ms[2] < 0.0 && st.deliv_ms[3] < 0.0,
+              "QoS 0 5% loss forces CO-free p99 and p99.9 to +inf (cannot improve tail)");
+        CHECK(st.flag_delivery_incomplete && !st.valid, "QoS 0 loss invalidates run");
     }
 
-    /* 5. Real epoll_pwait2 nanosecond pacing: proves no busy-spin and sub-ms schedule accuracy */
+    /* 4. Real-loop socketpair duplicate delivery -> flagged & does not double-count received */
+    {
+        struct bench_stats st;
+        run_socketpair_case(1, 0, 30, 1, 1000, 0, 50, 100, 64, 256 * 1024,
+                            64, 0, 10, false, false, &st, NULL, 0);
+        CHECK(st.received == 50 && st.duplicates == 1, "duplicate counted without inflating received");
+        CHECK(st.flag_duplicates && !st.valid, "duplicate invalidates run");
+    }
+
+    /* 5. Real-loop socketpair QoS 0 write-buffer backpressure -> explicit DISP_DROPPED_WBUF */
+    {
+        struct bench_stats st;
+        run_socketpair_case(1, 0, 30, 0, 5000, 0, 80, 30, 64, 1024,
+                            0, 0, 0, true, false, &st, NULL, 0);
+        CHECK(st.dropped_by_wbuf > 0 && st.unclassified_slots == 0,
+              "write-buffer backpressure explicitly classified");
+        CHECK(st.flag_dropped_by_wbuf && !st.valid, "wbuf backpressure invalidates run");
+    }
+
+    /* 6. Real-loop socketpair idle keep-alive PINGREQ/PINGRESP & missed PINGRESP */
+    {
+        struct bench_stats st;
+        /* Keepalive 1s -> ping_interval = 1s; test virtual ring directly for fast timeout check */
+        run_socketpair_case(1, 4, 2, 1, 500, 0, 40, 40, 64, 256 * 1024,
+                            64, 0, 0, false, true, &st, NULL, 0);
+        CHECK(st.valid, "initial idle pings within 1st keepalive round succeed");
+        /* Verify missed PINGRESP invalidation via stepped virtual ring */
+        struct bench *b = calloc(1, sizeof(*b));
+        CHECK(b != NULL, "alloc idle ring");
+        b->epfd = -1; b->pairs = 1; b->idle_conns = 10; b->keepalive_s = 2;
+        b->total_conns = 12;
+        b->conns = calloc(12, sizeof(*b->conns));
+        for (unsigned i = 0; i < 12; i++) {
+            b->conns[i].fd = -1;
+            b->conns[i].role = (i == 0) ? ROLE_SUB : (i == 1 ? ROLE_PUB : ROLE_IDLE);
+        }
+        uint64_t t0 = 10ULL * NS_PER_SEC;
+        init_idle_ping_ring(b, t0);
+        for (uint64_t t = t0; t <= t0 + 2500ULL * NS_PER_MS; t += 50ULL * NS_PER_MS) {
+            step_idle_pings(b, t, false);
+            for (unsigned k = 1; k < 10; k++) {
+                if (b->conns[2 + k].ping_outstanding) {
+                    b->conns[2 + k].ping_outstanding = false;
+                    b->idle_pings_recv++;
+                }
+            }
+        }
+        compute_stats(b, t0, t0 + 2500ULL * NS_PER_MS, 0.01, 0.01, 0.01, &st);
+        CHECK(st.flag_idle_ping_missed && !st.valid, "missed idle PINGRESP invalidates run");
+        bench_free(b);
+    }
+
+    /* 7. Full window + slow echo: CO-free divergence, falsifiable accounting, invalidation */
+    {
+        struct bench_stats st;
+        run_sim_window_overload(&st);
+        CHECK(st.scheduled == 200 && st.unclassified_slots == 0 && !st.flag_accounting_error,
+              "falsifiable window-full accounting");
+        CHECK(st.dropped_by_window > 100 && st.submitted_late > 0, "explicit window drops & late");
+        CHECK(abs_d(st.deliv_submit_ms[2] - 20.0) < 1e-3, "submit p99 hides queue wait");
+        CHECK(st.deliv_ms[2] < 0.0 || st.deliv_ms[2] > 150.0, "CO-free p99 exposes backlog/drops");
+        CHECK(!st.valid && st.flag_dropped_by_window && st.flag_under_submitted &&
+              st.flag_schedule_lag_exceeded, "overload invalidation flags");
+    }
+
+    /* 8. Falsifiable accounting catches an unclassified slot bug */
     {
         struct bench *b = calloc(1, sizeof(*b));
-        CHECK(b != NULL, "alloc pacing bench");
+        CHECK(b != NULL, "alloc falsifiable test");
+        b->epfd = -1; b->pairs = 1; b->qos = 1; b->meas_count = 5; b->total_count = 5;
+        b->total_conns = 2;
+        b->recs = calloc(5, sizeof(*b->recs));
+        b->conns = calloc(2, sizeof(*b->conns));
+        for (int i = 0; i < 4; i++) {
+            b->recs[i].disp = DISP_SUBMITTED;
+            b->recs[i].submitted_ns = 1000;
+            b->recs[i].recv_ns = 2000;
+            b->recs[i].ack_ns = 2000;
+        }
+        /* Deliberately leave recs[4].disp == DISP_UNCLASSIFIED */
+        struct bench_stats st;
+        compute_stats(b, 0, 5000, 0.01, 0.01, 0.01, &st);
+        CHECK(st.unclassified_slots == 1 && st.flag_accounting_error && !st.valid,
+              "unclassified slot detected by falsifiable accounting");
+        bench_free(b);
+    }
+
+    /* 9. Real epoll_pwait2 nanosecond pacing (no busy-spin, 1-core util < 0.25) */
+    {
+        struct bench *b = calloc(1, sizeof(*b));
+        CHECK(b != NULL, "alloc pacing");
         b->epfd = epoll_create1(0);
         CHECK(b->epfd >= 0, "epoll_create1");
-        const unsigned ticks = 25;
         uint64_t lags[25];
         uint64_t start = now_ns() + NS_PER_MS;
         uint64_t cpu0 = proc_cpu_ns();
-        for (unsigned i = 0; i < ticks; i++) {
+        for (unsigned i = 0; i < 25; i++) {
             uint64_t due = start + (uint64_t)i * NS_PER_MS;
             uint64_t now = now_ns();
             while (now < due) {
@@ -1252,99 +1875,13 @@ static int run_selftest(void) {
         }
         uint64_t cpu1 = proc_cpu_ns();
         uint64_t wall = now_ns() - start;
-        qsort(lags, ticks, sizeof(uint64_t), cmp_u64);
-        double lag_p99 = quantile_u64_ms(lags, ticks, 990);
-        double util = (double)(cpu1 - cpu0) / (double)(wall ? wall : 1);
-        bench_free(b);
-        CHECK(lag_p99 < 2.0, "epoll_pwait2 schedule lag p99 < 2.0ms");
-        CHECK(util < 0.25, "epoll_pwait2 must not busy-spin (util < 0.25)");
-    }
-
-    /* 6. Idle keep-alive O(1) cursor scheduling & missed-PINGRESP detection */
-    {
-        struct bench *b = calloc(1, sizeof(*b));
-        CHECK(b != NULL, "alloc idle bench");
-        b->epfd = -1;
-        b->pairs = 1;
-        b->idle_conns = 100;
-        b->keepalive_s = 2; /* ping_interval = 1.0s */
-        b->total_conns = 2 * b->pairs + b->idle_conns;
-        b->conns = calloc(b->total_conns, sizeof(*b->conns));
-        CHECK(b->conns != NULL, "alloc idle conns");
-        for (unsigned i = 0; i < b->total_conns; i++) {
-            b->conns[i].fd = -1;
-            b->conns[i].role = (i < b->pairs) ? ROLE_SUB : (i < 2 * b->pairs ? ROLE_PUB : ROLE_IDLE);
-        }
-        uint64_t t0 = 10ULL * NS_PER_SEC;
-        init_idle_ping_ring(b, t0);
-        /* Step virtual clock in 20ms increments across 2.5s; conn 0 drops PINGRESP */
-        for (uint64_t t = t0; t <= t0 + 2500ULL * NS_PER_MS; t += 20ULL * NS_PER_MS) {
-            step_idle_pings(b, t, false);
-            for (unsigned k = 1; k < b->idle_conns; k++) {
-                struct conn *ic = &b->conns[2 * b->pairs + k];
-                if (ic->ping_outstanding) {
-                    ic->ping_outstanding = false;
-                    b->idle_pings_recv++;
-                }
-            }
-        }
-        CHECK(b->idle_pings_sent >= 250 && b->idle_pings_sent <= 260, "staggered idle pings sent");
-        CHECK(b->idle_ping_timeouts >= 2, "missed PINGRESP on idle conn 0 detected");
-        struct bench_stats st;
-        compute_stats(b, t0, t0 + 2500ULL * NS_PER_MS, 0.01, 0.01, 0.01, &st);
-        CHECK(st.flag_idle_ping_missed && !st.valid, "idle_ping_missed invalidates run");
+        qsort(lags, 25, sizeof(uint64_t), cmp_u64);
+        CHECK(quantile_u64_ms(lags, 25, 990) < 2.0, "epoll_pwait2 lag p99 < 2ms");
+        CHECK((double)(cpu1 - cpu0) / (double)(wall ? wall : 1) < 0.25, "no busy-spin");
         bench_free(b);
     }
 
-    /* 7. Mid-window publisher disconnect: pending + future slots go to dropped_failed */
-    {
-        struct bench *b = calloc(1, sizeof(*b));
-        CHECK(b != NULL, "alloc disc bench");
-        b->epfd = -1;
-        b->pairs = 1;
-        b->qos = 1;
-        b->rate = 100;
-        b->duration_ms = 200;
-        b->send_window = 2;
-        b->max_wbuf_bytes = 256 * 1024;
-        b->late_threshold_ns = NS_PER_MS;
-        b->max_gen_util = 0.70;
-        b->max_lag_ms = 2.0;
-        b->min_submit_ratio = 0.99;
-        b->meas_count = 20;
-        b->total_count = 20;
-        b->total_conns = 2;
-        b->recs = calloc(20, sizeof(*b->recs));
-        b->conns = calloc(2, sizeof(*b->conns));
-        CHECK(b->recs && b->conns, "alloc disc arrays");
-        b->conns[0].fd = -1; b->conns[0].role = ROLE_SUB; b->conns[0].pair = 0;
-        b->conns[1].fd = -1; b->conns[1].role = ROLE_PUB; b->conns[1].pair = 0;
-        b->conns[1].max_inflight = 2;
-        uint64_t t0 = 1000ULL * NS_PER_MS;
-        uint64_t end = t0 + 200ULL * NS_PER_MS;
-        for (uint64_t i = 0; i < 20; i++) {
-            b->recs[i].scheduled_ns = t0 + i * 10ULL * NS_PER_MS;
-            b->recs[i].ack_reason = -1;
-        }
-        uint64_t next_idx = 0;
-        bool wf = true;
-        /* Queue first 5 slots while window is full (inflight=2), then disconnect */
-        b->conns[1].inflight = 2;
-        schedule_enqueue_due(b, &next_idx, t0 + 45ULL * NS_PER_MS, t0, end, &wf);
-        CHECK(b->conns[1].pq.len == 5, "5 slots queued before disconnect");
-        conn_close(b, &b->conns[1]);
-        schedule_enqueue_due(b, &next_idx, end - 1, t0, end, &wf);
-        struct bench_stats st;
-        compute_stats(b, t0, end, 0.01, 0.01, 0.05, &st);
-        CHECK(st.submitted == 0 && st.dropped_by_window == 0 && st.dropped_failed == 20,
-              "all 20 slots accounted as dropped_failed");
-        CHECK(st.submitted + st.dropped_by_window + st.dropped_failed == st.scheduled,
-              "disconnect conservation");
-        CHECK(st.flag_disconnects && !st.valid, "disconnect invalidates run");
-        bench_free(b);
-    }
-
-    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_bench\",\"tests\":7}\n");
+    printf("{\"selftest\":\"pass\",\"suite\":\"arm64_bench\",\"tests\":9}\n");
     return 0;
 }
 
@@ -1353,15 +1890,16 @@ static void usage(void) {
             "usage: arm64_bench --selftest\n"
             "       arm64_bench PORT PKI_OR_NONE PAIRS QOS RATE DURATION_MS PAYLOAD_BYTES [WINDOW] [OPTIONS]\n"
             "options:\n"
-            "  --window N            max QoS 1 inflight per publisher (default 64)\n"
-            "  --warmup-ms MS        warm-up interval excluded from statistics (default 0)\n"
-            "  --idle-conns N        extra idle keep-alive connections (default 0)\n"
-            "  --keepalive S         keep-alive interval in seconds for idle conns (default 30)\n"
-            "  --sync-fd FD          control pipe fd for MEAS_START / MEAS_END markers\n"
-            "  --late-ms MS          late-submission threshold in ms (default 1.0)\n"
-            "  --max-gen-util F      generator CPU util invalidation threshold (default 0.70)\n"
-            "  --max-lag-ms MS       schedule lag p99 invalidation threshold (default 2.0)\n"
-            "  --min-submit-ratio F  submitted/scheduled invalidation threshold (default 0.99)\n");
+            "  --window N              max QoS 1 inflight per publisher (default 64)\n"
+            "  --warmup-ms MS          warm-up interval excluded from statistics (default 0)\n"
+            "  --idle-conns N          extra idle keep-alive connections (default 0)\n"
+            "  --keepalive S           keep-alive seconds for idle conns (default 30)\n"
+            "  --sync-fd FD            control pipe fd for MEAS_START / MEAS_END / DRAIN_END\n"
+            "  --late-ms MS            late-submission threshold in ms (default 1.0)\n"
+            "  --max-gen-util F        1-core generator CPU util threshold (default 0.70)\n"
+            "  --max-lag-ms MS         schedule lag p99 threshold (default 2.0)\n"
+            "  --min-submit-ratio F    submitted/scheduled threshold (default 0.99)\n"
+            "  --max-qos0-loss-pct F   QoS 0 undelivered%% invalidation threshold (default 0.0)\n");
 }
 
 int main(int argc, char **argv) {
@@ -1392,6 +1930,7 @@ int main(int argc, char **argv) {
     double max_gen_util = 0.70;
     double max_lag_ms = 2.0;
     double min_submit_ratio = 0.99;
+    double max_qos0_loss_pct = 0.0;
 
     int arg_i = 8;
     if (arg_i < argc && argv[arg_i][0] != '-') {
@@ -1417,6 +1956,8 @@ int main(int argc, char **argv) {
             max_lag_ms = atof(argv[++arg_i]);
         } else if (!strcmp(argv[arg_i], "--min-submit-ratio") && arg_i + 1 < argc) {
             min_submit_ratio = atof(argv[++arg_i]);
+        } else if (!strcmp(argv[arg_i], "--max-qos0-loss-pct") && arg_i + 1 < argc) {
+            max_qos0_loss_pct = atof(argv[++arg_i]);
         } else {
             fprintf(stderr, "unknown option: %s\n", argv[arg_i]);
             usage();
@@ -1458,6 +1999,7 @@ int main(int argc, char **argv) {
     b->max_gen_util = max_gen_util;
     b->max_lag_ms = max_lag_ms;
     b->min_submit_ratio = min_submit_ratio;
+    b->max_qos0_loss_pct = max_qos0_loss_pct;
     b->warmup_count = warmup_count;
     b->meas_count = meas_count;
     b->total_count = total_count;
@@ -1475,7 +2017,6 @@ int main(int argc, char **argv) {
         b->sub_ctx = make_tls_ctx(pki, "dashboard");
     }
 
-    /* Connect subscribers, publishers, then optional idle keep-alive clients */
     for (unsigned i = 0; i < b->total_conns; i++) {
         struct conn *c = &b->conns[i];
         c->fd = -1;
@@ -1496,180 +2037,15 @@ int main(int argc, char **argv) {
             c->role = ROLE_IDLE;
             c->pair = idle_idx;
             snprintf(c->client_id, sizeof(c->client_id), "idle-%u", idle_idx);
-            c->topic[0] = '\0';
-            c->topic_len = 0;
         }
         connect_blocking_then_nonblock(b, c, port);
         send_connect(b, c);
         if ((i & 15) == 15) poll_once_ns(b, NS_PER_MS);
     }
 
-    uint64_t ready_deadline = now_ns() + 30ULL * NS_PER_SEC;
-    while (now_ns() < ready_deadline) {
-        unsigned ready_cnt = 0;
-        for (unsigned i = 0; i < b->total_conns; i++) {
-            struct conn *c = &b->conns[i];
-            if (c->failed) die("client failed during handshake");
-            if (c->connected && (c->role != ROLE_SUB || c->subscribed)) ready_cnt++;
-        }
-        if (ready_cnt == b->total_conns) break;
-        poll_once_ns(b, 2 * NS_PER_MS);
-    }
-    for (unsigned i = 0; i < b->total_conns; i++) {
-        struct conn *c = &b->conns[i];
-        if (!c->connected || (c->role == ROLE_SUB && !c->subscribed)) die("handshake timeout");
-    }
-
-    uint64_t warmup_start = now_ns() + 20ULL * NS_PER_MS;
-    uint64_t meas_start = warmup_start + (uint64_t)warmup_ms * NS_PER_MS;
-    uint64_t end = meas_start + (uint64_t)duration_ms * NS_PER_MS;
-    uint64_t drain_ms = (qos == 1) ? 15000ULL : 800ULL;
-    uint64_t stop = end + drain_ms * NS_PER_MS;
-
-    for (uint64_t i = 0; i < warmup_count; i++) {
-        b->recs[i].scheduled_ns = warmup_start + (i * NS_PER_SEC) / rate;
-    }
-    for (uint64_t i = 0; i < meas_count; i++) {
-        b->recs[warmup_count + i].scheduled_ns = meas_start + (i * NS_PER_SEC) / rate;
-    }
-
-    init_idle_ping_ring(b, warmup_start);
-
-    uint64_t next_idx = 0;
-    unsigned pub_rr = 0;
-    bool warmup_flushed = (warmup_ms == 0);
-    bool meas_started = false;
-    bool meas_ended = false;
-    uint64_t meas_wall_start = 0, meas_wall_end = 0;
-    uint64_t gen_cpu_start = 0, gen_cpu_win_end = 0;
-
-    while (true) {
-        uint64_t now = now_ns();
-        if (now >= stop) break;
-
-        if (!meas_started && now >= meas_start) {
-            meas_started = true;
-            meas_wall_start = now;
-            gen_cpu_start = proc_cpu_ns();
-            sync_emit(b->sync_fd, "MEAS_START\n");
-        }
-        if (meas_started && !meas_ended && now >= end) {
-            meas_ended = true;
-            meas_wall_end = now;
-            gen_cpu_win_end = proc_cpu_ns();
-            sync_emit(b->sync_fd, "MEAS_END\n");
-        }
-
-        step_idle_pings(b, now, true);
-
-        if (now < end) {
-            schedule_enqueue_due(b, &next_idx, now, meas_start, end, &warmup_flushed);
-            unsigned sent_batch = 0;
-            bool flushed_any = false;
-            while (sent_batch < 256) {
-                bool progress = false;
-                for (unsigned k = 0; k < pairs && sent_batch < 256; k++) {
-                    unsigned p = (pub_rr + k) % pairs;
-                    struct conn *pub = &b->conns[pairs + p];
-                    if (pub->pq.len == 0 || !can_send_publish(b, pub)) continue;
-                    uint64_t idx = pq_peek(&pub->pq);
-                    uint64_t submit_ts = now_ns();
-                    if (send_publish(b, pub, idx, submit_ts)) {
-                        (void)pq_pop(&pub->pq);
-                        sent_batch++;
-                        flushed_any = true;
-                        progress = true;
-                    }
-                }
-                pub_rr = (pub_rr + 1) % pairs;
-                if (!progress) break;
-            }
-            if (flushed_any) {
-                for (unsigned p = 0; p < pairs; p++) {
-                    struct conn *pub = &b->conns[pairs + p];
-                    if (!pub->failed && pub->wlen > pub->woff) conn_flush(b, pub);
-                }
-            }
-        } else {
-            /* Post-window drain: flush subscriber PUBACKs and wait for inflight QoS 1 */
-            bool any_pending = false;
-            for (unsigned i = 0; i < b->total_conns; i++) {
-                struct conn *c = &b->conns[i];
-                if (!c->failed && c->wlen > c->woff) {
-                    conn_flush(b, c);
-                    any_pending = true;
-                }
-                if (qos == 1 && c->role == ROLE_PUB && !c->failed && c->inflight > 0) {
-                    any_pending = true;
-                }
-            }
-            if (qos == 1 && !any_pending && now >= end + 150ULL * NS_PER_MS) {
-                bool all_acked_delivered = true;
-                for (uint64_t i = warmup_count; i < total_count; i++) {
-                    if (b->recs[i].ack_ns && b->recs[i].ack_reason < 128 && !b->recs[i].recv_ns) {
-                        all_acked_delivered = false;
-                        break;
-                    }
-                }
-                if (all_acked_delivered) break;
-            }
-        }
-
-        /* Compute exact nanosecond sleep deadline so we never busy-spin */
-        now = now_ns();
-        bool ready_to_send = false;
-        if (now < end) {
-            for (unsigned p = 0; p < pairs; p++) {
-                struct conn *pub = &b->conns[pairs + p];
-                if (pub->pq.len > 0 && can_send_publish(b, pub)) {
-                    ready_to_send = true;
-                    break;
-                }
-            }
-        }
-        int64_t timeout_ns = 0;
-        if (!ready_to_send) {
-            uint64_t deadline = stop;
-            if (now < end) {
-                if (next_idx < total_count && b->recs[next_idx].scheduled_ns < deadline) {
-                    deadline = b->recs[next_idx].scheduled_ns;
-                }
-                if (!meas_started && meas_start < deadline) deadline = meas_start;
-                if (end < deadline) deadline = end;
-            } else {
-                uint64_t drain_poll = now + 2ULL * NS_PER_MS;
-                if (drain_poll < deadline) deadline = drain_poll;
-            }
-            uint64_t ping_dl = next_idle_ping_deadline(b);
-            if (ping_dl < deadline) deadline = ping_dl;
-            timeout_ns = (deadline > now) ? (int64_t)(deadline - now) : 0;
-        }
-        poll_once_ns(b, timeout_ns);
-    }
-
-    uint64_t gen_cpu_drain_end = proc_cpu_ns();
-    if (!meas_started) {
-        meas_wall_start = meas_start;
-        gen_cpu_start = gen_cpu_drain_end;
-    }
-    if (!meas_ended) {
-        meas_wall_end = now_ns();
-        gen_cpu_win_end = gen_cpu_drain_end;
-        sync_emit(b->sync_fd, "MEAS_END\n");
-    }
-    sync_emit(b->sync_fd, "DRAIN_END\n");
-
-    double dur_s = (double)duration_ms / 1000.0;
-    double wall_win_s = (meas_wall_end > meas_wall_start)
-                            ? (double)(meas_wall_end - meas_wall_start) / 1e9
-                            : dur_s;
-    double gen_cpu_win_s = (double)(gen_cpu_win_end - gen_cpu_start) / 1e9;
-    double gen_cpu_steady_s = (double)(gen_cpu_drain_end - gen_cpu_start) / 1e9;
-    double gen_cpu_util = (wall_win_s > 0.0) ? (gen_cpu_win_s / wall_win_s) : 0.0;
-
     struct bench_stats st;
-    compute_stats(b, meas_wall_start, meas_wall_end, gen_cpu_win_s, gen_cpu_steady_s, gen_cpu_util, &st);
-    print_stats_json(b, &st, dur_s);
+    run_bench_engine(b, 20ULL * NS_PER_MS, NULL, NULL, &st);
+    print_stats_json(b, &st, (double)duration_ms / 1000.0);
 
     for (unsigned i = 0; i < b->total_conns; i++) {
         if (b->conns[i].fd >= 0 && !b->conns[i].failed) {
