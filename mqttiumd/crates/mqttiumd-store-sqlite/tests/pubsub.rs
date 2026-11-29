@@ -577,14 +577,7 @@ fn a_never_started_claim_is_ended_once_by_its_guarded_finish_across_reopens() {
 /// is refused there instead of reaching the encoder of every target.
 #[test]
 fn a_corrupt_topic_name_is_refused_where_the_row_is_read() {
-    for name in [
-        b"".as_slice(),
-        b"a/+",
-        b"a/#",
-        b"#",
-        b"bad\0",
-        b"\xff",
-    ] {
+    for name in [b"".as_slice(), b"a/+", b"a/#", b"#", b"bad\0", b"\xff"] {
         let path = fresh_path("invalid-topic-name");
         let mut world = World::new(&|incarnation, limits| {
             SqliteStore::create(&path, incarnation, limits).unwrap()
