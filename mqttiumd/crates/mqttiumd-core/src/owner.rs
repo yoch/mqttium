@@ -2429,11 +2429,12 @@ impl Owner {
     /// table it joins: a route with the routes, a session with the
     /// sessions, an exchange with the sessions and the exchanges. The page
     /// that closes the inventory compares every route with every session.
+    #[inline]
     fn cost(&self, input: &Input) -> WorkUnits {
         if matches!(input, Input::MessageClock { .. }) {
             return WorkUnits::ZERO;
         }
-        let Input::Recovery { facts, last } = input else {
+        if !matches!(input, Input::Recovery { .. }) {
             return WorkUnits::new(
                 1u64.saturating_add(self.pubsub.work_bound(input))
                     .saturating_add(self.session_work_bound(input))
@@ -2451,6 +2452,17 @@ impl Owner {
                         },
                     ),
             );
+        }
+        self.recovery_cost(input)
+    }
+
+    /// The work of a recovery page: a comparison per fact, and the whole
+    /// table on the last page. Only startup reads one.
+    #[cold]
+    #[inline(never)]
+    fn recovery_cost(&self, input: &Input) -> WorkUnits {
+        let Input::Recovery { facts, last } = input else {
+            return WorkUnits::ZERO;
         };
         let routes = capacity_of(self.routes.capacity());
         let sessions = capacity_of(self.sessions.capacity());
