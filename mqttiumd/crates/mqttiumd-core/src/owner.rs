@@ -1028,7 +1028,9 @@ struct Draft {
 }
 
 impl Draft {
-    /// Adds an effect under the next effect identity.
+    /// Adds an effect under the next effect identity. Inlined, so that
+    /// the effect is built in its place of the transition.
+    #[inline]
     fn emit(&mut self, effect: Effect) -> Result<EffectId, Stop> {
         let Some(place) = self.effects.items.get_mut(self.effects.count) else {
             return Err(Stop::Fatal(CoreFault::ReservationOverrun));
