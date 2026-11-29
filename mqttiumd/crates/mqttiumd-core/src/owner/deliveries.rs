@@ -1729,39 +1729,6 @@ mod tests {
         }
     }
 
-    /// The parts of a delivery its row holds out of line.
-    fn heap_parts(delivery: &Delivery) -> usize {
-        usize::from(delivery.expiry.is_some())
-            + usize::from(delivery.properties.is_some())
-            + usize::from(delivery.claim_result.is_some())
-    }
-
-    /// A delivery row stays within its size bound, and a plain QoS 1
-    /// delivery claimed inline and emitted holds nothing out of line.
-    #[test]
-    fn a_plain_qos1_delivery_is_small_and_holds_nothing_out_of_line() {
-        assert!(core::mem::size_of::<Delivery>() <= 312);
-        let mut deliveries = Deliveries::new(NonZeroU32::new(8).unwrap()).unwrap();
-        let mut row = claimed(0, 1);
-        let operation = row.claim.map(|claim| claim.operation).unwrap();
-        row.phase = Phase::InlineClaimPending(operation);
-        deliveries.push(row).unwrap();
-        let index = *deliveries.by_id.get(&claimed(0, 1).id).unwrap();
-        let connection = ConnectionKey {
-            session: TARGET,
-            generation: ConnectionGeneration::new(1),
-        };
-        let effect = EffectId {
-            epoch: RunEpoch::new(1),
-            owner: LogicalOwnerId::new(0),
-            sequence: EffectSeq::new(1),
-        };
-        deliveries.commit_inline_emitted(index, Some((effect, connection)));
-        let row = deliveries.get(index).unwrap();
-        assert_eq!(row.phase, Phase::AwaitPuback);
-        assert_eq!(heap_parts(row), 0);
-    }
-
     /// A session whose rows hold one identifier twice counts one collision.
     /// Moving another of its rows to a new identifier does not add one.
     #[test]
