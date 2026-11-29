@@ -5100,7 +5100,7 @@ impl Runtime<'_> {
         body: impl Into<net::FrameBytes>,
         observed: net::FrameObservation,
     ) -> Result<(), Failure> {
-        let body = body.into();
+        let mut body = body.into();
         let (has_wire_progress, version) = match self.peers.get(&generation) {
             Some(peer) => (peer.io.has_pending_wire_progress(), peer.version),
             None => {
@@ -5124,10 +5124,10 @@ impl Runtime<'_> {
         {
             return self.header_refused(generation, "packet_too_large");
         }
-        let mut decoded = match codec::decode_for_with_cache(
+        let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
-            &body,
+            &mut body,
             BOUNDS,
             Some(&mut self.topic_cache),
         ) {

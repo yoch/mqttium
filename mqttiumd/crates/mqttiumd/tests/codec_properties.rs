@@ -5,6 +5,7 @@
 //! reader consistent on a few hundred thousand inputs per run.
 
 use mqttiumd::codec::{self, Bounds, ErrorKind, Version};
+use mqttiumd::net::FrameBytes;
 use mqttiumd_contract::packet::SharedBytes;
 
 const BOUNDS: Bounds = Bounds {
@@ -136,13 +137,32 @@ fn the_decoder_is_total_on_arbitrary_bodies() {
         let first = generator.next() as u8;
         let body = generator.bytes(length);
         for version in [Version::V5, Version::V311] {
-            if let Err(error) = codec::decode_for(version, first, &body, BOUNDS) {
+            let decoded = codec::decode_for(version, first, &body, BOUNDS);
+            if let Err(error) = decoded {
                 assert!(
                     !error.code().is_empty(),
                     "iteration {iteration}: empty refusal code"
                 );
             }
+            assert_frame_decodes_as(version, first, &body, &decoded, iteration);
         }
+    }
+}
+
+/// The decoder that keeps the frame gives what the copying one gives, and
+/// leaves a refused frame as it was.
+fn assert_frame_decodes_as(
+    version: Version,
+    first: u8,
+    body: &[u8],
+    expected: &Result<codec::Packet, codec::Error>,
+    iteration: usize,
+) {
+    let mut frame = FrameBytes::from_slice(body);
+    let kept = codec::decode_frame(version, first, &mut frame, BOUNDS, None);
+    assert_eq!(&kept, expected, "iteration {iteration}: decode_frame differs");
+    if kept.is_err() {
+        assert_eq!(frame.as_slice(), body, "iteration {iteration}: frame changed");
     }
 }
 
@@ -188,7 +208,8 @@ fn damaged_valid_packets_are_decoded_or_refused_without_panic() {
                 }
             }
             for version in [Version::V5, Version::V311] {
-                let _ = codec::decode_for(version, first, &body, BOUNDS);
+                let decoded = codec::decode_for(version, first, &body, BOUNDS);
+                assert_frame_decodes_as(version, first, &body, &decoded, 0);
             }
         }
     }

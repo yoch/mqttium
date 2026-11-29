@@ -13,6 +13,8 @@ use mqttiumd_contract::pubsub::{FilterList, MAX_FILTERS, SubscriptionFilter, Sub
 use mqttiumd_contract::session::SessionExpiry;
 use mqttiumd_contract::will::{MAX_WILL_PAYLOAD_BYTES, MAX_WILL_TOPIC_BYTES, WillSpec};
 
+use crate::net::FrameBytes;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Version {
     V311 = 4,
@@ -769,13 +771,13 @@ impl TopicCache {
     }
 }
 
-fn publish(
+fn valid_publish(
     version: Version,
     first: u8,
     body: &[u8],
     bounds: Bounds,
     mut topic_cache: Option<&mut TopicCache>,
-) -> Result<Packet, Error> {
+) -> Result<ValidPublish, Error> {
     let mut input = Cursor::new(body);
     let topic_bytes = input.string()?;
     let qos = Qos::from_wire((first >> 1) & 3).ok_or_else(|| malformed("InvalidQos"))?;
@@ -811,18 +813,16 @@ fn publish(
             None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
                 .map_err(|_| oversized("TopicTooLarge"))?,
         };
-        let payload = SharedBytes::copy_from(payload, bounds.max_payload)
-            .map_err(|_| oversized("PayloadTooLarge"))?;
-        return Ok(Packet::Core(InboundPacket::Publish {
+        return Ok(ValidPublish {
             topic,
             qos,
             retain: first & 1 != 0,
             dup: first & 8 != 0,
             packet_id,
-            expiry: None,
             properties: None,
-            payload,
-        }));
+            interval: None,
+            payload_start: input.at,
+        });
     }
     let props = versioned_properties(version, &mut input, Context::Publish)?;
     // No Topic Alias reaches this point: Topic Alias Maximum 0 was announced
@@ -911,22 +911,68 @@ fn publish(
         None => SharedBytes::copy_from(topic_bytes, bounds.max_topic)
             .map_err(|_| oversized("TopicTooLarge"))?,
     };
-    let payload = SharedBytes::copy_from(payload, bounds.max_payload)
-        .map_err(|_| oversized("PayloadTooLarge"))?;
-    let packet = InboundPacket::Publish {
+    Ok(ValidPublish {
         topic,
         qos,
         retain: first & 1 != 0,
         dup: first & 8 != 0,
         packet_id,
-        expiry: None,
         properties: publish_props,
-        payload,
-    };
-    Ok(match props.message_expiry {
-        Some(interval) => Packet::TimedPublish { packet, interval },
-        None => Packet::Core(packet),
+        interval: props.message_expiry,
+        payload_start: body.len() - payload.len(),
     })
+}
+
+/// A validated PUBLISH whose payload is still in its frame, from
+/// `payload_start` to the end. Every field and bound has been checked.
+struct ValidPublish {
+    topic: SharedBytes,
+    qos: Qos,
+    retain: bool,
+    dup: bool,
+    packet_id: Option<InboundPacketId>,
+    properties: Option<Arc<PublishProperties>>,
+    interval: Option<u32>,
+    payload_start: usize,
+}
+
+impl ValidPublish {
+    fn with_payload(self, payload: SharedBytes) -> Packet {
+        let packet = InboundPacket::Publish {
+            topic: self.topic,
+            qos: self.qos,
+            retain: self.retain,
+            dup: self.dup,
+            packet_id: self.packet_id,
+            expiry: None,
+            properties: self.properties,
+            payload,
+        };
+        match self.interval {
+            Some(interval) => Packet::TimedPublish { packet, interval },
+            None => Packet::Core(packet),
+        }
+    }
+
+    /// Whether the payload keeps the frame's allocation instead of a copy:
+    /// it does when the bytes before it are no more than the payload, so
+    /// the frame holds at most twice the payload's bytes alive.
+    fn shares_frame(&self, frame_len: usize) -> bool {
+        self.payload_start <= frame_len - self.payload_start
+    }
+}
+
+fn publish(
+    version: Version,
+    first: u8,
+    body: &[u8],
+    bounds: Bounds,
+    topic_cache: Option<&mut TopicCache>,
+) -> Result<Packet, Error> {
+    let valid = valid_publish(version, first, body, bounds, topic_cache)?;
+    let payload = SharedBytes::copy_from(&body[valid.payload_start..], bounds.max_payload)
+        .map_err(|_| oversized("PayloadTooLarge"))?;
+    Ok(valid.with_payload(payload))
 }
 
 fn pubrel(version: Version, body: &[u8]) -> Result<Packet, Error> {
@@ -1201,6 +1247,59 @@ fn qos2_ack(version: Version, kind: Qos2Ack, body: &[u8]) -> Result<Packet, Erro
     }))
 }
 
+/// Decode a complete packet body the decoder may keep. A PUBLISH payload
+/// shares the frame's allocation where `ValidPublish::shares_frame` allows
+/// it, and the frame is taken only on success: after an error `body` is
+/// unchanged. Any other packet is decoded as `decode_for_with_cache` does.
+pub fn decode_frame(
+    version: Version,
+    first: u8,
+    body: &mut FrameBytes,
+    bounds: Bounds,
+    topic_cache: Option<&mut TopicCache>,
+) -> Result<Packet, Error> {
+    let FrameBytes::Heap(frame) = body else {
+        return decode_for_with_cache(version, first, body, bounds, topic_cache);
+    };
+    if first >> 4 != 3 {
+        return decode_for_with_cache(version, first, frame, bounds, topic_cache);
+    }
+    frame_admitted(first, frame.len(), bounds)?;
+    let valid = valid_publish(version, first, frame, bounds, topic_cache)?;
+    let payload = if valid.shares_frame(frame.len()) {
+        SharedBytes::tail_of(std::mem::take(frame), valid.payload_start, bounds.max_payload)
+    } else {
+        SharedBytes::copy_from(&frame[valid.payload_start..], bounds.max_payload)
+    }
+    .map_err(|_| oversized("PayloadTooLarge"))?;
+    Ok(valid.with_payload(payload))
+}
+
+/// The flags of `first` and a body of `len` bytes fit a packet of the
+/// broker's bounds.
+fn frame_admitted(first: u8, len: usize, bounds: Bounds) -> Result<(), Error> {
+    flags(first)?;
+    if len > 268_435_455 {
+        return Err(oversized("PacketTooLarge"));
+    }
+    let variable = if len < 128 {
+        1
+    } else if len < 16_384 {
+        2
+    } else if len < 2_097_152 {
+        3
+    } else {
+        4
+    };
+    if len
+        .checked_add(variable + 1)
+        .is_none_or(|n| n > bounds.max_packet)
+    {
+        return Err(oversized("PacketTooLarge"));
+    }
+    Ok(())
+}
+
 /// Decode a complete packet body. No application-owned bytes are copied
 /// until field and profile validation have completed.
 pub fn decode(first: u8, body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
@@ -1223,26 +1322,7 @@ pub fn decode_for_with_cache(
     bounds: Bounds,
     topic_cache: Option<&mut TopicCache>,
 ) -> Result<Packet, Error> {
-    flags(first)?;
-    if body.len() > 268_435_455 {
-        return Err(oversized("PacketTooLarge"));
-    }
-    let variable = if body.len() < 128 {
-        1
-    } else if body.len() < 16_384 {
-        2
-    } else if body.len() < 2_097_152 {
-        3
-    } else {
-        4
-    };
-    if body
-        .len()
-        .checked_add(variable + 1)
-        .is_none_or(|n| n > bounds.max_packet)
-    {
-        return Err(oversized("PacketTooLarge"));
-    }
+    frame_admitted(first, body.len(), bounds)?;
     match first >> 4 {
         1 => client_connect(body, bounds),
         3 => publish(version, first, body, bounds, topic_cache),
@@ -1377,7 +1457,6 @@ pub fn encode_frame_bytes(
     version: Version,
     frame: OutboundFrame,
 ) -> Result<crate::net::FrameBytes, Error> {
-    use crate::net::FrameBytes;
     let ack = |first: u8, packet_id: InboundPacketId, reason: AckReason| {
         let reason = match reason {
             AckReason::Success => 0,
@@ -3309,5 +3388,32 @@ mod tests {
         }
         assert!(attempts < 2048);
         println!("bounded codec exploration: 256 headers and {attempts} bodies");
+    }
+
+    #[test]
+    fn a_publish_frame_lends_its_allocation_to_a_payload_that_dominates_it() {
+        let mut body = b"\0\x01t\0\x01\0".to_vec();
+        body.extend_from_slice(&[7; 64]);
+        let mut frame = FrameBytes::from(body.clone());
+        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
+        assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
+        assert!(frame.is_empty(), "the frame became the payload");
+
+        // A payload smaller than what precedes it is copied: the frame is
+        // not kept alive for it.
+        let mut body = b"\0\x20".to_vec();
+        body.extend_from_slice(&[b'a'; 32]);
+        body.extend_from_slice(b"\0\x01\0p");
+        let mut frame = FrameBytes::from(body.clone());
+        let kept = decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).expect("valid");
+        assert_eq!(kept, decode(0x32, &body, BOUNDS).expect("valid"));
+        assert_eq!(frame.as_slice(), body.as_slice());
+
+        // A refused frame is left whole.
+        let mut body = b"\0\x01#\0\x01\0".to_vec();
+        body.extend_from_slice(&[7; 64]);
+        let mut frame = FrameBytes::from(body.clone());
+        assert!(decode_frame(Version::V5, 0x32, &mut frame, BOUNDS, None).is_err());
+        assert_eq!(frame.as_slice(), body.as_slice());
     }
 }
