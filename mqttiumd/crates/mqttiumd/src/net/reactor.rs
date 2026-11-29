@@ -850,7 +850,9 @@ pub(crate) fn read_bytes() -> u64 {
     READ.with(std::cell::Cell::get)
 }
 
-/// Experiment toggles (round 10), `MQTTIUMD_E3` bits, read once.
+/// Experiment toggles (round 10), `MQTTIUMD_E3` bits, read once. Default
+/// E3c only: E3b fails `single_owner_serves_a_quiet_peer_and_its_timers_
+/// beside_a_large_payload_flood` about half the time (PINGREQ p99 76-120 ms).
 #[allow(dead_code)]
 pub(crate) const E3A: u32 = 1;
 pub(crate) const E3B: u32 = 2;
@@ -864,7 +866,7 @@ pub(crate) fn e3(bit: u32) -> bool {
         std::env::var("MQTTIUMD_E3")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(E3A | E3B | E3C)
+            .unwrap_or(E3C)
     }) & bit
         != 0
 }
