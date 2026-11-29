@@ -4123,6 +4123,83 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
     });
 }
 
+/// A client cannot make a journal record exceed its 2,048-byte budget
+/// (which would set the journal's lost flag and fail the run). The only
+/// records carrying client text are `message_expiry_received` and the
+/// `command_submitted` of an expiring publication: both cut the topic to
+/// 256 characters, and a topic has at most 1,024 bytes. The codec refuses
+/// control characters, so a character's JSON form is at most four raw
+/// bytes (two for an escaped quote or backslash): 1,024 bytes of topic at
+/// most, and the largest record (1,603 bytes when written) stays inside.
+#[test]
+fn the_largest_client_topic_fits_the_journal_record_budget() {
+    use crate::session_time::testing::FakeClock;
+    let clock = Arc::new(FakeClock::new(SessionClockReading {
+        domain: [0xab; 32],
+        tick: u64::MAX / 2,
+    }));
+    with_runtime_clock(128, clock, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        let mut frames = connect_then_subscribe(b"journal-budget");
+        frames.truncate(2 + usize::from(frames[1]));
+        // 256 characters of four bytes each: the 1,024-byte topic limit, all
+        // journalled, raw. (256 quotes would journal as 512 bytes.)
+        let topic = "\u{1D11E}".repeat(256).into_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(&u16::try_from(topic.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(&topic);
+        body.extend_from_slice(&[0, 1, 5, 2, 0xff, 0xff, 0xff, 0xfe, b'v']);
+        let mut publish = vec![0x32];
+        let mut remaining = body.len();
+        loop {
+            let byte = (remaining % 128) as u8;
+            remaining /= 128;
+            publish.push(if remaining > 0 { byte | 128 } else { byte });
+            if remaining == 0 {
+                break;
+            }
+        }
+        publish.extend_from_slice(&body);
+        frames.extend_from_slice(&publish);
+        client.write_all(&frames).unwrap();
+        let path = directory.join("events.jsonl");
+        let both = |path: &Path| {
+            let text = std::fs::read_to_string(path).unwrap();
+            ["message_expiry_received", "command_submitted"]
+                .iter()
+                .all(|kind| {
+                    text.lines()
+                        .any(|line| line.contains(kind) && line.contains("\u{1D11E}\u{1D11E}"))
+                })
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !both(&path) && Instant::now() < deadline {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            both(&path),
+            "both records with the topic were journalled: {}",
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|l| l.chars().take(200).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(!runtime.events.lost_records(), "a record was lost");
+        let largest = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| line.len() + 1)
+            .max()
+            .unwrap();
+        eprintln!("largest journal record: {largest} bytes");
+        assert!(largest <= 2048 - 256, "{largest} bytes is near the budget");
+        let _ = generation;
+    });
+}
+
 #[test]
 fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
     use crate::session_time::testing::FakeClock;
