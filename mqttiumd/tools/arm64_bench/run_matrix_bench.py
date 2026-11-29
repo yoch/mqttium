@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Adversarial & balanced ARM64 load matrix runner:
    fan-out (1:N), fan-in (N:1), slow-subscriber isolation, session churn under QoS 1,
-   and mixed 256B + 64KiB workloads across mqttiumd (volatile/log) and Mosquitto.
+   idle keep-alive connections, and mixed 256B + 64KiB workloads across mqttiumd and Mosquitto.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import time
 
-from run_arm64_bench import children_cpu_seconds, mosquitto_identity, process_cpu_seconds
+from run_arm64_bench import (
+    mosquitto_identity,
+    run_driver_with_sync,
+)
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -48,6 +50,14 @@ def wait_port(port: int, timeout: float = 5.0) -> None:
     raise RuntimeError(f"broker did not listen on 127.0.0.1:{port}")
 
 
+def _int_flag(args: list[str], flag: str, default: int) -> int:
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return int(args[idx + 1])
+    return default
+
+
 def run_case(
     driver: Path,
     label: str,
@@ -59,8 +69,32 @@ def run_case(
     work_dir: str,
     broker_cpus: str,
     gen_cpus: str,
+    *,
+    send_window: int = 256,
+    warmup_ms: int = 500,
+    idle_conns: int = 0,
+    keepalive_s: int = 30,
 ) -> dict:
     port = free_port()
+    eff_args = list(case_args)
+    if "--window" not in eff_args:
+        eff_args += ["--window", str(send_window)]
+    if "--warmup-ms" not in eff_args:
+        eff_args += ["--warmup-ms", str(warmup_ms)]
+    if idle_conns > 0 and "--idle-conns" not in eff_args:
+        eff_args += ["--idle-conns", str(idle_conns), "--keepalive", str(keepalive_s)]
+
+    eff_window = _int_flag(eff_args, "--window", send_window)
+    eff_warmup = _int_flag(eff_args, "--warmup-ms", warmup_ms)
+    eff_dur = _int_flag(eff_args, "--duration-ms", 2000)
+    eff_idle = _int_flag(eff_args, "--idle-conns", idle_conns)
+    groups = _int_flag(eff_args, "--groups", 1)
+    pubs = _int_flag(eff_args, "--pubs-per-group", 1)
+    subs = _int_flag(eff_args, "--subs-per-group", 1)
+    large_pairs = _int_flag(eff_args, "--large-pairs", 0)
+    churners = _int_flag(eff_args, "--churners", 0)
+    needed_conns = max(1024, groups * (pubs + subs) + 2 * large_pairs + churners + eff_idle + 128)
+
     with tempfile.TemporaryDirectory(dir=work_dir, prefix=f"matrix-{label}-") as td:
         td_path = Path(td)
         if kind == "mqttiumd":
@@ -69,8 +103,9 @@ def run_case(
                 "--listen", f"127.0.0.1:{port}",
                 "--events", str(td_path / "events.jsonl"),
                 "--event-level", "ops",
-                "--max-connections", "1024",
             ]
+            if "--max-connections" not in extra:
+                cmd += ["--max-connections", str(needed_conns)]
             if "--no-db" not in extra:
                 cmd += ["--db", str(td_path / "store.sqlite")]
             cmd += [a for a in extra if a != "--no-db"]
@@ -79,7 +114,7 @@ def run_case(
             conf.write_text(
                 f"listener {port} 127.0.0.1\n"
                 "max_connections -1\n"
-                "max_inflight_messages 64\n"
+                f"max_inflight_messages {eff_window}\n"
                 "max_queued_messages 0\n"
                 "allow_anonymous true\n"
                 "persistence false\n"
@@ -95,18 +130,19 @@ def run_case(
             gen_cmd = [
                 "taskset", "-c", gen_cpus, str(driver),
                 "--host", "127.0.0.1", "--port", str(port),
-                *case_args,
+                *eff_args,
             ]
-            broker_before = process_cpu_seconds(proc.pid)
-            generator_before = children_cpu_seconds()
-            res = subprocess.run(gen_cmd, capture_output=True, text=True, check=True)
-            generator_cpu = children_cpu_seconds() - generator_before
-            broker_cpu = process_cpu_seconds(proc.pid) - broker_before
-            data = json.loads(res.stdout.strip().splitlines()[-1])
-            # CPU while the driver ran: the broker's start and stop are not
-            # counted.
+            timeout_s = max(45.0, (eff_warmup + eff_dur) / 1000.0 + 35.0)
+            rc, stdout, stderr, broker_cpu, gen_proc_cpu, synced = run_driver_with_sync(
+                gen_cmd, proc.pid, timeout_s=timeout_s
+            )
+            if rc != 0:
+                raise RuntimeError(f"matrix driver failed ({rc}): {stderr}")
+            data = json.loads(stdout.strip().splitlines()[-1])
             data["broker_cpu_s"] = broker_cpu
-            data["generator_cpu_s"] = generator_cpu
+            data["broker_cpu_synced"] = synced
+            data["generator_cpu_process_s"] = gen_proc_cpu
+            data["generator_cpu_s"] = data.get("generator_cpu_steady_s", gen_proc_cpu)
             data["label"] = label
             data["case"] = case_name
             return data
@@ -131,6 +167,26 @@ SCENARIOS: list[tuple[str, list[str]]] = [
 ]
 
 
+def format_matrix_line(label: str, r: dict) -> str:
+    d = r["deliv_fast_ms"]
+    p999 = d[3] if len(d) > 3 else d[2]
+    ds = r.get("deliv_fast_submit_ms", d)
+    lag = r.get("schedule_lag_ms", [0.0, 0.0, 0.0, 0.0])
+    gen_u = r.get("generator_cpu_util", 0.0)
+    valid = r.get("valid", True)
+    reasons = ",".join(r.get("invalid_reasons", []))
+    status = "ok" if valid else f"INVALID({reasons})"
+    return (
+        f"{label:16s} pub={r['pub_mps']:8.0f}/s deliv={r['deliv_fast_mps']:8.0f}/s "
+        f"sub={r['submitted_fast']:6d}/{r.get('scheduled_fast', r['submitted_fast']):6d} "
+        f"late={r.get('submitted_late_fast', 0):5d} wdrop={r.get('dropped_by_window_fast', 0):5d} "
+        f"ok={r['acked_ok_fast']:6d} ref={r['acked_refused_fast']:4d}(80:{r['refused_0x80']},97:{r['refused_0x97']}) "
+        f"loss={r['loss_fast_pct']:5.2f}% disc={r['disconnects_fast']} churn={r['churn_completed']:3d} "
+        f"co_p50/p99/p99.9={d[0]:5.2f}/{d[2]:5.2f}/{p999:5.2f}ms sub_p99={ds[2]:5.2f}ms "
+        f"lag_p99={lag[2]:4.2f}ms gen_u={gen_u:.2f} {status}"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=str(REPO / "target/dist/mqttiumd"))
@@ -141,6 +197,11 @@ def main() -> None:
     ap.add_argument("--only", choices=["all", "volatile", "log", "mosquitto"], default="all")
     ap.add_argument("--delivery-shards", type=int, default=0)
     ap.add_argument("--io-threads", type=int, default=2)
+    ap.add_argument("--window", type=int, default=256)
+    ap.add_argument("--warmup-ms", type=int, default=500)
+    ap.add_argument("--idle-conns", type=int, default=0)
+    ap.add_argument("--keepalive", type=int, default=30)
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid")
     ap.add_argument("--cases", default="")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -161,6 +222,7 @@ def main() -> None:
 
     wanted = {c.strip() for c in args.cases.split(",") if c.strip()}
     rows = []
+    any_invalid = False
     for case_name, case_args in SCENARIOS:
         if wanted and case_name not in wanted:
             continue
@@ -169,20 +231,21 @@ def main() -> None:
             r = run_case(
                 driver, label, kind, binary, extra, case_name, case_args,
                 args.work_dir, args.broker_cpus, args.gen_cpus,
+                send_window=args.window,
+                warmup_ms=args.warmup_ms,
+                idle_conns=args.idle_conns,
+                keepalive_s=args.keepalive,
             )
             if kind == "mosquitto":
                 r["reference"] = reference
             rows.append(r)
-            d = r["deliv_fast_ms"]
-            print(
-                f"{label:16s} pub={r['pub_mps']:8.0f}/s deliv={r['deliv_fast_mps']:8.0f}/s "
-                f"ok={r['acked_ok_fast']:6d} ref={r['acked_refused_fast']:4d}(80:{r['refused_0x80']},97:{r['refused_0x97']}) "
-                f"loss={r['loss_fast_pct']:5.2f}% disc={r['disconnects_fast']} churn={r['churn_completed']:3d} "
-                f"p50/p99={d[0]:6.2f}/{d[2]:6.2f}ms",
-                flush=True,
-            )
+            if not r.get("valid", True):
+                any_invalid = True
+            print(format_matrix_line(label, r), flush=True)
     if args.out:
         Path(args.out).write_text(json.dumps(rows, indent=2))
+    if args.strict and any_invalid:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

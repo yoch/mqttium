@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import select
 import signal
 import socket
 import subprocess
@@ -29,7 +30,7 @@ def mosquitto_identity(binary: Path | str) -> dict:
 
 
 def process_cpu_seconds(pid: int) -> float:
-    """User and system CPU seconds of a live process, from /proc."""
+    """User and system CPU seconds of a live process (all threads), from /proc."""
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
@@ -38,6 +39,72 @@ def children_cpu_seconds() -> float:
     """User and system CPU seconds of the children this process waited for."""
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
+
+
+def run_driver_with_sync(
+    dcmd: list[str],
+    broker_pid: int,
+    timeout_s: float = 45.0,
+) -> tuple[int, str, str, float, float, bool]:
+    """Run a C driver with --sync-fd so broker CPU strictly brackets [MEAS_START, MEAS_END].
+
+    Excludes connect/TLS handshakes, warm-up traffic, and disconnect teardown from broker_cpu_s.
+    Falls back to process-lifetime bracketing if the driver exits before emitting markers.
+    """
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(w_fd, True)
+    broker_fallback_before = process_cpu_seconds(broker_pid)
+    gen_before = children_cpu_seconds()
+    broker_meas_before: float | None = None
+    broker_meas_after: float | None = None
+
+    proc_gen = subprocess.Popen(
+        [*dcmd, "--sync-fd", str(w_fd)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        pass_fds=(w_fd,),
+        text=True,
+    )
+    os.close(w_fd)
+
+    deadline = time.monotonic() + timeout_s
+    buf = b""
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                proc_gen.kill()
+                proc_gen.wait()
+                raise subprocess.TimeoutExpired(dcmd, timeout_s)
+            ready, _, _ = select.select([r_fd], [], [], min(rem, 0.5))
+            if not ready:
+                if proc_gen.poll() is not None:
+                    break
+                continue
+            chunk = os.read(r_fd, 4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                tag = raw_line.decode("ascii", errors="ignore").strip()
+                if tag == "MEAS_START":
+                    broker_meas_before = process_cpu_seconds(broker_pid)
+                elif tag == "MEAS_END":
+                    broker_meas_after = process_cpu_seconds(broker_pid)
+    finally:
+        os.close(r_fd)
+
+    rem = max(0.5, deadline - time.monotonic())
+    stdout, stderr = proc_gen.communicate(timeout=rem)
+    gen_proc_cpu = children_cpu_seconds() - gen_before
+    synced = broker_meas_before is not None and broker_meas_after is not None
+    if broker_meas_after is None:
+        broker_meas_after = process_cpu_seconds(broker_pid)
+    broker_cpu = broker_meas_after - (
+        broker_meas_before if broker_meas_before is not None else broker_fallback_before
+    )
+    return proc_gen.returncode, stdout, stderr, broker_cpu, gen_proc_cpu, synced
 
 
 def free_port() -> int:
@@ -59,7 +126,7 @@ def ensure_driver(build_dir: Path | None = None) -> Path:
     return exe
 
 
-def make_pki(root: Path, max_pairs: int) -> Path:
+def make_pki(root: Path, max_pairs: int, idle_conns: int = 0) -> Path:
     pki = root / "pki"
     subprocess.run(
         [sys.executable, str(REPO / "preview/demo-pki.py"), str(pki)],
@@ -69,7 +136,10 @@ def make_pki(root: Path, max_pairs: int) -> Path:
     pol = pki / "identities.json"
     data = json.loads(pol.read_text())
     for ident, prefix in zip(data["principals"], ("sensor", "dashboard"), strict=True):
-        ident["client_ids"] = [f"{prefix}-{n}" for n in range(max_pairs)]
+        cids = [f"{prefix}-{n}" for n in range(max_pairs)]
+        if prefix == "dashboard" and idle_conns > 0:
+            cids.extend(f"idle-{n}" for n in range(idle_conns))
+        ident["client_ids"] = cids
         ident["publish"] = ["atelier/load"] if prefix == "sensor" else []
         ident["subscribe"] = ["atelier/load"] if prefix == "dashboard" else []
     pol.write_text(json.dumps(data, indent=2) + "\n")
@@ -120,8 +190,14 @@ def run_one(
     broker_cpus: str,
     gen_cpus: str,
     work_dir: str = "/var/tmp",
+    *,
+    send_window: int = 256,
+    warmup_ms: int = 500,
+    idle_conns: int = 0,
+    keepalive_s: int = 30,
 ) -> dict:
     port = free_port()
+    total_conns = 2 * pairs + idle_conns
     with tempfile.TemporaryDirectory(dir=work_dir, prefix=f"bench-{kind}-") as td:
         d = Path(td)
         log = d / "broker.log"
@@ -134,7 +210,7 @@ def run_one(
             lines = [
                 f"listener {port} 127.0.0.1",
                 "max_connections -1",
-                "max_inflight_messages 64",
+                f"max_inflight_messages {send_window}",
                 "max_queued_messages 0",
             ]
             if tls:
@@ -175,6 +251,8 @@ def run_one(
             if "--no-db" not in extra_args:
                 cmd += ["--db", str(db_path)]
             clean_extra = [a for a in extra_args if a != "--no-db"]
+            if total_conns + 64 > 1024 and "--max-connections" not in clean_extra:
+                cmd += ["--max-connections", str(total_conns + 128)]
             if tls:
                 cmd += [
                     "--tls-cert",
@@ -216,24 +294,29 @@ def run_one(
                     str(rate),
                     str(duration_ms),
                     str(payload_bytes),
+                    "--window",
+                    str(send_window),
+                    "--warmup-ms",
+                    str(warmup_ms),
                 ]
+                if idle_conns > 0:
+                    dcmd += ["--idle-conns", str(idle_conns), "--keepalive", str(keepalive_s)]
                 if gen_cpus:
                     dcmd = ["taskset", "-c", gen_cpus, *dcmd]
-                broker_before = process_cpu_seconds(proc.pid)
-                generator_before = children_cpu_seconds()
-                res = subprocess.run(dcmd, capture_output=True, text=True, timeout=45)
-                generator_cpu = children_cpu_seconds() - generator_before
-                broker_cpu = process_cpu_seconds(proc.pid) - broker_before
-                if res.returncode != 0:
-                    raise RuntimeError(
-                        f"driver failed ({res.returncode}): {res.stderr}\n{log.read_text()}"
-                    )
-                row = json.loads(res.stdout.strip())
+                timeout_s = max(45.0, (warmup_ms + duration_ms) / 1000.0 + 35.0)
+                rc, stdout, stderr, broker_cpu, gen_proc_cpu, synced = run_driver_with_sync(
+                    dcmd, proc.pid, timeout_s=timeout_s
+                )
+                if rc != 0:
+                    raise RuntimeError(f"driver failed ({rc}): {stderr}\n{log.read_text()}")
+                row = json.loads(stdout.strip())
                 row["broker"] = kind
-                # CPU while the driver ran, its drain included: the
-                # broker's start and stop are not counted.
+                # Steady-state broker CPU strictly between MEAS_START and MEAS_END
+                # (excludes connect/TLS handshakes, warm-up, and disconnect teardown).
                 row["broker_cpu_s"] = broker_cpu
-                row["generator_cpu_s"] = generator_cpu
+                row["broker_cpu_synced"] = synced
+                row["generator_cpu_process_s"] = gen_proc_cpu
+                row["generator_cpu_s"] = row.get("generator_cpu_steady_s", gen_proc_cpu)
                 row["work_dir_backing"] = backing_info(d)
                 row["db_present"] = db_path.exists()
                 row["db_bytes"] = db_path.stat().st_size if db_path.exists() else 0
@@ -255,6 +338,27 @@ def run_one(
                         proc.wait()
 
 
+def format_run_line(kind: str, tls: bool, pairs: int, qos: int, rate: int, r: dict) -> str:
+    loss = 100.0 * (1.0 - r["delivered_after_drain"] / max(1, r["submitted"]))
+    lat = r["deliv_ms"]
+    p999 = lat[3] if len(lat) > 3 else lat[2]
+    sub_lat = r.get("deliv_submit_ms", lat)
+    lag = r.get("schedule_lag_ms", [0.0, 0.0, 0.0, 0.0])
+    gen_u = r.get("generator_cpu_util", 0.0)
+    valid = r.get("valid", True)
+    reasons = ",".join(r.get("invalid_reasons", []))
+    status = "ok" if valid else f"INVALID({reasons})"
+    return (
+        f"{kind:16s} tls={int(tls)} p={pairs:3d} q={qos} offer={rate:7d}/s -> "
+        f"deliv={r['delivered_mps']:8.0f}/s wire={r['wire_mps']:8.0f}/s "
+        f"sub={r['submitted']:6d}/{r['scheduled']:6d} late={r.get('submitted_late', 0):5d} "
+        f"wdrop={r.get('dropped_by_window', 0):5d} ack={r['acked_ok']:6d} ref={r['acked_refused']:5d} "
+        f"deliv_n={r['delivered_after_drain']:6d} loss={loss:5.1f}% disc={r['disconnects']} "
+        f"inv={r['invalid']} co_ms(p50/p99/p99.9)={lat[0]:.2f}/{lat[2]:.2f}/{p999:.2f} "
+        f"sub_p99={sub_lat[2]:.2f} lag_p99={lag[2]:.2f} gen_u={gen_u:.2f} {status}"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=str(REPO / "target/dist/mqttiumd"))
@@ -263,11 +367,16 @@ def main() -> None:
     ap.add_argument("--broker-cpus", default="0,1,2")
     ap.add_argument("--gen-cpus", default="3")
     ap.add_argument("--duration-ms", type=int, default=2000)
+    ap.add_argument("--warmup-ms", type=int, default=500)
+    ap.add_argument("--window", type=int, default=256)
+    ap.add_argument("--idle-conns", type=int, default=0)
+    ap.add_argument("--keepalive", type=int, default=30)
     ap.add_argument("--payload", type=int, default=256)
     ap.add_argument("--extra", action="append", default=[])
     ap.add_argument("--only", choices=("mqttiumd", "mosquitto", "both"), default="both")
     ap.add_argument("--label", default="mqttiumd")
     ap.add_argument("--work-dir", default="/var/tmp")
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid")
     ap.add_argument(
         "--cases",
         default="4:0:60000,4:0:120000,32:0:60000,32:0:120000,4:1:3000,4:1:20000,32:1:3000,32:1:20000",
@@ -278,7 +387,7 @@ def main() -> None:
     cases = [tuple(map(int, c.split(":"))) for c in args.cases.split(",")]
     max_pairs = max(p for p, _, _ in cases)
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="bench-pki-") as td:
-        pki = make_pki(Path(td), max(max_pairs, 64)) if args.tls else None
+        pki = make_pki(Path(td), max(max_pairs, 64), idle_conns=args.idle_conns) if args.tls else None
         brokers = []
         if args.only in ("mqttiumd", "both"):
             brokers.append((args.label, args.binary, args.extra))
@@ -286,6 +395,7 @@ def main() -> None:
             reference = mosquitto_identity(args.mosquitto)
             brokers.append(("mosquitto", args.mosquitto, []))
         results = []
+        any_invalid = False
         for pairs, qos, rate in cases:
             for kind, binary, extra in brokers:
                 r = run_one(
@@ -303,22 +413,20 @@ def main() -> None:
                     args.broker_cpus,
                     args.gen_cpus,
                     work_dir=args.work_dir,
+                    send_window=args.window,
+                    warmup_ms=args.warmup_ms,
+                    idle_conns=args.idle_conns,
+                    keepalive_s=args.keepalive,
                 )
                 if kind == "mosquitto":
                     r["reference"] = reference
                 results.append(r)
-                loss = 100.0 * (1.0 - r["delivered_after_drain"] / max(1, r["submitted"]))
-                print(
-                    f"{kind:16s} tls={int(args.tls)} p={pairs:3d} q={qos} offer={rate:7d}/s -> "
-                    f"deliv={r['delivered_mps']:8.0f}/s wire={r['wire_mps']:8.0f}/s "
-                    f"sub={r['submitted']:6d} ack={r['acked_ok']:6d} ref={r['acked_refused']:5d} "
-                    f"deliv_n={r['delivered_after_drain']:6d} ack_nodel={r['ack_no_deliv']:4d} "
-                    f"loss={loss:5.1f}% disc={r['disconnects']} inv={r['invalid']} "
-                    f"fs={r['work_dir_backing']['fstype']}({r['work_dir_backing']['source']}) "
-                    f"lat_ms(p50/p99)={r['deliv_ms'][0]:.2f}/{r['deliv_ms'][2]:.2f}",
-                    flush=True,
-                )
+                if not r.get("valid", True):
+                    any_invalid = True
+                print(format_run_line(kind, args.tls, pairs, qos, rate, r), flush=True)
         print(json.dumps(results))
+        if args.strict and any_invalid:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

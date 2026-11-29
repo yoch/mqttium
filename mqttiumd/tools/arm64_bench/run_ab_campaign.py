@@ -67,7 +67,7 @@ def load_average() -> float:
     return float(Path("/proc/loadavg").read_text().split()[0])
 
 
-def campaign(args: argparse.Namespace) -> None:
+def campaign(args: argparse.Namespace) -> int:
     targets = [parse_target(t) for t in args.target]
     mode = MODES[args.mode] + ["--io-threads", str(args.io_threads)]
     out = Path(args.out)
@@ -84,10 +84,11 @@ def campaign(args: argparse.Namespace) -> None:
     identities = {
         label: mosquitto_identity(path) for label, path, _ in targets if label == "mosquitto"
     }
+    any_invalid = False
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="campaign-pki-") as td:
         pki = None
         if args.tls:
-            pki = make_pki(Path(td), max(64, max(c[0] for c in cases)))
+            pki = make_pki(Path(td), max(64, max(c[0] for c in cases)), idle_conns=args.idle_conns)
         for index in range(args.passes):
             order = targets if index % 2 == 0 else list(reversed(targets))
             for case in cases:
@@ -113,6 +114,10 @@ def campaign(args: argparse.Namespace) -> None:
                             args.broker_cpus,
                             args.gen_cpus,
                             work_dir=args.work_dir,
+                            send_window=args.window,
+                            warmup_ms=args.warmup_ms,
+                            idle_conns=args.idle_conns,
+                            keepalive_s=args.keepalive,
                         )
                         name = f"{pairs}:{qos}:{rate}"
                     else:
@@ -127,6 +132,10 @@ def campaign(args: argparse.Namespace) -> None:
                             args.work_dir,
                             args.broker_cpus,
                             args.gen_cpus,
+                            send_window=args.window,
+                            warmup_ms=args.warmup_ms,
+                            idle_conns=args.idle_conns,
+                            keepalive_s=args.keepalive,
                         )
                         name = case
                     row.update(
@@ -145,54 +154,93 @@ def campaign(args: argparse.Namespace) -> None:
                     )
                     if label in identities:
                         row["reference"] = identities[label]
+                    if not row.get("valid", True):
+                        any_invalid = True
                     with out.open("a") as stream:
                         stream.write(json.dumps(row) + "\n")
+                    valid_tag = (
+                        "ok"
+                        if row.get("valid", True)
+                        else f"INVALID({','.join(row.get('invalid_reasons', []))})"
+                    )
                     print(
-                        f"pass {index} {name:16s} {label:12s} {figures(row)}",
+                        f"pass {index} {name:16s} {label:12s} {valid_tag} {figures(row)}",
                         flush=True,
                     )
+    return 1 if (args.strict and any_invalid) else 0
 
 
 def figures(row: dict) -> dict:
-    """The comparable figures of one run, from either driver."""
+    """The comparable numeric figures of one run, from either driver (v1 & v2 compatible)."""
     if "deliv_fast_mps" in row:
         delivered_per_s = row["deliv_fast_mps"]
         latency = row["deliv_fast_ms"]
+        submit_latency = row.get("deliv_fast_submit_ms")
         refused = row["acked_refused_fast"]
         loss = row["loss_fast_pct"]
         deliveries = row["delivered_fast"] + row["delivered_large"]
+        submitted_late = row.get("submitted_late_fast", 0)
+        dropped_by_window = row.get("dropped_by_window_fast", 0) + row.get(
+            "dropped_by_window_large", 0
+        )
     else:
         delivered_per_s = row["delivered_mps"]
         latency = row["deliv_ms"]
+        submit_latency = row.get("deliv_submit_ms")
         refused = row["acked_refused"]
         loss = 100.0 * (1.0 - row["delivered_after_drain"] / max(1, row["submitted"]))
         deliveries = row["delivered_after_drain"]
-    return {
+        submitted_late = row.get("submitted_late", 0)
+        dropped_by_window = row.get("dropped_by_window", 0)
+
+    out = {
         "deliv_per_s": round(delivered_per_s),
         "p50_ms": latency[0],
         "p99_ms": latency[2],
-        "refused": refused,
-        "loss_pct": round(loss, 2),
-        "broker_cpu_us_per_delivery": round(1e6 * row["broker_cpu_s"] / max(1, deliveries), 2),
-        "generator_cpu_s": round(row["generator_cpu_s"], 2),
     }
+    if len(latency) > 3:
+        out["p999_ms"] = latency[3]
+    if submit_latency is not None and len(submit_latency) >= 3:
+        out["submit_p99_ms"] = submit_latency[2]
+    if "schedule_lag_ms" in row and len(row["schedule_lag_ms"]) >= 3:
+        out["sched_lag_p99_ms"] = row["schedule_lag_ms"][2]
+    if "submitted_late" in row or "submitted_late_fast" in row:
+        out["submitted_late"] = submitted_late
+        out["dropped_by_window"] = dropped_by_window
+    out["refused"] = refused
+    out["loss_pct"] = round(loss, 2)
+    out["broker_cpu_us_per_delivery"] = round(1e6 * row["broker_cpu_s"] / max(1, deliveries), 2)
+    out["generator_cpu_s"] = round(row["generator_cpu_s"], 2)
+    if "generator_cpu_util" in row:
+        out["gen_cpu_util"] = round(row["generator_cpu_util"], 3)
+    return out
 
 
 def summary(path: str) -> None:
-    groups: dict[tuple[str, str, str], list[dict]] = {}
+    groups: dict[tuple[str, str, str], list[tuple[dict, bool, list[str]]]] = {}
     for line in Path(path).read_text().splitlines():
+        if not line.strip():
+            continue
         row = json.loads(line)
         key = (row["case_name"], row["mode"], row["target"])
-        groups.setdefault(key, []).append(figures(row))
-    for (case, mode, target), runs in sorted(groups.items()):
+        groups.setdefault(key, []).append(
+            (figures(row), bool(row.get("valid", True)), list(row.get("invalid_reasons", [])))
+        )
+    for (case, mode, target), entries in sorted(groups.items()):
+        runs = [e[0] for e in entries]
+        valid_count = sum(1 for e in entries if e[1])
+        reasons = sorted({r for e in entries for r in e[2]})
         cells = []
         for name in runs[0]:
-            values = [r[name] for r in runs]
+            values = [r[name] for r in runs if name in r]
             cells.append(f"{name}={statistics.median(values):g} [{min(values):g}..{max(values):g}]")
-        print(f"{case:16s} {mode:9s} {target:12s} n={len(runs)} " + " ".join(cells))
+        validity = f"valid={valid_count}/{len(runs)}"
+        if reasons:
+            validity += f"({','.join(reasons)})"
+        print(f"{case:16s} {mode:9s} {target:12s} n={len(runs)} {validity} " + " ".join(cells))
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -205,10 +253,15 @@ def main() -> None:
     ap.add_argument("--tls", action="store_true")
     ap.add_argument("--payload", type=int, default=256)
     ap.add_argument("--duration-ms", type=int, default=2000)
+    ap.add_argument("--warmup-ms", type=int, default=500)
+    ap.add_argument("--window", type=int, default=256)
+    ap.add_argument("--idle-conns", type=int, default=0)
+    ap.add_argument("--keepalive", type=int, default=30)
     ap.add_argument("--io-threads", type=int, default=2)
     ap.add_argument("--broker-cpus", default="0,1,2")
     ap.add_argument("--gen-cpus", default="3")
     ap.add_argument("--work-dir", default="/var/tmp")
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero if any run is invalid")
     ap.add_argument(
         "--build-dir", default=os.path.join(tempfile.gettempdir(), "mqttiumd-arm64-bench")
     )
@@ -216,12 +269,12 @@ def main() -> None:
     args = ap.parse_args()
     if args.summary:
         summary(args.summary)
-        return
+        return 0
     if not args.driver or not args.target or not args.out:
         ap.error("--driver, --target and --out are required for a campaign")
     if args.tls and args.driver == "matrix":
         ap.error("the matrix driver is plain TCP only")
-    campaign(args)
+    return campaign(args)
 
 
 if __name__ == "__main__":

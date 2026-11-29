@@ -55,13 +55,18 @@ def run_group(
                     r["payload"] = payload
                     r["group"] = title
                     results.append(r)
+                    lat = r["deliv_ms"]
+                    p999 = lat[3] if len(lat) > 3 else lat[2]
+                    sub_lat = r.get("deliv_submit_ms", lat)
+                    valid = "ok" if r.get("valid", True) else f"INVALID({','.join(r.get('invalid_reasons', []))})"
                     print(
                         f"{label:22s} p={pairs:3d} q={qos} offer={rate:7d}/s -> "
-                        f"sub={r['submitted']:6d} ack={r['acked_ok']:6d} ref={r['acked_refused']:5d} "
+                        f"sub={r['submitted']:6d}/{r['scheduled']:6d} late={r.get('submitted_late', 0):5d} "
+                        f"wdrop={r.get('dropped_by_window', 0):5d} ack={r['acked_ok']:6d} ref={r['acked_refused']:5d} "
                         f"deliv={r['delivered_after_drain']:6d} ({r['delivered_mps']:8.0f}/s) "
                         f"ack_nodel={r['ack_no_deliv']} disc={r['disconnects']} inv={r['invalid']} "
                         f"fs={r['work_dir_backing']['fstype']} wal={r['wal_bytes']}B mlog={r['mlog_bytes']}B "
-                        f"p50/p99={r['deliv_ms'][0]:.2f}/{r['deliv_ms'][2]:.2f}ms",
+                        f"co_p50/p99/p99.9={lat[0]:.2f}/{lat[2]:.2f}/{p999:.2f}ms sub_p99={sub_lat[2]:.2f}ms {valid}",
                         flush=True,
                     )
                 except Exception as exc:
