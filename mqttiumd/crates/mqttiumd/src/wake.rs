@@ -50,6 +50,38 @@ impl Wake {
         self.0.pending.swap(false, Ordering::SeqCst)
     }
 
+    /// `wait` for a caller that read the clock at `now`, just before: the
+    /// first wait lasts `timeout` and the clock is read again only after a
+    /// return that was neither a signal nor the timeout. The wait may end
+    /// later than `now + timeout` by the time the caller took since `now`.
+    pub fn wait_from(&self, now: Instant, timeout: Duration) -> bool {
+        let Ok(mut guard) = self.0.lock.lock() else {
+            return true;
+        };
+        let deadline = now.checked_add(timeout);
+        let mut remaining = timeout;
+        loop {
+            if self.0.pending.swap(false, Ordering::SeqCst) {
+                return true;
+            }
+            if remaining.is_zero() {
+                return false;
+            }
+            let timed_out;
+            (guard, timed_out) = match self.0.ready.wait_timeout(guard, remaining) {
+                Ok((guard, result)) => (guard, result.timed_out()),
+                Err(_) => return true,
+            };
+            if timed_out {
+                return self.0.pending.swap(false, Ordering::SeqCst);
+            }
+            remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+        }
+    }
+
     /// Waits until signalled or until `timeout` elapsed. Returns whether a
     /// signal was consumed. A poisoned lock is treated as a signal: the
     /// caller makes another pass and observes the failure at its source.
@@ -484,6 +516,31 @@ mod tests {
         assert!(wake.wait(Duration::from_secs(5)));
         assert!(started.elapsed() < Duration::from_secs(2));
         producer.join().unwrap();
+    }
+
+    /// `wait_from` measures its timeout from the caller's reading: it ends
+    /// no earlier than `now + timeout`, and a signal raised before it, or
+    /// during it, ends it at once.
+    #[test]
+    fn a_wait_from_a_reading_ends_at_its_timeout_or_at_a_signal() {
+        let wake = Wake::new();
+        let now = Instant::now();
+        assert!(!wake.wait_from(now, Duration::from_millis(20)));
+        assert!(now.elapsed() >= Duration::from_millis(20));
+        wake.wake();
+        let started = Instant::now();
+        assert!(wake.wait_from(started, Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let remote = wake.clone();
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            remote.wake();
+        });
+        let started = Instant::now();
+        assert!(wake.wait_from(started, Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        producer.join().unwrap();
+        assert!(!wake.wait_from(Instant::now(), Duration::ZERO));
     }
 
     /// Every published item is consumed although the consumer waits with a

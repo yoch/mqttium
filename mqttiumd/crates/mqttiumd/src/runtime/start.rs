@@ -495,6 +495,7 @@ pub(super) fn run_inner(
         message_expiry_input: None,
         message_scan_left: false,
         session_scan_left: false,
+        pass_now: None,
         message_last_time: None,
         last_message_clock_sync: Instant::now(),
         message_clock_needed: true,
@@ -1093,11 +1094,11 @@ pub(super) fn run_inner(
                 }
                 // A pass that made progress but left nothing behind needs no
                 // confirming pass (`Runtime::after_pass`).
-                if let Some(timeout) = runtime.after_pass(idle, accepts_drained) {
+                if let Some(timeout) = runtime.after_pass(idle, accepts_drained, now) {
                     // Nothing was runnable. Every producer signals after it
                     // publishes; the timeout only bounds the wall-clock
                     // checks that have no producer.
-                    runtime.wake.wait(timeout);
+                    runtime.wake.wait_from(now, timeout);
                 }
             }
             Ok(())

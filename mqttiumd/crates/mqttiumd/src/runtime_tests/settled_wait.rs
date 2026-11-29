@@ -78,7 +78,7 @@ fn pass_then_waits(runtime: &mut Runtime<'_>) -> bool {
     let idle = runtime.progress == before;
     let _ = runtime.wake.take();
     runtime
-        .after_pass(idle, true)
+        .after_pass(idle, true, Instant::now())
         .is_some_and(|timeout| !timeout.is_zero())
 }
 

@@ -766,6 +766,9 @@ struct Runtime<'a> {
     /// The last session-expiry scan stopped at its budget before a due
     /// session it did not queue.
     session_scan_left: bool,
+    /// The clock reading of the pass in progress (`turn_at`), which the
+    /// pass's own interval checks use instead of reading the clock again.
+    pass_now: Option<Instant>,
     message_last_time: Option<MessageTime>,
     last_message_clock_sync: Instant,
     message_clock_needed: bool,
@@ -1167,7 +1170,10 @@ impl Runtime<'_> {
             }
         }
         if !self.expiry_timers.is_empty()
-            && self.last_clock_checkpoint.elapsed() >= Duration::from_secs(30)
+            && self
+                .clock_now()
+                .saturating_duration_since(self.last_clock_checkpoint)
+                >= Duration::from_secs(30)
         {
             if self.clock_checkpoint.is_none() {
                 let reading = self.clock.read().map_err(|e| Failure::plain(e.code()))?;
@@ -1179,7 +1185,7 @@ impl Runtime<'_> {
                     }) {
                     Ok(()) => {
                         self.progress = self.progress.wrapping_add(1);
-                        self.clock_checkpoint = Some((reading, Instant::now()));
+                        self.clock_checkpoint = Some((reading, self.clock_now()));
                     }
                     Err(TrySendError::Full(_)) => {}
                     Err(TrySendError::Disconnected(_)) => {
@@ -1187,7 +1193,10 @@ impl Runtime<'_> {
                     }
                 }
             }
-            if self.last_clock_checkpoint.elapsed() > Duration::from_secs(31)
+            if self
+                .clock_now()
+                .saturating_duration_since(self.last_clock_checkpoint)
+                > Duration::from_secs(31)
                 && !self.checkpoint_degraded
             {
                 self.checkpoint_degraded = true;
@@ -1223,6 +1232,20 @@ impl Runtime<'_> {
     /// `now`, read once by the caller for the whole pass: the served loop
     /// reuses it for its own interval checks.
     fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
+        self.pass_now = Some(now);
+        let turned = self.turn_from(now);
+        self.pass_now = None;
+        turned
+    }
+
+    /// The clock reading of the pass in progress, or a fresh one outside a
+    /// pass. A check that uses it is at most one pass late.
+    #[inline]
+    fn clock_now(&self) -> Instant {
+        self.pass_now.unwrap_or_else(Instant::now)
+    }
+
+    fn turn_from(&mut self, now: Instant) -> Result<(), Failure> {
         // However many lanes the turn serves, each reactor thread is woken
         // once, when the turn ends.
         let _wakes = net::hold_wakes();
@@ -1400,22 +1423,27 @@ impl Runtime<'_> {
     /// expiry scan that can go on at once has no producer to announce it,
     /// so it makes another pass whatever the pass achieved: the scan itself
     /// clears the flag on its next step, so this cannot spin.
-    fn after_pass(&self, idle: bool, accepts_drained: bool) -> Option<Duration> {
+    /// `now` is the clock reading of the pass.
+    fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> Option<Duration> {
         if self.message_scan_left || self.session_scan_left {
             return None;
         }
-        (idle || (accepts_drained && self.settled())).then(|| self.idle_wait())
+        (idle || (accepts_drained && self.settled())).then(|| self.idle_wait_at(now))
     }
 
-    /// How long an idle reactor may wait for a signal. A due core deadline
-    /// bounds it exactly. The connection deadlines, the expiry scans and the
-    /// file-polled test controls have no producer and are bounded by a tick.
-    fn idle_wait(&self) -> Duration {
+    /// How long an idle reactor may wait for a signal, from `now`, the
+    /// clock reading of the pass. A due core deadline bounds it, late by at
+    /// most the time since `now`. The connection deadlines, the expiry scans
+    /// and the file-polled test controls have no producer and are bounded
+    /// by a tick.
+    fn idle_wait_at(&self, now: Instant) -> Duration {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
             return Duration::from_millis(1);
         }
-        let now = Instant::now();
+        if self.timers.is_empty() {
+            return IDLE_TICK;
+        }
         self.timers
             .values()
             .map(|due| due.saturating_duration_since(now))
@@ -2559,7 +2587,7 @@ impl Runtime<'_> {
             if needs_clock {
                 let now = self.message_now()?;
                 self.message_clock_needed = false;
-                self.last_message_clock_sync = Instant::now();
+                self.last_message_clock_sync = self.clock_now();
                 if !matches!(
                     self.owner.step(
                         Input::MessageClock { now },
@@ -3235,7 +3263,7 @@ impl Runtime<'_> {
                         }
                         if wakes_business || returns_credit {
                             if self.capacity_waiters != 0 {
-                                self.credit_progress = Instant::now();
+                                self.credit_progress = self.clock_now();
                             }
                             if is_receipt_collected || !self.receipt_pressure_blocked {
                                 // What the deferred packets wait for may be there
@@ -3879,7 +3907,10 @@ impl Runtime<'_> {
         // low traffic or idle ticks (20ms), flush promptly at the contract trigger.
         let urgent = cfg!(any(test, feature = "test-hooks"))
             || self.receipt_pressure_blocked
-            || self.last_maintenance_flush.elapsed() >= IDLE_TICK
+            || self
+                .clock_now()
+                .saturating_duration_since(self.last_maintenance_flush)
+                >= IDLE_TICK
             || self.owner.receipt_status().is_some_and(|(_, span, _)| {
                 span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
             });
@@ -3894,7 +3925,7 @@ impl Runtime<'_> {
         {
             self.control_inputs.push_back(Input::MaintainReceipts);
             self.maintenance_needed = false;
-            self.last_maintenance_flush = Instant::now();
+            self.last_maintenance_flush = self.clock_now();
         }
     }
     fn due_deadlines(&mut self) -> Result<(), Failure> {
@@ -4257,7 +4288,7 @@ impl Runtime<'_> {
                 }
                 self.message_expiry_after = sweep.next;
                 self.message_scan_left = sweep.next.is_some();
-                self.message_expiry_scan = Instant::now();
+                self.message_expiry_scan = self.clock_now();
                 self.message_expiry_request = None;
                 self.message_expiry_retry = false;
                 self.message_expiry_retry_attempts = 0;
@@ -4285,7 +4316,7 @@ impl Runtime<'_> {
                 if self.clock_anchor.reading.domain == reading.domain
                     && self.clock_anchor.reading.tick >= reading.tick
                 {
-                    self.last_clock_checkpoint = Instant::now();
+                    self.last_clock_checkpoint = self.clock_now();
                     self.checkpoint_degraded = false;
                 }
                 self.events
