@@ -22,6 +22,18 @@ pub fn valid_filter(filter: &[u8]) -> bool {
     true
 }
 
+/// A topic name a PUBLISH may carry: not empty, at most 65,535 bytes, UTF-8
+/// without NUL, and no wildcard. A store checks a name it reads back with
+/// it, once per row, so the encoder of an outgoing PUBLISH need not check
+/// it again for every target.
+#[must_use]
+pub fn valid_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= usize::from(u16::MAX)
+        && !name.iter().any(|b| matches!(*b, 0 | b'+' | b'#'))
+        && core::str::from_utf8(name).is_ok()
+}
+
 /// Linear level comparison without allocation, recursion or backtracking.
 /// Callers validate stored filters before they become routes.
 #[must_use]

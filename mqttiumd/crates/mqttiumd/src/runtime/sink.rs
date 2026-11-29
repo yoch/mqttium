@@ -1281,14 +1281,13 @@ impl Sink<'_, '_> {
                     collection,
                 }) {
                     Ok(()) => {
-                        let mut details = crate::writer::collection_details(collection);
-                        details["effect"] = json!(effect_text(id));
                         if self
                             .events
-                            .emit(
-                                "receipt_collection_submitted",
-                                json!({"command_kind":"ReceiptCollection","details":details}),
-                            )
+                            .emit_with("receipt_collection_submitted", || {
+                                let mut details = crate::writer::collection_details(collection);
+                                details["effect"] = json!(effect_text(id));
+                                json!({"command_kind":"ReceiptCollection","details":details})
+                            })
                             .is_err()
                         {
                             self.error = Some(Failure::plain("events_unavailable"));

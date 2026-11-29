@@ -1657,7 +1657,8 @@ impl DirectWriter {
             }
             _ => false,
         };
-        let recipe_for_post = if is_will || needs_result_record || !is_all_inline_claimed {
+        let pushes_targets = !is_all_inline_claimed && has_targets(command.recipe.get());
+        let recipe_for_post = if is_will || needs_result_record || pushes_targets {
             Some(command.recipe.clone())
         } else {
             None
@@ -1674,7 +1675,7 @@ impl DirectWriter {
             if needs_result_record {
                 record_result(recipe, &applied, &self.events, &self.cancel);
             }
-            if !is_all_inline_claimed
+            if pushes_targets
                 && matches!(
                     applied.reply,
                     StoreReply::Outcome(StoreOutcome::Committed(
@@ -1997,6 +1998,16 @@ fn business_response(
             effect_response(store, effect, work, events, hooks, cancel, state)
         }
     }
+}
+
+/// Whether [`push_targets_of`] can push a session for `recipe`: a delivery
+/// or inbound-exchange command names no target and needs no clone of its
+/// recipe after the store took it.
+fn has_targets(recipe: &Recipe) -> bool {
+    matches!(recipe, Recipe::WillPublication(_))
+        || recipe.admission().is_some()
+        || recipe.retained_qos0().is_some()
+        || recipe.replay_subscriptions().is_some()
 }
 
 /// The sessions a committed command may have given work to.
@@ -2840,6 +2851,52 @@ fn replay_controls(
     Ok(())
 }
 
+/// The details of a `receipt_collection_result` record: built only when the
+/// record is written.
+fn collection_result_details(
+    effective: ReceiptCollection,
+    collection: ReceiptCollection,
+    effect: EffectId,
+    result: &Result<ReceiptCollectionReply, Failure>,
+) -> serde_json::Value {
+    let mut details = collection_details(effective);
+    details["requested_limit"] = json!(collection.limit);
+    details["effect"] = json!(format!(
+        "{}/{}/{}",
+        effect.epoch.get(),
+        effect.owner.get(),
+        effect.sequence.get()
+    ));
+    match result {
+        Ok(ReceiptCollectionReply::Applied {
+            closure,
+            removed,
+            retained,
+            more,
+        }) => {
+            returned_closure_details(&mut details, *closure);
+            details["outcome"] = json!("Applied");
+            details["removed"] = json!(removed);
+            details["retained"] = json!(retained.to_string());
+            details["more"] = json!(more);
+        }
+        Ok(ReceiptCollectionReply::PendingOrUnknown) => {
+            details["outcome"] = json!("PendingOrUnknown")
+        }
+        Ok(ReceiptCollectionReply::Refused(reason)) => {
+            details["outcome"] = json!("Refused");
+            details["reason"] = json!(format!("{reason:?}"));
+        }
+        Err(failure) => {
+            details["outcome"] = json!("ReadError");
+            if let Some((cause, _)) = failure.read {
+                details["cause"] = json!(cause.code());
+            }
+        }
+    }
+    details
+}
+
 fn control_response(
     store: &mut StoreBackend,
     request: ControlRequest,
@@ -3046,46 +3103,13 @@ fn control_response(
                 .map_err(|e| Failure::read(e, ReadPhase::Maintenance));
             #[cfg(feature = "test-hooks")]
             store.set_receipt_hook(None);
-            let mut details = collection_details(effective);
-            details["requested_limit"] = json!(collection.limit);
-            details["effect"] = json!(format!(
-                "{}/{}/{}",
-                effect.epoch.get(),
-                effect.owner.get(),
-                effect.sequence.get()
-            ));
-            match result {
-                Ok(ReceiptCollectionReply::Applied {
-                    closure,
-                    removed,
-                    retained,
-                    more,
-                }) => {
-                    returned_closure_details(&mut details, closure);
-                    details["outcome"] = json!("Applied");
-                    details["removed"] = json!(removed);
-                    details["retained"] = json!(retained.to_string());
-                    details["more"] = json!(more);
-                }
-                Ok(ReceiptCollectionReply::PendingOrUnknown) => {
-                    details["outcome"] = json!("PendingOrUnknown")
-                }
-                Ok(ReceiptCollectionReply::Refused(reason)) => {
-                    details["outcome"] = json!("Refused");
-                    details["reason"] = json!(format!("{reason:?}"));
-                }
-                Err(ref failure) => {
-                    details["outcome"] = json!("ReadError");
-                    if let Some((cause, _)) = failure.read {
-                        details["cause"] = json!(cause.code());
-                    }
-                }
-            }
             if events
-                .emit(
-                    "receipt_collection_result",
-                    json!({"command_kind":"ReceiptCollection","details":details}),
-                )
+                .emit_with("receipt_collection_result", || {
+                    json!({
+                        "command_kind": "ReceiptCollection",
+                        "details": collection_result_details(effective, collection, effect, &result),
+                    })
+                })
                 .is_err()
             {
                 cancel.store(true, Ordering::Relaxed);
@@ -3097,6 +3121,7 @@ fn control_response(
                     .as_ref()
                     .is_some_and(|d| consume_file(&d.join("drop-next-close-result")))
             {
+                let details = collection_result_details(effective, collection, effect, &result);
                 let _ = events.emit(
                     "receipt_collection_result_dropped",
                     json!({"command_kind":"ReceiptCollection","details":details}),

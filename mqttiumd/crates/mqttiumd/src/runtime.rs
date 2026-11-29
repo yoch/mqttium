@@ -2655,6 +2655,11 @@ impl Runtime<'_> {
             }
         }
         let mut control_budget = crate::writer::CONTROL_QUEUE;
+        // The writer's mode is fixed for the run: read once per pass.
+        let direct_writer = self.writer.is_direct();
+        // So is the event level: without the record, a step only marks the
+        // cardinality, and the end of the pass clears the mark.
+        let cardinality_records = self.events.records("session_cardinality");
         // Work per pass, not a capacity: each of these inputs can leave an
         // effect in the core's box, which the dispatch after the step empties.
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
@@ -3181,7 +3186,7 @@ impl Runtime<'_> {
                     }
                 } else if !cfg!(feature = "test-hooks")
                     && !zero_effect_step
-                    && (!fast_batch_step || self.writer.is_direct())
+                    && (!fast_batch_step || direct_writer)
                     && self.owner.outbox_is_empty()
                     && !self.bindings_dirty
                     && !self.timers_dirty
@@ -3194,11 +3199,15 @@ impl Runtime<'_> {
                 {
                     dispatched_inline = true;
                     let shards_active = self.shards.is_some();
-                    self.sink_close.clear();
-                    self.sink_mark_pending.clear();
-                    self.sink_work_targets.clear();
-                    self.sink_attach_ready.clear();
-                    self.sink_suback_ready.clear();
+                    // Each consumer drains its vector after the step that filled
+                    // it, also when it stops on an error.
+                    debug_assert!(
+                        self.sink_close.is_empty()
+                            && self.sink_mark_pending.is_empty()
+                            && self.sink_work_targets.is_empty()
+                            && self.sink_attach_ready.is_empty()
+                            && self.sink_suback_ready.is_empty()
+                    );
                     let mut sink = Sink {
                         writer: &mut self.writer,
                         limits: self.limits,
@@ -3417,7 +3426,9 @@ impl Runtime<'_> {
                     }
                     if inline_accepted != 0 || had_close_or_change {
                         self.session_cardinality_dirty = true;
-                        self.emit_session_cardinality()?;
+                        if cardinality_records {
+                            self.emit_session_cardinality()?;
+                        }
                     }
                     outbox_len_at_dispatch = self.owner.outbox().len();
                     dispatch_blocked = inline_accepted == 0 && outbox_len_at_dispatch > 0;
@@ -3476,7 +3487,7 @@ impl Runtime<'_> {
             }
             self.dispatch()?;
             self.drain_pending_work();
-            if !self.writer.is_direct() || self.progress == progress_before_pass {
+            if !direct_writer || self.progress == progress_before_pass {
                 break;
             }
             self.writer_results()?;
@@ -5108,7 +5119,7 @@ impl Runtime<'_> {
         body: impl Into<net::FrameBytes>,
         observed: net::FrameObservation,
     ) -> Result<(), Failure> {
-        let body = body.into();
+        let mut body = body.into();
         let (has_wire_progress, version) = match self.peers.get(&generation) {
             Some(peer) => (peer.io.has_pending_wire_progress(), peer.version),
             None => {
@@ -5132,10 +5143,10 @@ impl Runtime<'_> {
         {
             return self.header_refused(generation, "packet_too_large");
         }
-        let mut decoded = match codec::decode_for_with_cache(
+        let mut decoded = match codec::decode_frame(
             version.unwrap_or_default(),
             first,
-            &body,
+            &mut body,
             BOUNDS,
             Some(&mut self.topic_cache),
         ) {

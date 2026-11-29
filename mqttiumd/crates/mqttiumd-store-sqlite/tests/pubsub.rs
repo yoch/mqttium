@@ -571,3 +571,47 @@ fn a_never_started_claim_is_ended_once_by_its_guarded_finish_across_reopens() {
         );
     }
 }
+
+/// A topic name read back from the store is the name of an outgoing
+/// PUBLISH: it is validated once, where the row is read, and a corrupt one
+/// is refused there instead of reaching the encoder of every target.
+#[test]
+fn a_corrupt_topic_name_is_refused_where_the_row_is_read() {
+    for name in [b"".as_slice(), b"a/+", b"a/#", b"#", b"bad\0", b"\xff"] {
+        let path = fresh_path("invalid-topic-name");
+        let mut world = World::new(&|incarnation, limits| {
+            SqliteStore::create(&path, incarnation, limits).unwrap()
+        });
+        assert!(
+            world
+                .store
+                .apply(&world.admission(1, 7, b"payload", &[world.b]))
+                .committed_now
+        );
+        assert_eq!(
+            world.store.read_work(world.b, None, 8).unwrap().items.len(),
+            1
+        );
+        // Deliberate corruption of a disposable live store, not a product API.
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("UPDATE publications SET topic=?1", [name])
+            .unwrap();
+        drop(raw);
+        assert_eq!(
+            world.store.read_work(world.b, None, 8),
+            Err(ReadError::InvalidData),
+            "work with the topic {name:?}"
+        );
+        assert_eq!(
+            world.store.snapshot(),
+            Err(ReadError::InvalidData),
+            "state with the topic {name:?}"
+        );
+        drop(world.store);
+        assert_eq!(
+            SqliteStore::open(&path).unwrap().snapshot(),
+            Err(ReadError::InvalidData),
+            "startup refuses the topic {name:?}"
+        );
+    }
+}

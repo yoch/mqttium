@@ -391,10 +391,7 @@ fn snapshot_with_lengths(
                 .and_then(|n| n.checked_add(client.len()))
                 .ok_or(ReadError::LimitExceeded)?,
         )?;
-        if topic.is_empty()
-            || topic.contains(&0)
-            || std::str::from_utf8(topic).is_err()
-            || topic.iter().any(|b| matches!(*b, b'+' | b'#'))
+        if !mqttiumd_contract::topic::valid_name(topic)
             || client.is_empty()
             || client.contains(&0)
             || std::str::from_utf8(client).is_err()

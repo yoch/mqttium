@@ -1827,6 +1827,11 @@ impl AdmitPublication {
         }
         let topic = SharedBytes::copy_from(reader.take(topic_len)?, max_topic_len)
             .map_err(|error| RecipeError::TopicTooLong(error.len))?;
+        // A recipe read back (a journal, a stored operation) names the
+        // topic of the PUBLISH it will deliver: checked once, here.
+        if !crate::topic::valid_name(topic.as_slice()) {
+            return Err(RecipeError::InvalidField("topic_name"));
+        }
         let payload = PayloadRef {
             id: PayloadId::from_be_slice(reader.take(32)?).map_err(|_| RecipeError::Truncated)?,
             length: PayloadBytes::new(reader.u64()?),

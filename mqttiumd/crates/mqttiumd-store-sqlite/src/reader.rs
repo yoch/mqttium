@@ -113,6 +113,20 @@ pub(crate) fn borrow_blob<'a>(
     Ok(bytes)
 }
 
+/// A topic name read back: the name of an outgoing PUBLISH, validated once
+/// for its row (`valid_name`), never again per target.
+pub(crate) fn topic_name<'a>(
+    row: &'a Row<'_>,
+    index: usize,
+    max: usize,
+) -> Result<&'a [u8], Fault> {
+    let name = borrow_blob(row, index, max)?;
+    if !mqttiumd_contract::topic::valid_name(name) {
+        return Err(Fault::Corrupt);
+    }
+    Ok(name)
+}
+
 pub(crate) fn copy_blob(row: &Row<'_>, index: usize, max: usize) -> rusqlite::Result<Vec<u8>> {
     let ValueRef::Blob(bytes) = row.get_ref(index)? else {
         return Err(refused(index, ReadError::InvalidData));

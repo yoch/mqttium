@@ -94,9 +94,14 @@ impl Owner {
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let mut draft = plan.draft;
         let mut slot = Some(input);
+        let revision = self
+            .revision
+            .checked_next()
+            .map_err(|_| CoreFault::StalePlan)?;
         let progress = self.apply_draft(
             &mut draft,
             plan.change,
+            revision,
             &mut slot,
             reservation,
             false,
@@ -7592,4 +7597,68 @@ fn retained_qos2_pubrel_never_remutates_a_newer_retained_version() {
     assert_eq!(kinds(&world.drain()), ["EmitPubcomp"]);
     world.applied(pubrel(7));
     assert_eq!(kinds(&world.drain()), ["EmitPubcompNotFound"]);
+}
+
+/// Review D1: the exchanges a closed connection ends are finished in the
+/// order of their slots, whatever the order in which the session's index
+/// holds them. 6 stays pending in slot 0, so the table is never empty; 7
+/// and 8 take slots 1 and 2 and end, so the free list hands out 2 then 1:
+/// 9 takes slot 2 and 10 slot 1, and the index of the session holds
+/// [0, 2, 1]. The PUBACKs of 9 and 10 are made eligible and never written;
+/// the connection closes. The finished ring then records 10 (slot 1)
+/// before 9 (slot 2), as the sorted index of revision 06db9a64 did.
+///
+/// Through `ConnectionClosed` the session is unbound before
+/// `finish_closed_acks` runs, which then scans the slab in index order: this
+/// passes on the branch before the fix too, and guards the order whichever
+/// path a later change takes.
+#[test]
+fn a_closed_connection_finishes_its_acknowledgements_in_slot_order() {
+    let wide = OwnerConfig {
+        max_exchanges: bound(4),
+        payload_bytes: PayloadBytes::new(64),
+        ..config()
+    };
+    let mut world = World::with(wide, EPOCH, CAPACITY);
+    world.applied(page(&fixture(EPOCH), true));
+    world.applied(connect(CONN, b"p1-producer"));
+    assert_eq!(kinds(&world.drain()), ["EmitConnack"]);
+    let _pending = world.submit(qos1_publish(6, 1, false));
+    let seven = world.submit(qos1_publish(7, 1, false));
+    let eight = world.submit(qos1_publish(8, 1, false));
+    for flight in [&seven, &eight] {
+        world.applied(committed(flight));
+        let ack = world.drain().remove(0);
+        world.applied(written(&ack));
+    }
+    assert_eq!(world.owner.slots.len(), 1);
+    let nine = world.submit(qos1_publish(9, 1, false));
+    let ten = world.submit(qos1_publish(10, 1, false));
+    let slot = |world: &World, raw| {
+        world
+            .owner
+            .slot_of(SessionId::new(PRODUCER), packet_id(raw))
+            .expect("an exchange")
+    };
+    assert!(
+        slot(&world, 9) > slot(&world, 10),
+        "fixture: 9 took the higher slot"
+    );
+    world.applied(committed(&nine));
+    world.applied(committed(&ten));
+    world.applied(Input::ConnectionClosed {
+        connection: ConnectionGeneration::new(CONN),
+    });
+    assert_eq!(world.owner.slots.len(), 1, "6 stays, its result unknown");
+    let finished: Vec<_> = world
+        .snapshot()
+        .finished
+        .iter()
+        .map(|done| done.operation)
+        .collect();
+    assert_eq!(
+        finished[finished.len() - 2..],
+        [ten.operation, nine.operation],
+        "finished in slot order"
+    );
 }

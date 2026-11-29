@@ -59,7 +59,7 @@ use crate::leases::{LeaseRefused, LeaseTable};
 use crate::contract::message_expiry::{
     ExpiryState, MessageExpiry, MessageExpiryBlock, MessageTime,
 };
-use crate::slab::{BoundedSlab, SmallIndexSet};
+use crate::slab::{BoundedSlab, SmallIndexSet, UnorderedIndexSet};
 
 mod connections;
 mod deliveries;
@@ -1188,7 +1188,7 @@ pub struct Owner {
     slot_by_op: ScopedSeqMap<OperationId, usize>,
     slot_by_deadline: SeqMap<DeadlineToken, usize>,
     slot_by_effect: ScopedSeqMap<EffectId, usize>,
-    slots_by_session: FlatMap<SessionId, SmallIndexSet>,
+    slots_by_session: FlatMap<SessionId, UnorderedIndexSet>,
     held_answers: usize,
     /// Total slots currently in `AdmissionPending` or `AnswerHeld`.
     unanswered_slots: usize,
@@ -1839,7 +1839,7 @@ impl Owner {
         if self
             .slots_by_session
             .get(&removed.id)
-            .is_some_and(SmallIndexSet::is_empty)
+            .is_some_and(UnorderedIndexSet::is_empty)
         {
             self.slots_by_session.remove(&removed.id);
         }
@@ -2224,12 +2224,15 @@ impl Owner {
                 0,
             );
         }
-        let change = match if self.revision.checked_next().is_ok() {
-            self.plan_change(input, draft, &mut oracle)
-        } else {
-            Err(Stop::Exhausted(Exhaustion::IdentityCounter))
+        // The plan reads `&self`: the revision it leads to is the one the
+        // apply installs.
+        let (change, revision) = match match self.revision.checked_next() {
+            Ok(next) => self
+                .plan_change(input, draft, &mut oracle)
+                .map(|change| (change, next)),
+            Err(_) => Err(Stop::Exhausted(Exhaustion::IdentityCounter)),
         } {
-            Ok(change) => change,
+            Ok(planned) => planned,
             Err(stop) => {
                 return (
                     match stop {
@@ -2364,6 +2367,7 @@ impl Owner {
         let progress = match self.apply_draft(
             draft,
             change,
+            revision,
             input_slot,
             reservation,
             direct_sink.is_some(),
@@ -4317,10 +4321,15 @@ impl Owner {
     /// Applies a planned transition's state mutations. The caller dispatches or
     /// publishes `draft.effects` immediately afterward so this body stays
     /// non-generic across concrete sinks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the step hands the apply its plan, revision, input and dispatch mode explicitly"
+    )]
     fn apply_draft<'o>(
         &mut self,
         draft: &mut Draft,
         change: Change,
+        revision: Revision,
         input: &mut Option<Input>,
         reservation: Option<EffectReservation>,
         use_direct_sink: bool,
@@ -4348,10 +4357,6 @@ impl Owner {
                 return Err(CoreFault::ReservationOverrun);
             }
         }
-        let revision = self
-            .revision
-            .checked_next()
-            .map_err(|_| CoreFault::StalePlan)?;
 
         // A release that leaves its slot in place is applied first: the
         // change may remove a slot and move the last one. One that removes
@@ -4863,10 +4868,15 @@ impl Owner {
         let candidates: alloc::vec::Vec<usize> =
             if let Some(session_idx) = self.session_of(connection) {
                 let sid = self.sessions.as_slice()[session_idx].id;
-                self.slots_by_session
+                let mut indices: alloc::vec::Vec<usize> = self
+                    .slots_by_session
                     .get(&sid)
                     .map(|set| set.iter().collect())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // The index is unordered; slots are freed in index order
+                // (review D1), as the scan below does.
+                indices.sort_unstable();
+                indices
             } else {
                 self.slots.iter().map(|(i, _)| i).collect()
             };

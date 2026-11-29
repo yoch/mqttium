@@ -5,6 +5,7 @@
 //! here. The subset includes durable incoming QoS 1 and QoS 2.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::ids::{InboundPacketId, OutboundPacketId};
 use crate::outcome::RejectReason;
@@ -50,12 +51,62 @@ pub struct TooLarge {
 /// the inner `Arc` is private, so immutability is a property of this wrapper
 /// rather than a convention (DEM-009). The physical cost stays charged until
 /// the last clone is dropped; each clone has its own reference cost.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct SharedBytes(Arc<[u8]>);
+#[derive(Clone)]
+pub struct SharedBytes(Storage);
+
+/// Where the content lives. Equality, order and `Debug` read the content
+/// only, never the storage.
+#[derive(Clone)]
+enum Storage {
+    /// An allocation of its own.
+    Whole(Arc<[u8]>),
+    /// The tail of a received frame: the payload shares the frame's
+    /// allocation instead of being copied out of it. One thin pointer, so
+    /// that the value keeps the size of an `Arc<[u8]>`.
+    Tail(Arc<FrameTail>),
+}
+
+/// A received frame and where its shared tail starts.
+struct FrameTail {
+    frame: Vec<u8>,
+    start: usize,
+}
 
 impl core::borrow::Borrow<[u8]> for SharedBytes {
+    #[inline]
     fn borrow(&self) -> &[u8] {
-        &self.0
+        self.as_slice()
+    }
+}
+
+impl PartialEq for SharedBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SharedBytes {}
+
+impl PartialOrd for SharedBytes {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SharedBytes {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl core::fmt::Debug for SharedBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("SharedBytes")
+            .field(&self.as_slice())
+            .finish()
     }
 }
 
@@ -68,31 +119,58 @@ impl SharedBytes {
                 max,
             });
         }
-        Ok(Self(Arc::from(bytes)))
+        Ok(Self(Storage::Whole(Arc::from(bytes))))
+    }
+
+    /// Takes `frame` and shares its bytes from `start` to its end, without
+    /// copying them, refusing more than `max`. The frame's whole
+    /// allocation stays alive as long as a clone does, while budgets count
+    /// only the shared content. The broker's decoder (`decode_frame`)
+    /// therefore shares a frame only when the bytes before `start` are at
+    /// most 64 or at most a quarter of the content: the memory no budget
+    /// counts is bounded by max(64 bytes, 25 % of the content) per frame.
+    /// A `start` beyond the end gives the empty content.
+    pub fn tail_of(frame: Vec<u8>, start: usize, max: usize) -> Result<Self, TooLarge> {
+        let len = frame.len().saturating_sub(start);
+        if len > max {
+            return Err(TooLarge { len, max });
+        }
+        let start = start.min(frame.len());
+        Ok(Self(Storage::Tail(Arc::new(FrameTail { frame, start }))))
     }
 
     /// The content.
+    #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            Storage::Whole(bytes) => bytes,
+            Storage::Tail(tail) => &tail.frame[tail.start..],
+        }
     }
 
     /// Length in bytes.
+    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.as_slice().len()
     }
 
     /// Whether the content is empty.
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.as_slice().is_empty()
     }
 
     /// Whether both values share one allocation.
     #[must_use]
     pub fn shares_storage_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (Storage::Whole(a), Storage::Whole(b)) => Arc::ptr_eq(a, b),
+            (Storage::Tail(a), Storage::Tail(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
@@ -359,5 +437,31 @@ mod tests {
         let copy = SharedBytes::copy_from(b"abc", 3).expect("fits");
         assert_eq!(copy, payload);
         assert!(!copy.shares_storage_with(&payload));
+    }
+
+    #[test]
+    fn a_frame_tail_is_shared_without_a_copy_and_compares_by_content() {
+        use core::fmt::Write;
+        let frame = b"\x00\x01tpayload".to_vec();
+        assert_eq!(
+            SharedBytes::tail_of(frame.clone(), 3, 6),
+            Err(TooLarge { len: 7, max: 6 })
+        );
+        let tail = SharedBytes::tail_of(frame.clone(), 3, 7).expect("fits");
+        assert_eq!(tail.as_slice(), b"payload");
+        assert_eq!(tail.len(), 7);
+        let copy = SharedBytes::copy_from(b"payload", 7).expect("fits");
+        assert_eq!(tail, copy);
+        assert_eq!(tail.cmp(&copy), core::cmp::Ordering::Equal);
+        let (mut shown_tail, mut shown_copy) = (String::new(), String::new());
+        write!(shown_tail, "{tail:?}").expect("formats");
+        write!(shown_copy, "{copy:?}").expect("formats");
+        assert_eq!(shown_tail, shown_copy);
+        assert!(tail.shares_storage_with(&tail.clone()));
+        assert!(!tail.shares_storage_with(&copy));
+        let empty = SharedBytes::tail_of(frame, 99, 0).expect("empty");
+        assert!(empty.is_empty());
+        // Either storage fits the size of one `Arc<[u8]>`.
+        assert_eq!(core::mem::size_of::<SharedBytes>(), 16);
     }
 }
