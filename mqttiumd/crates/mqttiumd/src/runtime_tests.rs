@@ -260,6 +260,12 @@ fn with_runtime_at(
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
+        #[cfg(test)]
+        immediate_reply_off: false,
+        #[cfg(test)]
+        immediate_replies: 0,
+        #[cfg(test)]
+        selection_trace: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
@@ -3226,6 +3232,9 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
         seven_qos2(runtime, generation, &mut client);
         runtime.packet(generation, 0x32, publish_body(8)).unwrap();
         until(runtime, |r| r.deferred_ack.is_some());
+        // With test hooks the inline dispatch, and with it the immediate
+        // store result, is compiled off: a held barrier sees the queued path.
+        assert_eq!(runtime.immediate_replies, 0);
         assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
         let mut bytes = vec![0x32, 7];
         bytes.extend_from_slice(&publish_body(9));
@@ -9068,31 +9077,22 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
     }
 }
 
-#[test]
-fn direct_volatile_store_commits_inline_and_saves_snapshot() {
-    let directory = Directory::new();
-    let db_path = directory.0.join("direct.sqlite");
-    let events =
-        Events::open_at(&directory.0.join("events.jsonl"), crate::events::Level::Ops).unwrap();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (mut direct, boot) = DirectWriter::open(
-        db_path.clone(),
-        events.clone(),
-        Hooks::default(),
-        cancel.clone(),
-        None,
-        false,
-        crate::writer::StorageMode::Volatile {
-            snapshot_interval: Some(Duration::from_secs(60)),
-        },
-    )
-    .unwrap();
+/// A runtime on a direct (in-thread) volatile store, recovered, as the
+/// product runs it without shards: `effect_box` places in the core's box.
+fn direct_runtime<'a>(
+    direct: &'a mut DirectWriter,
+    boot: crate::writer::Boot,
+    events: Events,
+    effect_box: usize,
+    max_exchanges: u32,
+    limits: Limits,
+) -> Runtime<'a> {
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
     let mut authority = OwnerAuthority::from_grant(boot.grant, NonZeroU32::MIN).unwrap();
     let outbox = authority
         .create_outbox(
             LogicalOwnerId::new(0),
-            NonZeroUsize::new(128).unwrap(),
+            NonZeroUsize::new(effect_box).unwrap(),
             nz(65536),
         )
         .unwrap();
@@ -9100,7 +9100,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         OwnerConfig {
             max_sessions: nz(128),
             max_routes: nz(128),
-            max_exchanges: nz(128),
+            max_exchanges: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
@@ -9115,7 +9115,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
     let mut runtime = Runtime {
         progress: 0,
         wake: crate::wake::Wake::new(),
-        limits: Limits::BOUNDED,
+        limits,
         security: None,
         message_expiry_request: None,
         message_expiry_retry: false,
@@ -9142,7 +9142,7 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         pending_suback_notify: FlatSet::new(),
         incarnation,
         epoch,
-        writer: StoreHandle::Direct(&mut direct),
+        writer: StoreHandle::Direct(direct),
         events,
         peers: PeerTable::new(),
         topic_cache: codec::TopicCache::new(),
@@ -9185,6 +9185,12 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
+        #[cfg(test)]
+        immediate_reply_off: false,
+        #[cfg(test)]
+        immediate_replies: 0,
+        #[cfg(test)]
+        selection_trace: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
@@ -9260,6 +9266,29 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
         }
     }
     assert!(!runtime.owner.is_recovering());
+    runtime
+}
+
+#[test]
+fn direct_volatile_store_commits_inline_and_saves_snapshot() {
+    let directory = Directory::new();
+    let db_path = directory.0.join("direct.sqlite");
+    let events =
+        Events::open_at(&directory.0.join("events.jsonl"), crate::events::Level::Ops).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut direct, boot) = DirectWriter::open(
+        db_path.clone(),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Volatile {
+            snapshot_interval: Some(Duration::from_secs(60)),
+        },
+    )
+    .unwrap();
+    let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, Limits::BOUNDED);
 
     // Connect persistent subscriber & publisher, subscribe, publish QoS 1 inline.
     let (sub_gen, mut sub_sock) = peer(&mut runtime);
@@ -9524,6 +9553,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     });
 }
 
+#[path = "runtime_tests/immediate_reply.rs"]
+mod immediate_reply;
 #[path = "runtime_tests/sharded_faults.rs"]
 mod sharded_faults;
 #[path = "runtime_tests/sharded_lease.rs"]

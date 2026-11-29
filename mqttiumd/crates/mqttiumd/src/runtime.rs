@@ -832,6 +832,15 @@ struct Runtime<'a> {
     /// effect slot, as a full effect box does.
     #[cfg(test)]
     force_result_capacity: Option<OperationId>,
+    /// Test-only switch: the queued variant of the differential harness.
+    #[cfg(test)]
+    immediate_reply_off: bool,
+    /// Selections of a synchronously answered store result (runtime tests).
+    #[cfg(test)]
+    immediate_replies: u64,
+    /// Each selection of `drain_inputs` and the state after it (runtime tests).
+    #[cfg(test)]
+    selection_trace: Option<Vec<String>>,
     timers: BTreeMap<DeadlineToken, Instant>,
     inflight: ScopedSeqMap<EffectId, OperationId>,
     /// Subset of `inflight` ordinary-lane commands that depend on or mutate
@@ -2655,6 +2664,8 @@ impl Runtime<'_> {
                     }
                     _ => {}
                 }
+                #[cfg(test)]
+                let traced_input = self.selection_trace.is_some().then(|| format!("{input:?}"));
                 let mut finish: Option<(OperationId, DeliveryId)> = None;
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
@@ -3099,6 +3110,10 @@ impl Runtime<'_> {
                     self.owner
                         .step_in_place(&mut input_slot, TurnGrant { work_limit })
                 };
+                #[cfg(test)]
+                if let Some(input) = traced_input {
+                    self.trace_selection(input, format!("{step_outcome:?}"));
+                }
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
@@ -3284,6 +3299,8 @@ impl Runtime<'_> {
                         .saturating_add(self.inputs.len() - inputs_before_dispatch)
                         .min(self.limits.drain_steps);
                 }
+                #[cfg(test)]
+                self.trace_state_after_selection();
             }
             if self.timers_dirty {
                 self.timers_dirty = false;

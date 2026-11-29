@@ -1531,6 +1531,35 @@ pub(crate) struct DirectWriter {
     responses: VecDeque<Response>,
     control_responses: VecDeque<ControlResponse>,
     last_snapshot_check: Instant,
+    /// Scripted store answers of the runtime tests (`ScriptedReply`).
+    #[cfg(test)]
+    pub(crate) script: Option<Box<dyn FnMut(&Recipe) -> ScriptedReply>>,
+    /// Every operation the store executed or refused without executing, in order.
+    #[cfg(test)]
+    pub(crate) executions: Vec<(OperationId, bool)>,
+}
+
+/// What a scripted direct store does with one `Persist` (runtime tests).
+#[cfg(test)]
+pub(crate) enum ScriptedReply {
+    /// Executes the command and answers with its outcome.
+    Execute,
+    /// Executes the command and answers `PendingOrUnknown`: the answer of
+    /// a committed command is lost; a resolution reads it back.
+    LoseAnswer,
+    /// Answers with this outcome without executing the command.
+    Answer(StoreReply),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The incarnation an in-memory volatile store of this thread takes,
+    /// so two stores of one differential test number identically.
+    pub(crate) static TEST_INCARNATION: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+    /// The fixed session clock a direct store of this thread boots with.
+    pub(crate) static TEST_CLOCK_READING: std::cell::Cell<Option<SessionClockReading>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl DirectWriter {
@@ -1547,7 +1576,13 @@ impl DirectWriter {
         if !hooks.supports_store(storage_mode) {
             return Err(Failure::plain("volatile_test_hooks_unsupported"));
         }
-        let clock = Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
+        let clock: Arc<dyn SessionClock> =
+            Arc::new(SystemClock::new().map_err(|error| Failure::plain(error.code()))?);
+        #[cfg(test)]
+        let clock = match TEST_CLOCK_READING.with(std::cell::Cell::get) {
+            Some(reading) => Arc::new(crate::session_time::testing::FakeClock::new(reading)),
+            None => clock,
+        };
         let (store, boot) = bootstrap_bound(&path, clock, policy, require_existing, storage_mode)?;
         Ok((
             Self {
@@ -1559,6 +1594,10 @@ impl DirectWriter {
                 responses: VecDeque::new(),
                 control_responses: VecDeque::new(),
                 last_snapshot_check: Instant::now(),
+                #[cfg(test)]
+                script: None,
+                #[cfg(test)]
+                executions: Vec::new(),
             },
             boot,
         ))
@@ -1571,6 +1610,28 @@ impl DirectWriter {
         out_targets: &mut Vec<SessionId>,
     ) -> StoreReply {
         use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
+        #[cfg(test)]
+        let lose_answer = {
+            let operation = command.recipe.operation();
+            match self
+                .script
+                .as_mut()
+                .map(|script| script(command.recipe.get()))
+            {
+                Some(ScriptedReply::Answer(reply)) => {
+                    self.executions.push((operation, false));
+                    return reply;
+                }
+                Some(ScriptedReply::LoseAnswer) => {
+                    self.executions.push((operation, true));
+                    true
+                }
+                Some(ScriptedReply::Execute) | None => {
+                    self.executions.push((operation, true));
+                    false
+                }
+            }
+        };
         let is_will = matches!(command.recipe.get(), Recipe::WillPublication(_));
         let needs_result_record = matches!(
             command.recipe.get(),
@@ -1612,6 +1673,10 @@ impl DirectWriter {
             {
                 push_targets_of(recipe, out_targets);
             }
+        }
+        #[cfg(test)]
+        if lose_answer {
+            return StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
         }
         applied.reply
     }
@@ -1656,6 +1721,15 @@ impl DirectWriter {
     pub(crate) fn finish(mut self) -> Result<(), Failure> {
         self.store.maybe_snapshot(&self.events, true)
     }
+
+    /// The whole in-memory store, for differential runtime tests.
+    #[cfg(test)]
+    pub(crate) fn store_debug(&self) -> String {
+        match &self.store {
+            StoreBackend::Volatile { handle, dirty, .. } => format!("{:?} dirty={dirty}", **handle),
+            _ => String::from("not volatile"),
+        }
+    }
 }
 
 /// Abstracts the exclusive store worker between the threaded writer (SQLite
@@ -1676,6 +1750,14 @@ impl StoreHandle<'_> {
         match self {
             Self::Threaded(writer) => writer,
             Self::Direct(_) => panic!("expected threaded writer"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_mut(&mut self) -> &mut DirectWriter {
+        match self {
+            Self::Direct(direct) => direct,
+            Self::Threaded(_) => panic!("expected direct writer"),
         }
     }
 
@@ -3168,6 +3250,10 @@ fn bootstrap_bound(
             // database file on disk.
             let mut random = [0u8; 8];
             getrandom::fill(&mut random).map_err(|_| Failure::plain("random_unavailable"))?;
+            #[cfg(test)]
+            if let Some(pinned) = TEST_INCARNATION.with(std::cell::Cell::get) {
+                random = pinned.to_be_bytes();
+            }
             let incarnation = StoreIncarnation::new(u64::from_be_bytes(random).max(1));
             let handle =
                 mqttiumd_store_volatile::VolatileHandle::in_memory(incarnation, limits(), policy)
