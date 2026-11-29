@@ -791,6 +791,28 @@ fn the_optimisation_hints_admit_no_neighbour() {
     }
 }
 
+/// `inline` and `cold` are admitted in their listed forms only (ADR 0007,
+/// amendment of 29 November 2026): `#[inline]`, `#[inline(always)]`,
+/// `#[inline(never)]`, `#[cold]`. Any other argument is refused.
+#[test]
+fn the_optimisation_hints_admit_their_listed_forms_only() {
+    for source in [
+        "#[inline(sometimes)]\npub fn f() {}",
+        "#[inline()]\npub fn f() {}",
+        "#[inline(always, never)]\npub fn f() {}",
+        "#[inline = \"always\"]\npub fn f() {}",
+        "#[cold(always)]\npub fn f() {}",
+        "#[cold = \"yes\"]\npub fn f() {}",
+        "#[r#inline(sometimes)]\npub fn f() {}",
+    ] {
+        assert_ne!(
+            violations(source),
+            Vec::<String>::new(),
+            "accepted: {source}"
+        );
+    }
+}
+
 /// The dependencies each pure crate may have. A proof dependency may be
 /// added here by an explicit decision record only (ADR 0007).
 const ALLOWED_DEPENDENCIES: [(&str, &[&str]); 2] = [
