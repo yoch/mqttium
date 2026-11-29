@@ -12,9 +12,17 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+from pathlib import Path
+import sys
 import unittest
 
 import run_perf_gate_v2 as gate
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "arm64_bench"))
+import run_ab_campaign as camp
+import run_arm64_bench as rb
+import run_matrix_bench as rm
 
 
 def _make_v2_pairs_row(
@@ -26,13 +34,14 @@ def _make_v2_pairs_row(
     submitted: int = 15000,
     submitted_late: int = 0,
     dropped_by_window: int = 0,
-    p50: float = 0.4,
-    p95: float = 0.8,
-    p99: float = 1.2,
-    p999: float = 1.8,
+    p50: float | None = 0.4,
+    p95: float | None = 0.8,
+    p99: float | None = 1.2,
+    p999: float | None = 1.8,
     sub_p99: float = 1.1,
     lag_p99: float = 0.15,
     gen_util: float = 0.18,
+    eff_win: int = 256,
     valid: bool = True,
     invalid_flags: dict[str, bool] | None = None,
     invalid_reasons: list[str] | None = None,
@@ -40,9 +49,13 @@ def _make_v2_pairs_row(
     load_average: float = 0.10,
 ) -> dict:
     return {
+        "schema_version": 2,
         "pairs": 4,
         "qos": 1,
         "rate": 3000,
+        "requested_window": 256,
+        "effective_window_min": eff_win,
+        "effective_window_max": eff_win,
         "scheduled": scheduled,
         "submitted": submitted,
         "submitted_late": submitted_late,
@@ -53,15 +66,22 @@ def _make_v2_pairs_row(
         "received": delivered,
         "delivered_after_drain": delivered,
         "window_deliveries": window_deliveries,
+        "shortfall_pct": 100.0 * max(0, scheduled - delivered) / max(1, scheduled),
+        "submit_loss_pct": 100.0 * max(0, submitted - delivered) / max(1, submitted),
         "delivered_mps": delivered / 5.0,
+        "wire_mps": delivered / 5.0,
+        "duplicates": 0,
         "invalid": 0,
         "disconnects": 0,
         "deliv_ms": [p50, p95, p99, p999],
-        "deliv_submit_ms": [p50, p95, sub_p99, sub_p99 + 0.3],
+        "deliv_submit_ms": [p50 or 0.4, p95 or 0.8, sub_p99, sub_p99 + 0.3],
         "schedule_lag_ms": [0.02, 0.08, lag_p99, lag_p99 + 0.1],
+        "generator_cpu_window_s": 0.90,
         "generator_cpu_util": gen_util,
-        "broker_cpu_s": cpu_s,
+        "broker_cpu_window_s": cpu_s,
+        "broker_cpu_with_drain_s": cpu_s + 0.01,
         "broker_cpu_synced": synced,
+        "broker_cpu_clock_source": "clock_getcpuclockid",
         "valid": valid,
         "invalid_flags": invalid_flags or {},
         "invalid_reasons": invalid_reasons or [],
@@ -69,11 +89,18 @@ def _make_v2_pairs_row(
     }
 
 
-def _parsed(cpu_us: float, p99: float = 1.2, valid: bool = True, reasons: list[str] | None = None) -> gate.ParsedRun:
+def _parsed(
+    cpu_us: float,
+    p99: float | None = 1.2,
+    valid: bool = True,
+    reasons: list[str] | None = None,
+    eff_win: int = 256,
+) -> gate.ParsedRun:
     row = _make_v2_pairs_row(
         cpu_s=cpu_us * 15000 / 1e6,
         window_deliveries=15000,
         p99=p99,
+        eff_win=eff_win,
         valid=valid,
         invalid_reasons=reasons or ([] if valid else ["driver_marked_invalid"]),
     )
@@ -174,8 +201,7 @@ class GeneratorJsonParsing(unittest.TestCase):
         self.assertAlmostEqual(p.generator_cpu_util, 0.21)
         self.assertTrue(p.valid)
 
-    def test_parses_legacy_v1_pairs_json_and_detects_under_submission(self) -> None:
-        # Old arm64_bench format: 3-element deliv_ms, no valid/window_deliveries/submit cols
+    def test_parses_legacy_v1_pairs_json_refused_by_default_and_allowed_explicitly(self) -> None:
         v1_clean = {
             "pairs": 4, "qos": 1, "rate": 15000, "tls": False,
             "scheduled": 30000, "submitted": 30000, "acked_ok": 30000, "acked_refused": 0,
@@ -184,7 +210,12 @@ class GeneratorJsonParsing(unittest.TestCase):
             "invalid": 0, "disconnects": 0, "deliv_ms": [0.40, 0.80, 1.25], "ack_ms": [0.30, 0.90],
             "broker_cpu_s": 1.80, "generator_cpu_s": 0.40,
         }
-        p_clean = gate.parse_driver_row(v1_clean)
+        # Unversioned rows MUST be refused by default (never silently defaulted to valid)
+        p_refused = gate.parse_driver_row(v1_clean)
+        self.assertFalse(p_refused.valid)
+        self.assertIn("missing_schema_version", p_refused.invalid_reasons)
+
+        p_clean = gate.parse_driver_row(v1_clean, allow_legacy_v1=True)
         self.assertEqual(p_clean.driver_format, "pairs_v1")
         self.assertAlmostEqual(p_clean.broker_cpu_us_per_delivery, 60.0)
         self.assertAlmostEqual(p_clean.p99_ms, 1.25)
@@ -192,9 +223,8 @@ class GeneratorJsonParsing(unittest.TestCase):
         self.assertIsNone(p_clean.submit_p99_ms)
         self.assertTrue(p_clean.valid)
 
-        # Legacy v1 row where silent skipping dropped 56% of arrivals (Lot 12 4-pair Mosquitto artefact)
         v1_skipped = {**v1_clean, "submitted": 13000, "acked_ok": 13000, "received": 13000, "delivered_after_drain": 13000}
-        p_skip = gate.parse_driver_row(v1_skipped)
+        p_skip = gate.parse_driver_row(v1_skipped, allow_legacy_v1=True)
         self.assertFalse(p_skip.valid)
         self.assertIn("under_submitted", p_skip.invalid_reasons)
 
@@ -207,17 +237,20 @@ class GeneratorJsonParsing(unittest.TestCase):
             "deliv_fast_ms": [0.5, 1.0, 2.0], "ack_fast_ms": [0.3, 0.7, 1.4],
             "broker_cpu_s": 1.2, "generator_cpu_s": 0.3,
         }
-        p1 = gate.parse_driver_row(v1_matrix)
+        self.assertFalse(gate.parse_driver_row(v1_matrix).valid)
+        p1 = gate.parse_driver_row(v1_matrix, allow_legacy_v1=True)
         self.assertEqual(p1.driver_format, "matrix_v1")
         self.assertAlmostEqual(p1.broker_cpu_us_per_delivery, 30.0)
         self.assertTrue(p1.valid)
 
         v2_matrix = {
             **v1_matrix,
+            "schema_version": 2,
+            "effective_window_min": 256, "effective_window_max": 256,
             "scheduled_fast": 10000, "submitted_late_fast": 5, "dropped_by_window_fast": 0,
-            "window_deliveries": 39000, "broker_cpu_synced": True, "broker_cpu_s": 1.17,
+            "window_deliveries": 39000, "broker_cpu_synced": True, "broker_cpu_window_s": 1.17,
             "deliv_fast_ms": [0.6, 1.2, 2.4, 3.1], "deliv_fast_submit_ms": [0.5, 1.0, 2.0, 2.6],
-            "schedule_lag_ms": [0.05, 0.2, 0.8, 1.1], "generator_cpu_util": 0.25,
+            "schedule_lag_ms": [0.05, 0.2, 0.8, 1.1], "generator_cpu_window_s": 0.5, "generator_cpu_util": 0.25,
             "valid": True, "invalid_flags": {}, "invalid_reasons": [],
         }
         p2 = gate.parse_driver_row(v2_matrix)
@@ -226,6 +259,13 @@ class GeneratorJsonParsing(unittest.TestCase):
         self.assertAlmostEqual(p2.p999_ms, 3.1)
         self.assertAlmostEqual(p2.submit_p99_ms, 2.0)
         self.assertTrue(p2.valid)
+
+    def test_null_inf_p99_from_qos0_drop_marks_run_invalid_and_unsustainable(self) -> None:
+        row = _make_v2_pairs_row(p99=None, p999=None, delivered=14250, valid=False, invalid_reasons=["delivery_incomplete"])
+        parsed = gate.parse_driver_row(row)
+        self.assertTrue(parsed.p99_is_inf)
+        self.assertFalse(parsed.valid)
+        self.assertFalse(gate.is_capacity_step_sustainable(parsed))
 
     def test_parses_qos2_waiting_and_qos0_bursts_rows(self) -> None:
         q2 = {
@@ -426,6 +466,68 @@ class VerdictArithmeticAndRules(unittest.TestCase):
         self.assertIn("Tier 2 — Capacity Gate", md)
         self.assertIn("pairs-4-q1@12500", md)
         self.assertIn("cap-pairs-32-q1", md)
+
+    def test_effective_window_mismatch_invalidates_comparison(self) -> None:
+        base = [_parsed(50.0, eff_win=64) for _ in range(4)]
+        cand = [_parsed(50.0, eff_win=256) for _ in range(4)]
+        v = gate.evaluate_matched_cell(
+            "pairs-4-q1@12500", "pairs-4-q1", "pairs-q1", "x86-atom", 12500, base, cand, self.fast_rules
+        )
+        self.assertEqual(v.status, "INVALID")
+        self.assertTrue(any("effective_window_mismatch" in r for r in v.reasons))
+
+
+class RunnerReviewInvariants(unittest.TestCase):
+    def test_one_invalid_row_does_not_change_campaign_summary_medians_or_ranges(self) -> None:
+        valid_rows = [
+            {**_make_v2_pairs_row(cpu_s=c * 15000 / 1e6), "case_name": "4:1:3000", "mode": "volatile", "target": "cand"}
+            for c in (40.0, 42.0, 44.0)
+        ]
+        bad_row = {
+            **_make_v2_pairs_row(cpu_s=999.0 * 15000 / 1e6, valid=False, invalid_reasons=["dropped_by_window"]),
+            "case_name": "4:1:3000", "mode": "volatile", "target": "cand",
+        }
+        s_clean, _ = camp.summarize_rows(valid_rows)
+        s_with_bad, _ = camp.summarize_rows([*valid_rows, bad_row])
+        self.assertEqual(s_clean[0]["metrics"], s_with_bad[0]["metrics"])
+        self.assertEqual(s_with_bad[0]["valid_runs"], 3)
+        self.assertEqual(s_with_bad[0]["invalid_runs"], 1)
+        self.assertEqual(s_with_bad[0]["invalid_reasons"], ["dropped_by_window"])
+
+    def test_campaign_summary_refuses_unversioned_and_mixed_schema_versions(self) -> None:
+        v2_row = {**_make_v2_pairs_row(), "case_name": "4:1:3000", "mode": "volatile", "target": "cand"}
+        v1_row = {
+            "case_name": "4:1:3000", "mode": "volatile", "target": "base",
+            "scheduled": 15000, "submitted": 15000, "acked_refused": 0,
+            "delivered_after_drain": 15000, "delivered_mps": 3000.0,
+            "deliv_ms": [0.4, 0.8, 1.2], "broker_cpu_s": 0.6, "generator_cpu_s": 0.1,
+        }
+        with self.assertRaises(ValueError):
+            camp.summarize_rows([v1_row])  # missing schema_version refused by default
+        with self.assertRaises(ValueError):
+            camp.summarize_rows([v1_row, v2_row], allow_legacy_v1=True)  # mixing versions ALWAYS refused
+
+    def test_campaign_summary_flags_cross_target_effective_window_mismatch(self) -> None:
+        r_mosq = {**_make_v2_pairs_row(eff_win=64), "case_name": "4:1:3000", "mode": "mosquitto", "target": "mosquitto"}
+        r_mq = {**_make_v2_pairs_row(eff_win=256), "case_name": "4:1:3000", "mode": "volatile", "target": "mqttiumd"}
+        _, warnings = camp.summarize_rows([r_mosq, r_mq])
+        self.assertTrue(any("WINDOW_MISMATCH" in w for w in warnings))
+
+    def test_compat_0050_preserves_exact_historical_defaults(self) -> None:
+        p50 = rb.resolve_pairs_profile_params(compat_0050=True)
+        self.assertEqual((p50["send_window"], p50["mosquitto_max_inflight"], p50["warmup_ms"]), (64, 64, 0))
+        m50 = rm.resolve_matrix_profile_params(compat_0050=True)
+        self.assertEqual(
+            (m50["send_window"], m50["large_window"], m50["mosquitto_max_inflight"], m50["warmup_ms"], m50["send_connect_rm"]),
+            (8, 4, 64, 0, False),
+        )
+
+    def test_nanosecond_broker_cpu_clock_source(self) -> None:
+        t0, src = rb.process_cpu_with_source(os.getpid())
+        sum(range(50_000))
+        t1, _ = rb.process_cpu_with_source(os.getpid())
+        self.assertIn(src, ("clock_getcpuclockid", "proc_schedstat"))
+        self.assertGreater(t1, t0)
 
 
 if __name__ == "__main__":

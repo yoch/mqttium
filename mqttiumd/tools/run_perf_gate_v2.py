@@ -90,14 +90,18 @@ class CapacityRamp:
 @dataclass(frozen=True)
 class ParsedRun:
     driver_format: str
+    schema_version: int | None
     broker_cpu_us_per_delivery: float | None
     p50_ms: float | None
     p95_ms: float | None
     p99_ms: float | None
     p999_ms: float | None
+    p99_is_inf: bool
     submit_p99_ms: float | None
     schedule_lag_p99_ms: float | None
     generator_cpu_util: float | None
+    effective_window_min: int | None
+    effective_window_max: int | None
     scheduled: int
     submitted: int
     submitted_late: int
@@ -388,14 +392,30 @@ def compute_aa_epsilon(
 def parse_driver_row(
     row: dict[str, Any],
     thresholds: dict[str, float] | None = None,
+    *,
+    allow_legacy_v1: bool = False,
 ) -> ParsedRun:
-    """Parse JSON from v2 or legacy v1 arm64_bench, arm64_matrix_bench, qos0_bursts, or qos2_waiting."""
+    """Parse JSON from schema v2 drivers (or legacy v1 when allow_legacy_v1=True)."""
     th = {**DEFAULT_THRESHOLDS, **(thresholds or {})}
     flags: dict[str, bool] = dict(row.get("invalid_flags", {}))
     reasons: set[str] = set(row.get("invalid_reasons", []))
+    ver = row.get("schema_version")
+    eff_w_min = int(row["effective_window_min"]) if row.get("effective_window_min") is not None else None
+    eff_w_max = int(row["effective_window_max"]) if row.get("effective_window_max") is not None else None
 
     if "deliv_fast_ms" in row:
-        is_v2 = "valid" in row or "deliv_fast_submit_ms" in row
+        is_v2 = ver == 2
+        if not is_v2 and not allow_legacy_v1:
+            return ParsedRun(
+                driver_format="matrix_unversioned", schema_version=ver,
+                broker_cpu_us_per_delivery=None, p50_ms=None, p95_ms=None, p99_ms=None, p999_ms=None,
+                p99_is_inf=False, submit_p99_ms=None, schedule_lag_p99_ms=None, generator_cpu_util=None,
+                effective_window_min=eff_w_min, effective_window_max=eff_w_max,
+                scheduled=0, submitted=0, submitted_late=0, dropped_by_window=0,
+                expected_deliveries=0, delivered=0, window_deliveries=0, delivered_mps=0.0,
+                valid=False, invalid_flags={"missing_schema_version": True},
+                invalid_reasons=["missing_schema_version"],
+            )
         fmt = "matrix_v2" if is_v2 else "matrix_v1"
         lat = row["deliv_fast_ms"]
         sub_lat = row.get("deliv_fast_submit_ms")
@@ -411,10 +431,11 @@ def parse_driver_row(
         delivered_mps = float(row.get("deliv_fast_mps", 0.0))
         gen_util = float(row["generator_cpu_util"]) if "generator_cpu_util" in row else None
 
-        if row.get("broker_cpu_synced") and win_deliv > 0 and "broker_cpu_s" in row:
-            cpu_us: float | None = 1e6 * float(row["broker_cpu_s"]) / win_deliv
-        elif "broker_cpu_s" in row and reconciled_total > 0:
-            cpu_us = 1e6 * float(row["broker_cpu_s"]) / reconciled_total
+        win_cpu = row.get("broker_cpu_window_s", row.get("broker_cpu_s"))
+        if is_v2 and row.get("broker_cpu_synced") and win_deliv > 0 and win_cpu is not None:
+            cpu_us: float | None = 1e6 * float(win_cpu) / win_deliv
+        elif win_cpu is not None and reconciled_total > 0:
+            cpu_us = 1e6 * float(win_cpu) / reconciled_total
         else:
             cpu_us = None
 
@@ -430,7 +451,18 @@ def parse_driver_row(
                 flags["delivery_incomplete"] = True
 
     elif "deliv_ms" in row:
-        is_v2 = "valid" in row or "deliv_submit_ms" in row
+        is_v2 = ver == 2
+        if not is_v2 and not allow_legacy_v1:
+            return ParsedRun(
+                driver_format="pairs_unversioned", schema_version=ver,
+                broker_cpu_us_per_delivery=None, p50_ms=None, p95_ms=None, p99_ms=None, p999_ms=None,
+                p99_is_inf=False, submit_p99_ms=None, schedule_lag_p99_ms=None, generator_cpu_util=None,
+                effective_window_min=eff_w_min, effective_window_max=eff_w_max,
+                scheduled=0, submitted=0, submitted_late=0, dropped_by_window=0,
+                expected_deliveries=0, delivered=0, window_deliveries=0, delivered_mps=0.0,
+                valid=False, invalid_flags={"missing_schema_version": True},
+                invalid_reasons=["missing_schema_version"],
+            )
         fmt = "pairs_v2" if is_v2 else "pairs_v1"
         lat = row["deliv_ms"]
         sub_lat = row.get("deliv_submit_ms")
@@ -445,10 +477,11 @@ def parse_driver_row(
         delivered_mps = float(row.get("delivered_mps", 0.0))
         gen_util = float(row["generator_cpu_util"]) if "generator_cpu_util" in row else None
 
-        if row.get("broker_cpu_synced") and win_deliv > 0 and "broker_cpu_s" in row:
-            cpu_us = 1e6 * float(row["broker_cpu_s"]) / win_deliv
-        elif "broker_cpu_s" in row and delivered > 0:
-            cpu_us = 1e6 * float(row["broker_cpu_s"]) / delivered
+        win_cpu = row.get("broker_cpu_window_s", row.get("broker_cpu_s"))
+        if is_v2 and row.get("broker_cpu_synced") and win_deliv > 0 and win_cpu is not None:
+            cpu_us = 1e6 * float(win_cpu) / win_deliv
+        elif win_cpu is not None and delivered > 0:
+            cpu_us = 1e6 * float(win_cpu) / delivered
         else:
             cpu_us = None
 
@@ -492,6 +525,7 @@ def parse_driver_row(
         cpu_us = (1e6 * float(proc_cpu) / delivered) if (proc_cpu is not None and delivered > 0) else None
         if delivered < expected or int(wt.get("observed_pubcomp", delivered)) < expected:
             flags["delivery_incomplete"] = True
+
     elif "broker_cpu_us_per_delivery" in row:
         fmt = "tool_direct"
         lat = row.get("deliv_ms") or [0.0, 0.0, float(row.get("p99_ms", 0.0)), float(row.get("p999_ms", row.get("p99_ms", 0.0)))]
@@ -511,36 +545,29 @@ def parse_driver_row(
             flags["delivery_incomplete"] = True
     else:
         return ParsedRun(
-            driver_format="unknown",
-            broker_cpu_us_per_delivery=None,
-            p50_ms=None,
-            p95_ms=None,
-            p99_ms=None,
-            p999_ms=None,
-            submit_p99_ms=None,
-            schedule_lag_p99_ms=None,
-            generator_cpu_util=None,
-            scheduled=0,
-            submitted=0,
-            submitted_late=0,
-            dropped_by_window=0,
-            expected_deliveries=0,
-            delivered=0,
-            window_deliveries=0,
-            delivered_mps=0.0,
-            valid=False,
-            invalid_flags={"unrecognized_row": True},
+            driver_format="unknown", schema_version=ver,
+            broker_cpu_us_per_delivery=None, p50_ms=None, p95_ms=None, p99_ms=None, p999_ms=None,
+            p99_is_inf=False, submit_p99_ms=None, schedule_lag_p99_ms=None, generator_cpu_util=None,
+            effective_window_min=None, effective_window_max=None,
+            scheduled=0, submitted=0, submitted_late=0, dropped_by_window=0,
+            expected_deliveries=0, delivered=0, window_deliveries=0, delivered_mps=0.0,
+            valid=False, invalid_flags={"unrecognized_row": True},
             invalid_reasons=["unrecognized_row"],
         )
 
-    p50 = float(lat[0]) if lat and len(lat) >= 1 else None
-    p95 = float(lat[1]) if lat and len(lat) >= 2 else None
-    p99 = float(lat[2]) if lat and len(lat) >= 3 else None
-    p999 = float(lat[3]) if lat and len(lat) >= 4 else None
-    submit_p99 = float(sub_lat[2]) if sub_lat and len(sub_lat) >= 3 else None
-    lag_p99 = float(lag[2]) if lag and len(lag) >= 3 else None
+    def _opt_float(arr: list | None, idx: int) -> float | None:
+        if not arr or len(arr) <= idx or arr[idx] is None:
+            return None
+        return float(arr[idx])
 
-    # Enforce gate-level thresholds in addition to driver's own flags
+    p50 = _opt_float(lat, 0)
+    p95 = _opt_float(lat, 1)
+    p99 = _opt_float(lat, 2)
+    p999 = _opt_float(lat, 3)
+    p99_is_inf = bool(lat and len(lat) >= 3 and lat[2] is None)
+    submit_p99 = _opt_float(sub_lat, 2)
+    lag_p99 = _opt_float(lag, 2)
+
     if gen_util is not None and gen_util > th["max_gen_util"]:
         flags["generator_saturated"] = True
     if lag_p99 is not None and lag_p99 > th["max_lag_p99_ms"]:
@@ -551,24 +578,33 @@ def parse_driver_row(
         flags["dropped_by_window"] = True
     if row.get("load_average") is not None and float(row["load_average"]) > th["max_pre_run_load"]:
         flags["pre_run_load_exceeded"] = True
+    if p99_is_inf:
+        flags["delivery_incomplete"] = True
 
     for name, active in flags.items():
         if active:
             reasons.add(name)
-    if row.get("valid") is False and not reasons:
-        reasons.add("driver_marked_invalid")
+    if fmt.endswith("_v2"):
+        if row.get("valid") is not True and not reasons:
+            reasons.add("driver_marked_invalid" if "valid" in row else "missing_valid_field")
+        valid = (len(reasons) == 0) and (row.get("valid") is True)
+    else:
+        valid = (len(reasons) == 0) and (row.get("valid", True) is not False)
 
-    valid = (len(reasons) == 0) and (row.get("valid", True) is not False)
     return ParsedRun(
         driver_format=fmt,
+        schema_version=ver,
         broker_cpu_us_per_delivery=cpu_us,
         p50_ms=p50,
         p95_ms=p95,
         p99_ms=p99,
         p999_ms=p999,
+        p99_is_inf=p99_is_inf,
         submit_p99_ms=submit_p99,
         schedule_lag_p99_ms=lag_p99,
         generator_cpu_util=gen_util,
+        effective_window_min=eff_w_min,
+        effective_window_max=eff_w_max,
         scheduled=scheduled,
         submitted=submitted,
         submitted_late=submitted_late,
@@ -593,6 +629,14 @@ def _p99_ok(base_p99: float | None, cand_p99: float | None, max_ratio: float, fl
         return True
     allowed = max(base_p99 * max_ratio, base_p99 + floor_ms)
     return cand_p99 <= allowed
+
+
+def _effective_window_mismatch(a_runs: list[ParsedRun], b_runs: list[ParsedRun]) -> str | None:
+    a_wins = {(r.effective_window_min, r.effective_window_max) for r in a_runs if r.effective_window_min is not None}
+    b_wins = {(r.effective_window_min, r.effective_window_max) for r in b_runs if r.effective_window_min is not None}
+    if a_wins and b_wins and a_wins != b_wins:
+        return f"effective_window_mismatch:a={sorted(a_wins)}_vs_b={sorted(b_wins)}"
+    return None
 
 
 def evaluate_matched_cell(
@@ -653,6 +697,9 @@ def evaluate_matched_cell(
         return _make("INVALID", sorted(inv_reasons))
     if not base_runs or not cand_runs or cpu_ratio is None:
         return _make("INVALID", ["missing_samples"])
+    win_mm = _effective_window_mismatch(base_runs, cand_runs)
+    if win_mm is not None:
+        return _make("INVALID", [win_mm])
 
     max_aa_eps = float(rules.get("max_aa_eps", 0.03))
     if aa_eps is not None and aa_eps > max_aa_eps:
@@ -738,6 +785,9 @@ def evaluate_stop_rule_cell(
         return _make("INVALID", sorted(inv_reasons))
     if not mosq_runs or not cand_runs or cpu_ratio is None:
         return _make("INVALID", ["missing_samples"])
+    win_mm = _effective_window_mismatch(mosq_runs, cand_runs)
+    if win_mm is not None:
+        return _make("INVALID", [win_mm])
 
     max_aa_eps = float(rules.get("max_aa_eps", 0.03))
     if aa_eps is not None and aa_eps > max_aa_eps:
@@ -773,7 +823,7 @@ def is_capacity_step_sustainable(
         return False
     if (run.delivered / denom) < min_delivered_ratio:
         return False
-    if run.p99_ms is not None and run.p99_ms >= max_e2e_p99_ms:
+    if run.p99_is_inf or (run.p99_ms is not None and run.p99_ms >= max_e2e_p99_ms):
         return False
     return True
 
@@ -1020,18 +1070,18 @@ def _run_pairs_log_restart(
             if gen_cpus:
                 dcmd = ["taskset", "-c", gen_cpus, *dcmd]
             timeout_s = max(45.0, (point.warmup_ms + point.window_ms) / 1000.0 + 35.0)
-            rc, stdout, stderr, b_win, b_drain, g_cpu, synced = rb.run_driver_with_sync(
+            rc, stdout, stderr, b_win, b_drain, g_cpu, synced, clk_src = rb.run_driver_with_sync(
                 dcmd, p2.pid, timeout_s=timeout_s
             )
             if rc != 0:
                 raise RuntimeError(f"log-restart measure failed ({rc}): {stderr}\n{log2.read_text()}")
             row = json.loads(stdout.strip())
             row["broker"] = "mqttiumd"
-            row["broker_cpu_s"] = b_win
+            row["broker_cpu_window_s"] = b_win
             row["broker_cpu_with_drain_s"] = b_drain
             row["broker_cpu_synced"] = synced
+            row["broker_cpu_clock_source"] = clk_src
             row["generator_cpu_process_s"] = g_cpu
-            row["generator_cpu_s"] = row.get("generator_cpu_window_s", g_cpu)
             row["restarted_from_mlog"] = (td / "broker.sqlite.mlog").exists()
             return row
         finally:

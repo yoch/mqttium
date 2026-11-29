@@ -59,35 +59,45 @@ Both `arm64_bench.c` and `arm64_matrix_bench.c` implement a strict open-loop
 protocol paired with `tools/run_perf_gate_v2.py` and
 `tools/perf_gate_shapes.json`:
 
-- **No silent skips:** Scheduled arrivals enter per-publisher / per-stream FIFO
-  queues so `scheduled == submitted + dropped_by_window + dropped_failed`
-  always holds; delayed sends are counted in `submitted_late`. Matrix expected
-  deliveries and `loss_fast_pct` are computed from scheduled arrivals (with
-  `expected_submitted_*` and `submit_loss_fast_pct` kept for post-drain checks).
-- **Coordinated-omission-free latency + legacy column:** `deliv_ms` / `ack_ms`
-  (and `deliv_fast_ms` / `ack_fast_ms`) report nearest-rank
-  `[p50, p95, p99, p99.9]` from `scheduled_ns`; legacy from-submission timings
-  stay alongside in `deliv_submit_ms` / `deliv_fast_submit_ms`.
-- **Nanosecond pacing & 1-core headroom:** Drivers sleep via `epoll_pwait2` to
-  the next scheduled event (no busy-spin) and report `schedule_lag_ms` and
-  `generator_cpu_util` normalised against **one CPU core**.
-- **Pre-drain CPU bracketing & warm-up exclusion:** `--warmup-ms` excludes
-  warm-up traffic from statistics. `--sync-fd` emits `MEAS_START` after warm-up,
-  `MEAS_END` before drain (so broker `/proc/<pid>/stat` and `window_deliveries`
-  cover the exact same interval), and `DRAIN_END` after post-drain QoS 1
-  reconciliation.
+- **No silent skips & falsifiable accounting:** Scheduled arrivals enter
+  per-publisher FIFO queues (no cross-group slot diversion in matrix) with
+  explicit slot dispositions:
+  `scheduled == submitted + dropped_by_window + dropped_by_wbuf + dropped_failed + unreached_at_end`
+  and `unclassified_slots == 0`. Delayed sends are counted in `submitted_late`.
+- **Coordinated-omission-free latency + `+inf` undelivered tails:** `deliv_ms`
+  / `ack_ms` (and `deliv_fast_ms` / `ack_fast_ms`) report nearest-rank
+  `[p50, p95, p99, p99.9]` from `scheduled_ns` over **all scheduled** deliveries
+  (undelivered messages count as `+inf`, emitted as JSON `null`, so QoS 0 drops
+  cannot improve tail latency). Legacy from-submission timings stay alongside
+  in `deliv_submit_ms` / `deliv_fast_submit_ms`. Matrix stamps receive times
+  per packet and deduplicates per subscriber with a bitset.
+- **Schema v2 & `--compat-0050`:** Every v2 row carries `"schema_version": 2`,
+  distinct keys (`broker_cpu_window_s`, `generator_cpu_window_s`,
+  `shortfall_pct`, `submit_loss_pct`), explicit `run_params`, and
+  `effective_window_min/max` after CONNACK Receive Maximum clamping. Pass
+  `--compat-0050` to reproduce report 0050 defaults (pairs window 64, matrix
+  window 8 / large 4 / no CONNECT Receive Maximum, Mosquitto inflight 64, no
+  warm-up). `--summary` refuses unversioned/mixed schemas, excludes invalid
+  rows from medians/ranges, and flags cross-target effective window mismatches.
+- **Nanosecond CPU & pacing:** Drivers sleep via `epoll_pwait2` (no busy-spin)
+  and report `schedule_lag_ms` and 1-core `generator_cpu_util`. Runners sample
+  broker CPU in nanoseconds via `clock_getcpuclockid(pid)` (fallback:
+  `/proc/<pid>/task/*/schedstat`, then `/proc/<pid>/stat`) bracketed on
+  `MEAS_START`..`MEAS_END` before drain, matching `window_deliveries`, with
+  `DRAIN_END` after post-drain reconciliation.
 - **Idle-heavy shapes:** `--idle-conns N --keepalive S` maintains staggered
   keep-alive `PINGREQ`/`PINGRESP` traffic; gate windows must exceed one full
   keep-alive cycle (`40 s` for `keepalive=30s`).
 - **What invalidates a Tier-1 matched-rate run:** Any pass with
   `generator_cpu_util > 0.70`, `schedule_lag_p99 > 2.0 ms`,
-  `submitted < 0.99 * scheduled`, `dropped_by_window > 0`, incomplete QoS 1
-  delivery/ACK reconciliation, refusals, disconnects, invalid packets, missed
-  idle `PINGRESP`, or pre-run 1-min host load `> 0.50` is marked
-  `"valid": false` with explicit `invalid_flags`/`invalid_reasons` and causes
-  the cell to fail (`INVALID`). A per-shape A/A noise floor `eps_AA > 3%`
-  marks the cell `INCONCLUSIVE` (never `PASS`; fails closed on `full`,
-  `release`, `pgo-release`, and `stop-rule`).
+  `submitted < 0.99 * scheduled`, `dropped_by_window > 0`,
+  `dropped_by_wbuf > 0`, incomplete QoS 1 or QoS 0 delivery (above
+  `--max-qos0-loss-pct`, default `0%`), `duplicates > 0`, refusals,
+  disconnects, invalid packets, missed idle `PINGRESP`, `accounting_error`,
+  `effective_window_mismatch`, or pre-run 1-min host load `> 0.50` is marked
+  `"valid": false` and excluded from summaries / failed (`INVALID`) by the
+  gate. Per-shape A/A noise `eps_AA > 3%` yields `INCONCLUSIVE` (never `PASS`;
+  fails closed on `full`, `release`, `pgo-release`, and `stop-rule`).
 
 Run the broker-free self-tests before benchmarking:
 
