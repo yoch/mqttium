@@ -115,6 +115,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
         }
         cancel.store(true, Ordering::Relaxed);
         let writer_result = direct.finish();
+        // What the writer counted while it stopped precedes `stopped`.
+        let writer_result = writer_result.and(events.flush_tallies().map_err(event_failure));
         if let Err(failure) = &writer_result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
         } else {
@@ -168,6 +170,8 @@ pub fn run(config: Config) -> Result<(), Failure> {
         return Err(Failure::plain("writer_shutdown_deadline"));
     }
     let writer_result = writer.join_finished();
+    // What the writer counted while it stopped precedes `stopped`.
+    let writer_result = writer_result.and(events.flush_tallies().map_err(event_failure));
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     } else {
@@ -1019,8 +1023,7 @@ pub(super) fn run_inner(
                     runtime.wake.wait(runtime.idle_wait());
                 }
             }
-            // What was counted since the last summary is not lost at the end.
-            runtime.events.flush_tallies().map_err(event_failure)
+            Ok(())
         })();
         acceptor.stop(address);
         served
@@ -1054,8 +1057,12 @@ pub(super) fn run_inner(
     } else {
         Ok(())
     };
+    // What was counted since the last summary, the stop of the shards
+    // included, is not lost at the end.
+    let flushed = runtime.events.flush_tallies().map_err(event_failure);
     result
         .and(session_result)
         .and(shard_result)
         .and(socket_result)
+        .and(flushed)
 }
