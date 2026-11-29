@@ -987,12 +987,17 @@ impl VolatileStore {
     }
 
     fn remove_operation(&mut self, operation: &OperationId) {
-        if let Some(record) = self.operations.remove(operation)
-            && record.recipe.is_open_will()
-        {
-            self.open_will_receipt_bytes = self
-                .open_will_receipt_bytes
-                .saturating_sub(record.canonical_len as usize);
+        // Read in place: a VOperation (160 bytes) is not moved out to be
+        // dropped.
+        let mut open_will_bytes = 0usize;
+        self.operations.discard_with(operation, |record| {
+            if record.recipe.is_open_will() {
+                open_will_bytes = record.canonical_len as usize;
+            }
+        });
+        if open_will_bytes != 0 {
+            self.open_will_receipt_bytes =
+                self.open_will_receipt_bytes.saturating_sub(open_will_bytes);
         }
     }
 

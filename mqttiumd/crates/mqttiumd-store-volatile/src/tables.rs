@@ -447,26 +447,31 @@ impl<V> OwnerRing<V> {
         None
     }
 
+    /// Removes the entry of `seq`, read by `f` where it is and dropped there
+    /// rather than moved out; `false` when there is none.
     #[inline]
-    fn remove(&mut self, seq: u64) -> Option<V> {
-        if seq >= self.base {
-            let offset = seq - self.base;
-            if offset < self.ring.len() as u64 {
-                let removed = self.ring[offset as usize].take();
-                if removed.is_some() {
-                    self.len -= 1;
-                    while self.ring.front().is_some_and(Option::is_none) {
-                        self.ring.pop_front();
-                        self.base = self.base.saturating_add(1);
-                    }
-                    if self.ring.is_empty() {
-                        self.ring.clear();
-                    }
-                    return removed;
-                }
-            }
+    fn discard_with(&mut self, seq: u64, f: impl FnOnce(&V)) -> bool {
+        if seq < self.base {
+            return false;
         }
-        None
+        let offset = seq - self.base;
+        let Some(place) = self.ring.get_mut(offset as usize) else {
+            return false;
+        };
+        let Some(value) = place.as_ref() else {
+            return false;
+        };
+        f(value);
+        *place = None;
+        self.len -= 1;
+        while self.ring.front().is_some_and(Option::is_none) {
+            self.ring.pop_front();
+            self.base = self.base.saturating_add(1);
+        }
+        if self.ring.is_empty() {
+            self.ring.clear();
+        }
+        true
     }
 }
 
@@ -617,22 +622,37 @@ impl<V> OriginOpTable<V> {
         self.cold.insert(key, value)
     }
 
+    /// Removes the entry of `key`, read by `f` first: a hot entry is read
+    /// in place and dropped there, never moved out; `false` when there is
+    /// none.
     #[inline]
-    pub(crate) fn remove(&mut self, key: &OperationId) -> Option<V> {
+    pub(crate) fn discard_with(&mut self, key: &OperationId, f: impl FnOnce(&V)) -> bool {
         let scope = key.scope();
+        let mut f = Some(f);
         if let Some(idx) = self.find_hot(scope) {
-            if let Some(removed) = self.hot[idx].remove(key.sequence().get()) {
+            if self.hot[idx].discard_with(key.sequence().get(), |value| {
+                if let Some(f) = f.take() {
+                    f(value);
+                }
+            }) {
                 self.hot_len -= 1;
-                return Some(removed);
+                return true;
             }
             if self.cold.is_empty() {
-                return None;
+                return false;
             }
         }
         if self.cold.is_empty() {
-            None
-        } else {
-            self.cold.remove(key)
+            return false;
+        }
+        match self.cold.remove(key) {
+            Some(value) => {
+                if let Some(f) = f.take() {
+                    f(&value);
+                }
+                true
+            }
+            None => false,
         }
     }
 
@@ -759,6 +779,13 @@ pub(crate) fn is_open_will(recipe: &Recipe) -> bool {
 mod tests {
     use super::*;
 
+    /// What `discard_with` read of the entry it removed.
+    fn discarded<V: Copy>(table: &mut OriginOpTable<V>, key: &OperationId) -> Option<V> {
+        let mut read = None;
+        table.discard_with(key, |value| read = Some(*value));
+        read
+    }
+
     fn op(epoch: u64, seq: u64) -> OperationId {
         OperationId::new(
             StoreIncarnation::new(1),
@@ -808,7 +835,7 @@ mod tests {
                 (625, 625)
             ]
         );
-        assert_eq!(table.remove(&op(1, 624)), Some(624));
+        assert_eq!(discarded(&mut table, &op(1, 624)), Some(624));
         assert_eq!(table.get(&op(1, 624)), None);
         assert_eq!(table.len(), 624);
     }
@@ -839,11 +866,11 @@ mod tests {
                 // Remove from frontier or random recent key.
                 let seq = frontier + (next() % 128);
                 let k = op(1, seq);
-                assert_eq!(table.remove(&k), oracle.remove(&k));
+                assert_eq!(discarded(&mut table, &k), oracle.remove(&k));
                 if next() % 4 == 0 {
                     for s in frontier..frontier + 8 {
                         let fk = op(1, s);
-                        assert_eq!(table.remove(&fk), oracle.remove(&fk));
+                        assert_eq!(discarded(&mut table, &fk), oracle.remove(&fk));
                     }
                     frontier += 8;
                 }
@@ -905,11 +932,11 @@ mod tests {
                 assert_eq!(table.insert(k, step), oracle.insert(k, step));
             } else if mode < 9 {
                 let k = make_op(owner as u64, frontiers[owner] + (next() % 100));
-                assert_eq!(table.remove(&k), oracle.remove(&k));
+                assert_eq!(discarded(&mut table, &k), oracle.remove(&k));
                 if next() % 4 == 0 {
                     for s in frontiers[owner]..frontiers[owner] + 6 {
                         let fk = make_op(owner as u64, s);
-                        assert_eq!(table.remove(&fk), oracle.remove(&fk));
+                        assert_eq!(discarded(&mut table, &fk), oracle.remove(&fk));
                     }
                     frontiers[owner] += 6;
                 }
