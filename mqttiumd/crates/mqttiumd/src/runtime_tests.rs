@@ -4500,6 +4500,99 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
     assert!(state.operations.is_empty() && state.sessions.is_empty());
 }
 
+/// Review finding P2: at `--event-level ops` a QoS 0 delivery a stopping
+/// shard sheds is counted, not written; the count reaches the journal in
+/// the last `counters` record of the run. The run is cancelled as
+/// production cancels it, and the delivery is parked behind
+/// `NeedCapacity` in its shard right before the shards are stopped.
+#[test]
+fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() {
+    use crate::delivery_shard::ShardTest;
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Ops).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path,
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        1,
+    )
+    .unwrap();
+    let result = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline
+                && !std::fs::read_to_string(&event_path)
+                    .unwrap()
+                    .contains("\"kind\":\"ready\"")
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            cancel.store(true, Ordering::Relaxed);
+        });
+        super::start::BEFORE_SHARD_STOP.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(|pool: &mut crate::delivery_shard::ShardPool| {
+                let origin = mqttiumd_contract::pubsub::Qos0Origin::Volatile {
+                    publication: mqttiumd_contract::pubsub::VolatilePublicationId {
+                        source: ConnectionKey {
+                            session: SessionId::new(1),
+                            generation: ConnectionGeneration::new(1),
+                        },
+                        ingress_order: 7,
+                    },
+                };
+                pool.send_for_test(
+                    0,
+                    ShardTest::ParkQos0BehindNeedCapacity {
+                        origin,
+                        target: SessionId::new(9),
+                    },
+                );
+            }));
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            1,
+        );
+        watcher.join().unwrap();
+        result
+    });
+    finish_startup_writer(&mut writer);
+    assert!(
+        result.is_ok(),
+        "the cancelled run failed: {:?}",
+        result.err()
+    );
+    let journal = std::fs::read_to_string(&event_path).unwrap();
+    let dropped: u64 = journal
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|e| e["kind"] == "counters")
+        .filter_map(|e| {
+            e["details"]["counts"]["qos0_dropped"]
+                .as_str()
+                .map(|n| n.parse::<u64>().unwrap())
+        })
+        .sum();
+    assert_eq!(
+        dropped, 1,
+        "the QoS 0 delivery shed while the shards stopped is missing from the counters records"
+    );
+}
+
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
     with_runtime(8, |runtime, path| {

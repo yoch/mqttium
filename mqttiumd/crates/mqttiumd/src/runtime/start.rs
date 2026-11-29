@@ -312,6 +312,25 @@ fn startup_reply<T>(
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// What a test does to the shards of the `run_inner` of its thread
+    /// once the run is cancelled, right before they are stopped.
+    pub(super) static BEFORE_SHARD_STOP: std::cell::RefCell<
+        Option<Box<dyn FnOnce(&mut crate::delivery_shard::ShardPool)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_shard_stop(
+    mut pool: crate::delivery_shard::ShardPool,
+) -> crate::delivery_shard::ShardPool {
+    if let Some(seam) = BEFORE_SHARD_STOP.with(|seam| seam.borrow_mut().take()) {
+        seam(&mut pool);
+    }
+    pool
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_inner(
     listen: &SocketAddr,
@@ -1029,6 +1048,8 @@ pub(super) fn run_inner(
         }
     }
     let shard_result = if let Some(pool) = runtime.shards.take() {
+        #[cfg(test)]
+        let pool = before_shard_stop(pool);
         pool.shutdown(Duration::from_secs(3))
     } else {
         Ok(())
