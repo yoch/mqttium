@@ -57,6 +57,8 @@ use mqttiumd_store_sqlite::{
     acquire_writer_lock, save_state_atomic, sync_parent_dir,
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{UNKNOWN, VolatileStore};
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
@@ -80,11 +82,21 @@ pub const DEFAULT_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
 const WAL_MAGIC: &[u8; 4] = b"MQLG";
 const WAL_VERSION_V1: u16 = 1;
 const WAL_VERSION: u16 = 2;
-const WAL_HEADER_LEN: u64 = 24;
+/// The header of a v1 log, and the common prefix of every header:
+/// `[b"MQLG"][version: u16 BE][flags: u16 BE = 0][incarnation: u64 BE][base_revision: u64 BE]`.
+const WAL_HEADER_V1_LEN: u64 = 24;
+/// The header of a v2 log: the common prefix, then the per-file secret of
+/// the footers (`footer_key: [u8; 16]`, random, drawn when the file is
+/// created) and `header_crc: u32 BE`, the CRC-32C of the 40 bytes before
+/// it. A header that fails its check is refused before anything is cut.
+const WAL_HEADER_LEN: u64 = 44;
+const FOOTER_KEY_LEN: usize = 16;
 const FRAME_HEADER_LEN: u64 = 4;
 const FRAME_FOOTER_MAGIC: &[u8; 4] = b"MLGE";
-/// Frame footer: `[body_crc: u32 BE][body_len: u32 BE][footer_crc: u32 BE][b"MLGE"]`.
-const FRAME_FOOTER_LEN: u64 = 16;
+/// The tag of a footer: HMAC-SHA-256 truncated to 96 bits.
+const FOOTER_TAG_LEN: usize = 12;
+/// Frame footer: `[body_crc: u32 BE][body_len: u32 BE][footer_tag: [u8; 12]][b"MLGE"]`.
+const FRAME_FOOTER_LEN: u64 = 8 + FOOTER_TAG_LEN as u64 + 4;
 const FRAME_OVERHEAD: u64 = FRAME_HEADER_LEN + FRAME_FOOTER_LEN;
 const MIN_PREALLOC_CHUNK: u64 = 256 * 1024;
 const MAX_PREALLOC_CHUNK: u64 = 4 * 1024 * 1024;
@@ -176,14 +188,94 @@ fn wal_temp_path(wal_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn encode_wal_header(incarnation: StoreIncarnation, base_revision: u64) -> [u8; 24] {
-    let mut header = [0u8; 24];
+/// The keyed check of the footers of one log: HMAC-SHA-256 (RFC 2104)
+/// under the per-file secret, its two padded key blocks absorbed once when
+/// the log is opened or created. A tag costs two SHA-256 compressions; it
+/// is computed once per frame written and once per footer read at
+/// recovery, never on a read of the state.
+#[derive(Clone)]
+struct FooterKey {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl FooterKey {
+    /// `key` is at most one block (64 bytes): the log uses 16.
+    fn new(key: &[u8]) -> Self {
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for (i, byte) in key.iter().enumerate() {
+            ipad[i] ^= byte;
+            opad[i] ^= byte;
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad);
+        let mut outer = Sha256::new();
+        outer.update(opad);
+        Self { inner, outer }
+    }
+
+    fn mac(&self, message: &[u8]) -> [u8; 32] {
+        let mut inner = self.inner.clone();
+        inner.update(message);
+        let mut outer = self.outer.clone();
+        outer.update(inner.finalize());
+        outer.finalize().into()
+    }
+
+    /// Authenticates a v2 footer against the exact file offset of its frame
+    /// and its declared `body_len`. Without the secret of the file, bytes a
+    /// client placed in a payload match a tag with probability 2^-96.
+    fn footer_tag(&self, frame_start: u64, body_len: u32) -> [u8; FOOTER_TAG_LEN] {
+        let mut message = [0u8; 16];
+        message[0..8].copy_from_slice(&frame_start.to_be_bytes());
+        message[8..12].copy_from_slice(&body_len.to_be_bytes());
+        message[12..16].copy_from_slice(FRAME_FOOTER_MAGIC);
+        let mut tag = [0u8; FOOTER_TAG_LEN];
+        tag.copy_from_slice(&self.mac(&message)[..FOOTER_TAG_LEN]);
+        tag
+    }
+}
+
+/// Draws the secret of a new log from the operating system.
+fn fresh_footer_key() -> Result<[u8; FOOTER_KEY_LEN], OpenError> {
+    let mut key = [0u8; FOOTER_KEY_LEN];
+    getrandom::fill(&mut key)
+        .map_err(|_| OpenError::WriterLock(std::io::Error::other("random_unavailable")))?;
+    Ok(key)
+}
+
+fn encode_wal_header(
+    incarnation: StoreIncarnation,
+    base_revision: u64,
+    key: &[u8; FOOTER_KEY_LEN],
+) -> [u8; WAL_HEADER_LEN as usize] {
+    let mut header = [0u8; WAL_HEADER_LEN as usize];
     header[0..4].copy_from_slice(WAL_MAGIC);
     header[4..6].copy_from_slice(&WAL_VERSION.to_be_bytes());
     header[6..8].copy_from_slice(&0u16.to_be_bytes());
     header[8..16].copy_from_slice(&incarnation.get().to_be_bytes());
     header[16..24].copy_from_slice(&base_revision.to_be_bytes());
+    header[24..40].copy_from_slice(key);
+    let crc = crc32c(&header[..40]);
+    header[40..44].copy_from_slice(&crc.to_be_bytes());
     header
+}
+
+/// Checks the rest of a v2 header, after its common prefix: its CRC-32C,
+/// then the secret of its footers.
+fn decode_wal_header_v2(
+    prefix: &[u8; WAL_HEADER_V1_LEN as usize],
+    rest: &[u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize],
+) -> Result<FooterKey, OpenError> {
+    let mut covered = [0u8; 40];
+    covered[..24].copy_from_slice(prefix);
+    covered[24..40].copy_from_slice(&rest[..16]);
+    let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
+    if crc32c(&covered) != stored {
+        return Err(OpenError::Corrupt);
+    }
+    Ok(FooterKey::new(&rest[..16]))
 }
 
 fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, StoreIncarnation, u64), OpenError> {
@@ -211,7 +303,8 @@ fn write_fresh_wal_atomic(
     incarnation: StoreIncarnation,
     base_revision: u64,
     secured: bool,
-) -> Result<File, OpenError> {
+) -> Result<(File, FooterKey), OpenError> {
+    let key = fresh_footer_key()?;
     let tmp = wal_temp_path(wal_path);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
@@ -226,7 +319,7 @@ fn write_fresh_wal_atomic(
             return Err(OpenError::WriterLock(err));
         }
     }
-    let header = encode_wal_header(incarnation, base_revision);
+    let header = encode_wal_header(incarnation, base_revision, &key);
     if let Err(err) = file.write_all(&header).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = remove_file(&tmp);
@@ -246,7 +339,7 @@ fn write_fresh_wal_atomic(
     reopened
         .seek(SeekFrom::End(0))
         .map_err(OpenError::WriterLock)?;
-    Ok(reopened)
+    Ok((reopened, FooterKey::new(&key)))
 }
 
 /// Durable log-first realisation of [`DurableStore`].
@@ -258,6 +351,8 @@ pub struct LogStore {
     path: PathBuf,
     wal_path: PathBuf,
     wal: File,
+    /// The keyed check of the footers of the current `.mlog`.
+    footer_key: FooterKey,
     wal_len: u64,
     wal_alloc_len: u64,
     checkpoint_bytes: u64,
@@ -312,12 +407,14 @@ impl LogStore {
             let store = VolatileStore::create(incarnation, limits);
             let initial_state = store.snapshot().map_err(OpenError::Read)?;
             save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
-            let wal = write_fresh_wal_atomic(&wal_path, incarnation, 0, policy.is_some())?;
+            let (wal, footer_key) =
+                write_fresh_wal_atomic(&wal_path, incarnation, 0, policy.is_some())?;
             return Ok(Self {
                 store,
                 path: path.to_path_buf(),
                 wal_path,
                 wal,
+                footer_key,
                 wal_len: WAL_HEADER_LEN,
                 wal_alloc_len: WAL_HEADER_LEN,
                 checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
@@ -353,14 +450,14 @@ impl LogStore {
             Err(err) => return Err(OpenError::WriterLock(err)),
         };
 
-        let (wal, wal_len, wal_alloc_len) = if !wal_exists {
-            let wal = write_fresh_wal_atomic(
+        let (wal, footer_key, wal_len, wal_alloc_len) = if !wal_exists {
+            let (wal, key) = write_fresh_wal_atomic(
                 &wal_path,
                 checkpoint_incarnation,
                 checkpoint_rev,
                 policy.is_some(),
             )?;
-            (wal, WAL_HEADER_LEN, WAL_HEADER_LEN)
+            (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
         } else {
             let mut file = OpenOptions::new()
                 .read(true)
@@ -368,13 +465,25 @@ impl LogStore {
                 .open(&wal_path)
                 .map_err(OpenError::WriterLock)?;
             let file_len = file.metadata().map_err(OpenError::WriterLock)?.len();
-            if file_len < WAL_HEADER_LEN {
+            if file_len < WAL_HEADER_V1_LEN {
                 return Err(OpenError::Corrupt);
             }
-            let mut raw_header = [0u8; 24];
+            let mut raw_header = [0u8; WAL_HEADER_V1_LEN as usize];
             file.read_exact(&mut raw_header)
                 .map_err(OpenError::WriterLock)?;
             let (wal_version, wal_incarnation, base_rev) = decode_wal_header(&raw_header)?;
+            // A v2 header is checked whole before anything else is read or
+            // cut: a damaged secret would make every genuine footer fail.
+            let key = if wal_version == WAL_VERSION {
+                if file_len < WAL_HEADER_LEN {
+                    return Err(OpenError::Corrupt);
+                }
+                let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
+                file.read_exact(&mut rest).map_err(OpenError::WriterLock)?;
+                Some(decode_wal_header_v2(&raw_header, &rest)?)
+            } else {
+                None
+            };
             if wal_incarnation != checkpoint_incarnation {
                 return Err(OpenError::Corrupt);
             }
@@ -385,30 +494,31 @@ impl LogStore {
                 // Crash occurred after atomic checkpoint rename and before WAL rotation
                 // (including upgrading past a stale v1 WAL behind the checkpoint).
                 drop(file);
-                let wal = write_fresh_wal_atomic(
+                let (wal, key) = write_fresh_wal_atomic(
                     &wal_path,
                     checkpoint_incarnation,
                     checkpoint_rev,
                     policy.is_some(),
                 )?;
-                (wal, WAL_HEADER_LEN, WAL_HEADER_LEN)
+                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else if wal_version == WAL_VERSION_V1 {
                 // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
                 // past the 24-byte header) upgrades cleanly to a fresh v2 WAL;
                 // an uncompacted v1 WAL still holding frames fails closed.
-                if !remaining_is_all_zero(&mut file, WAL_HEADER_LEN, file_len)? {
+                if !remaining_is_all_zero(&mut file, WAL_HEADER_V1_LEN, file_len)? {
                     return Err(OpenError::Corrupt);
                 }
                 drop(file);
-                let wal = write_fresh_wal_atomic(
+                let (wal, key) = write_fresh_wal_atomic(
                     &wal_path,
                     checkpoint_incarnation,
                     checkpoint_rev,
                     policy.is_some(),
                 )?;
-                (wal, WAL_HEADER_LEN, WAL_HEADER_LEN)
+                (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else {
-                let (valid_len, clean_tail) = replay_wal(&mut file, file_len, &mut store)?;
+                let key = key.ok_or(OpenError::Corrupt)?;
+                let (valid_len, clean_tail) = replay_wal(&mut file, file_len, &mut store, &key)?;
                 let alloc_len = if !clean_tail && valid_len < file_len {
                     file.set_len(valid_len).map_err(OpenError::WriterLock)?;
                     file.sync_all().map_err(OpenError::WriterLock)?;
@@ -416,7 +526,7 @@ impl LogStore {
                 } else {
                     file_len
                 };
-                (file, valid_len, alloc_len)
+                (file, key, valid_len, alloc_len)
             }
         };
 
@@ -425,6 +535,7 @@ impl LogStore {
             path: path.to_path_buf(),
             wal_path,
             wal,
+            footer_key,
             wal_len,
             wal_alloc_len,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
@@ -500,8 +611,10 @@ impl LogStore {
             return Ok(());
         };
         debug_assert_eq!(self.store.revision, revision);
-        self.wal =
+        let (wal, footer_key) =
             write_fresh_wal_atomic(&self.wal_path, incarnation, revision, self.policy.is_some())?;
+        self.wal = wal;
+        self.footer_key = footer_key;
         self.wal_len = WAL_HEADER_LEN;
         self.wal_alloc_len = WAL_HEADER_LEN;
         self.compact_at = self.checkpoint_bytes;
@@ -559,7 +672,7 @@ impl LogStore {
         self.encode_buf.extend_from_slice(&len_u32.to_be_bytes());
         // Finalized in `flush_prepared_frame` once `self.wal_len` is settled
         // after any pending WAL rotation.
-        self.encode_buf.extend_from_slice(&0u32.to_be_bytes());
+        self.encode_buf.extend_from_slice(&[0u8; FOOTER_TAG_LEN]);
         self.encode_buf.extend_from_slice(FRAME_FOOTER_MAGIC);
     }
 
@@ -585,10 +698,9 @@ impl LogStore {
         let prev_len = self.wal_len;
         let body_len = u32::try_from(self.encode_buf.len() - FRAME_OVERHEAD as usize)
             .expect("frame fits in u32");
-        let footer_crc = frame_footer_crc(prev_len, body_len);
-        let footer_crc_pos = self.encode_buf.len() - 8;
-        self.encode_buf[footer_crc_pos..footer_crc_pos + 4]
-            .copy_from_slice(&footer_crc.to_be_bytes());
+        let tag = self.footer_key.footer_tag(prev_len, body_len);
+        let tag_pos = self.encode_buf.len() - 4 - FOOTER_TAG_LEN;
+        self.encode_buf[tag_pos..tag_pos + FOOTER_TAG_LEN].copy_from_slice(&tag);
         let frame_len = self.encode_buf.len() as u64;
         let needed_end = prev_len.saturating_add(frame_len);
         #[cfg(feature = "log-write-points")]
@@ -1183,16 +1295,6 @@ fn remaining_is_all_zero(file: &mut File, from: u64, file_len: u64) -> Result<bo
     Ok(true)
 }
 
-/// Authenticates a v2 backward-readable frame footer against its exact file
-/// offset and declared `body_len`.
-fn frame_footer_crc(frame_start: u64, body_len: u32) -> u32 {
-    let mut buf = [0u8; 16];
-    buf[0..8].copy_from_slice(&frame_start.to_be_bytes());
-    buf[8..12].copy_from_slice(&body_len.to_be_bytes());
-    buf[12..16].copy_from_slice(FRAME_FOOTER_MAGIC);
-    crc32c(&buf)
-}
-
 /// Returns the byte offset strictly after the last non-zero byte in
 /// `[start, end)`, or `start` if the range is all zeros.
 fn last_nonzero_end(file: &mut File, start: u64, end: u64) -> Result<u64, OpenError> {
@@ -1226,6 +1328,7 @@ fn last_nonzero_end(file: &mut File, start: u64, end: u64) -> Result<u64, OpenEr
 ///   nonzero header disagreeing with its own authenticated footer).
 fn has_conflicting_frame_footer(
     file: &mut File,
+    key: &FooterKey,
     pos: u64,
     declared_len: Option<u32>,
     scan_start: u64,
@@ -1235,9 +1338,11 @@ fn has_conflicting_frame_footer(
     if last_nz < scan_start.saturating_add(4) {
         return Ok(false);
     }
-    let read_start = scan_start.saturating_sub(8).max(pos);
+    // The fields a footer holds before its magic.
+    const BEFORE_MAGIC: usize = 4 + FOOTER_TAG_LEN;
+    let read_start = scan_start.saturating_sub(BEFORE_MAGIC as u64).max(pos);
     const CHUNK: usize = 65_536;
-    const OVERLAP: usize = 12;
+    const OVERLAP: usize = BEFORE_MAGIC + 4;
     let mut buf = vec![0u8; CHUNK + OVERLAP];
     let mut offset = read_start;
     while offset < last_nz {
@@ -1249,15 +1354,19 @@ fn has_conflicting_frame_footer(
             .map_err(OpenError::WriterLock)?;
         file.read_exact(&mut buf[..total])
             .map_err(OpenError::WriterLock)?;
-        let mut i = 8usize;
+        let mut i = BEFORE_MAGIC;
         while i + 4 <= total {
             if &buf[i..i + 4] == FRAME_FOOTER_MAGIC {
                 let magic_off = read_from + i as u64;
                 if magic_off >= scan_start {
-                    let body_len =
-                        u32::from_be_bytes([buf[i - 8], buf[i - 7], buf[i - 6], buf[i - 5]]);
-                    let footer_crc =
-                        u32::from_be_bytes([buf[i - 4], buf[i - 3], buf[i - 2], buf[i - 1]]);
+                    let len_at = i - BEFORE_MAGIC;
+                    let body_len = u32::from_be_bytes([
+                        buf[len_at],
+                        buf[len_at + 1],
+                        buf[len_at + 2],
+                        buf[len_at + 3],
+                    ]);
+                    let tag = &buf[i - FOOTER_TAG_LEN..i];
                     if (2..=MAX_FRAME_BYTES as u32).contains(&body_len) {
                         let frame_end_off = magic_off + 4;
                         let total_frame = FRAME_OVERHEAD + u64::from(body_len);
@@ -1265,7 +1374,7 @@ fn has_conflicting_frame_footer(
                             && (computed_start > pos
                                 || (computed_start == pos
                                     && declared_len.is_some_and(|declared| body_len != declared)))
-                            && footer_crc == frame_footer_crc(computed_start, body_len)
+                            && tag == key.footer_tag(computed_start, body_len)
                         {
                             return Ok(true);
                         }
@@ -1283,6 +1392,7 @@ fn replay_wal(
     file: &mut File,
     file_len: u64,
     store: &mut VolatileStore,
+    key: &FooterKey,
 ) -> Result<(u64, bool), OpenError> {
     let mut pos = WAL_HEADER_LEN;
     let mut frame_buf = Vec::new();
@@ -1314,6 +1424,7 @@ fn replay_wal(
                 && remaining_is_all_zero(file, frame_end, file_len)?
                 && !has_conflicting_frame_footer(
                     file,
+                    key,
                     pos,
                     None,
                     sector_end,
@@ -1332,6 +1443,7 @@ fn replay_wal(
             if remaining <= 4096
                 && !has_conflicting_frame_footer(
                     file,
+                    key,
                     pos,
                     declared_len,
                     pos + FRAME_HEADER_LEN,
@@ -1350,6 +1462,7 @@ fn replay_wal(
             // unless a subsequent or contradicting v2 footer proves length damage.
             if has_conflicting_frame_footer(
                 file,
+                key,
                 pos,
                 declared_len,
                 pos + FRAME_HEADER_LEN,
@@ -1367,24 +1480,24 @@ fn replay_wal(
         frame_buf.resize(4 + body_len, 0);
         file.read_exact(&mut frame_buf[4..])
             .map_err(OpenError::WriterLock)?;
-        let mut footer = [0u8; 16];
+        let mut footer = [0u8; FRAME_FOOTER_LEN as usize];
         file.read_exact(&mut footer)
             .map_err(OpenError::WriterLock)?;
         let expected_crc = u32::from_be_bytes([footer[0], footer[1], footer[2], footer[3]]);
         let trailer_len = u32::from_be_bytes([footer[4], footer[5], footer[6], footer[7]]);
-        let footer_crc = u32::from_be_bytes([footer[8], footer[9], footer[10], footer[11]]);
-        let footer_magic = &footer[12..16];
+        let footer_tag = &footer[8..8 + FOOTER_TAG_LEN];
+        let footer_magic = &footer[8 + FOOTER_TAG_LEN..];
         let actual_crc = crc32c(&frame_buf);
-        let expected_footer_crc = frame_footer_crc(pos, body_len as u32);
         if actual_crc != expected_crc
             || trailer_len as usize != body_len
-            || footer_crc != expected_footer_crc
             || footer_magic != FRAME_FOOTER_MAGIC
+            || footer_tag != key.footer_tag(pos, body_len as u32)
         {
             if (pos + total_frame == file_len
                 || remaining_is_all_zero(file, pos + total_frame, file_len)?)
                 && !has_conflicting_frame_footer(
                     file,
+                    key,
                     pos,
                     declared_len,
                     pos + FRAME_HEADER_LEN,
@@ -1572,7 +1685,41 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
 
 #[cfg(test)]
 mod tests {
-    use super::crc32c;
+    use super::{FooterKey, crc32c};
+
+    /// RFC 4231, test cases 1 and 2: the HMAC-SHA-256 built on `sha2`.
+    #[test]
+    fn footer_mac_is_hmac_sha256() {
+        let mac = FooterKey::new(&[0x0b; 20]).mac(b"Hi There");
+        assert_eq!(
+            mac[..],
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7,
+            ]
+        );
+        let mac = FooterKey::new(b"Jefe").mac(b"what do ya want for nothing?");
+        assert_eq!(
+            mac[..],
+            [
+                0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95,
+                0x75, 0xc7, 0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9,
+                0x64, 0xec, 0x38, 0x43,
+            ]
+        );
+    }
+
+    /// The tag binds the offset and the length of its frame.
+    #[test]
+    fn a_footer_tag_binds_offset_length_and_key() {
+        let key = FooterKey::new(&[7; 16]);
+        let tag = key.footer_tag(44, 100);
+        assert_ne!(tag, key.footer_tag(45, 100));
+        assert_ne!(tag, key.footer_tag(44, 101));
+        assert_ne!(tag, FooterKey::new(&[8; 16]).footer_tag(44, 100));
+        assert_eq!(tag, key.footer_tag(44, 100));
+    }
 
     #[test]
     fn crc32c_matches_iscsi_standard_check_value() {

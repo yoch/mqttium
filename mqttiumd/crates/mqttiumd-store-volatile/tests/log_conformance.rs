@@ -530,8 +530,8 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     );
     let a1 = world.admission(1, 7, &[b'x'; 512], &[world.b]);
     assert!(world.store.apply(&a1).committed_now);
-    // Automatic compaction should have reset the WAL to header-only (24 bytes).
-    assert_eq!(world.store.wal_len(), 24);
+    // Automatic compaction should have reset the WAL to header-only.
+    assert_eq!(world.store.wal_len(), V2_HEADER);
     let expected = world.store.snapshot().expect("snapshot");
     let target_b = world.b;
     drop(world);
@@ -553,6 +553,9 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     {
         let mut raw = std::fs::read(&wal_path).unwrap();
         raw[16..24].copy_from_slice(&0u64.to_be_bytes());
+        // The log of the checkpoint before had a header of its own, whole.
+        let check = crc32c_bitwise(&raw[..40]);
+        raw[40..44].copy_from_slice(&check.to_be_bytes());
         raw.extend_from_slice(b"stale-pre-checkpoint-bytes");
         std::fs::write(&wal_path, &raw).unwrap();
     }
@@ -564,7 +567,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         true,
     )
     .expect("reopen discards stale wal");
-    assert_eq!(reopened.wal_len(), 24);
+    assert_eq!(reopened.wal_len(), V2_HEADER);
     assert_eq!(reopened.snapshot().unwrap(), expected);
 
     // Add a route after recovery (uncompacted) and verify crash reopen preserves it.
@@ -577,7 +580,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         })
         .expect("admin add route");
     let updated = reopened.snapshot().unwrap();
-    assert!(reopened.wal_len() > 24);
+    assert!(reopened.wal_len() > V2_HEADER);
     drop(reopened);
 
     let final_reopened =
@@ -1045,6 +1048,10 @@ fn leave_residue(log: &ClosedLog, residue_at: u64, residue: &[u8]) {
 }
 
 const SECTOR: u64 = 512;
+/// The header of a v2 `.mlog`, with its footer secret and its check.
+const V2_HEADER: u64 = 44;
+/// The footer of a v2 frame: `[body_crc][body_len][tag: 12][b"MLGE"]`.
+const FOOTER: u64 = 24;
 const FRAME_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// A frame is written over several sectors and a power loss keeps any of
@@ -1209,9 +1216,10 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
     }
     let _ = std::fs::remove_dir_all(&dir2);
 
-    // Case B2: Frame 3 ends exactly 11 bytes past the zeroed sector boundary, so
+    // Case B2: Frame 3 ends exactly 19 bytes past the zeroed sector boundary, so
     // the high byte of its trailer `body_len` (0x00 for a small frame) lies inside
-    // the zeroed sector while the remaining 11 footer bytes survive past it.
+    // the zeroed sector while the remaining 19 footer bytes (the low bytes of
+    // `body_len`, the 12-byte tag and the magic) survive past it.
     let dir2b = temp_dir("zeroed-sector-straddling-footer");
     let path2b = dir2b.join("store.sqlite");
     let wal_path2b = dir2b.join("store.sqlite.mlog");
@@ -1250,8 +1258,8 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             "expected Frame 3 to start inside the same sector ({pos3} < {sector_end}; pos2={pos2})"
         );
 
-        // Frame 3: AdminCommand::AddRoute sized so it ends at `sector_end + 11`.
-        let target_end = sector_end + 11;
+        // Frame 3: AdminCommand::AddRoute sized so it ends at `sector_end + 19`.
+        let target_end = sector_end + 19;
         let f3_total = target_end - pos3;
         assert!(
             f3_total > route_base_frame_len,
@@ -1271,8 +1279,8 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             .expect("frame 3 add route");
         assert_eq!(
             world.store.wal_len(),
-            sector_end + 11,
-            "Frame 3 must end exactly 11 bytes into the next sector"
+            sector_end + 19,
+            "Frame 3 must end exactly 19 bytes into the next sector"
         );
         drop(world);
 
@@ -1287,7 +1295,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         let err =
             LogStore::open_or_create(&path2b, StoreIncarnation::new(9), wide_limits, None, true)
                 .expect_err(
-                    "straddling v2 footer ending 11 bytes past zeroed sector must fail closed",
+                    "straddling v2 footer ending 19 bytes past zeroed sector must fail closed",
                 );
         assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
         let wal_after = std::fs::read(&wal_path2b).unwrap();
@@ -1486,7 +1494,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
             .committed_now
     );
     world.store.compact().expect("compact to checkpoint");
-    assert_eq!(world.store.wal_len(), 24);
+    assert_eq!(world.store.wal_len(), V2_HEADER);
     let expected = world.store.snapshot().expect("checkpoint state");
     let ckpt_rev = expected.revision;
     assert!(ckpt_rev > 0, "checkpoint revision must be positive");
@@ -1496,7 +1504,9 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
     // base_revision == checkpoint_rev).
     {
         let mut hdr = std::fs::read(&wal_path).unwrap();
-        assert_eq!(hdr.len(), 24);
+        assert_eq!(hdr.len() as u64, V2_HEADER);
+        // A v1 header is the 24-byte prefix of a v2 one.
+        hdr.truncate(24);
         hdr[4..6].copy_from_slice(&1u16.to_be_bytes());
         std::fs::write(&wal_path, &hdr).unwrap();
 
@@ -1504,7 +1514,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
             LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
                 .expect("header-only compacted v1 .mlog must reopen cleanly");
         assert_eq!(reopened.snapshot().unwrap(), expected);
-        assert_eq!(reopened.wal_len(), 24);
+        assert_eq!(reopened.wal_len(), V2_HEADER);
         drop(reopened);
 
         let upgraded_hdr = std::fs::read(&wal_path).unwrap();
@@ -1525,7 +1535,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
             LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
                 .expect("stale-base v1 .mlog behind checkpoint must reopen cleanly");
         assert_eq!(reopened.snapshot().unwrap(), expected);
-        assert_eq!(reopened.wal_len(), 24);
+        assert_eq!(reopened.wal_len(), V2_HEADER);
         drop(reopened);
 
         let upgraded_hdr = std::fs::read(&wal_path).unwrap();
@@ -1643,7 +1653,7 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
 }
 
 /// Review R4: parametrises the straddling-footer boundary (Case B2) over all
-/// surviving tail offsets `sector_end + 0..=16` and both physically realizable
+/// surviving tail offsets `sector_end + 0..=24` and both physically realizable
 /// `body_len` widths for a shared zeroed 512-byte sector (1-byte `< 256` and
 /// 2-byte `256..512`), asserting fail-closed `Corrupt` where the surviving
 /// footer bytes authenticate `computed_start > pos` and documenting the exact
@@ -1660,18 +1670,19 @@ fn log_straddling_footer_detection_boundary_and_documented_limit() {
         ..base_limits
     };
 
-    // (label, want_two_byte_len, min_surviving_bytes_detected)
+    // (label, want_two_byte_len, min_surviving_bytes_detected), for the
+    // 24-byte footer `[body_crc][body_len][tag: 12][b"MLGE"]`:
     // - 1-byte body_len (< 256): high 3 bytes of trailer body_len are 0x00,
-    //   so surviving >= 9 (k <= 7 wiped) authenticates; surviving <= 8 is the
-    //   documented limit (body_len reads as 0 or magic is wiped).
+    //   so surviving >= 17 (k <= 7 wiped) authenticates; surviving <= 16 is the
+    //   documented limit (body_len reads as 0, or the tag or magic is wiped).
     // - 2-byte body_len (256..512): high 2 bytes of trailer body_len are 0x00,
-    //   so surviving >= 10 (k <= 6 wiped) authenticates; surviving <= 9 is the
+    //   so surviving >= 18 (k <= 6 wiped) authenticates; surviving <= 17 is the
     //   documented limit (non-zero second length byte is wiped).
     for (label, two_byte_len, min_detected) in [
-        ("1-byte-body-len", false, 9u64),
-        ("2-byte-body-len", true, 10u64),
+        ("1-byte-body-len", false, 17u64),
+        ("2-byte-body-len", true, 18u64),
     ] {
-        for surviving in 0u64..=16 {
+        for surviving in 0u64..=FOOTER {
             let dir = temp_dir(&format!("r4-{label}-s{surviving}"));
             let path = dir.join("store.sqlite");
             let wal_path = dir.join("store.sqlite.mlog");
@@ -1732,7 +1743,7 @@ fn log_straddling_footer_detection_boundary_and_documented_limit() {
             assert!(pos3 < sector_end);
 
             let f3_total = (sector_end + surviving) - pos3;
-            let f3_body_len = f3_total - 20;
+            let f3_body_len = f3_total - (4 + FOOTER);
             if two_byte_len {
                 assert!(
                     (256..65536).contains(&f3_body_len),
@@ -1772,13 +1783,13 @@ fn log_straddling_footer_detection_boundary_and_documented_limit() {
             if surviving >= min_detected {
                 let err = result.expect_err(&format!(
                     "{label} surviving={surviving} (k={} wiped) must fail closed",
-                    16 - surviving
+                    FOOTER - surviving
                 ));
                 assert!(matches!(err, OpenError::Corrupt), "got {err:?}");
                 assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
             } else {
-                // Documented ADR 0068 limit: with k > (16 - min_detected) bytes
-                // of the 16-byte footer wiped into the zeroed sector, the
+                // Documented ADR 0068 limit: with k > (24 - min_detected) bytes
+                // of the 24-byte footer wiped into the zeroed sector, the
                 // surviving bytes cannot authenticate a subsequent frame and
                 // recovery truncates cleanly back to `pos2`.
                 let recovered = result.unwrap_or_else(|err| {

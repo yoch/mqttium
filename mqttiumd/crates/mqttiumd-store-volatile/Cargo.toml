@@ -11,6 +11,10 @@ publish.workspace = true
 mqttiumd-contract.workspace = true
 mqttiumd-store-api = { path = "../mqttiumd-store-api" }
 mqttiumd-store-sqlite = { path = "../mqttiumd-store-sqlite" }
+# Both already in the workspace's lock file (the broker and the SQLite
+# store): the secret of a `.mlog` and the keyed check of its footers.
+getrandom = "=0.3.4"
+sha2 = "=0.11.1"
 
 [features]
 log-write-points = []
