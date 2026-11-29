@@ -802,6 +802,8 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         self.overflow.clear();
     }
 
+    #[cold]
+    #[inline(never)]
     fn grow_ring(&mut self, new_cap: usize) {
         let cap = new_cap
             .clamp(SEQ_RING_MIN, SEQ_RING_MAX)
@@ -834,6 +836,7 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         self.overflow = new_overflow;
     }
 
+    #[inline]
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
         let cap = self.ring.len();
@@ -846,9 +849,10 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         {
             return true;
         }
-        !self.overflow.is_empty() && self.overflow.contains_key(key)
+        !self.overflow.is_empty() && self.overflow_contains(key)
     }
 
+    #[inline]
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
         let cap = self.ring.len();
@@ -864,10 +868,11 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         if self.overflow.is_empty() {
             None
         } else {
-            self.overflow.get(key)
+            self.overflow_get(key)
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let cap = self.ring.len();
@@ -881,10 +886,11 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         if self.overflow.is_empty() {
             None
         } else {
-            self.overflow.get_mut(key)
+            self.overflow_get_mut(key)
         }
     }
 
+    #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if self.ring.is_empty() {
             self.grow_ring(SEQ_RING_MIN);
@@ -894,7 +900,7 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         match &mut self.ring[idx] {
             None => {
                 if !self.overflow.is_empty() {
-                    let prev = self.overflow.remove(&key);
+                    let prev = self.overflow_remove(&key);
                     self.ring[idx] = Some((key, value));
                     self.ring_len += 1;
                     return prev;
@@ -908,6 +914,8 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn insert_collision(&mut self, key: K, value: V) -> Option<V> {
         if let Some(prev) = self.overflow.insert(key, value) {
             return Some(prev);
@@ -926,6 +934,7 @@ impl<K: SeqKey, V> SeqMap<K, V> {
     /// here: a key whose ring place holds another key goes to the overflow
     /// map, where it is hashed and probed. Values stay correct either way;
     /// growing on this path was measured to cost more cycles than it saved.
+    #[inline]
     pub fn get_or_insert_default(&mut self, key: K) -> &mut V
     where
         V: Default,
@@ -952,6 +961,8 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         self.get_or_insert_default_slow(key)
     }
 
+    #[cold]
+    #[inline(never)]
     fn get_or_insert_default_slow(&mut self, key: K) -> &mut V
     where
         V: Default,
@@ -970,6 +981,7 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         self.overflow.get_or_insert_default(key)
     }
 
+    #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let cap = self.ring.len();
         if cap == 0 {
@@ -983,8 +995,33 @@ impl<K: SeqKey, V> SeqMap<K, V> {
         if self.overflow.is_empty() {
             None
         } else {
-            self.overflow.remove(key)
+            self.overflow_remove(key)
         }
+    }
+
+    // The overflow holds the rare keys whose ring place another key holds.
+    #[cold]
+    #[inline(never)]
+    fn overflow_contains(&self, key: &K) -> bool {
+        self.overflow.contains_key(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_get(&self, key: &K) -> Option<&V> {
+        self.overflow.get(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.overflow.get_mut(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow_remove(&mut self, key: &K) -> Option<V> {
+        self.overflow.remove(key)
     }
 
     pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
@@ -1087,37 +1124,52 @@ where
         self.cold.clear();
     }
 
+    #[inline]
     #[must_use]
     pub fn contains_key(&self, key: &K) -> bool {
         if self.hot_scope == Some(key.scope()) {
             self.hot.contains_key(&key.local())
         } else {
-            self.cold.contains_key(key)
+            self.cold_contains(key)
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn get(&self, key: &K) -> Option<&V> {
         if self.hot_scope == Some(key.scope()) {
             self.hot.get(&key.local())
         } else {
-            self.cold.get(key)
+            self.cold_get(key)
         }
     }
 
+    #[inline]
     #[must_use]
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         if self.hot_scope == Some(key.scope()) {
             self.hot.get_mut(&key.local())
         } else {
-            self.cold.get_mut(key)
+            self.cold_get_mut(key)
         }
     }
 
+    #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let scope = key.scope();
         match self.hot_scope {
             Some(hot) if hot == scope => self.hot.insert(key.local(), value),
+            _ => self.insert_other_scope(key, value),
+        }
+    }
+
+    /// A key of an earlier run goes to the cold map; one of a later run
+    /// makes its run the hot one.
+    #[cold]
+    #[inline(never)]
+    fn insert_other_scope(&mut self, key: K, value: V) -> Option<V> {
+        let scope = key.scope();
+        match self.hot_scope {
             Some(hot) if !K::later_run(scope, hot) => self.cold.insert(key, value),
             _ => {
                 self.activate(scope);
@@ -1126,6 +1178,33 @@ where
         }
     }
 
+    // The cold map holds the keys of earlier runs, rare on a hot path.
+    #[cold]
+    #[inline(never)]
+    fn cold_contains(&self, key: &K) -> bool {
+        self.cold.contains_key(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cold_get(&self, key: &K) -> Option<&V> {
+        self.cold.get(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cold_get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.cold.get_mut(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cold_remove(&mut self, key: &K) -> Option<V> {
+        self.cold.remove(key)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn activate(&mut self, scope: K::Scope) {
         if let Some(earlier) = self.hot_scope.replace(scope) {
             for (local, value) in core::mem::take(&mut self.hot).into_entries() {
@@ -1134,21 +1213,34 @@ where
         }
     }
 
+    #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
         if self.hot_scope == Some(key.scope()) {
             self.hot.remove(&key.local())
         } else {
-            self.cold.remove(key)
+            self.cold_remove(key)
         }
     }
 
+    #[inline]
     pub fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        match self.hot_scope {
+            Some(hot) if hot == key.scope() => self.hot.get_or_insert_default(key.local()),
+            _ => self.get_or_insert_default_other_scope(key),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_or_insert_default_other_scope(&mut self, key: K) -> &mut V
     where
         V: Default,
     {
         let scope = key.scope();
         match self.hot_scope {
-            Some(hot) if hot == scope => self.hot.get_or_insert_default(key.local()),
             Some(hot) if !K::later_run(scope, hot) => self.cold.entry(key).or_default(),
             _ => {
                 self.activate(scope);
