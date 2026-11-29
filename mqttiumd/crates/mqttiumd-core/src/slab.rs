@@ -113,29 +113,15 @@ impl<T> BoundedSlab<T> {
 impl<T> Index<usize> for BoundedSlab<T> {
     type Output = T;
 
-    #[inline]
     fn index(&self, index: usize) -> &Self::Output {
-        match self.entries[index].as_ref() {
-            Some(value) => value,
-            None => missing_slab_entry(),
-        }
+        self.entries[index].as_ref().expect("occupied slab entry")
     }
 }
 
 impl<T> IndexMut<usize> for BoundedSlab<T> {
-    #[inline]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        match self.entries[index].as_mut() {
-            Some(value) => value,
-            None => missing_slab_entry(),
-        }
+        self.entries[index].as_mut().expect("occupied slab entry")
     }
-}
-
-#[cold]
-#[inline(never)]
-fn missing_slab_entry() -> ! {
-    panic!("occupied slab entry")
 }
 
 const SMALL_SET_INLINE: usize = 8;
@@ -172,41 +158,29 @@ impl SmallIndexSet {
         self.len() == 0
     }
 
-    #[inline]
     pub(crate) fn insert(&mut self, value: usize) -> bool {
-        if let Self::Inline { len, items } = self {
-            let n = usize::from(*len);
-            if let Ok(val32) = u32::try_from(value) {
-                let mut pos = 0;
-                while pos < n {
-                    let cur = items[pos];
-                    if cur == val32 {
-                        return false;
-                    }
-                    if cur > val32 {
-                        break;
-                    }
-                    pos += 1;
-                }
-                if n < SMALL_SET_INLINE {
-                    items.copy_within(pos..n, pos + 1);
-                    items[pos] = val32;
-                    *len += 1;
-                    return true;
-                }
-            }
-        }
-        self.insert_spilling(value)
-    }
-
-    /// The insertion that does not fit inline: the set spills to, or is
-    /// already in, its sorted vector.
-    #[cold]
-    #[inline(never)]
-    fn insert_spilling(&mut self, value: usize) -> bool {
         match self {
             Self::Inline { len, items } => {
                 let n = usize::from(*len);
+                if let Ok(val32) = u32::try_from(value) {
+                    let mut pos = 0;
+                    while pos < n {
+                        let cur = items[pos];
+                        if cur == val32 {
+                            return false;
+                        }
+                        if cur > val32 {
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    if n < SMALL_SET_INLINE {
+                        items.copy_within(pos..n, pos + 1);
+                        items[pos] = val32;
+                        *len += 1;
+                        return true;
+                    }
+                }
                 let mut v = Vec::with_capacity(SMALL_SET_INLINE * 2);
                 for &x in &items[..n] {
                     v.push(x as usize);
@@ -231,7 +205,6 @@ impl SmallIndexSet {
         }
     }
 
-    #[inline]
     pub(crate) fn remove(&mut self, value: &usize) -> bool {
         match self {
             Self::Inline { len, items } => {
@@ -253,19 +226,13 @@ impl SmallIndexSet {
                 }
                 false
             }
-            Self::Large(v) => Self::remove_spilled(v, value),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn remove_spilled(v: &mut Vec<usize>, value: &usize) -> bool {
-        match v.binary_search(value) {
-            Ok(pos) => {
-                v.remove(pos);
-                true
-            }
-            Err(_) => false,
+            Self::Large(v) => match v.binary_search(value) {
+                Ok(pos) => {
+                    v.remove(pos);
+                    true
+                }
+                Err(_) => false,
+            },
         }
     }
 
