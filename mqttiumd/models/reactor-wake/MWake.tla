@@ -16,12 +16,13 @@
 (*       drop(guard);                                                      *)
 (*   }                                                                     *)
 (*                                                                         *)
-(* The consumer makes passes over its sources and waits only after a pass  *)
-(* that made no progress:                                                  *)
+(* The consumer makes passes over its sources. It waits after a pass that   *)
+(* made no progress, and after a productive pass that is settled: it left  *)
+(* nothing of what it read (Runtime::after_pass, Runtime::settled):        *)
 (*                                                                         *)
 (*   loop {                                                                *)
 (*       before = progress; turn();       ConsumerPass                     *)
-(*       if progress == before {                                           *)
+(*       if progress == before || settled() {                              *)
 (*           guard = lock.lock();         ConsumerLock                     *)
 (*           loop {                                                        *)
 (*               if pending.swap(false)   ConsumerCheck                    *)
@@ -31,10 +32,13 @@
 (*       }                                                                 *)
 (*   }                                                                     *)
 (*                                                                         *)
-(* The timeout of `Wake::wait` is absent: the model shows that no          *)
-(* published value depends on it. A lane is the count published -          *)
-(* consumed; values are not told apart. No guard reads a history           *)
-(* variable: there is none.                                                *)
+(* A pass takes at most PassBudget values; what it leaves is the residue    *)
+(* that no producer announces again: its signal was consumed by the wait   *)
+(* before the pass. A value published after the pass read the lane has a   *)
+(* signal of its own. The timeout of `Wake::wait` is absent: the model     *)
+(* shows that no published value depends on it. A lane is the count       *)
+(* published - consumed; values are not told apart. No guard reads a      *)
+(* history variable: there is none.                                        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -42,13 +46,17 @@ CONSTANTS
     NumProducers, \* threads that publish towards the consumer
     MaxPublish,   \* values one producer publishes in a run
     LaneCap,      \* capacity of the lane the consumer drains
+    PassBudget,   \* values one pass takes at most
     Mutation      \* "none" or the name of a model mutation
 
-Mutations == {"none", "WakeBeforePublish", "CheckOutsideLock", "ClearAfterPass"}
+Mutations == {"none", "WakeBeforePublish", "CheckOutsideLock", "ClearAfterPass",
+              "WaitUnsettled"}
 
 ASSUME /\ NumProducers \in Nat \ {0} /\ MaxPublish \in Nat \ {0}
-       /\ LaneCap \in Nat \ {0}
+       /\ LaneCap \in Nat \ {0} /\ PassBudget \in Nat \ {0}
        /\ Mutation \in Mutations
+
+Min(a, b) == IF a < b THEN a ELSE b
 
 Producers == 1..NumProducers
 MaxItems == NumProducers * MaxPublish
@@ -123,16 +131,29 @@ ProducerLate(p) ==
 (* The consumer.                                                           *)
 (***************************************************************************)
 
-\* One pass: it takes what is published, or finds nothing and goes to
-\* wait. ClearAfterPass consumes the signal here (`Wake::take`) instead of
-\* inside `wait`; CheckOutsideLock tests `pending` before it locks.
+\* Where a pass that goes to wait goes. ClearAfterPass consumes the signal
+\* there (`Wake::take`) instead of inside `wait`; CheckOutsideLock tests
+\* `pending` before it locks; a productive pass is "settled".
+ToWait(productive) ==
+    CASE Mutation = "ClearAfterPass" -> "clear"
+      [] Mutation = "CheckOutsideLock" -> "check"
+      [] productive -> "settled"
+      [] OTHER -> "lock"
+
+\* One pass: it takes at most PassBudget of what is published, or finds
+\* nothing. A pass that took values makes another pass at once if it left
+\* some (the guard of Runtime::settled), and otherwise goes to wait without
+\* a confirming pass. WaitUnsettled drops the guard. A pass that found
+\* nothing goes to wait.
 ConsumerPass ==
     /\ cpc = "pass"
     /\ IF LaneLen > 0
-       THEN consumed' = published /\ UNCHANGED cpc
-       ELSE /\ cpc' = CASE Mutation = "ClearAfterPass" -> "clear"
-                        [] Mutation = "CheckOutsideLock" -> "check"
-                        [] OTHER -> "lock"
+       THEN LET taken == Min(LaneLen, PassBudget) IN
+            /\ consumed' = consumed + taken
+            /\ cpc' = IF LaneLen > taken /\ Mutation # "WaitUnsettled"
+                      THEN "pass"
+                      ELSE ToWait(TRUE)
+       ELSE /\ cpc' = ToWait(FALSE)
             /\ UNCHANGED consumed
     /\ UNCHANGED <<published, pending, lock, ppc, sent>>
 
@@ -146,7 +167,7 @@ ConsumerClear ==
 \* `lock.lock()` at the entry of `wait`. CheckOutsideLock already tested
 \* `pending`: it locks and waits at once, without a second look.
 ConsumerLock ==
-    /\ cpc = "lock" /\ lock = Free
+    /\ cpc \in {"lock", "settled"} /\ lock = Free
     /\ IF Mutation = "CheckOutsideLock"
        THEN cpc' = "waiting" /\ UNCHANGED lock
        ELSE cpc' = "check" /\ lock' = ConsumerId
@@ -220,7 +241,7 @@ TypeOK ==
     /\ lock \in {Free, ConsumerId} \cup Producers
     /\ ppc \in [Producers -> {"idle", "swap", "notify", "late"}]
     /\ sent \in [Producers -> 0..MaxPublish]
-    /\ cpc \in {"pass", "clear", "lock", "check", "waiting", "woken"}
+    /\ cpc \in {"pass", "clear", "lock", "settled", "check", "waiting", "woken"}
 
 \* The lane never holds more than its capacity, and nothing is taken out
 \* that was not put in.
@@ -262,5 +283,13 @@ NoNotifyWhileWaitingWitness == ~(cpc = "woken")
 \* A producer finds `pending` already set and does not take the lock.
 NoCoalescedSignalWitness ==
     ~\E p \in Producers : ppc[p] = "swap" /\ pending
+
+\* A productive pass goes to wait without a confirming pass.
+NoSettledWaitWitness == ~(cpc = "settled")
+
+\* A productive pass leaves values its budget did not take and makes
+\* another pass: the guard of the settled wait is reached.
+NoResiduePassWitness == ~(cpc = "pass" /\ consumed > 0 /\ LaneLen > 0 /\ ~pending
+                          /\ \A p \in Producers : ppc[p] = "idle")
 
 =============================================================================

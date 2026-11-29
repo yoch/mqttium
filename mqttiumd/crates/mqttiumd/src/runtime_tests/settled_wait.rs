@@ -1,0 +1,286 @@
+//! The decision that ends a pass of the served loop (`Runtime::after_pass`).
+//!
+//! A pass may end in a wait of positive duration only when everything left
+//! is announced by a producer: whatever is published after the pass read
+//! its source sets the wake's pending flag, and the wait returns at once
+//! (model `MWake`, rule of record in `models/reactor-wake/README.md`). Work
+//! that no producer announces must be taken by another pass first, or it
+//! waits for the 20 ms tick. Each case below leaves such work after a
+//! productive pass, clears the wake's pending flag before every decision,
+//! as if no producer had signalled, and requires that the first wait of
+//! positive duration finds the work done:
+//!
+//! - a peer whose queued input the ordinary lane's budget cut short
+//!   (`pending_peers`);
+//! - a fifth due session, beyond the four a pass queues for expiry;
+//! - a message-expiry scan whose page left a cursor to the next page.
+//!
+//! The runtime is the real one on the direct (volatile) store, the only
+//! store with which a productive pass may wait at once.
+use super::*;
+use crate::session_time::testing::FakeClock;
+use crate::writer::{TEST_CLOCK, TEST_CLOCK_READING};
+
+const START: SessionClockReading = SessionClockReading {
+    domain: [0x6b; 32],
+    tick: 1_000_000_000,
+};
+
+/// A recovered direct runtime that judges `settled` on its state, with the
+/// fixed session clock of its store.
+fn with_settling_runtime(limits: Limits, test: impl FnOnce(&mut Runtime<'_>, &FakeClock)) {
+    let directory = Directory::new();
+    TEST_CLOCK_READING.with(|c| c.set(Some(START)));
+    let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
+    let opened = DirectWriter::open(
+        directory.0.join("store.sqlite"),
+        events.clone(),
+        Hooks::default(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        false,
+        crate::writer::StorageMode::Volatile {
+            snapshot_interval: None,
+        },
+    );
+    TEST_CLOCK_READING.with(|c| c.set(None));
+    let clock = TEST_CLOCK
+        .with(|c| c.borrow_mut().take())
+        .expect("fixed clock");
+    let (mut direct, boot) = opened.unwrap();
+    let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, limits);
+    SETTLES_IN_TESTS.with(|s| s.set(true));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        test(&mut runtime, &clock);
+    }));
+    SETTLES_IN_TESTS.with(|s| s.set(false));
+    for (_, peer) in std::mem::take(&mut runtime.peers) {
+        peer.io.close();
+        runtime.retiring.push(peer.io);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for mut connection in std::mem::take(&mut runtime.retiring) {
+        while !connection.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = connection.join_finished();
+    }
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+/// One pass of the served loop, then its decision with the wake's pending
+/// flag clear: whether it waits for a positive duration.
+fn pass_then_waits(runtime: &mut Runtime<'_>) -> bool {
+    let before = runtime.progress;
+    runtime.turn_at(Instant::now()).unwrap();
+    let idle = runtime.progress == before;
+    let _ = runtime.wake.take();
+    runtime
+        .after_pass(idle, true, Instant::now())
+        .is_some_and(|timeout| !timeout.is_zero())
+}
+
+/// Passes until the first wait of positive duration; the number of passes.
+#[track_caller]
+fn passes_until_wait(runtime: &mut Runtime<'_>) -> usize {
+    for passes in 1..=64 {
+        if pass_then_waits(runtime) {
+            return passes;
+        }
+    }
+    panic!("64 passes without a wait");
+}
+
+/// Lets the transports and the store finish what the set-up started, then
+/// restarts the periodic scans so that none falls due during the passes a
+/// case observes.
+#[track_caller]
+fn quiesce(runtime: &mut Runtime<'_>) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut quiet = 0;
+    while quiet < 5 || !runtime.retiring.is_empty() {
+        assert!(Instant::now() < deadline, "the set-up did not settle");
+        let before = runtime.progress;
+        runtime.turn_at(Instant::now()).unwrap();
+        quiet = if runtime.progress == before {
+            quiet + 1
+        } else {
+            0
+        };
+        thread::sleep(Duration::from_millis(2));
+    }
+    let now = Instant::now();
+    runtime.last_will_scan = now;
+    runtime.last_work_scan = now;
+    runtime.message_expiry_scan = now;
+    runtime.last_peer_deadline_scan = now;
+    let _ = runtime.wake.take();
+}
+
+fn connected(
+    runtime: &mut Runtime<'_>,
+    client: &[u8],
+    expiry: SessionExpiry,
+) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut socket) = peer(runtime);
+    let mut connect = connect_packet(client);
+    connect.expiry = expiry;
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut socket).0, 0x20);
+    (generation, socket)
+}
+
+/// An MQTT 5 QoS 0 publication that matches no subscription: input that
+/// makes a pass productive and writes nothing back.
+fn unmatched_publication(sequence: u8) -> Vec<u8> {
+    vec![0, 6, b'n', b'o', b'b', b'o', b'd', b'y', 0, sequence]
+}
+
+#[test]
+fn a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait() {
+    const BURST: usize = 24;
+    // An ordinary lane of eight places takes a few packets per pass; the
+    // others stay queued at the transport, which announced them once.
+    let limits = Limits {
+        ordinary_inputs: 8,
+        ..Limits::BOUNDED
+    };
+    with_settling_runtime(limits, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"lane-budget"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        quiesce(runtime);
+        let mut burst = Vec::new();
+        for sequence in 0..BURST {
+            let body = unmatched_publication(sequence as u8);
+            burst.push(0x30);
+            burst.push(body.len() as u8);
+            burst.extend_from_slice(&body);
+        }
+        client.write_all(&burst).unwrap();
+        // Every packet is queued, and announced, before the first pass.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.peers[&generation].io.queued_incoming() < BURST {
+            assert!(
+                Instant::now() < deadline,
+                "the transport did not read the burst"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let passes = passes_until_wait(runtime);
+        assert_eq!(
+            runtime.peers[&generation].io.queued_incoming(),
+            0,
+            "a wait after {passes} passes left queued input that nothing announces again"
+        );
+        assert!(passes > 1, "the lane budget did not cut the burst");
+    });
+}
+
+#[test]
+fn a_fifth_due_session_is_queued_for_expiry_before_a_wait() {
+    const SESSIONS: usize = 5;
+    with_settling_runtime(Limits::BOUNDED, |runtime, clock| {
+        for n in 0..SESSIONS {
+            let (generation, _socket) = connected(
+                runtime,
+                format!("due-{n}").as_bytes(),
+                SessionExpiry::After(1),
+            );
+            runtime.close(generation, "test_lost").unwrap();
+            until(runtime, |r| {
+                !r.owner.session_status().lifecycle_pending
+                    && r.closing_inputs.is_empty()
+                    && r.lifecycle_inflight.is_empty()
+            });
+        }
+        quiesce(runtime);
+        assert_eq!(runtime.expiry_timers.len(), SESSIONS);
+        clock.set(SessionClockReading {
+            tick: START.tick + 1_000_000_000_000,
+            ..START
+        });
+        let passes = passes_until_wait(runtime);
+        // Every due session is expired, or its expiry is queued: neither
+        // has a producer that would end the wait.
+        assert!(
+            runtime.expiry_timers.is_empty() && runtime.expiry_inputs.is_empty(),
+            "a wait after {passes} passes left {} session(s) alive, {} expiry input(s) queued",
+            runtime.expiry_timers.len(),
+            runtime.expiry_inputs.len()
+        );
+    });
+}
+
+#[test]
+fn a_message_expiry_page_left_eligible_is_started_before_a_wait() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, clock| {
+        let (publisher, _socket) = connected(runtime, b"expiry-pages", SessionExpiry::Never);
+        // Five retained publications that expire after a second: a page of
+        // the scan takes four, and leaves a cursor to the fifth.
+        for suffix in b'0'..=b'4' {
+            runtime
+                .packet(
+                    publisher,
+                    0x31,
+                    vec![0, 2, b't', suffix, 5, 2, 0, 0, 0, 1, b'v'],
+                )
+                .unwrap();
+            until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        }
+        quiesce(runtime);
+        clock.set(SessionClockReading {
+            tick: START.tick + 1_000_000_000_000,
+            ..START
+        });
+        runtime.message_expiry_scan = Instant::now() - Duration::from_millis(101);
+        // Input of the same pass: the drain that applies it also takes the
+        // store's answer to the page, which removes no delivery.
+        runtime
+            .packet(publisher, 0x30, unmatched_publication(0))
+            .unwrap();
+        let passes = passes_until_wait(runtime);
+        assert!(
+            runtime.message_expiry_after.is_none() && runtime.message_expiry_request.is_none(),
+            "a wait after {passes} passes left the scan at a cursor: after={:?} request={:?}",
+            runtime.message_expiry_after,
+            runtime.message_expiry_request
+        );
+        assert!(
+            runtime.writer.skip_empty_message_expiry_sweep(),
+            "an expired publication is still stored"
+        );
+    });
+}
+
+#[test]
+fn a_connect_with_a_will_is_opened_before_a_wait() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        quiesce(runtime);
+        // The Will's barrier is a read of the store, asked by a pass that
+        // may have nothing else to do; its answer has no signal.
+        runtime
+            .connect(
+                generation,
+                will_connect(b"will-barrier", SessionExpiry::OnDisconnect),
+            )
+            .unwrap();
+        let passes = passes_until_wait(runtime);
+        assert!(
+            runtime.will_connects.is_empty()
+                && runtime.session_requests.is_empty()
+                && runtime.peers[&generation].connected,
+            "a wait after {passes} passes left the CONNECT unanswered: will_connects={} requests={}",
+            runtime.will_connects.len(),
+            runtime.session_requests.len()
+        );
+        assert_eq!(read_frame(&mut client).0, 0x20);
+    });
+}
