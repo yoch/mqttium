@@ -594,6 +594,13 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
             .unwrap();
         until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
         assert_eq!(read_frame(&mut client).0, 0x90);
+        // The test holds the output: the frame is never written, so the
+        // close has no completion to report and refuses it.
+        let (lane, _held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
+            lane.into(),
+        );
         runtime
             .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
             .unwrap();
@@ -621,6 +628,67 @@ fn closing_qos0_without_collecting_written_retires_the_exact_attempt() {
             "closed transport must not retain a write receipt forever"
         );
         assert!(runtime.terminal_inputs.iter().any(|i|matches!(i,Input::Qos0EmitRefused{effect:e,connection,reason:Qos0DropReason::ConnectionClosed} if *e==effect && connection.generation==generation)),"the owner must receive exact terminal loss, not lose an accepted effect silently");
+        runtime.drain_inputs().unwrap();
+    });
+}
+
+/// Review SO2: the transport wrote a QoS 0 frame and published its
+/// completion, which the coordinator has not collected yet (the
+/// single-owner mode parks it for the next pass; a reactor thread publishes
+/// it at any instant). A close before the next visit of the peer (orderly
+/// shutdown, a takeover) reports the frame written, never refused.
+#[test]
+fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused() {
+    with_runtime(128, |runtime, _| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"qos0-written-close"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x90);
+        until(runtime, |r| r.frames.is_empty());
+        runtime
+            .packet(generation, 0x30, vec![0, 1, b't', 0, b'v'])
+            .unwrap();
+        for _ in 0..8 {
+            runtime.drain_inputs().unwrap();
+            if runtime
+                .frames
+                .values()
+                .any(|f| f.kind == FrameKind::Publish0)
+            {
+                break;
+            }
+        }
+        let effect = runtime
+            .frames
+            .iter()
+            .find(|(_, f)| f.kind == FrameKind::Publish0)
+            .expect("actual adapter accepted QoS0 attempt")
+            .0;
+        assert_eq!(read_frame(&mut client).0, 0x30, "the frame was written");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !runtime.peers[&generation].io.has_pending_written() {
+            assert!(Instant::now() < deadline, "no completion was published");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.frames.contains_key(&effect), "not collected yet");
+        runtime.close(generation, "shutdown").unwrap();
+        let refused = |lane: &VecDeque<Input>| {
+            lane.iter().any(|i| {
+                matches!(i, Input::Qos0EmitRefused { effect: e, .. } if *e == effect)
+            })
+        };
+        assert!(
+            !refused(&runtime.terminal_inputs) && !refused(&runtime.inputs),
+            "a QoS 0 frame the transport wrote was reported refused"
+        );
+        assert!(!runtime.frames.contains_key(&effect));
         runtime.drain_inputs().unwrap();
     });
 }
