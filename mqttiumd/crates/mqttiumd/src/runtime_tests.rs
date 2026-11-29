@@ -4634,6 +4634,25 @@ fn cancelled_startup_never_announces_ready_and_releases_its_opened_epoch() {
     );
 }
 
+/// Review SO5: the single-owner wait is computed after the pass. A
+/// deadline 5 ms after the poll returned, crossed by a 6 ms pass, is due:
+/// the next poll does not block.
+#[test]
+fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
+    with_runtime(128, |runtime, _| {
+        let polled_at = Instant::now();
+        runtime.timers.insert(
+            mqttiumd_contract::ids::DeadlineToken::new(u64::MAX),
+            polled_at + Duration::from_millis(5),
+        );
+        // The pass.
+        thread::sleep(Duration::from_millis(6));
+        let wait = super::start::owner_wait(runtime, false, false, polled_at);
+        assert_eq!(wait, Duration::ZERO, "the next poll would sleep {wait:?}");
+        runtime.timers.clear();
+    });
+}
+
 /// Review SO8: a single-owner start that cannot install its loop never
 /// announces readiness and leaves no acceptor holding the listener: the
 /// address can be bound again as soon as the run returns.

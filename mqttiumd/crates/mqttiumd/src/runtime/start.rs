@@ -441,6 +441,25 @@ const OWNER_STEPS: usize = 8;
 /// The longest a write completion deferred to the next pass waits for it.
 const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
+/// The wait the single-owner loop asks of its next `epoll_wait`, from the
+/// clock read after the previous one.
+pub(super) fn owner_wait(
+    runtime: &Runtime<'_>,
+    leftover: bool,
+    deferred: bool,
+    polled_at: Instant,
+) -> Duration {
+    if leftover {
+        return Duration::ZERO;
+    }
+    let idle = runtime.idle_wait_at(polled_at);
+    if deferred {
+        idle.min(DEFERRED_WAIT)
+    } else {
+        idle
+    }
+}
+
 /// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
 ///
 /// `epoll_wait` (blocking, with the coordinator's own timeout, or none
@@ -472,16 +491,7 @@ fn serve_single_owner(
                 seam(acceptor, address);
             }
         });
-        let timeout = if leftover {
-            Duration::ZERO
-        } else {
-            let idle = runtime.idle_wait_at(now);
-            if deferred {
-                idle.min(DEFERRED_WAIT)
-            } else {
-                idle
-            }
-        };
+        let timeout = owner_wait(runtime, leftover, deferred, now);
         now = crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))?;
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
