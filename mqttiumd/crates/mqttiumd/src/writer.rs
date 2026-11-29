@@ -1865,6 +1865,19 @@ impl StoreHandle<'_> {
         }
     }
 
+    /// Whether a store answer may be waiting that no wake-up announces: the
+    /// direct store answers into local queues, without a signal. A
+    /// threaded writer is reported as pending: its lanes are drained under
+    /// a budget, and only another pass sees what a budget left.
+    pub(crate) fn results_pending(&self) -> bool {
+        match self {
+            Self::Threaded(_) => true,
+            Self::Direct(direct) => {
+                !direct.responses.is_empty() || !direct.control_responses.is_empty()
+            }
+        }
+    }
+
     pub(crate) fn try_recv_control(&mut self) -> Result<ControlResponse, TryRecvError> {
         match self {
             Self::Threaded(writer) => writer.control_receiver.try_recv(),

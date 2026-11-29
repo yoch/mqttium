@@ -2252,7 +2252,7 @@ fn late_first_result(version: codec::Version, qos: u8) {
                             Instant::now() < deadline,
                             "{case}: the held result never resolved"
                         );
-                        runtime.turn().unwrap();
+                        runtime.turn_at(Instant::now()).unwrap();
                     }
                     publishing
                         .set_read_timeout(Some(Duration::from_secs(1)))
@@ -2363,7 +2363,7 @@ fn pubrels_keep_the_order_of_the_pubrecs_when_an_earlier_store_result_is_late() 
                             Instant::now() < deadline,
                             "{case}: the held result never resolved"
                         );
-                        runtime.turn().unwrap();
+                        runtime.turn_at(Instant::now()).unwrap();
                     }
                     subscribed
                         .set_read_timeout(Some(Duration::from_secs(1)))

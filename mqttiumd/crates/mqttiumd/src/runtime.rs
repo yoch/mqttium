@@ -1189,12 +1189,13 @@ impl Runtime<'_> {
         Ok(())
     }
 
-    /// One pass over every source, in the fixed order of the reactor.
-    fn turn(&mut self) -> Result<(), Failure> {
+    /// One pass over every source, in the fixed order of the reactor, at
+    /// `now`, read once by the caller for the whole pass: the served loop
+    /// reuses it for its own interval checks.
+    fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
         // However many lanes the turn serves, each reactor thread is woken
         // once, when the turn ends.
         let _wakes = net::hold_wakes();
-        let now = Instant::now();
         if now.saturating_duration_since(self.last_message_clock_sync) >= IDLE_TICK {
             self.message_clock_needed = true;
         }
@@ -1319,6 +1320,44 @@ impl Runtime<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the pass that just ran left nothing that only another pass
+    /// would find. The served loop then waits at once instead of making a
+    /// pass that confirms idleness: whatever a producer publishes after its
+    /// source was read sets the wake's `pending` flag, which `Wake::wait`
+    /// consumes under its lock (model `MWake`), so the wait returns at once.
+    /// What no producer announces must be absent: the core's input queues
+    /// and retries, queued work, the outbox and retained output, answers of
+    /// the direct store, peers with unread input or pending work (a per-peer
+    /// budget leaves them in `pending_peers`), pending will connects and the
+    /// stale-frame sweep. A threaded writer, delivery shards, unit tests
+    /// (whose std-channel peers are polled every pass) and file-polled test
+    /// controls keep the confirming pass. Wall-clock work is bounded by
+    /// `idle_wait`, as after an idle pass.
+    fn settled(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        if self.hooks.directory.is_some() {
+            return false;
+        }
+        !cfg!(test)
+            && self.shards.is_none()
+            && !self.writer.results_pending()
+            && self.inputs.is_empty()
+            && self.ack_inputs.is_empty()
+            && self.control_inputs.is_empty()
+            && self.closing_inputs.is_empty()
+            && self.terminal_inputs.is_empty()
+            && self.expiry_inputs.is_empty()
+            && self.message_expiry_input.is_none()
+            && self.deferred_retries == 0
+            && self.deferred_inputs.is_empty()
+            && self.pending_work.is_empty()
+            && self.pending_peers.is_empty()
+            && self.will_connects.is_empty()
+            && !self.stale_frames_dirty
+            && self.owner.outbox_is_empty()
+            && self.retained_output.is_empty()
     }
 
     /// How long an idle reactor may wait for a signal. A due core deadline

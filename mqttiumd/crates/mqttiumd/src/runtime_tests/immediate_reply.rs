@@ -739,7 +739,8 @@ fn an_uncontended_admission_and_finish_take_the_shortcut() {
 /// lost (committed, but unknown to the core) while 8 commits. Neither
 /// acknowledgement leaves while 7 is unknown; after the resolution they
 /// leave 7 then 8. A second connection publishing its own 7 meanwhile is
-/// acknowledged without waiting, and a duplicate of 7 changes nothing.
+/// acknowledged without waiting. With a duplicate of 7 received while 7 is
+/// unknown, the current order is witnessed: 8 leaves first, then 7.
 fn late_seven_then_eight(version: codec::Version, qos: u8, duplicate: bool) {
     with_twins(TwinConfig::default(), |pair| {
         let case = format!("{version:?} QoS {qos} duplicate {duplicate}");
@@ -777,12 +778,18 @@ fn late_seven_then_eight(version: codec::Version, qos: u8, duplicate: bool) {
             "{case}: the independent connection progresses"
         );
         if duplicate {
-            // Finding (round 5): with PUBLISH 7 received again while its
-            // answer is unknown, the answer of 8 leaves first. Both
-            // variants agree; recorded for the coordinator, not asserted.
-            eprintln!(
-                "{case}: acks before resolution {:?}",
-                pair.ids(publisher, ack)
+            // Witness, not a decision (round 6): PUBLISH 7 received again
+            // while its answer is unknown takes a new place in the order of
+            // its connection (owner.rs, plan of a replayed PUBLISH), after
+            // 8, so the held answer of 8 leaves first. Record 0050 orders
+            // the answers by reception and places the PUBREC of a copy
+            // whose admission is committed after the copy; it does not say
+            // which reception places the one answer of a copy received
+            // while the admission is pending. Question for the owner.
+            assert_eq!(
+                pair.ids(publisher, ack),
+                [8],
+                "{case}: the current order before the resolution"
             );
         } else {
             assert_eq!(pair.ids(publisher, ack), Vec::<u16>::new(), "{case}");
@@ -794,9 +801,10 @@ fn late_seven_then_eight(version: codec::Version, qos: u8, duplicate: bool) {
             pair.report(subscriber, 8);
         }
         if duplicate {
-            eprintln!(
-                "{case}: acks after resolution {:?}",
-                pair.ids(publisher, ack)
+            assert_eq!(
+                pair.ids(publisher, ack),
+                [8, 7],
+                "{case}: the current order after the resolution (witness)"
             );
         } else {
             assert_eq!(

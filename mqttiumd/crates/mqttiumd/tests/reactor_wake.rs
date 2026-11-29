@@ -1641,3 +1641,46 @@ fn the_connection_limit_stays_exact_after_many_connections_came_and_went() {
     let _again = admitted("limit-again");
     assert!(refused(broker.address), "a third connection was admitted");
 }
+
+/// The best of three timed attempts of `attempt`: a loaded machine delays
+/// some attempts, a missed wake-up delays every one by a tick.
+fn best_of_three(mut attempt: impl FnMut(usize) -> Duration) -> Duration {
+    (0..3).map(&mut attempt).min().unwrap()
+}
+
+/// A burst larger than one pass may take from a connection (32 packets
+/// per peer per pass) is served without waiting for the coordinator's
+/// 20 ms tick between passes. The publications match no subscription, so
+/// nothing is written back and no write report wakes the coordinator: a
+/// pass that leaves input behind must be followed by another pass, not by
+/// a wait, because that input has no signal of its own.
+#[test]
+fn a_burst_beyond_the_per_pass_budget_is_served_without_a_tick() {
+    const BURST: usize = 640;
+    let broker = Broker::start_with("burst", &["--storage-mode", "volatile"]);
+    let mut publisher = connect(broker.address, "burst-publisher");
+    let best = best_of_three(|round| {
+        let mut bytes = Vec::new();
+        for sequence in 0..BURST {
+            let mut body = Vec::new();
+            text("wake/burst/nobody", &mut body);
+            body.push(0);
+            body.extend_from_slice(&(round * BURST + sequence).to_be_bytes());
+            bytes.extend_from_slice(&packet(0x30, &body));
+        }
+        // PINGREQ after the burst: its answer follows the whole burst.
+        bytes.extend_from_slice(&[0xc0, 0]);
+        let started = Instant::now();
+        publisher.write_all(&bytes).unwrap();
+        let (first, _) = read_packet(&mut publisher);
+        assert_eq!(first, 0xd0, "PINGRESP expected");
+        started.elapsed()
+    });
+    eprintln!("{BURST} publications and a PINGREQ in one write served in {best:?} (best of 3)");
+    // 20 passes of 32: a tick between passes would take at least 380 ms.
+    assert!(
+        best < Duration::from_millis(250),
+        "{BURST} publications took {best:?}: {}",
+        broker.refusals()
+    );
+}
