@@ -98,24 +98,34 @@ struct Ciphertext<'a> {
 }
 
 impl io::Read for Ciphertext<'_> {
+    /// An interrupted `recv` is asked again, as on plain TCP (`read_some`):
+    /// taken as EAGAIN it would rest the task on readable ciphertext.
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        #[cfg(test)]
-        self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
         let asked = into.len();
-        #[cfg(test)]
-        let into = match self.core.scripted_reads.lock().unwrap().pop_front() {
-            Some(super::ScriptedRead::Interrupted) => {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
+        loop {
+            #[cfg(test)]
+            self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            let result = match self.core.scripted_reads.lock().unwrap().pop_front() {
+                Some(super::ScriptedRead::Interrupted) => {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                }
+                Some(super::ScriptedRead::AtMost(most)) => {
+                    (&self.core.stream).read(&mut into[..most.min(asked)])
+                }
+                None => (&self.core.stream).read(into),
+            };
+            #[cfg(not(test))]
+            let result = (&self.core.stream).read(into);
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => {
+                    let count = result?;
+                    self.short = count != 0 && count < asked;
+                    return Ok(count);
+                }
             }
-            Some(super::ScriptedRead::AtMost(most)) => {
-                let most = most.min(into.len());
-                &mut into[..most]
-            }
-            None => into,
-        };
-        let count = (&self.core.stream).read(into)?;
-        self.short = count != 0 && count < asked;
-        Ok(count)
+        }
     }
 }
 
