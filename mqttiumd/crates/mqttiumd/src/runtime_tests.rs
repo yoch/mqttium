@@ -7989,6 +7989,45 @@ fn a_tls_burst_that_fits_one_read_costs_one_read_and_one_eagain() {
     });
 }
 
+/// Review finding P2: a short ciphertext read makes the TLS task take one
+/// more turn, which is the only one before it rests: the readiness edge
+/// was consumed. If that turn's `recv` is interrupted by a signal, it must
+/// be asked again, as on plain TCP (`read_some`); taken as EAGAIN, the
+/// task rests with the rest of the record readable and no new edge. Here
+/// the record of a PINGREQ arrives whole under one edge, the first `recv`
+/// takes five bytes of it (a short read) and the next is interrupted.
+#[test]
+fn a_tls_read_interrupted_after_a_short_read_is_asked_again() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = tls_test_peer(runtime, directory);
+        thread::sleep(Duration::from_millis(50));
+        let mut incoming = VecDeque::new();
+        runtime.peers[&generation]
+            .io
+            .drain_incoming(&mut incoming, 8);
+        incoming.clear();
+        runtime.peers[&generation]
+            .io
+            .script_reads(&[net::ScriptedRead::AtMost(5), net::ScriptedRead::Interrupted]);
+        client.write_all(&[0xc0, 0]).unwrap();
+        client.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while incoming.is_empty() && Instant::now() < deadline {
+            runtime.peers[&generation]
+                .io
+                .drain_incoming(&mut incoming, 8);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            matches!(
+                incoming.front(),
+                Some(net::Incoming::Packet { first: 0xc0, .. })
+            ),
+            "the PINGREQ whose read was interrupted after a short read was not read: {incoming:?}"
+        );
+    });
+}
+
 #[test]
 fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
     with_runtime(128, |runtime, directory| {

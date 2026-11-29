@@ -811,6 +811,20 @@ pub(super) struct ConnCore {
     /// `recv` calls on the socket, counted for the tests of the read turn.
     #[cfg(test)]
     socket_reads: AtomicUsize,
+    /// Results the next TLS `recv` calls give instead of, or before, the
+    /// socket's, for the tests of the read turn.
+    #[cfg(test)]
+    scripted_reads: Mutex<VecDeque<ScriptedRead>>,
+}
+
+/// One scripted TLS `recv` (`ConnCore::scripted_reads`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScriptedRead {
+    /// Reads from the socket, at most this many bytes.
+    AtMost(usize),
+    /// Fails with `Interrupted`, reading nothing.
+    Interrupted,
 }
 
 /// One coordinator turn can inspect batches until it encounters backpressure.
@@ -917,6 +931,8 @@ impl ConnCore {
             progress_waiting: AtomicBool::new(false),
             #[cfg(test)]
             socket_reads: AtomicUsize::new(0),
+            #[cfg(test)]
+            scripted_reads: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -2297,6 +2313,16 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn socket_reads(&self) -> usize {
         self.core.socket_reads.load(Ordering::Relaxed)
+    }
+
+    /// Scripts the next TLS `recv` calls of this transport.
+    #[cfg(test)]
+    pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {
+        self.core
+            .scripted_reads
+            .lock()
+            .unwrap()
+            .extend(reads.iter().copied());
     }
 
     #[inline]

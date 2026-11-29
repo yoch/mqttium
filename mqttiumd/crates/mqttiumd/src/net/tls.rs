@@ -101,8 +101,20 @@ impl io::Read for Ciphertext<'_> {
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
         #[cfg(test)]
         self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
+        let asked = into.len();
+        #[cfg(test)]
+        let into = match self.core.scripted_reads.lock().unwrap().pop_front() {
+            Some(super::ScriptedRead::Interrupted) => {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            Some(super::ScriptedRead::AtMost(most)) => {
+                let most = most.min(into.len());
+                &mut into[..most]
+            }
+            None => into,
+        };
         let count = (&self.core.stream).read(into)?;
-        self.short = count != 0 && count < into.len();
+        self.short = count != 0 && count < asked;
         Ok(count)
     }
 }
