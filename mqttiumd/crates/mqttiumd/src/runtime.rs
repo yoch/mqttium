@@ -881,6 +881,14 @@ struct Runtime<'a> {
     /// effect slot, as a full effect box does.
     #[cfg(test)]
     force_result_capacity: Option<OperationId>,
+    /// Test-only: the next store result is refused once for want of an
+    /// effect place, whether it is selected from its lane or stepped as
+    /// the second half of a same-step reply.
+    #[cfg(test)]
+    force_next_result: bool,
+    /// Same-step replies whose second half was refused (runtime tests).
+    #[cfg(test)]
+    immediate_refused: u64,
     /// Test-only switch: the queued variant of the differential harness.
     #[cfg(test)]
     immediate_reply_off: bool,
@@ -2664,13 +2672,24 @@ impl Runtime<'_> {
         let mut steps_taken = 0usize;
         let mut outbox_len_at_dispatch = self.owner.outbox().len();
         let mut dispatch_blocked = false;
+        // The second half of a same-step reply, selected next.
+        let mut continued: Option<Continued> = None;
         loop {
             let progress_before_pass = self.progress;
             while steps_taken < step_budget {
                 steps_taken += 1;
                 // The input is taken once into the slot the core steps in
                 // place: every check below borrows it there.
-                let (from_retry, mut input_slot) = if self.deferred_retries == 0
+                let (from_retry, mut input_slot) = if let Some(second) = continued.as_ref() {
+                    (
+                        false,
+                        Some(Input::StoreResult {
+                            effect: second.effect,
+                            operation: second.operation,
+                            reply: second.reply,
+                        }),
+                    )
+                } else if self.deferred_retries == 0
                     && self.control_inputs.is_empty()
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
@@ -3148,21 +3167,43 @@ impl Runtime<'_> {
                 } else {
                     WorkUnits::new(65536)
                 };
-                let inputs_before_dispatch = self.inputs.len();
+                let mut inputs_before_dispatch = self.inputs.len();
                 let mut dispatched_inline = false;
                 let mut inline_accepted = 0usize;
                 let mut inline_changed: Option<AppliedSessionChange> = None;
                 let mut inline_error: Option<Failure> = None;
+                // Set when this step's reply was stepped right after it
+                // (`continued`): the step's own outcome and whether its
+                // PUBACK input was ignored, read before the second step.
+                let mut first_continued: Option<bool> = None;
                 #[cfg(test)]
                 let forced = self
                     .force_result_capacity
                     .take_if(|forced| {
                         matches!(input_slot.as_ref(), Some(Input::StoreResult { operation, .. }) if operation == forced)
                     })
-                    .is_some();
+                    .is_some()
+                    || (continued.is_none()
+                        && matches!(input_slot.as_ref(), Some(Input::StoreResult { .. }))
+                        && std::mem::take(&mut self.force_next_result));
                 #[cfg(not(test))]
                 let forced = false;
-                let step_outcome = if forced {
+                let step_outcome = if let Some(second) = continued.take() {
+                    // The second half of a same-step reply: stepped during
+                    // the dispatch of the previous selection, accounted
+                    // here as the selection the queued result would be.
+                    #[cfg(test)]
+                    {
+                        self.immediate_replies += 1;
+                    }
+                    dispatched_inline = !zero_effect_step;
+                    inline_accepted = second.accepted;
+                    inline_changed = second.changed;
+                    inline_error = second.error;
+                    inputs_before_dispatch = second.inputs_before;
+                    input_slot = second.slot;
+                    second.outcome
+                } else if forced {
                     mqttiumd_core::owner::StepResult::NeedCapacity {
                         need: mqttiumd_contract::capacity::CapacityNeed {
                             resource: Resource::EffectSlots,
@@ -3186,6 +3227,42 @@ impl Runtime<'_> {
                 {
                     dispatched_inline = true;
                     let shards_active = self.shards.is_some();
+                    // Same-step reply: the store's answer to this step's
+                    // Persist is stepped at once, through the same core
+                    // entry as a queued result, only where the queued
+                    // result would be the very next selection: every lane
+                    // is empty, a step is left for it, nothing waits to be
+                    // retried, and the audit journal (which records the
+                    // state between the two steps) is off.
+                    let answer_in_step = !shards_active
+                        && matches!(
+                            input_slot.as_ref(),
+                            Some(
+                                Input::Packet {
+                                    packet: InboundPacket::Publish { .. },
+                                    ..
+                                } | Input::ObservedPuback {
+                                    target: Some(_),
+                                    ..
+                                }
+                            )
+                        )
+                        && !from_retry
+                        && self.deferred_retries == 0
+                        && self.deferred_inputs.is_empty()
+                        && self.control_inputs.is_empty()
+                        && self.closing_inputs.is_empty()
+                        && self.terminal_inputs.is_empty()
+                        && self.expiry_inputs.is_empty()
+                        && self.message_expiry_input.is_none()
+                        && self.ack_inputs.is_empty()
+                        && self.inputs.is_empty()
+                        && steps_taken < step_budget.saturating_add(1).min(self.limits.drain_steps)
+                        && !self.events.records("session_cardinality");
+                    #[cfg(test)]
+                    let answer_in_step = answer_in_step
+                        && !self.immediate_reply_off
+                        && self.force_result_capacity.is_none();
                     self.sink_close.clear();
                     self.sink_mark_pending.clear();
                     self.sink_work_targets.clear();
@@ -3231,6 +3308,8 @@ impl Runtime<'_> {
                         mark_pending_peers: &mut self.sink_mark_pending,
                         pending_work_targets: &mut self.sink_work_targets,
                         direct_skip_next_deadline: false,
+                        answer_in_step,
+                        answered: None,
                         wake_control: false,
                         session_change: None,
                         error: None,
@@ -3250,6 +3329,106 @@ impl Runtime<'_> {
                             &mut replay_sink,
                         )
                     };
+                    if let Some((effect, operation, reply)) = sink.answered.take() {
+                        // The reply is stepped now only if this step left
+                        // nothing that the queued route would process
+                        // between the two steps: every effect accepted,
+                        // no sink output, and no ready work to re-arm.
+                        let rearms = self.owner.last_step_may_unblock_work()
+                            && match ready_work {
+                                Some((session, initial)) => {
+                                    let generation = if initial {
+                                        self.owner.connection_of(session)
+                                    } else {
+                                        self.owner.ready_work_generation(session)
+                                    };
+                                    !sink.queued_work_sessions.contains(&session)
+                                        && generation.is_some_and(|g| {
+                                            sink.peers.get(&g).is_some_and(|p| {
+                                                p.connected && !p.pending && p.closing().is_none()
+                                            })
+                                        })
+                                }
+                                None => {
+                                    self.owner.last_inline_ready_target().is_some()
+                                        || !self.owner.last_inline_ready_extra().is_empty()
+                                }
+                            };
+                        if matches!(outcome, mqttiumd_core::owner::StepResult::Applied { .. })
+                            && self.owner.outbox_is_empty()
+                            && sink.inputs.is_empty()
+                            && sink.close.is_empty()
+                            && sink.session_change.is_none()
+                            && sink.error.is_none()
+                            && sink.mark_pending_peers.is_empty()
+                            && sink.pending_work_targets.is_empty()
+                            && sink.shard_attach_ready.is_empty()
+                            && sink.shard_suback_ready.is_empty()
+                            && !sink.wake_control
+                            && !rearms
+                        {
+                            first_continued = Some(self.owner.last_observed_puback_ignored());
+                            sink.answer_in_step = false;
+                            let inputs_before = sink.inputs.len();
+                            let mut slot = Some(Input::StoreResult {
+                                effect,
+                                operation,
+                                reply,
+                            });
+                            #[cfg(test)]
+                            let refused = std::mem::take(&mut self.force_next_result);
+                            #[cfg(not(test))]
+                            let refused = false;
+                            let (second, second_accepted) = if refused {
+                                // Test-only: the core refuses the second
+                                // half for want of an effect place.
+                                #[cfg(test)]
+                                {
+                                    self.immediate_refused += 1;
+                                }
+                                (
+                                    mqttiumd_core::owner::StepResult::NeedCapacity {
+                                        need: mqttiumd_contract::capacity::CapacityNeed {
+                                            resource: Resource::EffectSlots,
+                                            amount: 1,
+                                            wake: WakeCondition::EffectAccepted,
+                                        },
+                                        work_used: WorkUnits::new(0),
+                                    },
+                                    0,
+                                )
+                            } else {
+                                let mut replay_sink = self.retained_output.sink(&mut sink);
+                                self.owner.step_and_dispatch_in_place(
+                                    &mut slot,
+                                    TurnGrant {
+                                        work_limit: WorkUnits::new(65536),
+                                    },
+                                    &mut replay_sink,
+                                )
+                            };
+                            continued = Some(Continued {
+                                effect,
+                                operation,
+                                reply,
+                                slot,
+                                outcome: second,
+                                accepted: second_accepted,
+                                changed: sink.session_change.take(),
+                                error: sink.error.take(),
+                                inputs_before,
+                            });
+                        } else {
+                            sink.inputs.push_back(Input::StoreResult {
+                                effect,
+                                operation,
+                                reply,
+                            });
+                            if let Some(count) = sink.queued_writer_replies.as_mut() {
+                                *count += 1;
+                            }
+                        }
+                    }
                     inline_accepted = accepted;
                     inline_changed = sink.session_change.take();
                     inline_error = sink.error.take();
@@ -3343,7 +3522,8 @@ impl Runtime<'_> {
                         self.shard_post_step(was_rejected_certain);
                     }
                     if let Some((connection, packet_id, reason, target)) = observed_puback_meta
-                        && self.owner.last_observed_puback_ignored()
+                        && first_continued
+                            .unwrap_or_else(|| self.owner.last_observed_puback_ignored())
                     {
                         self.journal_puback_ignored(
                             connection,
@@ -3373,15 +3553,20 @@ impl Runtime<'_> {
                     dispatch_blocked = false;
                 }
                 if dispatched_inline {
-                    if !self.sink_mark_pending.is_empty() {
+                    // What the sink collected while a same-step reply was
+                    // stepped belongs to that second half.
+                    if first_continued.is_none() && !self.sink_mark_pending.is_empty() {
                         for generation in self.sink_mark_pending.drain(..) {
                             self.pending_peers.insert(generation);
                         }
                     }
-                    if !self.sink_attach_ready.is_empty() || !self.sink_suback_ready.is_empty() {
+                    if first_continued.is_none()
+                        && (!self.sink_attach_ready.is_empty()
+                            || !self.sink_suback_ready.is_empty())
+                    {
                         self.inline_shard_ready()?;
                     }
-                    if !self.sink_work_targets.is_empty() {
+                    if first_continued.is_none() && !self.sink_work_targets.is_empty() {
                         let mut targets = std::mem::take(&mut self.sink_work_targets);
                         let mut res = Ok(());
                         for target in targets.drain(..) {
@@ -3437,7 +3622,7 @@ impl Runtime<'_> {
                 if applied && will_progress {
                     self.continue_will_discovery()?;
                 }
-                if applied && self.owner.last_step_may_unblock_work() {
+                if applied && first_continued.is_none() && self.owner.last_step_may_unblock_work() {
                     if self.shards.is_some() {
                         self.queue_shard_ready_work();
                     } else if let Some((session, initial)) = ready_work {
@@ -3453,13 +3638,23 @@ impl Runtime<'_> {
                         }
                     }
                 }
-                if applied && self.inputs.len() > inputs_before_dispatch {
+                if first_continued.is_some() {
+                    // The queued route pushed the reply here.
+                    step_budget = step_budget.saturating_add(1).min(self.limits.drain_steps);
+                } else if applied && self.inputs.len() > inputs_before_dispatch {
                     step_budget = step_budget
                         .saturating_add(self.inputs.len() - inputs_before_dispatch)
                         .min(self.limits.drain_steps);
                 }
                 #[cfg(test)]
-                self.trace_state_after_selection();
+                if first_continued.is_some() {
+                    self.trace_continued_selection();
+                } else {
+                    self.trace_state_after_selection();
+                }
+            }
+            if continued.is_some() {
+                return Err(Failure::plain("same_step_reply_not_selected"));
             }
             if self.timers_dirty {
                 self.timers_dirty = false;
@@ -4098,6 +4293,8 @@ impl Runtime<'_> {
             mark_pending_peers: &mut self.sink_mark_pending,
             pending_work_targets: &mut self.sink_work_targets,
             direct_skip_next_deadline: false,
+            answer_in_step: false,
+            answered: None,
             wake_control: false,
             session_change: None,
             error: None,
@@ -7260,9 +7457,34 @@ struct Sink<'a, 'b> {
     mark_pending_peers: &'a mut Vec<ConnectionGeneration>,
     pending_work_targets: &'a mut Vec<SessionId>,
     direct_skip_next_deadline: bool,
+    /// The step may consume the direct store's reply to its `Persist`
+    /// right after this dispatch instead of from the back of `inputs`
+    /// (`Runtime::drain_inputs`, same-step reply).
+    answer_in_step: bool,
+    /// That reply, held out of `inputs` while nothing else was dispatched
+    /// after its `Persist` but the `ArmDeadline` that follows it.
+    answered: Option<(EffectId, OperationId, StoreReply)>,
     wake_control: bool,
     session_change: Option<AppliedSessionChange>,
     error: Option<Failure>,
+}
+/// The second half of a same-step reply (`drain_inputs`): the store result
+/// the direct store answered during the dispatch of the previous selection,
+/// already stepped through the ordinary core entry with the same sink, and
+/// what that step returned. The next selection takes it as the queued
+/// result it replaces: same classification, same accounting.
+struct Continued {
+    effect: EffectId,
+    operation: OperationId,
+    reply: StoreReply,
+    /// The input when the core handed it back (refused step, DEM-006).
+    slot: Option<Input>,
+    outcome: mqttiumd_core::owner::StepResult,
+    accepted: usize,
+    changed: Option<AppliedSessionChange>,
+    error: Option<Failure>,
+    /// `inputs.len()` before the second step's dispatch.
+    inputs_before: usize,
 }
 fn input_connection(input: &Input) -> Option<ConnectionGeneration> {
     match input {

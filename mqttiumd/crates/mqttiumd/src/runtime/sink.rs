@@ -12,6 +12,20 @@ impl Sink<'_, '_> {
         self.terminal_inputs.push_back(input);
     }
 
+    #[cold]
+    fn spill_answered(&mut self) {
+        if let Some((effect, operation, reply)) = self.answered.take() {
+            self.inputs.push_back(Input::StoreResult {
+                effect,
+                operation,
+                reply,
+            });
+            if let Some(count) = self.queued_writer_replies.as_mut() {
+                *count += 1;
+            }
+        }
+    }
+
     fn writer_reply_room(&mut self) -> bool {
         let pending =
             self.inflight.len() + self.work_reads.len() + usize::from(self.will_reads.is_some());
@@ -149,6 +163,12 @@ impl EffectSink for Sink<'_, '_> {
     fn try_submit(&mut self, effect: OwnedEffect) -> SubmitResult {
         let id = effect.id();
         let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
+        // A held reply stays out of `inputs` only while nothing but its
+        // deadline follows its Persist; anything else finds it where the
+        // queued route put it.
+        if self.answered.is_some() && !matches!(effect.effect(), Effect::ArmDeadline { .. }) {
+            self.spill_answered();
+        }
         if self.error.is_some() {
             return refused(effect, SubmitBlock::Closed);
         }
@@ -451,13 +471,34 @@ impl EffectSink for Sink<'_, '_> {
                     let reply = self
                         .writer
                         .apply_persist_direct(command, self.pending_work_targets);
-                    self.inputs.push_back(Input::StoreResult {
-                        effect: id,
-                        operation: operation_id,
-                        reply,
-                    });
-                    if let Some(count) = self.queued_writer_replies.as_mut() {
-                        *count += 1;
+                    // Held for the same step only when it is the front of
+                    // an empty lane and this dispatch produced nothing the
+                    // runtime would process before selecting it.
+                    if self.answer_in_step
+                        && self.answered.is_none()
+                        && self.inputs.is_empty()
+                        && self.pending_work_targets.is_empty()
+                        && self.mark_pending_peers.is_empty()
+                        && self.close.is_empty()
+                        && !self.wake_control
+                        && matches!(
+                            reply,
+                            StoreReply::Outcome(StoreOutcome::Committed(
+                                CommitFacts::PublicationAdmitted { .. }
+                                    | CommitFacts::DeliveryFinished { .. }
+                            ))
+                        )
+                    {
+                        self.answered = Some((id, operation_id, reply));
+                    } else {
+                        self.inputs.push_back(Input::StoreResult {
+                            effect: id,
+                            operation: operation_id,
+                            reply,
+                        });
+                        if let Some(count) = self.queued_writer_replies.as_mut() {
+                            *count += 1;
+                        }
                     }
                     self.direct_skip_next_deadline = matches!(
                         reply,

@@ -1,23 +1,36 @@
-//! Differential harness of the immediate store result (lot 12 round 5).
+//! Differential harness of the same-step store reply (lot 12; first
+//! written for the immediate store result of round 5, reverted).
 //!
 //! In unsharded volatile mode the store answers a `Persist` on the
 //! coordinator thread, during the dispatch of the step that emitted it.
-//! The runtime may step that answer at the next selection without the
-//! round trip through the back of its lane, but only when the scheduler
-//! would select it then anyway. Two runtimes on two identical direct
-//! stores play the same script: one with the shortcut disabled (the
-//! queued path, `immediate_reply_off`), one with it. After every
-//! selection the harness compares the selected input and its outcome and
-//! the whole observable state; after every action it also compares the
-//! wire bytes of every connection, the journals, the stores and every
-//! store execution. Inputs, store answers, the clock, write reports and
-//! grants are scripted, identically for both.
+//! The runtime steps that answer through the ordinary core entry with the
+//! same sink, before the step's own post-processing, but only when the
+//! scheduler would select the queued result next anyway and the first
+//! step left nothing to process in between. Two runtimes on two identical
+//! direct stores play the same script: one with the same-step reply
+//! disabled (the queued path, `immediate_reply_off`), one with it. After
+//! every selection the harness compares the selected input and its
+//! outcome and the whole observable state (except the state between the
+//! two halves of a same-step reply, which the second runtime never shows:
+//! `state <continued>`); after every action it also compares the wire
+//! bytes of every connection, the journals, the stores and every store
+//! execution. Inputs, store answers, the clock, write reports and grants
+//! are scripted, identically for both. The journals are kept at the `ops`
+//! level: the audit level records the state between the two steps, and
+//! the runtime does not take the same-step reply there.
 use super::*;
 use crate::writer::{ScriptedReply, TEST_CLOCK_READING, TEST_INCARNATION};
 use std::fmt::Write as _;
 use std::sync::mpsc::Receiver;
 
 impl Runtime<'_> {
+    /// In place of the state after the first half of a same-step reply.
+    pub(crate) fn trace_continued_selection(&mut self) {
+        if let Some(trace) = self.selection_trace.as_mut() {
+            trace.push(CONTINUED.to_owned());
+        }
+    }
+
     pub(crate) fn trace_selection(&mut self, input: String, outcome: String) {
         if let Some(trace) = self.selection_trace.as_mut() {
             trace.push(format!("select {input} -> {outcome}"));
@@ -272,6 +285,19 @@ struct Pair<'a> {
 
 /// The random startup nonce of an epoch opening is the one value the two
 /// stores do not share.
+/// The state entry of the first half of a same-step reply.
+const CONTINUED: &str = "state <continued>";
+
+/// Equal traces, where the immediate variant's `state <continued>` stands
+/// for any state of the queued one at the same place.
+fn traces_match(queued: &[String], immediate: &[String]) -> bool {
+    queued.len() == immediate.len()
+        && queued
+            .iter()
+            .zip(immediate)
+            .all(|(q, i)| q == i || (i == CONTINUED && q.starts_with("state ")))
+}
+
 fn without_nonce(text: String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
@@ -362,7 +388,7 @@ impl<'a> Pair<'a> {
             .filter(|e| e.starts_with("select "))
             .count();
         assert!(
-            traces[0] == traces[1],
+            traces_match(&traces[0], &traces[1]),
             "{what} (action {}): selections differ at {}",
             self.actions,
             first_difference(&traces[0], &traces[1])
@@ -597,7 +623,8 @@ fn with_twins(config: TwinConfig, test: impl FnOnce(&mut Pair<'_>)) {
     for directory in &directories {
         TEST_INCARNATION.with(|c| c.set(Some(0x0123_4567_89ab_cdef)));
         TEST_CLOCK_READING.with(|c| c.set(Some(reading)));
-        let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
+        let events =
+            Events::open_at(&directory.0.join("events.jsonl"), crate::events::Level::Ops).unwrap();
         let (direct, boot) = DirectWriter::open(
             directory.0.join("store.sqlite"),
             events.clone(),
@@ -708,7 +735,6 @@ fn publication(version: codec::Version, id: u16, payload: u8) -> Vec<u8> {
 /// after the step that produced them, and the immediate variant takes the
 /// shortcut for both.
 #[test]
-#[ignore = "the immediate store result was reverted (round 5): this test asserts that it fires"]
 fn an_uncontended_admission_and_finish_take_the_shortcut() {
     with_twins(TwinConfig::default(), |pair| {
         let v5 = codec::Version::V5;
@@ -1164,8 +1190,7 @@ fn results_across_a_receipt_collection_keep_the_frontier() {
             pair.pass().unwrap();
         }
         assert_eq!(pair.ids(publisher, 0x40).len(), 80);
-        // With the immediate store result (reverted in round 5) a shortcut
-        // was taken here: `assert!(pair.immediate() > 0)`.
+        assert!(pair.immediate() > 0, "no same-step reply");
     });
 }
 
@@ -1192,4 +1217,51 @@ fn no_shortcut_with_delivery_shards() {
             assert_eq!(runtime.immediate_replies, 0);
         },
     );
+}
+
+// ---------------------------------------------------------------------
+// DEM-006 across the two halves of a same-step reply.
+
+/// The first half (the admission) is applied and its Persist accepted;
+/// the core then refuses the second half (the store result) for want of
+/// an effect place. The core keeps the state of the first half, hands the
+/// result back intact, and the result waits at the head of its lane as an
+/// ordinary input, exactly where the queued route's refused selection
+/// leaves it; it runs once, the PUBACK and the delivery leave once.
+#[test]
+fn a_refused_second_half_keeps_its_place_and_runs_once() {
+    with_twins(TwinConfig::default(), |pair| {
+        let v5 = codec::Version::V5;
+        let subscriber = pair.open(b"sub", v5, 64);
+        pair.subscribe(subscriber, v5, 1);
+        let publisher = pair.open(b"pub", v5, 64);
+        pair.both("refuse the next result", |t| t.rt.force_next_result = true);
+        pair.packet(publisher, 0x32, &publication(v5, 7, b'A'));
+        pair.pass().unwrap();
+        assert_eq!(pair.t[1].rt.immediate_refused, 1, "second half refused");
+        assert!(!pair.t[0].rt.force_next_result && !pair.t[1].rt.force_next_result);
+        pair.settle("result stepped again", 8, |t| {
+            t.wires[&publisher]
+                .raw
+                .iter()
+                .any(|b| b.first() == Some(&0x40))
+        });
+        pair.report(subscriber, 8);
+        pair.report(publisher, 8);
+        pair.pass().unwrap();
+        assert_eq!(pair.ids(publisher, 0x40), [7]);
+        assert_eq!(pair.count(subscriber, 0x30), 1);
+        let ops: Vec<_> = pair.t[0]
+            .rt
+            .writer
+            .direct_mut()
+            .executions
+            .iter()
+            .map(|(op, _)| *op)
+            .collect();
+        let mut unique = ops.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ops.len(), "one store execution per operation");
+    });
 }

@@ -267,6 +267,10 @@ fn with_runtime_at(
         #[cfg(test)]
         force_result_capacity: None,
         #[cfg(test)]
+        force_next_result: false,
+        #[cfg(test)]
+        immediate_refused: 0,
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
@@ -9259,6 +9263,10 @@ fn direct_runtime<'a>(
         credit_progress: Instant::now(),
         #[cfg(test)]
         force_result_capacity: None,
+        #[cfg(test)]
+        force_next_result: false,
+        #[cfg(test)]
+        immediate_refused: 0,
         #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]

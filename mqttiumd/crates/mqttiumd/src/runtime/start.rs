@@ -715,6 +715,10 @@ pub(super) fn run_inner(
         #[cfg(test)]
         force_result_capacity: None,
         #[cfg(test)]
+        force_next_result: false,
+        #[cfg(test)]
+        immediate_refused: 0,
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
