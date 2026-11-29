@@ -1657,7 +1657,8 @@ impl DirectWriter {
             }
             _ => false,
         };
-        let recipe_for_post = if is_will || needs_result_record || !is_all_inline_claimed {
+        let pushes_targets = !is_all_inline_claimed && has_targets(command.recipe.get());
+        let recipe_for_post = if is_will || needs_result_record || pushes_targets {
             Some(command.recipe.clone())
         } else {
             None
@@ -1674,7 +1675,7 @@ impl DirectWriter {
             if needs_result_record {
                 record_result(recipe, &applied, &self.events, &self.cancel);
             }
-            if !is_all_inline_claimed
+            if pushes_targets
                 && matches!(
                     applied.reply,
                     StoreReply::Outcome(StoreOutcome::Committed(
@@ -2001,6 +2002,16 @@ fn business_response(
 
 /// The sessions a committed command may have given work to.
 #[inline]
+/// Whether [`push_targets_of`] can push a session for `recipe`: a delivery
+/// or inbound-exchange command names no target and needs no clone of its
+/// recipe after the store took it.
+fn has_targets(recipe: &Recipe) -> bool {
+    matches!(recipe, Recipe::WillPublication(_))
+        || recipe.admission().is_some()
+        || recipe.retained_qos0().is_some()
+        || recipe.replay_subscriptions().is_some()
+}
+
 fn push_targets_of(recipe: &Recipe, out: &mut Vec<SessionId>) {
     match recipe.inner_publication() {
         Recipe::ClaimedPublication(claimed) => {
