@@ -134,14 +134,20 @@ fn subscribe(stream: &TcpStream, topic: &[u8]) {
 }
 
 /// A flooding QoS 0 publisher and its subscriber, run until `stop`.
-fn flood(addr: SocketAddr, stop: Arc<AtomicBool>) -> Vec<thread::JoinHandle<u64>> {
+fn flood(addr: SocketAddr, stop: Arc<AtomicBool>, payload: usize) -> Vec<thread::JoinHandle<u64>> {
     let subscriber = connect(addr, b"flood-sub", 0);
     subscribe(&subscriber, b"flood");
     let publisher = connect(addr, b"flood-pub", 0);
     let mut body = text(b"flood");
-    body.extend_from_slice(&[0x5a; 1024]);
+    body.extend(std::iter::repeat_n(0x5a, payload));
     let one = packet(0x30, &body);
-    let burst: Vec<u8> = one.iter().copied().cycle().take(one.len() * 64).collect();
+    let copies = (64 * 1024 / one.len()).max(1);
+    let burst: Vec<u8> = one
+        .iter()
+        .copied()
+        .cycle()
+        .take(one.len() * copies)
+        .collect();
     let stop_reader = stop.clone();
     let reader = thread::spawn(move || {
         let mut buffer = vec![0u8; 1 << 16];
@@ -194,10 +200,10 @@ fn single_owner_refuses_tls_and_delivery_shards_at_startup() {
 /// the broker, and a silent client's Keep Alive expires on time under the
 /// same load: the inline pass is bounded by bytes and time, and the
 /// coordinator's timers run between passes.
-fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str) {
+fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str, payload: usize) {
     let broker = start(name, extra);
     let stop = Arc::new(AtomicBool::new(false));
-    let workers = flood(broker.addr, stop.clone());
+    let workers = flood(broker.addr, stop.clone(), payload);
     thread::sleep(Duration::from_millis(200));
     // Keep Alive 1 s: the broker closes it after one and a half.
     let silent = connect(broker.addr, b"silent", 1);
@@ -264,10 +270,61 @@ fn quiet_peer_and_timer_under_load(extra: &[&str], name: &str) {
 
 #[test]
 fn single_owner_serves_a_quiet_peer_and_its_timers_beside_a_flood() {
-    quiet_peer_and_timer_under_load(&["--io-threads", "0"], "inline");
+    quiet_peer_and_timer_under_load(&["--io-threads", "0"], "inline", 1024);
 }
 
 #[test]
 fn threaded_serves_a_quiet_peer_and_its_timers_beside_a_flood() {
-    quiet_peer_and_timer_under_load(&["--io-threads", "2"], "threaded");
+    quiet_peer_and_timer_under_load(&["--io-threads", "2"], "threaded", 1024);
+}
+
+/// The same with 64 KiB publications: one busy large-payload peer moves many
+/// bytes per turn, and the per-turn inline budget still serves the quiet
+/// peer and the Keep Alive deadline within the bounds.
+#[test]
+fn single_owner_serves_a_quiet_peer_and_its_timers_beside_a_large_payload_flood() {
+    quiet_peer_and_timer_under_load(&["--io-threads", "0"], "inline-64k", 64 * 1024);
+}
+
+#[test]
+fn threaded_serves_a_quiet_peer_and_its_timers_beside_a_large_payload_flood() {
+    quiet_peer_and_timer_under_load(&["--io-threads", "2"], "threaded-64k", 64 * 1024);
+}
+
+/// A burst of connects: 200 clients connect at once; each gets its CONNACK
+/// and a PINGRESP within the bounds.
+fn connect_burst(extra: &[&str], name: &str) {
+    let broker = start(name, extra);
+    let addr = broker.addr;
+    let start = Instant::now();
+    let clients: Vec<_> = (0..200)
+        .map(|index| {
+            thread::spawn(move || {
+                let stream = connect(addr, format!("burst-{index}").as_bytes(), 0);
+                (&stream).write_all(&[0xc0, 0]).unwrap();
+                let mut answer = [0u8; 2];
+                (&stream).read_exact(&mut answer).unwrap();
+                assert_eq!(answer, [0xd0, 0]);
+                stream
+            })
+        })
+        .collect();
+    let streams: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+    let took = start.elapsed();
+    eprintln!("{name}: 200 connects and PINGREQs in {took:?}");
+    assert_eq!(streams.len(), 200);
+    assert!(
+        took < Duration::from_secs(5),
+        "{name}: the connect burst took {took:?}"
+    );
+}
+
+#[test]
+fn single_owner_serves_a_burst_of_connects() {
+    connect_burst(&["--io-threads", "0"], "inline-burst");
+}
+
+#[test]
+fn threaded_serves_a_burst_of_connects() {
+    connect_burst(&["--io-threads", "2"], "threaded-burst");
 }
