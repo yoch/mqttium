@@ -275,8 +275,21 @@ pub struct Reactors {
 
 impl Reactors {
     pub fn new(threads: usize) -> io::Result<Self> {
+        Self::start(threads, None, &mut Vec::new())
+    }
+
+    /// Starts the pool; `fail_at` makes the start of that worker fail as a
+    /// refused poll would, and `started` gets each worker that ran.
+    fn start(
+        threads: usize,
+        fail_at: Option<usize>,
+        observed: &mut Vec<Arc<Shared>>,
+    ) -> io::Result<Self> {
         let mut started = Vec::new();
         for index in 0..threads.max(1) {
+            if fail_at == Some(index) {
+                return Err(io::Error::other("reactor start refused"));
+            }
             let poll = Poll::new()?;
             let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?));
             let worker = shared.clone();
@@ -286,6 +299,7 @@ impl Reactors {
                     run(poll, &worker);
                     worker.leave();
                 })?;
+            observed.push(shared.clone());
             started.push((shared, Some(handle)));
         }
         Ok(Self {
@@ -982,5 +996,18 @@ mod tests {
 
         // Clean up slot 0.
         retire(&poll, slots[0].take().unwrap(), "cancelled");
+    }
+
+    /// Audit B9: a pool whose second worker cannot start leaves no worker
+    /// running: the first is stopped and joined before the error returns.
+    #[test]
+    fn a_pool_that_cannot_start_a_worker_stops_those_it_started() {
+        let mut started = Vec::new();
+        assert!(Reactors::start(2, Some(1), &mut started).is_err());
+        assert_eq!(started.len(), 1, "the first worker was started");
+        assert!(
+            started[0].dead.load(Ordering::SeqCst),
+            "the first worker still runs after the pool failed to start"
+        );
     }
 }
