@@ -349,6 +349,21 @@ pub struct VolatileStore {
     pub(crate) hot_max_payload_seq: u64,
     pub(crate) validated: bool,
     pub(crate) durability: Durability,
+    /// Test observability (`admission_paths`), never part of durable state.
+    pub(crate) paths: AdmissionPaths,
+}
+
+/// How committed admissions were held, and how many inline rows were moved
+/// to the general tables. Counted since the store was created or reopened.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionPaths {
+    /// Committed admissions (`PublicationAdmitted` or `RetainedQos0Stored`).
+    pub admitted: u64,
+    /// Of those, the ones held as one inline row.
+    pub compact: u64,
+    /// Inline rows moved to the general tables (spilled or finished there).
+    pub spilled: u64,
 }
 
 impl VolatileStore {
@@ -447,12 +462,24 @@ impl VolatileStore {
     }
 
     /// Number of live one-to-one QoS 1 inline claims held as single rows.
-    /// Diagnostic for tests that must prove the compact representation was
-    /// reached; it says nothing about durable state.
+    ///
+    /// Test observability, not API: the parity tests use it to prove the
+    /// compact representation was reached. It says nothing about durable
+    /// state, and no cargo feature gates it.
     #[doc(hidden)]
     #[must_use]
     pub fn compact_live_rows(&self) -> usize {
         self.inline_live.len()
+    }
+
+    /// Admissions committed and held compact, and inline rows spilled, since
+    /// this store was created or reopened.
+    ///
+    /// Test and measurement observability, not API (see `compact_live_rows`).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn admission_paths(&self) -> AdmissionPaths {
+        self.paths
     }
 
     /// The publication row of `id`, general or inline.
@@ -540,17 +567,17 @@ impl VolatileStore {
         if self.inline_live.is_empty() {
             return;
         }
-        let keys: Vec<PublicationId> = self.inline_live.keys().collect();
-        for publication in keys {
-            if let Some(row) = self.inline_live.remove(&publication) {
-                self.materialize_inline(publication, row);
-            }
+        let rows = core::mem::take(&mut self.inline_live);
+        for (publication, row) in rows.iter() {
+            self.paths.spilled += 1;
+            self.materialize_inline(publication, row.clone());
         }
     }
 
     /// Moves the inline row of `publication`, if any, to the general tables.
     fn spill_inline_one(&mut self, publication: &PublicationId) {
         if let Some(row) = self.inline_live.remove(publication) {
+            self.paths.spilled += 1;
             self.materialize_inline(*publication, row);
         }
     }
@@ -623,6 +650,7 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: true,
             durability: Durability::Available,
+            paths: AdmissionPaths::default(),
         }
     }
 
@@ -924,6 +952,7 @@ impl VolatileStore {
             hot_max_payload_seq: 0,
             validated: false,
             durability: Durability::Available,
+            paths: AdmissionPaths::default(),
         };
         if !dup_active_client
             && !dup_retained_pub
@@ -1875,6 +1904,7 @@ impl VolatileStore {
                 admit.publication.sequence().get(),
                 admit.payload.id.sequence().get(),
             );
+            self.paths.compact += 1;
             self.inline_live.insert(
                 admit.publication,
                 InlineLive {
@@ -3491,6 +3521,13 @@ impl VolatileStore {
         };
         match result {
             Ok(facts) => {
+                if matches!(
+                    facts,
+                    CommitFacts::PublicationAdmitted { .. }
+                        | CommitFacts::RetainedQos0Stored { .. }
+                ) {
+                    self.paths.admitted += 1;
+                }
                 self.record_operation(
                     operation,
                     VRecipe::Frozen(frozen),
