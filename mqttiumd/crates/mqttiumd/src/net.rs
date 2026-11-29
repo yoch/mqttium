@@ -4562,6 +4562,47 @@ mod tests {
         );
     }
 
+    /// Review SO3: a coalesced batch the socket took in part, its first
+    /// frame whole. When the next write fails, the first frame is reported
+    /// written and only the second failed, each once.
+    #[test]
+    fn a_failed_write_after_a_partial_batch_reports_its_whole_frames_written() {
+        let (connection, _peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        let (first, key) = correlation(1).unwrap();
+        let (second, _) = correlation(2).unwrap();
+        // The active batch as a write that took exactly the first frame
+        // leaves it (`output_turn`, coalesced path).
+        let mut active = Active::new(Write {
+            correlation: None,
+            bytes: FrameBytes::from(vec![0xd0, 0, 0xd0, 0]),
+            payload: None,
+            expiry: None,
+            report: WriteReport::None,
+        });
+        active.batch = vec![
+            (Some((first, key)), WriteReport::Complete, 2),
+            (Some((second, key)), WriteReport::Complete, 2),
+        ];
+        active.offset = 2;
+        task.active = Some(Box::new(active));
+        connection.core.stream.shutdown(Shutdown::Write).unwrap();
+        let code = task.turn(&mut ReactorScratch::new()).unwrap_err();
+        Box::new(task).finish(code);
+        let mut written = Vec::new();
+        connection.drain_written(&mut written, 8);
+        assert!(
+            matches!(
+                written.as_slice(),
+                [
+                    Written::Complete { correlation: Some((a, _)), bytes: 2 },
+                    Written::Failed { correlation: Some((b, _)), .. },
+                ] if *a == first && *b == second
+            ),
+            "{written:?}"
+        );
+    }
+
     // The tests below drive one plain task by hand, with no route to a
     // shard: the coordinator is the only producer of frames and the only
     // consumer of receipts (models/transport-credit, models/takeover).
