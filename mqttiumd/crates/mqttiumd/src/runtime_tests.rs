@@ -4883,7 +4883,7 @@ fn a_lost_store_result_record_fails_the_run_and_journals_no_clean_stop() {
 /// Plays a stopped run with two real shards, the second held past its
 /// shutdown deadline when `hold`; returns the result of the whole run and
 /// the kinds its journal recorded.
-fn two_shard_stop(hold: bool) -> (Result<(), Failure>, Vec<serde_json::Value>) {
+fn two_shard_stop(hold: bool, panic_first: bool) -> (Result<(), Failure>, Vec<serde_json::Value>) {
     use crate::delivery_shard::ShardTest;
     let directory = Directory::new();
     let path = directory.0.join("store.sqlite");
@@ -4906,6 +4906,9 @@ fn two_shard_stop(hold: bool) -> (Result<(), Failure>, Vec<serde_json::Value>) {
         super::start::BEFORE_SHARD_STOP.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(
                 move |pool: &mut crate::delivery_shard::ShardPool| {
+                    if panic_first {
+                        pool.send_for_test(0, ShardTest::Panic);
+                    }
                     pool.send_for_test(1, ShardTest::Pause(held));
                 },
             ));
@@ -4950,7 +4953,7 @@ fn two_shard_stop(hold: bool) -> (Result<(), Failure>, Vec<serde_json::Value>) {
 /// shards join, the same stop is clean.
 #[test]
 fn a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped() {
-    let (run, journal) = two_shard_stop(true);
+    let (run, journal) = two_shard_stop(true, false);
     assert!(
         run.is_err(),
         "a run whose shard missed its deadline ended successfully"
@@ -4963,10 +4966,26 @@ fn a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped() {
         journal.iter().any(|e| e["kind"] == "shutdown_incomplete"),
         "the shard left behind is not reported as an incomplete shutdown"
     );
-    let (run, journal) = two_shard_stop(false);
+    let (run, journal) = two_shard_stop(false, false);
     assert!(run.is_ok(), "both shards joined: {:?}", run.err());
     assert!(journal.iter().any(|e| e["kind"] == "stopped"));
     assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
+}
+
+/// Audit B11, residual: a shard that failed and joined does not mask a
+/// later one left past its deadline. The deadline is the outcome.
+#[test]
+fn a_failed_shard_does_not_mask_one_left_past_its_shutdown_deadline() {
+    let (run, journal) = two_shard_stop(true, true);
+    assert!(
+        matches!(&run, Err(failure) if failure.code == "shard_shutdown_deadline"),
+        "the shard left running is not the outcome: {run:?}"
+    );
+    assert!(
+        !journal.iter().any(|e| e["kind"] == "stopped"),
+        "a clean stopped was journalled although a shard was not joined"
+    );
+    assert!(journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
 }
 
 #[test]
