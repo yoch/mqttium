@@ -125,4 +125,10 @@ python3 tools/run_perf_gate_v2.py --host-class x86-atom --profile fast \
 python3 tools/run_perf_gate_v2.py --host-class x86-atom --profile stop-rule \
   --mosquitto /path/to/mosquitto --cand /path/to/pgo/mqttiumd --base /path/to/base/mqttiumd \
   --broker-cpus 0,1,2 --gen-cpus 4,5 --out-json /tmp/gate-v2-stop.json --out-md /tmp/gate-v2-stop.md
+
+# 4. PGO build and release gate (see tools/pgo/README.md for full workflow)
+python3 tools/run_perf_gate_v2.py --host-class x86-atom --profile pgo-release \
+  --base target/dist/mqttiumd --pgo-artifact-dir /var/tmp/pgo-out \
+  --base-revision "$(git rev-parse HEAD)" --aa-file /var/tmp/pgo-out/aa-pgo-release.json \
+  --broker-cpus 0,1,2 --gen-cpus 4,5
 ```

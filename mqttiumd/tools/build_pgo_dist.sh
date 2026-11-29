@@ -20,19 +20,21 @@
 # Beside it the script archives what the binary was made from:
 # PROVENANCE.json (git revision and dirtiness, rustc -Vv, cargo -V,
 # llvm-profdata --version, the exact RUSTFLAGS and cargo command of both
-# stages, per-shape counters and weights, sha256 of the binary, of the
-# merged profile and of the manifest), toolchain.txt, manifest.json,
-# merged.profdata, profiles/<shape>.profdata, training/ (driver output),
-# logs/ and SHA256SUMS. --rebuild-check builds stage 2 a second time in a
-# fresh target directory and fails unless the two binaries are identical.
+# stages, per-shape family/regime/counters/weights, sha256 of the binary,
+# of the merged profile, of the manifest, and of perf_gate_shapes.json),
+# toolchain.txt, manifest.json, perf_gate_shapes.json, merged.profdata,
+# profiles/<shape>.profdata, training/ (driver output), logs/ and SHA256SUMS.
+# --rebuild-check builds stage 2 a second time in a fresh target directory
+# and fails unless the two binaries are identical.
 #
 # Nothing here changes Cargo.toml, `target/` or the normal build:
 # `cargo build -p mqttiumd --profile dist --locked` stays non-PGO. OUT_DIR
 # must be new or empty and outside the work tree; the work tree must be
 # clean unless --allow-dirty (recorded). The stage target directories go
 # under OUT_DIR/build and are removed at the end, unless --target-root names
-# a directory to keep them in. The held-out shapes of the manifest are never
-# run here: they are the validation set of the resulting binary.
+# a directory to keep them in. Workload families are shared with
+# tools/perf_gate_shapes.json; held-out gate families are never trained here
+# and are validated by `tools/run_perf_gate_v2.py --profile pgo-release`.
 #
 # Needs: the pinned toolchain with `rustup component add llvm-tools`, cc
 # and OpenSSL headers (the load drivers), taskset, python3 >= 3.11.
@@ -65,7 +67,9 @@ MQ=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$MQ"
 REPO=$(git rev-parse --show-toplevel)
 MANIFEST=$MQ/tools/pgo/manifest.json
+SHAPES=$MQ/tools/perf_gate_shapes.json
 [ -f "$MANIFEST" ] || die "missing $MANIFEST"
+[ -f "$SHAPES" ] || die "missing $SHAPES"
 
 mkdir -p "$OUT_ARG"
 OUT=$(cd "$OUT_ARG" && pwd -P)
@@ -108,39 +112,26 @@ WORK=$OUT/work
     "$LLVM_PROFDATA" --version
 } > "$OUT/toolchain.txt"
 cp "$MANIFEST" "$OUT/manifest.json"
+cp "$SHAPES" "$OUT/perf_gate_shapes.json"
 STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 echo "build_pgo_dist: revision $REVISION${DIRTY:+ (dirty)}, out $OUT"
 
-# The manifest is validated before anything is built.
-"$PYTHON" - "$OUT/manifest.json" <<'PY'
-import json, re, sys
-m = json.load(open(sys.argv[1]))
-known = {"python", "bin", "bin_pinned", "work", "out", "broker_cpus", "gen_cpus"}
-held_known = known | {"targets", "passes", "baseline", "candidate"}
-checks = {"campaign", "qos0", "qos1", "profile"}
-assert m.get("schema") == "mqttiumd-pgo-manifest/1", "unknown manifest schema"
-ids = [s["id"] for s in m["training"] + m["held_out"]]
-assert len(ids) == len(set(ids)), "duplicate shape ids"
-assert all(re.fullmatch(r"[A-Za-z0-9._-]+", i) for i in ids), "bad shape id"
-weights = [s["weight"] for s in m["training"]]
-assert all(isinstance(w, int) and w > 0 for w in weights), "weights must be positive integers"
-assert sum(weights) == 100, f"weights sum to {sum(weights)}, not 100"
-def holes(argv):
-    return {h for a in argv for h in re.findall(r"\{([a-z_]+)\}", a)}
-train = []
-for s in m["training"]:
-    assert s["runs"], f"{s['id']} has no run"
-    for r in s["runs"]:
-        assert r["check"] in checks, f"{s['id']}: unknown check {r['check']}"
-        assert r.get("taskset", "gen") == "gen", f"{s['id']}: unknown taskset"
-        assert holes(r["argv"]) <= known, f"{s['id']}: unknown placeholder {holes(r['argv']) - known}"
-        train.append(tuple(r["argv"]))
-for s in m["held_out"]:
-    assert s.get("untrained"), f"{s['id']} does not say what is untrained"
-    for r in s["runs"]:
-        assert holes(r["argv"]) <= held_known, f"{s['id']}: unknown placeholder"
-        assert tuple(r["argv"]) not in train, f"{s['id']} repeats a training argv"
-print(f"manifest: {len(m['training'])} training shapes, {len(m['held_out'])} held out, weights sum 100")
+# The manifest and shared workload-family catalog are validated before anything is built.
+"$PYTHON" - "$MQ/tools" "$OUT/manifest.json" "$OUT/perf_gate_shapes.json" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import run_perf_gate_v2 as gate
+
+m = json.loads(Path(sys.argv[2]).read_text())
+cfg = gate.load_config(sys.argv[3])
+summary = gate.validate_pgo_manifest(m, cfg)
+print(
+    f"manifest: {summary['training_shapes']} training shapes "
+    f"({summary['saturation_shapes']} saturation, {summary['sub_saturation_shapes']} sub-saturation), "
+    f"{len(summary['trained_families'])} trained families, "
+    f"{len(summary['held_out_families'])} held-out families (0 overlap), weights sum 100"
+)
 PY
 
 # Exactly these flags, and nothing inherited, reach rustc.
@@ -302,7 +293,8 @@ for shape in manifest["training"]:
     counts = show(shape_profile)
     if not counts.get("Total functions") or not counts.get("Maximum function count"):
         fail(f"{sid} produced an empty profile: {counts}")
-    shapes.append({"id": sid, "weight": shape["weight"], "profraw_files": len(raws),
+    shapes.append({"id": sid, "family": shape["family"], "regime": shape["regime"],
+                   "weight": shape["weight"], "profraw_files": len(raws),
                    "profdata_sha256": sha256(shape_profile), **{k.lower().replace(" ", "_"): v
                    for k, v in counts.items()}, "runs": runs})
     print(f"  {sid}: {len(raws)} profraw, {counts}", flush=True)
@@ -371,13 +363,14 @@ provenance = {
                "profile_warnings": sum("profile" in line.lower() and "warning" in line.lower()
                                        for line in (out / "logs/stage2.log").read_text().splitlines())},
     "sha256": {"mqttiumd": sha(out / "mqttiumd"), "merged.profdata": sha(out / "merged.profdata"),
-               "manifest.json": sha(out / "manifest.json")},
+               "manifest.json": sha(out / "manifest.json"),
+               "perf_gate_shapes.json": sha(out / "perf_gate_shapes.json")},
 }
 (out / "PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n")
 PY
 
 if [ "$KEEP_TARGETS" = 0 ]; then rm -rf "$OUT/build"; fi
 rm -rf "$WORK"
-(cd "$OUT" && sha256sum mqttiumd merged.profdata manifest.json toolchain.txt PROVENANCE.json profiles/*.profdata > SHA256SUMS)
+(cd "$OUT" && sha256sum mqttiumd merged.profdata manifest.json perf_gate_shapes.json toolchain.txt PROVENANCE.json profiles/*.profdata > SHA256SUMS)
 echo "build_pgo_dist: $OUT/mqttiumd"
 cat "$OUT/SHA256SUMS"
