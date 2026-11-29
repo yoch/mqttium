@@ -830,6 +830,7 @@ impl ShardPool {
         }
         let deadline = Instant::now() + budget;
         let mut first_err = None;
+        let mut left_running = false;
         for shard in &mut self.shards {
             if let Some(handle) = shard.handle.take() {
                 while !handle.is_finished() && Instant::now() < deadline {
@@ -846,12 +847,17 @@ impl ShardPool {
                         }
                     }
                 } else {
-                    first_err.get_or_insert_with(|| Failure::plain("shard_shutdown_deadline"));
+                    left_running = true;
                 }
             }
         }
-        // A joined worker returns the original fault, even if sending to its
-        // closed input lane also failed during shutdown.
+        // A worker left running dominates: its thread may still hold work,
+        // whatever another worker returned. Otherwise a joined worker
+        // returns the original fault, even if sending to its closed input
+        // lane also failed during shutdown.
+        if left_running {
+            return Err(Failure::plain("shard_shutdown_deadline"));
+        }
         match first_err.or(self.last_fatal) {
             Some(err) => Err(err),
             None => Ok(()),
