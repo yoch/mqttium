@@ -190,9 +190,12 @@ pub(super) fn finish_threaded(
     let writer_result = writer_result
         .and(events.flush_tallies().map_err(event_failure))
         .and(journal_complete(events));
+    // A shard left running was reported as an incomplete shutdown: the
+    // writer joining after it does not make the stop clean.
+    let shard_left = matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE);
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
-    } else {
+    } else if !shard_left {
         events.emit("stopped",json!({
             "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
         })).map_err(event_failure)?;
@@ -1113,9 +1116,26 @@ pub(super) fn run_inner(
     // What was counted since the last summary, the stop of the shards
     // included, is not lost at the end.
     let flushed = runtime.events.flush_tallies().map_err(event_failure);
-    result
-        .and(session_result)
-        .and(shard_result)
-        .and(socket_result)
-        .and(flushed)
+    match shard_result {
+        // A shard left running is the outcome of the run: its thread may
+        // still hold accepted work. An earlier failure is journalled first.
+        Err(failure) if failure.code == SHARD_DEADLINE => {
+            let _ = events.emit(
+                "shutdown_incomplete",
+                json!({"details":{"code":"shard_deadline","accepted_outcome":"unknown"}}),
+            );
+            if let Err(earlier) = result.and(session_result).and(socket_result).and(flushed) {
+                let _ = events.emit("startup_or_runtime_refused", earlier.fields());
+            }
+            Err(failure)
+        }
+        shard_result => result
+            .and(session_result)
+            .and(shard_result)
+            .and(socket_result)
+            .and(flushed),
+    }
 }
+
+/// The failure of a run that left a shard thread running.
+const SHARD_DEADLINE: &str = "shard_shutdown_deadline";
