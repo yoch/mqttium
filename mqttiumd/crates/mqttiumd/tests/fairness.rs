@@ -180,8 +180,6 @@ fn flood(
     vec![reader, writer]
 }
 
-/// The single-owner mode refuses what it does not support, at startup,
-
 /// Returns once the flood's subscriber has received 16 MiB: the flood is
 /// running on both of its I/O threads.
 fn wait_for_flood(read: &AtomicU64) {
