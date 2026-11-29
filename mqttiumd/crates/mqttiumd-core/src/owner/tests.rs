@@ -2455,10 +2455,11 @@ fn rule_inbound_qos2_admission_pending_publish_replay_after_reconnect() {
     assert!(world.drain().is_empty());
     before.revision = before.revision.checked_next().expect("not exhausted");
     before.slots[0].publish_origin = Some((ConnectionGeneration::new(11), 0));
+    before.slots[0].place_origin = Some((ConnectionGeneration::new(11), 0));
     assert_eq!(
         world.snapshot(),
         before,
-        "only the PUBLISH correlation changed"
+        "only the PUBLISH correlation and its place changed"
     );
     assert_eq!(world.flights.len(), 1);
     // PUBREC goes to the connection that is current at the commit.
@@ -3531,18 +3532,21 @@ fn a_publication_of_a_replaced_connection_holds_no_acknowledgement() {
     assert_eq!(answered(&world.drain()), [("PUBREC", 8, 11)]);
 }
 
-/// A PUBLISH received again takes a new place in the order: the
-/// answers it preceded no longer wait for it, and it waits for them.
+/// A PUBLISH received again on the same connection keeps the place of its
+/// first reception: the answers it preceded still wait for it.
 #[test]
-fn a_publish_received_again_takes_its_new_place_in_the_order() {
+fn a_publish_received_again_keeps_the_place_of_its_first_reception() {
     let mut world = World::connected();
     let earlier = world.submit(ordered(CONN, 7, Qos::ExactlyOnce, 1));
     let later = world.submit(ordered(CONN, 8, Qos::ExactlyOnce, 2));
     assert!(world.sent(committed(&later)).is_empty());
     world.applied(ordered(CONN, 7, Qos::ExactlyOnce, 3));
-    assert_eq!(answered(&world.drain()), [("PUBREC", 8, CONN)]);
+    assert!(answered(&world.drain()).is_empty());
     world.applied(committed(&earlier));
-    assert_eq!(answered(&world.drain()), [("PUBREC", 7, CONN)]);
+    assert_eq!(
+        answered(&world.drain()),
+        [("PUBREC", 7, CONN), ("PUBREC", 8, CONN)]
+    );
 }
 
 /// A session that resumes sends its unacknowledged publications again,

@@ -937,7 +937,7 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
     use mqttiumd_core::owner::QOS0_CONSUMED_WINDOW;
     fn count_mlog_frames(path: &Path) -> usize {
         let bytes = std::fs::read(path).expect("read .mlog");
-        let mut pos = 24usize;
+        let mut pos = 44usize;
         let mut frames = 0usize;
         while pos + 4 <= bytes.len() {
             let body_len =
@@ -947,8 +947,8 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
                 break;
             }
             frames += 1;
-            // v2 frame layout: 4-byte body_len + body + 16-byte footer.
-            pos += 4 + body_len + 16;
+            // v2 layout: 44-byte header; 4-byte body_len + body + 24-byte footer.
+            pos += 4 + body_len + 24;
         }
         frames
     }
@@ -1006,7 +1006,7 @@ fn retained_qos0_replay_batches_consume_commits_in_log_mode() {
 fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
     fn count_mlog_frames(path: &Path) -> usize {
         let bytes = std::fs::read(path).expect("read .mlog");
-        let mut pos = 24usize;
+        let mut pos = 44usize;
         let mut frames = 0usize;
         while pos + 4 <= bytes.len() {
             let body_len =
@@ -1016,8 +1016,8 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
                 break;
             }
             frames += 1;
-            // v2 frame layout: 4-byte body_len + body + 16-byte footer.
-            pos += 4 + body_len + 16;
+            // v2 layout: 44-byte header; 4-byte body_len + body + 24-byte footer.
+            pos += 4 + body_len + 24;
         }
         frames
     }
@@ -1086,7 +1086,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
     /// The record count of every v2 frame of a `.mlog`.
     fn frame_records(path: &Path) -> Vec<u16> {
         let bytes = std::fs::read(path).expect("read .mlog");
-        let mut pos = 24usize;
+        let mut pos = 44usize;
         let mut records = Vec::new();
         while pos + 6 <= bytes.len() {
             let body_len =
@@ -1096,7 +1096,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
                 break;
             }
             records.push(u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]));
-            pos += 4 + body_len + 16;
+            pos += 4 + body_len + 24;
         }
         records
     }
