@@ -93,7 +93,7 @@ fn read_acknowledging(
 
 #[cfg(feature = "test-hooks")]
 fn turn(runtime: &mut Runtime<'_>) {
-    runtime.turn().unwrap();
+    runtime.turn_at(Instant::now()).unwrap();
 }
 
 #[cfg(feature = "test-hooks")]
