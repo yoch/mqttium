@@ -732,11 +732,14 @@ enum Next {
 }
 
 /// One slot seen as the transition being planned leaves it: unanswered at
-/// `order` in the order of its connection, or answered (`None`).
+/// `order` in the order of its connection, or answered (`None`). `serial`
+/// is the PUBLISH occurrence its answer is correlated to when the
+/// transition receives that PUBLISH again; `None` keeps the slot's own.
 #[derive(Clone, Copy)]
 struct Seen {
     slot: usize,
     order: Option<u64>,
+    serial: Option<u64>,
 }
 
 /// One bounded inbound occurrence, using the shared admission path.
@@ -747,9 +750,17 @@ struct Slot {
     exchange: ExchangeId,
     publication: PublicationId,
     qos: Qos,
-    /// The latest PUBLISH of this active occurrence. Recovery supplies no
-    /// invented network ingress order.
+    /// The latest PUBLISH of this active occurrence: the receipt serial
+    /// its answer is correlated to. Recovery supplies no invented network
+    /// ingress order.
     publish_origin: Option<(ConnectionGeneration, u64)>,
+    /// The PUBLISH that places the answer of this exchange in the order of
+    /// its connection: the first one received on that connection. A copy
+    /// received again on the same connection refreshes `publish_origin`
+    /// and keeps this place; one received on another connection takes a
+    /// place there; a PUBREC sent again is placed after its copy (record
+    /// 0050).
+    place_origin: Option<(ConnectionGeneration, u64)>,
     /// The admission of this exchange named no target: its PUBACK says
     /// that no subscription matched (record 0049). `false` for an exchange
     /// read from durable data, whose targets this owner never selected.
@@ -2922,13 +2933,20 @@ impl Owner {
                 let publish_origin = (connection, ingress_order);
                 match held.state {
                     // The exchange owns its admission: the replay creates
-                    // no command and no acknowledgement (ADR 0001). It
-                    // takes a new place in the order of its connection:
-                    // an answer it preceded may leave (record 0050).
+                    // no command and no acknowledgement (ADR 0001). Its
+                    // answer is correlated to this copy, whose receipt
+                    // serial it refreshes without a new receive slot, and
+                    // keeps the place of its first reception on this
+                    // connection: an answer it preceded still waits.
                     SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. } => {
+                        let place = held
+                            .place_origin
+                            .filter(|(origin, _)| *origin == connection)
+                            .map_or(ingress_order, |(_, order)| order);
                         let seen = Seen {
                             slot,
-                            order: Some(ingress_order),
+                            order: Some(place),
+                            serial: Some(ingress_order),
                         };
                         self.plan_held_release(session.id, Some(seen), draft)?;
                         Ok(Change::Replay {
@@ -2987,7 +3005,11 @@ impl Owner {
                     // An answer this exchange preceded may leave.
                     SlotState::AnswerHeld { resent: true, .. } => {
                         let change = self.plan_release(slot, None, draft)?;
-                        let seen = Seen { slot, order: None };
+                        let seen = Seen {
+                            slot,
+                            order: None,
+                            serial: None,
+                        };
                         self.plan_held_release(session.id, Some(seen), draft)?;
                         Ok(change)
                     }
@@ -3576,7 +3598,7 @@ impl Owner {
     /// place: it neither waits nor makes another wait (record 0050).
     fn place(&self, slot: &Slot) -> Option<u64> {
         let generation = self.connection_of(slot.session)?;
-        slot.publish_origin
+        slot.place_origin
             .filter(|(origin, _)| *origin == generation)
             .map(|(_, order)| order)
     }
@@ -3608,7 +3630,7 @@ impl Owner {
                     SlotState::AdmissionPending(_) | SlotState::AnswerHeld { .. }
                 ) =>
                 {
-                    slot.publish_origin
+                    slot.place_origin
                         .filter(|(origin, _)| *origin == generation)
                         .map(|(_, order)| order)
                 }
@@ -3679,7 +3701,20 @@ impl Owner {
             session,
             generation,
         };
-        let effect = draft.publish_frame(connection, frame, order)?;
+        // The frame carries the serial of the latest reception, not the
+        // place of the first.
+        let serial = match seen {
+            Some(Seen {
+                slot,
+                serial: Some(serial),
+                ..
+            }) if slot == index => Some(serial),
+            _ => self.slots[index]
+                .publish_origin
+                .filter(|(origin, _)| *origin == generation)
+                .map(|(_, order)| order),
+        };
+        let effect = draft.publish_frame(connection, frame, serial)?;
         let next = match frame {
             OutboundFrame::Puback { .. } => Next::Ack { effect, connection },
             OutboundFrame::Pubrec {
@@ -3777,7 +3812,14 @@ impl Owner {
         let (index, seen) = match change {
             Change::Committed { slot, .. }
             | Change::AckReady { slot, .. }
-            | Change::End { slot, .. } => (slot, Some(Seen { slot, order: None })),
+            | Change::End { slot, .. } => (
+                slot,
+                Some(Seen {
+                    slot,
+                    order: None,
+                    serial: None,
+                }),
+            ),
             // The exchange stays without an answer, at its place.
             Change::Hold { slot, .. } => (slot, None),
             _ => return Ok(change),
@@ -4531,6 +4573,7 @@ impl Owner {
                     publication,
                     qos,
                     publish_origin: Some(publish_origin),
+                    place_origin: Some(publish_origin),
                     unmatched,
                     lease,
                     admission: None,
@@ -4658,6 +4701,9 @@ impl Owner {
             } => {
                 let held = self.slots.get_mut(slot).ok_or(STALE)?;
                 held.publish_origin = Some(publish_origin);
+                if held.place_origin.map(|(origin, _)| origin) != Some(publish_origin.0) {
+                    held.place_origin = Some(publish_origin);
+                }
             }
             Change::AckReady {
                 slot,
@@ -4706,6 +4752,7 @@ impl Owner {
                 }
                 if publish_origin.is_some() {
                     held.publish_origin = publish_origin;
+                    held.place_origin = publish_origin;
                 }
                 held.state = SlotState::AnswerHeld { frame, resent };
                 self.index_slot_state(slot);
@@ -5004,6 +5051,7 @@ impl Owner {
                     publication: *publication,
                     qos: Qos::ExactlyOnce,
                     publish_origin: None,
+                    place_origin: None,
                     unmatched: false,
                     lease,
                     admission: None,

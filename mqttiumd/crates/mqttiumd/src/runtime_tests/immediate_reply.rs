@@ -845,7 +845,7 @@ fn acknowledgements_keep_reception_order_when_an_earlier_result_is_unknown() {
 /// duplicate of 8 (DUP) then arrives: it keeps the place of the first
 /// reception of 8, so 9 stays held, and after the resolution the wire
 /// shows 7, 8, 9. The answer of 8 carries the serial of its latest
-/// reception: it frees the one Receive Maximum slot of 8, and the window
+/// reception: 8 holds one Receive Maximum slot, not two, and the window
 /// of the publisher ends empty.
 fn late_middle_of_three_duplicated(version: codec::Version, qos: u8) {
     with_twins(TwinConfig::default(), |pair| {
@@ -889,7 +889,9 @@ fn late_middle_of_three_duplicated(version: codec::Version, qos: u8) {
             )
         });
         assert_ne!(refreshed.0, first_serial, "{case}: the serial is refreshed");
-        assert_eq!(refreshed.1, 2, "{case}: 8 and 9 hold one slot each");
+        // 7 keeps its slot until its PUBCOMP at QoS 2.
+        let held = if qos == 1 { 2 } else { 3 };
+        assert_eq!(refreshed.1, held, "{case}: 8 holds one slot, not two");
         pair.both("deadlines", |t| t.fire_deadlines());
         for _ in 0..6 {
             pair.pass().unwrap();
