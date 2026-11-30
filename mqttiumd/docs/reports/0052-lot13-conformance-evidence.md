@@ -481,6 +481,24 @@ On the Raspberry Pi 5 (4 cores):
   --locked -- -D warnings`, and clippy of `mqttiumd` with `--features
   mutants`, at `b4f2661a`: clean.
 
+After batch 2 of the review (section 3a), at `6bd5635b`:
+
+- `run.py --all --verify-mutants`: 303 of 303 claims witnessed and killed in
+  1,080 s (builds 522 s, plays 524 s); `check.py --check --receipts`
+  accepts the register at the documentation head. A first run had shown
+  five claims not killed at their assertion (the kept-open takeover mutants
+  stopped the new CONNECT, the Will republish closed the resumption, the
+  zero-byte retained install broke the SUBSCRIBE); the witnesses were
+  reordered and the 3.3.1-7 mutant withdrawn before this run.
+- `check.py --selftest`, `test_gate.py` (22, with
+  `test_certified_needs_excludes_and_reviewed`), compatibility selftests (65):
+  pass. Test targets changed (`pending_wire`, `connect_wire`,
+  `retained_wire`, `forwarding_wire`, `reviewed_wire`, `strings_will_wire`,
+  `acks_wire`): pass; no full workspace run.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+  --locked -- -D warnings`, clippy of `mqttiumd` with `--features mutants`:
+  clean.
+
 ## Annex: proposed decision record "Conformance certification"
 
 Context. The server register cited tests that may not reach their clause
