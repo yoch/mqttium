@@ -1032,6 +1032,13 @@ pub const fn wire_size(remaining: usize) -> usize {
 }
 
 pub fn disconnect_reason(reason: u8) -> Vec<u8> {
+    #[cfg(feature = "mutants")]
+    {
+        let mut bytes = vec![0xe0, 2, reason, 0];
+        if crate::mutant::insert_property(&crate::mutant::DISCONNECT_DIAGNOSTICS, &mut bytes, 3) {
+            return bytes;
+        }
+    }
     vec![0xe0, 2, reason, 0]
 }
 
@@ -1602,6 +1609,13 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
         } else {
             0x83
         };
+        #[cfg(feature = "mutants")]
+        {
+            let mut bytes = vec![0xe0, 2, reason, 0];
+            if crate::mutant::insert_property(&crate::mutant::DISCONNECT_DIAGNOSTICS, &mut bytes, 3) {
+                return bytes;
+            }
+        }
         vec![0xe0, 2, reason, 0]
     }
 }

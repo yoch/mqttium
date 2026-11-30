@@ -643,6 +643,13 @@ impl EffectSink for Sink<'_, '_> {
                 }
                 let bytes = match codec::encode_frame_bytes(peer.version.unwrap_or_default(), frame)
                 {
+                    #[cfg(feature = "mutants")]
+                    Ok(bytes)
+                        if bytes.len() > peer.max_packet_bytes()
+                            && crate::mutant::active(crate::mutant::Mutant::SinkSizeCheckLifted) =>
+                    {
+                        bytes
+                    }
                     Ok(bytes) if bytes.len() <= peer.max_packet_bytes() => bytes,
                     Err(error) if error.code() == "AckNotEncodableInMqtt311" => {
                         let code = if matches!(
@@ -667,6 +674,9 @@ impl EffectSink for Sink<'_, '_> {
                         return refused(effect, SubmitBlock::Closed);
                     }
                 };
+                #[cfg(feature = "mutants")]
+                let bytes =
+                    crate::mutant::after_size_check(peer.version.unwrap_or_default(), frame, bytes);
                 let report = if cfg!(any(test, feature = "test-hooks")) && terminal.is_some() {
                     net::WriteReport::CompleteAndWireProgress
                 } else {

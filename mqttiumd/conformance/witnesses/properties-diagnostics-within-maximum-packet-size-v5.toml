@@ -1,0 +1,200 @@
+# Wire witness, designs 3 and 4 of the conformance fix plan: the Reason
+# String and User Property of CONNACK, SUBACK, PUBACK, PUBREC and DISCONNECT
+# under the client's own Maximum Packet Size, and what the broker does when
+# even its CONNACK cannot fit.
+#
+# One MQTT 5 client announces Maximum Packet Size 24, the smallest that
+# admits this broker's success CONNACK (24 bytes): any property would make
+# the CONNACK, and the SUBACK of 19 filters (24 bytes), overflow. It then
+# receives a one-filter SUBACK, the PUBACK (reason 0x10) of a QoS 1 PUBLISH
+# nobody subscribes to, the PUBREC of a QoS 2 one, and the DISCONNECT (0x81)
+# that refuses a PINGREQ with reserved flags (refused by the framing,
+# `codec::disconnect_reason`). A second client with the same limit has a
+# SUBSCRIBE with reserved option bits refused by the decoder
+# (`codec::refusal`), the other DISCONNECT encoder. A third announces 23:
+# its connection is closed without any packet. The limits are negotiated on
+# the wire, none is seeded.
+# Loaded by conformance/wire_witness.py (its docstring is the format).
+
+scenario = "properties/diagnostics-within-maximum-packet-size-v5"
+doc = """A client announcing Maximum Packet Size 24 receives a CONNACK and a SUBACK of 19
+filters of exactly 24 bytes, a one-filter SUBACK, a PUBACK, a PUBREC and a refusing
+DISCONNECT, none larger than 24 bytes or carrying a Reason String or User Property
+beyond it; a client announcing 23 is closed without a packet."""
+
+[[step]]
+do = "connect"
+conn = "c"
+client_id = "w-diagnostics"
+properties = { maximum_packet_size = 24 }
+stimulus = "connect"
+mark = "connack"
+
+[[step]]
+do = "subscribe"
+conn = "c"
+packet_id = 5
+filters = [["d/one", 1]]
+mark = "suback-one"
+
+[[step]]
+do = "subscribe"
+conn = "c"
+packet_id = 6
+filters = [["n/00", 0], ["n/01", 0], ["n/02", 0], ["n/03", 0], ["n/04", 0], ["n/05", 0], ["n/06", 0], ["n/07", 0], ["n/08", 0], ["n/09", 0], ["n/10", 0], ["n/11", 0], ["n/12", 0], ["n/13", 0], ["n/14", 0], ["n/15", 0], ["n/16", 0], ["n/17", 0], ["n/18", 0]]
+mark = "suback-nineteen"
+
+[[step]]
+do = "publish"
+conn = "c"
+topic = "nobody/one"
+payload = "q1"
+qos = 1
+packet_id = 7
+mark = "puback"
+
+[[step]]
+do = "publish"
+conn = "c"
+topic = "nobody/two"
+payload = "q2"
+qos = 2
+packet_id = 8
+mark = "pubrec"
+
+[[step]]
+do = "refuse"
+conn = "c"
+bytes = "c100"
+mark = "disconnect"
+
+[[step]]
+do = "connect"
+conn = "d"
+client_id = "w-diagnostics-decoded"
+properties = { maximum_packet_size = 24 }
+stimulus = "connect-decoded"
+mark = "connack-decoded"
+
+[[step]]
+do = "refuse"
+conn = "d"
+bytes = "8207000900000174c0"
+mark = "disconnect-decoded"
+
+[[step]]
+do = "connect"
+conn = "small"
+client_id = "w-diagnostics-23"
+properties = { maximum_packet_size = 23 }
+stimulus = "connect-23"
+mark = "closed-23"
+
+[[assertion]]
+name = "connack-reason-string-within-limit"
+statement = "MQTT-3.2.2-19"
+requires = "No CONNACK to a client announcing 24 bytes carries a Reason String that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "reason_string"
+packets = [["connack", "CONNACK"]]
+
+[[assertion]]
+name = "connack-user-property-within-limit"
+statement = "MQTT-3.2.2-20"
+requires = "No CONNACK to a client announcing 24 bytes carries a User Property that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "user_property"
+packets = [["connack", "CONNACK"]]
+
+[[assertion]]
+name = "puback-reason-string-within-limit"
+statement = "MQTT-3.4.2-2"
+requires = "No PUBACK to a client announcing 24 bytes carries a Reason String that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "reason_string"
+packets = [["puback", "PUBACK"]]
+
+[[assertion]]
+name = "puback-user-property-within-limit"
+statement = "MQTT-3.4.2-3"
+requires = "No PUBACK to a client announcing 24 bytes carries a User Property that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "user_property"
+packets = [["puback", "PUBACK"]]
+
+[[assertion]]
+name = "pubrec-reason-string-within-limit"
+statement = "MQTT-3.5.2-2"
+requires = "No PUBREC to a client announcing 24 bytes carries a Reason String that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "reason_string"
+packets = [["pubrec", "PUBREC"]]
+
+[[assertion]]
+name = "pubrec-user-property-within-limit"
+statement = "MQTT-3.5.2-3"
+requires = "No PUBREC to a client announcing 24 bytes carries a User Property that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "user_property"
+packets = [["pubrec", "PUBREC"]]
+
+[[assertion]]
+name = "suback-reason-string-within-limit"
+statement = "MQTT-3.9.2-1"
+requires = "No SUBACK to a client announcing 24 bytes carries a Reason String that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "reason_string"
+packets = [["suback-one", "SUBACK"], ["suback-nineteen", "SUBACK"]]
+
+[[assertion]]
+name = "suback-user-property-within-limit"
+statement = "MQTT-3.9.2-2"
+requires = "No SUBACK to a client announcing 24 bytes carries a User Property that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "user_property"
+packets = [["suback-one", "SUBACK"], ["suback-nineteen", "SUBACK"]]
+
+[[assertion]]
+name = "disconnect-reason-string-within-limit"
+statement = "MQTT-3.14.2-3"
+requires = "No DISCONNECT to a client announcing 24 bytes carries a Reason String that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "reason_string"
+packets = [["disconnect", "DISCONNECT"], ["disconnect-decoded", "DISCONNECT"]]
+
+[[assertion]]
+name = "disconnect-user-property-within-limit"
+statement = "MQTT-3.14.2-4"
+requires = "No DISCONNECT to a client announcing 24 bytes carries a User Property that takes it beyond them"
+check = "fits-within"
+connect = "connect"
+limit = 24
+property = "user_property"
+packets = [["disconnect", "DISCONNECT"], ["disconnect-decoded", "DISCONNECT"]]
+
+[[assertion]]
+name = "closed-without-oversized-connack"
+statement = "MQTT-3.1.2-24"
+requires = "A client announcing 23 bytes, less than the CONNACK, is closed without receiving a packet larger than 23 bytes"
+check = "closes-silently"
+connect = "connect-23"
+limit = 23
+record = "closed-23"

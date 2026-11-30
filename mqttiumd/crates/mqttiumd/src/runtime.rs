@@ -1808,6 +1808,8 @@ impl Runtime<'_> {
         if bytes.len() > p.max_packet as usize {
             return self.close(generation, "outgoing_packet_limit");
         }
+        #[cfg(feature = "mutants")]
+        let bytes = crate::mutant::assembled_suback(version, requests.unsubscribe, bytes);
         let write = net::Write {
             expiry: None,
             correlation: None,
@@ -5074,7 +5076,14 @@ impl Runtime<'_> {
             && p.closing().is_none()
         {
             let bytes = codec::disconnect_reason(reason);
-            if bytes.len() <= p.max_packet_bytes()
+            let limit = p.max_packet_bytes();
+            #[cfg(feature = "mutants")]
+            let limit = if crate::mutant::refusal_unbounded() {
+                usize::MAX
+            } else {
+                limit
+            };
+            if bytes.len() <= limit
                 && p.io
                     .try_send_outgoing(net::Write {
                         expiry: None,
@@ -5149,6 +5158,14 @@ impl Runtime<'_> {
                     } else {
                         error.peer_maximum()
                     };
+                    #[cfg(feature = "mutants")]
+                    let cap = cap.map(|cap| {
+                        if crate::mutant::refusal_unbounded() {
+                            u32::MAX
+                        } else {
+                            cap
+                        }
+                    });
                     let response_version = version
                         .or_else(|| {
                             (first >> 4 == 1)

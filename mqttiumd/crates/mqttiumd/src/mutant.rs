@@ -90,6 +90,8 @@ mutants! {
         "A server DISCONNECT carries a Reason String, and the peer's Maximum Packet Size no longer stops it (MQTT-3.14.2-3).";
     DisconnectUserProperty => "disconnect-user-property",
         "A server DISCONNECT carries a User Property, and the peer's Maximum Packet Size no longer stops it (MQTT-3.14.2-4).";
+    SinkSizeCheckLifted => "sink-size-check-lifted",
+        "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing the connection (MQTT-3.1.2-24).";
 }
 
 impl Mutant {
@@ -100,23 +102,33 @@ impl Mutant {
     }
 
     /// The property this mutant inserts into a short MQTT 5 frame, when it
-    /// inserts one: Response Information "r" (0x1a), a Reason String "x"
-    /// (0x1f) or a User Property ("k", "v") (0x26), the shortest of each.
+    /// inserts one: Response Information "r" (0x1a, four bytes), or a
+    /// diagnostic property of about 32 bytes, a Reason String (0x1f) or a
+    /// User Property (0x26), longer than any room a 24-byte limit leaves.
     #[must_use]
     pub fn property(self) -> Option<&'static [u8]> {
         use Mutant::*;
+        const REASON: &[u8] = b"\x1f\x00\x1ereason string beyond the limit";
+        const USER: &[u8] = b"\x26\x00\x0dproperty name\x00\x0dbeyond limits";
         match self {
             ConnackResponseInformation => Some(&[0x1a, 0, 1, b'r']),
             ConnackReasonString | SubackReasonString | PubackReasonString
-            | PubrecReasonString | DisconnectReasonString => Some(&[0x1f, 0, 1, b'x']),
+            | PubrecReasonString | DisconnectReasonString => Some(REASON),
             ConnackUserProperty | SubackUserProperty | PubackUserProperty
-            | PubrecUserProperty | DisconnectUserProperty => {
-                Some(&[0x26, 0, 1, b'k', 0, 1, b'v'])
-            }
+            | PubrecUserProperty | DisconnectUserProperty => Some(USER),
             _ => None,
         }
     }
 }
+
+/// The diagnostic mutants of each packet the gate reads.
+pub const CONNACK_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::ConnackReasonString, Mutant::ConnackUserProperty];
+pub const PUBACK_DIAGNOSTICS: [Mutant; 2] = [Mutant::PubackReasonString, Mutant::PubackUserProperty];
+pub const PUBREC_DIAGNOSTICS: [Mutant; 2] = [Mutant::PubrecReasonString, Mutant::PubrecUserProperty];
+pub const SUBACK_DIAGNOSTICS: [Mutant; 2] = [Mutant::SubackReasonString, Mutant::SubackUserProperty];
+pub const DISCONNECT_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::DisconnectReasonString, Mutant::DisconnectUserProperty];
 
 static SELECTED: OnceLock<Option<Mutant>> = OnceLock::new();
 static REACHED: AtomicBool = AtomicBool::new(false);
@@ -169,10 +181,11 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
     let Some(bytes) = mutant.property() else {
         return false;
     };
-    if !active(mutant) {
+    let grown = u8::try_from(bytes.len()).expect("a short property");
+    let fits = |byte: u8| byte.checked_add(grown + 1).is_some_and(|n| n < 0x80);
+    if frame.len() < 2 || frame.len() < properties || !fits(frame[1]) || !active(mutant) {
         return false;
     }
-    let grown = u8::try_from(bytes.len()).expect("a short property");
     if frame.len() == properties {
         // A short form without the property length: add an empty one.
         frame.push(0);
@@ -190,34 +203,71 @@ pub fn insert_property(mutants: &[Mutant], frame: &mut Vec<u8>, properties: usiz
 use crate::codec::{EncodedSegments, Version};
 use mqttiumd_contract::packet::{OutboundFrame, SharedBytes};
 
-/// The control frame a selected mutant writes instead of the product's,
-/// for the MQTT 5 CONNACK, PUBACK and PUBREC of
-/// [`crate::codec::encode_frame_bytes`].
+/// The CONNACK the selected mutant writes instead of the product's, for
+/// [`crate::codec::encode_frame_bytes`]: Response Information, which needs
+/// no size limit lifted.
 pub fn control_frame(version: Version, frame: OutboundFrame) -> Option<Vec<u8>> {
-    use Mutant::*;
-    if version != Version::V5 {
+    if version != Version::V5 || !matches!(frame, OutboundFrame::Connack { .. }) {
         return None;
     }
-    let (mutants, properties): (&[Mutant], usize) = match frame {
-        OutboundFrame::Connack { .. } => (
-            &[ConnackResponseInformation, ConnackReasonString, ConnackUserProperty],
-            4,
-        ),
-        OutboundFrame::Puback { .. } => (&[PubackReasonString, PubackUserProperty], 5),
-        OutboundFrame::Pubrec { .. } => (&[PubrecReasonString, PubrecUserProperty], 5),
-        _ => return None,
-    };
-    if !any_of(mutants) {
+    let mutants = [Mutant::ConnackResponseInformation];
+    if !any_of(&mutants) {
         return None;
     }
     let mut bytes = crate::codec::encode(frame).ok()?;
-    if bytes.len() == 4 && properties == 5 {
+    insert_property(&mutants, &mut bytes, 4).then_some(bytes)
+}
+
+/// The control frame the sink writes after it checked its size against the
+/// peer's Maximum Packet Size: a diagnostic mutant of a CONNACK, PUBACK,
+/// PUBREC or (whole) SUBACK adds its property there, so the oversized frame
+/// reaches the peer.
+pub fn after_size_check(
+    version: Version,
+    frame: OutboundFrame,
+    bytes: crate::net::FrameBytes,
+) -> crate::net::FrameBytes {
+    if version != Version::V5 {
+        return bytes;
+    }
+    let (mutants, properties): (&[Mutant], usize) = match frame {
+        OutboundFrame::Connack { .. } => (&CONNACK_DIAGNOSTICS, 4),
+        OutboundFrame::Puback { .. } => (&PUBACK_DIAGNOSTICS, 5),
+        OutboundFrame::Pubrec { .. } => (&PUBREC_DIAGNOSTICS, 5),
+        OutboundFrame::Suback { .. } => (&SUBACK_DIAGNOSTICS, 4),
+        _ => return bytes,
+    };
+    if !any_of(mutants) {
+        return bytes;
+    }
+    let mut out = bytes.as_slice().to_vec();
+    if out.len() == 4 && properties == 5 {
         // The short form of an acknowledgement: write its reason (0)
         // so that a property list can follow.
-        bytes.push(0);
-        bytes[1] += 1;
+        out.push(0);
+        out[1] += 1;
     }
-    insert_property(mutants, &mut bytes, properties).then_some(bytes)
+    if insert_property(mutants, &mut out, properties) {
+        crate::net::FrameBytes::from(out)
+    } else {
+        bytes
+    }
+}
+
+/// The assembled MQTT 5 SUBACK of a request of several parts, after its
+/// size check.
+pub fn assembled_suback(version: Version, unsubscribe: bool, mut bytes: Vec<u8>) -> Vec<u8> {
+    if version == Version::V5 && !unsubscribe {
+        insert_property(&SUBACK_DIAGNOSTICS, &mut bytes, 4);
+    }
+    bytes
+}
+
+/// Whether the selected mutant lifts the size check of a refusal
+/// (a DISCONNECT diagnostic mutant).
+#[must_use]
+pub fn refusal_unbounded() -> bool {
+    any_of(&DISCONNECT_DIAGNOSTICS)
 }
 
 /// The Topic Alias the selected mutant puts on every outgoing MQTT 5
@@ -306,5 +356,23 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), Mutant::ALL.len());
         assert_eq!(Mutant::named("no-such-mutant"), None);
+    }
+
+    #[test]
+    fn every_property_a_mutant_inserts_is_well_formed() {
+        for mutant in Mutant::ALL {
+            let Some(bytes) = mutant.property() else {
+                continue;
+            };
+            let mut at = 1;
+            let mut strings = 0;
+            while at < bytes.len() {
+                let length = usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+                at += 2 + length;
+                strings += 1;
+            }
+            assert_eq!(at, bytes.len(), "{}", mutant.name());
+            assert_eq!(strings, if bytes[0] == 0x26 { 2 } else { 1 }, "{}", mutant.name());
+        }
     }
 }
