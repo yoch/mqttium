@@ -4642,6 +4642,23 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3-v5-options.mutant"
       },
       "mutant_does": "An identical filter keeps the existing subscription QoS and options in the store"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.5.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_message_is_added_to_an_offline_matching_session",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_message_is_added_to_an_offline_matching_session"
+      },
+      "assertion": "offline-session-gets-message",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.5.0-1.mutant"
+      },
+      "mutant_does": "A session without a connection gets no copy"
     }
   ]
 }

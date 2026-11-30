@@ -4068,6 +4068,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_message_is_added_to_an_offline_matching_session",
+            "assertion": "offline-session-gets-message"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           },
@@ -4076,7 +4081,9 @@
             "test": "an_admission_freezes_a_recipe_from_the_recovered_routes_and_limits"
           }
         ],
-        "note": "A QoS 1 publication is stored for the matching offline session before its PUBACK and delivered at reconnection."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_an_offline_matching_session`): a session (expiry 300 s) subscribed at QoS 1 and left by DISCONNECT 0x00; a QoS 1 publication taken meanwhile (PUBACK) is delivered after the Clean Start 0 reconnection, within 40 marker rounds (`offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (route selection skips a session without a connection, at both selection sites). The connected case is every live-delivery witness. Previous note: A QoS 1 publication is stored for the matching offline session before its PUBACK and delivered at reconnection."
       },
       {
         "id": "MQTT-4.5.0-2",
