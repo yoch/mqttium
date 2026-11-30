@@ -2894,11 +2894,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+            "assertion": "qos1-first-send"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           }
         ],
-        "note": "Core level: the first emission of a QoS 1 delivery has DUP 0."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `qos1-first-send` (A's first send is 0x32); diff mutant `MQTT-4.3.2-2.mutant`: DUP set on the first send of a QoS 1 PUBLISH. Previous note: Core level: the first emission of a QoS 1 delivery has DUP 0."
       },
       {
         "id": "MQTT-4.3.2-3",
@@ -2958,11 +2965,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "Core level: the identifier of a QoS 2 delivery stays reserved until PUBCOMP is committed."
+        "evidence_kind": "partial",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Not certified: the mutant giving a new message an identifier in use (`MUTANT_IGNORE_OCCUPIED_PI`) is stopped by the owner's identifier index, the connection closes before any such PUBLISH is written, so the wire sees a close, not a reused identifier. The witness asserts three distinct identifiers (`distinct-identifiers`) without a claim; the in-flight identifier property is a reachable-state property (Kani, TLA+ `pi-reuse`). Previous note: Core level: the identifier of a QoS 2 delivery stays reserved until PUBCOMP is committed."
       },
       {
         "id": "MQTT-4.3.3-2",
@@ -2982,11 +2994,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+            "assertion": "unacknowledged-publish-resent"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "Core level: the PUBLISH holds its window slot until the PUBREC is committed."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `unacknowledged-publish-resent` (C, whose PUBREC was withheld, is sent again as DUP after the restart); diff mutant `MQTT-4.3.3-3.mutant`: such a PUBLISH discarded as if acknowledged. Previous note: Core level: the PUBLISH holds its window slot until the PUBREC is committed."
       },
       {
         "id": "MQTT-4.3.3-4",
@@ -3025,11 +3044,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+            "assertion": "pubrel-phase-not-republished"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available"
           }
         ],
-        "note": "Core level: a recovered exchange awaiting PUBCOMP replays PUBREL, not PUBLISH."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `pubrel-phase-not-republished` (B, released before the restart, comes back as PUBREL, never as PUBLISH); diff mutant `MQTT-4.3.3-6.mutant`: a restored PUBREL phase sends its PUBLISH again. Previous note: Core level: a recovered exchange awaiting PUBCOMP replays PUBREL, not PUBLISH."
       },
       {
         "id": "MQTT-4.3.3-7",
@@ -3159,6 +3185,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+            "assertion": "resent-with-original-identifiers"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -3171,7 +3202,8 @@
             "test": "takeover_keeps_claim_and_number_but_replaces_the_connection_and_emission_target"
           }
         ],
-        "note": "Core level: unacknowledged PUBLISH and PUBREL are replayed with their identifiers after a reconnection, and never on a live connection."
+        "evidence_kind": "partial",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 5): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `resent-with-original-identifiers`; diff mutant `MQTT-4.4.0-1.mutant`: a PUBLISH sent again takes a new identifier. Partial: \"MUST NOT resend at any other time\" is asserted (no resend within the connection before the restart) but no mutant resends in session. Previous note: Core level: unacknowledged PUBLISH and PUBREL are replayed with their identifiers after a reconnection, and never on a live connection."
       },
       {
         "id": "MQTT-4.4.0-2",
@@ -3885,6 +3917,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+            "assertion": "pubrel-same-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           },
@@ -3897,7 +3934,8 @@
             "test": "rule_inbound_qos2_release_pending_committed_complete"
           }
         ],
-        "note": "The 3.1.1 acknowledgements are two bytes of identifier; the core gives them the identifier of the exchange."
+        "evidence_kind": "partial",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `pubrel-same-identifier` (the server's PUBREL carries B's identifier); diff mutant `MQTT-2.3.1-6.mutant`. Partial: the identifiers of the server's PUBACK and PUBREC to the publisher are asserted by the witness's client but no mutant changes them. Previous note: The 3.1.1 acknowledgements are two bytes of identifier; the core gives them the identifier of the exchange."
       },
       {
         "id": "MQTT-2.3.1-7",
@@ -3994,11 +4032,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+            "assertion": "offline-messages-stored"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           }
         ],
-        "note": "Twelve QoS 1 messages are stored for an offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `offline-messages-stored` (the QoS 1 and both QoS 2 messages published while the session had no connection are delivered on resume); diff mutant `MQTT-3.1.2-5.mutant`: no QoS 1/2 target for a session without a connection. Previous note: Twelve QoS 1 messages are stored for an offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.2-6",
@@ -5350,6 +5395,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+            "assertion": "qos2-first-send"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           },
@@ -5358,7 +5408,8 @@
             "test": "recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available"
           }
         ],
-        "note": "Core level: PUBREL follows the committed PUBREC with the same identifier, the exchange stays open until PUBCOMP and PUBLISH is not sent again after PUBREL. The first emission's DUP 0 is asserted for QoS 1 only."
+        "evidence_kind": "partial",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `qos2-first-send` (B and C first sent 0x34, QoS 2 DUP 0); diff mutant `MQTT-4.3.3-1-dup.mutant`. The same witness asserts the other steps of the QoS 2 sender (distinct identifiers, PUBREL with the original identifier, no PUBLISH after PUBREL, PUBREL unacknowledged until PUBCOMP: resent after the restart); those are certified for MQTT 5.0 (4.3.3-3, 4.3.3-6) and 3.1.1 2.3.1-6, not by a 3.1.1 claim of this row. Previous note: Core level: PUBREL follows the committed PUBREC with the same identifier, the exchange stays open until PUBCOMP and PUBLISH is not sent again after PUBREL. The first emission's DUP 0 is asserted for QoS 1 only."
       },
       {
         "id": "MQTT-4.3.3-2",
@@ -5392,6 +5443,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+            "assertion": "resent-with-original-identifiers"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -5404,7 +5460,9 @@
             "test": "mqtt311_resumes_after_a_42_publication_pipeline_fills_the_prefix"
           }
         ],
-        "note": "The core replays outstanding PUBLISH and PUBREL after reconnect. The MQTT 3.1.1 wire test resumes the persistent session and completes all eight retransmitted PUBREL with their original packet identifiers."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `resent-with-original-identifiers`; diff mutant `MQTT-4.4.0-1.mutant`: a PUBLISH sent again takes a new identifier. Previous note: The core replays outstanding PUBLISH and PUBREL after reconnect. The MQTT 3.1.1 wire test resumes the persistent session and completes all eight retransmitted PUBREL with their original packet identifiers."
       },
       {
         "id": "MQTT-4.5.0-1",
