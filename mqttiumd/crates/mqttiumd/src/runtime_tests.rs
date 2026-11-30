@@ -5271,6 +5271,173 @@ fn a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped() {
     assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
 }
 
+/// Lot 14, slice 1: once the writer's lane accepted Stop, a shard left
+/// running past its deadline can submit nothing more to the writer, even
+/// while the writer still runs. A persistent client opened a session
+/// first; the second shard is held past the deadline, the writer is held
+/// on the next request it reads (`hold-ordinary`) once Stop was accepted,
+/// and the held shard is released then and tries to submit. After the
+/// release, the same database opens again: the accepted Open is in the
+/// store and a second run on it boots and stops clean.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop() {
+    use crate::delivery_shard::ShardTest;
+    let directory = Directory::new();
+    let controls = directory.0.join("controls");
+    std::fs::create_dir(&controls).unwrap();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path.clone(),
+        events.clone(),
+        Hooks {
+            directory: Some(controls.clone()),
+            pause: vec![],
+        },
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        2,
+    )
+    .unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (probe, probed) = std::sync::mpsc::sync_channel::<bool>(1);
+    super::start::BEFORE_SHARD_STOP.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(
+            move |pool: &mut crate::delivery_shard::ShardPool| {
+                pool.send_for_test(1, ShardTest::Pause(held));
+                pool.send_for_test(1, ShardTest::Probe(probe));
+            },
+        ));
+    });
+    let (result, client) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let address = ready_address(&event_path);
+            let mut client = TcpStream::connect(address).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client.write_all(&connect_v311(b"l14-kept", false)).unwrap();
+            let mut connack = [0; 4];
+            client.read_exact(&mut connack).unwrap();
+            assert_eq!(connack, [0x20, 2, 0, 0], "the session opened");
+            cancel.store(true, Ordering::Relaxed);
+            client
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            2,
+        );
+        (result, watcher.join().unwrap())
+    });
+    super::start::BEFORE_SHARD_STOP.with(|seam| seam.borrow_mut().take());
+    assert!(
+        matches!(&result, Err(failure) if failure.code == "shard_shutdown_deadline"),
+        "the second shard was held past its deadline: {result:?}"
+    );
+    std::fs::write(controls.join("hold-ordinary"), b"").unwrap();
+    let (run, submitted) = thread::scope(|scope| {
+        let (controls, event_path) = (&controls, &event_path);
+        let releaser = scope.spawn(move || {
+            let journal_has = |step: &str| {
+                std::fs::read_to_string(&event_path)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .any(|e| e["kind"] == "shutdown_step" && e["details"]["step"] == step)
+            };
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !(controls.join("held-ordinary").exists() && journal_has("writer_stop_accepted"))
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                controls.join("held-ordinary").exists(),
+                "the writer was not held after Stop was accepted"
+            );
+            drop(release);
+            let submitted = probed.recv_timeout(Duration::from_secs(2));
+            std::fs::remove_file(controls.join("hold-ordinary")).unwrap();
+            submitted
+        });
+        let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+        (run, releaser.join().unwrap())
+    });
+    drop(client);
+    assert_eq!(
+        submitted,
+        Ok(false),
+        "a shard submitted to the writer after its lane accepted Stop"
+    );
+    assert!(matches!(&run, Err(failure) if failure.code == "shard_shutdown_deadline"));
+
+    // Recovery: the accepted Open is in the store, and a run on the same
+    // file boots from it and stops clean.
+    let durable = mqttiumd_store_sqlite::SqliteStore::inspect(&path).unwrap();
+    assert_eq!(durable.sessions.len(), 1, "the accepted Open is durable");
+    let event_path = directory.0.join("events-reopened.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path.clone(),
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        true,
+        crate::writer::StorageMode::Durable,
+        2,
+    )
+    .unwrap();
+    let result = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let _ = ready_address(&event_path);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            2,
+        );
+        watcher.join().unwrap();
+        result
+    });
+    let reopened = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    assert!(reopened.is_ok(), "the reopened run: {reopened:?}");
+    let journal: Vec<serde_json::Value> = std::fs::read_to_string(&event_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(journal.iter().any(|e| e["kind"] == "stopped"));
+    assert_eq!(
+        mqttiumd_store_sqlite::SqliteStore::inspect(&path)
+            .unwrap()
+            .sessions
+            .len(),
+        1,
+        "the session survives the reopened run"
+    );
+}
+
 /// The `shutdown_step` records of a journal, in their order.
 fn shutdown_steps(journal: &[serde_json::Value]) -> Vec<String> {
     journal

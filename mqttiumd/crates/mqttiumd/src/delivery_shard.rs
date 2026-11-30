@@ -267,6 +267,10 @@ pub(crate) enum ShardTest {
     HoldInlineBehindNeedCapacity,
     /// Send the packet identifiers of the claims in `pending_inline`.
     PendingInline(mpsc::SyncSender<Vec<u16>>),
+    /// Offer a request (`Request::Stop`, which commits nothing) to the
+    /// writer on this shard's request lane, and send whether the lane took
+    /// it.
+    Probe(mpsc::SyncSender<bool>),
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
 }
@@ -289,6 +293,7 @@ impl ShardTest {
             Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::HoldInlineBehindNeedCapacity => unreachable!("handled by worker"),
             Self::PendingInline(_) => unreachable!("handled by worker"),
+            Self::Probe(_) => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
     }
@@ -1882,6 +1887,10 @@ impl DeliveryShardWorker {
                                         .map(|item| item.claim.packet_id.get())
                                         .collect(),
                                 );
+                            }
+                            ShardTest::Probe(reply) => {
+                                let _ = reply
+                                    .send(self.store.sender.try_send(Request::Stop).is_ok());
                             }
                             other => other.run(),
                         },
