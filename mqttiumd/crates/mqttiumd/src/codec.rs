@@ -1521,6 +1521,19 @@ pub fn decode_for_with_cache(
                 other => other,
             })
         }
+        #[cfg(feature = "mutants")]
+        14 if version == Version::V5
+            && body.first().is_none_or(|reason| *reason == 0)
+            && crate::mutant::active(crate::mutant::Mutant::DisconnectKeepsWill) =>
+        {
+            disconnect(body).map(|packet| match packet {
+                Packet::Disconnect { expiry, .. } => Packet::Disconnect {
+                    expiry,
+                    publish_will: true,
+                },
+                other => other,
+            })
+        }
         14 => disconnect(body),
         15 if version == Version::V5 => {
             let mut input = Cursor::new(body);
@@ -2353,6 +2366,13 @@ fn encode_publication_segments(
     }
     if let Some((packet_id, _)) = packet {
         header.extend_from_slice(&packet_id.get().to_be_bytes());
+        #[cfg(feature = "mutants")]
+        if version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::LegacyIdentifierBeforeTopic)
+        {
+            let start = header.len() - (4 + topic_name.len());
+            header[start..].rotate_right(2);
+        }
     }
     if qos0_identifier {
         header.extend_from_slice(&[0, 1]);

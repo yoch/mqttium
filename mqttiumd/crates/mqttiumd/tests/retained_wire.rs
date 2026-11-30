@@ -448,15 +448,18 @@ fn a_legacy_retained_replay_sets_retain_1() {
     );
 }
 
-#[test]
-fn a_legacy_identical_subscribe_replaces_and_replays() {
+/// A retained message on `r/s`, a subscription of `r/s` at QoS 1 (its
+/// replay read), then the same filter again at QoS 0 with Retain Handling
+/// 0 and a live publication sent once its SUBACK is read: the PUBLISHes
+/// read up to the fence on `r/f9`, as (first byte, payload).
+fn identical_subscribe_replays(level: u8) -> Vec<(u8, Vec<u8>)> {
     let broker = Broker::start();
-    let mut publisher = connected(&broker, V311, b"rs-publisher");
-    publish(&mut publisher, V311, 1, b"r/s", 1, true, b"kept");
-    let mut subscriber = connected(&broker, V311, b"rs-subscriber");
-    subscribe(&mut subscriber, V311, 1, b"r/f9", 1, 1);
-    subscribe(&mut subscriber, V311, 2, b"r/s", 1, 1);
-    let read = forwarded(&mut subscriber, V311);
+    let mut publisher = connected(&broker, level, b"rs-publisher");
+    publish(&mut publisher, level, 1, b"r/s", 1, true, b"kept");
+    let mut subscriber = connected(&broker, level, b"rs-subscriber");
+    subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+    subscribe(&mut subscriber, level, 2, b"r/s", 1, 1);
+    let read = forwarded(&mut subscriber, level);
     assert!(
         read.payload == b"kept" && read.first == 0x33,
         "conformance-guard: first-replay ({read:02x?})"
@@ -464,24 +467,33 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
     // The same filter again, at QoS 0: replaced, and the replay re-sent.
     // The live publication is sent once the SUBACK is read, so that it is
     // routed after the replacement.
-    subscriber.send(&subscribe_request(V311, 3, b"r/s", 0));
+    subscriber.send(&subscribe_request(level, 3, b"r/s", 0));
     let mut seen = Vec::new();
     let mut publish_after_suback = Some(&mut publisher);
     loop {
         match subscriber.read() {
             Read1::Packet(0x90, body) => {
-                assert_eq!(body, [0, 3, 0], "conformance-guard: resubscribed-qos0");
+                let expected: &[u8] = if level == V5 {
+                    &[0, 3, 0, 0]
+                } else {
+                    &[0, 3, 0]
+                };
+                assert_eq!(body, expected, "conformance-guard: resubscribed-qos0");
                 seen.push((0x90, b"SUBACK".to_vec()));
                 let publisher = publish_after_suback.take().expect("one SUBACK");
-                publish(publisher, V311, 2, b"r/s", 1, false, b"live");
-                publish(publisher, V311, 3, b"r/f9", 1, false, b"fence");
+                publish(publisher, level, 2, b"r/s", 1, false, b"live");
+                publish(publisher, level, 3, b"r/f9", 1, false, b"fence");
             }
             Read1::Packet(first, body) if first >> 4 == 3 => {
                 let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
                 let topic = body[2..2 + length].to_vec();
-                let at = 2 + length + if first & 6 != 0 { 2 } else { 0 };
+                let mut at = 2 + length + if first & 6 != 0 { 2 } else { 0 };
                 if first & 6 != 0 {
                     subscriber.send(&packet(0x40, &body[2 + length..at]));
+                }
+                if level == V5 {
+                    let (properties, used) = read_varint(&body[at..]);
+                    at += used + properties;
                 }
                 if topic == b"r/f9" {
                     break;
@@ -501,10 +513,24 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
         seen.iter().any(|(first, _)| *first == 0x90),
         "conformance-guard: resubscribe-acknowledged"
     );
+    publishes
+}
+
+#[test]
+fn a_legacy_identical_subscribe_replaces_and_replays() {
     assert_eq!(
-        publishes,
+        identical_subscribe_replays(V311),
         [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
         "conformance-assert: resubscribe-replaces"
+    );
+}
+
+#[test]
+fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() {
+    assert_eq!(
+        identical_subscribe_replays(V5),
+        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
+        "conformance-assert: rh0-resubscribe-resends"
     );
 }
 

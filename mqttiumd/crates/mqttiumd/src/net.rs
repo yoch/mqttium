@@ -3216,6 +3216,13 @@ impl Parser {
         while state.offset < state.body.len() {
             let count = source.pull(&mut state.body[state.offset..], true)?;
             if count == 0 {
+                #[cfg(feature = "mutants")]
+                if state.offset > 0
+                    && state.offset + 1 < state.body.len()
+                    && crate::mutant::lose_split_byte()
+                {
+                    state.offset += 1;
+                }
                 state.since.get_or_insert_with(Instant::now);
                 return Ok(None);
             }

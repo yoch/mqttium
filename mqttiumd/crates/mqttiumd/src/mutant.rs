@@ -404,6 +404,12 @@ mutants! {
         "The Message Expiry Interval of a received MQTT 5 PUBLISH is not read (MQTT-3.3.2-5).";
     DisconnectBeforeConnack => "disconnect-before-connack",
         "A packet pipelined behind an MQTT 5 CONNECT is read before the CONNACK, and its refusal is a DISCONNECT written first (MQTT-3.14.0-1).";
+    LegacyIdentifierBeforeTopic => "legacy-identifier-before-topic",
+        "An outgoing MQTT 3.1.1 QoS 1 or 2 PUBLISH writes its Packet Identifier before the Topic Name (MQTT 3.1.1 MQTT-3.3.2-1).";
+    SplitReadByteLost => "split-read-byte-lost",
+        "Once, the byte that follows a packet body split across two socket reads is skipped: the stream is no longer lossless (MQTT 3.1.1 MQTT-7.1.1-1).";
+    DisconnectKeepsWill => "disconnect-keeps-will",
+        "An MQTT 5 DISCONNECT 0x00 is served as a disconnection with the Will published (MQTT-3.14.4-3).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -1214,4 +1220,13 @@ pub fn split_filter_ack(bytes: &[u8], codes: usize) -> Vec<u8> {
         out.extend_from_slice(part);
     }
     out
+}
+
+/// Whether the selected mutant skips the next byte of a packet body split
+/// across socket reads: true once.
+pub fn lose_split_byte() -> bool {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    selected() == Some(Mutant::SplitReadByteLost)
+        && !DONE.swap(true, Ordering::Relaxed)
+        && active(Mutant::SplitReadByteLost)
 }

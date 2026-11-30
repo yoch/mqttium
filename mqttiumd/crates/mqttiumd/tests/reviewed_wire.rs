@@ -821,6 +821,80 @@ fn a_legacy_unsubscribe_of_several_filters_gets_one_unsuback() {
     );
 }
 
+#[test]
+fn a_legacy_publish_has_its_topic_name_first() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"topic-first-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"tn/first", 1, 1);
+    let mut publisher = connected(&broker, V311, b"topic-first-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"tn/first", &mut body);
+    body.extend_from_slice(&5u16.to_be_bytes());
+    body.extend_from_slice(b"payload");
+    publisher.send(&packet(0x32, &body));
+    let read = subscriber.read();
+    let Read1::Packet(first, body) = &read else {
+        panic!("conformance-guard: forwarded-publish ({read:02x?})");
+    };
+    assert!(
+        *first >> 4 == 3 && (first >> 1) & 3 == 1,
+        "conformance-guard: qos1-forward ({first:02x})"
+    );
+    assert!(
+        body.len() == 2 + 8 + 2 + 7
+            && body[..2] == [0, 8]
+            && &body[2..10] == b"tn/first"
+            && body[10..12] != [0, 0]
+            && &body[12..] == b"payload",
+        "conformance-assert: legacy-topic-first ({body:02x?})"
+    );
+}
+
+#[test]
+fn reserved_subscription_option_bits_make_the_subscribe_malformed() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"reserved-options");
+    client.send(&subscribe_request(V5, 1, b"r/t", 0x41));
+    let read = client.read();
+    assert!(
+        read == Read1::Closed
+            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
+        "conformance-assert: reserved-option-bits-malformed ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_publish_split_across_writes_arrives_whole() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"split-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"sp/t", 0, 0);
+    let mut publisher = connected(&broker, V311, b"split-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"sp/t", &mut body);
+    body.extend_from_slice(b"an ordered lossless stream");
+    let bytes = packet(0x30, &body);
+    // The packet in three writes, its body cut twice, 100 ms apart.
+    for part in [&bytes[..9], &bytes[9..20], &bytes[20..]] {
+        publisher.send(part);
+        publisher.stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A PINGREQ follows on the stream: a parser that lost a byte completes
+    // the PUBLISH with it instead of waiting.
+    publisher.send(&[0xc0, 0]);
+    let read = subscriber.read();
+    assert_eq!(
+        read,
+        Read1::Packet(0x30, body),
+        "conformance-assert: legacy-stream-lossless"
+    );
+    assert_eq!(
+        publisher.read(),
+        Read1::Packet(0xd0, vec![]),
+        "conformance-guard: pingresp"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

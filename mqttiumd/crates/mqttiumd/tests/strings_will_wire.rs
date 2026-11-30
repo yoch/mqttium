@@ -578,6 +578,31 @@ fn a_legacy_disconnect_discards_the_will() {
     );
 }
 
+#[test]
+fn a_disconnect_0x00_discards_the_will() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"will-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(V5, b"will-normal", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    will.send(&[0xe0, 1, 0]);
+    assert_eq!(
+        will.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
+    assert!(
+        payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
+        "conformance-assert: will-discarded-on-normal-disconnect ({payloads:?})"
+    );
+}
+
 // -- Slice 5: Will Retain 0, no Will ------------------------------------
 
 /// A Will with Will Retain 0 is published after a lost connection (guard);
