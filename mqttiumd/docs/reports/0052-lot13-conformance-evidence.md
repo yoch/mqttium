@@ -2,7 +2,7 @@
 
 **Report of 30 November 2026.** Lot 13 turned the server conformance
 register from a map of citations into rows that a test would fail without.
-The lot's work is on the branch `lot13/remainder` (head given in section 9);
+The lot's work is on the branch `lot13/bar` (earlier `lot13/remainder`; heads given in section 9);
 nothing of it is on `main`, and the branch is not pushed. The lot is not
 "done" in the sense of its mission: section 8 lists what is owed. The
 mission is [L13](../missions/L13-conformance-evidence.md), the register and
@@ -156,252 +156,128 @@ ends as completed, mutant keeping it owed), and `3.1.2-10` in both versions
 on its "once published" half (a store mutant that keeps the published Will
 gets it published again). No defect was found.
 
-## 3a. The full review under the written bar
+## 3a. Review under the written bar
 
-Earlier reviews read samples of the claims (a risk-biased audit of 43, two
-random batches of 40) and an internal pass judged 153 claims sound. That
-internal pass was too lenient: a blind calibration of 25 of its "sound"
-claims, read cold by the independent reviewer, found 16 weaker. The
-independent reviewer then judged **every claim** at `ff3547fe` against its
-clause text: 299 claims (the four added since were not in the pass). Its
-later chunks had applied an unbounded standard (any conceivable violating
-broker); they were re-tagged under the written bar below, which the owner
-is adopting.
+A killed mutant shows that a witness fails without one behaviour, not that
+it tests what the clause requires. Review against the clause text is
+therefore a condition of the grade, under this bar, the definition of
+certified in [`conformance/README.md`](../../conformance/README.md) and
+the text proposed for the owner's decision record:
 
-**The bar for "certified".** (1) the witness sets up the precondition that
-makes the clause bite; (2) its assertion observes the effect the clause
-obliges, not a proxy (precision: a second packet from the test that can
-itself cause the observed closure does not establish that the first packet
-caused it — use passive EOF/reset); (3) the mutant deviates at the decision
-the clause is about and is killed on that assertion; (4) a parametric or
-quantified clause ("any other value", "every", "minimum of", both
-directions) is exercised at two or more distinct values of the parameter
-the clause names, including a boundary, and on each path the clause names.
-NOT required: excluding a broker whose violation depends on a condition the
-clause does not mention. It is the definition of certified in
-[`conformance/README.md`](../../conformance/README.md) and the text proposed
-for the owner's decision record.
+> **The bar for "certified".** (1) the witness sets up the precondition
+> that makes the clause bite; (2) its assertion observes the effect the
+> clause obliges, not a proxy (precision: a second packet from the test
+> that can itself cause the observed closure does not establish that the
+> first packet caused it — use passive EOF/reset); (3) the mutant deviates
+> at the decision the clause is about and is killed on that assertion; (4)
+> a parametric or quantified clause ("any other value", "every", "minimum
+> of", both directions) is exercised at two or more distinct values of the
+> parameter the clause names, including a boundary, and on each path the
+> clause names. NOT required: excluding a broker whose violation depends
+> on a condition the clause does not mention.
 
-**Outcome of the full pass.**
+### Review history
 
-| Verdict under the bar | Claims |
-| - | -: |
-| certified (meets (1) to (4)) | 138 |
-| needs a completion, B (fails only (4)) | 85 |
-| needs a correction, A (fails (1), (2) or (3)) | 76 |
-| judged | 299 |
+| Round | Revision | Outcome |
+| - | - | - |
+| Internal review | before `ff3547fe` | 153 claims judged sound; too lenient: a blind calibration of 25 of its "sound" claims by the independent reviewer found 16 weaker |
+| Independent full pass | `ff3547fe` | 299 claims judged (the 4 added later were not); its later chunks applied an unbounded standard and were re-tagged under the written bar: **138 certified, 85 need a completion (B), 76 a correction (A)** |
+| Fix and certify, wave 1 | `4f7f3f8e` | 8 of 28 fixed claims certified |
+| Fix and certify, wave 2 | `616f0aef` | 11 of 32 certified |
+| Fix and certify, wave 3 | `46aed480` | 3 of 24 certified |
+| Fix and certify, wave 4 | `42d11f00` | 19 of 21 certified (the last rework of these claims in this lot) |
 
-Every claim records its outcome (`README.md`, *Certified*): the 138 carry a
-sound review, the reviewer's `excludes` and `reviewed` (`independent
-review, full pass`, `ff3547fe`); the 161 others carry `needs` (`A` or `B`),
-the reviewer's `finding` ("violating broker => fix") and its severity, so
-the registry is the work list. Claims an earlier reviewer had judged sound
-and this pass tagged A or B lost their certification; the four claims
-outside the pass keep their earlier reading in a note and count as
-unreviewed. `check.py` counts the claims as certified, needs-A, needs-B,
-fixed awaiting review and unreviewed, and refuses a `needs` or `fixed`
-beside a sound review.
+Each claim records its outcome: a certified claim carries a sound review,
+the reviewer's `excludes` and `reviewed` (who, at which commit); any other
+carries `needs` (`A`, `B`, or `review` for the four outside the pass) and
+the reviewer's `finding`; a claim its author fixed carries `fixed` (commit,
+`excludes`) until the reviewer reads it. `check.py` counts them and refuses
+a `needs` or `fixed` beside a sound review. A fixed claim was never
+certified by its author.
 
-**What this wave fixed** (branch `lot13/bar`). Twenty-eight claims of
-group A (24 of serious severity, 4 unrated), each left killed-unreviewed
-with `fixed: {at, excludes}` for the reviewer:
+**No tightened witness failed on the unmutated broker in any wave.** The
+gate, not the broker, found the defects of the witnesses: kept-open
+mutants surviving a wait that the broker's 3 s CONNECT watchdog ended,
+mutants stopping at a guard behind their own effects, a published-Will
+witness racing its mutant's flood.
 
-- *The close after a refusal, observed passively* (`f9e74a53`,
-  `12416e72`). The CONNECT refusals of `connect_wire.rs` sent a second
-  CONNECT to decide whether the connection was closed, a packet that could
-  itself cause the close. They now send nothing and require end of stream
-  or a reset within 1.5 s. A first cut waited 3 s and the gate showed five
-  kept-open mutants surviving: the broker closes every unconnected peer 3 s
-  after it connected (its CONNECT deadline), whatever the refusal did, so
-  the wait must end before that deadline. The claims: 5.0 `3.1.2-2`, `3.2.2-12` (both claims), `3.1.4-1`, `3.1.3-8`,
-  `3.2.2-7`, `4.12.0-1`; 3.1.1 `3.1.2-2`, `3.1.3-8`, `3.1.3-9`, `3.2.2-5`.
-  The exact return code and the close are one assertion where the clause
-  binds both. The refusal of an unsupported level accepts only nothing,
-  CONNACK 0x84, or the 3.1.1 return code 0x01 that a broker serving both
-  versions owes a level-6 client under MQTT 3.1.1 `3.1.2-2` (the broker
-  sends the latter; the two clauses overlap on a level that is neither);
-  the refusal of an authentication method accepts only nothing, 0x8C or
-  0x87.
-- *Every forbidden flag value, then the close* (`f9e74a53`): 5.0 `3.6.1-1`
-  (PUBREL), `3.8.1-1` (SUBSCRIBE), `3.10.1-1` (UNSUBSCRIBE) play the 15
-  values other than 0010, `3.15.1-1` (AUTH) the 15 nonzero values; each
-  requires the error DISCONNECT (0x81 for AUTH) and then the passive close.
-  DISCONNECT with reserved flags, 5.0 and 3.1.1 `3.14.1-1`: the 15 nonzero
-  values, DISCONNECT 0x81 then the close at level 5, a close without a
-  packet at level 4, and the Will published each time.
-- *Acknowledgement after ownership* (`2d4a84ee`), the bar's facility (a):
-  5.0 `4.3.2-4` (PUBACK), `4.3.3-8` (PUBREC), 3.1.1 `4.3.3-2` (PUBREC).
-  The witness `admission_barrier_wire.rs` holds the admission at the
-  existing `test-hooks` barrier `admission.prepared` (rows written, COMMIT
-  not called), requires silence while it is held, then the acknowledgement
-  of the PUBLISH identifier and the delivery once released. Two new core
-  diff mutants send the acknowledgement when the admission is planned
-  (`ack-before-ownership-qos1`, `-qos2`). The gate now builds a native
-  witness with the product features it declares (`witness.features`,
-  `test-hooks` only).
+### The registry now
 
-- *What the clause allows, and nothing else* (`c7d5f5f2`): 5.0 `3.1.2-1`
-  (a wrong Protocol Name: nothing or CONNACK 0x84, then the close within
-  1.5 s), 5.0 `3.1.0-2` (a second CONNECT: only DISCONNECT 0x82 may
-  precede the close), 3.1.1 `3.1.2-3` (a malformed level-4 CONNECT closes
-  within 1.5 s with no packet; silence until the CONNECT deadline no
-  longer passes).
-- *Every delivery up to a marker, the old value shown stored first*: 5.0
-  `3.3.1-11` (Retain Handling 2), 3.1.1 `3.3.1-10` (cleared by an empty
-  retained PUBLISH), 3.1.1 `3.3.1-7` (QoS 0 retained discards the old
-  value) at `391ab07a`; 5.0 `3.1.2-14`, 3.1.1 `3.1.2-16` (a Will with Will
-  Retain 0 is not retained) at `3c3e32a0`. A later subscriber reads every
-  PUBLISH until a marker sent after the live one, so a forbidden replay
-  after the live delivery is seen.
+Claims by review status:
 
-No tightened witness failed on the unmodified broker: **no product
-defect**. Facility (d), a failure acknowledgement a client can provoke,
-exists in the product (a new retained topic beyond the retained inventory
-of 4,096 is refused with PUBACK 0x97, `delivery_shards.rs`) but no witness
-uses it yet; (b), a logical clock for expiry claims, and (c), live traffic
-during a subscription replacement, are not built.
-
-**Wave 2: the reviewer's reading of the 28, and the rework.** The
-independent reviewer read the 28 fixed claims under the bar at
-`4f7f3f8e`: 8 certified (`reviewed`: independent review, wave 1), 20
-refused. Most of the 20 had one structural defect: the broker closes any
-peer that has not completed CONNECT 3 s after it connected, and a witness
-that waited 1.5 s *after reading the refusal* could not tell a
-refusal-driven close from that watchdog (a broker answering late and never
-closing passed). Rework (`90def523`):
-
-- *One absolute budget.* `connect_wire.rs` reads the refusal and the close
-  against one deadline, 1.5 s after the moment before the TCP connect; its
-  read helper retries an interrupted read and never maps a timed-out one to
-  a close (the helper has a test of its own). Every refusal, malformed
-  CONNECT and refused-input witness of the file uses it: 16 of the 20
-  through the shared helper. No refusal path of the broker relied on the
-  watchdog: every tightened witness passes on the unmodified broker.
-- *The reason the clause names.* A wrong-flags PUBREL, SUBSCRIBE or
-  UNSUBSCRIBE may be answered only by DISCONNECT 0x81 (no longer any
-  reason of 0x80 or more, such as Not Authorized); an AUTH with wrong flags
-  must get 0x81 while a well-formed unsolicited AUTH gets 0x82, so the
-  malformed header decides, not the authentication state.
-- *More values.* 3.1.1 levels 3 and 6; return codes 0x01 and 0x02 for
-  3.1.1 `3.2.2-5`; MQTT 5 refusals 0x83, 0x85, 0x8C and 0x9B for
-  `3.2.2-7` (no CONNACK 0x80 is provokable here).
-- *5.0 `3.1.2-2`, a level-6 CONNECT.* It falls under MQTT 5 `3.1.2-2`
-  (MAY CONNACK 0x84, MUST close) and MQTT 3.1.1 `3.1.2-2` (MUST answer
-  return code 0x01 and disconnect a level the server does not support). A
-  broker serving both is bound by both; the 3.1.1 answer satisfies both
-  texts, 0x84 only the MQTT 5 one. The broker sends `20 02 00 01`; the
-  witness accepts that, 0x84 or nothing, and asserts the close within the
-  budget. The reading is recorded in the claim (`reading`) for the
-  reviewer, who held the opposite view.
-- *Ownership against the commit* (5.0 `4.3.2-4`, `4.3.3-8`, 3.1.1
-  `4.3.3-2`). The admission is held at `admission.prepared` and again at
-  `admission.committed` (COMMIT returned, the store's answer not yet given
-  to the broker), the same operation at both: nothing may be acknowledged
-  before then. The 3.1.1 witness adds a duplicate PUBLISH before PUBREL (a
-  PUBREC again, no second delivery), PUBREL answered by PUBCOMP, and the
-  identifier reused for a new owned message.
-
-The intermittent 3.1.2-10 witnesses: under their mutant the broker
-publishes the kept Will again and again; the flooded subscriber sometimes
-waited more than 5 s on a marker behind those copies and stopped at a read
-guard. The first Will read after the publication decides, so the reading
-now stops there (`77660143`).
-
-New group-A fixes of wave 2, awaiting review: 5.0 `3.8.4-5`, 3.1.1
-`3.8.4-4`, `3.8.4-5` (every filter of the SUBSCRIBE then delivers a QoS 2
-publication at its grant); 3.1.1 and 5.0 `3.14.4-3` (the Will client keeps
-its session and is lost again after resuming without a Will); 5.0
-`3.1.2-7` (two clients' Wills, one per loss); 3.1.1 `3.1.2-12` (watched on
-every topic) at `c5c98a6d`; 5.0 `3.1.2-8` (no Will while connected), 5.0
-`3.1.2-10` both claims (surviving session resumed and lost), 3.1.1
-`3.1.2-1` (MQIsdp, mqtt, MQTTx) at `7c43fd2d`. Facility (d) is built
-(`refused_by_full_retained_inventory`: the retained inventory filled, then
-a new retained topic refused with Quota exceeded; half a second on the
-volatile store) and used by 5.0 `3.4.2-1` (a refusing PUBACK checked as
-well). Facilities (b) and (c) are not built.
-
-**Wave 3: the reviewer's second reading, and the deadline carried through
-every read.** At `616f0aef` the reviewer certified 11 of the 32 fixed
-claims (`reviewed`: independent review, wave 2) and refused 21 (19 A,
-2 B). The refusals were again mostly one helper defect: after the refusal
-was read, the helper restored a 5 s timeout, so one further byte before
-1.5 s and the CONNECT watchdog's close at 3 s counted as a timely close,
-and a partial frame was taken for a close. Rework (`fbcb0ad6`):
-
-- *One `Deadline`, every read.* `connect_wire.rs` creates it before the
-  TCP connect and passes it to every byte read of a refused exchange; no
-  read sets a timeout of its own. A frame begun and not completed is
-  `Truncated`, never a close; after the complete refusal, the next read
-  must be raw end of stream or a reset under the same deadline. A
-  scripted-peer test of the helper covers clean EOF, refusal then EOF,
-  refusal then a byte and a late EOF, refusal then a late EOF, a partial
-  frame then EOF, a partial frame then a late EOF, and silence. All 44
-  claims of `connect_wire.rs` were gated again: killed at their assertion.
-  No refusal path of the broker relies on the watchdog.
-- *5.0 `3.1.2-2`, by the coordinator's arbitration:* the claim certifies
-  the closure only. The witness sends a valid MQTT 5 CONNECT with only its
-  level changed to 6 and the same level in the 3.1.1 layout; it accepts no
-  answer, a complete CONNACK 0x84, or the complete 3.1.1 CONNACK 0x01 (this
-  broker's answer, recorded as a broker choice in `reference`), then
-  requires the raw close. 3.1.1 `3.1.2-1` pins the profile's answer to a
-  wrong protocol name: no packet, a bare close.
-- *Wills observed in the store* (`55694bdd`): the witnesses read the
-  running broker's SQLite store; the Will intent is held while connected,
-  absent from the surviving session after DISCONNECT and after its
-  publication (5.0 `3.14.4-3`, `3.1.2-10` both claims; 3.1.1 `3.14.4-3`,
-  `3.1.2-10` published), never stored for a connection without a Will
-  (3.1.1 `3.1.2-12`, which a `$` topic would hide from `#`). 3.1.1
-  `3.8.4-5` adds a refused shared subscription (0x80) between granted
-  filters. 5.0 `3.1.2-8` is scoped to the profile's only Will case (Will
-  Delay 0; others are refused), recorded in its `reading`.
-- *Facility (c)* (`50920eac`): a publisher thread sends 200 numbered QoS 1
-  publications while the subscriber repeats its identical SUBSCRIBE; every
-  number must arrive once and in order. Used by 3.1.1 `3.8.4-3` and 5.0
-  `3.8.4-4`. Facility (b) is not built. The connected-peer closure helpers
-  of `packet_rules_wire.rs` and `strings_will_wire.rs` still read a frame
-  with their own timeout (no watchdog applies to a connected peer there).
-
-**Wave 4, the last rework of these claims in this lot.** At `46aed480` the
-reviewer certified 3 and refused 21. At `7b188297`:
-
-- *Late is not closed.* The lowest read of `connect_wire.rs` takes the
-  clock after every read returns; a byte, end of stream or a reset seen
-  once the deadline has passed is `Late`, a failure distinct from a close
-  (the thread may have been descheduled between computing the timeout and
-  reading). Past the deadline a read only looks at what is already there.
-  The helper test adds three scripted cases: end of stream read after the
-  deadline, a refusal's close read after it, a frame read after it. The
-  fourteen refusal claims record it. The named 0x80 boundary of 5.0
-  `3.2.2-7` is not added: this broker writes CONNACK 0x80 only when the
-  store rejects a session open for a reason other than capacity, which no
-  client can provoke without a fault.
-- *Replacement overlap by construction* (3.1.1 `3.8.4-3`, 5.0 `3.8.4-4`):
-  the identical SUBSCRIBE is held at the test barrier
-  `subscription.prepared`; numbered publications are written while it is
-  held, then it is released; every number must arrive once, in order. The
-  witnesses are built with `test-hooks`.
-- *Wills:* 5.0 `3.1.2-10` (normal DISCONNECT) is killed by a new store
-  diff mutant that keeps the Will without publishing it, so the store check
-  decides; 5.0 and 3.1.1 `3.1.2-10` (published) require exactly one Will
-  publication and an empty store after it; 3.1.1 `3.1.2-12` checks the
-  store at the loss as well.
-- *3.1.1 `3.8.4-5`:* the refused filter is one the profile cannot store
-  (1,100 bytes, 0x80 at level 4; `$share/g/s` is an ordinary 3.1.1 filter
-  under record 0049), and the store holds no route for it.
-
-Claims by review status after this wave:
-
-| Version | certified | needs-A | needs-B | fixed, awaiting review | unreviewed |
+| Version | certified | needs-A | needs-B | other (unreviewed) | claims |
 | - | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 95 | 26 | 59 | 11 | 2 |
-| MQTT 3.1.1 | 65 | 8 | 25 | 10 | 2 |
+| MQTT 5.0 | 105 | 26 | 60 | 2 | 193 |
+| MQTT 3.1.1 | 74 | 9 | 25 | 2 | 110 |
 
 Rows by grade (a row is certified only when every claim it cites is):
 
 | Version | direct: certified | direct: killed-unreviewed | partial | not reviewed |
 | - | -: | -: | -: | -: |
-| MQTT 5.0 | 89 | 89 | 10 | 2 |
-| MQTT 3.1.1 | 59 | 42 | 11 | 1 |
+| MQTT 5.0 | 97 | 81 | 10 | 2 |
+| MQTT 3.1.1 | 67 | 34 | 11 | 1 |
+
+### Test facilities built
+
+- **Admission barrier** (`admission_barrier_wire.rs`, `test-hooks`): the
+  admission held at `admission.prepared` and at `admission.committed`, the
+  same operation at both; nothing may be acknowledged before the store's
+  answer. Core diff mutants acknowledge when the admission is planned. The
+  gate builds a native witness with the features it declares
+  (`witness.features`, `test-hooks` only).
+- **Failure acknowledgement through the retained-store limit**
+  (`reviewed_wire.rs::refused_by_full_retained_inventory`): 4,096 retained
+  topics, then a new one is refused with Quota exceeded (volatile store,
+  half a second).
+- **Live traffic during a subscription replacement**
+  (`retained_wire.rs::replacement_with_publications_held`, `test-hooks`):
+  the identical SUBSCRIBE held at `subscription.prepared` while numbered
+  publications are written, then released; every number once, in order.
+- **The single-deadline refusal reader** (`connect_wire.rs`): one deadline
+  taken before the TCP connect and carried through every read; a partial
+  frame is never a close; after the complete refusal only raw end of stream
+  or a reset counts; any observation the clock shows past the deadline is
+  late. Its scripted-peer test covers clean EOF, refusal then EOF, refusal
+  then a byte, late EOF, partial frames, silence, and reads past the
+  deadline.
+- **Store inspection of Wills** (`strings_will_wire.rs::stored_wills`):
+  the running broker's SQLite store read for the Will intents of a client.
+
+Not built: **a logical clock for expiry claims** (5.0 `4.3.3-13`,
+`4.3.3-7`, `3.3.2-5`).
+
+### What is open
+
+needs-A (35), by reason:
+
+| Reason | Claims |
+| - | - |
+| State to be observed, not inferred from silence (session, queue, store) | 5.0 `3.10.4-2`, `3.1.2-6`, `3.1.3-2`, `4.1.0-2`, `3.1.4-4`, `3.3.1-6`, `4.3.2-3`; 3.1.1 `3.10.4-2`, `3.1.2-10` (after DISCONNECT), `4.3.2-1` |
+| The diagnostic checker reads a two-byte Property Length as one | 5.0 `3.6.2-2`, `3.6.2-3`, `3.7.2-2`, `3.7.2-3`, `3.11.2-1`, `3.11.2-2` |
+| Delivery read only in part (drain through a marker, removal, grants) | 5.0 `3.3.4-2`, `3.8.4-3`, `3.10.4-1`, `4.9.0-3`; 3.1.1 `3.3.5-1`, `3.10.4-1` |
+| Expiry without a logical clock | 5.0 `4.3.3-13`, `4.3.3-7`, `3.3.2-5` |
+| Refusal reason or payload not pinned | 5.0 `3.1.2-16`, `3.1.2-18`; 3.1.1 `3.1.4-1` |
+| Size limit at its exact fit | 5.0 `3.1.2-24`, `3.1.2-25` |
+| Mutant off the decision, no clean deviation known | 5.0 `3.3.1-7`; 3.1.1 `3.3.1-11` |
+| Acknowledgement order | 5.0 `4.4.0-2` (negative PUBREC); 3.1.1 `4.3.2-2` (reuse after ownership) |
+| A spurious Will on a `$` topic escapes `#` and leaves no stored Will | 3.1.1 `3.1.2-12` |
+
+needs-B (85): the claim meets (1) to (3) and exercises one value or one
+path of a parametric clause; each carries the second value or path the
+reviewer names. Among them 5.0 `3.2.2-7` needs CONNACK 0x80, which this
+broker writes only when the store rejects a session open for a reason
+other than capacity: an injected store fault, a facility this lot does not
+have.
+
+Also open: two witnesses run only in a build with `test-hooks` (the
+replacement witnesses of 3.1.1 `3.8.4-3` and 5.0 `3.8.4-4`; plain
+`cargo test` skips them, the gate builds them with the feature), and the
+decision record on the registry and its bar, owed by the owner (annex).
+Two receipt remarks of the last review: the dropped-code SUBACK mutant of
+3.1.1 `3.8.4-5` closes the connection instead of writing a shortened
+SUBACK, and its receipt says "Closed", which is what happened; the
+normal-DISCONNECT Will witness now says in words when the store's reader
+refused the store instead of printing it as a count.
 
 ## 4. Product changes the lot caused
 
@@ -424,7 +300,8 @@ changed, each test first:
    ownership check is stronger than the trigger; a failure-mode change, not
    a conformance repair.
 
-The last wave changed no product code.
+The last wave and the four review waves under the bar changed no product
+code: only witnesses, mutants, the gate and the registry.
 
 ## 5. Reference comparison against Mosquitto 2.1.4
 
@@ -546,19 +423,18 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 
 ## 8. What is owed
 
-- **The decision record "Conformance certification".** The register's
-  evidence rule, its schema and its guide changed; the mission says this
-  needs a record, which is the owner's. Proposed text in the annex below.
-- **The work list of the full review** (section 3a): 34 claims need a
-  correction (A) and 84 a completion (B), each with the reviewer's finding
-  in `claims.json`; the 21 fixed and awaiting review and the four outside the pass
-  wait for an independent reading. Facility still to build: a logical
-  clock (b).
+- **The decision record "Conformance certification"**, owner's: the
+  register's evidence rule, its schema, and the bar of section 3a as the
+  definition of certified. Proposed text in the annex below.
+- **The work list of section 3a**: 35 claims need a correction (A), 85 a
+  completion (B), 4 a first reading under the bar; each with the reviewer's
+  finding in `claims.json`. Facility still to build: a logical clock; a
+  store fault seam for CONNACK 0x80.
 - The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
   `4.8.0-2` and 3.1.1 `4.1.0-2`, and the second-guard and exact-deadline
   rows if a mutant on both guards is accepted as one deviation.
-- The `test-hooks` configuration of the product suites on the lot's head
-  (the workspace suite result is in section 9).
+- The `test-hooks` configuration of the product suites on the lot's head;
+  two certified witnesses run only there.
 
 ## 9. Final run
 
@@ -654,6 +530,14 @@ dropped-code SUBACK mutant, now judged before the delivery phase).
 `check.py --selftest`, `test_gate.py` (24), the changed test targets (with
 `test-hooks` for `retained_wire`), `cargo fmt --all --check` and clippy
 (plain, `mutants`, `test-hooks`): pass.
+
+Close-out, at `9e4061dd`: the one witness file changed (the failure
+message of the normal-DISCONNECT Will witness) had its 21 claims gated
+again: all killed at their assertion, and `check.py --check --receipts`
+finds their receipts current (the other claims' receipts are those of the
+wave-4 full run at `f4415ff8`, whose crates tree this change alters only
+in that test file). `check.py --selftest`, `test_gate.py` (24) and `cargo
+fmt --all --check`: pass.
 
 ## Annex: proposed decision record "Conformance certification"
 
