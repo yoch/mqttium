@@ -1375,14 +1375,23 @@
         "runtime": "unsupported-level-kept-open"
       },
       "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open",
-      "reading": "MQTT 5.0 MQTT-3.1.2-2 lets a server that does not accept a CONNECT of a version other than 5 send CONNACK 0x84 and obliges it to close; MQTT 3.1.1 MQTT-3.1.2-2 obliges a server to answer a Protocol Level it does not support with return code 0x01 and disconnect. A level-6 CONNECT is of neither version, and a broker that serves both is bound by both: the 3.1.1 statement is a MUST, the 5.0 one a MAY, so the 3.1.1 answer satisfies both texts and 0x84 satisfies only the 5.0 one. The broker sends the two-byte CONNACK 00 01; the witness accepts nothing, 0x84, or that answer, and asserts the close the 5.0 clause obliges within the refusal budget.",
       "review": {
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that, for a level-6 CONNECT in the MQTT 5 or in the 3.1.1 layout, answers otherwise than with nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "legacy 0x01 still passes, and connect_body(6, …, &[0]) appends zero after the ClientId instead of placing Property Length before it => build a valid level-5 frame, change only its level byte, and require silence or a valid 0x84 CONNACK followed by timely EOF.",
-      "severity": "S"
+      "severity": "S",
+      "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "not-compared",
+        "class": "witness-encodes-broker-choice",
+        "note": "The answer to a level-6 CONNECT (no packet, MQTT 5 CONNACK 0x84, or 3.1.1 CONNACK 0x01) is the broker's choice; this broker sends the 3.1.1 CONNACK 0x01. The witness asserts only the close."
+      }
     },
     {
       "version": "5.0",
@@ -1428,7 +1437,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or whose complete refusal and close are not read before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "after a refusal, one extra frame byte before 1.5 s followed by watchdog EOF at 3 s counts as timely closure: read_until restores the 5 s timeout before read_rest, which maps truncation to Closed => after a complete refusal, require raw EOF/reset with no intervening byte and check the clock after the read.",
       "severity": "S",
       "reference": {
@@ -1458,7 +1470,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or whose answer and close are not read before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "sending only a CONNACK header byte and leaving the malformed CONNECT open until the watchdog passes as an immediate close => carry the deadline through every frame read and distinguish incomplete packets from bare EOF.",
       "severity": "S"
     },
@@ -1506,7 +1521,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers a CONNECT of level 3 or level 6 with anything but the complete CONNACK of return code 0x01, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "for either tested level, 0x01 followed by a partial frame and watchdog EOF passes => require raw in-budget EOF/reset immediately after the exact CONNACK.",
       "severity": "S"
     },
@@ -1530,7 +1548,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but the complete CONNACK of return code 0x02, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "0x02 followed by a partial frame and watchdog EOF passes for the empty persistent ClientId => require raw in-budget EOF/reset immediately after 0x02.",
       "severity": "S"
     },
@@ -1554,7 +1575,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers a 1,025-byte ClientId with anything but the complete CONNACK of return code 0x02, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "the 1,025-byte ClientId can receive the correct refusal while a subsequent partial frame hides watchdog closure => require raw in-budget EOF/reset immediately after 0x02.",
       "severity": "S",
       "reference": {
@@ -1584,7 +1608,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that, after the complete refusing CONNACK of return code 0x01 or 0x02, does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails would fail this."
+      },
       "finding": "after either nonzero return code, starting another frame and waiting for the watchdog passes => use a one-byte EOF/reset probe under the original deadline for both codes.",
       "severity": "S",
       "reference": {
@@ -2282,7 +2309,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B (the profile's implementation of the SHOULD), or whose complete 0x9B and close are not read before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "the profile’s recommended 0x9B can be followed by a partial frame and watchdog EOF => keep the exact reason check and require raw in-budget EOF/reset after it.",
       "severity": "S",
       "reference": {
@@ -2784,7 +2814,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers a CONNECT named MQIsdp otherwise than with nothing or a complete CONNACK 0x84, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "a partial CONNACK followed by watchdog EOF passes as a silent refusal of MQIsdp => require bare EOF or a complete valid 0x84 CONNACK followed by raw EOF/ reset, all under the same deadline."
     },
     {
@@ -2965,7 +2998,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker whose complete CONNACK 0x85 for an empty ClientID is not followed by its close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails would fail this."
+      },
       "finding": "0x85 followed by a partial frame and watchdog EOF passes => require raw in-budget EOF/reset after the complete 0x85 CONNACK.",
       "reference": {
         "mosquitto": "2.1.4",
@@ -2994,7 +3030,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers a 3.1.1 CONNECT named MQIsdp, mqtt or MQTTx with any packet (this profile closes without one), or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "processing an incorrect name under MQTT 3.1.1 and returning an ordinary authentication refusal passes !is_success && closed => for this profile’s disconnect path, require passive EOF without an MQTT response for all three names.",
       "severity": "L"
     },
@@ -3018,7 +3057,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers a 3.1.1 CONNECT with the reserved flag set with any byte (a partial frame included), or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "sending one CONNACK byte before the cutoff and waiting for watchdog EOF passes first == Closed => distinguish bare EOF from truncation and add that split-frame case to the helper test."
     },
     {
@@ -4258,7 +4300,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker that answers an unsupported Authentication Method otherwise than with nothing or a complete CONNACK 0x8C or 0x87, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
+      },
       "finding": "a partial CONNACK followed by watchdog EOF passes as a silent rejection of the unsupported method => require bare EOF or a complete 0x8C/0x87 CONNACK followed by raw EOF/reset before the cutoff.",
       "severity": "S"
     },
@@ -7647,7 +7692,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "fbcb0ad6",
+        "excludes": "A broker whose complete refusing CONNACK (0x83, 0x85, 0x8C, 0x9B; no CONNACK 0x80 is provokable here) is not followed by its close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails would fail this."
+      },
       "finding": "any of the four refusals can be followed by a partial packet and watchdog EOF, and none exercises the 0x80 boundary => require raw EOF/reset under the original deadline and exercise 0x80 at the refusal decision if it cannot be provoked on the wire."
     },
     {
