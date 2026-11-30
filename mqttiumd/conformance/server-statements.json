@@ -227,23 +227,33 @@
         "id": "MQTT-3.1.0-2",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_second_connect_closes_the_connection_without_a_second_connack",
+            "assertion": "second-connect-closed"
+          }
         ],
-        "note": "A second CONNECT closes the connection (event `second_connect`) without a DISCONNECT. No test of the product runtime sends one."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_second_connect_closes_the_connection_without_a_second_connack`): a second CONNECT written with a PINGREQ on a connected client is followed by a close (at most a DISCONNECT with an error reason before it), never a PINGRESP (`second-connect-closed`). Runtime mutant `second-connect-ignored` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection (event `second_connect`) without a DISCONNECT. No test of the product runtime sends one."
       },
       {
         "id": "MQTT-3.1.2-1",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_wrong_protocol_name_is_refused_then_closed",
+            "assertion": "protocol-name-refused"
+          }
         ],
-        "note": "Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp gets no success CONNACK and the connection is closed (a second valid CONNECT on the socket meets EOF) (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-2",
@@ -273,12 +283,17 @@
         "id": "MQTT-3.1.2-3",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_connect_with_the_reserved_flag_is_refused_then_closed",
+            "assertion": "reserved-flag-refused"
+          }
         ],
-        "note": "A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_connect_with_the_reserved_flag_is_refused_then_closed`): a level-5 CONNECT with the reserved flag set gets no success CONNACK and is closed (`reserved-flag-refused`). Runtime mutant `connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-4",
@@ -496,12 +511,17 @@
         "id": "MQTT-3.1.2-16",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_user_name_without_its_flag_is_refused_then_closed",
+            "assertion": "user-name-absent"
+          }
         ],
-        "note": "Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_user_name_without_its_flag_is_refused_then_closed`): a CONNECT with User Name Flag 0 followed by a User Name string gets no success CONNACK and is closed (`user-name-absent`). Runtime mutant `user-name-without-flag-read` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-17",
@@ -518,12 +538,17 @@
         "id": "MQTT-3.1.2-18",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_password_without_its_flag_is_refused_then_closed",
+            "assertion": "password-absent"
+          }
         ],
-        "note": "Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_password_without_its_flag_is_refused_then_closed`): a CONNECT with Password Flag 0 followed by a Password (binary, not UTF-8) gets no success CONNACK and is closed (`password-absent`). Runtime mutant `password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-19",
@@ -833,13 +858,17 @@
         "id": "MQTT-3.1.3-8",
         "feature": "client-id",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect",
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "an_empty_client_id_is_refused_then_closed",
+            "assertion": "client-id-refused-closed"
+          }
         ],
-        "note": "An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_empty_client_id_is_refused_then_closed`): an empty ClientID gets CONNACK 0x85 (guard) and the connection is then closed (`client-id-refused-closed`). Runtime mutant `client-id-refusal-kept-open`. Not exercised: a ClientID above the profile's 1,024 bytes is refused with 0x95 (Packet too large); the closing is the same path. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
       },
       {
         "id": "MQTT-3.1.3-9",
@@ -989,12 +1018,17 @@
         "id": "MQTT-3.1.4-6",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "data_after_a_refused_connect_is_not_processed",
+            "assertion": "refused-input-ignored"
+          }
         ],
-        "note": "A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::data_after_a_refused_connect_is_not_processed`): a CONNECT refused with an error CONNACK (Will QoS 2), written together with a valid CONNECT and a PINGREQ: after the refusal the connection is closed, the CONNECT and PINGREQ get no answer (`refused-input-ignored`). Runtime mutant `refused-input-read` (the closing check of the read loops in `runtime.rs`). AUTH after a refusal is not exercised (enhanced authentication is refused by the profile). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
       },
       {
         "id": "MQTT-3.2.0-1",
@@ -1021,12 +1055,17 @@
         "id": "MQTT-3.2.0-2",
         "feature": "connack",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_second_connect_closes_the_connection_without_a_second_connack",
+            "assertion": "no-second-connack"
+          }
         ],
-        "note": "A second CONNECT closes the connection before any second CONNACK could be produced. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_second_connect_closes_the_connection_without_a_second_connack`): after the CONNACK of the first CONNECT, no CONNACK is read before the close that answers a second CONNECT (`no-second-connack`). Runtime mutant `second-connect-answered` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection before any second CONNACK could be produced. Not asserted."
       },
       {
         "id": "MQTT-3.2.2-1",
@@ -4206,23 +4245,33 @@
         "id": "MQTT-3.1.0-2",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_second_connect_closes_the_connection",
+            "assertion": "legacy-second-connect-closed"
+          }
         ],
-        "note": "A second CONNECT closes the connection (event `second_connect`). No test of the product runtime sends one."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_second_connect_closes_the_connection`, level 4): a second CONNECT written with a PINGREQ is followed by the close and nothing else (`legacy-second-connect-closed`). Runtime mutant `legacy-second-connect-ignored` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection (event `second_connect`). No test of the product runtime sends one."
       },
       {
         "id": "MQTT-3.1.2-1",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_wrong_protocol_name_is_not_accepted",
+            "assertion": "legacy-protocol-name-refused"
+          }
         ],
-        "note": "Any other protocol name is malformed and the connection is closed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_wrong_protocol_name_is_not_accepted`, level 4): a CONNECT named MQIsdp is not accepted (no success CONNACK) and the connection is closed (`legacy-protocol-name-refused`). Runtime mutant `legacy-protocol-name-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed and the connection is closed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-2",
@@ -4248,12 +4297,17 @@
         "id": "MQTT-3.1.2-3",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_connect_with_the_reserved_flag_is_closed_without_connack",
+            "assertion": "malformed-connect-no-connack"
+          }
         ],
-        "note": "A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`, level 4): a CONNECT with the reserved flag set is closed without any packet (`malformed-connect-no-connack`, shared with MQTT-3.1.4-1). Runtime mutant `legacy-connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-4",
@@ -4352,12 +4406,17 @@
         "id": "MQTT-3.1.2-9",
         "feature": "will",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_will_flag_without_its_will_message_is_closed_without_connack",
+            "assertion": "legacy-will-message-required"
+          }
         ],
-        "note": "Missing Will fields are `TruncatedField`, malformed; this is asserted for the MQTT 5 layout only."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_flag_without_its_will_message_is_closed_without_connack`, level 4): Will Flag 1 with a Will Topic and no Will Message is closed without any packet (`legacy-will-message-required`). Runtime mutant `legacy-will-payload-optional`. A missing Will Topic is not exercised separately (the same TruncatedField path). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Missing Will fields are `TruncatedField`, malformed; this is asserted for the MQTT 5 layout only."
       },
       {
         "id": "MQTT-3.1.2-10",
@@ -4487,12 +4546,17 @@
         "id": "MQTT-3.1.2-18",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_user_name_without_its_flag_is_closed_without_connack",
+            "assertion": "legacy-user-name-absent"
+          }
         ],
-        "note": "Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_user_name_without_its_flag_is_closed_without_connack`, level 4): User Name Flag 0 followed by a User Name is closed without any packet (`legacy-user-name-absent`). Runtime mutant `legacy-user-name-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-19",
@@ -4509,12 +4573,17 @@
         "id": "MQTT-3.1.2-20",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_password_without_its_flag_is_closed_without_connack",
+            "assertion": "legacy-password-absent"
+          }
         ],
-        "note": "Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_its_flag_is_closed_without_connack`, level 4): Password Flag 0 followed by a Password (binary, not UTF-8) is closed without any packet (`legacy-password-absent`). Runtime mutant `legacy-password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-21",
@@ -4531,12 +4600,17 @@
         "id": "MQTT-3.1.2-22",
         "feature": "authentication",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_password_without_a_user_name_is_closed_without_connack",
+            "assertion": "legacy-password-needs-user-name"
+          }
         ],
-        "note": "Password Flag without User Name Flag is `PasswordWithoutUsername`, malformed, closed without a CONNACK. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_a_user_name_is_closed_without_connack`, level 4): Password Flag 1 with User Name Flag 0 is closed without any packet (`legacy-password-needs-user-name`); under the mutant the profile answers return code 4. Runtime mutant `legacy-password-without-user-name-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Password Flag without User Name Flag is `PasswordWithoutUsername`, malformed, closed without a CONNACK. Not asserted."
       },
       {
         "id": "MQTT-3.1.2-23",
@@ -4803,12 +4877,17 @@
         "id": "MQTT-3.1.4-5",
         "feature": "connect",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "legacy_data_after_a_refused_connect_is_not_processed",
+            "assertion": "legacy-refused-input-ignored"
+          }
         ],
-        "note": "A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::legacy_data_after_a_refused_connect_is_not_processed`, level 4): a CONNECT refused with return code 2, written together with a valid CONNECT and a PINGREQ: after the refusal the connection is closed, nothing else is read (`legacy-refused-input-ignored`). Runtime mutant `legacy-refused-input-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
       },
       {
         "id": "MQTT-3.2.0-1",

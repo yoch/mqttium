@@ -17,13 +17,13 @@ certification.
 
 | Status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| `covered` | 149 | 85 |
-| of which `direct` | 66 | 47 |
-| `direct`, certified (witness and killed mutant) | 52 | 41 |
+| `covered` | 157 | 93 |
+| of which `direct` | 74 | 55 |
+| `direct`, certified (witness and killed mutant) | 60 | 49 |
 | `direct`, pending certification | 14 | 6 |
 | of which `partial` | 13 | 20 |
 | not reviewed | 70 | 18 |
-| `implemented-untested` | 41 | 29 |
+| `implemented-untested` | 33 | 21 |
 | `profile-refused` | 28 | 8 |
 | `open` | 0 | 0 |
 | `not-applicable` | 33 | 17 |
