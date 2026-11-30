@@ -2033,6 +2033,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "assertion": "qos2-answered-by-pubrec"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_real_puback_write_receipt_returns_its_receive_credit"
           },
@@ -2045,7 +2050,9 @@
             "test": "product_qos0_fanout_is_volatile_and_absence_is_an_owner_decision"
           }
         ],
-        "note": "QoS 1 is answered with PUBACK and QoS 2 with PUBREC on the socket; QoS 0 produces no acknowledgement."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH is answered by a PUBACK and a QoS 2 PUBLISH by a PUBREC (`qos2-answered-by-pubrec`). Runtime mutant `pubrec-as-puback`. Previous note: QoS 1 is answered with PUBACK and QoS 2 with PUBREC on the socket; QoS 0 produces no acknowledgement."
       },
       {
         "id": "MQTT-3.3.4-2",
@@ -3353,6 +3360,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "assertion": "puback-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_new_identifier_after_received_puback_does_not_exceed_receive_maximum"
           },
@@ -3361,7 +3373,9 @@
             "test": "qos1_admission_is_durable_without_a_pubrel_slot"
           }
         ],
-        "note": "The PUBACK carries the identifier of the PUBLISH and is emitted only after the durable admission."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH of identifier 0x0A0B is answered by a PUBACK of 0x0A0B (`puback-identifier`). Runtime mutant `puback-identifier-shifted`. Previous note: The PUBACK carries the identifier of the PUBLISH and is emitted only after the durable admission."
       },
       {
         "id": "MQTT-4.3.2-5",
@@ -3441,11 +3455,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "assertion": "pubrel-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "Core level: PUBREL with the same identifier follows the committed PUBREC."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): the subscriber's PUBREC of its QoS 2 delivery is answered by a PUBREL of the same identifier (`pubrel-identifier`). Runtime mutant `pubrel-identifier-shifted`. Previous note: Core level: PUBREL with the same identifier follows the committed PUBREC."
       },
       {
         "id": "MQTT-4.3.3-5",
@@ -3507,6 +3528,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "assertion": "pubrec-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
           },
@@ -3515,7 +3541,9 @@
             "test": "rule_inbound_qos2_admission_pending_committed_authorize"
           }
         ],
-        "note": "PUBREC with the identifier of the PUBLISH is emitted after the durable admission."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`pubrec-identifier`). Runtime mutant `pubrec-identifier-shifted`. Previous note: PUBREC with the identifier of the PUBLISH is emitted after the durable admission."
       },
       {
         "id": "MQTT-4.3.3-9",
@@ -3565,6 +3593,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "assertion": "pubcomp-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "rule_inbound_qos2_release_pending_committed_complete"
           },
@@ -3573,7 +3606,9 @@
             "test": "a_real_delayed_pubcomp_write_receipt_cannot_release_a_new_packet_identifier_use"
           }
         ],
-        "note": "PUBCOMP with the identifier of the PUBREL is emitted after the durable release."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): the PUBREL of 0x0C0D is answered by a PUBCOMP of 0x0C0D (`pubcomp-identifier`). Runtime mutant `pubcomp-identifier-shifted`. Previous note: PUBCOMP with the identifier of the PUBREL is emitted after the durable release."
       },
       {
         "id": "MQTT-4.3.3-12",
@@ -6314,6 +6349,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_pubrec_carries_the_identifier_of_its_publish",
+            "assertion": "legacy-pubrec-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "rule_inbound_qos2_await_pubrel_publish_replay"
           },
@@ -6330,7 +6370,9 @@
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           }
         ],
-        "note": "Core level: PUBREC after the admission, PUBREC again without a second admission for a repeated PUBLISH, PUBCOMP after the release, and a new exchange for a reused identifier."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_pubrec_carries_the_identifier_of_its_publish`, level 4): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`legacy-pubrec-identifier`). Runtime mutant `legacy-pubrec-identifier-shifted`. Previous note: Core level: PUBREC after the admission, PUBREC again without a second admission for a repeated PUBLISH, PUBCOMP after the release, and a new exchange for a reused identifier."
       },
       {
         "id": "MQTT-4.4.0-1",
