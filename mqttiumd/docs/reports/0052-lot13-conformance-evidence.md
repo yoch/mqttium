@@ -471,6 +471,28 @@ After batch 2 of the review (section 3a), at `6bd5635b`:
   --locked -- -D warnings`, clippy of `mqttiumd` with `--features mutants`:
   clean.
 
+After the full review under the bar (section 3a), branch `lot13/bar` at
+`3b1107e8` (the last commits change documentation only):
+
+- `run.py --all --verify-mutants`: 301 of 303 claims witnessed and killed in
+  1,196 s (builds 716 s, plays 440 s). The two others, 5.0 and 3.1.1
+  `3.1.2-10` (published Will removed), had their diff mutant stop at a
+  guard (no packet within 5 s) in that run; played again with `--only`
+  (299 s for the four claims of the statement) all four were killed at
+  their assertion. A timing-sensitive guard of that witness, not a change
+  of this wave (no product file changed). With the receipts of both runs,
+  `check.py --check --receipts` accepts the register.
+- Before it, the gate of the twenty first fixes showed five kept-open
+  refusal mutants surviving a 3 s passive wait (the CONNECT deadline closes
+  the peer at 3 s); with 1.5 s, 20 of 20 were killed.
+- `check.py --selftest`, `test_gate.py` (24): pass. Test targets changed
+  (`connect_wire`, `packet_rules_wire`, `strings_will_wire`,
+  `retained_wire`, and `admission_barrier_wire` with `--features
+  test-hooks`): pass; no full workspace run.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+  --locked -- -D warnings`, clippy of `mqttiumd` with `--features mutants`
+  and with `--features test-hooks`: clean.
+
 ## Annex: proposed decision record "Conformance certification"
 
 Context. The server register cited tests that may not reach their clause
