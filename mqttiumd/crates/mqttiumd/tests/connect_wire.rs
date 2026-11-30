@@ -8,7 +8,8 @@
 //! must hold before a claim is graded, `conformance-assert: <name>` the
 //! claim's own observation. A close is observed passively: after a refusal
 //! the client sends nothing more and reads end of stream or a reset within
-//! 3 s; a packet, or silence until then, leaves the connection open. (A
+//! 1.5 s, before the broker's CONNECT deadline could close it; a packet, or
+//! silence until then, leaves the connection open. (A
 //! second packet from the client could itself cause the close, so it would
 //! not show that the refused CONNECT did.)
 #![cfg(target_os = "linux")]
@@ -215,8 +216,10 @@ fn is_success(read: &Read1) -> bool {
     matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0)
 }
 
-/// How long a refused connection may stay open before it counts as kept.
-const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+/// How long a refused connection may stay open before it counts as kept:
+/// well under the broker's CONNECT deadline (3 s from the connection's
+/// start), which would close an unconnected peer whatever its refusal did.
+const CLOSE_LIMIT: Duration = Duration::from_millis(1500);
 
 /// A CONNECT the broker must refuse: the first read, and whether the
 /// connection is then closed (passively observed: nothing more is sent).
