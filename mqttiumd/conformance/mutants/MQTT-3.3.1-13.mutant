@@ -1,0 +1,31 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+index 3e34d917..6755d6ec 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3269,8 +3269,10 @@ impl Owner {
+         let recipe = if *retain || expiry.is_some() {
+             let retain_targets = if *retain {
+                 let mut iter = selected.iter();
++                // MUTANT MQTT-3.3.1-13: a live delivery clears RETAIN even for a
++                // Retain As Published 1 subscription.
+                 crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
+-                    iter.next().is_some_and(|target| target.rap)
++                    iter.next().is_some_and(|_| false)
+                 })
+                 .map_err(|_| IMPOSSIBLE)?
+             } else {
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..a224c124 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -1074,8 +1074,9 @@ impl Owner {
+         }
+         let mut rap_iter = selected.iter();
+         let retain_targets =
++            // MUTANT MQTT-3.3.1-13: RETAIN cleared for Retain As Published 1.
+             crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
+-                rap_iter.next().is_some_and(|target| target.rap)
++                rap_iter.next().is_some_and(|_| false)
+             })
+             .map_err(|_| IMPOSSIBLE)?;
+         let retained = crate::contract::retained::RetainedQos0 {

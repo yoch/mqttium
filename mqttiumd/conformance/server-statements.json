@@ -1470,6 +1470,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "retain_as_published_decides_the_forwarded_retain_flag",
+            "assertion": "rap0-retain-cleared"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "live_rap_is_or_of_eligible_contributions_only"
           },
@@ -1478,7 +1483,9 @@
             "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
           }
         ],
-        "note": "Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::retain_as_published_decides_the_forwarded_retain_flag`): one subscriber holds rap/0 with Retain As Published 0 and rap/1 with 1; a RETAIN=1 QoS 1 publication to rap/0 is forwarded live with RETAIN 0 (`rap0-retain-cleared`). Core diff mutant `MQTT-3.3.1-12.mutant`: the live retain mask ignores RAP (both selection sites, `owner.rs` and `owner/pubsub.rs`). Previous note: Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
       },
       {
         "id": "MQTT-3.3.1-13",
@@ -1487,6 +1494,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "retain_as_published_decides_the_forwarded_retain_flag",
+            "assertion": "rap1-retain-as-published"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "live_rap_is_or_of_eligible_contributions_only"
           },
@@ -1495,7 +1507,9 @@
             "test": "both_stores_keep_retained_will_after_source_and_delivery_cleanup"
           }
         ],
-        "note": "Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::retain_as_published_decides_the_forwarded_retain_flag`): on the rap/1 subscription (Retain As Published 1) a RETAIN=1 publication is forwarded with RETAIN 1 and a RETAIN=0 one with RETAIN 0 (`rap1-retain-as-published`), after the RAP 0 assertion of the 3.3.1-12 row. Core diff mutant `MQTT-3.3.1-13.mutant`: the live retain mask is empty. Previous note: Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
       },
       {
         "id": "MQTT-3.3.2-1",
@@ -1548,6 +1562,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "a_forwarded_topic_name_is_the_published_one",
+            "assertion": "forwarded-topic-matches"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "independent_filter_table_reaches_the_shared_routing_selector"
           },
@@ -1556,7 +1575,9 @@
             "test": "independent_mqtt_table_and_empty_levels"
           }
         ],
-        "note": "A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_forwarded_topic_name_is_the_published_one`): a subscriber of f/+/x receives the publication of f/abc/x with exactly that Topic Name, which matches its filter by the witness's own matcher (`forwarded-topic-matches`). Runtime mutant `publish-topic-altered` (`codec::encode_publication_segments`). The routing selector's matching stays cited below. Previous note: A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
       },
       {
         "id": "MQTT-3.3.2-4",
@@ -1564,6 +1585,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "a_payload_format_indicator_of_zero_is_forwarded_unaltered",
+            "assertion": "pfi-zero-forwarded"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/publish_properties.rs",
             "test": "publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311"
@@ -1573,7 +1599,9 @@
             "test": "retained_publish_properties_survive_volatile_snapshot_and_durable_restart"
           }
         ],
-        "note": "Payload Format Indicator (0x01) is validated (UTF-8 enforced when 1) and forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts (ADR 0053)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_payload_format_indicator_of_zero_is_forwarded_unaltered`): a publication carrying an explicit Payload Format Indicator 0 reaches a live subscriber with exactly one PFI property, value 0 (`pfi-zero-forwarded`). Runtime mutant `pfi-zero-written-one`. PFI 1 stays covered by the cited publish_properties tests (live QoS 0/1/2 and retained replay). Previous note: Payload Format Indicator (0x01) is validated (UTF-8 enforced when 1) and forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts (ADR 0053)."
       },
       {
         "id": "MQTT-3.3.2-5",
@@ -1808,11 +1836,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "a_content_type_is_forwarded_unaltered_to_a_live_subscriber",
+            "assertion": "content-type-forwarded"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/publish_properties.rs",
             "test": "retained_publish_properties_survive_volatile_snapshot_and_durable_restart"
           }
         ],
-        "note": "Content Type (0x03) and all other PUBLISH application properties survive retained storage and broker restarts (ADR 0053)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_content_type_is_forwarded_unaltered_to_a_live_subscriber`): a live subscriber receives exactly one Content Type, byte for byte the published one (`content-type-forwarded`). Runtime mutant `content-type-altered` (shared outgoing encoder, so the retained replay of the cited test goes through the same point). Previous note: Content Type (0x03) and all other PUBLISH application properties survive retained storage and broker restarts (ADR 0053)."
       },
       {
         "id": "MQTT-3.3.4-1",
@@ -5033,6 +5068,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "a_legacy_forwarded_topic_name_is_the_published_one",
+            "assertion": "legacy-forwarded-topic-matches"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "independent_filter_table_reaches_the_shared_routing_selector"
           },
@@ -5041,7 +5081,9 @@
             "test": "independent_mqtt_table_and_empty_levels"
           }
         ],
-        "note": "A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_legacy_forwarded_topic_name_is_the_published_one`): at level 4 a subscriber of f/+/x receives the publication of f/abc/x with exactly that Topic Name (`legacy-forwarded-topic-matches`). Runtime mutant `legacy-publish-topic-altered`. Previous note: A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
       },
       {
         "id": "MQTT-3.3.4-1",
@@ -5049,6 +5091,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "legacy_publish_acknowledgements_follow_the_qos",
+            "assertion": "legacy-qos-acks"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_real_puback_write_receipt_returns_its_receive_credit"
@@ -5062,7 +5109,9 @@
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           }
         ],
-        "note": "QoS 1 is answered with PUBACK and QoS 2 with PUBREC. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::legacy_publish_acknowledgements_follow_the_qos`): on a level-4 connection, a QoS 0 PUBLISH then a PINGREQ get the PINGRESP first (no acknowledgement), a QoS 1 PUBLISH gets PUBACK [0,1], a QoS 2 PUBLISH gets PUBREC [0,2] (`legacy-qos-acks`), then PUBREL gets PUBCOMP. Runtime mutant `legacy-pubrec-as-puback` (legacy branch of `codec::encode_frame_bytes`). A mutant omitting the PUBACK is not separate: the answer type is decided in the core, shared with MQTT 5. Previous note: QoS 1 is answered with PUBACK and QoS 2 with PUBREC. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.3.5-1",
@@ -5480,6 +5529,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "a_legacy_pingreq_is_answered_by_pingresp",
+            "assertion": "legacy-pingresp"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "an_untimed_packet_does_not_acquire_a_reader_clock_dependency"
           },
@@ -5488,7 +5542,9 @@
             "test": "versioned_subscription_acknowledgements_and_disconnect"
           }
         ],
-        "note": "A PINGREQ written to the socket is answered with PINGRESP. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_legacy_pingreq_is_answered_by_pingresp`): a level-4 client writes PINGREQ and a SUBSCRIBE together; the first packet read is PINGRESP (`legacy-pingresp`), then the SUBACK, the positive marker that shows nothing was skipped. Core diff mutant `MQTT-3.12.4-1.mutant`: the owner answers no PINGREQ (shared with MQTT 5; this claim is the level-4 one). Previous note: A PINGREQ written to the socket is answered with PINGRESP. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.14.1-1",
