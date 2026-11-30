@@ -2738,6 +2738,57 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-8-non-retained.mutant"
       },
       "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_first_qos2_delivery_has_dup_0",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_first_qos2_delivery_has_dup_0"
+      },
+      "assertion": "qos2-first-dup-0",
+      "mutant": {
+        "runtime": "qos2-first-dup-set"
+      },
+      "mutant_does": "Every outgoing QoS 2 PUBLISH has DUP 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.12.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "an_unsupported_authentication_method_is_refused_then_closed",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "an_unsupported_authentication_method_is_refused_then_closed"
+      },
+      "assertion": "auth-method-refused-closed",
+      "mutant": {
+        "runtime": "auth-method-refusal-kept-open"
+      },
+      "mutant_does": "A connection refused with CONNACK 0x8C stays open"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_legacy_taken_over_connection_is_closed_without_a_packet",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_legacy_taken_over_connection_is_closed_without_a_packet"
+      },
+      "assertion": "legacy-takeover-closed",
+      "mutant": {
+        "runtime": "legacy-takeover-disconnect"
+      },
+      "mutant_does": "A taken-over 3.1.1 connection is sent DISCONNECT 0x8E before its close"
     }
   ]
 }

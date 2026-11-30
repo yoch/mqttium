@@ -915,7 +915,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
+        "note": "The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted. Slice 5: the wire witness `crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed` (Will Topic w/FF: no success CONNACK, closed) passes, but is not certified: a codec mutant that reads the Will Topic without its UTF-8 check survives, because the contract layer checks the Will Topic again (`will.rs`); there is no single decision point."
       },
       {
         "id": "MQTT-3.1.3-12",
@@ -1415,7 +1415,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit"
         ],
-        "note": "The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one."
+        "note": "The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: not attempted with a mutant: the incoming DUP is not kept by the core, so a deviation that propagates it needs added state (the mission's \"state the core does not keep\")."
       },
       {
         "id": "MQTT-3.3.1-4",
@@ -3300,12 +3300,17 @@
         "id": "MQTT-4.3.3-2",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_first_qos2_delivery_has_dup_0",
+            "assertion": "qos2-first-dup-0"
+          }
         ],
-        "note": "DUP is `may_have_started` for both QoS; the first emission is asserted with DUP 0 for QoS 1 only."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_first_qos2_delivery_has_dup_0`): a subscriber at QoS 2 reads the first delivery of a QoS 2 publication with first byte 0x34 (QoS 2, DUP 0) (`qos2-first-dup-0`). Runtime mutant `qos2-first-dup-set`. (the outgoing PUBLISH encoder, which writes the delivery's `may_have_started`). The DUP 1 of a resumed delivery is certified under MQTT-4.3.3-3. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) DUP is `may_have_started` for both QoS; the first emission is asserted with DUP 0 for QoS 1 only."
       },
       {
         "id": "MQTT-4.3.3-3",
@@ -3962,13 +3967,17 @@
         "id": "MQTT-4.12.0-1",
         "feature": "enhanced-auth",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:properties",
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "an_unsupported_authentication_method_is_refused_then_closed",
+            "assertion": "auth-method-refused-closed"
+          }
         ],
-        "note": "A CONNECT with an Authentication Method is refused with CONNACK 0x8C and closed (0x83 before 81acd13). `unsupported_features_are_refused_with_their_own_reason` asserts the reason the decoder gives; no Rust test asserts the closure, which the compatibility scenario `connect/authentication-method-v5` observes on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_authentication_method_is_refused_then_closed`): a CONNECT with Authentication Method SCRAM-SHA-1 gets an error CONNACK (0x8C, guard) and the connection is then closed (`auth-method-refused-closed`). Runtime mutant `auth-method-refusal-kept-open`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:properties, mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A CONNECT with an Authentication Method is refused with CONNACK 0x8C and closed (0x83 before 81acd13). `unsupported_features_are_refused_with_their_own_reason` asserts the reason the decoder gives; no Rust test asserts the closure, which the compatibility scenario `connect/authentication-method-v5` observes on a socket."
       },
       {
         "id": "MQTT-4.12.0-2",
@@ -4928,7 +4937,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
         ],
-        "note": "The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
+        "note": "The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted. Slice 5: the wire witness `crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack` passes, but is not certified: the codec mutant survives behind the contract layer's own check of the Will Topic (no single decision point)."
       },
       {
         "id": "MQTT-3.1.3-11",
@@ -4961,12 +4970,17 @@
         "id": "MQTT-3.1.4-2",
         "feature": "session",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:start_takeover"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_taken_over_connection_is_closed_without_a_packet",
+            "assertion": "legacy-takeover-closed"
+          }
         ],
-        "note": "A 3.1.1 predecessor is closed without a packet. The take-over tests drive MQTT 5 connections, whose branch writes DISCONNECT 0x8E first; the 3.1.1 branch is not exercised."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_taken_over_connection_is_closed_without_a_packet`, level 4): a second level-4 CONNECT of the same ClientID is accepted and the first connection is then closed without any packet (3.1.1 has no server DISCONNECT) (`legacy-takeover-closed`). Runtime mutant `legacy-takeover-disconnect`. (`runtime.rs:start_takeover`). The mutant shows the 3.1.1 branch; a predecessor left open is not a mutant this runtime can hold (one binding per session). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:start_takeover) A 3.1.1 predecessor is closed without a packet. The take-over tests drive MQTT 5 connections, whose branch writes DISCONNECT 0x8E first; the 3.1.1 branch is not exercised."
       },
       {
         "id": "MQTT-3.1.4-3",
@@ -5223,7 +5237,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit"
         ],
-        "note": "The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one."
+        "note": "The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: as the 5.0 row: the incoming DUP is not kept, a propagating mutant needs added state."
       },
       {
         "id": "MQTT-3.3.1-4",
@@ -5322,7 +5336,7 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit"
         ],
-        "note": "For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised."
+        "note": "For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised. Slice 5: the wire witness `crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0` (a retained live publication reaches a level-4 subscriber with RETAIN 0) passes, but is not certified: a mutant of the writer's 3.1.1 clearing (sink.rs, delivery_shard.rs) survives, because the core's retain mask already clears RETAIN for a 3.1.1 subscription (Retain As Published 0); two independent decision points."
       },
       {
         "id": "MQTT-3.3.1-10",
