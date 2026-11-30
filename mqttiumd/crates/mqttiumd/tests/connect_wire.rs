@@ -297,9 +297,29 @@ fn a_will_qos_beyond_the_profile_is_refused_then_closed() {
         ),
     );
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80) && closed,
-        "conformance-assert: will-qos-refused (Will QoS 2: {first:02x?}, closed {closed})"
+        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x9b) && closed,
+        "conformance-assert: will-qos-refused (Will QoS 2, 0x9B QoS not supported: {first:02x?}, closed {closed})"
     );
+}
+
+/// MQTT 3.1.1 has no return code for an unsupported QoS: the same Will
+/// QoS 2, outside the profile, is refused with 3 (Server unavailable).
+#[test]
+fn a_legacy_will_qos_beyond_the_profile_gets_return_code_3_then_close() {
+    let broker = Broker::start();
+    let mut tail = Vec::new();
+    bytes_field(b"will/t", &mut tail);
+    bytes_field(b"gone", &mut tail);
+    let (first, closed) = refused_and_closed(
+        &broker,
+        V311,
+        &packet(
+            0x10,
+            &connect_body(V311, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
+        ),
+    );
+    assert_eq!(first, Read1::Packet(0x20, vec![0, 3]), "the legacy refusal");
+    assert!(closed, "the connection is closed after the refusal");
 }
 
 #[test]
