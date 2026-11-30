@@ -800,6 +800,23 @@
         "runtime": "legacy-client-id-prefix"
       },
       "mutant_does": "A session is identified by the first seven bytes of its ClientId"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-13",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+        "test": "message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl",
+        "package": "mqttiumd-core",
+        "target": "lib",
+        "path": "owner::pubsub::tests::message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl"
+      },
+      "assertion": "pubcomp-after-expiry",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-13.mutant"
+      },
+      "mutant_does": "Under a running message clock, the commit of an inbound release ends the exchange without its PUBCOMP"
     }
   ]
 }

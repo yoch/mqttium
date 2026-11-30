@@ -4204,7 +4204,20 @@ fn message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl() {
                 "expiry_broke_inbound_acknowledgement"
             );
             if qos == Qos::ExactlyOnce {
-                let (_, release) = message_command(apply(
+                // MQTT-4.3.3-13: the PUBREC of 7 was written after its
+                // admission committed, and the message (interval 2 s, seen
+                // at 10 s) has expired at 20 s.
+                assert!(
+                    ack.iter().any(|(_, e)| matches!(
+                        e,
+                        Effect::EmitFrame {
+                            frame: OutboundFrame::Pubrec { packet_id, reason: AckReason::Success },
+                            ..
+                        } if packet_id.get() == 7
+                    )),
+                    "conformance-guard: pubrec-before-expiry"
+                );
+                let (release_effect, release) = message_command(apply(
                     &mut owner,
                     Input::Packet {
                         connection: CONNECTION,
@@ -4217,6 +4230,56 @@ fn message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl() {
                 assert!(
                     matches!(release.recipe.get(), Recipe::ReleaseInbound(end) if end.exchange == exchange),
                     "late_pubrel_rematerialized_publication"
+                );
+                // The release commits: the sequence ends with exactly one
+                // successful PUBCOMP of 7, and nothing is admitted again.
+                let done = apply(
+                    &mut owner,
+                    Input::StoreResult {
+                        effect: release_effect,
+                        operation: release.recipe.operation(),
+                        reply: StoreReply::Outcome(StoreOutcome::Committed(
+                            CommitFacts::InboundReleased { exchange },
+                        )),
+                    },
+                );
+                let pubcomps = done
+                    .iter()
+                    .filter(|(_, e)| matches!(
+                        e,
+                        Effect::EmitFrame {
+                            frame: OutboundFrame::Pubcomp { packet_id, reason: AckReason::Success },
+                            ..
+                        } if packet_id.get() == 7
+                    ))
+                    .count();
+                assert_eq!(
+                    pubcomps, 1,
+                    "conformance-assert: pubcomp-after-expiry (retain {retain}: {done:?})"
+                );
+                assert!(
+                    !done
+                        .iter()
+                        .any(|(_, e)| matches!(e, Effect::Persist { .. })),
+                    "no admission after the release: {done:?}"
+                );
+                // The exchange is over: a second PUBREL of 7 is answered at
+                // once, without a store command.
+                let again = apply(
+                    &mut owner,
+                    Input::Packet {
+                        connection: CONNECTION,
+                        ingress_order: 4,
+                        packet: InboundPacket::Pubrel {
+                            packet_id: InboundPacketId::new(7).unwrap(),
+                        },
+                    },
+                );
+                assert!(
+                    !again
+                        .iter()
+                        .any(|(_, e)| matches!(e, Effect::Persist { .. })),
+                    "no inbound exchange for 7 is left: {again:?}"
                 );
             }
         }

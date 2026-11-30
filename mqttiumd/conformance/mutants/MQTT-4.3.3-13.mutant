@@ -1,0 +1,18 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+index 3e34d917..0b053a6c 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3890,7 +3890,12 @@ impl Owner {
+                         }
+                     }
+                 } else {
+-                    self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
++                    // MUTANT MQTT-4.3.3-13: under a running message clock (the
++                    // expiry mechanism), a release ends the exchange without
++                    // its PUBCOMP.
++                    if self.message_now.is_none() {
++                        self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
++                    }
+                     Change::End {
+                         slot: index,
+                         finished,
