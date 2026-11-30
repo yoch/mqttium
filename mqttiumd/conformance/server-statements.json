@@ -3170,11 +3170,28 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/negative_ack_wire.rs",
+            "test": "a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again",
+            "assertion": "negative-puback-retires"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/negative_ack_wire.rs",
+            "test": "a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again",
+            "assertion": "negative-pubrec-retires"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/negative_ack_wire.rs",
+            "test": "a_negative_pubrec_is_answered_by_no_pubrel",
+            "assertion": "negative-pubrec-no-pubrel"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_unknown_claim_and_finish_resolve_the_original_operation"
           }
         ],
-        "note": "Core level: a PUBACK with 0x80 finishes the delivery. The same rule for a refusing PUBREC (`after_pubrec`) is not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 6, `crates/mqttiumd/tests/negative_ack_wire.rs`): a persistent MQTT 5 subscriber answers the first send of a QoS 1 PUBLISH with PUBACK 0x80, or of a QoS 2 PUBLISH with PUBREC 0x80. After a PINGRESP fence, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no retransmission (`negative-puback-retires`, `negative-pubrec-retires`; diff mutants `MQTT-4.4.0-2-puback` and `-pubrec`: the negative acknowledgement ignored), and the negative PUBREC is followed by the PINGRESP, not a PUBREL (`negative-pubrec-no-pubrel`; mutant `-pubrel`: PUBREL prepared). Not witnessed: the SQLite rows retiring, and a resume across a broker restart. The owner test stays as complementary evidence. Previous note: Core level: a PUBACK with 0x80 finishes the delivery. The same rule for a refusing PUBREC (`after_pubrec`) is not asserted."
       },
       {
         "id": "MQTT-4.5.0-1",
