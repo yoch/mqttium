@@ -4389,16 +4389,10 @@ impl Owner {
         use_direct_sink: bool,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Progress, CoreFault> {
-        let counters = draft.counters;
+        // The draft's fields are read where the plan left them: nothing
+        // below writes the draft.
         let effect_count = draft.effects.count;
-        let progress = draft.progress;
-        let closed = draft.closed;
-        let receipt_issued = draft.receipt_issued;
-        let receipt_consumed = draft.receipt_consumed;
-        let released = draft.released;
         let mut inline_outcome = draft.inline_outcome.take();
-        let delegated_inline_resolved = draft.delegated_inline_resolved;
-        let non_inline_resolved = draft.non_inline_resolved;
         if !use_direct_sink {
             let reserved = match reservation {
                 Some(key) => self
@@ -4417,7 +4411,7 @@ impl Owner {
         // its slot is applied after the change, unless the change removes
         // a slot of a smaller index: the larger index is removed first, so
         // that neither removal moves the slot of the other.
-        let after = match (released, &*change) {
+        let after = match (draft.released, &*change) {
             (
                 Some(Released {
                     slot,
@@ -4433,17 +4427,18 @@ impl Owner {
             ) => true,
             _ => false,
         };
-        if !after && let Some(released) = released {
+        if !after && let Some(released) = draft.released {
             self.apply_release(released)?;
         }
         self.apply_change(change, input, oracle)?;
-        let has_non_inline = non_inline_resolved
+        let has_non_inline = draft
+            .non_inline_resolved
             .as_ref()
             .is_some_and(|(op, _)| self.non_inline_targets_by_op.contains_key(op));
         if let Some(outcome) = inline_outcome.take() {
             self.apply_inline_claim_outcome(outcome, has_non_inline)?;
         }
-        if let Some((operation, committed)) = delegated_inline_resolved
+        if let Some((operation, committed)) = draft.delegated_inline_resolved
             && let Some(batch) = self.delegated_inline_by_op.remove(&operation)
         {
             if !self.delegated_inline_unknown.is_empty() {
@@ -4471,7 +4466,7 @@ impl Owner {
                 self.last_delegated_rejected = Some(batch);
             }
         }
-        if let Some((operation, committed)) = non_inline_resolved
+        if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
             self.pubsub.pending_non_inline_pubs.remove(&publication);
@@ -4494,12 +4489,12 @@ impl Owner {
                 }
             }
         }
-        if after && let Some(released) = released {
+        if after && let Some(released) = draft.released {
             self.apply_release(released)?;
         }
-        self.receipts.apply_issued(receipt_issued)?;
-        self.receipts.consume(receipt_consumed)?;
-        if let Some(connection) = closed {
+        self.receipts.apply_issued(draft.receipt_issued)?;
+        self.receipts.consume(draft.receipt_consumed)?;
+        if let Some(connection) = draft.closed {
             for flight in &mut self.lifecycle {
                 if flight.connection == connection {
                     flight.connection_closed = true;
@@ -4517,9 +4512,9 @@ impl Owner {
             }
             self.remember_closed(connection)?;
         }
-        self.counters = counters;
+        self.counters = draft.counters;
         self.revision = revision;
-        Ok(progress)
+        Ok(draft.progress)
     }
 
     /// Applies the planned change, taken out of the place where the plan
