@@ -291,27 +291,29 @@ fn first_send(broker: &Broker, name: &str, qos: u8) -> (Client, Client, u16) {
 }
 
 /// Disconnects, resumes the session (Session Present 1) and publishes a
-/// marker on `barrier`: the first PUBLISH the subscriber reads must be it,
-/// not a retransmission of `neg/a`.
+/// marker on `barrier`. Returns whether the first PUBLISH the subscriber
+/// reads is that marker, not a retransmission of `neg/a`, and what it read.
 fn resume_reads_the_marker_first(
     broker: &Broker,
     subscriber: Client,
     publisher: &mut Client,
     name: &str,
-    assertion: &str,
-) {
+) -> (bool, String) {
     subscriber.disconnect();
     let (mut subscriber, present) = Client::connect(broker.addr, V5, name, false);
     assert!(present, "conformance-guard: session-resumed");
     publisher.publish(11, "barrier", b"marker", 1);
     let (first, body) = subscriber.read();
     let read = subscriber.decode_publish(first, &body);
-    assert!(
-        first & 0xf0 == 0x30 && read.topic == "barrier" && read.payload == b"marker",
-        "conformance-assert: {assertion} (the first PUBLISH after resuming is {first:#04x} {read:?})"
-    );
-    subscriber.ack(0x40, read.packet_id.expect("a QoS 1 marker"));
-    subscriber.ping();
+    let marker = first & 0xf0 == 0x30 && read.topic == "barrier" && read.payload == b"marker";
+    if marker {
+        subscriber.ack(0x40, read.packet_id.expect("a QoS 1 marker"));
+        subscriber.ping();
+    }
+    (
+        marker,
+        format!("the first PUBLISH after resuming is {first:#04x} {read:?}"),
+    )
 }
 
 #[test]
@@ -321,12 +323,11 @@ fn a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again() {
     let [high, low] = packet_id.to_be_bytes();
     subscriber.send(&[0x40, 3, high, low, 0x80]);
     subscriber.ping();
-    resume_reads_the_marker_first(
-        &broker,
-        subscriber,
-        &mut publisher,
-        "neg-puback",
-        "negative-puback-retires",
+    let (marker, seen) =
+        resume_reads_the_marker_first(&broker, subscriber, &mut publisher, "neg-puback");
+    assert!(
+        marker,
+        "conformance-assert: negative-puback-retires ({seen})"
     );
 }
 
@@ -351,12 +352,11 @@ fn a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again() {
     let [high, low] = packet_id.to_be_bytes();
     subscriber.send(&[0x50, 3, high, low, 0x80]);
     subscriber.ping();
-    resume_reads_the_marker_first(
-        &broker,
-        subscriber,
-        &mut publisher,
-        "neg-pubrec",
-        "negative-pubrec-retires",
+    let (marker, seen) =
+        resume_reads_the_marker_first(&broker, subscriber, &mut publisher, "neg-pubrec");
+    assert!(
+        marker,
+        "conformance-assert: negative-pubrec-retires ({seen})"
     );
 }
 
