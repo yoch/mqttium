@@ -1379,7 +1379,11 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers an MQTT 5 CONNECT whose only change is version 6 with anything but nothing, CONNACK 0x84, or the 3.1.1 return code 0x01, or whose refusal and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
+      "reading": "MQTT 5.0 MQTT-3.1.2-2 lets a server that does not accept a CONNECT of a version other than 5 send CONNACK 0x84 and obliges it to close; MQTT 3.1.1 MQTT-3.1.2-2 obliges a server to answer a Protocol Level it does not support with return code 0x01 and disconnect. A level-6 CONNECT is of neither version, and a broker that serves both is bound by both: the 3.1.1 statement is a MUST, the 5.0 one a MAY, so the 3.1.1 answer satisfies both texts and 0x84 satisfies only the 5.0 one. The broker sends the two-byte CONNACK 00 01; the witness accepts nothing, 0x84, or that answer, and asserts the close the 5.0 clause obliges within the refusal budget.",
       "finding": "a legacy CONNACK 0x01 passes the MQTT 5 guard, and ignoring CONNECT until the 3 s watchdog fires also passes the 5 s first read => change only the version byte of a valid MQTT 5 CONNECT, accept passive closure with at most a valid 0x84 CONNACK before one absolute deadline, and record legacy fallback separately. MQTT 5 §3.1.2.2 (https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)",
       "severity": "S"
     },
@@ -1427,7 +1431,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or whose refusal and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "a broker can send its refusal 2 s after accept and leave closure to the 3 s watchdog, inside the helper’s subsequent 1.5 s wait => measure from before TCP connect through passive EOF and treat an overrun as inconclusive.",
       "severity": "S",
       "reference": {
@@ -1457,7 +1464,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or whose answer and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent (a close by the CONNECT deadline does not pass), would fail this."
+      },
       "finding": "ignoring the malformed CONNECT passes because the 5 s first read accepts the watchdog’s EOF at 3 s => require EOF before an absolute pre-watchdog cutoff, including the first read.",
       "severity": "S"
     },
@@ -1505,7 +1515,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers a CONNECT of level 3 or level 6 with anything but return code 0x01, or whose refusal and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "a late 0x01 followed only by watchdog closure passes => require the exact CONNACK and passive EOF within one budget from connection start, and exercise a second unsupported level.",
       "severity": "S"
     },
@@ -1529,7 +1542,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but return code 0x02, or whose refusal and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "a late 0x02 for the empty persistent ClientId makes watchdog EOF look like refusal-driven closure => require 0x02 and EOF before the same absolute cutoff.",
       "severity": "S"
     },
@@ -1553,7 +1569,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers a 1,025-byte ClientId with anything but return code 0x02, or whose refusal and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "a late 0x02 for the 1,025-byte ClientId passes even when only the watchdog closes the connection => bound the complete refusal-and-EOF sequence from connection start.",
       "severity": "S",
       "reference": {
@@ -1583,7 +1602,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that, after a refusing CONNACK of return code 0x01 or 0x02, leaves the connection open past 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline) would fail this."
+      },
       "finding": "a late nonzero CONNACK can be followed by watchdog EOF and only return code 0x02 is exercised => use one absolute cutoff and exercise codes 0x01 and 0x02.",
       "severity": "S",
       "reference": {
@@ -1945,7 +1967,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that reads a PUBREL under any of the 15 flag values other than 0010, answers it with a DISCONNECT reason other than 0x81, or leaves the connection open with nothing more sent for 3 s, would fail this."
+      },
       "finding": "classifying invalid PUBREL flags as Not Authorized passes because any DISCONNECT reason ≥0x80 counts => retain all 15 flag values and require passive closure with 0x81 if the broker sends a reason.",
       "severity": "S"
     },
@@ -2279,7 +2304,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B (the profile's implementation of the clause's SHOULD), or whose 0x9B and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "a late 0x9B followed only by watchdog EOF passes => require 0x9B and EOF before one absolute cutoff and describe 0x9B as the profile’s implementation of the clause’s SHOULD.",
       "severity": "S",
       "reference": {
@@ -2781,7 +2809,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers a CONNECT whose Protocol Name is MQIsdp with anything but nothing or CONNACK 0x84, or whose answer and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "ignoring the wrong protocol name until the watchdog closes the connection passes as an immediate refusal => require passive EOF, with at most a valid 0x84 CONNACK, before one absolute pre-watchdog cutoff."
     },
     {
@@ -2962,7 +2993,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker whose CONNACK 0x85 for an empty ClientID and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent would fail this."
+      },
       "finding": "a late 0x85 can pass with watchdog closure alone => require the refusal and passive EOF before one absolute cutoff measured from connection start.",
       "reference": {
         "mosquitto": "2.1.4",
@@ -3015,7 +3049,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers a 3.1.1 CONNECT with the reserved flag set with a packet, or whose close is not read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent (an interrupted or timed-out read is never a close), would fail this."
+      },
       "finding": "a peer left open can be reported closed because read_within maps an interrupted read to Closed, and its relative timeout does not check elapsed connection age => retry interruptions and accept only EOF/reset observed before an absolute cutoff."
     },
     {
@@ -3244,7 +3281,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that reads a SUBSCRIBE under any of the 15 flag values other than 0010, answers it with a DISCONNECT reason other than 0x81 (Not Authorized among them), or leaves the connection open with nothing more sent for 3 s, would fail this."
+      },
       "finding": "classifying invalid SUBSCRIBE flags as Not Authorized passes for all 15 values => require passive closure with 0x81 if a DISCONNECT reason is sent.",
       "severity": "S"
     },
@@ -3294,7 +3334,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that reads an UNSUBSCRIBE under any of the 15 flag values other than 0010, answers it with a DISCONNECT reason other than 0x81, or leaves the connection open with nothing more sent for 3 s, would fail this."
+      },
       "finding": "classifying invalid UNSUBSCRIBE flags as Not Authorized passes for all 15 values => require passive closure with 0x81 if a DISCONNECT reason is sent.",
       "severity": "S"
     },
@@ -3344,7 +3387,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers an AUTH under any of the 15 nonzero flag values with anything but DISCONNECT 0x81 then the close, on a connection where a well-formed AUTH gets 0x82 (so the malformed header, not the authentication state, decides), would fail this."
+      },
       "finding": "ignoring all AUTH flags and silently closing for unsolicited Continue Authentication passes because this connection negotiated no Authentication Method => assert the malformed-header decision independently of authentication state and retain the wire closure check.",
       "severity": "S",
       "reference": {
@@ -4249,7 +4295,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that answers an unsupported Authentication Method with anything but nothing, CONNACK 0x8C or 0x87, or whose answer and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent, would fail this."
+      },
       "finding": "ignoring the unsupported Authentication Method until watchdog EOF passes as a silent refusal => require passive closure, with at most a valid 0x8C or 0x87 CONNACK, before one absolute cutoff.",
       "severity": "S"
     },
@@ -5180,7 +5229,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that sends a PUBACK before the admission of the QoS 1 PUBLISH is committed, or after COMMIT but before the store's answer reaches it, or whose PUBACK then does not carry the PUBLISH identifier with an accepting reason, would fail this."
+      },
       "finding": "the receipt confirms PUBACK during the held transaction kills the mutant, but a PUBACK sent after barrier release and before COMMIT passes => record successful commit and ACK emission for the same admission and assert their order alongside the wire identifier.",
       "severity": "S"
     },
@@ -5207,7 +5259,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that sends a PUBREC before the admission of the QoS 2 PUBLISH is committed, or after COMMIT but before the store's answer reaches it, or whose PUBREC then does not carry the PUBLISH identifier with reason 0x00, would fail this."
+      },
       "finding": "a same-identifier PUBREC sent between barrier release and COMMIT passes even though ownership is still pending => retain the pre-release wire check and assert successful commit precedes PUBREC emission for that admission.",
       "severity": "S"
     },
@@ -5308,7 +5363,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker that sends a 3.1.1 PUBREC before the admission is committed or before the store's answer reaches it, answers a duplicate before PUBREL otherwise than by PUBREC of the identifier or delivers it onward again, answers PUBREL otherwise than by PUBCOMP, or does not treat the identifier reused afterwards as a new owned message, would fail this."
+      },
       "finding": "a broker can pass the initial PUBREC check and then redeliver a duplicate or omit PUBCOMP because the publisher never sends a duplicate or PUBREL => verify commit-before-PUBREC, repeat PUBLISH before PUBREL, check one onward delivery and matching PUBCOMP, then reuse the identifier for a new payload.",
       "severity": "S"
     },
@@ -7624,7 +7682,10 @@
         "verdict": "weaker",
         "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "90def523",
+        "excludes": "A broker whose refusing CONNACK (reasons 0x83, 0x85, 0x8C and 0x9B; no 0x80 is provokable here) and close are not both read within 1.5 s of the moment before the TCP connect (half the broker's 3 s CONNECT deadline), nothing more being sent would fail this."
+      },
       "finding": "a late 0x83 followed only by watchdog closure passes, and the ≥0x80 boundary is untested => require CONNACK and passive EOF before one absolute cutoff and cover 0x80 plus another refusal code."
     },
     {
