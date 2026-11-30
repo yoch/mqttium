@@ -486,6 +486,18 @@ mutants! {
         "An MQTT 5 QoS 2 PUBLISH with DUP 1 is read with its identifier plus 1000, a new exchange (MQTT-4.3.3-10).";
     UserPropertyNulAccepted => "user-property-nul-accepted",
         "A U+0000 in either string of a received MQTT 5 User Property is accepted (MQTT-1.5.4-2).";
+    LegacyRedeliveryDupCleared => "legacy-redelivery-dup-cleared",
+        "An MQTT 3.1.1 QoS 1 PUBLISH sent again on a resumed session has DUP 0 (MQTT 3.1.1 MQTT-3.3.1-1).";
+    LegacyReusedQos1IdentifierDropped => "legacy-reused-qos1-identifier-dropped",
+        "An MQTT 3.1.1 QoS 1 PUBLISH that reuses the identifier of the previous one is taken for a duplicate and dropped (MQTT 3.1.1 MQTT-4.3.2-2).";
+    LegacyWillKeptAfterDisconnect => "legacy-will-kept-after-disconnect",
+        "After an MQTT 3.1.1 DISCONNECT the Will is not removed: the close is served as if no DISCONNECT had come (MQTT 3.1.1 MQTT-3.1.2-10).";
+    LegacySubackWrittenAsUnsuback => "legacy-suback-written-as-unsuback",
+        "An MQTT 3.1.1 SUBSCRIBE is answered with packet type 11 (UNSUBACK) instead of a SUBACK (MQTT 3.1.1 MQTT-3.8.4-1).";
+    LegacyUnsubackWrittenAsSuback => "legacy-unsuback-written-as-suback",
+        "An MQTT 3.1.1 UNSUBSCRIBE is answered with packet type 9 (SUBACK) instead of an UNSUBACK (MQTT 3.1.1 MQTT-3.10.4-4).";
+    LegacyTopicNamePlusAccepted => "legacy-topic-name-plus-accepted",
+        "An MQTT 3.1.1 PUBLISH Topic Name with + is accepted (MQTT 3.1.1 MQTT-3.3.2-2).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -1095,7 +1107,8 @@ pub fn topic_name_accepted(version: Version, bytes: &[u8]) -> bool {
                 || (wildcard(b'+') && active(Mutant::TopicNamePlusAccepted))
         }
         Version::V311 => {
-            (wildcard(b'#') || wildcard(b'+')) && active(Mutant::LegacyTopicNameWildcardAccepted)
+            ((wildcard(b'#') || wildcard(b'+')) && active(Mutant::LegacyTopicNameWildcardAccepted))
+                || (wildcard(b'+') && active(Mutant::LegacyTopicNamePlusAccepted))
         }
     }
 }
@@ -1373,13 +1386,14 @@ pub fn unsubscribe_filter(version: Version, filter: &[u8]) -> Option<Vec<u8>> {
 /// Whether the selected mutant drops this received MQTT 5 PUBLISH as a
 /// duplicate because it reuses the identifier of the previous one at its
 /// QoS (1 or 2).
-pub fn reused_identifier_dropped(qos2: bool, id: u16) -> bool {
+pub fn reused_identifier_dropped(version: Version, qos2: bool, id: u16) -> bool {
     use std::sync::atomic::AtomicU32;
     static LAST: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-    let mutant = if qos2 {
-        Mutant::ReusedQos2IdentifierDropped
-    } else {
-        Mutant::ReusedQos1IdentifierDropped
+    let mutant = match (version, qos2) {
+        (Version::V5, true) => Mutant::ReusedQos2IdentifierDropped,
+        (Version::V5, false) => Mutant::ReusedQos1IdentifierDropped,
+        (Version::V311, false) => Mutant::LegacyReusedQos1IdentifierDropped,
+        (Version::V311, true) => return false,
     };
     if selected() != Some(mutant) {
         return false;

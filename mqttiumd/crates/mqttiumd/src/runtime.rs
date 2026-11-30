@@ -2056,8 +2056,12 @@ impl Runtime<'_> {
             #[cfg(feature = "mutants")]
             let will_disconnect = if will_disconnect == Some(false)
                 && peer.will_managed
-                && crate::mutant::active(crate::mutant::Mutant::WillKeptAfterNormalDisconnect)
-            {
+                && crate::mutant::active(match peer.version {
+                    Some(codec::Version::V311) => {
+                        crate::mutant::Mutant::LegacyWillKeptAfterDisconnect
+                    }
+                    _ => crate::mutant::Mutant::WillKeptAfterNormalDisconnect,
+                }) {
                 None
             } else {
                 will_disconnect

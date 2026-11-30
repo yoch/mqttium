@@ -1186,12 +1186,17 @@ fn clean_start_is_processed_both_ways() {
 /// the second after the first exchange completed: the answer to the second,
 /// and the payloads the subscriber reads up to the marker.
 fn identifier_reused(qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
+    identifier_reused_at(V5, qos, client_id)
+}
+
+/// As `identifier_reused`, the publisher at `level`.
+fn identifier_reused_at(level: u8, qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V5, client_id);
     subscribe(&mut subscriber, V5, 1, b"ri/t", 0, 0);
     subscribe(&mut subscriber, V5, 2, b"ri/marker", 0, 0);
-    let mut publisher = connected(&broker, V5, b"reuse-publisher");
-    publisher.send(&publish(V5, qos, 5, b"ri/t", &[], b"one"));
+    let mut publisher = connected(&broker, level, b"reuse-publisher");
+    publisher.send(&publish(level, qos, 5, b"ri/t", &[], b"one"));
     let first = publisher.read();
     if qos == 2 {
         assert_eq!(
@@ -1212,7 +1217,7 @@ fn identifier_reused(qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
             "conformance-guard: puback"
         );
     }
-    publisher.send(&publish(V5, qos, 5, b"ri/t", &[], b"two"));
+    publisher.send(&publish(level, qos, 5, b"ri/t", &[], b"two"));
     let answer = publisher.read();
     if qos == 2 && answer == Read1::Packet(0x50, vec![0, 5]) {
         publisher.send(&[0x62, 2, 0, 5]);
@@ -1282,6 +1287,127 @@ fn a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only() {
             && complete == Read1::Packet(0x70, vec![0, 7])
             && payloads == [b"once".to_vec()],
         "conformance-assert: resent-qos2-pubrec-only ({answer:02x?}, {complete:02x?}, {payloads:?})"
+    );
+}
+
+/// A level-4 CONNECT with CleanSession 0: the client and Session Present.
+fn legacy_session(broker: &Broker, client_id: &[u8]) -> (Client, bool) {
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &connect_body(V311, 0x00, client_id, &[])));
+    let read = client.read();
+    assert!(
+        is_success(&read),
+        "conformance-guard: connected ({read:02x?})"
+    );
+    let Read1::Packet(_, body) = read else {
+        unreachable!()
+    };
+    (client, body[0] & 1 == 1)
+}
+
+#[test]
+fn a_message_is_added_to_a_legacy_offline_session() {
+    let broker = Broker::start();
+    let (mut first, _) = legacy_session(&broker, b"legacy-offline");
+    subscribe(&mut first, V311, 1, b"lo/t", 1, 1);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let mut publisher = connected(&broker, V5, b"legacy-offline-publisher");
+    publish_acknowledged(&mut publisher, V5, 4, b"lo/t", &[], b"owed");
+    let (mut second, present) = legacy_session(&broker, b"legacy-offline");
+    assert!(present, "conformance-guard: resumed");
+    let delivered = subscribe_resumed(&mut second, V311, b"lo/marker", b"lo/t", b"owed")
+        || delivered_within_markers(
+            &mut second,
+            &mut publisher,
+            V311,
+            b"lo/marker",
+            b"lo/t",
+            b"owed",
+        );
+    assert!(
+        delivered,
+        "conformance-assert: legacy-offline-session-gets-message"
+    );
+}
+
+#[test]
+fn a_legacy_redelivered_publish_has_dup_1() {
+    let broker = Broker::start();
+    let (mut first, _) = legacy_session(&broker, b"legacy-redelivery");
+    subscribe(&mut first, V311, 1, b"lr/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"legacy-redelivery-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"lr/t", &[], b"again");
+    let read = first.read();
+    let Read1::Packet(sent, body) = &read else {
+        panic!("conformance-guard: first-delivery ({read:02x?})");
+    };
+    assert!(
+        *sent & 0x0e == 0x02,
+        "conformance-guard: first-send-qos1-dup0 ({sent:02x})"
+    );
+    let id = [body[6], body[7]];
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let (mut second, present) = legacy_session(&broker, b"legacy-redelivery");
+    assert!(present, "conformance-guard: resumed");
+    let again = second.read();
+    assert!(
+        matches!(&again, Read1::Packet(first, body) if *first & 0x0e == 0x0a && body[6..8] == id),
+        "conformance-assert: legacy-redelivery-dup-1 ({again:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message() {
+    let (answer, payloads) = identifier_reused_at(V311, 1, b"legacy-reuse-1");
+    assert!(
+        answer == Read1::Packet(0x40, vec![0, 5]) && payloads == [b"one".to_vec(), b"two".to_vec()],
+        "conformance-assert: legacy-qos1-reuse-is-new ({answer:02x?}, {payloads:?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_is_answered_with_a_suback() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V311, b"legacy-suback-answer");
+    client.send(&subscribe_request(V311, 0x0102, b"sa/t", 1));
+    let read = client.read();
+    assert!(
+        matches!(&read, Read1::Packet(0x90, body) if body[..2] == [1, 2]),
+        "conformance-assert: legacy-suback-sent ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_is_answered_with_an_unsuback() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V311, b"legacy-unsuback-answer");
+    let mut body = 0x0304u16.to_be_bytes().to_vec();
+    bytes_field(b"x/none", &mut body);
+    client.send(&packet(0xa2, &body));
+    let read = client.read();
+    assert_eq!(
+        read,
+        Read1::Packet(0xb0, vec![3, 4]),
+        "conformance-assert: legacy-unsuback-sent"
+    );
+}
+
+#[test]
+fn a_legacy_publish_topic_name_has_no_wildcard() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V311, b"legacy-wildcard-topic");
+    client.send(&publish(V311, 1, 6, b"a/+", &[], b"x"));
+    let read = client.read();
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-topic-name-no-wildcard"
     );
 }
 

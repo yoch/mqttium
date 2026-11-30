@@ -727,6 +727,33 @@ fn a_legacy_will_with_will_retain_1_is_published_retained() {
     );
 }
 
+#[test]
+fn the_legacy_will_is_removed_after_disconnect() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"will-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V311, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(V311, b"will-removed", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    will.send(&[0xe0, 0]);
+    assert_eq!(
+        will.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    // CleanSession 1: the session ends with its connection; a Will still
+    // held would be published then.
+    let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    assert!(
+        payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
+        "conformance-assert: legacy-will-removed-after-disconnect ({payloads:?})"
+    );
+}
+
 // -- Slice 5: Will Retain 0, no Will ------------------------------------
 
 /// A Will with Will Retain 0 is published after a lost connection (guard);

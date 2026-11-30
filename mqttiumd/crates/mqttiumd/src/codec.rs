@@ -987,9 +987,8 @@ fn publish(
         Some(identifier(&mut input)?)
     };
     #[cfg(feature = "mutants")]
-    if version == Version::V5
-        && let Some(id) = packet_id
-        && crate::mutant::reused_identifier_dropped(qos == Qos::ExactlyOnce, id.get())
+    if let Some(id) = packet_id
+        && crate::mutant::reused_identifier_dropped(version, qos == Qos::ExactlyOnce, id.get())
     {
         return Ok(Packet::Core(InboundPacket::Pingreq));
     }
@@ -1980,7 +1979,16 @@ pub fn encode_frame_bytes(
                 crate::mutant::ack_identifier(version, false, packet_id.get()).to_be_bytes();
             #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
-            let mut bytes = FrameBytes::from_slice(&[0x90, (2 + codes.len()) as u8, high, low]);
+            #[cfg(feature = "mutants")]
+            let first =
+                if crate::mutant::active(crate::mutant::Mutant::LegacySubackWrittenAsUnsuback) {
+                    0xb0
+                } else {
+                    0x90
+                };
+            #[cfg(not(feature = "mutants"))]
+            let first = 0x90;
+            let mut bytes = FrameBytes::from_slice(&[first, (2 + codes.len()) as u8, high, low]);
             #[cfg(feature = "mutants")]
             if codes.iter().any(|&code| code > 2)
                 && crate::mutant::active(crate::mutant::Mutant::SubackV311ReasonPassthrough)
@@ -2036,6 +2044,10 @@ pub fn encode_frame_bytes(
                     &[0xb0, 2, high, low],
                     4,
                 )));
+            }
+            #[cfg(feature = "mutants")]
+            if crate::mutant::active(crate::mutant::Mutant::LegacyUnsubackWrittenAsSuback) {
+                return Ok(FrameBytes::from_slice(&[0x90, 2, high, low]));
             }
             Ok(FrameBytes::from_slice(&[0xb0, 2, high, low]))
         }
@@ -2418,9 +2430,11 @@ fn encode_publication_segments(
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;
     #[cfg(feature = "mutants")]
     let dup = dup
-        && !(version == Version::V5
-            && matches!(packet, Some((_, Qos::AtLeastOnce)))
-            && crate::mutant::active(crate::mutant::Mutant::RedeliveryDupCleared));
+        && !(matches!(packet, Some((_, Qos::AtLeastOnce)))
+            && crate::mutant::active(match version {
+                Version::V5 => crate::mutant::Mutant::RedeliveryDupCleared,
+                Version::V311 => crate::mutant::Mutant::LegacyRedeliveryDupCleared,
+            }));
     #[cfg(feature = "mutants")]
     let dup = dup
         || (matches!(packet, Some((_, Qos::ExactlyOnce)))
