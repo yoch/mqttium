@@ -3945,6 +3945,193 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
       "mutant_does": "An empty retained PUBLISH leaves the retained message"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "the_will_is_removed_after_a_disconnect_0x00",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "the_will_is_removed_after_a_disconnect_0x00"
+      },
+      "assertion": "will-removed-after-normal-disconnect",
+      "mutant": {
+        "runtime": "will-kept-after-normal-disconnect"
+      },
+      "mutant_does": "After DISCONNECT 0x00 the Will is not removed; the close is served as a loss"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-1.5.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_leading_bom_is_kept",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_leading_bom_is_kept"
+      },
+      "assertion": "leading-bom-kept",
+      "mutant": {
+        "runtime": "bom-stripped"
+      },
+      "mutant_does": "A leading U+FEFF of an MQTT 5 Topic Name is stripped"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_will_flag_1_stores_the_will",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_will_flag_1_stores_the_will"
+      },
+      "assertion": "will-stored",
+      "mutant": {
+        "runtime": "will-dropped-at-connect"
+      },
+      "mutant_does": "The Will of a CONNECT with Will Flag 1 is not stored"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-15",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_will_with_will_retain_1_is_published_retained",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_will_with_will_retain_1_is_published_retained"
+      },
+      "assertion": "will-published-retained",
+      "mutant": {
+        "runtime": "will-retain-cleared"
+      },
+      "mutant_does": "A Will with Will Retain 1 is stored with Will Retain 0"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-17",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_will_with_will_retain_1_is_published_retained",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_will_with_will_retain_1_is_published_retained"
+      },
+      "assertion": "legacy-will-published-retained",
+      "mutant": {
+        "runtime": "legacy-will-retain-cleared"
+      },
+      "mutant_does": "A 3.1.1 Will with Will Retain 1 is stored with Will Retain 0"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-11",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "will_qos_without_the_will_flag_is_refused",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "will_qos_without_the_will_flag_is_refused"
+      },
+      "assertion": "v5-will-qos-without-flag-refused",
+      "mutant": {
+        "runtime": "will-qos-without-flag-accepted"
+      },
+      "mutant_does": "Will QoS bits without the Will Flag are accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-13",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "will_retain_without_the_will_flag_is_refused",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "will_retain_without_the_will_flag_is_refused"
+      },
+      "assertion": "v5-will-retain-without-flag-refused",
+      "mutant": {
+        "runtime": "will-retain-without-flag-accepted"
+      },
+      "mutant_does": "Will Retain without the Will Flag is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.3-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "no_local_keeps_a_client_s_own_publication_from_it",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "no_local_keeps_a_client_s_own_publication_from_it"
+      },
+      "assertion": "no-local-not-forwarded",
+      "mutant": {
+        "runtime": "no-local-ignored"
+      },
+      "mutant_does": "No Local is read as 0"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-13",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_response_topic_must_be_utf8",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_response_topic_must_be_utf8"
+      },
+      "assertion": "response-topic-utf8",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.2-13-both-layers.mutant"
+      },
+      "mutant_does": "The Response Topic is read without the UTF-8 check, in the codec and in the contract"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-14",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_response_topic_has_no_wildcard",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_response_topic_has_no_wildcard"
+      },
+      "assertion": "response-topic-no-wildcard",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.2-14-both-layers.mutant"
+      },
+      "mutant_does": "A Response Topic with a wildcard is accepted by the codec and the contract"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-19",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_content_type_must_be_utf8",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_content_type_must_be_utf8"
+      },
+      "assertion": "content-type-utf8",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.2-19-both-layers.mutant"
+      },
+      "mutant_does": "The Content Type is read without the UTF-8 check, in the codec and in the contract"
     }
   ]
 }
