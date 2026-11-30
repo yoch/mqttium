@@ -2970,7 +2970,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7.mutant"
       },
-      "mutant_does": "A started delivery that does not yet await PUBCOMP is subject to Message Expiry: the unacknowledged QoS 2 PUBLISH is dropped at expiry"
+      "mutant_does": "A started delivery that does not yet await PUBCOMP is subject to Message Expiry: the unacknowledged QoS 2 PUBLISH is dropped at expiry",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 resumes the session (Session Present 1) but sends nothing before the fresh marker: the unacknowledged QoS 2 PUBLISH whose Message Expiry passed while the subscriber was away is not sent again, contrary to the statement (the sender MUST NOT apply expiry once the PUBLISH has been sent). The same was observed earlier for QoS 1 with the witness this claim replaced."
+      }
     },
     {
       "version": "5.0",
@@ -3004,7 +3010,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7-released.mutant"
       },
-      "mutant_does": "A delivery awaiting PUBCOMP is subject to Message Expiry: its PUBREL is not sent again after expiry"
+      "mutant_does": "A delivery awaiting PUBCOMP is subject to Message Expiry: its PUBREL is not sent again after expiry",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "reference-deviates",
+        "note": "Not graded at this assertion: the witness stops at the earlier `sent-qos2-publish-not-expired`. Its transcript shows no PUBREL of the released message before the marker either: Mosquitto 2.1.4 also drops the PUBREL phase of an expired message on resume."
+      }
     },
     {
       "version": "5.0",
