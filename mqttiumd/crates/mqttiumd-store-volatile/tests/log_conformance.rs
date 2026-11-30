@@ -2385,3 +2385,49 @@ fn log_and_its_rotations_are_owner_only_under_umask_022() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review 2, B2: a v2 log written before its footers were keyed has a
+/// 24-byte header and no marker of its own; its first frame's bytes can,
+/// by coincidence, satisfy the check of the keyed header. Only the keyed
+/// layout sets its flag: a v2 header without it is refused, typed, and
+/// the file is left as it was. The fixture is such a coincidence: a legacy
+/// header, then frame-shaped bytes whose bytes 40..44 are the CRC-32C of
+/// the 40 before them, with and without bytes after them.
+#[test]
+fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() {
+    for trailing in [0usize, 300] {
+        let dir = temp_dir("legacy-v2-coincident");
+        let path = dir.join("store.sqlite");
+        let wal_path = dir.join("store.sqlite.mlog");
+        let limits = fixture_limits();
+        drop(
+            LogStore::open_or_create(&path, StoreIncarnation::new(3), limits, None, false)
+                .expect("log"),
+        );
+        let keyed = std::fs::read(&wal_path).unwrap();
+        // The legacy header: magic, version 2, flags 0, incarnation,
+        // base revision (those of the checkpoint).
+        let mut legacy = keyed[..24].to_vec();
+        legacy[6..8].copy_from_slice(&0u16.to_be_bytes());
+        // A first frame: its length, then body bytes.
+        legacy.extend_from_slice(&64u32.to_be_bytes());
+        legacy.extend((0..12).map(|i| 0xA0 + i as u8));
+        let crc = crc32c_bitwise(&legacy[..40]);
+        legacy.extend_from_slice(&crc.to_be_bytes());
+        legacy.extend((0..trailing).map(|i| (i % 251) as u8 | 1));
+        std::fs::write(&wal_path, &legacy).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("a legacy v2 log is refused");
+        assert!(
+            matches!(err, OpenError::UnsupportedLogFormat),
+            "{trailing} trailing bytes: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            legacy,
+            "{trailing} trailing bytes: the file is left as it was"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
