@@ -246,8 +246,6 @@ pub(super) fn finish_threaded(
         drain(writer, &mut steps);
         thread::sleep(Duration::from_millis(2));
     }
-    // The answer to Stop may still be in the lane of a writer that ended.
-    drain(writer, &mut steps);
     #[cfg(test)]
     if let Some(seam) = AT_WRITER_DEADLINE.with(|seam| seam.borrow_mut().take()) {
         seam(writer);
@@ -260,6 +258,10 @@ pub(super) fn finish_threaded(
         return Err(Failure::plain("writer_shutdown_deadline"));
     }
     let writer_result = writer.join_finished();
+    // The answer to Stop may still be in the lane of the writer that ended:
+    // read once it is joined, so every reply it published is seen, even
+    // one published after the last read of the loop.
+    drain(writer, &mut steps);
     steps.reach(events, "writer_joined");
     // What the writer counted while it stopped precedes `stopped`, and a
     // journal that lost a record, whoever wrote it, is not a clean stop.
