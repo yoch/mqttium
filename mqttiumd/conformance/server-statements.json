@@ -910,12 +910,17 @@
         "id": "MQTT-3.1.3-11",
         "feature": "will",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "an_ill_formed_utf8_will_topic_is_refused_then_closed",
+            "assertion": "will-topic-utf8"
+          }
         ],
-        "note": "The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted. Slice 5: the wire witness `crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed` (Will Topic w/FF: no success CONNACK, closed) passes, but is not certified: a codec mutant that reads the Will Topic without its UTF-8 check survives, because the contract layer checks the Will Topic again (`will.rs`); there is no single decision point."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed`): a valid Will Topic is accepted (guard); the Will Topic w/FF gets no success CONNACK and the connection is closed (`will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
         "id": "MQTT-3.1.3-12",
@@ -4949,12 +4954,17 @@
         "id": "MQTT-3.1.3-10",
         "feature": "will",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:client_connect"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack",
+            "assertion": "legacy-will-topic-utf8"
+          }
         ],
-        "note": "The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted. Slice 5: the wire witness `crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack` passes, but is not certified: the codec mutant survives behind the contract layer's own check of the Will Topic (no single decision point)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack`, level 4): the Will Topic w/FF is closed without any packet (`legacy-will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
         "id": "MQTT-3.1.3-11",
@@ -5322,12 +5332,17 @@
         "id": "MQTT-3.3.1-7",
         "feature": "retained",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_qos0_retained_publish_discards_the_retained_message",
+            "assertion": "legacy-qos0-retained-discards"
+          }
         ],
-        "note": "A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026). Slice 5: the wire witness `crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message` (a QoS 0 retained \"new\" after a retained \"old\", then a SUBSCRIBE on the same connection: the replay is not \"old\") passes, but is not certified: both mutants tried (core: route the QoS 0 retained PUBLISH to the plain QoS 0 path; store: skip the replacement of a QoS 0 retained publication) make the broker close the connection (refusal or cost mismatch), a crash rather than an observation of the kept message. A mutant needs the QoS 0 retained command to complete without replacing, which the store's cost check forbids."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message`, level 4): after a retained QoS 1 \"old\", a QoS 0 retained \"new\" then a SUBSCRIBE of the topic on the same connection: the first PUBLISH it reads is not \"old\" (`legacy-qos0-retained-discards`). Diff mutant `MQTT-3.3.1-7-both-layers.mutant`. Two layers: the dispatcher sends a retained QoS 0 PUBLISH to `plan_retained_qos0`, and `plan_qos0_packet` admits only `retain: false` (its precondition, closing as a Protocol Error otherwise). The mutant changes both; the dispatcher alone made the broker close the connection. The SHOULD (store the QoS 0 message) is not asserted. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0) A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026)."
       },
       {
         "id": "MQTT-3.3.1-8",
@@ -5353,12 +5368,22 @@
         "id": "MQTT-3.3.1-9",
         "feature": "retained",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_live_delivery_has_retain_0",
+            "assertion": "legacy-live-retain-0"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_level_5_rap_route_resumed_at_level_4_gets_retain_0",
+            "assertion": "legacy-resumed-rap-retain-0"
+          }
         ],
-        "note": "For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised. Slice 5: the wire witness `crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0` (a retained live publication reaches a level-4 subscriber with RETAIN 0) passes, but is not certified: a mutant of the writer's 3.1.1 clearing (sink.rs, delivery_shard.rs) survives, because the core's retain mask already clears RETAIN for a 3.1.1 subscription (Retain As Published 0); two independent decision points."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0`, level 4): a level-4 subscriber of a live retained QoS 1 publication reads it with RETAIN 0 (`legacy-live-retain-0`). Diff mutant `MQTT-3.3.1-9-both-layers.mutant`. The mutant sets every target of the core retain mask and keeps RETAIN in the 3.1.1 writer together; the writer alone is certified by the cross-level claim of this row. Previous note: Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_level_5_rap_route_resumed_at_level_4_gets_retain_0`, level 4): a session made at level 5 with a Retain As Published 1 subscription, resumed at level 4: a live retained QoS 1 publication arrives with RETAIN 0. For that route the core retain mask keeps RETAIN; only the 3.1.1 writer clears it (`runtime/sink.rs`, `delivery_shard.rs`, through `codec::legacy_live_retain_kept`) (`legacy-resumed-rap-retain-0`). Runtime mutant `legacy-live-retain-kept`. A route made at level 4 has RAP 0 and is cleared by both layers: `a_legacy_live_delivery_has_retain_0`, claim with the diff mutant `MQTT-3.3.1-9-both-layers.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit) For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised."
       },
       {
         "id": "MQTT-3.3.1-10",
