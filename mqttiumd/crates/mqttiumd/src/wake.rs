@@ -172,6 +172,9 @@ struct LaneInner<T> {
     capacity: usize,
     senders: usize,
     receiver_alive: bool,
+    /// Closed to its senders by a [`LaneCloser`]: every send fails as if
+    /// the receiver had gone, and what the lane holds stays for it.
+    closed: bool,
     send_waiters: usize,
     recv_waiters: usize,
 }
@@ -223,7 +226,7 @@ impl<T> LaneSender<T> {
         let Ok(mut inner) = self.shared.inner.lock() else {
             return Err(TrySendError::Disconnected(value));
         };
-        if !inner.receiver_alive {
+        if !inner.receiver_alive || inner.closed {
             return Err(TrySendError::Disconnected(value));
         }
         if inner.queue.len() >= inner.capacity {
@@ -243,7 +246,7 @@ impl<T> LaneSender<T> {
         let Ok(mut inner) = self.shared.inner.lock() else {
             return Err(SendError(value));
         };
-        while inner.receiver_alive && inner.queue.len() >= inner.capacity {
+        while inner.receiver_alive && !inner.closed && inner.queue.len() >= inner.capacity {
             inner.send_waiters += 1;
             inner = match self.shared.not_full.wait(inner) {
                 Ok(guard) => guard,
@@ -251,7 +254,7 @@ impl<T> LaneSender<T> {
             };
             inner.send_waiters -= 1;
         }
-        if !inner.receiver_alive {
+        if !inner.receiver_alive || inner.closed {
             return Err(SendError(value));
         }
         inner.queue.push_back(value);
@@ -275,7 +278,7 @@ impl<T> LaneSender<T> {
         let Ok(mut inner) = self.shared.inner.lock() else {
             return None;
         };
-        if !inner.receiver_alive {
+        if !inner.receiver_alive || inner.closed {
             return None;
         }
         let room = inner.capacity.saturating_sub(inner.queue.len());
@@ -410,6 +413,13 @@ impl<T> LaneReceiver<T> {
         (take, false)
     }
 
+    /// A handle that closes this lane to its senders from another thread.
+    pub fn closer(&self) -> LaneCloser<T> {
+        LaneCloser {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     #[cfg(test)]
     pub fn try_iter(&self) -> impl Iterator<Item = T> + '_ {
         std::iter::from_fn(|| self.try_recv().ok())
@@ -456,6 +466,26 @@ impl<T> LaneReceiver<T> {
     }
 }
 
+/// Closes a lane to its senders without being its receiver: from
+/// [`Self::close`] on, every send fails `Disconnected`, under the lane's
+/// own lock, so a send either took its place before the close or is
+/// refused. What the lane already holds stays for the receiver.
+#[derive(Debug)]
+pub struct LaneCloser<T> {
+    shared: Arc<LaneShared<T>>,
+}
+
+impl<T> LaneCloser<T> {
+    pub fn close(&self) {
+        if let Ok(mut inner) = self.shared.inner.lock() {
+            inner.closed = true;
+            if inner.send_waiters > 0 {
+                self.shared.not_full.notify_all();
+            }
+        }
+    }
+}
+
 /// A bounded FIFO lane without per-message `mpsc` waker overhead.
 #[must_use]
 pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
@@ -466,6 +496,7 @@ pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
             capacity: slots,
             senders: 1,
             receiver_alive: true,
+            closed: false,
             send_waiters: 0,
             recv_waiters: 0,
         }),

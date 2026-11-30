@@ -221,6 +221,9 @@ pub(super) fn finish_threaded(
         steps.reach(events, "shards_joined");
     }
     steps.reach(events, "writer_stop_requested");
+    // Closed before Stop can be accepted: a shard's submission either
+    // precedes Stop in the writer's lanes or is refused.
+    writer.close_shard_lanes();
     // Stop is queued after already accepted work. No accepted command is called rejected.
     let deadline = Instant::now() + Duration::from_secs(5);
     let drain = |writer: &mut Writer, steps: &mut StopSteps| {

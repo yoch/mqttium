@@ -808,7 +808,16 @@ pub struct Writer {
     /// the writer thread or starving write batches on the control lane.
     has_expiring: Arc<AtomicBool>,
     shard_handles: Vec<ShardStoreHandle>,
+    /// Close the request and control lanes of every delivery shard
+    /// (`Self::close_shard_lanes`).
+    shard_closers: Vec<ShardLaneCloser>,
     handle: Option<JoinHandle<Result<(), Failure>>>,
+}
+
+/// The two lanes a delivery shard submits on, closable by the coordinator.
+struct ShardLaneCloser {
+    requests: crate::wake::LaneCloser<Request>,
+    controls: crate::wake::LaneCloser<ControlRequest>,
 }
 impl Writer {
     pub fn spawn(
@@ -866,6 +875,17 @@ impl Writer {
         )
     }
 
+    /// Closes every delivery shard's request and control lane to the shard:
+    /// from here on a shard, even one left running past its deadline, can
+    /// submit nothing to this writer. What the lanes already hold is still
+    /// the writer's to read.
+    pub(crate) fn close_shard_lanes(&self) {
+        for lanes in &self.shard_closers {
+            lanes.requests.close();
+            lanes.controls.close();
+        }
+    }
+
     /// Takes the dedicated `ShardStoreHandle`s created for `extra_owners`.
     pub(crate) fn take_shard_handles(&mut self) -> Vec<ShardStoreHandle> {
         std::mem::take(&mut self.shard_handles)
@@ -917,10 +937,15 @@ impl Writer {
             closed: false,
         });
         let mut shard_handles = Vec::with_capacity(extra_owners);
+        let mut shard_closers = Vec::with_capacity(extra_owners);
         for _ in 0..extra_owners {
             let (stx, srx) = crate::wake::signalled(QUEUE, &requests);
             let (srtx, srrx) = crate::wake::bounded(QUEUE * 2);
             let (sctx, scrx) = crate::wake::signalled(CONTROL_QUEUE, &requests);
+            shard_closers.push(ShardLaneCloser {
+                requests: srx.closer(),
+                controls: scrx.closer(),
+            });
             let (scctx, sccrx) = crate::wake::bounded(CONTROL_QUEUE);
             let swake = crate::wake::Wake::new();
             lanes.push(OwnerLane {
@@ -1499,6 +1524,7 @@ impl Writer {
             wake,
             has_expiring,
             shard_handles,
+            shard_closers,
             handle: Some(handle),
         })
     }
