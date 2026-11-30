@@ -562,6 +562,100 @@ fn a_puback_carries_a_puback_reason() {
     );
 }
 
+/// A QoS 1 and a QoS 2 exchange of a publisher, then the QoS 2 delivery
+/// of a subscriber: (PUBACK, PUBREC, PUBCOMP) read by the publisher and the
+/// PUBREL read by the subscriber, with the identifiers sent.
+fn exchanges(level: u8) -> ([Read1; 3], Read1, [u8; 2]) {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"ack-subscriber");
+    subscribe(&mut subscriber, level, 1, b"a/2", 2, 2);
+    let mut publisher = connected(&broker, level, b"ack-publisher");
+    let publish = |qos: u8, id: u16| {
+        let mut body = Vec::new();
+        bytes_field(b"a/2", &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"ack");
+        packet(0x30 | (qos << 1), &body)
+    };
+    publisher.send(&publish(1, 0x0a0b));
+    let puback = publisher.read();
+    publisher.send(&publish(2, 0x0c0d));
+    let pubrec = publisher.read();
+    publisher.send(&[0x62, 2, 0x0c, 0x0d]);
+    let pubcomp = publisher.read();
+    // The subscriber's first delivery (QoS 1, from the QoS 1 publication)
+    // is acknowledged; the second is QoS 2.
+    let mut pubrel = Read1::Closed;
+    let mut sent = [0, 0];
+    for _ in 0..2 {
+        let Read1::Packet(first, body) = subscriber.read() else {
+            panic!("conformance-guard: delivery");
+        };
+        assert!(first >> 4 == 3, "conformance-guard: delivery ({first:02x})");
+        let id = [body[5], body[6]];
+        match (first >> 1) & 3 {
+            1 => subscriber.send(&[0x40, 2, id[0], id[1]]),
+            2 => {
+                subscriber.send(&[0x50, 2, id[0], id[1]]);
+                pubrel = subscriber.read();
+                sent = id;
+                subscriber.send(&[0x70, 2, id[0], id[1]]);
+            }
+            _ => panic!("conformance-guard: qos ({first:02x})"),
+        }
+    }
+    ([puback, pubrec, pubcomp], pubrel, sent)
+}
+
+fn ack_of(read: &Read1, kind: u8) -> Option<[u8; 2]> {
+    match read {
+        Read1::Packet(first, body) if *first == kind && body.len() >= 2 => Some([body[0], body[1]]),
+        _ => None,
+    }
+}
+
+#[test]
+fn acknowledgements_carry_the_identifier_they_answer() {
+    let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);
+    assert!(
+        matches!(pubrec, Read1::Packet(0x50, _)),
+        "conformance-assert: qos2-answered-by-pubrec ({pubrec:02x?})"
+    );
+    assert_eq!(
+        ack_of(&puback, 0x40),
+        Some([0x0a, 0x0b]),
+        "conformance-assert: puback-identifier ({puback:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubrec, 0x50),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: pubrec-identifier ({pubrec:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubcomp, 0x70),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: pubcomp-identifier ({pubcomp:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubrel, 0x62),
+        Some(sent),
+        "conformance-assert: pubrel-identifier ({pubrel:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_pubrec_carries_the_identifier_of_its_publish() {
+    let ([_, pubrec, _], _, _) = exchanges(V311);
+    assert_eq!(
+        ack_of(&pubrec, 0x50),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: legacy-pubrec-identifier ({pubrec:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

@@ -354,6 +354,18 @@ mutants! {
         "An MQTT 5 DISCONNECT with flags 0001 (0xE1) is read as a normal DISCONNECT (MQTT-3.14.1-1).";
     LegacyDisconnectFlags0010Accepted => "legacy-disconnect-flags-0010-accepted",
         "An MQTT 3.1.1 DISCONNECT with flags 0010 (0xE2) is read as a normal DISCONNECT (MQTT 3.1.1 MQTT-3.14.1-1).";
+    PubackIdentifierShifted => "puback-identifier-shifted",
+        "An MQTT 5 PUBACK carries the identifier of its PUBLISH plus one (MQTT-4.3.2-4).";
+    PubrecIdentifierShifted => "pubrec-identifier-shifted",
+        "An MQTT 5 PUBREC carries the identifier of its PUBLISH plus one (MQTT-4.3.3-8).";
+    LegacyPubrecIdentifierShifted => "legacy-pubrec-identifier-shifted",
+        "An MQTT 3.1.1 PUBREC carries the identifier of its PUBLISH plus one (MQTT 3.1.1 MQTT-4.3.3-2).";
+    PubcompIdentifierShifted => "pubcomp-identifier-shifted",
+        "An MQTT 5 PUBCOMP carries the identifier of its PUBREL plus one (MQTT-4.3.3-11).";
+    PubrelIdentifierShifted => "pubrel-identifier-shifted",
+        "An MQTT 5 PUBREL carries the identifier of its PUBREC plus one (MQTT-4.3.3-4).";
+    PubrecAsPuback => "pubrec-as-puback",
+        "An MQTT 5 QoS 2 PUBLISH is answered with a PUBACK in place of its PUBREC (MQTT-3.3.4-1).";
     LegacyWillWithoutFlag => "legacy-will-without-flag",
         "An MQTT 3.1.1 CONNECT without the Will Flag gets a Will on w/t (MQTT 3.1.1 MQTT-3.1.2-12).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",
@@ -743,6 +755,24 @@ pub fn empty_filter_accepted(version: Version) -> bool {
         Version::V5 => Mutant::EmptyFilterAccepted,
         Version::V311 => Mutant::LegacyEmptyFilterAccepted,
     })
+}
+
+/// The identifier an acknowledgement of first byte `first` writes under
+/// the selected mutant.
+pub fn inbound_ack_identifier(version: Version, first: u8, id: u16) -> u16 {
+    let mutant = match (version, first) {
+        (Version::V5, 0x40) => Mutant::PubackIdentifierShifted,
+        (Version::V5, 0x50) => Mutant::PubrecIdentifierShifted,
+        (Version::V311, 0x50) => Mutant::LegacyPubrecIdentifierShifted,
+        (Version::V5, 0x70) => Mutant::PubcompIdentifierShifted,
+        (Version::V5, 0x62) => Mutant::PubrelIdentifierShifted,
+        _ => return id,
+    };
+    if active(mutant) {
+        id.wrapping_add(1).max(1)
+    } else {
+        id
+    }
 }
 
 /// The Will Retain of a stored Will under the selected mutant.

@@ -1677,7 +1677,20 @@ pub fn encode_frame_bytes(
         } else {
             reason
         };
+        #[cfg(feature = "mutants")]
+        let id =
+            crate::mutant::inbound_ack_identifier(version, first, packet_id.get()).to_be_bytes();
+        #[cfg(not(feature = "mutants"))]
         let id = packet_id.get().to_be_bytes();
+        #[cfg(feature = "mutants")]
+        let first = if first == 0x50
+            && version == Version::V5
+            && crate::mutant::active(crate::mutant::Mutant::PubrecAsPuback)
+        {
+            0x40
+        } else {
+            first
+        };
         Ok(if reason == 0 {
             FrameBytes::from_slice(&[first, 2, id[0], id[1]])
         } else {
@@ -1691,6 +1704,11 @@ pub fn encode_frame_bytes(
     if version == Version::V5 {
         return match frame {
             OutboundFrame::Puback { packet_id, reason } => {
+                #[cfg(feature = "mutants")]
+                let [high, low] =
+                    crate::mutant::inbound_ack_identifier(version, 0x40, packet_id.get())
+                        .to_be_bytes();
+                #[cfg(not(feature = "mutants"))]
                 let [high, low] = packet_id.get().to_be_bytes();
                 let code = reason.to_wire();
                 #[cfg(feature = "mutants")]
@@ -1710,6 +1728,11 @@ pub fn encode_frame_bytes(
             OutboundFrame::Pubrec { packet_id, reason } => ack(0x50, packet_id, reason),
             OutboundFrame::Pubcomp { packet_id, reason } => ack(0x70, packet_id, reason),
             OutboundFrame::Pubrel { packet_id } => {
+                #[cfg(feature = "mutants")]
+                let [high, low] =
+                    crate::mutant::inbound_ack_identifier(version, 0x62, packet_id.get())
+                        .to_be_bytes();
+                #[cfg(not(feature = "mutants"))]
                 let [high, low] = packet_id.get().to_be_bytes();
                 #[cfg(feature = "mutants")]
                 let first = crate::mutant::pubrel_header(version);
