@@ -556,6 +556,138 @@ fn a_sent_publish_is_not_expired_on_resume() {
     );
 }
 
+/// Publishes `payload` at QoS 2 with a Message Expiry Interval of 1 s and
+/// completes the publisher's side of the exchange.
+fn publish_qos2_expiring(publisher: &mut Client, packet_id: u16, topic: &str, payload: &[u8]) {
+    let mut body = Vec::new();
+    text(topic, &mut body);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    body.extend_from_slice(&[5, 0x02, 0, 0, 0, 1]);
+    body.extend_from_slice(payload);
+    publisher.send(&packet(0x34, &body));
+    let (first, pubrec) = publisher.read();
+    assert!(
+        first == 0x50
+            && pubrec[..2] == packet_id.to_be_bytes()
+            && (pubrec.len() == 2 || pubrec[2] < 0x80),
+        "conformance-guard: publisher-pubrec ({first:02x} {pubrec:02x?})"
+    );
+    publisher.ack(0x62, packet_id);
+    let (first, _) = publisher.read();
+    assert_eq!(first, 0x70, "conformance-guard: publisher-pubcomp");
+}
+
+/// The QoS 2 sender of MQTT-4.3.3-7. Two QoS 2 deliveries with a Message
+/// Expiry Interval of 1 s are sent to a persistent subscriber: it answers
+/// neither PUBLISH X nor (after its PUBREC and the PUBREL) the release of Y,
+/// and resumes after 2.5 s. X is sent again as a DUP PUBLISH and the PUBREL
+/// of Y again: neither is expired, both before a fresh marker.
+#[test]
+fn a_sent_qos2_publish_is_not_expired_on_resume() {
+    let dir = temp_dir("sent-expiry-qos2");
+    let broker = Broker::start(&dir);
+    let (mut subscriber, _) = Client::connect(broker.addr, V5, "sent-expiry-2", false);
+    subscriber.subscribe(1, "t/+", 2);
+    let (mut publisher, _) = Client::connect(broker.addr, V5, "sent-expiry-2-pub", true);
+    publish_qos2_expiring(&mut publisher, 41, "t/x", b"x-short-lived");
+    publish_qos2_expiring(&mut publisher, 42, "t/y", b"y-short-lived");
+    let mut sent = Vec::new();
+    for _ in 0..2 {
+        let (first, body) = subscriber.read();
+        assert_eq!(
+            first, 0x34,
+            "conformance-guard: first-send ({first:02x} {body:02x?})"
+        );
+        let read = subscriber.decode_publish(first, &body);
+        sent.push((read.payload, read.packet_id.expect("a QoS 2 PUBLISH")));
+    }
+    let id_of = |payload: &[u8]| {
+        sent.iter()
+            .find(|(p, _)| p == payload)
+            .map(|(_, id)| *id)
+            .expect("conformance-guard: both sent")
+    };
+    let (x_id, y_id) = (id_of(b"x-short-lived"), id_of(b"y-short-lived"));
+    // Y reaches its PUBREL phase; X stays unacknowledged.
+    subscriber.ack(0x50, y_id);
+    let read = subscriber.ping_rounds(40, |first, _| first == 0x62);
+    assert!(
+        read.iter()
+            .any(|(first, body)| *first == 0x62 && body[..2] == y_id.to_be_bytes()),
+        "conformance-guard: pubrel-sent ({read:02x?})"
+    );
+    // Gone without acknowledging; back after the interval has passed.
+    drop(subscriber);
+    std::thread::sleep(Duration::from_millis(2500));
+    let (mut subscriber, present) = Client::connect(broker.addr, V5, "sent-expiry-2", false);
+    assert!(present, "conformance-guard: session-resumed");
+    let before = read_up_to_marker(&mut subscriber, &mut publisher, 43, b"m1");
+    let resent = before.iter().any(|(first, body)| {
+        *first == 0x3c && {
+            let read = subscriber.decode_publish(*first, body);
+            read.payload == b"x-short-lived" && read.packet_id == Some(x_id)
+        }
+    });
+    assert!(
+        resent,
+        "conformance-assert: sent-qos2-publish-not-expired (before the marker: {before:02x?})"
+    );
+    let released = before
+        .iter()
+        .any(|(first, body)| *first == 0x62 && body[..2] == y_id.to_be_bytes());
+    assert!(
+        released,
+        "conformance-assert: released-qos2-not-expired (before the marker: {before:02x?})"
+    );
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// MQTT-4.3.3-5: a QoS 2 delivery reaches its PUBREL, which the subscriber
+/// reads and does not answer with PUBCOMP; it goes away and resumes on the
+/// same broker process. The PUBREL is sent again before a fresh marker: it
+/// was still unacknowledged. After the PUBCOMP, nothing of it comes again.
+#[test]
+fn an_unanswered_pubrel_is_sent_again_on_resume() {
+    let dir = temp_dir("pubrel-kept");
+    let broker = Broker::start(&dir);
+    let (mut subscriber, _) = Client::connect(broker.addr, V5, "pubrel-kept", false);
+    subscriber.subscribe(1, "t/+", 2);
+    let (mut publisher, _) = Client::connect(broker.addr, V5, "pubrel-kept-pub", true);
+    publisher.publish(51, "t/r", b"R", 2);
+    let (first, body) = subscriber.read();
+    assert_eq!(
+        first, 0x34,
+        "conformance-guard: first-send ({first:02x} {body:02x?})"
+    );
+    let r_id = subscriber
+        .decode_publish(first, &body)
+        .packet_id
+        .expect("a QoS 2 PUBLISH");
+    subscriber.ack(0x50, r_id);
+    let read = subscriber.ping_rounds(40, |first, _| first == 0x62);
+    assert!(
+        read.iter()
+            .any(|(first, body)| *first == 0x62 && body[..2] == r_id.to_be_bytes()),
+        "conformance-guard: pubrel-sent ({read:02x?})"
+    );
+    drop(subscriber);
+    let (mut subscriber, present) = Client::connect(broker.addr, V5, "pubrel-kept", false);
+    assert!(present, "conformance-guard: session-resumed");
+    let before = read_up_to_marker(&mut subscriber, &mut publisher, 52, b"m1");
+    assert!(
+        before
+            .iter()
+            .any(|(first, body)| *first == 0x62 && body[..2] == r_id.to_be_bytes()),
+        "conformance-assert: pubrel-unacknowledged-until-pubcomp (before the marker: {before:02x?})"
+    );
+    subscriber.ack(0x70, r_id);
+    let after = read_up_to_marker(&mut subscriber, &mut publisher, 53, b"m2");
+    assert!(after.is_empty(), "nothing after the PUBCOMP: {after:02x?}");
+    broker.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

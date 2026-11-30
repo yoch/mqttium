@@ -2961,22 +2961,50 @@
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
-        "test": "a_sent_publish_is_not_expired_on_resume",
+        "test": "a_sent_qos2_publish_is_not_expired_on_resume",
         "package": "mqttiumd",
         "target": "resume_phases_wire",
-        "path": "a_sent_publish_is_not_expired_on_resume"
+        "path": "a_sent_qos2_publish_is_not_expired_on_resume"
       },
-      "assertion": "sent-publish-not-expired",
+      "assertion": "sent-qos2-publish-not-expired",
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7.mutant"
       },
-      "mutant_does": "A started QoS 1 delivery is subject to Message Expiry",
-      "reference": {
-        "mosquitto": "2.1.4",
-        "result": "failed-at-assertion",
-        "class": "reference-deviates",
-        "note": "Mosquitto 2.1.4 resumes the session (Session Present 1) but does not send the expired, unacknowledged QoS 1 PUBLISH again: it applies Message Expiry to a PUBLISH it has sent, contrary to MQTT-4.4.0-1 (resend unacknowledged PUBLISH packets) for QoS 1."
-      }
+      "mutant_does": "A started delivery that does not yet await PUBCOMP is subject to Message Expiry: the unacknowledged QoS 2 PUBLISH is dropped at expiry"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "an_unanswered_pubrel_is_sent_again_on_resume",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "an_unanswered_pubrel_is_sent_again_on_resume"
+      },
+      "assertion": "pubrel-unacknowledged-until-pubcomp",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-5.mutant"
+      },
+      "mutant_does": "A PUBREL once written is treated as acknowledged: a delivery awaiting PUBCOMP is never released again on a later connection"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_sent_qos2_publish_is_not_expired_on_resume",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_sent_qos2_publish_is_not_expired_on_resume"
+      },
+      "assertion": "released-qos2-not-expired",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7-released.mutant"
+      },
+      "mutant_does": "A delivery awaiting PUBCOMP is subject to Message Expiry: its PUBREL is not sent again after expiry"
     },
     {
       "version": "5.0",
@@ -4407,6 +4435,23 @@
         "runtime": "receive-maximum-ignored"
       },
       "mutant_does": "The Receive Maximum of a CONNECT is not read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-9",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "an_unfinished_qos2_exchange_stays_within_the_receive_maximum",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "an_unfinished_qos2_exchange_stays_within_the_receive_maximum"
+      },
+      "assertion": "qos2-within-receive-maximum",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-9-qos2.mutant"
+      },
+      "mutant_does": "A positive PUBREC gives the delivery's Receive Maximum slot back before its PUBCOMP"
     },
     {
       "version": "5.0",

@@ -789,6 +789,70 @@ fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> usize {
     count
 }
 
+/// The QoS 2 half of the Receive Maximum: maximum 1, two QoS 2 deliveries.
+/// The subscriber answers the first PUBLISH with a positive PUBREC and reads
+/// the PUBREL, but sends no PUBCOMP: over ten marker rounds the second
+/// PUBLISH is not sent, the first exchange still counting.
+#[test]
+fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
+    let broker = Broker::start();
+    let mut subscriber = Client::open(&broker);
+    subscriber.send(&connect_v5(0x02, &[0x21, 0, 1], b"rm-qos2"));
+    assert!(
+        is_success(&subscriber.read()),
+        "conformance-guard: connected"
+    );
+    subscribe(&mut subscriber, V5, 1, b"rm/t", 2, 2);
+    subscribe(&mut subscriber, V5, 2, b"rm/marker", 0, 0);
+    let mut publisher = connected(&broker, V5, b"rm-qos2-publisher");
+    for id in 1..=2u16 {
+        publisher.send(&publish(V5, 2, id, b"rm/t", &[], b"q"));
+        let read = publisher.read();
+        assert!(
+            matches!(&read, Read1::Packet(0x50, ack) if ack[..2] == id.to_be_bytes()),
+            "conformance-guard: pubrec ({read:02x?})"
+        );
+        publisher.send(&packet(0x62, &id.to_be_bytes()));
+        let read = publisher.read();
+        assert!(
+            matches!(&read, Read1::Packet(0x70, ack) if ack[..2] == id.to_be_bytes()),
+            "conformance-guard: pubcomp ({read:02x?})"
+        );
+    }
+    let Read1::Packet(first, body) = subscriber.read() else {
+        panic!("conformance-guard: delivery");
+    };
+    assert_eq!(first, 0x34, "conformance-guard: first-qos2-send");
+    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let id = [body[2 + length], body[3 + length]];
+    subscriber.send(&packet(0x50, &id));
+    let (mut count, mut pubrel) = (0, false);
+    for _ in 0..10 {
+        marker(&mut publisher, V5, b"rm/marker");
+        loop {
+            let Read1::Packet(first, body) = subscriber.read() else {
+                panic!("conformance-guard: delivery");
+            };
+            if first == 0x62 && body[..2] == id {
+                pubrel = true;
+                continue;
+            }
+            assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
+            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            if body[2..2 + length] == *b"rm/marker" {
+                break;
+            }
+            count += 1;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(pubrel, "conformance-guard: pubrel-read");
+    assert!(
+        count == 0,
+        "conformance-assert: qos2-within-receive-maximum ({count} sent while PUBCOMP is owed, maximum 1)"
+    );
+}
+
 #[test]
 fn unacknowledged_publishes_stay_within_the_receive_maximum() {
     let count = within_receive_maximum(1, b"rm-one");

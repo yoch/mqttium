@@ -1,0 +1,13 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index fadce19f..55c01059 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -4364,6 +4364,8 @@ impl Owner {
+                     if let Some(claim) = d.claim.as_mut() {
+                         claim.await_pubcomp = true;
+                     }
++                    // MUTANT MQTT-3.3.4-9 (qos2): a positive PUBREC gives its Receive Maximum slot back.
++                    d.window = None;
+                     d.phase = Phase::AwaitPuback;
+                     d.frame = None;
+                     d.certain_never_started = false;
