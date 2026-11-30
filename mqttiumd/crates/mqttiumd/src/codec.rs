@@ -1311,6 +1311,8 @@ fn subscribe(
                 return Err(malformed("ReservedSubscriptionOptionBits"));
             }
             #[cfg(feature = "mutants")]
+            let options = crate::mutant::retain_handling(version, options);
+            #[cfg(feature = "mutants")]
             let shared_no_local = shared
                 && options & 4 != 0
                 && !crate::mutant::active(crate::mutant::Mutant::SharedNoLocalAccepted);
@@ -1651,6 +1653,10 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
             #[cfg(feature = "mutants")]
             if !sub && crate::mutant::active(crate::mutant::Mutant::UnsubackWrittenAsSuback) {
                 bytes[0] = 0x90;
+            }
+            #[cfg(feature = "mutants")]
+            if sub && crate::mutant::active(crate::mutant::Mutant::SubackWrittenAsUnsuback) {
+                bytes[0] = 0xb0;
             }
             #[cfg(feature = "mutants")]
             if codes.len() > 1

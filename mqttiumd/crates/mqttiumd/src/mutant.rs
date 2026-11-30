@@ -410,6 +410,20 @@ mutants! {
         "Once, the byte that follows a packet body split across two socket reads is skipped: the stream is no longer lossless (MQTT 3.1.1 MQTT-7.1.1-1).";
     DisconnectKeepsWill => "disconnect-keeps-will",
         "An MQTT 5 DISCONNECT 0x00 is served as a disconnection with the Will published (MQTT-3.14.4-3).";
+    TakeoverClosedWithoutDisconnect => "takeover-closed-without-disconnect",
+        "A taken-over MQTT 5 connection is closed without the DISCONNECT 0x8E (MQTT-3.1.4-3).";
+    PingreqBeforeConnack => "pingreq-before-connack",
+        "A PINGREQ pipelined behind an MQTT 5 CONNECT is answered before the CONNACK (MQTT-3.2.0-1).";
+    SubackWrittenAsUnsuback => "suback-written-as-unsuback",
+        "An MQTT 5 SUBSCRIBE is answered with packet type 11 (UNSUBACK) instead of a SUBACK (MQTT-3.8.4-1).";
+    RetainHandling0ReadAs2 => "retain-handling-0-read-as-2",
+        "An MQTT 5 subscription with Retain Handling 0 is read with Retain Handling 2 (MQTT-3.3.1-9).";
+    RetainHandling1ReadAs0 => "retain-handling-1-read-as-0",
+        "An MQTT 5 subscription with Retain Handling 1 is read with Retain Handling 0 (MQTT-3.3.1-10).";
+    LegacyRetainedReplaySkipped => "legacy-retained-replay-skipped",
+        "An MQTT 3.1.1 subscription is read with Retain Handling 2: no retained replay (MQTT 3.1.1 MQTT-3.3.1-6).";
+    CleanStart0ReadAs1 => "clean-start-0-read-as-1",
+        "An MQTT 5 CONNECT with Clean Start 0 is read as Clean Start 1 (MQTT-3.1.2-5).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -639,6 +653,9 @@ pub fn legacy_clean_session(
     if version != Version::V311 {
         if clean_start && active(Mutant::CleanStartReadAs0) {
             return (false, expiry);
+        }
+        if !clean_start && active(Mutant::CleanStart0ReadAs1) {
+            return (true, expiry);
         }
         if expiry != SessionExpiry::from_wire(0) && active(Mutant::SessionExpiryDropped) {
             return (clean_start, SessionExpiry::from_wire(0));
@@ -1229,4 +1246,15 @@ pub fn lose_split_byte() -> bool {
     selected() == Some(Mutant::SplitReadByteLost)
         && !DONE.swap(true, Ordering::Relaxed)
         && active(Mutant::SplitReadByteLost)
+}
+
+/// The subscription options byte under the selected Retain Handling mutant.
+pub fn retain_handling(version: Version, options: u8) -> u8 {
+    let handling = (options >> 4) & 3;
+    match version {
+        Version::V5 if handling == 0 && active(Mutant::RetainHandling0ReadAs2) => options | 0x20,
+        Version::V5 if handling == 1 && active(Mutant::RetainHandling1ReadAs0) => options & !0x30,
+        Version::V311 if active(Mutant::LegacyRetainedReplaySkipped) => options | 0x20,
+        _ => options,
+    }
 }

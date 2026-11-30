@@ -4891,8 +4891,12 @@ impl Runtime<'_> {
         // The old transport closes before the new Will/Open can be accepted.
         if let Some(peer) = self.peers.get_mut(&old) {
             #[cfg(feature = "mutants")]
-            let legacy_close = peer.version == Some(codec::Version::V311)
-                && !crate::mutant::active(crate::mutant::Mutant::LegacyTakeoverDisconnect);
+            let legacy_close = (peer.version == Some(codec::Version::V311)
+                && !crate::mutant::active(crate::mutant::Mutant::LegacyTakeoverDisconnect))
+                || (peer.version == Some(codec::Version::V5)
+                    && crate::mutant::active(
+                        crate::mutant::Mutant::TakeoverClosedWithoutDisconnect,
+                    ));
             #[cfg(not(feature = "mutants"))]
             let legacy_close = peer.version == Some(codec::Version::V311);
             if legacy_close {
@@ -6215,7 +6219,11 @@ impl Runtime<'_> {
                                         && self.peers.get(&generation).is_some_and(|p| p.pending)
                                         && !crate::mutant::active(
                                             crate::mutant::Mutant::DisconnectBeforeConnack,
-                                        );
+                                        )
+                                        && !(first >> 4 == 12
+                                            && crate::mutant::active(
+                                                crate::mutant::Mutant::PingreqBeforeConnack,
+                                            ));
                                     #[cfg(not(feature = "mutants"))]
                                     let held = first >> 4 != 14
                                         && self.peers.get(&generation).is_some_and(|p| p.pending);

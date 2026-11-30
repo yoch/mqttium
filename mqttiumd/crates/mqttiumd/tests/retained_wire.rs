@@ -453,12 +453,18 @@ fn a_legacy_retained_replay_sets_retain_1() {
 /// 0 and a live publication sent once its SUBACK is read: the PUBLISHes
 /// read up to the fence on `r/f9`, as (first byte, payload).
 fn identical_subscribe_replays(level: u8) -> Vec<(u8, Vec<u8>)> {
+    identical_subscribe_replays_with(level, 1, 0)
+}
+
+/// As `identical_subscribe_replays`, the two subscriptions of `r/s` with
+/// the options bytes `first` (QoS 1) and `again` (QoS 0).
+fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8, Vec<u8>)> {
     let broker = Broker::start();
     let mut publisher = connected(&broker, level, b"rs-publisher");
     publish(&mut publisher, level, 1, b"r/s", 1, true, b"kept");
     let mut subscriber = connected(&broker, level, b"rs-subscriber");
     subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
-    subscribe(&mut subscriber, level, 2, b"r/s", 1, 1);
+    subscribe(&mut subscriber, level, 2, b"r/s", first, 1);
     let read = forwarded(&mut subscriber, level);
     assert!(
         read.payload == b"kept" && read.first == 0x33,
@@ -467,7 +473,7 @@ fn identical_subscribe_replays(level: u8) -> Vec<(u8, Vec<u8>)> {
     // The same filter again, at QoS 0: replaced, and the replay re-sent.
     // The live publication is sent once the SUBACK is read, so that it is
     // routed after the replacement.
-    subscriber.send(&subscribe_request(level, 3, b"r/s", 0));
+    subscriber.send(&subscribe_request(level, 3, b"r/s", again));
     let mut seen = Vec::new();
     let mut publish_after_suback = Some(&mut publisher);
     loop {
@@ -531,6 +537,60 @@ fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() 
         identical_subscribe_replays(V5),
         [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
         "conformance-assert: rh0-resubscribe-resends"
+    );
+}
+
+#[test]
+fn retain_handling_1_replays_only_for_a_new_subscription() {
+    assert_eq!(
+        identical_subscribe_replays_with(V5, 0x11, 0x10),
+        [(0x30, b"live".to_vec())],
+        "conformance-assert: rh1-existing-not-replayed"
+    );
+}
+
+/// The first delivery after a subscription of `r/n` with `options`, a
+/// retained message being held on it.
+fn retained_then_subscribe(level: u8, options: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"rn-publisher");
+    publish(&mut publisher, level, 1, b"r/n", 1, true, b"kept");
+    first_after_subscribe(&broker, level, b"r/n", options)
+}
+
+#[test]
+fn retain_handling_0_sends_the_retained_message() {
+    let read = retained_then_subscribe(V5, 0x01);
+    assert_eq!(
+        read.payload, b"kept",
+        "conformance-assert: rh0-retained-sent ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_new_subscription_gets_the_retained_message() {
+    let read = retained_then_subscribe(V311, 0x01);
+    assert_eq!(
+        read.payload, b"kept",
+        "conformance-assert: legacy-new-subscription-replay ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_empty_retained_publish_is_not_stored() {
+    let read = cleared(V5);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: empty-retained-not-stored ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_empty_retained_publish_is_not_stored() {
+    let read = cleared(V311);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: legacy-empty-retained-not-stored ({read:02x?})"
     );
 }
 

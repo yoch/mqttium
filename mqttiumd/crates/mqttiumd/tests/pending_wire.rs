@@ -437,6 +437,40 @@ fn delivered_within_markers(
     false
 }
 
+/// Subscribes `filter` at QoS 0 on a resumed session, whose stored
+/// deliveries may come before the SUBACK: reads up to the SUBACK,
+/// acknowledging them, and returns whether one was `topic` with `payload`.
+fn subscribe_resumed(
+    client: &mut Client,
+    level: u8,
+    filter: &[u8],
+    topic: &[u8],
+    payload: &[u8],
+) -> bool {
+    client.send(&subscribe_request(level, 2, filter, 0));
+    let mut seen = false;
+    for _ in 0..8 {
+        match client.read() {
+            Read1::Packet(0x90, body) if body[..2] == [0, 2] => return seen,
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let mut at = 2 + length;
+                if first & 6 != 0 {
+                    client.send(&packet(0x40, &body[at..at + 2]));
+                    at += 2;
+                }
+                if level == V5 {
+                    let (properties, used) = read_varint(&body[at..]);
+                    at += used + properties;
+                }
+                seen |= &body[2..2 + length] == topic && &body[at..] == payload;
+            }
+            other => panic!("conformance-guard: subscribed ({other:02x?})"),
+        }
+    }
+    panic!("conformance-guard: subscribed (no SUBACK in 8 packets)");
+}
+
 #[test]
 fn an_accepted_connect_is_answered_with_reason_0x00() {
     let broker = Broker::start();
@@ -492,9 +526,77 @@ fn clean_start_1_discards_the_stored_session() {
     marker(&mut publisher, V5, b"cs/marker");
     let read = forwarded(&mut second, V5);
     assert!(
-        !present && read.topic == b"cs/marker",
-        "conformance-assert: clean-start-new-session (Session Present {present}, first delivery on {:?})",
+        read.topic == b"cs/marker",
+        "conformance-assert: clean-start-new-session (first delivery on {:?})",
         String::from_utf8_lossy(&read.topic)
+    );
+    assert!(
+        !present,
+        "conformance-assert: clean-start-session-present-0"
+    );
+}
+
+#[test]
+fn clean_start_0_resumes_the_stored_session() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"resume-client");
+    subscribe(&mut first, V5, 1, b"cr/old", 0, 0);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let (mut second, present) = session(&broker, 0x00, b"resume-client");
+    subscribe(&mut second, V5, 2, b"cr/marker", 0, 0);
+    let mut publisher = connected(&broker, V5, b"resume-publisher");
+    publisher.send(&publish(V5, 0, 0, b"cr/old", &[], b"old"));
+    marker(&mut publisher, V5, b"cr/marker");
+    let read = forwarded(&mut second, V5);
+    assert!(
+        read.topic == b"cr/old",
+        "conformance-assert: clean-start-0-resumes (first delivery on {:?})",
+        String::from_utf8_lossy(&read.topic)
+    );
+    assert!(present, "conformance-assert: stored-session-present-1");
+}
+
+#[test]
+fn a_taken_over_connection_gets_disconnect_0x8e() {
+    let broker = Broker::start();
+    let mut old = connected(&broker, V5, b"taken-over");
+    let _new = connected(&broker, V5, b"taken-over");
+    let read = old.read();
+    assert!(
+        matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x8e)),
+        "conformance-assert: takeover-disconnect-0x8e ({read:02x?})"
+    );
+}
+
+#[test]
+fn the_connack_comes_before_any_other_packet() {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker);
+    let mut bytes = connect_v5(0x02, &[], b"connack-first");
+    bytes.extend_from_slice(&[0xc0, 0]);
+    client.send(&bytes);
+    let first = client.read();
+    let second = client.read();
+    assert!(
+        is_success(&first) && second == Read1::Packet(0xd0, vec![]),
+        "conformance-assert: connack-first ({first:02x?} then {second:02x?})"
+    );
+}
+
+#[test]
+fn a_subscribe_is_answered_with_a_suback() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"suback-answer");
+    client.send(&subscribe_request(V5, 0x0102, b"sa/t", 1));
+    let read = client.read();
+    assert!(
+        matches!(&read, Read1::Packet(0x90, body) if body[..2] == [1, 2]),
+        "conformance-assert: suback-sent ({read:02x?})"
     );
 }
 
@@ -510,15 +612,15 @@ fn a_session_with_an_expiry_is_kept_after_its_connection_closes() {
     let mut publisher = connected(&broker, V5, b"kept-publisher");
     publish_acknowledged(&mut publisher, V5, 7, b"ke/t", &[], b"kept");
     let (mut second, present) = session(&broker, 0x00, b"kept-client");
-    subscribe(&mut second, V5, 2, b"ke/marker", 0, 0);
-    let delivered = delivered_within_markers(
-        &mut second,
-        &mut publisher,
-        V5,
-        b"ke/marker",
-        b"ke/t",
-        b"kept",
-    );
+    let delivered = subscribe_resumed(&mut second, V5, b"ke/marker", b"ke/t", b"kept")
+        || delivered_within_markers(
+            &mut second,
+            &mut publisher,
+            V5,
+            b"ke/marker",
+            b"ke/t",
+            b"kept",
+        );
     assert!(
         present && delivered,
         "conformance-assert: session-stored-after-close (Session Present {present}, stored message delivered {delivered})"
@@ -588,15 +690,15 @@ fn a_legacy_clean_session_0_resumes_the_stored_session() {
     let mut publisher = connected(&broker, V5, b"legacy-kept-publisher");
     publish_acknowledged(&mut publisher, V5, 3, b"lk/t", &[], b"kept");
     let (mut second, present) = legacy(&broker);
-    subscribe(&mut second, V311, 2, b"lk/marker", 0, 0);
-    let delivered = delivered_within_markers(
-        &mut second,
-        &mut publisher,
-        V311,
-        b"lk/marker",
-        b"lk/t",
-        b"kept",
-    );
+    let delivered = subscribe_resumed(&mut second, V311, b"lk/marker", b"lk/t", b"kept")
+        || delivered_within_markers(
+            &mut second,
+            &mut publisher,
+            V311,
+            b"lk/marker",
+            b"lk/t",
+            b"kept",
+        );
     assert!(
         present && delivered,
         "conformance-assert: legacy-session-resumed (Session Present {present}, stored message delivered {delivered})"
