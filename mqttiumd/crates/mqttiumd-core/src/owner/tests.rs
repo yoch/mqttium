@@ -93,6 +93,7 @@ impl Owner {
         plan.stamp.check(self.id, self.revision)?;
         let mut no_oracle: Option<&mut dyn InlineClaimOracle> = None;
         let mut draft = plan.draft;
+        let mut change = plan.change;
         let mut slot = Some(input);
         let revision = self
             .revision
@@ -100,7 +101,7 @@ impl Owner {
             .map_err(|_| CoreFault::StalePlan)?;
         let progress = self.apply_draft(
             &mut draft,
-            plan.change,
+            &mut change,
             revision,
             &mut slot,
             reservation,

@@ -2257,14 +2257,15 @@ impl Owner {
             Stop::Fatal(fault) => StepResult::Fatal(fault),
         };
         // The plan reads `&self`: the revision it leads to is the one the
-        // apply installs. The change is kept where the plan returned it,
-        // and moved only into the apply.
+        // apply installs. The change stays where the plan returned it: the
+        // checks below read it there, and the apply takes it out once.
         let Ok(revision) = self.revision.checked_next() else {
             return (stopped(Stop::Exhausted(Exhaustion::IdentityCounter)), 0);
         };
-        let change = match self.plan_change(input, draft, &mut oracle) {
+        let mut planned = self.plan_change(input, draft, &mut oracle);
+        let change = match &mut planned {
             Ok(change) => change,
-            Err(stop) => return (stopped(stop), 0),
+            Err(stop) => return (stopped(*stop), 0),
         };
         if let Some(closed_conn) = draft.closed
             && self.pubsub.deliveries.has_qos0_ready()
@@ -4381,7 +4382,7 @@ impl Owner {
     fn apply_draft<'o>(
         &mut self,
         draft: &mut Draft,
-        change: Change,
+        change: &mut Change,
         revision: Revision,
         input: &mut Option<Input>,
         reservation: Option<EffectReservation>,
@@ -4416,7 +4417,7 @@ impl Owner {
         // its slot is applied after the change, unless the change removes
         // a slot of a smaller index: the larger index is removed first, so
         // that neither removal moves the slot of the other.
-        let after = match (released, &change) {
+        let after = match (released, &*change) {
             (
                 Some(Released {
                     slot,
@@ -4521,14 +4522,16 @@ impl Owner {
         Ok(progress)
     }
 
+    /// Applies the planned change, taken out of the place where the plan
+    /// left it.
     fn apply_change<'o>(
         &mut self,
-        change: Change,
+        change: &mut Change,
         input: &mut Option<Input>,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
-        match change {
+        match core::mem::replace(change, Change::Nothing) {
             Change::Session(change) => self.apply_session(*change)?,
             Change::Receipts(change) => self.receipts.apply(*change)?,
             Change::Pubsub(change) => {
