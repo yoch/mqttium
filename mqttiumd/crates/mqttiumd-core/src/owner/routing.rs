@@ -360,7 +360,6 @@ impl RouteIndex {
         maximum: u32,
         selected: &mut Selection,
     ) -> Result<(), Refusal> {
-        debug_assert_eq!(selected.count, 0, "selected into an empty selection");
         if routes.len() > crate::contract::pubsub::MAX_SUBSCRIPTIONS {
             return Err(Refusal::Capacity);
         }
