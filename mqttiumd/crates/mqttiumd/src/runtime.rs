@@ -5130,7 +5130,32 @@ impl Runtime<'_> {
         if has_wire_progress {
             self.wire_progress(generation)?;
         }
-        if first >> 4 == 1 && version.is_some() {
+        if first >> 4 == 1
+            && let Some(version) = version
+        {
+            #[cfg(feature = "mutants")]
+            if crate::mutant::second_connect_ignored(version) {
+                return Ok(());
+            }
+            #[cfg(feature = "mutants")]
+            if version == codec::Version::V5
+                && crate::mutant::active(crate::mutant::Mutant::SecondConnectAnswered)
+                && let Some(p) = self.peers.get_mut(&generation)
+                && p.io
+                    .try_send_outgoing(net::Write {
+                        expiry: None,
+                        correlation: None,
+                        bytes: net::FrameBytes::from(vec![0x20, 3, 0, 0, 0]),
+                        payload: None,
+                        report: net::WriteReport::Complete,
+                    })
+                    .is_ok()
+            {
+                p.set_closing(("second_connect", Instant::now()));
+                self.pending_peers.insert(generation);
+                return Ok(());
+            }
+            let _ = version;
             return self.close(generation, "second_connect");
         }
         // The Maximum Packet Size of the CONNACK binds every later packet
@@ -5208,6 +5233,10 @@ impl Runtime<'_> {
                         let kept_open = false;
                         if !kept_open {
                             p.set_closing(("packet_refused", Instant::now()));
+                        }
+                        #[cfg(feature = "mutants")]
+                        if !p.connected && first >> 4 == 1 {
+                            crate::mutant::note_refused_connect(response_version);
                         }
                         self.pending_peers.insert(generation);
                         return Ok(());
@@ -5885,6 +5914,13 @@ impl Runtime<'_> {
                                             let c = p.cold.as_deref();
                                             (
                                                 c.is_some_and(|c| {
+                                                    #[cfg(feature = "mutants")]
+                                                    if c.closing.is_some()
+                                                        && !p.connected
+                                                        && crate::mutant::refused_input_read()
+                                                    {
+                                                        return c.requests.is_some();
+                                                    }
                                                     c.closing.is_some() || c.requests.is_some()
                                                 }),
                                                 p.pending,
@@ -6028,6 +6064,13 @@ impl Runtime<'_> {
                             let incoming = match self.peers.get_mut(&generation) {
                                 Some(p)
                                     if p.cold.as_deref().is_some_and(|c| {
+                                        #[cfg(feature = "mutants")]
+                                        if c.closing.is_some()
+                                            && !p.connected
+                                            && crate::mutant::refused_input_read()
+                                        {
+                                            return c.requests.is_some();
+                                        }
                                         c.closing.is_some() || c.requests.is_some()
                                     }) =>
                                 {

@@ -198,6 +198,38 @@ mutants! {
         "An outgoing PUBLISH writes its Content Type with the last byte replaced by '_' (MQTT-3.3.2-20).";
     LegacyPubrecAsPuback => "legacy-pubrec-as-puback",
         "The MQTT 3.1.1 PUBREC is written as a PUBACK (MQTT 3.1.1 MQTT-3.3.4-1).";
+    ProtocolNameUnchecked => "protocol-name-unchecked",
+        "A level-5 CONNECT is read whatever its Protocol Name (MQTT-3.1.2-1).";
+    LegacyProtocolNameUnchecked => "legacy-protocol-name-unchecked",
+        "A level-4 CONNECT is read whatever its Protocol Name (MQTT 3.1.1 MQTT-3.1.2-1).";
+    ConnectReservedFlagAccepted => "connect-reserved-flag-accepted",
+        "The reserved flag of a level-5 CONNECT is ignored (MQTT-3.1.2-3).";
+    LegacyConnectReservedFlagAccepted => "legacy-connect-reserved-flag-accepted",
+        "The reserved flag of a level-4 CONNECT is ignored (MQTT 3.1.1 MQTT-3.1.2-3).";
+    UserNameWithoutFlagRead => "user-name-without-flag-read",
+        "A level-5 CONNECT without the User Name Flag has a string after its last field read as a User Name (MQTT-3.1.2-16).";
+    PasswordWithoutFlagRead => "password-without-flag-read",
+        "A level-5 CONNECT without the Password Flag has binary data after its last field read as a Password (MQTT-3.1.2-18).";
+    LegacyUserNameWithoutFlagRead => "legacy-user-name-without-flag-read",
+        "A level-4 CONNECT without the User Name Flag has a string after its last field read as a User Name (MQTT 3.1.1 MQTT-3.1.2-18).";
+    LegacyPasswordWithoutFlagRead => "legacy-password-without-flag-read",
+        "A level-4 CONNECT without the Password Flag has binary data after its last field read as a Password (MQTT 3.1.1 MQTT-3.1.2-20).";
+    LegacyPasswordWithoutUserNameAccepted => "legacy-password-without-user-name-accepted",
+        "A level-4 CONNECT with the Password Flag and without the User Name Flag is read (MQTT 3.1.1 MQTT-3.1.2-22).";
+    LegacyWillPayloadOptional => "legacy-will-payload-optional",
+        "A level-4 CONNECT with the Will Flag that ends after its Will Topic is read with an empty Will Message (MQTT 3.1.1 MQTT-3.1.2-9).";
+    SecondConnectIgnored => "second-connect-ignored",
+        "A second CONNECT on an MQTT 5 connection is dropped and the connection stays open (MQTT-3.1.0-2).";
+    LegacySecondConnectIgnored => "legacy-second-connect-ignored",
+        "A second CONNECT on an MQTT 3.1.1 connection is dropped and the connection stays open (MQTT 3.1.1 MQTT-3.1.0-2).";
+    SecondConnectAnswered => "second-connect-answered",
+        "A second CONNECT on an MQTT 5 connection is answered by a success CONNACK before the close (MQTT-3.2.0-2).";
+    RefusedInputRead => "refused-input-read",
+        "The input of an MQTT 5 connection whose CONNECT was refused is still read (MQTT-3.1.4-6).";
+    LegacyRefusedInputRead => "legacy-refused-input-read",
+        "The input of an MQTT 3.1.1 connection whose CONNECT was refused is still read (MQTT 3.1.1 MQTT-3.1.4-5).";
+    ClientIdRefusalKeptOpen => "client-id-refusal-kept-open",
+        "An MQTT 5 connection whose empty ClientID was refused by CONNACK 0x85 stays open (MQTT-3.1.3-8).";
 }
 
 impl Mutant {
@@ -445,6 +477,72 @@ pub fn utf8_accepted(bytes: &[u8]) -> bool {
         || (nul && active(Mutant::Utf8NulAccepted))
 }
 
+/// Whether the selected mutant reads a CONNECT whose Protocol Name is not
+/// "MQTT"; `level` is the byte that follows the name.
+pub fn protocol_name_accepted(level: Option<u8>) -> bool {
+    match level {
+        Some(5) => active(Mutant::ProtocolNameUnchecked),
+        Some(4) => active(Mutant::LegacyProtocolNameUnchecked),
+        _ => false,
+    }
+}
+
+/// Whether the selected mutant ignores the reserved flag of a CONNECT.
+pub fn reserved_connect_flag_accepted(version: Version) -> bool {
+    active(match version {
+        Version::V5 => Mutant::ConnectReservedFlagAccepted,
+        Version::V311 => Mutant::LegacyConnectReservedFlagAccepted,
+    })
+}
+
+/// Whether the selected mutant reads a User Name (`user`) or a Password
+/// whose flag is 0 from the bytes left after the last field of a CONNECT.
+pub fn absent_credential_read(version: Version, user: bool) -> bool {
+    active(match (version, user) {
+        (Version::V5, true) => Mutant::UserNameWithoutFlagRead,
+        (Version::V5, false) => Mutant::PasswordWithoutFlagRead,
+        (Version::V311, true) => Mutant::LegacyUserNameWithoutFlagRead,
+        (Version::V311, false) => Mutant::LegacyPasswordWithoutFlagRead,
+    })
+}
+
+/// Whether the selected mutant reads a CONNECT with the Will Flag that
+/// ends after its Will Topic with an empty Will Payload.
+pub fn will_payload_optional(version: Version) -> bool {
+    active(match version {
+        Version::V5 => Mutant::WillPayloadOptional,
+        Version::V311 => Mutant::LegacyWillPayloadOptional,
+    })
+}
+
+/// Whether the selected mutant drops a second CONNECT and keeps the
+/// connection open.
+pub fn second_connect_ignored(version: Version) -> bool {
+    active(match version {
+        Version::V5 => Mutant::SecondConnectIgnored,
+        Version::V311 => Mutant::LegacySecondConnectIgnored,
+    })
+}
+
+/// The protocol level of the last CONNECT refused by a CONNACK (0: none),
+/// which a never-connected peer does not keep.
+static REFUSED_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the level of a CONNECT just refused by a CONNACK.
+pub fn note_refused_connect(version: Version) {
+    REFUSED_LEVEL.store(version.level(), Ordering::Relaxed);
+}
+
+/// Whether the selected mutant reads on from a connection whose CONNECT
+/// was refused (it is closing and was never connected).
+pub fn refused_input_read() -> bool {
+    match REFUSED_LEVEL.load(Ordering::Relaxed) {
+        5 => active(Mutant::RefusedInputRead),
+        4 => active(Mutant::LegacyRefusedInputRead),
+        _ => false,
+    }
+}
+
 /// Whether the selected mutant accepts the bytes left after the last field
 /// of a CONNECT.
 pub fn connect_trailing_accepted(version: Version, will: bool) -> bool {
@@ -498,6 +596,8 @@ pub fn client_id_limit(version: Version, client_id: &[u8], limit: usize) -> usiz
 pub fn refusal_kept_open(version: Version, code: &str) -> bool {
     if code == "UnsupportedProtocolVersion" {
         active(Mutant::UnsupportedLevelKeptOpen)
+    } else if code == "ExplicitClientIdRequired" && version == Version::V5 {
+        active(Mutant::ClientIdRefusalKeptOpen)
     } else {
         version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
     }

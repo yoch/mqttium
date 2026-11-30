@@ -568,7 +568,13 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
 fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let mut input = Cursor::new(body);
     if input.string()? != b"MQTT" {
-        return Err(malformed("InvalidProtocolName"));
+        #[cfg(feature = "mutants")]
+        let accepted = crate::mutant::protocol_name_accepted(input.bytes.get(input.at).copied());
+        #[cfg(not(feature = "mutants"))]
+        let accepted = false;
+        if !accepted {
+            return Err(malformed("InvalidProtocolName"));
+        }
     }
     let version = match input.byte()? {
         4 => Version::V311,
@@ -582,10 +588,22 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         }
     };
     let flags = input.byte()?;
+    #[cfg(feature = "mutants")]
+    let flags = if flags & 1 != 0 && crate::mutant::reserved_connect_flag_accepted(version) {
+        flags & !1
+    } else {
+        flags
+    };
     if flags & 1 != 0 {
         return Err(malformed("ReservedConnectFlag"));
     }
-    if version == Version::V311 && flags & 0xc0 == 0x40 {
+    #[cfg(feature = "mutants")]
+    let password_alone_accepted = version == Version::V311
+        && flags & 0xc0 == 0x40
+        && crate::mutant::active(crate::mutant::Mutant::LegacyPasswordWithoutUserNameAccepted);
+    #[cfg(not(feature = "mutants"))]
+    let password_alone_accepted = false;
+    if version == Version::V311 && flags & 0xc0 == 0x40 && !password_alone_accepted {
         return Err(malformed("PasswordWithoutUsername"));
     }
     let will = flags & 4 != 0;
@@ -612,10 +630,7 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         let will_topic = input.string()?;
         topic(will_topic)?;
         #[cfg(feature = "mutants")]
-        let will_payload = if version == Version::V5
-            && input.is_empty()
-            && crate::mutant::active(crate::mutant::Mutant::WillPayloadOptional)
-        {
+        let will_payload = if input.is_empty() && crate::mutant::will_payload_optional(version) {
             &[][..]
         } else {
             input.binary()?
@@ -629,7 +644,21 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     if flags & 0x80 != 0 {
         input.string()?;
     }
+    #[cfg(feature = "mutants")]
+    if flags & 0x80 == 0
+        && !input.is_empty()
+        && crate::mutant::absent_credential_read(version, true)
+    {
+        input.string()?;
+    }
     if flags & 0x40 != 0 {
+        input.binary()?;
+    }
+    #[cfg(feature = "mutants")]
+    if flags & 0x40 == 0
+        && !input.is_empty()
+        && crate::mutant::absent_credential_read(version, false)
+    {
         input.binary()?;
     }
     #[cfg(feature = "mutants")]
