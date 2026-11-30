@@ -448,12 +448,21 @@ impl EffectSink for Sink<'_, '_> {
                 }
                 if self.writer.is_direct() {
                     let (effect, accepted) = offer.accept();
-                    let (id, Effect::Persist { command }) = effect.into_parts() else {
+                    // Only the two fields of the command are read out of
+                    // the taken effect.
+                    let (
+                        id,
+                        Effect::Persist {
+                            command: mqttiumd_contract::command::Command { recipe, payload },
+                        },
+                    ) = effect.into_parts()
+                    else {
                         unreachable!("matched Effect::Persist");
                     };
-                    let reply = self
-                        .writer
-                        .apply_persist_direct(command, self.pending_work_targets);
+                    let reply = self.writer.apply_persist_direct(
+                        mqttiumd_contract::command::Command { recipe, payload },
+                        self.pending_work_targets,
+                    );
                     self.inputs.push_back(Input::StoreResult {
                         effect: id,
                         operation: operation_id,
