@@ -833,6 +833,226 @@ fn a_redelivered_publish_has_dup_1() {
 }
 
 #[test]
+fn a_connack_refusal_closes_the_connection() {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker);
+    // Will Flag 1, Will QoS 2 (beyond the profile): CONNACK 0x9B.
+    let mut bytes = connect_v5(0x02 | 0x04 | 0x10, &[], b"will-qos-2");
+    let mut tail = vec![0];
+    bytes_field(b"w/t", &mut tail);
+    bytes_field(b"gone", &mut tail);
+    let mut body = bytes[2..].to_vec();
+    body.extend_from_slice(&tail);
+    bytes = packet(0x10, &body);
+    client.send(&bytes);
+    let refused = client.read();
+    assert!(
+        matches!(&refused, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x9b),
+        "conformance-guard: connack-0x9b ({refused:02x?})"
+    );
+    let at = std::time::Instant::now();
+    let after = client.read();
+    let elapsed = at.elapsed();
+    assert!(
+        after == Read1::Closed && elapsed < Duration::from_secs(1),
+        "conformance-assert: refusal-connack-closes ({after:02x?} after {elapsed:?})"
+    );
+}
+
+#[test]
+fn nothing_follows_a_server_disconnect() {
+    let (disconnect, after, _) = refused_then(0xc0, b"nothing-after");
+    assert!(
+        matches!(&disconnect, Read1::Packet(0xe0, _)),
+        "conformance-guard: disconnect ({disconnect:02x?})"
+    );
+    assert_eq!(
+        after,
+        Read1::Closed,
+        "conformance-assert: nothing-after-disconnect"
+    );
+}
+
+/// The Packet Identifiers of two QoS 1 deliveries a subscriber at `level`
+/// reads without acknowledging them.
+fn two_delivery_identifiers(level: u8) -> [[u8; 2]; 2] {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"identifiers");
+    subscribe(&mut subscriber, level, 1, b"pi/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"identifiers-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"pi/t", &[], b"one");
+    publish_acknowledged(&mut publisher, V5, 2, b"pi/t", &[], b"two");
+    let mut ids = [[0u8; 2]; 2];
+    for id in &mut ids {
+        let read = subscriber.read();
+        let Read1::Packet(first, body) = &read else {
+            panic!("conformance-guard: delivery ({read:02x?})");
+        };
+        assert!(
+            *first >> 4 == 3 && *first & 6 == 2,
+            "conformance-guard: qos1 ({first:02x})"
+        );
+        *id = [body[6], body[7]];
+    }
+    ids
+}
+
+#[test]
+fn outgoing_identifiers_are_non_zero_and_unused() {
+    let ids = two_delivery_identifiers(V5);
+    assert!(
+        ids.iter().all(|id| *id != [0, 0]),
+        "conformance-assert: identifiers-non-zero ({ids:02x?})"
+    );
+    assert!(
+        ids[0] != ids[1],
+        "conformance-assert: identifiers-unused ({ids:02x?})"
+    );
+}
+
+#[test]
+fn legacy_outgoing_identifiers_are_non_zero_and_unused() {
+    let ids = two_delivery_identifiers(V311);
+    assert!(
+        ids.iter().all(|id| *id != [0, 0]),
+        "conformance-assert: legacy-identifiers-non-zero ({ids:02x?})"
+    );
+    assert!(
+        ids[0] != ids[1],
+        "conformance-assert: legacy-identifiers-unused ({ids:02x?})"
+    );
+}
+
+/// Subscribes `uc/+` and `mk/x`, unsubscribes `uc/t`: the UNSUBACK, then the
+/// first delivery after publications on `uc/t` and `mk/x`.
+fn unsubscribe_exact(level: u8) -> (Read1, Forwarded) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, b"exact-unsubscriber");
+    subscribe(&mut client, level, 1, b"uc/+", 0, 0);
+    subscribe(&mut client, level, 2, b"mk/x", 0, 0);
+    let mut body = 3u16.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(b"uc/t", &mut body);
+    client.send(&packet(0xa2, &body));
+    let unsuback = client.read();
+    let mut publisher = connected(&broker, V5, b"exact-publisher");
+    publisher.send(&publish(V5, 0, 0, b"uc/t", &[], b"kept"));
+    marker(&mut publisher, V5, b"mk/x");
+    (unsuback, forwarded(&mut client, level))
+}
+
+#[test]
+fn an_unsubscribe_filter_is_compared_character_by_character() {
+    let (unsuback, first) = unsubscribe_exact(V5);
+    assert!(
+        unsuback == Read1::Packet(0xb0, vec![0, 3, 0, 0x11]) && first.topic == b"uc/t",
+        "conformance-assert: unsubscribe-exact-match ({unsuback:02x?}, first delivery on {:?})",
+        String::from_utf8_lossy(&first.topic)
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_filter_is_compared_character_by_character() {
+    let (unsuback, first) = unsubscribe_exact(V311);
+    assert!(
+        unsuback == Read1::Packet(0xb0, vec![0, 3]) && first.topic == b"uc/t",
+        "conformance-assert: legacy-unsubscribe-exact-match ({unsuback:02x?}, first delivery on {:?})",
+        String::from_utf8_lossy(&first.topic)
+    );
+}
+
+/// A subscriber of `#` and `+/t`: its first delivery after QoS 0
+/// publications on `$d/t` then the marker `m/t`.
+fn after_dollar_topic(level: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"dollar-subscriber");
+    subscribe(&mut subscriber, level, 1, b"#", 0, 0);
+    subscribe(&mut subscriber, level, 2, b"+/t", 0, 0);
+    let mut publisher = connected(&broker, V5, b"dollar-publisher");
+    publisher.send(&publish(V5, 0, 0, b"$d/t", &[], b"dollar"));
+    marker(&mut publisher, V5, b"m/t");
+    forwarded(&mut subscriber, level)
+}
+
+#[test]
+fn a_wildcard_filter_does_not_match_a_dollar_topic() {
+    let read = after_dollar_topic(V5);
+    assert!(
+        read.topic == b"m/t",
+        "conformance-assert: dollar-not-matched (first delivery on {:?})",
+        String::from_utf8_lossy(&read.topic)
+    );
+}
+
+#[test]
+fn a_legacy_wildcard_filter_does_not_match_a_dollar_topic() {
+    let read = after_dollar_topic(V311);
+    assert!(
+        read.topic == b"m/t",
+        "conformance-assert: legacy-dollar-not-matched (first delivery on {:?})",
+        String::from_utf8_lossy(&read.topic)
+    );
+}
+
+/// The first byte of the delivery of a QoS 1 publication on `q/t` to a
+/// subscriber at `level` subscribed to `filters` (filter, options).
+fn delivered_first(level: u8, filters: &[(&[u8], u8)]) -> u8 {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"qos-subscriber");
+    for (id, (filter, options)) in filters.iter().enumerate() {
+        subscribe(
+            &mut subscriber,
+            level,
+            id as u16 + 1,
+            filter,
+            *options,
+            *options & 3,
+        );
+    }
+    let mut publisher = connected(&broker, V5, b"qos-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"q/t", &[], b"q");
+    forwarded(&mut subscriber, level).first
+}
+
+#[test]
+fn a_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
+    let first = delivered_first(V5, &[(b"q/t", 0)]);
+    assert!(
+        first & 6 == 0,
+        "conformance-assert: delivered-qos-minimum ({first:02x})"
+    );
+}
+
+#[test]
+fn a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
+    let first = delivered_first(V311, &[(b"q/t", 0)]);
+    assert!(
+        first & 6 == 0,
+        "conformance-assert: legacy-delivered-qos-minimum ({first:02x})"
+    );
+}
+
+#[test]
+fn overlapping_subscriptions_deliver_at_their_maximum_qos() {
+    let first = delivered_first(V5, &[(b"q/+", 1), (b"q/t", 0)]);
+    assert!(
+        first & 6 == 2,
+        "conformance-assert: overlap-maximum-qos ({first:02x})"
+    );
+}
+
+#[test]
+fn legacy_overlapping_subscriptions_deliver_at_their_maximum_qos() {
+    let first = delivered_first(V311, &[(b"q/+", 1), (b"q/t", 0)]);
+    assert!(
+        first & 6 == 2,
+        "conformance-assert: legacy-overlap-maximum-qos ({first:02x})"
+    );
+}
+
+#[test]
 fn clean_start_1_discards_the_stored_session() {
     let broker = Broker::start();
     let (mut first, present) = session(&broker, 0x02, b"clean-client");

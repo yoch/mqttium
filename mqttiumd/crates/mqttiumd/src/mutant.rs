@@ -458,6 +458,22 @@ mutants! {
         "An MQTT 5 QoS 1 PUBLISH sent again on a resumed session has DUP 0 (MQTT-3.3.1-1).";
     DisconnectSessionExpiry => "disconnect-session-expiry",
         "A DISCONNECT the broker sends carries a Session Expiry Interval (MQTT-3.14.2-2).";
+    WillQosRefusalKeptOpen => "will-qos-refusal-kept-open",
+        "An MQTT 5 CONNECT refused with CONNACK 0x9B (Will QoS) is not closed by the refusal (MQTT-4.13.2-1).";
+    DisconnectFollowedByPingresp => "disconnect-followed-by-pingresp",
+        "A DISCONNECT the broker sends is followed by a PINGRESP on the same connection (MQTT-3.14.4-1).";
+    OutgoingIdentifierZero => "outgoing-identifier-zero",
+        "An outgoing MQTT 5 QoS 1 or 2 PUBLISH carries the Packet Identifier 0 (MQTT-2.2.1-4).";
+    OutgoingIdentifierConstant => "outgoing-identifier-constant",
+        "Every outgoing MQTT 5 QoS 1 or 2 PUBLISH carries the Packet Identifier 1 (MQTT-4.3.2-1).";
+    LegacyOutgoingIdentifierZero => "legacy-outgoing-identifier-zero",
+        "An outgoing MQTT 3.1.1 QoS 1 or 2 PUBLISH carries the Packet Identifier 0 (MQTT 3.1.1 MQTT-2.3.1-4).";
+    LegacyOutgoingIdentifierConstant => "legacy-outgoing-identifier-constant",
+        "Every outgoing MQTT 3.1.1 QoS 1 or 2 PUBLISH carries the Packet Identifier 1 (MQTT 3.1.1 MQTT-4.3.2-1).";
+    UnsubscribeFilterGeneralized => "unsubscribe-filter-generalized",
+        "The last level of an MQTT 5 UNSUBSCRIBE filter is read as + (MQTT-3.10.4-1).";
+    LegacyUnsubscribeFilterGeneralized => "legacy-unsubscribe-filter-generalized",
+        "The last level of an MQTT 3.1.1 UNSUBSCRIBE filter is read as + (MQTT 3.1.1 MQTT-3.10.4-1).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -1035,6 +1051,8 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
         active(Mutant::ClientIdRefusalKeptOpen)
     } else if code == "AuthenticationMethodNotSupported" && version == Version::V5 {
         active(Mutant::AuthMethodRefusalKeptOpen)
+    } else if code == "WillQosNotSupported" && version == Version::V5 {
+        active(Mutant::WillQosRefusalKeptOpen)
     } else {
         version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
     }
@@ -1337,4 +1355,42 @@ pub fn connected_refusal_kept_open(version: Version, reason: u8) -> bool {
             0x82 => active(Mutant::ProtocolErrorDisconnectKeptOpen),
             _ => false,
         }
+}
+
+/// The Packet Identifier written in an outgoing PUBLISH under the selected
+/// mutant.
+pub fn outgoing_identifier(version: Version, id: u16) -> u16 {
+    let (zero, constant) = match version {
+        Version::V5 => (
+            Mutant::OutgoingIdentifierZero,
+            Mutant::OutgoingIdentifierConstant,
+        ),
+        Version::V311 => (
+            Mutant::LegacyOutgoingIdentifierZero,
+            Mutant::LegacyOutgoingIdentifierConstant,
+        ),
+    };
+    if active(zero) {
+        0
+    } else if active(constant) {
+        1
+    } else {
+        id
+    }
+}
+
+/// An UNSUBSCRIBE filter whose last level the selected mutant reads as `+`.
+pub fn unsubscribe_filter(version: Version, filter: &[u8]) -> Option<Vec<u8>> {
+    let mutant = match version {
+        Version::V5 => Mutant::UnsubscribeFilterGeneralized,
+        Version::V311 => Mutant::LegacyUnsubscribeFilterGeneralized,
+    };
+    let cut = filter.iter().rposition(|b| *b == b'/')?;
+    let last = &filter[cut + 1..];
+    if last == b"+" || last == b"#" || !active(mutant) {
+        return None;
+    }
+    let mut out = filter[..=cut].to_vec();
+    out.push(b'+');
+    Some(out)
 }

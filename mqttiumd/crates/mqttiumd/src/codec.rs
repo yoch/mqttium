@@ -1386,6 +1386,10 @@ fn subscribe(
         let part = if unsubscribe {
             let mut filters = Vec::with_capacity(unit.len());
             for (text, _, _) in unit {
+                #[cfg(feature = "mutants")]
+                let generalized = crate::mutant::unsubscribe_filter(version, text);
+                #[cfg(feature = "mutants")]
+                let text = &generalized.as_deref().unwrap_or(text);
                 filters.push(
                     SharedBytes::copy_from(text, bounds.max_topic)
                         .map_err(|_| oversized("FilterTooLarge"))?,
@@ -2103,6 +2107,10 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
             {
                 return bytes;
             }
+            if crate::mutant::active(crate::mutant::Mutant::DisconnectFollowedByPingresp) {
+                bytes.extend_from_slice(&[0xd0, 0]);
+                return bytes;
+            }
         }
         vec![0xe0, 2, reason, 0]
     }
@@ -2404,6 +2412,11 @@ fn encode_publication_segments(
         header[at] = crate::mutant::outgoing_last_byte(version, true, *last);
     }
     if let Some((packet_id, _)) = packet {
+        #[cfg(feature = "mutants")]
+        header.extend_from_slice(
+            &crate::mutant::outgoing_identifier(version, packet_id.get()).to_be_bytes(),
+        );
+        #[cfg(not(feature = "mutants"))]
         header.extend_from_slice(&packet_id.get().to_be_bytes());
         #[cfg(feature = "mutants")]
         if version == Version::V311

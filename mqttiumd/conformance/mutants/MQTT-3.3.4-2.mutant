@@ -1,0 +1,24 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+index 324497d5..c6170df2 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+@@ -338,7 +338,8 @@ impl RouteIndex {
+                         refusal = Some(Refusal::Revision);
+                         return;
+                     }
+-                    held.qos = held.qos.max(effective);
++                    // MUTANT MQTT-3.3.4-2: overlapping subscriptions give the lowest QoS.
++                    held.qos = held.qos.min(effective);
+                     held.rap |= route.options.retain_as_published();
+                 } else {
+                     if selected.count == limit {
+@@ -474,7 +475,8 @@ mod reference {
+                 if held.revision != route.target_revision {
+                     return Err(Refusal::Revision);
+                 }
+-                held.qos = held.qos.max(effective);
++                // MUTANT MQTT-3.3.4-2: overlapping subscriptions give the lowest QoS.
++                    held.qos = held.qos.min(effective);
+                 held.rap |= route.options.retain_as_published();
+             } else {
+                 if selected.count == limit {
