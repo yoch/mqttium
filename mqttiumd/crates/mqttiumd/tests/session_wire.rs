@@ -443,6 +443,73 @@ fn a_second_connect_and_a_takeover_each_publish_the_will_once() {
     assert!(monitor.silent(), "once, and not the Will of the new one");
 }
 
+/// A burst of first connections with a Will each. Every CONNECT is written
+/// before any CONNACK is read, so the broker takes several in one pass and
+/// commits their session opens as one group of its store. Each one is
+/// answered, and each Will is published once when its connection is lost.
+///
+/// The SQLite store left undecided every member of a group that came
+/// after one installing a Will: those connections got no CONNACK and were
+/// closed at the CONNECT deadline.
+#[test]
+fn a_burst_of_connections_with_wills_is_answered_whole() {
+    const BURST: usize = 16;
+    let broker = Broker::start("will-burst");
+    let mut monitor = Client::connect(broker.address, "burst-monitor", false, None);
+    monitor.subscribe(1, "session/will", 1);
+
+    let mut streams: Vec<TcpStream> = Vec::new();
+    for _ in 0..BURST {
+        let stream = TcpStream::connect(broker.address).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        streams.push(stream);
+    }
+    for (n, stream) in streams.iter_mut().enumerate() {
+        let mut body = Vec::new();
+        text("MQTT", &mut body);
+        // Clean Start, Will Flag, Will QoS 1.
+        body.extend_from_slice(&[5, 0x0e, 0, 60, 0]);
+        text(&format!("will-burst-{n}"), &mut body);
+        body.push(0);
+        text("session/will", &mut body);
+        text(&format!("burst-{n}"), &mut body);
+        stream.write_all(&packet(0x10, &body)).unwrap();
+    }
+    // The packet type and the reason code of each answer; `None` for a
+    // connection closed without one.
+    let answers: Vec<Option<(u8, u8)>> = streams
+        .iter_mut()
+        .map(|stream| {
+            let (first, body) = read_packet(stream).ok()?;
+            Some((first, *body.get(1)?))
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        vec![Some((0x20, 0)); BURST],
+        "a successful CONNACK each"
+    );
+
+    drop(streams);
+    let mut wills: Vec<Vec<u8>> = (0..BURST)
+        .map(|_| {
+            let delivery = monitor.delivery();
+            monitor.acknowledge(&delivery);
+            delivery.payload
+        })
+        .collect();
+    wills.sort();
+    let mut expected: Vec<Vec<u8>> = (0..BURST)
+        .map(|n| format!("burst-{n}").into_bytes())
+        .collect();
+    expected.sort();
+    assert_eq!(wills, expected, "the Will of every lost connection");
+    assert!(monitor.silent(), "each once");
+}
+
 /// Upstream ticket 2402. With Retain Handling 0 the retained message is
 /// sent at every subscription, also after an UNSUBSCRIBE of the same
 /// filter ([MQTT-3.3.1-9]). Retain Handling 1 sends it only for a new

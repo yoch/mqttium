@@ -34,6 +34,7 @@ use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication};
 use mqttiumd_contract::session::{
     SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
+use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::conformance::{
     TOPIC, World, accounts_match_what_is_held, admission_in, altered, fixture_limits, operation_id,
     publication_id,
@@ -517,6 +518,72 @@ fn a_session_close_in_a_group_cancels_what_the_earlier_members_wrote() {
 #[test]
 fn a_session_replacement_in_a_group_cancels_what_the_earlier_members_wrote() {
     session_lifecycle_in_a_group("lifecycle-replace", true);
+}
+
+/// The first connection of `client`, numbered `sequence`: an Open that
+/// carries the time of the session clock, with a Will or without one.
+fn first_open<S>(world: &World<S>, sequence: u64, client: &[u8], will: bool) -> Command {
+    let bytes = |value: &[u8]| SharedBytes::copy_from(value, 1024).expect("fits");
+    command(Recipe::SessionLifecycle(SessionLifecycle {
+        operation: operation_id(world.epoch, sequence),
+        action: SessionAction::OpenWillAt {
+            client_id: bytes(client),
+            expected: None,
+            clean_start: true,
+            expiry: SessionExpiry::OnDisconnect,
+            now: 0,
+            will: will.then(|| WillSpec {
+                retain: false,
+                topic: bytes(b"p1/will"),
+                payload: bytes(b"gone"),
+            }),
+        },
+    }))
+}
+
+/// A member that installs a Will writes a session the stored metadata does
+/// not count yet: the metadata of a group is written once, before its
+/// commit. The members after it read every Will to refuse a client that
+/// still has one, and must judge those rows against the metadata of the
+/// group, as `apply` judges them against what the member before committed.
+#[test]
+fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
+    let mut twin = Twin::new("will-opens", roomy());
+    let world = &twin.sequential;
+    let plain = command(Recipe::SessionLifecycle(SessionLifecycle {
+        operation: operation_id(world.epoch, 24),
+        action: SessionAction::Open {
+            client_id: SharedBytes::copy_from(b"after-wills-plain", 1024).expect("fits"),
+            expected: None,
+            clean_start: true,
+            expiry: SessionExpiry::Never,
+        },
+    }));
+    let commands = [
+        first_open(world, 21, b"will-first", true),
+        first_open(world, 22, b"will-second", true),
+        first_open(world, 23, b"after-wills-timed", false),
+        plain,
+    ];
+    let replies = twin.compare(&commands);
+    assert_eq!(committed_now(&replies), [true; 4]);
+    assert_eq!(wrote(&replies), [true; 4]);
+    for client in [b"will-first".as_slice(), b"will-second"] {
+        assert_eq!(twin.grouped.store.has_will_for_client(client), Ok(true));
+    }
+    // A client that still has a Will is refused in the group as outside it.
+    let world = &twin.sequential;
+    let again = [
+        first_open(world, 25, b"will-third", true),
+        first_open(world, 26, b"will-third", true),
+    ];
+    let replies = twin.compare(&again);
+    assert_eq!(committed_now(&replies), [true, false]);
+    assert_eq!(
+        replies[1].reply,
+        rejected(RejectReason::PreconditionFailed),
+        "the second member saw the Will of the first"
+    );
 }
 
 #[test]
