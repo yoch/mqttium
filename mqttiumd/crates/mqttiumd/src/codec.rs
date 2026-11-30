@@ -1337,6 +1337,17 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
                 0,
             ];
             bytes.extend_from_slice(codes);
+            #[cfg(feature = "mutants")]
+            if !sub
+                && codes.contains(&0x11)
+                && crate::mutant::active(crate::mutant::Mutant::UnsubackSubscribeCode)
+            {
+                for code in &mut bytes[5..] {
+                    if *code == 0x11 {
+                        *code = 0x01;
+                    }
+                }
+            }
             Ok(bytes)
         }
         OutboundFrame::Puback { packet_id, reason } => {

@@ -92,6 +92,8 @@ mutants! {
         "A server DISCONNECT carries a User Property, and the peer's Maximum Packet Size no longer stops it (MQTT-3.14.2-4).";
     SinkSizeCheckLifted => "sink-size-check-lifted",
         "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing the connection (MQTT-3.1.2-24).";
+    UnsubackSubscribeCode => "unsuback-subscribe-code",
+        "The MQTT 5 UNSUBACK writes 0x01, a SUBACK code, where the core answered 0x11 (MQTT-3.11.3-2).";
 }
 
 impl Mutant {

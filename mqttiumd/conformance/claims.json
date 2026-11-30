@@ -256,6 +256,193 @@
         "runtime": "sink-size-check-lifted"
       },
       "mutant_does": "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsubscribe_lets_a_started_qos2_delivery_reach_pubrel_v5",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsubscribe_lets_a_started_qos2_delivery_reach_pubrel_v5"
+      },
+      "assertion": "started-qos2-completes",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
+      },
+      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback_v5",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback_v5"
+      },
+      "assertion": "started-qos1-completes",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
+      },
+      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_v5",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_v5"
+      },
+      "assertion": "no-delivery-after-unsuback",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-2.mutant"
+      },
+      "mutant_does": "An UNSUBSCRIBE keeps the route of the filter it removes, so later publications still match it"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.4-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsubscribe_that_removes_nothing_is_still_answered_v5",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsubscribe_that_removes_nothing_is_still_answered_v5"
+      },
+      "assertion": "unsuback-answers",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-answered.mutant"
+      },
+      "mutant_does": "An UNSUBSCRIBE that deleted no subscription gets no UNSUBACK"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.4-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v5",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v5"
+      },
+      "assertion": "unsuback-same-identifier",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-identifier.mutant"
+      },
+      "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsubscribe_lets_a_started_qos2_delivery_reach_pubrel_v311",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsubscribe_lets_a_started_qos2_delivery_reach_pubrel_v311"
+      },
+      "assertion": "started-qos2-completes",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
+      },
+      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback_v311",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback_v311"
+      },
+      "assertion": "started-qos1-completes",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-3.mutant"
+      },
+      "mutant_does": "The acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored, so a delivery started before an UNSUBSCRIBE is abandoned"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_v311",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_v311"
+      },
+      "assertion": "no-delivery-after-unsuback",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-2.mutant"
+      },
+      "mutant_does": "An UNSUBSCRIBE keeps the route of the filter it removes, so later publications still match it"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsubscribe_that_removes_nothing_is_still_answered_v311",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsubscribe_that_removes_nothing_is_still_answered_v311"
+      },
+      "assertion": "unsuback-answers",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-answered.mutant"
+      },
+      "mutant_does": "An UNSUBSCRIBE that deleted no subscription gets no UNSUBACK"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v311",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v311"
+      },
+      "assertion": "unsuback-same-identifier",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-identifier.mutant"
+      },
+      "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.11.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+        "test": "an_mqtt5_unsuback_answers_each_filter_with_an_unsubscribe_reason_code",
+        "package": "mqttiumd",
+        "target": "unsubscribe_wire",
+        "path": "an_mqtt5_unsuback_answers_each_filter_with_an_unsubscribe_reason_code"
+      },
+      "assertion": "unsubscribe-reason-codes",
+      "mutant": {
+        "runtime": "unsuback-subscribe-code"
+      },
+      "mutant_does": "The MQTT 5 UNSUBACK writes 0x01, a SUBACK code, where the core answered 0x11"
     }
   ]
 }
