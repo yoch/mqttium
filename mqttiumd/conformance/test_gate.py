@@ -384,6 +384,16 @@ class Checker(unittest.TestCase):
         register_path.write_text(json.dumps(register))
         self.assertTrue(any("only a covered direct statement is certified" in e for e in self.errors()))
 
+    def test_one_native_witness_may_back_a_row_through_two_assertions_but_not_one_twice(self):
+        register_path = self.root / check.REGISTER
+        register = json.loads(register_path.read_text())
+        rows = [e for e in register["versions"]["3.1.1"] if e["id"] == "MQTT-3.1.2-6"]
+        self.assertEqual(len([c for c in rows[0]["evidence"] if "assertion" in c]), 2)
+        self.assertEqual(self.errors(), [])
+        rows[0]["evidence"].append(dict(rows[0]["evidence"][0]))
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("is listed twice" in e for e in self.errors()))
+
     def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
         register_path = self.root / check.REGISTER
         register = json.loads(register_path.read_text())

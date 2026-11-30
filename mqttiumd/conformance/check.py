@@ -232,7 +232,10 @@ def check_fields(entry: dict, where: str, errors: list[str]) -> bool:
 
 
 def check_citation(root: Path, item, where: str, errors: list[str]) -> tuple | None:
-    """One evidence entry. Returns its (file, test) pair when well formed."""
+    """One evidence entry. Returns its key when well formed: (wire witness,
+    assertion), or (file, test) with the assertion of a certified native
+    citation, so that one native witness may support a row through several
+    of its named assertions."""
     if isinstance(item, dict) and set(item) == WIRE_KEYS:
         if not all(isinstance(item[k], str) and item[k] for k in WIRE_KEYS):
             errors.append(f"{where}: a wire citation names a witness and an assertion")
@@ -242,7 +245,10 @@ def check_citation(root: Path, item, where: str, errors: list[str]) -> tuple | N
         if not isinstance(item["assertion"], str) or not item["assertion"]:
             errors.append(f"{where}: a native certified citation names its assertion")
             return None
+        assertion = item["assertion"]
         item = {"file": item["file"], "test": item["test"]}
+    else:
+        assertion = None
     if not isinstance(item, dict) or set(item) != EVIDENCE_KEYS:
         errors.append(f'{where}: an evidence entry is {{"file": ..., "test": ...}}')
         return None
@@ -259,7 +265,7 @@ def check_citation(root: Path, item, where: str, errors: list[str]) -> tuple | N
         )
     elif not has_test(path, test):
         errors.append(f"{where}: {item['file']} has no test function named {test}")
-    return item["file"], test
+    return (item["file"], test) if assertion is None else (item["file"], test, assertion)
 
 
 def check_evidence(root: Path, entry: dict, where: str, errors: list[str]) -> None:
@@ -277,7 +283,7 @@ def check_evidence(root: Path, entry: dict, where: str, errors: list[str]) -> No
     for item in evidence:
         pair = check_citation(root, item, where, errors)
         if pair is not None and pair in seen:
-            errors.append(f"{where}: evidence {pair[0]}::{pair[1]} is listed twice")
+            errors.append(f"{where}: evidence {'::'.join(pair[:2])}{'#' + pair[2] if len(pair) > 2 else ''} is listed twice")
         seen.add(pair)
 
 
