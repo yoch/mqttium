@@ -277,6 +277,40 @@
     },
     {
       "version": "5.0",
+      "statement": "MQTT-3.1.2-25",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_too_large_delivery_is_discarded_as_if_completed",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_too_large_delivery_is_discarded_as_if_completed"
+      },
+      "assertion": "too-large-not-sent",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25-sent.mutant"
+      },
+      "mutant_does": "A PUBLISH above the client's Maximum Packet Size is emitted: the core's size test and the writer's are both lifted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-25",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_too_large_delivery_is_discarded_as_if_completed",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_too_large_delivery_is_discarded_as_if_completed"
+      },
+      "assertion": "discarded-as-completed",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25.mutant"
+      },
+      "mutant_does": "A too large delivery is not sent and is not finished: it stays owed, holding its Receive Maximum slot"
+    },
+    {
+      "version": "5.0",
       "statement": "MQTT-3.10.4-3",
       "witness": {
         "kind": "native",

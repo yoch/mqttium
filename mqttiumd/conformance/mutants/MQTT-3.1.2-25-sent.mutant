@@ -1,0 +1,38 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index fadce19f..15f8d201 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -3042,7 +3042,8 @@ impl Owner {
+                 .map_or(0, crate::contract::properties::PublishProperties::wire_len),
+         )
+         .ok_or(IMPOSSIBLE)?;
+-        if size > settings.maximum_packet_size as usize {
++        // MUTANT MQTT-3.1.2-25 (sent): the too large PUBLISH is emitted; both size checks lifted.
++        if size > settings.maximum_packet_size as usize && size == 0 {
+             return Ok(Emission::TooLarge);
+         }
+         let effect = draft.emit(|| Effect::EmitPublish {
+diff --git a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
+index cd48bedf..13edf5ad 100644
+--- a/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
++++ b/mqttiumd/crates/mqttiumd/src/runtime/sink.rs
+@@ -232,7 +232,8 @@ impl EffectSink for Sink<'_, '_> {
+                         expiry_val.map(|value| value.interval),
+                         properties.as_deref(),
+                     ) {
+-                        Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => {
++                        // MUTANT MQTT-3.1.2-25 (sent): no size check on a PUBLISH.
++                        Ok(encoded) => {
+                             let write_expiry = expiry_val.map(|expiry| {
+                                 Box::new(net::WriteExpiry {
+                                     expiry,
+@@ -896,7 +897,8 @@ impl EffectSink for Sink<'_, '_> {
+                     expiry_val.map(|value| value.interval),
+                     properties.as_deref(),
+                 ) {
+-                    Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
++                    // MUTANT MQTT-3.1.2-25 (sent): no size check on a PUBLISH.
++                    Ok(encoded) => encoded,
+                     _ => {
+                         self.close.push((generation, "outgoing_packet_limit"));
+                         return offer.refuse(SubmitBlock::Closed);

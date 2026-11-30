@@ -853,6 +853,58 @@ fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
     );
 }
 
+/// MQTT-3.1.2-25: a subscriber of Maximum Packet Size 128 and Receive
+/// Maximum 1; a QoS 1 message of 300 bytes, then a short one. The large one
+/// is never sent, and the delivery behaves as completed: the short one is
+/// sent within forty marker rounds, its Receive Maximum slot not held.
+#[test]
+fn a_too_large_delivery_is_discarded_as_if_completed() {
+    let broker = Broker::start();
+    let mut subscriber = Client::open(&broker);
+    subscriber.send(&connect_v5(
+        0x02,
+        &[0x21, 0, 1, 0x27, 0, 0, 0, 128],
+        b"too-large",
+    ));
+    assert!(
+        is_success(&subscriber.read()),
+        "conformance-guard: connected"
+    );
+    subscribe(&mut subscriber, V5, 1, b"tl/t", 1, 1);
+    subscribe(&mut subscriber, V5, 2, b"tl/m", 0, 0);
+    let mut publisher = connected(&broker, V5, b"too-large-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"tl/t", &[], &[b'L'; 300]);
+    publish_acknowledged(&mut publisher, V5, 2, b"tl/t", &[], b"short");
+    let mut read = Vec::new();
+    for _ in 0..40 {
+        marker(&mut publisher, V5, b"tl/m");
+        loop {
+            let Read1::Packet(first, body) = subscriber.read() else {
+                panic!("conformance-guard: delivery (read {read:02x?})");
+            };
+            assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
+            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            if body[2..2 + length] == *b"tl/m" {
+                break;
+            }
+            read.push(body);
+        }
+        if read.iter().any(|body| body.ends_with(b"short")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !read.iter().any(|body| body.len() > 128),
+        "conformance-assert: too-large-not-sent ({} read)",
+        read.len()
+    );
+    assert!(
+        read.len() == 1 && read[0].ends_with(b"short"),
+        "conformance-assert: discarded-as-completed (read {read:02x?})"
+    );
+}
+
 #[test]
 fn unacknowledged_publishes_stay_within_the_receive_maximum() {
     let count = within_receive_maximum(1, b"rm-one");
