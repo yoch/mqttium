@@ -61,6 +61,26 @@ impl<T> BoundedSlab<T> {
         self.entries.get_mut(index).and_then(Option::as_mut)
     }
 
+    /// Inserts the value `make` builds, once a place for it is known:
+    /// nothing fails between its construction and its place, so it is
+    /// written there without a copy of the whole row. `Err` when full.
+    #[inline]
+    pub(crate) fn insert_with(&mut self, make: impl FnOnce() -> T) -> Result<usize, ()> {
+        if let Some(idx) = self.free.pop() {
+            let idx = idx as usize;
+            self.entries[idx] = Some(make());
+            self.len += 1;
+            return Ok(idx);
+        }
+        if self.entries.len() >= self.capacity {
+            return Err(());
+        }
+        let idx = self.entries.len();
+        self.entries.push(Some(make()));
+        self.len += 1;
+        Ok(idx)
+    }
+
     pub(crate) fn insert(&mut self, value: T) -> Result<usize, T> {
         if let Some(idx) = self.free.pop() {
             let idx = idx as usize;

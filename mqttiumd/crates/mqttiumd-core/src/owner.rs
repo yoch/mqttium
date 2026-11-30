@@ -414,8 +414,23 @@ struct InFlight {
     /// `Submitted` or `Indeterminate`.
     phase: CommandPhase,
     /// The deadline armed for its result. Each resolution arms another.
+    /// [`NO_DEADLINE`] while the store adapter answers the operation's
+    /// `Persist` when it accepts it (`Owner::set_persist_answered_on_accept`):
+    /// a deadline is armed only if that answer leaves the outcome unknown.
+    /// Read through [`InFlight::deadline`].
     deadline: DeadlineToken,
     answers: Answers,
+}
+
+/// The token of an operation for which no deadline is armed. Deadline
+/// counters start at 1 and only grow, so no armed deadline has it.
+const NO_DEADLINE: DeadlineToken = DeadlineToken::new(0);
+
+impl InFlight {
+    /// The deadline armed for its result, if one is.
+    fn deadline(&self) -> Option<DeadlineToken> {
+        (self.deadline != NO_DEADLINE).then_some(self.deadline)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -967,6 +982,9 @@ enum Change {
         slot: usize,
         phase: CommandPhase,
         resolution: Option<(DeadlineToken, EffectId)>,
+        /// The first deadline of an operation whose `Persist` ran without
+        /// one, armed because its answer left the outcome unknown.
+        armed: Option<DeadlineToken>,
     },
     /// The durable termination of the exchange is submitted, after the
     /// one the store refused if there was one.
@@ -1028,10 +1046,13 @@ struct Draft {
 }
 
 impl Draft {
-    /// Adds an effect under the next effect identity. Inlined, so that
-    /// the effect is built in its place of the transition.
+    /// Adds the effect `make` builds under the next effect identity. It is
+    /// built only once its place and identity are known, and nothing can
+    /// fail between its construction and its place: inlined, it is written
+    /// straight into its place of the transition, without a copy of the
+    /// whole `Effect`.
     #[inline]
-    fn emit(&mut self, effect: Effect) -> Result<EffectId, Stop> {
+    fn emit(&mut self, make: impl FnOnce() -> Effect) -> Result<EffectId, Stop> {
         let Some(place) = self.effects.items.get_mut(self.effects.count) else {
             return Err(Stop::Fatal(CoreFault::ReservationOverrun));
         };
@@ -1040,6 +1061,7 @@ impl Draft {
             owner: self.owner,
             sequence: draw(&mut self.counters.effect, EffectSeq::checked_next)?,
         };
+        let effect = make();
         if matches!(
             effect,
             Effect::Persist { .. } | Effect::ResolveAndFence { .. }
@@ -1052,7 +1074,7 @@ impl Draft {
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
-        self.emit(Effect::EmitFrame {
+        self.emit(|| Effect::EmitFrame {
             connection,
             frame,
             publish_order: None,
@@ -1069,7 +1091,7 @@ impl Draft {
         frame: OutboundFrame,
         publish_order: Option<u64>,
     ) -> Result<EffectId, Stop> {
-        self.emit(Effect::EmitFrame {
+        self.emit(|| Effect::EmitFrame {
             connection,
             frame,
             publish_order,
@@ -1079,7 +1101,7 @@ impl Draft {
 
     fn close(&mut self, connection: ConnectionGeneration, reason: CloseReason) -> Result<(), Stop> {
         self.end(connection)?;
-        self.emit(Effect::CloseConnection { connection, reason })
+        self.emit(|| Effect::CloseConnection { connection, reason })
             .map(|_| ())
     }
 
@@ -1235,6 +1257,9 @@ pub struct Owner {
     closed: BoundedQueue<ConnectionGeneration>,
     closed_set: BTreeSet<ConnectionGeneration>,
     resolution_delay: LogicalDuration,
+    /// The store adapter answers a business `Persist` when it accepts it,
+    /// before any later input: no deadline runs for it (record 0001).
+    persist_answered_on_accept: bool,
     pubsub: pubsub::State,
     receipts: receipts::State,
     wills: will::State,
@@ -1469,6 +1494,7 @@ impl Owner {
             closed,
             closed_set: BTreeSet::new(),
             resolution_delay: config.resolution_delay,
+            persist_answered_on_accept: false,
             pubsub,
             receipts,
             wills: will::State::new(),
@@ -1557,7 +1583,7 @@ impl Owner {
                     |token| {
                         flights
                             .iter()
-                            .find(|f| f.in_flight.deadline == token)
+                            .find(|f| f.in_flight.deadline() == Some(token))
                             .map(|f| f.in_flight.operation)
                     },
                 );
@@ -1929,19 +1955,23 @@ impl Owner {
             }
             SlotState::AdmissionPending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.insert((session, packet_id), index);
                 self.slot_by_op.insert(op, index);
-                self.slot_by_deadline.insert(dl, index);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.insert(dl, index);
+                }
                 self.unanswered_slots += 1;
                 self.pending_admissions += 1;
             }
             SlotState::ReleasePending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.insert((session, packet_id), index);
                 self.slot_by_op.insert(op, index);
-                self.slot_by_deadline.insert(dl, index);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.insert(dl, index);
+                }
             }
             SlotState::ReleaseRetry(_) => {
                 self.slot_by_key.insert((session, packet_id), index);
@@ -1969,19 +1999,23 @@ impl Owner {
             }
             SlotState::AdmissionPending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.remove(&(session, packet_id));
                 self.slot_by_op.remove(&op);
-                self.slot_by_deadline.remove(&dl);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.remove(&dl);
+                }
                 self.unanswered_slots = self.unanswered_slots.saturating_sub(1);
                 self.pending_admissions = self.pending_admissions.saturating_sub(1);
             }
             SlotState::ReleasePending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.remove(&(session, packet_id));
                 self.slot_by_op.remove(&op);
-                self.slot_by_deadline.remove(&dl);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.remove(&dl);
+                }
             }
             SlotState::ReleaseRetry(_) => {
                 self.slot_by_key.remove(&(session, packet_id));
@@ -2014,8 +2048,12 @@ impl Owner {
         self.unindex_slot_state(index);
     }
 
-    fn push_slot(&mut self, slot: Slot) -> Result<(), CoreFault> {
-        let index = self.slots.insert(slot).map_err(|_| CoreFault::StalePlan)?;
+    /// Adds the slot `make` builds, in its place of the table.
+    fn push_slot(&mut self, make: impl FnOnce() -> Slot) -> Result<(), CoreFault> {
+        let index = self
+            .slots
+            .insert_with(make)
+            .map_err(|_| CoreFault::StalePlan)?;
         self.index_slot(index);
         Ok(())
     }
@@ -2100,6 +2138,20 @@ impl Owner {
     #[must_use]
     pub fn last_observed_puback_ignored(&self) -> bool {
         self.last_observed_puback_ignored
+    }
+
+    /// States, for the run, that the store adapter answers every `Persist`
+    /// of a business command (not a session lifecycle or will command) when
+    /// it accepts it, before any later input of this owner. The owner then
+    /// arms no deadline for such a `Persist`: none could fire before its
+    /// answer. An answer that leaves the outcome unknown arms one.
+    pub fn set_persist_answered_on_accept(&mut self, answered: bool) {
+        self.persist_answered_on_accept = answered;
+    }
+
+    #[doc(hidden)]
+    pub fn persist_answered_on_accept(&self) -> bool {
+        self.persist_answered_on_accept
     }
 
     fn new_draft(&mut self) -> Draft {
@@ -2237,31 +2289,27 @@ impl Owner {
                 0,
             );
         }
+        let stopped = |stop| match stop {
+            Stop::Need(need) => StepResult::NeedCapacity {
+                need,
+                work_used: planned_work,
+            },
+            Stop::Exhausted(exhaustion) => StepResult::Exhausted {
+                exhaustion,
+                work_used: planned_work,
+            },
+            Stop::Fatal(fault) => StepResult::Fatal(fault),
+        };
         // The plan reads `&self`: the revision it leads to is the one the
-        // apply installs.
-        let (change, revision) = match match self.revision.checked_next() {
-            Ok(next) => self
-                .plan_change(input, draft, &mut oracle)
-                .map(|change| (change, next)),
-            Err(_) => Err(Stop::Exhausted(Exhaustion::IdentityCounter)),
-        } {
-            Ok(planned) => planned,
-            Err(stop) => {
-                return (
-                    match stop {
-                        Stop::Need(need) => StepResult::NeedCapacity {
-                            need,
-                            work_used: planned_work,
-                        },
-                        Stop::Exhausted(exhaustion) => StepResult::Exhausted {
-                            exhaustion,
-                            work_used: planned_work,
-                        },
-                        Stop::Fatal(fault) => StepResult::Fatal(fault),
-                    },
-                    0,
-                );
-            }
+        // apply installs. The change stays where the plan returned it: the
+        // checks below read it there, and the apply takes it out once.
+        let Ok(revision) = self.revision.checked_next() else {
+            return (stopped(Stop::Exhausted(Exhaustion::IdentityCounter)), 0);
+        };
+        let mut planned = self.plan_change(input, draft, &mut oracle);
+        let change = match &mut planned {
+            Ok(change) => change,
+            Err(stop) => return (stopped(*stop), 0),
         };
         if let Some(closed_conn) = draft.closed
             && self.pubsub.deliveries.has_qos0_ready()
@@ -2271,7 +2319,7 @@ impl Owner {
                 .deliveries
                 .qos0_ready_for_generation(closed_conn)
             {
-                if let Err(stop) = draft.emit(Effect::Qos0Dropped {
+                if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
                     origin: crate::contract::pubsub::Qos0Origin::Consumed {
                         delivery,
                         operation,
@@ -2279,7 +2327,7 @@ impl Owner {
                     target: Some(target),
                     reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
                 }) {
-                    Self::rollback_delegated_change(&change, &mut oracle);
+                    Self::rollback_delegated_change(change, &mut oracle);
                     return (
                         match stop {
                             Stop::Need(need) => StepResult::NeedCapacity {
@@ -2310,7 +2358,7 @@ impl Owner {
         if let Some(missing) = work_used.checked_sub(grant.work_limit)
             && missing > WorkUnits::ZERO
         {
-            Self::rollback_delegated_change(&change, &mut oracle);
+            Self::rollback_delegated_change(change, &mut oracle);
             return (
                 StepResult::NeedCapacity {
                     need: CapacityNeed {
@@ -2328,7 +2376,7 @@ impl Owner {
             && draft.effects.count > 0
             && self.outbox.free_slots() < draft.effects.count.saturating_add(2)
         {
-            Self::rollback_delegated_change(&change, &mut oracle);
+            Self::rollback_delegated_change(change, &mut oracle);
             return (
                 StepResult::NeedCapacity {
                     need: CapacityNeed {
@@ -2353,7 +2401,7 @@ impl Owner {
             (None, _) => None,
             (Some(slots), true) => {
                 if let Err(refusal) = self.outbox.check_reserve(slots) {
-                    Self::rollback_delegated_change(&change, &mut oracle);
+                    Self::rollback_delegated_change(change, &mut oracle);
                     return (StepResult::reservation_refused(refusal, planned_work), 0);
                 }
                 None
@@ -2361,7 +2409,7 @@ impl Owner {
             (Some(slots), false) => match self.outbox.reserve(slots) {
                 Ok(key) => Some(key),
                 Err(refusal) => {
-                    Self::rollback_delegated_change(&change, &mut oracle);
+                    Self::rollback_delegated_change(change, &mut oracle);
                     return (StepResult::reservation_refused(refusal, planned_work), 0);
                 }
             },
@@ -3062,20 +3110,35 @@ impl Owner {
         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
             return Err(IMPOSSIBLE);
         };
-        let persist = draft.emit(Effect::Persist {
+        let answered = self.persist_answered_on_accept
+            && !matches!(
+                recipe.get(),
+                Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
+            );
+        let persist = draft.emit(|| Effect::Persist {
             command: Command { recipe, payload },
         })?;
-        let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
-            token: deadline,
-            after: self.resolution_delay,
-        })?;
+        let deadline = if answered {
+            NO_DEADLINE
+        } else {
+            self.arm_deadline(draft)?
+        };
         Ok(InFlight {
             operation,
             phase,
             deadline,
             answers: Answers::new(persist),
         })
+    }
+
+    /// Draws a deadline token and arms it after the resolution delay.
+    fn arm_deadline(&self, draft: &mut Draft) -> Result<DeadlineToken, Stop> {
+        let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
+        draft.emit(|| Effect::ArmDeadline {
+            token: deadline,
+            after: self.resolution_delay,
+        })?;
+        Ok(deadline)
     }
 
     fn operation(&self, draft: &mut Draft) -> Result<OperationId, Stop> {
@@ -3147,7 +3210,8 @@ impl Owner {
         let source = &self.sessions.as_slice()[session];
         let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let fits = |len: usize, max: u32| u32::try_from(len).is_ok_and(|len| len <= max);
-        let selected = match self.route_index.select(
+        let mut selected = routing::Selection::empty();
+        match self.route_index.select_into(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
@@ -3155,11 +3219,12 @@ impl Owner {
             topic.as_slice(),
             qos,
             limits.max_targets,
+            &mut selected,
         ) {
-            Ok(selected) => selected,
+            Ok(()) => {}
             Err(routing::Refusal::Capacity) => return never(draft),
             Err(routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-        };
+        }
         let targets = selected.len();
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()
@@ -3533,7 +3598,7 @@ impl Owner {
             &mut draft.counters.continuation,
             ContinuationId::checked_next,
         )?;
-        draft.emit(Effect::Continue { continuation })?;
+        draft.emit(|| Effect::Continue { continuation })?;
         Ok(Some(Change::ReleaseWake { continuation }))
     }
 
@@ -3811,28 +3876,32 @@ impl Owner {
         reply: &StoreReply,
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
-        let change = self.plan_result_change(effect, operation, reply, draft)?;
+        // Without a held answer the result plan is the plan: its change is
+        // written straight into the place of this one's.
         if self.held_answers == 0 {
-            return Ok(change);
+            return self.plan_result_change(effect, operation, reply, draft);
         }
-        let (index, seen) = match change {
-            Change::Committed { slot, .. }
-            | Change::AckReady { slot, .. }
-            | Change::End { slot, .. } => (
-                slot,
+        let planned = self.plan_result_change(effect, operation, reply, draft);
+        let (index, seen) = match &planned {
+            Ok(
+                Change::Committed { slot, .. }
+                | Change::AckReady { slot, .. }
+                | Change::End { slot, .. },
+            ) => (
+                *slot,
                 Some(Seen {
-                    slot,
+                    slot: *slot,
                     order: None,
                     serial: None,
                 }),
             ),
             // The exchange stays without an answer, at its place.
-            Change::Hold { slot, .. } => (slot, None),
-            _ => return Ok(change),
+            Ok(Change::Hold { slot, .. }) => (*slot, None),
+            _ => return planned,
         };
         let session = self.slots[index].session;
         self.plan_held_release(session, seen, draft)?;
-        Ok(change)
+        planned
     }
 
     fn plan_result_change(
@@ -4037,6 +4106,11 @@ impl Owner {
                 slot: index,
                 phase: CommandPhase::Indeterminate,
                 resolution: None,
+                armed: if in_flight.deadline().is_none() {
+                    Some(self.arm_deadline(draft)?)
+                } else {
+                    None
+                },
             }),
             // S0 retires no identity space: the store cannot report that
             // the detail of a result the exchange waits for is gone.
@@ -4125,7 +4199,7 @@ impl Owner {
             .copied()
             .and_then(|index| {
                 let held = self.slots[index].in_flight()?;
-                (held.deadline == token).then_some((index, held))
+                (held.deadline() == Some(token)).then_some((index, held))
             });
         // A deadline of an operation that is resolved, or that a later
         // deadline replaced, is stale.
@@ -4138,11 +4212,11 @@ impl Owner {
         // Each resolution has its own effect identity and arms the next
         // deadline, so that a resolution whose answer is held or lost is
         // followed by another.
-        let resolution = draft.emit(Effect::ResolveAndFence {
+        let resolution = draft.emit(|| Effect::ResolveAndFence {
             operation: in_flight.operation,
         })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
+        draft.emit(|| Effect::ArmDeadline {
             token: deadline,
             after: self.resolution_delay,
         })?;
@@ -4150,6 +4224,7 @@ impl Owner {
             slot,
             phase,
             resolution: Some((deadline, resolution)),
+            armed: None,
         })
     }
 
@@ -4372,23 +4447,17 @@ impl Owner {
     fn apply_draft<'o>(
         &mut self,
         draft: &mut Draft,
-        change: Change,
+        change: &mut Change,
         revision: Revision,
         input: &mut Option<Input>,
         reservation: Option<EffectReservation>,
         use_direct_sink: bool,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<Progress, CoreFault> {
-        let counters = draft.counters;
+        // The draft's fields are read where the plan left them: nothing
+        // below writes the draft.
         let effect_count = draft.effects.count;
-        let progress = draft.progress;
-        let closed = draft.closed;
-        let receipt_issued = draft.receipt_issued;
-        let receipt_consumed = draft.receipt_consumed;
-        let released = draft.released;
         let mut inline_outcome = draft.inline_outcome.take();
-        let delegated_inline_resolved = draft.delegated_inline_resolved;
-        let non_inline_resolved = draft.non_inline_resolved;
         if !use_direct_sink {
             let reserved = match reservation {
                 Some(key) => self
@@ -4407,7 +4476,7 @@ impl Owner {
         // its slot is applied after the change, unless the change removes
         // a slot of a smaller index: the larger index is removed first, so
         // that neither removal moves the slot of the other.
-        let after = match (released, &change) {
+        let after = match (draft.released, &*change) {
             (
                 Some(Released {
                     slot,
@@ -4423,17 +4492,18 @@ impl Owner {
             ) => true,
             _ => false,
         };
-        if !after && let Some(released) = released {
+        if !after && let Some(released) = draft.released {
             self.apply_release(released)?;
         }
         self.apply_change(change, input, oracle)?;
-        let has_non_inline = non_inline_resolved
+        let has_non_inline = draft
+            .non_inline_resolved
             .as_ref()
             .is_some_and(|(op, _)| self.non_inline_targets_by_op.contains_key(op));
         if let Some(outcome) = inline_outcome.take() {
             self.apply_inline_claim_outcome(outcome, has_non_inline)?;
         }
-        if let Some((operation, committed)) = delegated_inline_resolved
+        if let Some((operation, committed)) = draft.delegated_inline_resolved
             && let Some(batch) = self.delegated_inline_by_op.remove(&operation)
         {
             if !self.delegated_inline_unknown.is_empty() {
@@ -4461,7 +4531,7 @@ impl Owner {
                 self.last_delegated_rejected = Some(batch);
             }
         }
-        if let Some((operation, committed)) = non_inline_resolved
+        if let Some((operation, committed)) = draft.non_inline_resolved
             && let Some((publication, targets)) = self.non_inline_targets_by_op.remove(&operation)
         {
             self.pubsub.pending_non_inline_pubs.remove(&publication);
@@ -4484,12 +4554,12 @@ impl Owner {
                 }
             }
         }
-        if after && let Some(released) = released {
+        if after && let Some(released) = draft.released {
             self.apply_release(released)?;
         }
-        self.receipts.apply_issued(receipt_issued)?;
-        self.receipts.consume(receipt_consumed)?;
-        if let Some(connection) = closed {
+        self.receipts.apply_issued(draft.receipt_issued)?;
+        self.receipts.consume(draft.receipt_consumed)?;
+        if let Some(connection) = draft.closed {
             for flight in &mut self.lifecycle {
                 if flight.connection == connection {
                     flight.connection_closed = true;
@@ -4507,19 +4577,21 @@ impl Owner {
             }
             self.remember_closed(connection)?;
         }
-        self.counters = counters;
+        self.counters = draft.counters;
         self.revision = revision;
-        Ok(progress)
+        Ok(draft.progress)
     }
 
+    /// Applies the planned change, taken out of the place where the plan
+    /// left it.
     fn apply_change<'o>(
         &mut self,
-        change: Change,
+        change: &mut Change,
         input: &mut Option<Input>,
         oracle: &mut Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
-        match change {
+        match core::mem::replace(change, Change::Nothing) {
             Change::Session(change) => self.apply_session(*change)?,
             Change::Receipts(change) => self.receipts.apply(*change)?,
             Change::Pubsub(change) => {
@@ -4573,7 +4645,7 @@ impl Owner {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
-                let slot = Slot {
+                self.push_slot(|| Slot {
                     session,
                     packet_id,
                     exchange,
@@ -4587,8 +4659,7 @@ impl Owner {
                     release_preparations: 0,
                     state: SlotState::AdmissionPending(in_flight),
                     retired: false,
-                };
-                self.push_slot(slot)?;
+                })?;
                 if !inline_claims.is_empty() {
                     let Some(Input::Packet {
                         packet:
@@ -4786,6 +4857,7 @@ impl Owner {
                 slot,
                 phase,
                 resolution,
+                armed,
             } => {
                 if !matches!(
                     self.slots.get(slot).map(|h| &h.state),
@@ -4808,6 +4880,9 @@ impl Owner {
                     in_flight.deadline = deadline;
                     let prev = core::mem::replace(&mut in_flight.answers, Answers::new(effect));
                     in_flight.answers = prev.with(effect);
+                }
+                if let Some(deadline) = armed {
+                    in_flight.deadline = deadline;
                 }
                 self.index_slot_state(slot);
                 if unknown_now && self.delegated_inline_by_op.contains_key(&operation) {
@@ -5056,7 +5131,7 @@ impl Owner {
                 };
                 let cost = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
                 self.leases.restore(lease, cost).map_err(|_| STALE)?;
-                let slot = Slot {
+                self.push_slot(|| Slot {
                     session: exchange.session,
                     packet_id: *packet_id,
                     exchange: *exchange,
@@ -5070,8 +5145,7 @@ impl Owner {
                     release_preparations: 0,
                     state: SlotState::AwaitPubrel,
                     retired: false,
-                };
-                self.push_slot(slot)?;
+                })?;
             }
             // What an older epoch established about its operations
             // changes nothing here: a committed admission is found through

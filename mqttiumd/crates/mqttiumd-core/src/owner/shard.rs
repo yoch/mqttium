@@ -306,7 +306,7 @@ impl Owner {
             // The place of the drop is reserved before the operation is
             // remembered finished; `check_shard_drop_room` made it certain.
             let key = if draft
-                .emit(Effect::Qos0Dropped {
+                .emit(|| Effect::Qos0Dropped {
                     origin: Qos0Origin::Consumed {
                         delivery,
                         operation,
@@ -801,7 +801,7 @@ impl Owner {
                     .is_some_and(|total| total <= self.pubsub.payload_limit());
             let mut schedule_continuation = None;
             if !fits {
-                if let Err(stop) = draft.emit(Effect::Qos0Dropped {
+                if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
                     origin,
                     target: Some(target),
                     reason: Qos0DropReason::CapacityExceeded,
@@ -816,7 +816,7 @@ impl Owner {
                     Ok(c) => c,
                     Err(stop) => return Self::shard_stop(stop),
                 };
-                if let Err(stop) = draft.emit(Effect::Continue { continuation }) {
+                if let Err(stop) = draft.emit(|| Effect::Continue { continuation }) {
                     return Self::shard_stop(stop);
                 }
                 schedule_continuation = Some(continuation);

@@ -535,6 +535,9 @@ pub(super) enum Change {
         operation: OperationId,
         phase: CommandPhase,
         resolution: Option<(DeadlineToken, EffectId)>,
+        /// The first deadline of an operation whose `Persist` ran without
+        /// one, armed because its answer left the outcome unknown.
+        armed: Option<DeadlineToken>,
     },
     Written {
         slot: usize,
@@ -755,11 +758,11 @@ impl State {
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.retained
             .as_ref()
-            .is_some_and(|f| f.in_flight.deadline == token)
+            .is_some_and(|f| f.in_flight.deadline() == Some(token))
             || self
                 .control
                 .as_ref()
-                .is_some_and(|c| c.in_flight.deadline == token)
+                .is_some_and(|c| c.in_flight.deadline() == Some(token))
             || self.deliveries.deadline_is_live(token)
     }
 
@@ -948,7 +951,7 @@ impl Owner {
             &mut draft.counters.continuation,
             ContinuationId::checked_next,
         )?;
-        draft.emit(Effect::Continue { continuation })?;
+        draft.emit(|| Effect::Continue { continuation })?;
         Ok(continuation)
     }
 
@@ -1014,7 +1017,7 @@ impl Owner {
             Ok(selected) => selected,
             Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
             Err(super::routing::Refusal::Capacity) => {
-                draft.emit(Effect::Qos0Dropped {
+                draft.emit(|| Effect::Qos0Dropped {
                     origin: Qos0Origin::Volatile {
                         publication: VolatilePublicationId {
                             source: ConnectionKey {
@@ -1181,7 +1184,7 @@ impl Owner {
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(reason),
             ) => {
-                draft.emit(Effect::Qos0Dropped {
+                draft.emit(|| Effect::Qos0Dropped {
                     origin: Qos0Origin::Volatile {
                         publication: flight.origin,
                     },
@@ -1199,6 +1202,11 @@ impl Owner {
                     operation,
                     phase: CommandPhase::Indeterminate,
                     resolution: None,
+                    armed: if flight.in_flight.deadline().is_none() {
+                        Some(self.arm_deadline(draft)?)
+                    } else {
+                        None
+                    },
                 })));
             }
             _ => return Err(IMPOSSIBLE),
@@ -1278,7 +1286,7 @@ impl Owner {
         let count = selected.as_ref().map_or(0, super::routing::Selection::len);
         if self.delegated_deliveries {
             if count == 0 || selected.is_none() {
-                draft.emit(Effect::Qos0Dropped {
+                draft.emit(|| Effect::Qos0Dropped {
                     origin,
                     target: None,
                     reason: if count == 0 && selected.is_some() {
@@ -1328,7 +1336,7 @@ impl Owner {
                 .and_then(|n| n.checked_add(used))
                 .is_some_and(|n| n <= self.pubsub.payload_limit.get());
         if count == 0 || !fits {
-            draft.emit(Effect::Qos0Dropped {
+            draft.emit(|| Effect::Qos0Dropped {
                 origin,
                 target: None,
                 reason: if count == 0 && selected.is_some() {
@@ -1362,7 +1370,7 @@ impl Owner {
                 generation: target_gen,
             };
             if self.qos0_fits(target_conn, topic, payload, *expiry, properties.as_deref()) {
-                let effect = draft.emit(Effect::EmitQos0 {
+                let effect = draft.emit(|| Effect::EmitQos0 {
                     connection: target_conn,
                     origin,
                     cause: DeliveryCause::LiveExact,
@@ -1477,7 +1485,7 @@ impl Owner {
             };
             let effect = match reason {
                 Some(reason) => {
-                    draft.emit(Effect::Qos0Dropped {
+                    draft.emit(|| Effect::Qos0Dropped {
                         origin: v.origin,
                         target: Some(v.target),
                         reason,
@@ -1501,7 +1509,7 @@ impl Owner {
             None
         };
         if let Some(reason) = self.qos0_drop_reason(v)? {
-            draft.emit(Effect::Qos0Dropped {
+            draft.emit(|| Effect::Qos0Dropped {
                 origin: v.origin,
                 target: Some(v.target),
                 reason,
@@ -1522,7 +1530,7 @@ impl Owner {
             ) {
                 return Ok(changed(Change::Qos0Park { continuation: next }));
             }
-            draft.emit(Effect::Qos0Dropped {
+            draft.emit(|| Effect::Qos0Dropped {
                 origin: v.origin,
                 target: Some(v.target),
                 reason: Qos0DropReason::OutputSaturated,
@@ -1565,7 +1573,7 @@ impl Owner {
 
     fn emit_volatile(&self, v: &Volatile, draft: &mut Draft) -> Result<EffectId, Stop> {
         let connection = v.connection.ok_or(IMPOSSIBLE)?;
-        draft.emit(Effect::EmitQos0 {
+        draft.emit(|| Effect::EmitQos0 {
             connection,
             origin: v.origin,
             cause: DeliveryCause::LiveExact,
@@ -1592,7 +1600,7 @@ impl Owner {
                 .filter(|v| v.connection == connection)
         {
             if let Some(reason) = reason {
-                draft.emit(Effect::Qos0Dropped {
+                draft.emit(|| Effect::Qos0Dropped {
                     origin: v.origin,
                     target: Some(v.target),
                     reason,
@@ -1617,7 +1625,7 @@ impl Owner {
                 && d.frame == Some((effect, connection))
             {
                 if let Some(reason) = reason {
-                    draft.emit(Effect::Qos0Dropped {
+                    draft.emit(|| Effect::Qos0Dropped {
                         origin: Qos0Origin::Consumed {
                             delivery: d.id,
                             operation: finished.operation,
@@ -1674,7 +1682,7 @@ impl Owner {
                 .filter(|v| v.connection == connection)
         {
             if let Some(reason) = reason {
-                draft.emit(Effect::Qos0Dropped {
+                draft.emit(|| Effect::Qos0Dropped {
                     origin: v.origin,
                     target: Some(v.target),
                     reason,
@@ -1712,7 +1720,7 @@ impl Owner {
             && let Phase::Qos0Writing(finished) = &d.phase
         {
             if let Some(reason) = reason {
-                draft.emit(Effect::Qos0Dropped {
+                draft.emit(|| Effect::Qos0Dropped {
                     origin: Qos0Origin::Consumed {
                         delivery: d.id,
                         operation: finished.operation,
@@ -2483,7 +2491,7 @@ impl Owner {
                 if inline_pending == 0 {
                     let cursor =
                         after.or_else(|| self.pubsub.connections.known_through_of(generation));
-                    let effect = draft.emit(Effect::LoadWork {
+                    let effect = draft.emit(|| Effect::LoadWork {
                         session,
                         limit: WORK_PAGE_LIMIT,
                         after: cursor,
@@ -2679,7 +2687,7 @@ impl Owner {
                 }))
         {
             let cursor = after.or_else(|| self.pubsub.connections.known_through_of(generation));
-            let effect = draft.emit(Effect::LoadWork {
+            let effect = draft.emit(|| Effect::LoadWork {
                 session,
                 limit: WORK_PAGE_LIMIT,
                 after: cursor,
@@ -2924,7 +2932,7 @@ impl Owner {
             None
         };
         if let Some(reason) = reason {
-            draft.emit(Effect::Qos0Dropped {
+            draft.emit(|| Effect::Qos0Dropped {
                 origin,
                 target: Some(d.target),
                 reason,
@@ -2934,7 +2942,7 @@ impl Owner {
         if may_hold && self.has_earlier_unsent(d, connection.generation) {
             return Ok((None, Some(connection)));
         }
-        let effect = draft.emit(Effect::EmitQos0 {
+        let effect = draft.emit(|| Effect::EmitQos0 {
             connection,
             origin,
             cause: d.cause,
@@ -2976,7 +2984,7 @@ impl Owner {
             generation,
         };
         if claim.await_pubcomp {
-            let effect = draft.emit(Effect::EmitFrame {
+            let effect = draft.emit(|| Effect::EmitFrame {
                 connection,
                 frame: OutboundFrame::Pubrel {
                     packet_id: claim.packet_id,
@@ -3037,7 +3045,7 @@ impl Owner {
         if size > settings.maximum_packet_size as usize {
             return Ok(Emission::TooLarge);
         }
-        let effect = draft.emit(Effect::EmitPublish {
+        let effect = draft.emit(|| Effect::EmitPublish {
             connection,
             delivery: delivery.id,
             cause: delivery.cause,
@@ -3249,7 +3257,7 @@ impl Owner {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
                     if matches!(d.phase, Phase::DiscardPending(_)) {
-                        draft.emit(Effect::DeliveryDiscarded {
+                        draft.emit(|| Effect::DeliveryDiscarded {
                             delivery: d.id,
                             target: d.target,
                             operation,
@@ -3257,7 +3265,7 @@ impl Owner {
                         })?;
                     }
                     if matches!(d.phase, Phase::ConsumePending(_, _)) {
-                        draft.emit(Effect::Qos0Dropped {
+                        draft.emit(|| Effect::Qos0Dropped {
                             origin: Qos0Origin::Consumed {
                                 delivery: d.id,
                                 operation,
@@ -3325,7 +3333,7 @@ impl Owner {
                         return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                     }
                     if matches!(d.phase, Phase::DiscardPending(_)) {
-                        draft.emit(Effect::DeliveryDiscarded {
+                        draft.emit(|| Effect::DeliveryDiscarded {
                             delivery: d.id,
                             target: d.target,
                             operation,
@@ -3421,6 +3429,11 @@ impl Owner {
                     operation,
                     phase: CommandPhase::Indeterminate,
                     resolution: None,
+                    armed: if in_flight.deadline().is_none() {
+                        Some(self.arm_deadline(draft)?)
+                    } else {
+                        None
+                    },
                 })))
             }
             _ => Err(IMPOSSIBLE),
@@ -3460,13 +3473,13 @@ impl Owner {
             .retained
             .as_ref()
             .map(|f| &f.in_flight)
-            .filter(|f| f.deadline == token)
+            .filter(|f| f.deadline() == Some(token))
             .or_else(|| {
                 self.pubsub
                     .control
                     .as_ref()
                     .map(|c| &c.in_flight)
-                    .filter(|f| f.deadline == token)
+                    .filter(|f| f.deadline() == Some(token))
                     .or_else(|| {
                         self.pubsub
                             .deliveries
@@ -3480,11 +3493,11 @@ impl Owner {
         let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
             return Err(IMPOSSIBLE);
         };
-        let effect = draft.emit(Effect::ResolveAndFence {
+        let effect = draft.emit(|| Effect::ResolveAndFence {
             operation: in_flight.operation,
         })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
+        draft.emit(|| Effect::ArmDeadline {
             token: deadline,
             after: self.resolution_delay,
         })?;
@@ -3492,6 +3505,7 @@ impl Owner {
             operation: in_flight.operation,
             phase,
             resolution: Some((deadline, effect)),
+            armed: None,
         })))
     }
 
@@ -4403,6 +4417,7 @@ impl Owner {
                 operation,
                 phase,
                 resolution,
+                armed,
             } => {
                 if let Some(control) = self
                     .pubsub
@@ -4419,6 +4434,9 @@ impl Owner {
                         );
                         control.in_flight.answers = prev.with(effect);
                     }
+                    if let Some(deadline) = armed {
+                        control.in_flight.deadline = deadline;
+                    }
                 } else if let Some(flight) = self
                     .pubsub
                     .retained
@@ -4431,6 +4449,9 @@ impl Owner {
                         let prev =
                             core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
                         flight.in_flight.answers = prev.with(effect);
+                    }
+                    if let Some(deadline) = armed {
+                        flight.in_flight.deadline = deadline;
                     }
                 } else {
                     let slot = self.pubsub.deliveries.slot_by_op(operation).ok_or(stale)?;
@@ -4445,6 +4466,9 @@ impl Owner {
                                 let prev =
                                     core::mem::replace(&mut held.answers, Answers::new(effect));
                                 held.answers = prev.with(effect);
+                            }
+                            if let Some(deadline) = armed {
+                                held.deadline = deadline;
                             }
                         }
                     });

@@ -684,7 +684,9 @@ impl Deliveries {
         self.by_id.insert(d.id, index);
         if let Some(f) = d.in_flight() {
             self.by_op.insert(f.operation, index);
-            self.by_deadline.insert(f.deadline, index);
+            if let Some(dl) = f.deadline() {
+                self.by_deadline.insert(dl, index);
+            }
         }
         if let Some((effect, _)) = d.frame {
             self.by_frame.insert(effect, index);
@@ -754,7 +756,9 @@ impl Deliveries {
         self.by_id.remove(&d.id);
         if let Some(f) = d.in_flight() {
             self.by_op.remove(&f.operation);
-            self.by_deadline.remove(&f.deadline);
+            if let Some(dl) = f.deadline() {
+                self.by_deadline.remove(&dl);
+            }
         }
         if let Some((effect, _)) = d.frame {
             self.by_frame.remove(&effect);
@@ -856,7 +860,7 @@ impl Deliveries {
     /// are unchanged, touching only the secondary indices whose keys changed.
     pub(super) fn mutate(&mut self, index: usize, f: impl FnOnce(&mut Delivery)) {
         let d = &self.rows[index];
-        let old_flight = d.in_flight().map(|fl| (fl.operation, fl.deadline));
+        let old_flight = d.in_flight().map(|fl| (fl.operation, fl.deadline()));
         let old_frame = d.frame.map(|(e, _)| e);
         let old_claim = d.claim.map(|c| c.operation);
         let old_pi = d.claim.map(|c| c.packet_id);
@@ -878,7 +882,7 @@ impl Deliveries {
 
         let d = &self.rows[index];
         let target = d.target;
-        let new_flight = d.in_flight().map(|fl| (fl.operation, fl.deadline));
+        let new_flight = d.in_flight().map(|fl| (fl.operation, fl.deadline()));
         let new_frame = d.frame.map(|(e, _)| e);
         let new_claim = d.claim.map(|c| c.operation);
         let new_pi = d.claim.map(|c| c.packet_id);
@@ -899,11 +903,15 @@ impl Deliveries {
         if old_flight != new_flight {
             if let Some((op, dl)) = old_flight {
                 self.by_op.remove(&op);
-                self.by_deadline.remove(&dl);
+                if let Some(dl) = dl {
+                    self.by_deadline.remove(&dl);
+                }
             }
             if let Some((op, dl)) = new_flight {
                 self.by_op.insert(op, index);
-                self.by_deadline.insert(dl, index);
+                if let Some(dl) = dl {
+                    self.by_deadline.insert(dl, index);
+                }
             }
         }
         if old_frame != new_frame {
@@ -1070,10 +1078,12 @@ impl Deliveries {
             let target = d.target;
             let sent_gen = d.frame.map(|(_, key)| key.generation);
             let op = in_flight.operation;
-            let dl = in_flight.deadline;
+            let dl = in_flight.deadline();
             self.rows[index].phase = Phase::FinishPending(in_flight);
             self.by_op.insert(op, index);
-            self.by_deadline.insert(dl, index);
+            if let Some(dl) = dl {
+                self.by_deadline.insert(dl, index);
+            }
             if let Some(sd) = self.by_session.get_mut(&target) {
                 if let Some(generation) = sent_gen {
                     sd.sub_sent(generation);

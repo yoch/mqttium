@@ -619,6 +619,10 @@ pub(super) fn run_inner(
         outbox,
     )
     .map_err(|_| Failure::plain("owner_creation"))?;
+    // The direct writer applies a business Persist when the sink accepts it
+    // and queues its answer before any later input: no deadline can fire
+    // before that answer (record 0001).
+    owner.set_persist_answered_on_accept(writer.is_direct());
     #[cfg(feature = "test-hooks")]
     let enable_inline_claims = hooks.directory.is_none();
     #[cfg(not(feature = "test-hooks"))]

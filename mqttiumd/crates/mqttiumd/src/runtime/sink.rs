@@ -150,21 +150,16 @@ impl EffectSink for Sink<'_, '_> {
         &mut self,
         offer: mqttiumd_contract::effects::EffectOffer<'o>,
     ) -> mqttiumd_contract::effects::SubmitDecision<'o> {
-        offer.submit_with(|effect: mqttiumd_contract::effects::OwnedEffect| -> mqttiumd_contract::effects::SubmitResult {
-        let id = effect.id();
-        let refused = |effect, reason| SubmitResult::NotSubmitted { effect, reason };
+        let id = offer.effect().id();
         if self.error.is_some() {
-            return refused(effect, SubmitBlock::Closed);
+            return offer.refuse(SubmitBlock::Closed);
         }
         // Applying a cache fact or shutting down a transport belongs between
         // effects: a later Persist/CONNACK must not race this dispatch tail.
         if self.session_change.is_some() || !self.close.is_empty() {
-            return refused(effect, SubmitBlock::QueueFull);
+            return offer.refuse(SubmitBlock::QueueFull);
         }
-        if !matches!(effect.effect(), Effect::ArmDeadline { .. }) {
-            self.direct_skip_next_deadline = false;
-        }
-        match effect.effect() {
+        match offer.effect().effect() {
             Effect::EmitQos0 {
                 expiry,
                 properties,
@@ -183,7 +178,7 @@ impl EffectSink for Sink<'_, '_> {
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
-                    return refused(effect, SubmitBlock::QueueFull);
+                    return offer.refuse(SubmitBlock::QueueFull);
                 }
                 #[cfg(feature = "test-hooks")]
                 if let Qos0Origin::Consumed {
@@ -193,7 +188,7 @@ impl EffectSink for Sink<'_, '_> {
                     && !self.releasing_qos0
                 {
                     if self.emission_barriers.len() >= IN_FLIGHT {
-                        return refused(effect, SubmitBlock::QueueFull);
+                        return offer.refuse(SubmitBlock::QueueFull);
                     }
                     if self
                         .events
@@ -208,15 +203,16 @@ impl EffectSink for Sink<'_, '_> {
                         .is_err()
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
-                        return refused(effect, SubmitBlock::Closed);
+                        return offer.refuse(SubmitBlock::Closed);
                     }
+                    let (effect, accepted) = offer.accept();
                     self.emission_barriers.push_back(HeldEmission {
                         point: "consume.emission",
                         effect,
                         since: Instant::now(),
                         released: false,
                     });
-                    return SubmitResult::Accepted;
+                    return accepted.into();
                 }
                 let generation = connection.generation;
                 let result = if let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
@@ -274,7 +270,7 @@ impl EffectSink for Sink<'_, '_> {
                                 Err(TrySendError::Full(_))
                                     if *cause == DeliveryCause::RetainedReplay =>
                                 {
-                                    return refused(effect, SubmitBlock::TransportBackpressure);
+                                    return offer.refuse(SubmitBlock::TransportBackpressure);
                                 }
                                 Err(TrySendError::Full(_)) => Err(Qos0DropReason::OutputSaturated),
                                 Err(TrySendError::Disconnected(_)) => {
@@ -325,8 +321,7 @@ impl EffectSink for Sink<'_, '_> {
                         reason,
                     }),
                 }
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                offer.accept_mut(|_| {})
             }
             Effect::Persist { command }
                 if matches!(
@@ -334,11 +329,11 @@ impl EffectSink for Sink<'_, '_> {
                     Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
                 ) =>
             {
-                self.submit_cold(effect)
+                offer.submit_with(|effect| self.submit_cold(effect))
             }
             Effect::Persist { command } => {
                 if self.inflight.len() >= self.limits.in_flight || !self.writer_reply_room() {
-                    return refused(effect, SubmitBlock::InFlightLimit);
+                    return offer.refuse(SubmitBlock::InFlightLimit);
                 }
                 let operation_id = command.recipe.operation();
                 let record_submitted = self.events.records("command_submitted");
@@ -449,6 +444,7 @@ impl EffectSink for Sink<'_, '_> {
                     });
                 }
                 if self.writer.is_direct() {
+                    let (effect, accepted) = offer.accept();
                     let (id, Effect::Persist { command }) = effect.into_parts() else {
                         unreachable!("matched Effect::Persist");
                     };
@@ -463,12 +459,6 @@ impl EffectSink for Sink<'_, '_> {
                     if let Some(count) = self.queued_writer_replies.as_mut() {
                         *count += 1;
                     }
-                    self.direct_skip_next_deadline = matches!(
-                        reply,
-                        StoreReply::Outcome(
-                            StoreOutcome::Committed(_) | StoreOutcome::RejectedCertain(_)
-                        )
-                    );
                     if let Some((command_kind, details)) = submitted_meta
                         && self
                             .events
@@ -484,48 +474,56 @@ impl EffectSink for Sink<'_, '_> {
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
                     }
-                    return SubmitResult::Accepted;
+                    return accepted.into();
                 }
                 let touches_routes = recipe_touches_routes(command.recipe.get());
-                match self.writer.try_send(Request::Effect(effect)) {
-                    Ok(()) => {
-                        self.inflight.insert(id, operation_id);
-                        if touches_routes {
-                            self.inflight_route_ops.insert(id, ());
+                offer.submit_with(
+                    |effect| match self.writer.try_send(Request::Effect(effect)) {
+                        Ok(()) => {
+                            self.inflight.insert(id, operation_id);
+                            if touches_routes {
+                                self.inflight_route_ops.insert(id, ());
+                            }
+                            #[cfg(feature = "test-hooks")]
+                            if let Some(input) = early_finish {
+                                self.inputs.push_back(input);
+                                if let Some(count) = self.queued_writer_replies.as_mut() {
+                                    *count += 1;
+                                }
+                            }
+                            if let Some((command_kind, details)) = submitted_meta
+                                && self
+                                    .events
+                                    .emit(
+                                        "command_submitted",
+                                        json!({
+                                            "operation": operation(operation_id),
+                                            "command_kind": command_kind,
+                                            "details": details,
+                                        }),
+                                    )
+                                    .is_err()
+                            {
+                                self.error = Some(Failure::plain("events_unavailable"));
+                            }
+                            SubmitResult::Accepted
                         }
-                        #[cfg(feature = "test-hooks")]
-                        if let Some(input) = early_finish {
-                            self.inputs.push_back(input);
-                            if let Some(count) = self.queued_writer_replies.as_mut() {
-                                *count += 1;
+                        Err(TrySendError::Full(Request::Effect(effect))) => {
+                            SubmitResult::NotSubmitted {
+                                effect,
+                                reason: SubmitBlock::QueueFull,
                             }
                         }
-                        if let Some((command_kind, details)) = submitted_meta
-                            && self
-                                .events
-                                .emit(
-                                    "command_submitted",
-                                    json!({
-                                        "operation": operation(operation_id),
-                                        "command_kind": command_kind,
-                                        "details": details,
-                                    }),
-                                )
-                                .is_err()
-                        {
-                            self.error = Some(Failure::plain("events_unavailable"));
+                        Err(TrySendError::Disconnected(Request::Effect(effect))) => {
+                            self.error = Some(Failure::plain("writer_disconnected"));
+                            SubmitResult::NotSubmitted {
+                                effect,
+                                reason: SubmitBlock::Closed,
+                            }
                         }
-                        SubmitResult::Accepted
-                    }
-                    Err(TrySendError::Full(Request::Effect(effect))) => {
-                        refused(effect, SubmitBlock::QueueFull)
-                    }
-                    Err(TrySendError::Disconnected(Request::Effect(effect))) => {
-                        self.error = Some(Failure::plain("writer_disconnected"));
-                        refused(effect, SubmitBlock::Closed)
-                    }
-                    _ => unreachable!(),
-                }
+                        _ => unreachable!(),
+                    },
+                )
             }
             Effect::EmitFrame {
                 connection,
@@ -539,11 +537,11 @@ impl EffectSink for Sink<'_, '_> {
                     (Some((delivery, claim)), OutboundFrame::Pubrel { packet_id }) => {
                         let key = (connection, packet_id);
                         if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                            return refused(effect, SubmitBlock::InFlightLimit);
+                            return offer.refuse(SubmitBlock::InFlightLimit);
                         }
                         if self.outgoing_bindings.contains_key(&key) {
                             self.error = Some(Failure::plain("pubrel_binding_conflict"));
-                            return refused(effect, SubmitBlock::InFlightLimit);
+                            return offer.refuse(SubmitBlock::InFlightLimit);
                         }
                         Some((
                             key,
@@ -583,13 +581,12 @@ impl EffectSink for Sink<'_, '_> {
                             self.limits.ordinary_inputs,
                         ) == 0)
                 {
-                    return refused(effect, SubmitBlock::QueueFull);
+                    return offer.refuse(SubmitBlock::QueueFull);
                 }
                 let Some(peer) = self.peers.get_mut(&generation).filter(|peer| {
                     peer.closing().is_none()
                         && self.bindings.get(&connection.session) == Some(&generation)
                 }) else {
-                    let _ = effect.into_parts();
                     if self
                         .events
                         .emit(
@@ -612,7 +609,7 @@ impl EffectSink for Sink<'_, '_> {
                         connection,
                         progress: FrameProgress::Failed,
                     });
-                    return SubmitResult::Accepted;
+                    return offer.accept_mut(|_| {});
                 };
                 // The answer of one unit request of a larger SUBSCRIBE or
                 // UNSUBSCRIBE: it is kept for the one acknowledgement of
@@ -628,13 +625,12 @@ impl EffectSink for Sink<'_, '_> {
                     let version = peer.version.unwrap_or_default();
                     let Ok(bytes) = codec::encode_for(version, frame) else {
                         self.close.push((generation, "failure_without_wire_ack"));
-                        return refused(effect, SubmitBlock::Closed);
+                        return offer.refuse(SubmitBlock::Closed);
                     };
                     requests
                         .served
                         .extend_from_slice(codec::filter_ack_codes(version, &bytes));
                     requests.awaiting = false;
-                    let _ = effect.into_parts();
                     self.push_terminal(Input::FrameResult {
                         effect: id,
                         connection,
@@ -643,7 +639,7 @@ impl EffectSink for Sink<'_, '_> {
                             total: bytes.len() as u64,
                         },
                     });
-                    return SubmitResult::Accepted;
+                    return offer.accept_mut(|_| {});
                 }
                 let bytes = match codec::encode_frame_bytes(peer.version.unwrap_or_default(), frame)
                 {
@@ -664,11 +660,11 @@ impl EffectSink for Sink<'_, '_> {
                             "failure_without_wire_ack"
                         };
                         self.close.push((generation, code));
-                        return refused(effect, SubmitBlock::Closed);
+                        return offer.refuse(SubmitBlock::Closed);
                     }
                     _ => {
                         self.close.push((generation, "outgoing_queue_full"));
-                        return refused(effect, SubmitBlock::Closed);
+                        return offer.refuse(SubmitBlock::Closed);
                     }
                 };
                 let report = if cfg!(any(test, feature = "test-hooks")) && terminal.is_some() {
@@ -724,7 +720,6 @@ impl EffectSink for Sink<'_, '_> {
                                 was_retained: peer.submitted_output(id),
                             },
                         );
-                        let _ = effect.into_parts();
                         if kind != FrameKind::Pingresp
                             && self
                                 .events
@@ -742,7 +737,7 @@ impl EffectSink for Sink<'_, '_> {
                         {
                             self.error = Some(Failure::plain("events_unavailable"));
                         }
-                        SubmitResult::Accepted
+                        offer.accept_mut(|_| {})
                     }
                     Err(TrySendError::Full(_)) => {
                         self.mark_pending_peers.push(generation);
@@ -763,30 +758,25 @@ impl EffectSink for Sink<'_, '_> {
                         {
                             self.error = Some(Failure::plain("events_unavailable"));
                         }
-                        refused(effect, SubmitBlock::TransportBackpressure)
+                        offer.refuse(SubmitBlock::TransportBackpressure)
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         self.close.push((generation, "outgoing_queue_full"));
-                        refused(effect, SubmitBlock::Closed)
+                        offer.refuse(SubmitBlock::Closed)
                     }
                 }
             }
             Effect::ArmDeadline { token, after } => {
-                if std::mem::take(&mut self.direct_skip_next_deadline) {
-                    let _ = effect.into_parts();
-                    return SubmitResult::Accepted;
-                }
                 if self.timers.len() >= self.limits.timers {
-                    return refused(effect, SubmitBlock::QueueFull);
+                    return offer.refuse(SubmitBlock::QueueFull);
                 }
                 let Some(due) = Instant::now().checked_add(Duration::from_millis(after.get()))
                 else {
                     self.error = Some(Failure::plain("timer_overflow"));
-                    return refused(effect, SubmitBlock::Closed);
+                    return offer.refuse(SubmitBlock::Closed);
                 };
                 self.timers.insert(*token, due);
-                let _ = effect.into_parts();
-                SubmitResult::Accepted
+                offer.accept_mut(|_| {})
             }
             Effect::EmitPublish {
                 expiry,
@@ -814,7 +804,7 @@ impl EffectSink for Sink<'_, '_> {
                     && !self.releasing_qos0
                 {
                     if self.emission_barriers.len() >= IN_FLIGHT {
-                        return refused(effect, SubmitBlock::QueueFull);
+                        return offer.refuse(SubmitBlock::QueueFull);
                     }
                     if self
                         .events
@@ -830,15 +820,16 @@ impl EffectSink for Sink<'_, '_> {
                         .is_err()
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
-                        return refused(effect, SubmitBlock::Closed);
+                        return offer.refuse(SubmitBlock::Closed);
                     }
+                    let (effect, accepted) = offer.accept();
                     self.emission_barriers.push_back(HeldEmission {
                         point: "publish.emission",
                         effect,
                         since: Instant::now(),
                         released: false,
                     });
-                    return SubmitResult::Accepted;
+                    return accepted.into();
                 }
                 if self
                     .terminal_inputs
@@ -847,14 +838,13 @@ impl EffectSink for Sink<'_, '_> {
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
                 {
-                    return refused(effect, SubmitBlock::QueueFull);
+                    return offer.refuse(SubmitBlock::QueueFull);
                 }
                 let generation = connection.generation;
                 let Some(peer) = self.peers.get_mut(&generation).filter(|p| {
                     p.closing().is_none()
                         && self.bindings.get(&connection.session) == Some(&generation)
                 }) else {
-                    let _ = effect.into_parts();
                     if self
                         .events
                         .emit(
@@ -874,7 +864,7 @@ impl EffectSink for Sink<'_, '_> {
                         connection,
                         progress: FrameProgress::Failed,
                     });
-                    return SubmitResult::Accepted;
+                    return offer.accept_mut(|_| {});
                 };
                 let version = peer.version.unwrap_or_default();
                 let retain =
@@ -893,7 +883,7 @@ impl EffectSink for Sink<'_, '_> {
                     Ok(encoded) if encoded.total_len <= peer.max_packet_bytes() => encoded,
                     _ => {
                         self.close.push((generation, "outgoing_packet_limit"));
-                        return refused(effect, SubmitBlock::Closed);
+                        return offer.refuse(SubmitBlock::Closed);
                     }
                 };
                 let write_expiry = expiry_val.map(|expiry| {
@@ -911,10 +901,10 @@ impl EffectSink for Sink<'_, '_> {
                 };
                 if self.outgoing_bindings.contains_key(&binding_key) {
                     self.error = Some(Failure::plain("outgoing_binding_conflict"));
-                    return refused(effect, SubmitBlock::InFlightLimit);
+                    return offer.refuse(SubmitBlock::InFlightLimit);
                 }
                 if self.outgoing_bindings.len() >= self.limits.outgoing_bindings {
-                    return refused(effect, SubmitBlock::InFlightLimit);
+                    return offer.refuse(SubmitBlock::InFlightLimit);
                 }
                 // Register before the network task can observe this frame.
                 // A rejected queue submission rolls this precise entry back.
@@ -950,7 +940,6 @@ impl EffectSink for Sink<'_, '_> {
                                 },
                             );
                         }
-                        let _ = effect.into_parts();
                         if self
                             .events
                             .emit_with("frame_queued", || {
@@ -972,7 +961,7 @@ impl EffectSink for Sink<'_, '_> {
                         {
                             self.error = Some(Failure::plain("events_unavailable"));
                         }
-                        SubmitResult::Accepted
+                        offer.accept_mut(|_| {})
                     }
                     Err(TrySendError::Full(_)) => {
                         self.outgoing_bindings.remove(&binding_key);
@@ -994,18 +983,17 @@ impl EffectSink for Sink<'_, '_> {
                         {
                             self.error = Some(Failure::plain("events_unavailable"));
                         }
-                        refused(effect, SubmitBlock::TransportBackpressure)
+                        offer.refuse(SubmitBlock::TransportBackpressure)
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         self.outgoing_bindings.remove(&binding_key);
                         self.close.push((generation, "outgoing_queue_full"));
-                        refused(effect, SubmitBlock::Closed)
+                        offer.refuse(SubmitBlock::Closed)
                     }
                 }
             }
-            _ => self.submit_cold(effect),
+            _ => offer.submit_with(|effect| self.submit_cold(effect)),
         }
-    })
     }
 }
 

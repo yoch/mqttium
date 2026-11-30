@@ -1703,10 +1703,8 @@ impl Runtime<'_> {
         }
     }
 
-    fn note_deferred_pop(&mut self, input: &Input) {
-        if let Some(conn) = business_connection(input)
-            && let Some(count) = self.deferred_by_conn.get_mut(&conn)
-        {
+    fn note_deferred_pop_of(&mut self, conn: ConnectionGeneration) {
+        if let Some(count) = self.deferred_by_conn.get_mut(&conn) {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.deferred_by_conn.remove(&conn);
@@ -1725,9 +1723,79 @@ impl Runtime<'_> {
     }
 
     fn pop_deferred_front(&mut self) -> Option<Input> {
-        let popped = self.deferred_inputs.pop_front()?;
-        self.note_deferred_pop(&popped);
-        Some(popped)
+        let front = self.deferred_inputs.front()?;
+        if let Some(conn) = business_connection(front) {
+            self.note_deferred_pop_of(conn);
+        }
+        self.deferred_inputs.pop_front()
+    }
+
+    /// The next ordinary input: an observed acknowledgement first, then
+    /// the oldest input. The pop is the value returned: the input moves
+    /// once, from its lane to the caller's slot.
+    #[inline]
+    fn pop_ordinary_input(&mut self) -> Option<Input> {
+        if !self.ack_inputs.is_empty() {
+            return self.ack_inputs.pop_front();
+        }
+        if let Some(Input::WorkAvailable { session }) = self.inputs.front() {
+            let session = *session;
+            self.queued_work_sessions.remove(&session);
+        }
+        self.inputs.pop_front()
+    }
+
+    /// The next input of a pass when a lane ahead of the ordinary ones is
+    /// not empty, in their order: a deferred packet a wake retries, a
+    /// control input, a closing, a terminal and an expiry input within the
+    /// budgets of the pass, the message expiry, then the ordinary inputs.
+    /// As in [`Self::pop_ordinary_input`], each lane's pop is the value
+    /// returned.
+    #[inline]
+    fn pop_selected_input(
+        &mut self,
+        from_retry: &mut bool,
+        control_budget: &mut usize,
+        closing_budget: &mut usize,
+        terminal_budget: &mut usize,
+        expiry_budget: &mut usize,
+    ) -> Option<Input> {
+        // A wake serves the oldest packet that waits, ahead of everything
+        // else and without moving the others.
+        if self.deferred_retries > 0 {
+            self.deferred_retries -= 1;
+            if !self.deferred_inputs.is_empty() {
+                *from_retry = true;
+                return self.pop_deferred_front();
+            }
+        }
+        if *control_budget > 0 && !self.control_inputs.is_empty() {
+            *control_budget -= 1;
+            return self.control_inputs.pop_front();
+        }
+        if *closing_budget > 0 {
+            *closing_budget -= 1;
+            let closing = self.pop_closing_input();
+            if closing.is_some() {
+                return closing;
+            }
+        }
+        if *terminal_budget > 0 {
+            *terminal_budget -= 1;
+            if !self.terminal_inputs.is_empty() {
+                return self.pop_terminal_input();
+            }
+        }
+        if *expiry_budget > 0 {
+            *expiry_budget -= 1;
+            if !self.expiry_inputs.is_empty() {
+                return self.expiry_inputs.pop_front();
+            }
+        }
+        if self.message_expiry_input.is_some() {
+            return self.message_expiry_input.take();
+        }
+        self.pop_ordinary_input()
     }
 
     fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
@@ -1887,8 +1955,7 @@ impl Runtime<'_> {
         }
     }
     fn pop_terminal_input(&mut self) -> Option<Input> {
-        let popped = self.terminal_inputs.pop_front()?;
-        if let Some(id) = Self::terminal_effect(&popped)
+        if let Some(id) = Self::terminal_effect(self.terminal_inputs.front()?)
             && let Some(count) = self.terminal_effects.get_mut(&id)
         {
             *count = count.saturating_sub(1);
@@ -1896,7 +1963,7 @@ impl Runtime<'_> {
                 self.terminal_effects.remove(&id);
             }
         }
-        Some(popped)
+        self.terminal_inputs.pop_front()
     }
     fn closing_input(input: &Input) -> bool {
         matches!(
@@ -2681,80 +2748,25 @@ impl Runtime<'_> {
             let progress_before_pass = self.progress;
             while steps_taken < step_budget {
                 steps_taken += 1;
-                // The input is taken once into the slot the core steps in
-                // place: every check below borrows it there.
-                let (from_retry, mut input_slot) = if self.deferred_retries == 0
+                // The input is popped once, straight into the slot the core
+                // steps in place: every check below borrows it there.
+                let mut from_retry = false;
+                let mut input_slot = if self.deferred_retries == 0
                     && self.control_inputs.is_empty()
                     && self.closing_inputs.is_empty()
                     && self.terminal_inputs.is_empty()
                     && self.expiry_inputs.is_empty()
                     && self.message_expiry_input.is_none()
                 {
-                    let input = self.ack_inputs.pop_front().or_else(|| {
-                        let popped = self.inputs.pop_front()?;
-                        if let Input::WorkAvailable { session } = &popped {
-                            self.queued_work_sessions.remove(session);
-                        }
-                        Some(popped)
-                    });
-                    if input.is_none() {
-                        break;
-                    }
-                    (false, input)
+                    self.pop_ordinary_input()
                 } else {
-                    // A wake serves the oldest packet that waits, ahead of
-                    // everything else and without moving the others.
-                    let retried = if self.deferred_retries > 0 {
-                        self.deferred_retries -= 1;
-                        self.pop_deferred_front()
-                    } else {
-                        None
-                    };
-                    let from_retry = retried.is_some();
-                    let control = if !from_retry && control_budget > 0 {
-                        self.control_inputs.pop_front()
-                    } else {
-                        None
-                    };
-                    let input = retried
-                        .or(control.inspect(|_| control_budget -= 1))
-                        .or_else(|| {
-                            if closing_budget > 0 {
-                                closing_budget -= 1;
-                                self.pop_closing_input()
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| {
-                            if terminal_budget > 0 {
-                                terminal_budget -= 1;
-                                self.pop_terminal_input()
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| {
-                            if expiry_budget > 0 {
-                                expiry_budget -= 1;
-                                self.expiry_inputs.pop_front()
-                            } else {
-                                None
-                            }
-                        })
-                        .or_else(|| self.message_expiry_input.take())
-                        .or_else(|| self.ack_inputs.pop_front())
-                        .or_else(|| {
-                            let popped = self.inputs.pop_front()?;
-                            if let Input::WorkAvailable { session } = &popped {
-                                self.queued_work_sessions.remove(session);
-                            }
-                            Some(popped)
-                        });
-                    if input.is_none() {
-                        break;
-                    }
-                    (from_retry, input)
+                    self.pop_selected_input(
+                        &mut from_retry,
+                        &mut control_budget,
+                        &mut closing_budget,
+                        &mut terminal_budget,
+                        &mut expiry_budget,
+                    )
                 };
                 let Some(input) = input_slot.as_mut() else {
                     break;
@@ -3247,7 +3259,6 @@ impl Runtime<'_> {
                         close: &mut self.sink_close,
                         mark_pending_peers: &mut self.sink_mark_pending,
                         pending_work_targets: &mut self.sink_work_targets,
-                        direct_skip_next_deadline: false,
                         wake_control: false,
                         session_change: None,
                         error: None,
@@ -3268,7 +3279,11 @@ impl Runtime<'_> {
                         )
                     };
                     inline_accepted = accepted;
-                    inline_changed = sink.session_change.take();
+                    // A session change is rare: its large value is moved
+                    // out only when there is one.
+                    if sink.session_change.is_some() {
+                        inline_changed = sink.session_change.take();
+                    }
                     inline_error = sink.error.take();
                     let wake_control = sink.wake_control;
                     drop(sink);
@@ -4116,7 +4131,6 @@ impl Runtime<'_> {
             close: &mut self.sink_close,
             mark_pending_peers: &mut self.sink_mark_pending,
             pending_work_targets: &mut self.sink_work_targets,
-            direct_skip_next_deadline: false,
             wake_control: false,
             session_change: None,
             error: None,
@@ -7278,7 +7292,6 @@ struct Sink<'a, 'b> {
     close: &'a mut Vec<(ConnectionGeneration, &'static str)>,
     mark_pending_peers: &'a mut Vec<ConnectionGeneration>,
     pending_work_targets: &'a mut Vec<SessionId>,
-    direct_skip_next_deadline: bool,
     wake_control: bool,
     session_change: Option<AppliedSessionChange>,
     error: Option<Failure>,
