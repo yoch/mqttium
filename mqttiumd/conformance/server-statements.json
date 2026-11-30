@@ -4446,6 +4446,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_send_quota_at_zero_sends_no_qos1_publish",
+            "assertion": "quota-zero-stops"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           },
@@ -4458,7 +4463,9 @@
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "No PUBLISH above the quota is emitted until an acknowledgement returns a slot."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_send_quota_at_zero_sends_no_qos1_publish`): a subscriber of Receive Maximum 1 acknowledges nothing: of two QoS 1 publications one is sent, the quota is then zero and the second is held over ten marker rounds (`quota-zero-stops`). Core diff mutant `MQTT-4.9.0-2.mutant` (the window check `active >= receive_maximum` becomes `>`). The return of quota at PUBACK is not separately witnessed here. Previous note: No PUBLISH above the quota is emitted until an acknowledgement returns a slot."
       },
       {
         "id": "MQTT-4.9.0-3",

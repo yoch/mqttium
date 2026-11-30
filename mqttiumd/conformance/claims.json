@@ -4659,6 +4659,23 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.5.0-1.mutant"
       },
       "mutant_does": "A session without a connection gets no copy"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.9.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_send_quota_at_zero_sends_no_qos1_publish",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_send_quota_at_zero_sends_no_qos1_publish"
+      },
+      "assertion": "quota-zero-stops",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.9.0-2.mutant"
+      },
+      "mutant_does": "A send quota at zero still sends one PUBLISH"
     }
   ]
 }
