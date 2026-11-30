@@ -1195,6 +1195,12 @@ def evaluate_matched_cell(
     fail_reasons: list[str] = []
     if not _p99_ok(p99_base, p99_cand, max_p99, p99_floor):
         fail_reasons.append(f"p99_regressed:{p99_cand:.3f}ms_vs_{p99_base:.3f}ms")
+    # The acknowledgement path is judged like delivery: a PUBACK held back is a latency
+    # regression even when deliveries are on time.
+    peer = peer_cost_fields(base_runs, cand_runs)
+    ack_base, ack_cand = peer["puback_p99_base_ms"], peer["puback_p99_cand_ms"]
+    if not _p99_ok(ack_base, ack_cand, max_p99, p99_floor):
+        fail_reasons.append(f"puback_p99_regressed:{ack_cand:.3f}ms_vs_{ack_base:.3f}ms")
 
     if cpu_ratio > confirm_cpu:
         fail_reasons.append(f"cpu_regressed:{cpu_ratio:.4f}>{confirm_cpu:.2f}")

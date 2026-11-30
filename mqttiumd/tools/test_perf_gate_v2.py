@@ -1086,6 +1086,26 @@ class SingleOwnerPgoAndPeerCost(unittest.TestCase):
         self.assertAlmostEqual(gate.parse_driver_row(matrix).puback_p99_ms, 0.7)
         self.assertAlmostEqual(gate.parse_driver_row(matrix).generator_cpu_us_per_delivery, 100.0)
 
+    def test_puback_p99_regression_fails_a_matched_cell_with_the_delivery_tolerance(self) -> None:
+        rules = self.cfg["profiles"]["pgo-release"]["rules"]  # max_p99_ratio 1.05, floor 0.20 ms
+
+        def run(ack_p99: float) -> gate.ParsedRun:
+            row = _make_v2_pairs_row(cpu_s=0.75, window_deliveries=15000)
+            row["ack_ms"] = [0.19, 0.22, ack_p99, ack_p99 + 0.1]
+            return gate.parse_driver_row(row)
+
+        base = [run(0.26)] * 3
+        ok = gate.evaluate_matched_cell("c", "s", "f", "x86-atom", 5000, base, [run(0.45)] * 3, rules)
+        self.assertEqual(ok.status, "PASS")  # 0.45 <= 0.26 + 0.20
+        bad = gate.evaluate_matched_cell("c", "s", "f", "x86-atom", 5000, base, [run(0.50)] * 3, rules)
+        self.assertEqual(bad.status, "FAIL")
+        self.assertTrue(any(r.startswith("puback_p99_regressed:0.500ms") for r in bad.reasons), bad.reasons)
+        # Delivery p99 unchanged in both: only the acknowledgement path regressed.
+        self.assertEqual(bad.p99_base_ms, bad.p99_cand_ms)
+        # QoS 0 or tool rows without PUBACK figures are not judged on it.
+        no_ack = [_parsed(50.0)] * 3
+        self.assertEqual(gate.evaluate_matched_cell("c", "s", "f", "x86-atom", 5000, no_ack, no_ack, rules).status, "PASS")
+
     def test_campaign_figures_carry_generator_cpu_and_puback(self) -> None:
         row = dict(_make_v2_pairs_row(cpu_s=0.75, window_deliveries=15000), ack_ms=[0.2, 0.3, 0.4, 0.5])
         f = camp.figures(row)
