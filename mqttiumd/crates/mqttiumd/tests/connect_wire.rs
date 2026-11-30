@@ -603,7 +603,9 @@ fn after_second_connect(client: &mut Client, level: u8) -> Vec<Read1> {
 }
 
 /// A refused CONNECT, then in the same write a valid CONNECT and a
-/// PINGREQ: the reads up to a close or a PINGRESP.
+/// PINGREQ: the reads up to a close or a PINGRESP. The valid CONNECT names
+/// the ClientID `after` with Clean Start 1, so that processing it would
+/// also take over a connected client of that ClientID.
 fn after_refusal(broker: &Broker, refused: &[u8], level: u8) -> Vec<Read1> {
     let mut client = Client::open(broker);
     let mut bytes = refused.to_vec();
@@ -619,6 +621,23 @@ fn after_refusal(broker: &Broker, refused: &[u8], level: u8) -> Vec<Read1> {
             return reads;
         }
     }
+}
+
+/// Three PINGREQ rounds, 50 ms apart, on a connected client: each read
+/// stops at the first packet that is not a PINGRESP or at a close.
+fn still_open(client: &mut Client) -> Vec<Read1> {
+    let mut reads = Vec::new();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(50));
+        client.send(&[0xc0, 0]);
+        let read = client.read();
+        let pingresp = read == Read1::Packet(0xd0, vec![]);
+        reads.push(read);
+        if !pingresp {
+            break;
+        }
+    }
+    reads
 }
 
 #[test]
@@ -685,7 +704,9 @@ fn a_second_connect_closes_the_connection_without_a_second_connack() {
     let mut client = connected_v5(&broker, b"twice");
     let reads = after_second_connect(&mut client, V5);
     assert!(
-        !reads.iter().any(|read| matches!(read, Read1::Packet(0x20, _))),
+        !reads
+            .iter()
+            .any(|read| matches!(read, Read1::Packet(0x20, _))),
         "conformance-assert: no-second-connack ({reads:02x?})"
     );
     // A DISCONNECT with an error reason may precede the close.
@@ -709,14 +730,20 @@ fn data_after_a_refused_connect_is_not_processed() {
         0x10,
         &connect_body(V5, 0x02 | 0x04 | 0x10, b"refused", &tail),
     );
+    let mut holder = connected_v5(&broker, b"after");
     let reads = after_refusal(&broker, &refused, V5);
     assert!(
         matches!(reads.first(), Some(Read1::Packet(0x20, body)) if body.len() >= 2 && body[1] >= 0x80),
         "conformance-guard: connect-refused ({reads:02x?})"
     );
+    let holder_reads = still_open(&mut holder);
     assert!(
-        reads[1..] == [Read1::Closed],
-        "conformance-assert: refused-input-ignored (a CONNECT and a PINGREQ after the refusal: {reads:02x?})"
+        reads[1..] == [Read1::Closed]
+            && holder_reads.len() == 3
+            && holder_reads
+                .iter()
+                .all(|read| *read == Read1::Packet(0xd0, vec![])),
+        "conformance-assert: refused-input-ignored (a CONNECT of the ClientID in use and a PINGREQ after the refusal: {reads:02x?}; the holder of that ClientID then reads {holder_reads:02x?})"
     );
 }
 
@@ -741,8 +768,11 @@ fn an_empty_client_id_is_refused_then_closed() {
 #[test]
 fn a_legacy_wrong_protocol_name_is_not_accepted() {
     let broker = Broker::start();
-    let (first, closed) =
-        refused_and_closed(&broker, V311, &connect_named(b"MQIsdp", V311, b"wrong-name"));
+    let (first, closed) = refused_and_closed(
+        &broker,
+        V311,
+        &connect_named(b"MQIsdp", V311, b"wrong-name"),
+    );
     assert!(
         !is_success(&first) && closed,
         "conformance-assert: legacy-protocol-name-refused (Protocol Name MQIsdp: {first:02x?}, closed {closed})"
@@ -837,14 +867,27 @@ fn a_legacy_second_connect_closes_the_connection() {
 #[test]
 fn legacy_data_after_a_refused_connect_is_not_processed() {
     let broker = Broker::start();
+    let mut holder = Client::open(&broker);
+    holder.send(&legacy_connect(b"after", false));
+    let first = holder.read();
+    assert_eq!(
+        first,
+        Read1::Packet(0x20, vec![0, 0]),
+        "conformance-guard: connected"
+    );
     let reads = after_refusal(&broker, &legacy_connect(b"", true), V311);
     assert!(
         reads.first() == Some(&Read1::Packet(0x20, vec![0, 2])),
         "conformance-guard: connect-refused ({reads:02x?})"
     );
+    let holder_reads = still_open(&mut holder);
     assert!(
-        reads[1..] == [Read1::Closed],
-        "conformance-assert: legacy-refused-input-ignored (a CONNECT and a PINGREQ after the refusal: {reads:02x?})"
+        reads[1..] == [Read1::Closed]
+            && holder_reads.len() == 3
+            && holder_reads
+                .iter()
+                .all(|read| *read == Read1::Packet(0xd0, vec![])),
+        "conformance-assert: legacy-refused-input-ignored (a CONNECT of the ClientID in use and a PINGREQ after the refusal: {reads:02x?}; the holder of that ClientID then reads {holder_reads:02x?})"
     );
 }
 
