@@ -528,6 +528,142 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-10.mutant"
       },
       "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5"
+      },
+      "assertion": "qos1-first-send",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.2-2.mutant"
+      },
+      "mutant_does": "The first send of a QoS 1 PUBLISH has DUP set"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5"
+      },
+      "assertion": "unacknowledged-publish-resent",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-3.mutant"
+      },
+      "mutant_does": "A QoS 2 PUBLISH sent and waiting for its PUBREC is discarded, as if acknowledged, when it is to be sent again"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5"
+      },
+      "assertion": "pubrel-phase-not-republished",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-6.mutant"
+      },
+      "mutant_does": "A PUBREL phase restored from the store sends its PUBLISH again"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.4.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v5"
+      },
+      "assertion": "resent-with-original-identifiers",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-1.mutant"
+      },
+      "mutant_does": "A PUBLISH sent again takes a new Packet Identifier"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311"
+      },
+      "assertion": "pubrel-same-identifier",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-2.3.1-6.mutant"
+      },
+      "mutant_does": "The PUBREL carries another Packet Identifier than the PUBLISH it releases"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311"
+      },
+      "assertion": "offline-messages-stored",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-5.mutant"
+      },
+      "mutant_does": "A session without a connection gets no QoS 1 or QoS 2 message"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.3.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311"
+      },
+      "assertion": "qos2-first-send",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-1-dup.mutant"
+      },
+      "mutant_does": "The first send of a QoS 2 PUBLISH has DUP set"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.4.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311"
+      },
+      "assertion": "resent-with-original-identifiers",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-1.mutant"
+      },
+      "mutant_does": "A PUBLISH sent again takes a new Packet Identifier"
     }
   ]
 }

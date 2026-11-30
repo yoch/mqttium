@@ -1,0 +1,28 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+index 324497d5..b4039ee1 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+@@ -321,6 +321,11 @@ impl RouteIndex {
+                 if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                     continue;
+                 }
++                // MUTANT MQTT-3.1.2-5: a session without a connection gets
++                // no QoS 1 or QoS 2 message.
++                if target_session.connection.is_none() && qos != Qos::AtMostOnce {
++                    continue;
++                }
+                 let effective = route.max_qos.min(qos);
+                 let existing = if let Some(positions) = &wide_positions {
+                     positions.get(&route.target).copied()
+@@ -458,6 +463,11 @@ mod reference {
+             if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                 continue;
+             }
++            // MUTANT MQTT-3.1.2-5: a session without a connection gets no
++            // QoS 1 or QoS 2 message.
++            if target_session.connection.is_none() && qos != Qos::AtMostOnce {
++                continue;
++            }
+             let effective = route.max_qos.min(qos);
+             let existing = if let Some(positions) = &wide_positions {
+                 positions.get(&route.target).copied()
