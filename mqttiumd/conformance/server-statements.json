@@ -5286,17 +5286,12 @@
         "id": "MQTT-3.3.1-7",
         "feature": "retained",
         "applies_to_server": true,
-        "status": "covered",
-        "evidence": [
-          {
-            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
-            "test": "a_legacy_qos0_retained_publish_discards_the_retained_message",
-            "assertion": "legacy-qos0-retained-discards"
-          }
+        "status": "implemented-untested",
+        "evidence": [],
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0"
         ],
-        "evidence_kind": "direct",
-        "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message`, level 4): after a retained QoS 1 \"old\", a QoS 0 retained \"new\" then a SUBSCRIBE of the topic on the same connection: the first PUBLISH it reads is not \"old\" (`legacy-qos0-retained-discards`). Core diff mutant `MQTT-3.3.1-7-qos0-retained.mutant`. The SHOULD (store the QoS 0 message) is not asserted. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0) A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026)."
+        "note": "A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026). Slice 5: the wire witness `crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message` (a QoS 0 retained \"new\" after a retained \"old\", then a SUBSCRIBE on the same connection: the replay is not \"old\") passes, but is not certified: both mutants tried (core: route the QoS 0 retained PUBLISH to the plain QoS 0 path; store: skip the replacement of a QoS 0 retained publication) make the broker close the connection (refusal or cost mismatch), a crash rather than an observation of the kept message. A mutant needs the QoS 0 retained command to complete without replacing, which the store's cost check forbids."
       },
       {
         "id": "MQTT-3.3.1-8",

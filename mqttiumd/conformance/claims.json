@@ -2738,23 +2738,6 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-8-non-retained.mutant"
       },
       "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained"
-    },
-    {
-      "version": "3.1.1",
-      "statement": "MQTT-3.3.1-7",
-      "witness": {
-        "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
-        "test": "a_legacy_qos0_retained_publish_discards_the_retained_message",
-        "package": "mqttiumd",
-        "target": "retained_wire",
-        "path": "a_legacy_qos0_retained_publish_discards_the_retained_message"
-      },
-      "assertion": "legacy-qos0-retained-discards",
-      "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-qos0-retained.mutant"
-      },
-      "mutant_does": "A QoS 0 retained PUBLISH takes the plain QoS 0 path"
     }
   ]
 }
