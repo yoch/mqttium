@@ -609,6 +609,14 @@ documentation only):
   --locked -- -D warnings`, clippy of `mqttiumd` with `--features mutants`
   and with `--features test-hooks`: clean.
 
+Wave 3 of the bar, at `cc45548f`: `run.py --all --verify-mutants` 303 of 303
+claims witnessed and killed in 1,222 s (builds 786 s, plays 399 s);
+`check.py --check --receipts` accepts the register; `check.py
+--selftest`, `test_gate.py` (24) pass; test targets changed
+(`connect_wire`, `strings_will_wire`, `reviewed_wire`, `retained_wire`)
+pass; `cargo fmt --all --check`, clippy of the workspace and of `mqttiumd`
+with `--features mutants` and with `--features test-hooks`: clean.
+
 ## Annex: proposed decision record "Conformance certification"
 
 Context. The server register cited tests that may not reach their clause
