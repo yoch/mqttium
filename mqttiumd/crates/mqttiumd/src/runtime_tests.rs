@@ -384,7 +384,7 @@ fn with_runtime_at(
                     runtime.wake.clone(),
                     cancel.clone(),
                 )
-                .unwrap(),
+                .unwrap_or_else(|spawn| panic!("shard spawn: {:?}", spawn.failure)),
             );
         }
 

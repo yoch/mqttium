@@ -1052,8 +1052,17 @@ pub(super) fn run_inner(
                 runtime.clock.clone(),
                 runtime.wake.clone(),
                 cancel.clone(),
-            )?;
-            runtime.shards = Some(pool);
+            );
+            match pool {
+                Ok(pool) => runtime.shards = Some(pool),
+                Err(spawn) => {
+                    // The shards already running are stopped with the
+                    // pool at the end of the run: joined, or reported
+                    // left running.
+                    runtime.shards = spawn.started.map(|pool| *pool);
+                    return Err(spawn.failure);
+                }
+            }
         }
         runtime.emit_session_clock_anchor()?;
         let now = runtime.message_now()?;
