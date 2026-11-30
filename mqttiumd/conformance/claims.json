@@ -5537,7 +5537,7 @@
         "source": "audit:wave 3 (46aed480)"
       },
       "fixed": {
-        "at": "7b188297",
+        "at": "321f04f4",
         "excludes": "A broker whose 3.1.1 SUBACK codes are not 0x00, 0x80, 0x01, 0x02 for c/0, a 1,100-byte filter the profile cannot store, c/1 and c/2, as each granted filter delivers a QoS 2 publication at its grant and the store holds no route for the refused one, would fail this."
       },
       "finding": "returning 0x80 but installing the literal filter $share/g/s passes because the witness publishes to s; ADR 0049 identifies $share/g/s as an ordinary MQTT 3.1.1 filter => probe the literal topic through the marker or inspect the session’s routes.",
@@ -6248,7 +6248,7 @@
         "source": "audit:wave 3 (46aed480)"
       },
       "fixed": {
-        "at": "7b188297",
+        "at": "321f04f4",
         "excludes": "A broker that leaves the Will stored in the surviving session after DISCONNECT 0x00 (seen in the store before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
       },
       "finding": "the mutant leaves zero stored Wills in its kill receipt; publication after converting normal disconnect into loss kills the assertion, so omitted removal is never exercised => preserve normal close intent and mutate deletion of the stored Will.",
