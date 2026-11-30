@@ -592,6 +592,48 @@ fn a_legacy_live_delivery_has_retain_0() {
     );
 }
 
+/// A QoS 1 PUBLISH received with DUP 1 is forwarded, a first send, with
+/// DUP 0.
+fn forwarded_after_incoming_dup(level: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"dup-subscriber");
+    subscribe(&mut subscriber, level, 1, b"d/1", 1, 1);
+    let mut publisher = connected(&broker, level, b"dup-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"d/1", &mut body);
+    body.extend_from_slice(&7u16.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"again");
+    publisher.send(&packet(0x3a, &body));
+    assert!(
+        matches!(publisher.read(), Read1::Packet(0x40, ack) if ack[..2] == [0, 7]),
+        "conformance-guard: publisher-puback"
+    );
+    let read = forwarded(&mut subscriber, level);
+    assert_eq!(read.payload, b"again", "conformance-guard: delivered");
+    read
+}
+
+#[test]
+fn an_incoming_dup_is_not_propagated() {
+    let read = forwarded_after_incoming_dup(V5);
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: dup-not-propagated ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_incoming_dup_is_not_propagated() {
+    let read = forwarded_after_incoming_dup(V311);
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: legacy-dup-not-propagated ({read:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

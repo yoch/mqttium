@@ -982,6 +982,63 @@ fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
     );
 }
 
+/// Keep Alive 1 s and no Server Keep Alive in the CONNACK: the silent
+/// client is closed one and a half Keep Alive after its last packet, and
+/// soon after (the bounds of the runtime's Keep Alive tests, with margin).
+#[test]
+fn the_client_keep_alive_is_the_one_enforced() {
+    let broker = Broker::start();
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.extend_from_slice(&[V5, 0x02, 0, 1, 0]);
+    bytes_field(b"keep-alive", &mut body);
+    let mut client = Client::open(&broker);
+    client.send(&packet(0x10, &body));
+    let connack = client.read();
+    let Read1::Packet(0x20, connack) = connack else {
+        panic!("conformance-guard: connected ({connack:02x?})");
+    };
+    // The property list of the CONNACK, without a Server Keep Alive (0x13).
+    let mut at = 3;
+    let mut ids = Vec::new();
+    while at < connack.len() {
+        let id = connack[at];
+        ids.push(id);
+        at += 1 + match id {
+            0x21 | 0x22 => 2,
+            0x27 => 4,
+            0x13 => 2,
+            _ => 1,
+        };
+    }
+    assert!(
+        connack[1] == 0 && !ids.contains(&0x13),
+        "conformance-guard: no-server-keep-alive ({connack:02x?})"
+    );
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    client.send(&[0xc0, 0]);
+    assert_eq!(client.read(), Read1::Packet(0xd0, vec![]), "a PINGRESP");
+    let sent = std::time::Instant::now();
+    let mut rest = Vec::new();
+    let end = loop {
+        match client.read() {
+            Read1::Closed => break sent.elapsed(),
+            Read1::Packet(first, body) => rest.push((first, body)),
+        }
+    };
+    assert!(
+        rest.iter().all(|(first, _)| *first == 0xe0),
+        "conformance-guard: nothing-but-disconnect ({rest:02x?})"
+    );
+    assert!(
+        end >= Duration::from_millis(1500) && end < Duration::from_millis(2500),
+        "conformance-assert: client-keep-alive-used (closed {end:?} after the last packet, Keep Alive 1 s)"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

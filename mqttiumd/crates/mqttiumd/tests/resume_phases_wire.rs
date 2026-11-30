@@ -518,6 +518,44 @@ fn a_resumed_sender_continues_each_phase_with_its_original_identifier_v311() {
     resumed_sender(V311);
 }
 
+/// A QoS 1 delivery whose PUBLISH was sent, with a Message Expiry
+/// Interval of 1 s, is not acknowledged; the subscriber goes away for 2.5 s
+/// and resumes: the delivery is sent again (DUP 1), not expired.
+#[test]
+fn a_sent_publish_is_not_expired_on_resume() {
+    let dir = temp_dir("sent-expiry");
+    let broker = Broker::start(&dir);
+    let (mut subscriber, _) = Client::connect(broker.addr, V5, "sent-expiry", false);
+    subscriber.subscribe(1, "t/+", 1);
+    let (mut publisher, _) = Client::connect(broker.addr, V5, "sent-expiry-pub", true);
+    let mut body = Vec::new();
+    text("t/x", &mut body);
+    body.extend_from_slice(&31u16.to_be_bytes());
+    body.extend_from_slice(&[5, 0x02, 0, 0, 0, 1]);
+    body.extend_from_slice(b"short-lived");
+    publisher.send(&packet(0x32, &body));
+    let (first, _) = publisher.read();
+    assert_eq!(first, 0x40, "conformance-guard: publisher-puback");
+    let (first, body) = subscriber.read();
+    assert!(
+        first == 0x32 && subscriber.decode_publish(first, &body).payload == b"short-lived",
+        "conformance-guard: first-send ({first:02x} {body:02x?})"
+    );
+    // Gone without acknowledging; back after the interval has passed.
+    drop(subscriber);
+    std::thread::sleep(Duration::from_millis(2500));
+    let (mut subscriber, present) = Client::connect(broker.addr, V5, "sent-expiry", false);
+    assert!(present, "conformance-guard: session-resumed");
+    let before = read_up_to_marker(&mut subscriber, &mut publisher, 32, b"m1");
+    let resent = before.iter().any(|(first, body)| {
+        *first == 0x3a && subscriber.decode_publish(*first, body).payload == b"short-lived"
+    });
+    assert!(
+        resent,
+        "conformance-assert: sent-publish-not-expired (before the marker: {before:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

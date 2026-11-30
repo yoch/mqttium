@@ -2175,7 +2175,12 @@ fn encode_publication_segments(
     #[cfg(feature = "mutants")]
     let dup = dup
         || (matches!(packet, Some((_, Qos::ExactlyOnce)))
-            && crate::mutant::active(crate::mutant::Mutant::Qos2FirstDupSet));
+            && crate::mutant::active(crate::mutant::Mutant::Qos2FirstDupSet))
+        || (matches!(packet, Some((_, Qos::AtLeastOnce)))
+            && crate::mutant::active(match version {
+                Version::V5 => crate::mutant::Mutant::Qos1DupSet,
+                Version::V311 => crate::mutant::Mutant::LegacyQos1DupSet,
+            }));
     header.push(
         (if let Some((_, qos)) = packet {
             0x30 | (qos.to_wire() << 1) | if dup { 8 } else { 0 }

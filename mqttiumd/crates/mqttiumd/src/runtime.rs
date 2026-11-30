@@ -389,7 +389,7 @@ impl Peer {
     fn keep_alive_deadline(&self, started: Instant) -> Option<Instant> {
         (self.keep_alive != 0).then(|| {
             self.last_heard_or_packet(started)
-                + Duration::from_millis(u64::from(self.keep_alive) * 1500)
+                + Duration::from_millis(keep_alive_ms(self.keep_alive))
         })
     }
 
@@ -5054,7 +5054,15 @@ impl Runtime<'_> {
                     })
                     .is_ok()
             {
-                peer.set_closing(("not_authorized", Instant::now()));
+                #[cfg(feature = "mutants")]
+                let kept_open = before_connack.is_some()
+                    && version == Version::V5
+                    && crate::mutant::active(crate::mutant::Mutant::AuthorizationRefusalKeptOpen);
+                #[cfg(not(feature = "mutants"))]
+                let kept_open = false;
+                if !kept_open {
+                    peer.set_closing(("not_authorized", Instant::now()));
+                }
                 self.pending_peers.insert(generation);
                 return Ok(());
             }
@@ -5306,6 +5314,15 @@ impl Runtime<'_> {
                     _ => {}
                 }
                 if let Some(stage) = refused_stage {
+                    #[cfg(feature = "mutants")]
+                    if stage == "publish"
+                        && version == Some(codec::Version::V311)
+                        && crate::mutant::active(
+                            crate::mutant::Mutant::LegacyUnauthorizedPublishDropped,
+                        )
+                    {
+                        return Ok(());
+                    }
                     return self.authorization_refusal(generation, stage, None);
                 }
                 if filters_denied {
@@ -6528,7 +6545,7 @@ impl Runtime<'_> {
                 // took a packet stands in only for a transport that
                 // has reported no reception.
                 && now.saturating_duration_since(last_heard_or_pkt)
-                    > Duration::from_millis(u64::from(p.keep_alive) * 1500)
+                    > Duration::from_millis(keep_alive_ms(p.keep_alive))
         {
             Some("keep_alive")
         } else {
@@ -7663,3 +7680,15 @@ pub use start::run;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+/// One and a half Keep Alive, in milliseconds: the silence after which a
+/// connection is closed (MQTT-3.1.2-22, with the client's value per
+/// MQTT-3.2.2-22).
+#[inline]
+fn keep_alive_ms(keep_alive: u16) -> u64 {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(crate::mutant::Mutant::KeepAliveFactorDoubled) {
+        return u64::from(keep_alive) * 3000;
+    }
+    u64::from(keep_alive) * 1500
+}

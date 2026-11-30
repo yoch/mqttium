@@ -304,6 +304,16 @@ mutants! {
         "A taken-over MQTT 3.1.1 connection is sent the MQTT 5 DISCONNECT 0x8E before its close (MQTT 3.1.1 MQTT-3.1.4-2).";
     AuthMethodRefusalKeptOpen => "auth-method-refusal-kept-open",
         "An MQTT 5 connection refused with CONNACK 0x8C for its Authentication Method stays open (MQTT-4.12.0-1).";
+    AuthorizationRefusalKeptOpen => "authorization-refusal-kept-open",
+        "On the mTLS listener an MQTT 5 CONNECT refused with CONNACK 0x87 is not closed by the refusal (MQTT-3.1.4-2).";
+    LegacyUnauthorizedPublishDropped => "legacy-unauthorized-publish-dropped",
+        "On the mTLS listener an unauthorized MQTT 3.1.1 PUBLISH is dropped and the connection kept open (MQTT 3.1.1 MQTT-3.3.5-2).";
+    KeepAliveFactorDoubled => "keep-alive-factor-doubled",
+        "A connection is closed after three Keep Alive of silence instead of one and a half (MQTT-3.2.2-22).";
+    Qos1DupSet => "qos1-dup-set",
+        "Every outgoing MQTT 5 QoS 1 PUBLISH, a first emission included, has DUP 1 (MQTT-3.3.1-3).";
+    LegacyQos1DupSet => "legacy-qos1-dup-set",
+        "Every outgoing MQTT 3.1.1 QoS 1 PUBLISH, a first emission included, has DUP 1 (MQTT 3.1.1 MQTT-3.3.1-3).";
     LegacyWillWithoutFlag => "legacy-will-without-flag",
         "An MQTT 3.1.1 CONNECT without the Will Flag gets a Will on w/t (MQTT 3.1.1 MQTT-3.1.2-12).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",
