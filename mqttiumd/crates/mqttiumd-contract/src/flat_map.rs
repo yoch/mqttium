@@ -413,7 +413,8 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         self.get_or_insert_with(key, V::default)
     }
 
-    #[inline]
+    // Not inlined, like `find_slot`: one copy per map type.
+    #[inline(never)]
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let idx = self.find_slot(*key)?;
         let removed = self.slots[idx].take().map(|(_, v)| v);
