@@ -578,6 +578,93 @@ fn a_legacy_disconnect_discards_the_will() {
     );
 }
 
+// -- Slice 5: Will Retain 0, no Will ------------------------------------
+
+/// A Will with Will Retain 0 is published after a lost connection (guard);
+/// a later subscriber of its topic then reads first a live publication
+/// sent after its SUBACK, which follows any retained replay: the Will left
+/// no retained message.
+fn will_not_retained(level: u8) -> Vec<u8> {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"will-subscriber");
+    subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, level, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(level, b"will-lost", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    drop(will);
+    let payloads = rounds(&mut subscriber, &mut publisher, level, b"w/t");
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-guard: will-published ({} markers, no Will)",
+        payloads.len()
+    );
+    let mut late = connected(&broker, level, b"late-subscriber");
+    subscribe(&mut late, level, 1, b"w/t", 1, 1);
+    publish(&mut publisher, level, 500, b"w/t", 1, false, b"live");
+    forwarded(&mut late, level).payload
+}
+
+#[test]
+fn a_will_with_will_retain_0_leaves_no_retained_message() {
+    let first = will_not_retained(V5);
+    assert_eq!(
+        first,
+        b"live",
+        "conformance-assert: will-not-retained ({:?})",
+        String::from_utf8_lossy(&first)
+    );
+}
+
+#[test]
+fn a_legacy_will_with_will_retain_0_leaves_no_retained_message() {
+    let first = will_not_retained(V311);
+    assert_eq!(
+        first,
+        b"live",
+        "conformance-assert: legacy-will-not-retained ({:?})",
+        String::from_utf8_lossy(&first)
+    );
+}
+
+#[test]
+fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"will-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V311, b"will-marker");
+    // Control: the same loss with a Will shows it within the rounds.
+    let mut control = Client::open(&broker);
+    control.send(&will_connect(V311, b"with-will", b"w/t"));
+    assert!(
+        is_success(&control.read()),
+        "conformance-guard: will-connected"
+    );
+    drop(control);
+    let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-guard: control-will-published ({} markers)",
+        payloads.len()
+    );
+    let mut plain = connected(&broker, V311, b"without-will");
+    plain.send(&[0xc0, 0]);
+    assert_eq!(
+        plain.read(),
+        Read1::Packet(0xd0, vec![]),
+        "conformance-guard: plain-connected"
+    );
+    drop(plain);
+    let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    assert!(
+        payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
+        "conformance-assert: no-will-no-publication ({payloads:?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

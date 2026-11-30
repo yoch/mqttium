@@ -799,8 +799,12 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     })?;
     let will = will_fields
         .map(|(topic, payload, _)| {
+            #[cfg(feature = "mutants")]
+            let retain = crate::mutant::will_retain(version, flags & 0x20 != 0);
+            #[cfg(not(feature = "mutants"))]
+            let retain = flags & 0x20 != 0;
             Ok(WillSpec {
-                retain: flags & 0x20 != 0,
+                retain,
                 topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
                     .map_err(|_| Error {
                         peer_maximum,
@@ -817,6 +821,21 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             })
         })
         .transpose()?;
+    #[cfg(feature = "mutants")]
+    let will = if will.is_none()
+        && version == Version::V311
+        && crate::mutant::active(crate::mutant::Mutant::LegacyWillWithoutFlag)
+    {
+        Some(WillSpec {
+            retain: false,
+            topic: SharedBytes::copy_from(b"w/t", MAX_WILL_TOPIC_BYTES)
+                .map_err(|_| oversized("WillTopicTooLarge"))?,
+            payload: SharedBytes::copy_from(b"gone", MAX_WILL_PAYLOAD_BYTES)
+                .map_err(|_| oversized("WillPayloadTooLarge"))?,
+        })
+    } else {
+        will
+    };
     Ok(Packet::Connect(Connect {
         version,
         will,

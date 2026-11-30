@@ -508,6 +508,57 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
     );
 }
 
+// -- Slice 5: a non-retained PUBLISH, a QoS 0 retained PUBLISH ----------
+
+/// A retained "old", then a non-retained "plain" on the same topic: the
+/// first PUBLISH a later subscriber reads (a live one follows its SUBACK).
+fn after_plain(level: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"plain-publisher");
+    publish(&mut publisher, level, 1, b"r/n", 1, true, b"old");
+    publish(&mut publisher, level, 2, b"r/n", 1, false, b"plain");
+    first_after_subscribe(&broker, level, b"r/n", 0x01)
+}
+
+#[test]
+fn a_non_retained_publish_leaves_the_retained_message() {
+    let read = after_plain(V5);
+    assert!(
+        read.payload == b"old" && read.first & 1 == 1,
+        "conformance-assert: non-retained-keeps-retained ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_non_retained_publish_leaves_the_retained_message() {
+    let read = after_plain(V311);
+    assert!(
+        read.payload == b"old" && read.first & 1 == 1,
+        "conformance-assert: legacy-non-retained-keeps-retained ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V311, b"q0-publisher");
+    publish(&mut publisher, V311, 1, b"r/z", 1, true, b"old");
+    // A QoS 0 retained "new", then, on the same connection, a SUBSCRIBE of
+    // the topic: the replay it gets is read after the SUBACK.
+    let mut body = Vec::new();
+    bytes_field(b"r/z", &mut body);
+    body.extend_from_slice(b"new");
+    publisher.send(&packet(0x31, &body));
+    subscribe(&mut publisher, V311, 2, b"r/z", 1, 1);
+    let mut live = connected(&broker, V311, b"q0-live");
+    publish(&mut live, V311, 40, b"r/z", 1, false, b"live");
+    let read = forwarded(&mut publisher, V311);
+    assert!(
+        read.payload != b"old",
+        "conformance-assert: legacy-qos0-retained-discards ({read:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

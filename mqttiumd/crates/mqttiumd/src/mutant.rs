@@ -294,6 +294,12 @@ mutants! {
         "The MQTT 5 UNSUBACK carries a Reason String, and the peer's Maximum Packet Size no longer stops it (MQTT-3.11.2-1).";
     UnsubackUserProperty => "unsuback-user-property",
         "The MQTT 5 UNSUBACK carries a User Property, and the peer's Maximum Packet Size no longer stops it (MQTT-3.11.2-2).";
+    WillRetainForced => "will-retain-forced",
+        "An MQTT 5 Will with Will Retain 0 is stored with Will Retain 1 (MQTT-3.1.2-14).";
+    LegacyWillRetainForced => "legacy-will-retain-forced",
+        "An MQTT 3.1.1 Will with Will Retain 0 is stored with Will Retain 1 (MQTT 3.1.1 MQTT-3.1.2-16).";
+    LegacyWillWithoutFlag => "legacy-will-without-flag",
+        "An MQTT 3.1.1 CONNECT without the Will Flag gets a Will on w/t (MQTT 3.1.1 MQTT-3.1.2-12).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",
         "The ShareName of a $share/ filter may hold '+' or '#' (MQTT-4.8.2-1).";
     ShareNameEmptyAccepted => "share-name-empty-accepted",
@@ -640,6 +646,15 @@ pub fn ack_identifier(version: Version, unsubscribe: bool, id: u16) -> u16 {
     } else {
         id
     }
+}
+
+/// The Will Retain of a stored Will under the selected mutant.
+pub fn will_retain(version: Version, retain: bool) -> bool {
+    let mutant = match version {
+        Version::V5 => Mutant::WillRetainForced,
+        Version::V311 => Mutant::LegacyWillRetainForced,
+    };
+    retain || active(mutant)
 }
 
 /// Whether the selected mutant reads a CONNECT whose Protocol Name is not
