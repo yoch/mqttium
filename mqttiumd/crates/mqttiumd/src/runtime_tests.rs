@@ -5271,6 +5271,57 @@ fn a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped() {
     assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
 }
 
+/// The `shutdown_step` records of a journal, in their order.
+fn shutdown_steps(journal: &[serde_json::Value]) -> Vec<String> {
+    journal
+        .iter()
+        .filter(|e| e["kind"] == "shutdown_step")
+        .filter_map(|e| e["details"]["step"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Lot 14, slice 1: the stop of a run journals each of its steps apart —
+/// every shard joined, the writer's Stop requested, accepted by its lane,
+/// consumed by the writer, the writer joined — and `stopped` only after
+/// all five. A shard held past its deadline is never journalled as joined,
+/// although the writer goes through its own four steps.
+#[test]
+fn a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined() {
+    let (run, journal) = two_shard_stop(false, false);
+    assert!(run.is_ok(), "both shards joined: {:?}", run.err());
+    assert_eq!(
+        shutdown_steps(&journal),
+        [
+            "shards_joined",
+            "writer_stop_requested",
+            "writer_stop_accepted",
+            "writer_stop_consumed",
+            "writer_joined",
+        ],
+        "the steps of a clean stop"
+    );
+    let last_step = journal
+        .iter()
+        .rposition(|e| e["kind"] == "shutdown_step")
+        .unwrap();
+    let stopped = journal.iter().position(|e| e["kind"] == "stopped").unwrap();
+    assert!(last_step < stopped, "stopped precedes a step of the stop");
+
+    let (run, journal) = two_shard_stop(true, false);
+    assert!(run.is_err());
+    assert_eq!(
+        shutdown_steps(&journal),
+        [
+            "writer_stop_requested",
+            "writer_stop_accepted",
+            "writer_stop_consumed",
+            "writer_joined",
+        ],
+        "a held shard is not joined; the writer's steps are journalled apart"
+    );
+    assert!(!journal.iter().any(|e| e["kind"] == "stopped"));
+}
+
 /// Audit B11, residual: a shard that failed and joined does not mask a
 /// later one left past its deadline. The deadline is the outcome.
 #[test]
