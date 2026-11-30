@@ -5601,6 +5601,97 @@ fn a_shard_started_before_a_failed_spawn_is_joined_or_reported_left_running() {
     assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
 }
 
+/// Review 2, A4: at the writer's stop deadline, a writer that answers
+/// Stop and ends after the coordinator's last read of its replies, and
+/// before the coordinator asks whether it finished, has its queued
+/// `Stopped` counted: the stop is clean, not `writer_stop_unconsumed`.
+/// The writer is held on Stop (`hold-ordinary`) past a short budget and
+/// released in that interval.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted() {
+    let directory = Directory::new();
+    let controls = directory.0.join("controls");
+    std::fs::create_dir(&controls).unwrap();
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        directory.0.join("store.sqlite"),
+        events.clone(),
+        Hooks {
+            directory: Some(controls.clone()),
+            pause: vec![],
+        },
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        0,
+    )
+    .unwrap();
+    let result = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let _ = ready_address(&event_path);
+            cancel.store(true, Ordering::Relaxed);
+        });
+        let result = run_inner(
+            &"127.0.0.1:0".parse().unwrap(),
+            Hooks::default(),
+            &events,
+            cancel.clone(),
+            StoreHandle::Threaded(&mut writer),
+            None,
+            None,
+            Limits::BOUNDED,
+            0,
+        );
+        watcher.join().unwrap();
+        result
+    });
+    assert!(result.is_ok(), "the run: {result:?}");
+    std::fs::write(controls.join("hold-ordinary"), b"").unwrap();
+    super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(Some(Duration::from_millis(300))));
+    let released = controls.clone();
+    super::start::AT_WRITER_DEADLINE.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(move |writer: &Writer| {
+            assert!(
+                released.join("held-ordinary").exists(),
+                "the writer was not held on Stop at its deadline"
+            );
+            std::fs::remove_file(released.join("hold-ordinary")).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !writer.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }));
+    });
+    let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    super::start::WRITER_STOP_BUDGET.with(|budget| budget.set(None));
+    super::start::AT_WRITER_DEADLINE.with(|seam| seam.borrow_mut().take());
+    let journal: Vec<serde_json::Value> = std::fs::read_to_string(&event_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    assert!(
+        run.is_ok(),
+        "the queued Stopped of a finished writer was not counted: {run:?}"
+    );
+    assert_eq!(
+        shutdown_steps(&journal),
+        [
+            "shards_joined",
+            "writer_stop_requested",
+            "writer_stop_accepted",
+            "writer_stop_consumed",
+            "writer_joined",
+        ]
+    );
+    assert!(journal.iter().any(|e| e["kind"] == "stopped"));
+    assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
+}
+
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
     with_runtime(8, |runtime, path| {

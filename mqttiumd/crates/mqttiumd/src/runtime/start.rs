@@ -225,7 +225,12 @@ pub(super) fn finish_threaded(
     // precedes Stop in the writer's lanes or is refused.
     writer.close_shard_lanes();
     // Stop is queued after already accepted work. No accepted command is called rejected.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let budget = Duration::from_secs(5);
+    #[cfg(test)]
+    let budget = WRITER_STOP_BUDGET
+        .with(std::cell::Cell::get)
+        .unwrap_or(budget);
+    let deadline = Instant::now() + budget;
     let drain = |writer: &mut Writer, steps: &mut StopSteps| {
         while let Ok(response) = writer.receiver.try_recv() {
             if matches!(response, Response::Stopped) {
@@ -243,6 +248,10 @@ pub(super) fn finish_threaded(
     }
     // The answer to Stop may still be in the lane of a writer that ended.
     drain(writer, &mut steps);
+    #[cfg(test)]
+    if let Some(seam) = AT_WRITER_DEADLINE.with(|seam| seam.borrow_mut().take()) {
+        seam(writer);
+    }
     if !writer.is_finished() {
         let _ = events.emit(
             "shutdown_incomplete",
@@ -417,6 +426,19 @@ fn startup_reply<T>(
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// The writer's stop budget of `finish_threaded` on this thread, in
+    /// place of 5 s.
+    pub(super) static WRITER_STOP_BUDGET: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// What a test does in `finish_threaded` of its thread once the
+    /// writer's stop loop ended, right before the coordinator asks whether
+    /// the writer finished.
+    pub(super) static AT_WRITER_DEADLINE: std::cell::RefCell<Option<Box<dyn FnOnce(&Writer)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a test does to the shards of a run (`BEFORE_SHARD_STOP`).
 #[cfg(test)]
 pub(super) type ShardStopSeam = Box<dyn FnOnce(&mut crate::delivery_shard::ShardPool)>;
