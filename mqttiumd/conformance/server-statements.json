@@ -84,12 +84,17 @@
         "id": "MQTT-1.5.7-1",
         "feature": "strings",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:property"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_ill_formed_utf8_user_property_is_refused",
+            "assertion": "user-property-utf8"
+          }
         ],
-        "note": "Both strings of a User Property are read with `Cursor::string`; no test sends an invalid one."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_user_property_is_refused`): a SUBSCRIBE whose User Property has FF in its value, then in its name, is refused (DISCONNECT with an error reason or a close), not answered by a SUBACK (`user-property-utf8`). Runtime mutant `user-property-utf8-unchecked`. (`codec::property`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:property) Both strings of a User Property are read with `Cursor::string`; no test sends an invalid one."
       },
       {
         "id": "MQTT-2.1.3-1",
@@ -1407,12 +1412,17 @@
         "id": "MQTT-3.3.1-4",
         "feature": "publish",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_publish_with_qos_bits_11_is_refused",
+            "assertion": "qos3-refused"
+          }
         ],
-        "note": "QoS 3 is `InvalidQos` in the header parser: the connection is answered with DISCONNECT 0x81 and closed. The test of that answer sends the DUP flag at QoS 0, not QoS 3."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_publish_with_qos_bits_11_is_refused`): after a valid QoS 1 PUBLISH is acknowledged (guard), the same PUBLISH with QoS bits 11 gets a DISCONNECT with an error reason or a close, not a PUBACK (`qos3-refused`). Runtime mutant `publish-qos3-read-as-1`. (`codec::flags` and `codec::publish`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser: the connection is answered with DISCONNECT 0x81 and closed. The test of that answer sends the DUP flag at QoS 0, not QoS 3."
       },
       {
         "id": "MQTT-3.3.1-5",
@@ -2280,34 +2290,49 @@
         "id": "MQTT-3.8.1-1",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_subscribe_with_flags_0011_is_refused",
+            "assertion": "subscribe-flags-refused"
+          }
         ],
-        "note": "Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for SUBSCRIBE."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_with_flags_0011_is_refused`): the SUBSCRIBE answered by a SUBACK with flags 0010 (guard) is refused (DISCONNECT with an error reason or a close) with flags 0011 (`subscribe-flags-refused`). Runtime mutant `subscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for SUBSCRIBE."
       },
       {
         "id": "MQTT-3.8.3-1",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_ill_formed_utf8_subscribe_filter_is_refused",
+            "assertion": "subscribe-filter-utf8"
+          }
         ],
-        "note": "Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.8.3-2",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_subscribe_without_a_filter_is_refused",
+            "assertion": "empty-subscribe-refused"
+          }
         ],
-        "note": "A SUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_without_a_filter_is_refused`): a SUBSCRIBE without any filter gets DISCONNECT 0x82 or a close; under the mutant a SUBACK without codes (`empty-subscribe-refused`). Runtime mutant `empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.8.3-3",
@@ -2334,12 +2359,17 @@
         "id": "MQTT-3.8.3-4",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "no_local_on_a_shared_filter_is_a_protocol_error",
+            "assertion": "shared-no-local-protocol-error"
+          }
         ],
-        "note": "No Local on a `$share/` filter is `InvalidSubscriptionOptions`, a Protocol Error. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::no_local_on_a_shared_filter_is_a_protocol_error`): a SUBSCRIBE of $share/g/t with No Local 1 gets DISCONNECT 0x82 or a close; under the mutant DISCONNECT 0x9E (shared subscriptions not supported) (`shared-no-local-protocol-error`). Runtime mutant `shared-no-local-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) No Local on a `$share/` filter is `InvalidSubscriptionOptions`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.8.3-5",
@@ -2576,34 +2606,49 @@
         "id": "MQTT-3.10.1-1",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_unsubscribe_with_flags_0011_is_refused",
+            "assertion": "unsubscribe-flags-refused"
+          }
         ],
-        "note": "Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for UNSUBSCRIBE."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_with_flags_0011_is_refused`): the UNSUBSCRIBE answered by an UNSUBACK with flags 0010 (guard) is refused with flags 0011 (`unsubscribe-flags-refused`). Runtime mutant `unsubscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for UNSUBSCRIBE."
       },
       {
         "id": "MQTT-3.10.3-1",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_ill_formed_utf8_unsubscribe_filter_is_refused",
+            "assertion": "unsubscribe-filter-utf8"
+          }
         ],
-        "note": "Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.10.3-2",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_unsubscribe_without_a_filter_is_refused",
+            "assertion": "empty-unsubscribe-refused"
+          }
         ],
-        "note": "An UNSUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_without_a_filter_is_refused`): an UNSUBSCRIBE without any filter gets DISCONNECT 0x82 or a close (`empty-unsubscribe-refused`). Runtime mutant `empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
       },
       {
         "id": "MQTT-3.10.4-1",
@@ -2973,12 +3018,17 @@
         "id": "MQTT-3.15.1-1",
         "feature": "enhanced-auth",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_auth_with_flags_0001_is_refused_as_malformed",
+            "assertion": "auth-flags-malformed"
+          }
         ],
-        "note": "Non-zero flag bits on AUTH are `InvalidFixedFlags` and the reader closes the connection. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_auth_with_flags_0001_is_refused_as_malformed`): an AUTH with flags 0001 gets DISCONNECT 0x81 (Malformed Packet) or a close; the same AUTH with flags 0000 is a Protocol Error (0x82) for this profile, which refuses enhanced authentication (`auth-flags-malformed`). Runtime mutant `auth-flags-0001-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Non-zero flag bits on AUTH are `InvalidFixedFlags` and the reader closes the connection. Not asserted."
       },
       {
         "id": "MQTT-3.15.2-1",
@@ -3574,23 +3624,33 @@
         "id": "MQTT-4.7.1-1",
         "feature": "topics",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_misplaced_hash_in_a_filter_is_not_granted",
+            "assertion": "misplaced-hash-refused"
+          }
         ],
-        "note": "A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_misplaced_hash_in_a_filter_is_not_granted`): SUBSCRIBE of a/#/b, a#, a/b# each gets DISCONNECT 0x82 or a close; under the mutant the core answers SUBACK 0x8F, which names a correctly formed filter (`misplaced-hash-refused`). Runtime mutant `filter-hash-misplaced-accepted`. (`codec::filter`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.1-2",
         "feature": "topics",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_plus_not_filling_its_level_is_not_granted",
+            "assertion": "misplaced-plus-refused"
+          }
         ],
-        "note": "A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_not_filling_its_level_is_not_granted`): SUBSCRIBE of a/b+, +a/b, a/+b/c each gets DISCONNECT 0x82 or a close; under the mutant SUBACK 0x8F (`misplaced-plus-refused`). Runtime mutant `filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.2-1",
@@ -3696,23 +3756,33 @@
         "id": "MQTT-4.8.2-1",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_share_name_with_a_wildcard_is_a_protocol_error",
+            "assertion": "share-name-wildcard-refused"
+          }
         ],
-        "note": "The shape of a `$share/` filter is checked on the wire (Protocol Error) although shared subscriptions are refused. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t gets DISCONNECT 0x9E (guard: shared subscriptions are refused); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. Not exercised: a $share/ filter without a second /. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) The shape of a `$share/` filter is checked on the wire (Protocol Error) although shared subscriptions are refused. Not asserted."
       },
       {
         "id": "MQTT-4.8.2-2",
         "feature": "shared-subscriptions",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_empty_share_name_is_a_protocol_error",
+            "assertion": "share-name-empty-refused"
+          }
         ],
-        "note": "The shape of a `$share/` filter is checked on the wire (Protocol Error) although shared subscriptions are refused. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_empty_share_name_is_a_protocol_error`): $share//t gets DISCONNECT 0x82 or a close, not the 0x9E of a well-formed shared filter (`share-name-empty-refused`). Runtime mutant `share-name-empty-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) The shape of a `$share/` filter is checked on the wire (Protocol Error) although shared subscriptions are refused. Not asserted."
       },
       {
         "id": "MQTT-4.8.2-3",
@@ -5086,12 +5156,17 @@
         "id": "MQTT-3.3.1-4",
         "feature": "publish",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_publish_with_qos_bits_11_is_closed",
+            "assertion": "legacy-qos3-closed"
+          }
         ],
-        "note": "QoS 3 is `InvalidQos` in the header parser and the reader closes the connection (`malformed_header`). Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_publish_with_qos_bits_11_is_closed`, level 4): a PUBLISH with QoS bits 11 is closed without any packet (`legacy-qos3-closed`). Runtime mutant `legacy-publish-qos3-read-as-1`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser and the reader closes the connection (`malformed_header`). Not asserted."
       },
       {
         "id": "MQTT-3.3.1-5",
@@ -5353,23 +5428,33 @@
         "id": "MQTT-3.8.1-1",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_subscribe_with_flags_1010_is_closed",
+            "assertion": "legacy-subscribe-flags-closed"
+          }
         ],
-        "note": "Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for SUBSCRIBE."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_with_flags_1010_is_closed`, level 4): the SUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 1010 (`legacy-subscribe-flags-closed`). Runtime mutant `subscribe-flags-1010-accepted`. Flags 0000 are certified under MQTT-2.2.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for SUBSCRIBE."
       },
       {
         "id": "MQTT-3.8.3-1",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_ill_formed_utf8_subscribe_filter_is_closed",
+            "assertion": "legacy-subscribe-filter-utf8"
+          }
         ],
-        "note": "Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.8.3-2",
@@ -5383,12 +5468,17 @@
         "id": "MQTT-3.8.3-3",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_subscribe_without_a_filter_is_closed",
+            "assertion": "legacy-empty-subscribe-closed"
+          }
         ],
-        "note": "A SUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_without_a_filter_is_closed`, level 4): a SUBSCRIBE without any filter is closed without any packet (`legacy-empty-subscribe-closed`). Runtime mutant `legacy-empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
       },
       {
         "id": "MQTT-3.8.4-1",
@@ -5556,34 +5646,49 @@
         "id": "MQTT-3.10.1-1",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_unsubscribe_with_flags_0000_is_closed",
+            "assertion": "legacy-unsubscribe-flags-closed"
+          }
         ],
-        "note": "Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for UNSUBSCRIBE."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_with_flags_0000_is_closed`, level 4): the UNSUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 0000 (`legacy-unsubscribe-flags-closed`). Runtime mutant `unsubscribe-flags-0000-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for UNSUBSCRIBE."
       },
       {
         "id": "MQTT-3.10.3-1",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed",
+            "assertion": "legacy-unsubscribe-filter-utf8"
+          }
         ],
-        "note": "Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed`, level 4): an UNSUBSCRIBE of s/FF is closed without any packet (`legacy-unsubscribe-filter-utf8`). Runtime mutant `legacy-unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
         "id": "MQTT-3.10.3-2",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_unsubscribe_without_a_filter_is_closed",
+            "assertion": "legacy-empty-unsubscribe-closed"
+          }
         ],
-        "note": "An UNSUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_without_a_filter_is_closed`, level 4): an UNSUBSCRIBE without any filter is closed without any packet (`legacy-empty-unsubscribe-closed`). Runtime mutant `legacy-empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
       },
       {
         "id": "MQTT-3.10.4-1",
@@ -6158,23 +6263,33 @@
         "id": "MQTT-4.7.1-2",
         "feature": "topics",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_misplaced_hash_in_a_filter_is_not_granted",
+            "assertion": "legacy-misplaced-hash-refused"
+          }
         ],
-        "note": "A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_misplaced_hash_in_a_filter_is_not_granted`, level 4): SUBSCRIBE of a/#/b, a#, a/b# each closes the connection (MQTT-4.8.0-1); under the mutant SUBACK 0x80 (`legacy-misplaced-hash-refused`). Runtime mutant `legacy-filter-hash-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.1-3",
         "feature": "topics",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:filter"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_plus_not_filling_its_level_is_not_granted",
+            "assertion": "legacy-misplaced-plus-refused"
+          }
         ],
-        "note": "A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_plus_not_filling_its_level_is_not_granted`, level 4): SUBSCRIBE of a/b+, +a/b, a/+b/c each closes the connection; under the mutant SUBACK 0x80 (`legacy-misplaced-plus-refused`). Runtime mutant `legacy-filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
         "id": "MQTT-4.7.2-1",

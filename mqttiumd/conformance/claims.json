@@ -2058,6 +2058,397 @@
         "runtime": "legacy-refused-input-read"
       },
       "mutant_does": "The input of a refused MQTT 3.1.1 connection is still read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_publish_with_qos_bits_11_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_publish_with_qos_bits_11_is_refused"
+      },
+      "assertion": "qos3-refused",
+      "mutant": {
+        "runtime": "publish-qos3-read-as-1"
+      },
+      "mutant_does": "A PUBLISH with QoS bits 11 is read as QoS 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_publish_with_qos_bits_11_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_publish_with_qos_bits_11_is_closed"
+      },
+      "assertion": "legacy-qos3-closed",
+      "mutant": {
+        "runtime": "legacy-publish-qos3-read-as-1"
+      },
+      "mutant_does": "A 3.1.1 PUBLISH with QoS bits 11 is read as QoS 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_subscribe_with_flags_0011_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_subscribe_with_flags_0011_is_refused"
+      },
+      "assertion": "subscribe-flags-refused",
+      "mutant": {
+        "runtime": "subscribe-flags-0011-accepted"
+      },
+      "mutant_does": "A SUBSCRIBE with flags 0011 is read"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_subscribe_with_flags_1010_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_subscribe_with_flags_1010_is_closed"
+      },
+      "assertion": "legacy-subscribe-flags-closed",
+      "mutant": {
+        "runtime": "subscribe-flags-1010-accepted"
+      },
+      "mutant_does": "A SUBSCRIBE with flags 1010 is read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_unsubscribe_with_flags_0011_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_unsubscribe_with_flags_0011_is_refused"
+      },
+      "assertion": "unsubscribe-flags-refused",
+      "mutant": {
+        "runtime": "unsubscribe-flags-0011-accepted"
+      },
+      "mutant_does": "An UNSUBSCRIBE with flags 0011 is read"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_unsubscribe_with_flags_0000_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_unsubscribe_with_flags_0000_is_closed"
+      },
+      "assertion": "legacy-unsubscribe-flags-closed",
+      "mutant": {
+        "runtime": "unsubscribe-flags-0000-accepted"
+      },
+      "mutant_does": "An UNSUBSCRIBE with flags 0000 is read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.15.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_auth_with_flags_0001_is_refused_as_malformed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_auth_with_flags_0001_is_refused_as_malformed"
+      },
+      "assertion": "auth-flags-malformed",
+      "mutant": {
+        "runtime": "auth-flags-0001-accepted"
+      },
+      "mutant_does": "An AUTH with flags 0001 is read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_ill_formed_utf8_subscribe_filter_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_ill_formed_utf8_subscribe_filter_is_refused"
+      },
+      "assertion": "subscribe-filter-utf8",
+      "mutant": {
+        "runtime": "subscribe-filter-utf8-unchecked"
+      },
+      "mutant_does": "The Topic Filters of a SUBSCRIBE are read without the UTF-8 check"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_ill_formed_utf8_unsubscribe_filter_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_ill_formed_utf8_unsubscribe_filter_is_refused"
+      },
+      "assertion": "unsubscribe-filter-utf8",
+      "mutant": {
+        "runtime": "unsubscribe-filter-utf8-unchecked"
+      },
+      "mutant_does": "The Topic Filters of an UNSUBSCRIBE are read without the UTF-8 check"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_ill_formed_utf8_subscribe_filter_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_ill_formed_utf8_subscribe_filter_is_closed"
+      },
+      "assertion": "legacy-subscribe-filter-utf8",
+      "mutant": {
+        "runtime": "legacy-subscribe-filter-utf8-unchecked"
+      },
+      "mutant_does": "The Topic Filters of a 3.1.1 SUBSCRIBE are read without the UTF-8 check"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed"
+      },
+      "assertion": "legacy-unsubscribe-filter-utf8",
+      "mutant": {
+        "runtime": "legacy-unsubscribe-filter-utf8-unchecked"
+      },
+      "mutant_does": "The Topic Filters of a 3.1.1 UNSUBSCRIBE are read without the UTF-8 check"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_subscribe_without_a_filter_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_subscribe_without_a_filter_is_refused"
+      },
+      "assertion": "empty-subscribe-refused",
+      "mutant": {
+        "runtime": "empty-subscribe-accepted"
+      },
+      "mutant_does": "A SUBSCRIBE without a filter is read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_unsubscribe_without_a_filter_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_unsubscribe_without_a_filter_is_refused"
+      },
+      "assertion": "empty-unsubscribe-refused",
+      "mutant": {
+        "runtime": "empty-unsubscribe-accepted"
+      },
+      "mutant_does": "An UNSUBSCRIBE without a filter is read"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.3-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_subscribe_without_a_filter_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_subscribe_without_a_filter_is_closed"
+      },
+      "assertion": "legacy-empty-subscribe-closed",
+      "mutant": {
+        "runtime": "legacy-empty-subscribe-accepted"
+      },
+      "mutant_does": "A 3.1.1 SUBSCRIBE without a filter is read"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_unsubscribe_without_a_filter_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_unsubscribe_without_a_filter_is_closed"
+      },
+      "assertion": "legacy-empty-unsubscribe-closed",
+      "mutant": {
+        "runtime": "legacy-empty-unsubscribe-accepted"
+      },
+      "mutant_does": "A 3.1.1 UNSUBSCRIBE without a filter is read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.3-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "no_local_on_a_shared_filter_is_a_protocol_error",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "no_local_on_a_shared_filter_is_a_protocol_error"
+      },
+      "assertion": "shared-no-local-protocol-error",
+      "mutant": {
+        "runtime": "shared-no-local-accepted"
+      },
+      "mutant_does": "No Local on a $share/ filter is not a Protocol Error"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_misplaced_hash_in_a_filter_is_not_granted",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_misplaced_hash_in_a_filter_is_not_granted"
+      },
+      "assertion": "misplaced-hash-refused",
+      "mutant": {
+        "runtime": "filter-hash-misplaced-accepted"
+      },
+      "mutant_does": "A misplaced # is accepted in a Topic Filter"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.1-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_plus_not_filling_its_level_is_not_granted",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_plus_not_filling_its_level_is_not_granted"
+      },
+      "assertion": "misplaced-plus-refused",
+      "mutant": {
+        "runtime": "filter-plus-misplaced-accepted"
+      },
+      "mutant_does": "A + not filling its level is accepted in a Topic Filter"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.1-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_misplaced_hash_in_a_filter_is_not_granted",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_misplaced_hash_in_a_filter_is_not_granted"
+      },
+      "assertion": "legacy-misplaced-hash-refused",
+      "mutant": {
+        "runtime": "legacy-filter-hash-misplaced-accepted"
+      },
+      "mutant_does": "A misplaced # is accepted in a 3.1.1 Topic Filter"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.1-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_plus_not_filling_its_level_is_not_granted",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_plus_not_filling_its_level_is_not_granted"
+      },
+      "assertion": "legacy-misplaced-plus-refused",
+      "mutant": {
+        "runtime": "legacy-filter-plus-misplaced-accepted"
+      },
+      "mutant_does": "A + not filling its level is accepted in a 3.1.1 Topic Filter"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_share_name_with_a_wildcard_is_a_protocol_error",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_share_name_with_a_wildcard_is_a_protocol_error"
+      },
+      "assertion": "share-name-wildcard-refused",
+      "mutant": {
+        "runtime": "share-name-wildcard-accepted"
+      },
+      "mutant_does": "A ShareName may hold + or #"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.8.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_empty_share_name_is_a_protocol_error",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_empty_share_name_is_a_protocol_error"
+      },
+      "assertion": "share-name-empty-refused",
+      "mutant": {
+        "runtime": "share-name-empty-accepted"
+      },
+      "mutant_does": "A ShareName may be empty"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-1.5.7-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_ill_formed_utf8_user_property_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_ill_formed_utf8_user_property_is_refused"
+      },
+      "assertion": "user-property-utf8",
+      "mutant": {
+        "runtime": "user-property-utf8-unchecked"
+      },
+      "mutant_does": "Both strings of a User Property are read without the UTF-8 check"
     }
   ]
 }
