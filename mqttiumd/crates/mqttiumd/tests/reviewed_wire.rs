@@ -611,17 +611,21 @@ fn a_puback_carries_a_puback_reason() {
     let Read1::Packet(0x40, ack) = &read else {
         panic!("conformance-guard: puback ({read:02x?})");
     };
-    // A refusing PUBACK too: a new retained topic beyond the full retained
-    // inventory is refused (facility (d)).
-    let refusal = refused_by_full_retained_inventory(&mut client, 1);
-    let Read1::Packet(0x40, refused) = &refusal else {
-        panic!("conformance-guard: refusing-puback ({refusal:02x?})");
-    };
     let puback_reason = |ack: &[u8]| {
         matches!(
             ack.get(2).copied().unwrap_or(0),
             0x00 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
         )
+    };
+    assert!(
+        ack[..2] == [0, 4] && puback_reason(ack),
+        "conformance-assert: puback-reason-code (no subscriber: {read:02x?})"
+    );
+    // A refusing PUBACK too: a new retained topic beyond the full retained
+    // inventory is refused (facility (d)).
+    let refusal = refused_by_full_retained_inventory(&mut client, 1);
+    let Read1::Packet(0x40, refused) = &refusal else {
+        panic!("conformance-guard: refusing-puback ({refusal:02x?})");
     };
     assert!(
         refused.get(2).is_some_and(|&reason| reason >= 0x80),
@@ -968,6 +972,9 @@ fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(V
                 }
             }
             Read1::Packet(0x62, body) => client.send(&packet(0x70, &body[..2])),
+            // A further SUBACK (a broker that splits its answer): recorded,
+            // so the assertion sees it.
+            Read1::Packet(0x90, _) => delivered.push((b"SUBACK".to_vec(), 0)),
             other => panic!("conformance-guard: three-filters-delivery ({other:02x?})"),
         }
     }
