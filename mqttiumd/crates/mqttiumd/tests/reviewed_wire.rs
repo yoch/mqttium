@@ -921,16 +921,15 @@ fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(V
     (suback, after, delivered)
 }
 
+/// What `filters_installed` observed: the SUBACK, the fence's SUBACK,
+/// the (topic, QoS) of each delivery, and the filters the store routes.
+type Installed = (Read1, Read1, Vec<(Vec<u8>, u8)>, Vec<Vec<u8>>);
+
 /// The SUBSCRIBE `request` (identifier 9) with the fence behind it, then
 /// a QoS 2 publication on each of `topics` and a QoS 0 one on `c/m`: the
 /// SUBACK, the fence's SUBACK, and the (topic, QoS) of every delivery up to
 /// `c/m`.
-fn filters_installed(
-    level: u8,
-    client_id: &[u8],
-    request: Vec<u8>,
-    topics: &[&[u8]],
-) -> (Read1, Read1, Vec<(Vec<u8>, u8)>, Vec<Vec<u8>>) {
+fn filters_installed(level: u8, client_id: &[u8], request: Vec<u8>, topics: &[&[u8]]) -> Installed {
     let broker = Broker::start();
     let mut client = connected(&broker, level, client_id);
     let mut bytes = request;
