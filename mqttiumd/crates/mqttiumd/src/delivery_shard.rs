@@ -267,6 +267,11 @@ pub(crate) enum ShardTest {
     HoldInlineBehindNeedCapacity,
     /// Send the packet identifiers of the claims in `pending_inline`.
     PendingInline(mpsc::SyncSender<Vec<u16>>),
+    /// Offer a request (`Request::Stop`, which commits nothing) to the
+    /// writer on this shard's request lane, and send whether the lane took
+    /// it.
+    #[cfg(feature = "test-hooks")]
+    Probe(mpsc::SyncSender<bool>),
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
 }
@@ -289,9 +294,28 @@ impl ShardTest {
             Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::HoldInlineBehindNeedCapacity => unreachable!("handled by worker"),
             Self::PendingInline(_) => unreachable!("handled by worker"),
+            #[cfg(feature = "test-hooks")]
+            Self::Probe(_) => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
     }
+}
+
+/// What a test does to the start of the shards of a pool spawned on its
+/// thread (`STARTUP_SEAM`).
+#[cfg(test)]
+pub(crate) struct StartupSeam {
+    /// The spawn of the shard of this index fails (`shard_spawn`).
+    pub(crate) fail_spawn_at: usize,
+    /// The first shard waits on it before it registers its receipts.
+    pub(crate) hold_first: Option<mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The startup seam of the next `ShardPool::spawn` of this thread.
+    pub(crate) static STARTUP_SEAM: std::cell::RefCell<Option<StartupSeam>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Rare notices sent from a `DeliveryShard` worker back to the Coordinator.
@@ -314,6 +338,14 @@ struct ShardClient {
     stop: Arc<AtomicBool>,
     wake: crate::wake::Wake,
     handle: Option<JoinHandle<Result<(), Failure>>>,
+}
+
+/// A failed [`ShardPool::spawn`]: its failure, and the pool of the shards
+/// it had started, which the caller stops and joins like any pool
+/// (`ShardPool::shutdown_reporting`).
+pub(crate) struct SpawnFailure {
+    pub(crate) failure: Failure,
+    pub(crate) started: Option<Box<ShardPool>>,
 }
 
 /// Coordinator-side handle managing `K` resident `DeliveryShard` workers and
@@ -353,9 +385,12 @@ impl ShardPool {
         clock: Arc<dyn SessionClock>,
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
-    ) -> Result<Self, Failure> {
+    ) -> Result<Self, SpawnFailure> {
         if outboxes.len() != store_handles.len() || outboxes.is_empty() {
-            return Err(Failure::plain("shard_pool_mismatch"));
+            return Err(SpawnFailure {
+                failure: Failure::plain("shard_pool_mismatch"),
+                started: None,
+            });
         }
         let notices = Arc::new(Notices::new(coord_wake));
         let mut shards = Vec::with_capacity(outboxes.len());
@@ -374,80 +409,114 @@ impl ShardPool {
             remembered_connections: NonZeroU32::new(8).expect("nonzero"),
         };
 
-        for (idx, (outbox, store_handle)) in outboxes.into_iter().zip(store_handles).enumerate() {
-            let owner_id = outbox.id().owner();
-            let shard_wake = store_handle.wake.clone();
-            let (coord_tx, coord_rx) = crate::wake::signalled(COORD_CHANNEL_CAP, &shard_wake);
-            let inbox = ShardInbox::new(shard_wake.clone(), crate::writer::QUEUE, limits.frames);
-            let inbox_worker = Arc::clone(&inbox);
-            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-            let worker_notices = Arc::clone(&notices);
-            let panic_notices = Arc::clone(&notices);
-            let worker_events = events.clone();
-            let worker_clock = Arc::clone(&clock);
-            let worker_cancel = Arc::clone(&cancel);
-            let stop = Arc::new(AtomicBool::new(false));
-            let worker_stop = Arc::clone(&stop);
+        #[cfg(test)]
+        let mut seam = STARTUP_SEAM.with(|seam| seam.borrow_mut().take());
 
-            let owner = Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
-                .map_err(|_| Failure::plain("shard_owner_creation"))?;
+        // A failure once a shard runs keeps the shards started: they are
+        // stopped and joined, or reported left running, with the pool.
+        let started: Result<(), Failure> = 'start: {
+            for (idx, (outbox, store_handle)) in outboxes.into_iter().zip(store_handles).enumerate()
+            {
+                #[cfg(test)]
+                let hold = if idx == 0 {
+                    seam.as_mut().and_then(|seam| seam.hold_first.take())
+                } else {
+                    None
+                };
+                #[cfg(test)]
+                let fail_spawn = seam.as_ref().is_some_and(|seam| seam.fail_spawn_at == idx);
+                #[cfg(not(test))]
+                let fail_spawn = false;
+                let owner_id = outbox.id().owner();
+                let shard_wake = store_handle.wake.clone();
+                let (coord_tx, coord_rx) = crate::wake::signalled(COORD_CHANNEL_CAP, &shard_wake);
+                let inbox =
+                    ShardInbox::new(shard_wake.clone(), crate::writer::QUEUE, limits.frames);
+                let inbox_worker = Arc::clone(&inbox);
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let worker_notices = Arc::clone(&notices);
+                let panic_notices = Arc::clone(&notices);
+                let worker_events = events.clone();
+                let worker_clock = Arc::clone(&clock);
+                let worker_cancel = Arc::clone(&cancel);
+                let stop = Arc::new(AtomicBool::new(false));
+                let worker_stop = Arc::clone(&stop);
 
-            let handle = thread::Builder::new()
-                .name(format!("mqtt-deliv-{idx}"))
-                .spawn(move || -> Result<(), Failure> {
-                    let mut worker = DeliveryShardWorker::new(
-                        owner,
-                        store_handle,
-                        coord_rx,
-                        inbox_worker,
-                        worker_notices,
-                        worker_events,
-                        worker_clock,
-                        limits,
-                        worker_cancel,
-                        worker_stop,
-                    );
-                    match worker.register_receipts(Duration::from_secs(30)) {
-                        Ok(()) => {
-                            let _ = ready_tx.send(Ok(()));
+                let Ok(owner) = Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
+                else {
+                    break 'start Err(Failure::plain("shard_owner_creation"));
+                };
+
+                let builder = thread::Builder::new().name(format!("mqtt-deliv-{idx}"));
+                let spawned = if fail_spawn {
+                    Err(std::io::Error::other("a test failed this spawn"))
+                } else {
+                    builder.spawn(move || -> Result<(), Failure> {
+                        #[cfg(test)]
+                        if let Some(hold) = hold {
+                            let _ = hold.recv();
                         }
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err.clone()));
-                            return Err(err);
+                        let mut worker = DeliveryShardWorker::new(
+                            owner,
+                            store_handle,
+                            coord_rx,
+                            inbox_worker,
+                            worker_notices,
+                            worker_events,
+                            worker_clock,
+                            limits,
+                            worker_cancel,
+                            worker_stop,
+                        );
+                        match worker.register_receipts(Duration::from_secs(30)) {
+                            Ok(()) => {
+                                let _ = ready_tx.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err.clone()));
+                                return Err(err);
+                            }
                         }
-                    }
-                    // A panic leaves the worker's state unknown: nothing of it
-                    // is used again, and the coordinator stops the broker as
-                    // for any fault of a shard.
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker.run_loop()
-                    }))
-                    .unwrap_or_else(|_| Err(Failure::plain("delivery_shard_panicked")));
-                    if let Err(err) = &res {
-                        panic_notices.publish(ShardToCoord::Fatal(err.clone()));
-                    }
-                    res
-                })
-                .map_err(|_| Failure::plain("shard_spawn"))?;
+                        // A panic leaves the worker's state unknown: nothing of it
+                        // is used again, and the coordinator stops the broker as
+                        // for any fault of a shard.
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            worker.run_loop()
+                        }))
+                        .unwrap_or_else(|_| Err(Failure::plain("delivery_shard_panicked")));
+                        if let Err(err) = &res {
+                            panic_notices.publish(ShardToCoord::Fatal(err.clone()));
+                        }
+                        res
+                    })
+                };
+                let Ok(handle) = spawned else {
+                    break 'start Err(Failure::plain("shard_spawn"));
+                };
 
-            ready_rxs.push(ready_rx);
-            shards.push(ShardClient {
-                owner_id,
-                tx: coord_tx,
-                inbox,
-                stop,
-                wake: shard_wake,
-                handle: Some(handle),
-            });
-        }
+                ready_rxs.push(ready_rx);
+                shards.push(ShardClient {
+                    owner_id,
+                    tx: coord_tx,
+                    inbox,
+                    stop,
+                    wake: shard_wake,
+                    handle: Some(handle),
+                });
+            }
 
-        // Wait for every shard to register its ReceiptOrigin before listening.
-        for rx in ready_rxs {
-            rx.recv_timeout(Duration::from_secs(30))
-                .map_err(|_| Failure::plain("shard_startup_deadline"))??;
-        }
+            // Wait for every shard to register its ReceiptOrigin before listening.
+            for rx in ready_rxs {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => break 'start Err(err),
+                    Err(_) => break 'start Err(Failure::plain("shard_startup_deadline")),
+                }
+            }
+            Ok(())
+        };
 
-        Ok(Self {
+        let pool = Self {
             shards,
             notices,
             leases: FlatMap::new(),
@@ -456,7 +525,14 @@ impl ShardPool {
             last_fatal: None,
             #[cfg(test)]
             cancel,
-        })
+        };
+        match started {
+            Ok(()) => Ok(pool),
+            Err(failure) => Err(SpawnFailure {
+                failure,
+                started: (!pool.shards.is_empty()).then(|| Box::new(pool)),
+            }),
+        }
     }
 
     #[inline]
@@ -1882,6 +1958,11 @@ impl DeliveryShardWorker {
                                         .map(|item| item.claim.packet_id.get())
                                         .collect(),
                                 );
+                            }
+                            #[cfg(feature = "test-hooks")]
+                            ShardTest::Probe(reply) => {
+                                let _ =
+                                    reply.send(self.store.sender.try_send(Request::Stop).is_ok());
                             }
                             other => other.run(),
                         },

@@ -808,7 +808,44 @@ pub struct Writer {
     /// the writer thread or starving write batches on the control lane.
     has_expiring: Arc<AtomicBool>,
     shard_handles: Vec<ShardStoreHandle>,
+    /// Close the request and control lanes of every delivery shard
+    /// (`Self::close_shard_lanes`).
+    shard_closers: Vec<ShardLaneCloser>,
     handle: Option<JoinHandle<Result<(), Failure>>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does in `Writer::close_shard_lanes` of its thread once
+    /// the lanes of the shard of the given index are closed, before the
+    /// next shard's.
+    pub(crate) static BETWEEN_SHARD_LANE_CLOSES: std::cell::RefCell<Option<LaneCloseSeam>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a test does between two shard lane closes
+/// (`BETWEEN_SHARD_LANE_CLOSES`), given the index of the shard just closed.
+#[cfg(test)]
+pub(crate) type LaneCloseSeam = Box<dyn FnMut(usize)>;
+
+/// Runs the seam of `BETWEEN_SHARD_LANE_CLOSES`, if a test set one.
+#[cfg(test)]
+fn between_shard_lane_closes(index: usize) {
+    BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam(index);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn between_shard_lane_closes(_index: usize) {}
+
+/// The two lanes a delivery shard submits on, closable by the coordinator.
+struct ShardLaneCloser {
+    requests: crate::wake::LaneCloser<Request>,
+    controls: crate::wake::LaneCloser<ControlRequest>,
 }
 impl Writer {
     pub fn spawn(
@@ -866,6 +903,18 @@ impl Writer {
         )
     }
 
+    /// Closes every delivery shard's request and control lane to the shard:
+    /// from here on a shard, even one left running past its deadline, can
+    /// submit nothing to this writer. What the lanes already hold is still
+    /// the writer's to read.
+    pub(crate) fn close_shard_lanes(&self) {
+        for (index, lanes) in self.shard_closers.iter().enumerate() {
+            lanes.requests.close();
+            lanes.controls.close();
+            between_shard_lane_closes(index);
+        }
+    }
+
     /// Takes the dedicated `ShardStoreHandle`s created for `extra_owners`.
     pub(crate) fn take_shard_handles(&mut self) -> Vec<ShardStoreHandle> {
         std::mem::take(&mut self.shard_handles)
@@ -917,10 +966,15 @@ impl Writer {
             closed: false,
         });
         let mut shard_handles = Vec::with_capacity(extra_owners);
+        let mut shard_closers = Vec::with_capacity(extra_owners);
         for _ in 0..extra_owners {
             let (stx, srx) = crate::wake::signalled(QUEUE, &requests);
             let (srtx, srrx) = crate::wake::bounded(QUEUE * 2);
             let (sctx, scrx) = crate::wake::signalled(CONTROL_QUEUE, &requests);
+            shard_closers.push(ShardLaneCloser {
+                requests: srx.closer(),
+                controls: scrx.closer(),
+            });
             let (scctx, sccrx) = crate::wake::bounded(CONTROL_QUEUE);
             let swake = crate::wake::Wake::new();
             lanes.push(OwnerLane {
@@ -1499,6 +1553,7 @@ impl Writer {
             wake,
             has_expiring,
             shard_handles,
+            shard_closers,
             handle: Some(handle),
         })
     }
@@ -4926,5 +4981,83 @@ mod tests {
         );
         assert!(shard2_ok, "stalled shard 1 reply lane blocked shard 2 (D8)");
         assert_eq!(s1_received, flood, "shard 1 lost queued replies");
+    }
+
+    /// Review 2, A3: `close_shard_lanes` closes the shards' lanes one shard
+    /// at a time, after `writer_stop_requested` was journalled. Between two
+    /// closes the closed shard's lane refuses and the other's still takes a
+    /// request; Stop is offered only after the last close, so once the
+    /// coordinator's lane accepted it every shard lane refuses.
+    #[test]
+    fn shard_lanes_close_one_at_a_time_and_all_refuse_once_stop_is_accepted() {
+        use std::rc::Rc;
+        let path = std::env::temp_dir().join(format!(
+            "mqttiumd-lane-close-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let events = Events::open(&path.join("events.jsonl")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut writer = Writer::spawn_configured_sharded(
+            path.join("store.sqlite"),
+            events,
+            Hooks::default(),
+            cancel,
+            None,
+            false,
+            StorageMode::Volatile {
+                snapshot_interval: None,
+            },
+            2,
+        )
+        .unwrap();
+        writer
+            .boot
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let shards: Rc<Vec<ShardStoreHandle>> = Rc::new(writer.take_shard_handles());
+        // Per close: the shard just closed, whether shard 0 and shard 1 took a request.
+        type Between = Vec<(usize, bool, bool)>;
+        let between: Rc<std::cell::RefCell<Between>> = Rc::default();
+        let (seam_shards, seam_between) = (Rc::clone(&shards), Rc::clone(&between));
+        BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(move |index| {
+                let took = |shard: usize| seam_shards[shard].sender.try_send(Request::Stop).is_ok();
+                seam_between.borrow_mut().push((index, took(0), took(1)));
+            }));
+        });
+        writer.close_shard_lanes();
+        BETWEEN_SHARD_LANE_CLOSES.with(|seam| seam.borrow_mut().take());
+        let accepted = writer.sender.try_send(Request::Stop).is_ok();
+        let after: Vec<bool> = shards
+            .iter()
+            .map(|shard| {
+                matches!(
+                    shard.sender.try_send(Request::Stop),
+                    Err(TrySendError::Disconnected(Request::Stop))
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        while !writer.is_finished() && start.elapsed() < Duration::from_secs(3) {
+            while writer.receiver.try_recv().is_ok() {}
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = writer.join_finished();
+        let _ = std::fs::remove_dir_all(path);
+
+        assert_eq!(
+            between.borrow()[0],
+            (0, false, true),
+            "between the two closes: the closed lane refuses, the open one takes a request"
+        );
+        assert!(accepted, "the coordinator's lane took Stop");
+        assert_eq!(
+            after,
+            [true, true],
+            "a shard lane took a request after Stop was accepted"
+        );
     }
 }

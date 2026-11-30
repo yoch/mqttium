@@ -161,6 +161,45 @@ pub fn run(config: Config) -> Result<(), Failure> {
     finish_threaded(&mut writer, &events, &cancel, result)
 }
 
+/// The steps of the end of a threaded run, each journalled as a
+/// `shutdown_step` when it is reached (Lot 14, slice 1). A clean stop has
+/// reached all five; any other is incomplete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct StopSteps {
+    /// Every delivery shard thread was joined (vacuous without shards).
+    pub(super) shards_joined: bool,
+    /// The coordinator asked the writer to stop: from here on no shard can
+    /// submit to the writer.
+    pub(super) requested: bool,
+    /// The writer's request lane took `Request::Stop`, behind the work it
+    /// had already accepted.
+    pub(super) accepted: bool,
+    /// The writer read Stop and answered `Response::Stopped`.
+    pub(super) consumed: bool,
+    /// The writer thread was joined.
+    pub(super) writer_joined: bool,
+}
+
+impl StopSteps {
+    fn reach(&mut self, events: &Events, step: &'static str) {
+        let flag = match step {
+            "shards_joined" => &mut self.shards_joined,
+            "writer_stop_requested" => &mut self.requested,
+            "writer_stop_accepted" => &mut self.accepted,
+            "writer_stop_consumed" => &mut self.consumed,
+            _ => &mut self.writer_joined,
+        };
+        if !*flag {
+            *flag = true;
+            let _ = events.emit("shutdown_step", json!({"details": {"step": step}}));
+        }
+    }
+
+    fn clean(self) -> bool {
+        self.shards_joined && self.requested && self.accepted && self.consumed && self.writer_joined
+    }
+}
+
 /// The end of a run on the writer thread: the writer is stopped after the
 /// work it accepted, joined, and `stopped` is journalled only for a clean
 /// release.
@@ -174,16 +213,42 @@ pub(super) fn finish_threaded(
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     }
     cancel.store(true, Ordering::Relaxed);
+    let mut steps = StopSteps::default();
+    // A shard left running was reported as an incomplete shutdown: the
+    // writer joining after it does not make the stop clean.
+    let shard_left = matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE);
+    if !shard_left {
+        steps.reach(events, "shards_joined");
+    }
+    steps.reach(events, "writer_stop_requested");
+    // Closed before Stop can be accepted: a shard's submission either
+    // precedes Stop in the writer's lanes or is refused.
+    writer.close_shard_lanes();
     // Stop is queued after already accepted work. No accepted command is called rejected.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stop_sent = false;
-    while Instant::now() < deadline && !writer.is_finished() {
-        if !stop_sent && writer.sender.try_send(Request::Stop).is_ok() {
-            stop_sent = true;
+    let budget = Duration::from_secs(5);
+    #[cfg(test)]
+    let budget = WRITER_STOP_BUDGET
+        .with(std::cell::Cell::get)
+        .unwrap_or(budget);
+    let deadline = Instant::now() + budget;
+    let drain = |writer: &mut Writer, steps: &mut StopSteps| {
+        while let Ok(response) = writer.receiver.try_recv() {
+            if matches!(response, Response::Stopped) {
+                steps.reach(events, "writer_stop_consumed");
+            }
         }
-        while writer.receiver.try_recv().is_ok() {}
         while writer.control_receiver.try_recv().is_ok() {}
+    };
+    while Instant::now() < deadline && !writer.is_finished() {
+        if !steps.accepted && writer.sender.try_send(Request::Stop).is_ok() {
+            steps.reach(events, "writer_stop_accepted");
+        }
+        drain(writer, &mut steps);
         thread::sleep(Duration::from_millis(2));
+    }
+    #[cfg(test)]
+    if let Some(seam) = AT_WRITER_DEADLINE.with(|seam| seam.borrow_mut().take()) {
+        seam(writer);
     }
     if !writer.is_finished() {
         let _ = events.emit(
@@ -193,20 +258,30 @@ pub(super) fn finish_threaded(
         return Err(Failure::plain("writer_shutdown_deadline"));
     }
     let writer_result = writer.join_finished();
+    // The answer to Stop may still be in the lane of the writer that ended:
+    // read once it is joined, so every reply it published is seen, even
+    // one published after the last read of the loop.
+    drain(writer, &mut steps);
+    steps.reach(events, "writer_joined");
     // What the writer counted while it stopped precedes `stopped`, and a
     // journal that lost a record, whoever wrote it, is not a clean stop.
     let writer_result = writer_result
         .and(events.flush_tallies().map_err(event_failure))
         .and(journal_complete(events));
-    // A shard left running was reported as an incomplete shutdown: the
-    // writer joining after it does not make the stop clean.
-    let shard_left = matches!(&result, Err(failure) if failure.code == SHARD_DEADLINE);
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
-    } else if !shard_left {
+    } else if steps.clean() {
         events.emit("stopped",json!({
             "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
         })).map_err(event_failure)?;
+    } else if !shard_left {
+        // The writer ended without answering the Stop it was given: what it
+        // had accepted before it is not known to be done.
+        let _ = events.emit(
+            "shutdown_incomplete",
+            json!({"details":{"code":"writer_stop_unconsumed","accepted_outcome":"unknown"}}),
+        );
+        return result.and(Err(Failure::plain("writer_stop_unconsumed")));
     }
     result.and(writer_result)
 }
@@ -353,6 +428,23 @@ fn startup_reply<T>(
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// The writer's stop budget of `finish_threaded` on this thread, in
+    /// place of 5 s.
+    pub(super) static WRITER_STOP_BUDGET: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// What a test does in `finish_threaded` of its thread once the
+    /// writer's stop loop ended, right before the coordinator asks whether
+    /// the writer finished.
+    pub(super) static AT_WRITER_DEADLINE: std::cell::RefCell<Option<WriterDeadlineSeam>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// What a test does at the writer's stop deadline (`AT_WRITER_DEADLINE`).
+#[cfg(test)]
+pub(super) type WriterDeadlineSeam = Box<dyn FnOnce(&Writer)>;
+
 /// What a test does to the shards of a run (`BEFORE_SHARD_STOP`).
 #[cfg(test)]
 pub(super) type ShardStopSeam = Box<dyn FnOnce(&mut crate::delivery_shard::ShardPool)>;
@@ -992,8 +1084,17 @@ pub(super) fn run_inner(
                 runtime.clock.clone(),
                 runtime.wake.clone(),
                 cancel.clone(),
-            )?;
-            runtime.shards = Some(pool);
+            );
+            match pool {
+                Ok(pool) => runtime.shards = Some(pool),
+                Err(spawn) => {
+                    // The shards already running are stopped with the
+                    // pool at the end of the run: joined, or reported
+                    // left running.
+                    runtime.shards = spawn.started.map(|pool| *pool);
+                    return Err(spawn.failure);
+                }
+            }
         }
         runtime.emit_session_clock_anchor()?;
         let now = runtime.message_now()?;
