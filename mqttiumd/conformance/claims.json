@@ -817,6 +817,40 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-13.mutant"
       },
       "mutant_does": "Under a running message clock, the commit of an inbound release ends the exchange without its PUBCOMP"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
+        "test": "a_full_publish_window_does_not_delay_a_suback",
+        "package": "mqttiumd",
+        "target": "send_quota_wire",
+        "path": "a_full_publish_window_does_not_delay_a_suback"
+      },
+      "assertion": "suback-at-zero-quota",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-10-controls.mutant"
+      },
+      "mutant_does": "A SUBSCRIBE or UNSUBSCRIBE, and so its answer, waits while the connection's send quota is zero"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.9.0-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
+        "test": "a_full_publish_window_still_answers_an_inbound_publish",
+        "package": "mqttiumd",
+        "target": "send_quota_wire",
+        "path": "a_full_publish_window_still_answers_an_inbound_publish"
+      },
+      "assertion": "puback-at-zero-quota",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.9.0-3.mutant"
+      },
+      "mutant_does": "An inbound QoS 1 or QoS 2 PUBLISH is not processed while the connection's send quota is zero"
     }
   ]
 }

@@ -390,6 +390,105 @@ fn a_full_publish_window_still_answers_every_other_control_packet() {
     );
 }
 
+/// A subscriber with Receive Maximum 1 holding the first send of a QoS 2
+/// PUBLISH on `win/a` unacknowledged: its quota is zero, nothing waits.
+fn zero_quota(broker: &Broker, name: &str) -> (Client, Client, u16) {
+    let (mut subscriber, _) = Client::connect(broker.addr, V5, name, false);
+    subscriber.subscribe(1, "win/+", 2);
+    let (mut publisher, _) = Client::connect(broker.addr, V5, &format!("{name}-pub"), true);
+    publisher.publish(10, "win/a", b"first", 2);
+    let (first, body) = subscriber.read();
+    let read = subscriber.decode_publish(first, &body);
+    assert!(
+        first & 0xf0 == 0x30 && (first >> 1) & 3 == 2 && read.topic == "win/a",
+        "conformance-guard: window-full (the QoS 2 PUBLISH on win/a, got {first:#04x} {read:?})"
+    );
+    (
+        subscriber,
+        publisher,
+        read.packet_id.expect("conformance-guard: window-full"),
+    )
+}
+
+/// Rounds, 50 ms apart, of a QoS 0 marker the publisher sends on `win/zero`
+/// (a QoS 0 PUBLISH needs no send quota), each read on the subscriber up to
+/// that marker: at most `rounds`, or until a packet read satisfies `wanted`.
+/// Returns whether one did, and the packets other than the markers.
+fn answered_before_markers(
+    subscriber: &mut Client,
+    publisher: &mut Client,
+    rounds: usize,
+    wanted: impl Fn(u8, &[u8]) -> bool,
+) -> (bool, Vec<(u8, Vec<u8>)>) {
+    let mut read = Vec::new();
+    for round in 0..rounds {
+        let marker = format!("z{round}");
+        publisher.publish(0, "win/zero", marker.as_bytes(), 0);
+        loop {
+            let (first, body) = subscriber.read();
+            if first == 0x30 && subscriber.decode_publish(first, &body).payload == marker.as_bytes()
+            {
+                break;
+            }
+            read.push((first, body));
+        }
+        if read.iter().any(|(first, body)| wanted(*first, body)) {
+            return (true, read);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (false, read)
+}
+
+#[test]
+fn a_full_publish_window_does_not_delay_a_suback() {
+    let broker = Broker::start("zero-quota-suback");
+    let (mut subscriber, mut publisher, packet_id) = zero_quota(&broker, "quota-suback");
+    let mut body = 7u16.to_be_bytes().to_vec();
+    body.push(0);
+    text("other", &mut body);
+    body.push(1);
+    subscriber.send(&packet(0x82, &body));
+    let (answered, read) =
+        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
+            first == 0x90 && body[..2] == [0, 7]
+        });
+    assert!(
+        answered,
+        "conformance-assert: suback-at-zero-quota (no SUBACK(7) within 40 QoS 0 markers; read {read:02x?})"
+    );
+    assert!(
+        read.iter().all(|(first, _)| first & 0xf0 != 0x30),
+        "no PUBLISH at zero quota: {read:02x?}"
+    );
+    subscriber.ack(0x50, packet_id);
+}
+
+#[test]
+fn a_full_publish_window_still_answers_an_inbound_publish() {
+    let broker = Broker::start("zero-quota-puback");
+    let (mut subscriber, mut publisher, packet_id) = zero_quota(&broker, "quota-puback");
+    let mut body = Vec::new();
+    text("unrelated", &mut body);
+    body.extend_from_slice(&9u16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(b"q1");
+    subscriber.send(&packet(0x32, &body));
+    let (answered, read) =
+        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
+            first == 0x40 && body[..2] == [0, 9]
+        });
+    assert!(
+        answered,
+        "conformance-assert: puback-at-zero-quota (no PUBACK(9) within 40 QoS 0 markers; read {read:02x?})"
+    );
+    assert!(
+        read.iter().all(|(first, _)| first & 0xf0 != 0x30),
+        "no PUBLISH at zero quota: {read:02x?}"
+    );
+    subscriber.ack(0x50, packet_id);
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
