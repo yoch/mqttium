@@ -1099,6 +1099,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "clean_start_is_processed_both_ways",
+            "assertion": "clean-start-processed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id"
           },
@@ -1111,7 +1116,9 @@
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           }
         ],
-        "note": "Both values of Clean Start are exercised against a stored session."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_is_processed_both_ways`): a session (expiry 300 s) reconnected with Clean Start 0 gets Session Present 1, then with Clean Start 1 Session Present 0 (`clean-start-processed`). Runtime mutant `clean-start-inverted`. Previous note: Both values of Clean Start are exercised against a stored session."
       },
       {
         "id": "MQTT-3.1.4-5",
@@ -2856,6 +2863,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_suback_code_is_the_qos_granted",
+            "assertion": "suback-code-is-granted-qos"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -2864,7 +2876,9 @@
             "test": "product_pubsub_subscription_capacity_refusal_is_atomic_and_has_negative_suback"
           }
         ],
-        "note": "The reason is the granted QoS, which is the requested one, or a failure such as 0x97."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_suback_code_is_the_qos_granted`): the SUBACK code of a QoS 1 subscription equals the QoS at which a QoS 1 publication is then delivered (`suback-code-is-granted-qos`). Runtime mutant `suback-granted-understated`. Previous note: The reason is the granted QoS, which is the requested one, or a failure such as 0x97."
       },
       {
         "id": "MQTT-3.8.4-8",
@@ -3692,6 +3706,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_qos1_identifier_reused_after_its_puback_is_a_new_message",
+            "assertion": "qos1-reuse-is-new"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "qos1_reused_identifier_precedes_the_old_puback_write_receipt"
           },
@@ -3700,7 +3719,9 @@
             "test": "a_peer_reuses_qos1_identifier_before_the_old_internal_written_receipt"
           }
         ],
-        "note": "A PUBLISH reusing an acknowledged identifier, DUP set or not, is a new admission."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos1_identifier_reused_after_its_puback_is_a_new_message`): after the PUBACK of a QoS 1 PUBLISH of identifier 5, a second QoS 1 PUBLISH of identifier 5 is acknowledged and delivered as a new message (both payloads within 40 marker rounds) (`qos1-reuse-is-new`). Runtime mutant `reused-qos1-identifier-dropped`. Previous note: A PUBLISH reusing an acknowledged identifier, DUP set or not, is a new admission."
       },
       {
         "id": "MQTT-4.3.3-1",
@@ -3884,6 +3905,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only",
+            "assertion": "resent-qos2-pubrec-only"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "rule_inbound_qos2_await_pubrel_publish_replay"
           },
@@ -3892,7 +3918,9 @@
             "test": "closing_transport_reconciles_late_commit_without_acknowledging_after_disconnect"
           }
         ],
-        "note": "A repeated PUBLISH is answered with PUBREC again and creates no second admission, also across a reconnection."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only`): a QoS 2 PUBLISH of identifier 7 sent again with DUP 1 before the PUBREL gets PUBREC 7 again; PUBREL 7 gets PUBCOMP 7; the message is delivered once (ten marker rounds after its delivery) (`resent-qos2-pubrec-only`). Runtime mutant `duplicate-qos2-renumbered`. Previous note: A repeated PUBLISH is answered with PUBREC again and creates no second admission, also across a reconnection."
       },
       {
         "id": "MQTT-4.3.3-11",
@@ -3925,6 +3953,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_qos2_identifier_reused_after_its_pubcomp_is_a_new_message",
+            "assertion": "qos2-reuse-is-new"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_new_session_reuses_a_completed_packet_identifier_for_a_new_exchange"
           },
@@ -3933,7 +3966,9 @@
             "test": "a_real_delayed_pubcomp_write_receipt_cannot_release_a_new_packet_identifier_use"
           }
         ],
-        "note": "A PUBLISH reusing the identifier after PUBCOMP is a new exchange."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos2_identifier_reused_after_its_pubcomp_is_a_new_message`): after the PUBCOMP of a QoS 2 exchange of identifier 5, a second QoS 2 PUBLISH of identifier 5 gets PUBREC 5 and is delivered as a new message (`qos2-reuse-is-new`). Runtime mutant `reused-qos2-identifier-dropped`. Previous note: A PUBLISH reusing the identifier after PUBCOMP is a new exchange."
       },
       {
         "id": "MQTT-4.3.3-13",

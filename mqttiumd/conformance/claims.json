@@ -4523,6 +4523,91 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
       },
       "mutant_does": "Overlapping subscriptions give the lowest QoS"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.4-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_suback_code_is_the_qos_granted",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_suback_code_is_the_qos_granted"
+      },
+      "assertion": "suback-code-is-granted-qos",
+      "mutant": {
+        "runtime": "suback-granted-understated"
+      },
+      "mutant_does": "A SUBACK writes a granted QoS one lower than granted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.4-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "clean_start_is_processed_both_ways",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "clean_start_is_processed_both_ways"
+      },
+      "assertion": "clean-start-processed",
+      "mutant": {
+        "runtime": "clean-start-inverted"
+      },
+      "mutant_does": "Clean Start is read inverted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.2-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_qos1_identifier_reused_after_its_puback_is_a_new_message",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_qos1_identifier_reused_after_its_puback_is_a_new_message"
+      },
+      "assertion": "qos1-reuse-is-new",
+      "mutant": {
+        "runtime": "reused-qos1-identifier-dropped"
+      },
+      "mutant_does": "A QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_qos2_identifier_reused_after_its_pubcomp_is_a_new_message",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_qos2_identifier_reused_after_its_pubcomp_is_a_new_message"
+      },
+      "assertion": "qos2-reuse-is-new",
+      "mutant": {
+        "runtime": "reused-qos2-identifier-dropped"
+      },
+      "mutant_does": "A QoS 2 PUBLISH reusing the identifier of a completed exchange is dropped as a duplicate"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only"
+      },
+      "assertion": "resent-qos2-pubrec-only",
+      "mutant": {
+        "runtime": "duplicate-qos2-renumbered"
+      },
+      "mutant_does": "A QoS 2 PUBLISH with DUP 1 is read as a new exchange"
     }
   ]
 }
