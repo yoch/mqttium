@@ -31,6 +31,11 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// A broker with `extra` arguments after the usual ones.
+    fn start_with(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-retained-wire-{}-{}",
             std::process::id(),
@@ -46,6 +51,7 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -590,7 +596,10 @@ fn a_legacy_suback_follows_the_order_of_the_filters() {
 
 #[test]
 fn a_puback_carries_a_puback_reason() {
-    let broker = Broker::start();
+    // The volatile store: the facility fills the retained inventory with
+    // 4,096 admissions, minutes on the durable store; what a PUBACK carries
+    // does not depend on the store.
+    let broker = Broker::start_with(&["--storage-mode", "volatile"]);
     let mut client = connected(&broker, V5, b"no-subscriber");
     let mut body = Vec::new();
     bytes_field(b"nobody/listens", &mut body);
@@ -602,15 +611,70 @@ fn a_puback_carries_a_puback_reason() {
     let Read1::Packet(0x40, ack) = &read else {
         panic!("conformance-guard: puback ({read:02x?})");
     };
-    let reason = ack.get(2).copied().unwrap_or(0);
+    // A refusing PUBACK too: a new retained topic beyond the full retained
+    // inventory is refused (facility (d)).
+    let refusal = refused_by_full_retained_inventory(&mut client, 1);
+    let Read1::Packet(0x40, refused) = &refusal else {
+        panic!("conformance-guard: refusing-puback ({refusal:02x?})");
+    };
+    let puback_reason = |ack: &[u8]| {
+        matches!(
+            ack.get(2).copied().unwrap_or(0),
+            0x00 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
+        )
+    };
+    assert!(
+        refused.get(2).is_some_and(|&reason| reason >= 0x80),
+        "conformance-guard: refusing-puback-reason ({refusal:02x?})"
+    );
     assert!(
         ack[..2] == [0, 4]
-            && matches!(
-                reason,
-                0x00 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
-            ),
-        "conformance-assert: puback-reason-code ({read:02x?})"
+            && puback_reason(ack)
+            && refused[..2] == OVERFLOW_ID.to_be_bytes()
+            && puback_reason(refused),
+        "conformance-assert: puback-reason-code (no subscriber: {read:02x?}; refused: {refusal:02x?})"
     );
+}
+
+/// The identifier of the publication `refused_by_full_retained_inventory`
+/// has refused.
+const OVERFLOW_ID: u16 = 0xfff0;
+
+/// Facility (d), a failure acknowledgement a client can provoke: fills the
+/// broker's retained inventory (`MAX_RETAINED_TOPICS`, 4,096 topics) with
+/// QoS 1 retained publications of `client` (MQTT 5, each acknowledged),
+/// then sends one more retained publication of a new topic at `qos` (1 or
+/// 2, identifier `OVERFLOW_ID`): returns the broker's answer to it, a
+/// refusing PUBACK or PUBREC (Quota exceeded).
+fn refused_by_full_retained_inventory(client: &mut Client, qos: u8) -> Read1 {
+    const TOPICS: u16 = 4_096;
+    // Within the broker's Receive Maximum.
+    const BATCH: u16 = 8;
+    let retained = |id: u16, qos: u8, topic: &[u8]| {
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(b"r");
+        packet(0x31 | (qos << 1), &body)
+    };
+    for batch in (1..=TOPICS).step_by(usize::from(BATCH)) {
+        let mut bytes = Vec::new();
+        for id in batch..batch + BATCH {
+            bytes.extend_from_slice(&retained(id, 1, format!("inventory/{id}").as_bytes()));
+        }
+        client.send(&bytes);
+        for id in batch..batch + BATCH {
+            let read = client.read();
+            assert!(
+                matches!(&read, Read1::Packet(0x40, ack) if ack[..2] == id.to_be_bytes()
+                    && ack.get(2).is_none_or(|&reason| reason < 0x80)),
+                "conformance-guard: retained-inventory-filled ({id}: {read:02x?})"
+            );
+        }
+    }
+    client.send(&retained(OVERFLOW_ID, qos, b"inventory/overflow"));
+    client.read()
 }
 
 /// A QoS 1 and a QoS 2 exchange of a publisher, then the QoS 2 delivery
