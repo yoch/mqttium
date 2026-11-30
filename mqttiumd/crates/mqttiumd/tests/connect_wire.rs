@@ -127,6 +127,8 @@ enum Read1 {
     Packet(u8, Vec<u8>),
     /// EOF or a reset: the broker closed the connection.
     Closed,
+    /// Neither a packet nor a close within a bounded wait.
+    Silent,
 }
 
 struct Client {
@@ -191,6 +193,28 @@ impl Client {
         if self.read_exact(&mut first).is_err() {
             return Read1::Closed;
         }
+        self.read_rest(first[0])
+    }
+
+    /// One packet, a close, or silence when neither comes within `limit`.
+    fn read_within(&mut self, limit: Duration) -> Read1 {
+        self.stream.set_read_timeout(Some(limit)).unwrap();
+        let mut first = [0u8; 1];
+        let read = self.stream.read(&mut first);
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match read {
+            Ok(0) => Read1::Closed,
+            Ok(_) => self.read_rest(first[0]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Read1::Silent
+            }
+            Err(_) => Read1::Closed,
+        }
+    }
+
+    fn read_rest(&mut self, first: u8) -> Read1 {
         let (mut length, mut shift) = (0usize, 0);
         loop {
             let mut byte = [0u8; 1];
@@ -207,7 +231,7 @@ impl Client {
         if self.read_exact(&mut body).is_err() {
             return Read1::Closed;
         }
-        Read1::Packet(first[0], body)
+        Read1::Packet(first, body)
     }
 }
 
@@ -291,7 +315,7 @@ fn a_surrogate_in_a_received_string_is_refused() {
     let refused = match &first {
         Read1::Closed => true,
         Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
-        Read1::Packet(..) => false,
+        Read1::Packet(..) | Read1::Silent => false,
     };
     assert!(
         refused,
@@ -316,7 +340,7 @@ fn a_nul_in_a_received_string_is_refused() {
     let refused = match &first {
         Read1::Closed => true,
         Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
-        Read1::Packet(..) => false,
+        Read1::Packet(..) | Read1::Silent => false,
     };
     assert!(
         refused,
@@ -539,11 +563,13 @@ fn a_refusing_connack_is_followed_by_the_close() {
 }
 
 /// A malformed level-4 CONNECT: closed without any packet (MQTT 3.1.1
-/// MQTT-3.1.4-1 forbids a CONNACK for it).
+/// MQTT-3.1.4-1 forbids a CONNACK for it). The close must come within
+/// 1.5 s, before the CONNECT deadline would close the peer anyway:
+/// silence until then is `Silent`, not a close.
 fn legacy_malformed(broker: &Broker, connect: &[u8]) -> Read1 {
     let mut client = Client::open(broker);
     client.send(connect);
-    client.read()
+    client.read_within(CLOSE_LIMIT)
 }
 
 #[test]
@@ -720,8 +746,12 @@ fn still_open(client: &mut Client) -> Vec<Read1> {
 fn a_wrong_protocol_name_is_refused_then_closed() {
     let broker = Broker::start();
     let (first, closed) = refused_and_closed(&broker, &connect_named(b"MQIsdp", V5, b"wrong-name"));
+    // The broker MAY close at once, or reveal that it is an MQTT server
+    // with CONNACK 0x84 (Unsupported Protocol Version) before the close.
+    let refusal = first == Read1::Closed
+        || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x84);
     assert!(
-        !is_success(&first) && closed,
+        refusal && closed,
         "conformance-assert: protocol-name-refused (Protocol Name MQIsdp: {first:02x?}, closed {closed})"
     );
 }
@@ -781,10 +811,12 @@ fn a_second_connect_closes_the_connection_without_a_second_connack() {
             .any(|read| matches!(read, Read1::Packet(0x20, _))),
         "conformance-assert: no-second-connack ({reads:02x?})"
     );
-    // A DISCONNECT with an error reason may precede the close.
+    // The second CONNECT is a Protocol Error: a DISCONNECT 0x82 may precede
+    // the close, and no other reason (the PINGREQ sent with it cannot cause
+    // a close; an open connection answers it).
     let rest: Vec<_> = reads
         .iter()
-        .filter(|read| !matches!(read, Read1::Packet(0xe0, body) if body.first().is_some_and(|&r| r >= 0x80)))
+        .filter(|read| !matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)))
         .collect();
     assert!(
         rest == [&Read1::Closed],
@@ -1096,6 +1128,7 @@ fn silent_client_closed_after(keep_alive: u16) -> Duration {
         match client.read() {
             Read1::Closed => break sent.elapsed(),
             Read1::Packet(first, body) => rest.push((first, body)),
+            Read1::Silent => unreachable!("a read without a limit is never silent"),
         }
     };
     assert!(
