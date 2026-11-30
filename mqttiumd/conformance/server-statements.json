@@ -513,6 +513,11 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_published_will_is_removed",
+            "assertion": "will-removed-once-published"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
             "test": "the_will_is_removed_after_a_disconnect_0x00",
             "assertion": "will-removed-after-normal-disconnect"
           },
@@ -525,8 +530,9 @@
             "test": "disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_once"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "Partial with a claim (the DISCONNECT 0x00 half). Missing: the half once it has been published (a Will published, then a resumed session lost again), which needs a core mutant keeping a published Will. Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::the_will_is_removed_after_a_disconnect_0x00`): a connection with a Will (session expiry 0) sends DISCONNECT 0x00; the session ends with it, and 40 marker rounds on the Will Topic show only markers: a Will still held would be published at the end of the session. Not exercised: the half once it has been published (a Will published once, then a resumed session lost again), and the store row itself (`will-removed-after-normal-disconnect`). Runtime mutant `will-kept-after-normal-disconnect`. Previous note: The stored Will is gone after DISCONNECT 0x00 and after its publication."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire for both halves. DISCONNECT 0x00 (`crates/mqttiumd/tests/strings_will_wire.rs::the_will_is_removed_after_a_disconnect_0x00`): a connection with a Will (session expiry 0) sends DISCONNECT 0x00; the session ends with it, and 40 marker rounds on the Will Topic show only markers (`will-removed-after-normal-disconnect`, runtime mutant `will-kept-after-normal-disconnect`). Once published (`a_published_will_is_removed`, last wave of lot 13): a Will is published when its connection is lost, then 40 more marker rounds read no second copy (`will-removed-once-published`, store diff mutant `MQTT-3.1.2-10-published.mutant`: the published Will is not deleted, stays pending and is published again). Not exercised: the store row inspected directly, and a resumed session lost again after the publication. Previous note: The stored Will is gone after DISCONNECT 0x00 and after its publication."
       },
       {
         "id": "MQTT-3.1.2-11",
@@ -779,6 +785,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_too_large_delivery_is_discarded_as_if_completed",
+            "assertion": "too-large-not-sent"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_too_large_delivery_is_discarded_as_if_completed",
+            "assertion": "discarded-as-completed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "a_delivery_is_sent_at_its_exact_packet_size_and_discarded_one_byte_below"
           },
@@ -795,11 +811,9 @@
             "test": "a_delivery_over_the_maximum_packet_size_is_discarded_and_the_session_goes_on"
           }
         ],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit",
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:qos0_fits"
-        ],
-        "note": "A QoS 1 or 2 delivery whose PUBLISH would exceed the client's Maximum Packet Size is not sent and ends through the FinishDelivery guarded by its claim; the connection stays open and the next delivery is sent (record 0025 as amended). The core tests cover QoS 1 and 2, with and without Message Expiry, at the exact size and across the Remaining Length step; the runtime test covers QoS 1 on the wire and the resumed session. The test of `tests/packet_limit.rs` drives the product executable over TCP at QoS 1 and QoS 2: nothing is written for the discarded delivery, the event `delivery_discarded` carries `packet_too_large`, the store keeps no obligation and no claim, the next delivery fits the limit, and the session resumed under a larger limit reads a new message first; it is the active successor of the frozen reception F-packet-limit. The compatibility scenarios `publish/over-maximum-packet-size-qos1-v5` and `-qos2-v5` carry the same story as expectations on the transcript, and Mosquitto 2.1.4 answers alike. A QoS 0 copy is dropped (`qos0_fits`). Not covered: a kill of the real process between the claim and its discard (shown on the core with a recovered claim and on both stores with a reopen)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_too_large_delivery_is_discarded_as_if_completed`, last wave of lot 13): a subscriber of Maximum Packet Size 128 and Receive Maximum 1 is sent a 300-byte QoS 1 message, then a short one. The large PUBLISH is never read (`too-large-not-sent`; diff mutant `MQTT-3.1.2-25-sent.mutant` lifts both size tests, the core's in `owner/pubsub.rs:plan_delivery_emit` and the writer's in `runtime/sink.rs`, since either alone stops it), and the delivery behaves as completed: the short one is read within forty marker rounds, the Receive Maximum slot not held (`discarded-as-completed`; core diff mutant `MQTT-3.1.2-25.mutant`: the too large delivery stays owed). Previous note: A QoS 1 or 2 delivery whose PUBLISH would exceed the client's Maximum Packet Size is not sent and ends through the FinishDelivery guarded by its claim; the connection stays open and the next delivery is sent (record 0025 as amended). The core tests cover QoS 1 and 2, with and without Message Expiry; the cited runtime and executable tests cover QoS 1 and 2 on the wire."
       },
       {
         "id": "MQTT-3.1.2-26",
@@ -5210,6 +5224,11 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_published_legacy_will_is_removed",
+            "assertion": "legacy-will-removed-once-published"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
             "test": "the_legacy_will_is_removed_after_disconnect",
             "assertion": "legacy-will-removed-after-disconnect"
           },
@@ -5222,8 +5241,9 @@
             "test": "disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_once"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::the_legacy_will_is_removed_after_disconnect`, level 4): Partial with a claim. A level-4 connection with a Will (CleanSession 1) sends DISCONNECT; the session ends with it and 40 marker rounds show only markers. Missing: the half once it has been published (a Will published, then a resumed session lost again), which needs a core mutant keeping a published Will (`legacy-will-removed-after-disconnect`). Runtime mutant `legacy-will-kept-after-disconnect`. Previous note: The stored Will is gone after a DISCONNECT and after its publication. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire at level 4 for both halves. DISCONNECT (`crates/mqttiumd/tests/strings_will_wire.rs::the_legacy_will_is_removed_after_disconnect`): a level-4 connection with a Will (CleanSession 1) sends DISCONNECT; the session ends with it and 40 marker rounds show only markers (`legacy-will-removed-after-disconnect`, runtime mutant `legacy-will-kept-after-disconnect`). Once published (`a_published_legacy_will_is_removed`, last wave of lot 13): a level-4 Will is published when its connection is lost, then 40 more marker rounds read no second copy (`legacy-will-removed-once-published`, store diff mutant `MQTT-3.1.2-10-published.mutant`, shared with the MQTT 5.0 row: the deciding store code is the same). Previous note: The stored Will is gone after a DISCONNECT and after its publication."
       },
       {
         "id": "MQTT-3.1.2-11",
