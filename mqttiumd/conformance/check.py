@@ -80,7 +80,16 @@ GRADES = (CERTIFIED, KILLED_UNREVIEWED)
 # the statement's text found. Only "sound" lets a row be certified; the
 # others name what the witness misses and keep the row killed-unreviewed.
 REVIEW_VERDICTS = ("sound", "weaker", "different", "off-target")
-REVIEW_KEYS = {"verdict", "source", "excludes", "note"}
+REVIEW_KEYS = {"verdict", "source", "note"}
+# Review is a condition of the grade, not an audit after it: a claim backs a
+# certified row only when it also records `excludes`, one sentence naming the
+# violating behaviour its witness rules out ("a broker that ... would fail
+# this"), and `reviewed`, who compared the witness with the clause text and at
+# which revision. The author of a witness may write `excludes`, never
+# `reviewed`: a claim fixed by its author stays killed-unreviewed until an
+# independent reader records it.
+REVIEWED_KEYS = {"by", "at"}
+REVISION = re.compile(r"[0-9a-f]{7,40}\Z")
 CLAIMS = "mqttiumd/conformance/claims.json"
 WITNESSES = "mqttiumd/conformance/witnesses"
 # Frozen receptions (ADR 0044) are not maintained against the runtime:
@@ -365,7 +374,7 @@ def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
             continue
         key = (version, statement, claim_witness(claim), assertion)
         where = f"claim {':'.join(key)}"
-        check_review(claim.get("review"), where, errors)
+        check_review(claim, where, errors)
         if key in keyed:
             errors.append(f"{where}: claimed twice")
         keyed[key] = claim
@@ -408,9 +417,25 @@ def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
     return keyed
 
 
-def check_review(review, where: str, errors: list[str]) -> None:
-    """A claim's review: a verdict, who gave it, and for a sound verdict not
-    taken from an audit, the violating behaviour the witness excludes."""
+def check_review(claim: dict, where: str, errors: list[str]) -> None:
+    """A claim's review (a verdict and who gave it), its `excludes` and its
+    `reviewed` record, each well formed."""
+    excludes, reviewed, review = claim.get("excludes"), claim.get("reviewed"), claim.get("review")
+    if excludes is not None and not (isinstance(excludes, str) and excludes.strip()):
+        errors.append(f"{where}: excludes is one sentence naming the violating behaviour the witness rules out")
+    if reviewed is not None:
+        if (
+            not isinstance(reviewed, dict)
+            or set(reviewed) != REVIEWED_KEYS
+            or not isinstance(reviewed.get("by"), str)
+            or not reviewed["by"].strip()
+            or not isinstance(reviewed.get("at"), str)
+            or not REVISION.match(reviewed["at"])
+        ):
+            errors.append(f"{where}: reviewed is {{by: who compared the witness with the clause, "
+                          f"at: the commit they read}}")
+        if review is None:
+            errors.append(f"{where}: a reviewed claim records the reviewer's verdict in review")
     if review is None:
         return
     if not isinstance(review, dict) or not set(review) <= REVIEW_KEYS:
@@ -420,17 +445,22 @@ def check_review(review, where: str, errors: list[str]) -> None:
         errors.append(f"{where}: review verdict is one of {list(REVIEW_VERDICTS)}")
     if not isinstance(review.get("source"), str) or not review["source"]:
         errors.append(f"{where}: a review names its source")
-    elif (
-        review.get("verdict") == "sound"
-        and not review["source"].startswith("audit:")
-        and not (isinstance(review.get("excludes"), str) and review["excludes"])
-    ):
-        errors.append(f"{where}: a sound review not taken from an audit states the violating behaviour it excludes")
+    elif review.get("verdict") == "sound" and not excludes:
+        errors.append(f"{where}: a sound review states the violating behaviour it excludes")
 
 
 def is_sound(claim: dict) -> bool:
+    """Whether the claim may back a certified row: reviewed sound by an
+    independent reader who recorded what the witness excludes."""
     review = claim.get("review")
-    return isinstance(review, dict) and review.get("verdict") == "sound"
+    return (
+        isinstance(review, dict)
+        and review.get("verdict") == "sound"
+        and isinstance(claim.get("excludes"), str)
+        and bool(claim["excludes"].strip())
+        and isinstance(claim.get("reviewed"), dict)
+        and set(claim["reviewed"]) == REVIEWED_KEYS
+    )
 
 
 def certified_claims(version: str, entry: dict, keyed: dict, where: str, errors: list[str]) -> list[dict]:
@@ -465,8 +495,8 @@ def check_entry(root: Path, version: str, entry, errors: list[str], keyed=None, 
             if keyed and claims:
                 sound = all(is_sound(claim) for claim in claims)
                 if entry["certification"] == CERTIFIED and not sound:
-                    errors.append(f"{where}: a certified row has only claims a review found sound; "
-                                  f"the others make it {KILLED_UNREVIEWED}")
+                    errors.append(f"{where}: a certified row has only claims a review found sound, "
+                                  f"each with excludes and reviewed; the others make it {KILLED_UNREVIEWED}")
                 if entry["certification"] == KILLED_UNREVIEWED and sound:
                     errors.append(f"{where}: every claim of the row was reviewed sound: it is {CERTIFIED}")
             if certified is not None:
@@ -686,9 +716,11 @@ def render_summary(register: dict) -> str:
         "is inferred from. The others are not reviewed, which is not a third kind.",
         "A `direct` row is certified only when each of its citations is a claim of",
         "`claims.json` whose witness passes and whose own mutant fails at its",
-        "assertion (`conformance/run.py --verify-mutants`), and a reviewer compared",
-        "each claim with the statement's text and found it sound. A row whose",
-        "mutants are killed but one of whose claims has no sound review is",
+        "assertion (`conformance/run.py --verify-mutants`), and an independent",
+        "reader compared each claim with the statement's text, found it sound and",
+        "recorded it in the claim (`excludes`: the violating behaviour its witness",
+        "rules out; `reviewed`: by whom and at which commit). A row whose mutants",
+        "are killed but one of whose claims lacks such a review is",
         "`killed-unreviewed`; the others are pending certification.",
         "",
     ]

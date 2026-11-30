@@ -409,11 +409,65 @@ class Checker(unittest.TestCase):
         register_path.write_text(json.dumps(register))
         self.assertEqual(self.errors(), [])
         claim["review"] = {"verdict": "sound", "source": "fixed"}
+        claim.pop("excludes", None)
+        claim.pop("reviewed", None)
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("states the violating behaviour it excludes" in e for e in self.errors()))
-        claim["review"]["excludes"] = "a broker that does otherwise"
+        claim["excludes"] = "A broker that does otherwise would fail this."
+        claim["reviewed"] = {"by": "an independent reader", "at": "a8eafed7"}
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("it is certified" in e for e in self.errors()))
+
+    def test_certified_needs_excludes_and_reviewed(self):
+        """Review is a condition of the grade: a sound verdict without the
+        violating behaviour the witness excludes, or without who reviewed it
+        at which commit, does not certify a row."""
+        register_path, claims_path = self.root / check.REGISTER, self.root / check.CLAIMS
+        register = json.loads(register_path.read_text())
+        row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
+        cited = {item["assertion"] for item in row["evidence"] if "assertion" in item}
+        data = json.loads(claims_path.read_text())
+        claim = next(c for c in data["claims"]
+                     if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
+        self.assertTrue(check.is_sound(claim))
+        saved = dict(claim)
+
+        def refused_unless_killed_unreviewed(expected):
+            claims_path.write_text(json.dumps(data))
+            errors = self.errors()
+            self.assertTrue(any(expected in e for e in errors), errors)
+            row["certification"] = "killed-unreviewed"
+            register_path.write_text(json.dumps(register))
+            self.assertEqual([e for e in self.errors() if "SUMMARY" not in e and "summary" not in e], [])
+            row["certification"] = "certified"
+            register_path.write_text(json.dumps(register))
+            claim.clear()
+            claim.update(saved)
+
+        # No `reviewed`: the author's own verdict does not certify.
+        del claim["reviewed"]
+        refused_unless_killed_unreviewed("each with excludes and reviewed")
+        # No `excludes`: a sound verdict states what it excludes, whatever the grade.
+        del claim["excludes"]
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("states the violating behaviour it excludes" in e for e in self.errors()))
+        claim.clear()
+        claim.update(saved)
+        # A malformed `reviewed` is refused whatever the grade.
+        for bad in ({"by": "someone"}, {"by": "", "at": "a8eafed7"}, {"by": "someone", "at": "HEAD"}):
+            claim["reviewed"] = bad
+            claims_path.write_text(json.dumps(data))
+            self.assertTrue(any("reviewed is {by:" in e for e in self.errors()), bad)
+            claim.clear()
+            claim.update(saved)
+        # A `reviewed` without the reviewer's verdict.
+        del claim["review"]
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("records the reviewer's verdict" in e for e in self.errors()))
+        claim.clear()
+        claim.update(saved)
+        claims_path.write_text(json.dumps(data))
+        self.assertEqual(self.errors(), [])
 
     def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
         register_path = self.root / check.REGISTER
