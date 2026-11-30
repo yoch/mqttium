@@ -270,6 +270,30 @@ mutants! {
         "A '#' not last or not after '/' is accepted in an MQTT 3.1.1 Topic Filter (MQTT 3.1.1 MQTT-4.7.1-2).";
     LegacyFilterPlusMisplacedAccepted => "legacy-filter-plus-misplaced-accepted",
         "A '+' not filling its level is accepted in an MQTT 3.1.1 Topic Filter (MQTT 3.1.1 MQTT-4.7.1-3).";
+    SubackIdentifierShifted => "suback-identifier-shifted",
+        "An MQTT 5 SUBACK carries the Packet Identifier of its SUBSCRIBE plus one (MQTT-3.8.4-2).";
+    LegacySubackIdentifierShifted => "legacy-suback-identifier-shifted",
+        "An MQTT 3.1.1 SUBACK carries the Packet Identifier of its SUBSCRIBE plus one (MQTT 3.1.1 MQTT-3.8.4-2).";
+    UnsubackIdentifierShifted => "unsuback-identifier-shifted",
+        "An MQTT 5 UNSUBACK carries the Packet Identifier of its UNSUBSCRIBE plus one (MQTT-2.2.1-6).";
+    LegacyUnsubackIdentifierShifted => "legacy-unsuback-identifier-shifted",
+        "An MQTT 3.1.1 UNSUBACK carries the Packet Identifier of its UNSUBSCRIBE plus one (MQTT 3.1.1 MQTT-2.3.1-7).";
+    UnsubackCodesReversed => "unsuback-codes-reversed",
+        "An MQTT 5 UNSUBACK writes its Reason Codes in the reverse order of the filters (MQTT-3.11.3-1).";
+    PubrelReasonInvalid => "pubrel-reason-invalid",
+        "An MQTT 5 PUBREL is written with Reason Code 0x80, which is not a PUBREL code (MQTT-3.6.2-1).";
+    PubrelReasonString => "pubrel-reason-string",
+        "The MQTT 5 PUBREL carries a Reason String, and the peer's Maximum Packet Size no longer stops it (MQTT-3.6.2-2).";
+    PubrelUserProperty => "pubrel-user-property",
+        "The MQTT 5 PUBREL carries a User Property, and the peer's Maximum Packet Size no longer stops it (MQTT-3.6.2-3).";
+    PubcompReasonString => "pubcomp-reason-string",
+        "The MQTT 5 PUBCOMP carries a Reason String, and the peer's Maximum Packet Size no longer stops it (MQTT-3.7.2-2).";
+    PubcompUserProperty => "pubcomp-user-property",
+        "The MQTT 5 PUBCOMP carries a User Property, and the peer's Maximum Packet Size no longer stops it (MQTT-3.7.2-3).";
+    UnsubackReasonString => "unsuback-reason-string",
+        "The MQTT 5 UNSUBACK carries a Reason String, and the peer's Maximum Packet Size no longer stops it (MQTT-3.11.2-1).";
+    UnsubackUserProperty => "unsuback-user-property",
+        "The MQTT 5 UNSUBACK carries a User Property, and the peer's Maximum Packet Size no longer stops it (MQTT-3.11.2-2).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",
         "The ShareName of a $share/ filter may hold '+' or '#' (MQTT-4.8.2-1).";
     ShareNameEmptyAccepted => "share-name-empty-accepted",
@@ -303,11 +327,17 @@ impl Mutant {
             | SubackReasonString
             | PubackReasonString
             | PubrecReasonString
+            | PubrelReasonString
+            | PubcompReasonString
+            | UnsubackReasonString
             | DisconnectReasonString => Some(REASON),
             ConnackUserProperty
             | SubackUserProperty
             | PubackUserProperty
             | PubrecUserProperty
+            | PubrelUserProperty
+            | PubcompUserProperty
+            | UnsubackUserProperty
             | DisconnectUserProperty => Some(USER),
             _ => None,
         }
@@ -321,6 +351,12 @@ pub const PUBACK_DIAGNOSTICS: [Mutant; 2] =
     [Mutant::PubackReasonString, Mutant::PubackUserProperty];
 pub const PUBREC_DIAGNOSTICS: [Mutant; 2] =
     [Mutant::PubrecReasonString, Mutant::PubrecUserProperty];
+pub const PUBREL_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::PubrelReasonString, Mutant::PubrelUserProperty];
+pub const PUBCOMP_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::PubcompReasonString, Mutant::PubcompUserProperty];
+pub const UNSUBACK_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::UnsubackReasonString, Mutant::UnsubackUserProperty];
 pub const SUBACK_DIAGNOSTICS: [Mutant; 2] =
     [Mutant::SubackReasonString, Mutant::SubackUserProperty];
 pub const DISCONNECT_DIAGNOSTICS: [Mutant; 2] = [
@@ -433,6 +469,9 @@ pub fn after_size_check(
         OutboundFrame::Puback { .. } => (&PUBACK_DIAGNOSTICS, 5),
         OutboundFrame::Pubrec { .. } => (&PUBREC_DIAGNOSTICS, 5),
         OutboundFrame::Suback { .. } => (&SUBACK_DIAGNOSTICS, 4),
+        OutboundFrame::Pubrel { .. } => (&PUBREL_DIAGNOSTICS, 5),
+        OutboundFrame::Pubcomp { .. } => (&PUBCOMP_DIAGNOSTICS, 5),
+        OutboundFrame::Unsuback { .. } => (&UNSUBACK_DIAGNOSTICS, 4),
         _ => return bytes,
     };
     if !any_of(mutants) {
@@ -585,6 +624,22 @@ pub fn share_name(group: &[u8]) -> &[u8] {
         return b"g";
     }
     group
+}
+
+/// The Packet Identifier an outgoing SUBACK (`!unsubscribe`) or UNSUBACK
+/// writes under the selected mutant.
+pub fn ack_identifier(version: Version, unsubscribe: bool, id: u16) -> u16 {
+    let mutant = match (version, unsubscribe) {
+        (Version::V5, false) => Mutant::SubackIdentifierShifted,
+        (Version::V311, false) => Mutant::LegacySubackIdentifierShifted,
+        (Version::V5, true) => Mutant::UnsubackIdentifierShifted,
+        (Version::V311, true) => Mutant::LegacyUnsubackIdentifierShifted,
+    };
+    if active(mutant) {
+        id.wrapping_add(1).max(1)
+    } else {
+        id
+    }
 }
 
 /// Whether the selected mutant reads a CONNECT whose Protocol Name is not

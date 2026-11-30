@@ -1530,6 +1530,10 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
             }) {
                 return Err(protocol("InvalidFilterReason"));
             }
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::ack_identifier(Version::V5, !sub, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
             let mut bytes = vec![
                 if sub { 0x90 } else { 0xb0 },
@@ -1539,6 +1543,13 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
                 0,
             ];
             bytes.extend_from_slice(codes);
+            #[cfg(feature = "mutants")]
+            if !sub
+                && codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::UnsubackCodesReversed)
+            {
+                bytes[5..].reverse();
+            }
             #[cfg(feature = "mutants")]
             if !sub
                 && codes.contains(&0x11)
@@ -1661,6 +1672,10 @@ pub fn encode_frame_bytes(
                 let first = crate::mutant::pubrel_header(version);
                 #[cfg(not(feature = "mutants"))]
                 let first = 0x62;
+                #[cfg(feature = "mutants")]
+                if crate::mutant::active(crate::mutant::Mutant::PubrelReasonInvalid) {
+                    return Ok(FrameBytes::from_slice(&[first, 3, high, low, 0x80]));
+                }
                 Ok(FrameBytes::from_slice(&[first, 2, high, low]))
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
@@ -1751,6 +1766,10 @@ pub fn encode_frame_bytes(
                 .as_slice()
                 .filter(|codes| !codes.is_empty())
                 .ok_or_else(|| protocol("InvalidFilterResults"))?;
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::ack_identifier(version, false, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
             let mut bytes = FrameBytes::from_slice(&[0x90, (2 + codes.len()) as u8, high, low]);
             #[cfg(feature = "mutants")]
@@ -1770,6 +1789,10 @@ pub fn encode_frame_bytes(
                 !codes.is_empty() && codes.iter().all(|code| matches!(code, 0 | 0x11 | 0x8f))
             }) =>
         {
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::ack_identifier(version, true, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
             Ok(FrameBytes::from_slice(&[0xb0, 2, high, low]))
         }
