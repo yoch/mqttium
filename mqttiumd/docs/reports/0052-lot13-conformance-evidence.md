@@ -645,6 +645,16 @@ claims witnessed and killed in 1,222 s (builds 786 s, plays 399 s);
 pass; `cargo fmt --all --check`, clippy of the workspace and of `mqttiumd`
 with `--features mutants` and with `--features test-hooks`: clean.
 
+Wave 4, at `f4415ff8`: `run.py --all --verify-mutants` 303 of 303 claims
+witnessed and killed in 1,069 s (builds 632 s, plays 397 s); `check.py
+--check --receipts` accepts the register. A first full run had two
+mutants stop before their assertion (the normal-DISCONNECT store mutant
+makes the store unreadable, now counted as no proof of removal; the
+dropped-code SUBACK mutant, now judged before the delivery phase).
+`check.py --selftest`, `test_gate.py` (24), the changed test targets (with
+`test-hooks` for `retained_wire`), `cargo fmt --all --check` and clippy
+(plain, `mutants`, `test-hooks`): pass.
+
 ## Annex: proposed decision record "Conformance certification"
 
 Context. The server register cited tests that may not reach their clause
