@@ -325,7 +325,9 @@ impl<K: FlatKey, V> FlatMap<K, V> {
         }
     }
 
-    #[inline]
+    // One copy per key type, called by every lookup: inlined, the probe
+    // loop was copied into some forty call sites on a delivery's path.
+    #[inline(never)]
     fn find_slot(&self, key: K) -> Option<usize> {
         let cap = self.slots.len();
         if cap == 0 || self.len == 0 {
