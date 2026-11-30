@@ -18,6 +18,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends Response Information in a CONNACK to a client that did not request it would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -36,6 +41,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends a Topic Alias to a client that announced no Topic Alias Maximum would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -54,6 +64,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends a PUBLISH carrying Topic Alias 0 would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -72,6 +87,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends a Topic Alias greater than the client's Topic Alias Maximum would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -93,9 +113,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13 (the early check of the core's phase table removed; the mutant is graded on the second PUBLISH)",
-        "excludes": "A receiver that takes a PUBLISH reusing the identifier of a refused PUBREC for a copy of the refused message instead of admitting it as new, DUP set or not",
         "note": "Was off-target (audit:risk-sample-43 (4a935bef)): The mutant is killed at phase(7) == None, before the second PUBLISH is sent: the successful reuse has no assertion of its own"
-      }
+      },
+      "excludes": "A receiver that takes a PUBLISH reusing the identifier of a refused PUBREC for a copy of the refused message instead of admitting it as new, DUP set or not"
     },
     {
       "version": "3.1.1",
@@ -115,6 +135,15 @@
         "result": "failed",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses a 3.1.1 subscription with a SUBACK return code other than 0x80 (such as an MQTT 5 Reason Code) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
       }
     },
     {
@@ -149,7 +178,8 @@
       "mutant": {
         "runtime": "connack-reason-string"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "excludes": "A broker that adds a Reason String to a success or a refusing (0x8C) CONNACK sent to a client announcing Maximum Packet Size 24 so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -168,7 +198,8 @@
         "verdict": "weaker",
         "source": "audit:random-sample-40 (4a935bef)",
         "note": "Only the success CONNACK: a refusing CONNACK with diagnostics beyond the limit passes"
-      }
+      },
+      "excludes": "A broker that adds a User Property to a success or a refusing (0x8C) CONNACK sent to a client announcing Maximum Packet Size 24 so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -224,7 +255,13 @@
       "mutant": {
         "runtime": "pubrec-user-property"
       },
-      "mutant_does": "Every PUBREC carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every PUBREC carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only a success PUBREC (0x10 case) under the limit; no failure PUBREC; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that adds a User Property to a PUBREC sent to a client announcing Maximum Packet Size 24 so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -241,9 +278,9 @@
       "mutant_does": "Every SUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (b)",
-        "excludes": "A Reason String beyond the client's Maximum Packet Size on a success SUBACK, or on a failing one (0x97)"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (b)"
+      },
+      "excludes": "A Reason String beyond the client's Maximum Packet Size on a success SUBACK, or on a failing one (0x97)"
     },
     {
       "version": "5.0",
@@ -261,9 +298,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13; pattern (b)",
-        "excludes": "A User Property beyond the client's Maximum Packet Size on a success SUBACK, or on a failing one (0x97 for a filter beyond the profile's length)",
         "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only success SUBACKs: diagnostics attached to failure codes beyond the limit pass"
-      }
+      },
+      "excludes": "A User Property beyond the client's Maximum Packet Size on a success SUBACK, or on a failing one (0x97 for a filter beyond the profile's length)"
     },
     {
       "version": "5.0",
@@ -328,7 +365,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25-sent.mutant"
       },
-      "mutant_does": "A PUBLISH above the client's Maximum Packet Size is emitted: the core's size test and the writer's are both lifted"
+      "mutant_does": "A PUBLISH above the client's Maximum Packet Size is emitted: the core's size test and the writer's are both lifted",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that sends a client a PUBLISH larger than the Maximum Packet Size it announced would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -485,6 +531,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that, after its UNSUBACK, still delivers publications matching the removed filter would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -506,6 +557,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that sends no UNSUBACK to an UNSUBSCRIBE whose filters removed no subscription would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -526,9 +582,9 @@
       "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
       "review": {
         "verdict": "sound",
-        "source": "fixed: reattributed from MQTT-3.10.4-5 after audit:random-sample-40",
-        "excludes": "An UNSUBACK whose Packet Identifier is not that of its UNSUBSCRIBE (3.1.1 puts this requirement in MQTT-3.10.4-4)"
-      }
+        "source": "fixed: reattributed from MQTT-3.10.4-5 after audit:random-sample-40"
+      },
+      "excludes": "An UNSUBACK whose Packet Identifier is not that of its UNSUBSCRIBE (3.1.1 puts this requirement in MQTT-3.10.4-4)"
     },
     {
       "version": "5.0",
@@ -617,6 +673,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that holds back a PUBREL while its send quota is zero (the publish window full) would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -638,6 +699,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that stops sending PUBREL packets, as it stops PUBLISH packets, when its send quota reaches zero would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -659,6 +725,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sets DUP 1 on the first send of a QoS 1 PUBLISH would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -680,6 +751,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that, on a resumed session, drops a QoS 2 PUBLISH still waiting for its PUBREC instead of sending it again would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -701,6 +777,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that, on a resumed session, sends the PUBLISH again for an exchange that already reached its PUBREL phase would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -739,6 +820,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker whose PUBREL carries another Packet Identifier than the PUBLISH it releases would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -760,6 +846,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that gives a CleanSession 0 session without a connection no QoS 1 or QoS 2 message, so nothing is delivered on resumption, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -798,6 +889,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends an unacknowledged PUBLISH or PUBREL again on a resumed session under a new Packet Identifier would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -819,6 +915,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that reports Session Present 1 to a CleanSession 0 CONNECT for which it holds no session would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -840,6 +941,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that reports Session Present 0 when a CleanSession 0 CONNECT resumes a stored session would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -861,6 +967,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that reports Session Present 1 to a CleanSession 1 CONNECT, including one that replaced a stored session, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -882,6 +993,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that, on a CleanSession 1 CONNECT, resumes the stored session's subscriptions or unacknowledged messages would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -903,6 +1019,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that keeps the state of a CleanSession 1 session after its connection, so that a later CleanSession 0 session sees its subscriptions or unacknowledged messages, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -941,6 +1062,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that ends a CleanSession 0 session with its network connection, losing its subscriptions or unacknowledged messages, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -962,6 +1088,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that identifies sessions by a prefix of the ClientId, so that two distinct ClientIds share a session, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1035,7 +1166,16 @@
       "mutant": {
         "runtime": "unsupported-level-kept-open"
       },
-      "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open"
+      "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses a CONNECT with an unsupported protocol level but leaves the connection open would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -1079,6 +1219,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a CONNECT whose Will QoS exceeds the QoS it supports, or refuses it without closing the connection, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1170,6 +1315,15 @@
         "result": "failed-at-assertion",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 accepts a 1025-byte ClientId (CONNACK 0); the statement applies only if the server rejects the ClientId, and this witness's rejection is the profile's 1024-byte bound."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that rejects a 3.1.1 ClientId with a CONNACK return code other than 0x02 (identifier rejected), or does not close afterwards, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
       }
     },
     {
@@ -1227,7 +1381,16 @@
       "mutant": {
         "runtime": "legacy-client-id-limit-22"
       },
-      "mutant_does": "A 3.1.1 ClientId of more than 22 bytes is refused as too long"
+      "mutant_does": "A 3.1.1 ClientId of more than 22 bytes is refused as too long",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses a 3.1.1 ClientId of 1 to 23 allowed characters (for example one of 23 bytes) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -1278,7 +1441,16 @@
       "mutant": {
         "runtime": "legacy-will-fields-without-flag-accepted"
       },
-      "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted"
+      "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 CONNECT carrying a Will Topic and Will Message with Will Flag 0, instead of closing without CONNACK, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -1355,9 +1527,9 @@
       "mutant_does": "An MQTT 5 PUBLISH Topic Name holding # is accepted",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "A Topic Name holding # in any position (t/#, #, t/#/x, t/a#) accepted"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "A Topic Name holding # in any position (t/#, #, t/#/x, t/a#) accepted"
     },
     {
       "version": "5.0",
@@ -1378,9 +1550,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A Topic Name holding + or # in any position (t/+, +, t/+/x, t/a+, t/#) accepted",
         "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only t/+: a Topic Name with # accepted passes"
-      }
+      },
+      "excludes": "A Topic Name holding + or # in any position (t/+, +, t/+/x, t/a+, t/#) accepted"
     },
     {
       "version": "5.0",
@@ -1451,9 +1623,9 @@
       "mutant_does": "A PUBREL whose fixed-header flags are 0000 is accepted",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "Any PUBREL fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any PUBREL fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "3.1.1",
@@ -1473,9 +1645,9 @@
       "mutant_does": "A PUBREL whose fixed-header flags are 1010 is accepted",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "Any PUBREL fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any PUBREL fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "3.1.1",
@@ -1495,9 +1667,9 @@
       "mutant_does": "A SUBSCRIBE whose fixed-header flags are 0000 is accepted",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "5.0",
@@ -1537,7 +1709,16 @@
       "mutant": {
         "runtime": "legacy-pubrel-header-0x60"
       },
-      "mutant_does": "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010"
+      "mutant_does": "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that writes any 3.1.1 control packet with fixed-header flags other than the required ones (such as PUBREL with 0000) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -1558,6 +1739,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that forwards a PUBLISH whose Topic Name differs from the published one, so it no longer matches the subscription's filter, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1592,7 +1778,8 @@
       "mutant": {
         "runtime": "pfi-zero-written-one"
       },
-      "mutant_does": "An outgoing PUBLISH carrying Payload Format Indicator 0 writes it as 1"
+      "mutant_does": "An outgoing PUBLISH carrying Payload Format Indicator 0 writes it as 1",
+      "excludes": "A broker that drops or alters a Payload Format Indicator of 0 for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -1609,7 +1796,13 @@
       "mutant": {
         "runtime": "content-type-altered"
       },
-      "mutant_does": "An outgoing PUBLISH writes its Content Type with the last byte replaced"
+      "mutant_does": "An outgoing PUBLISH writes its Content Type with the last byte replaced",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "One live subscriber only; a retained store or offline queue that loses the Content Type passed; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that drops or alters the Content Type for a live subscriber, in the retained replay to a later subscriber, or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -1704,6 +1897,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that refuses a CONNECT with an unsupported Will QoS with a Reason Code other than 0x9B (QoS not supported) would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1776,6 +1974,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that writes a value outside the PUBREC Reason Codes table (such as 0x93 for a quota refusal) into a PUBREC would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1797,6 +2000,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that writes a value outside the PUBCOMP Reason Codes table (such as 0x80 for an unknown identifier) into a PUBCOMP would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1835,6 +2043,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that sends retained messages to a new subscription with Retain Handling 2 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -1856,9 +2069,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "An empty retained PUBLISH that leaves the retained message for a later subscriber, or that is not forwarded to an existing one",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): No existing subscriber observes the live empty publication"
-      }
+      },
+      "excludes": "An empty retained PUBLISH that leaves the retained message for a later subscriber, or that is not forwarded to an existing one"
     },
     {
       "version": "3.1.1",
@@ -1879,9 +2092,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "An empty retained PUBLISH that leaves the retained message for a later subscriber, or that is not forwarded to an existing one",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): No existing subscriber observes the live empty publication"
-      }
+      },
+      "excludes": "An empty retained PUBLISH that leaves the retained message for a later subscriber, or that is not forwarded to an existing one"
     },
     {
       "version": "3.1.1",
@@ -1898,7 +2111,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-5.mutant"
       },
-      "mutant_does": "The retained message is replayed at QoS 1 at most"
+      "mutant_does": "The retained message is replayed at QoS 1 at most",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "QoS 2 retained under a QoS 2 subscription only; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that replays a retained message at a QoS other than the one it was published with (QoS 2 under a QoS 2 subscription, QoS 1 under a QoS 2 subscription), for example at the granted QoS, would fail this."
     },
     {
       "version": "3.1.1",
@@ -2090,7 +2309,16 @@
       "mutant": {
         "runtime": "connect-reserved-flag-accepted"
       },
-      "mutant_does": "The reserved flag of a level-5 CONNECT is ignored"
+      "mutant_does": "The reserved flag of a level-5 CONNECT is ignored",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a CONNECT whose reserved flag is 1 instead of treating it as malformed and closing would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -2111,6 +2339,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that reads a User Name from a CONNECT whose User Name Flag is 0, accepting it, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2189,6 +2422,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that processes packets sent after a refused CONNECT (taking over a live ClientID or answering a PINGREQ) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2318,6 +2556,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 CONNECT with the Password Flag set and the User Name Flag clear, instead of closing without CONNACK, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2390,6 +2633,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 PUBLISH with QoS bits 11 instead of closing the connection would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2410,9 +2658,9 @@
       "mutant_does": "A SUBSCRIBE with flags 0011 is read",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "3.1.1",
@@ -2432,9 +2680,9 @@
       "mutant_does": "A SUBSCRIBE with flags 1010 is read",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "5.0",
@@ -2455,9 +2703,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13; pattern (a)",
-        "excludes": "Any UNSUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone (0011, 0110, 1010, 1110) or of the other bits alone (0000) lets through",
         "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only flags 0011: a check that forgets bit 1 passes"
-      }
+      },
+      "excludes": "Any UNSUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone (0011, 0110, 1010, 1110) or of the other bits alone (0000) lets through"
     },
     {
       "version": "3.1.1",
@@ -2478,9 +2726,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13; pattern (a)",
-        "excludes": "Any UNSUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone (0011, 0110, 1010, 1110) or of the other bits alone (0000) lets through",
         "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only flags 0000: a check of bit 1 alone passes"
-      }
+      },
+      "excludes": "Any UNSUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone (0011, 0110, 1010, 1110) or of the other bits alone (0000) lets through"
     },
     {
       "version": "5.0",
@@ -2506,9 +2754,9 @@
       },
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "An AUTH with any reserved flag bit set (each bit alone, and all four) not treated as malformed"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "An AUTH with any reserved flag bit set (each bit alone, and all four) not treated as malformed"
     },
     {
       "version": "5.0",
@@ -2580,6 +2828,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 UNSUBSCRIBE whose Topic Filter is ill-formed UTF-8 instead of closing the connection would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2607,6 +2860,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a SUBSCRIBE carrying no Topic Filter, instead of closing or sending DISCONNECT 0x82, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2651,6 +2909,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 SUBSCRIBE carrying no Topic Filter instead of closing the connection would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2689,6 +2952,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts No Local 1 on a shared subscription filter, instead of closing or sending DISCONNECT 0x82, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2756,6 +3024,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that grants a 3.1.1 Topic Filter in which # is not the last character or does not follow a separator (a/#/b, a#, a/b#) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2777,11 +3050,16 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that grants a 3.1.1 Topic Filter in which + does not fill a whole level (a/b+, +a/b, a/+b/c) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
       "version": "5.0",
-      "statement": "MQTT-4.8.2-1",
+      "statement": "MQTT-4.8.2-2",
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
@@ -2800,11 +3078,17 @@
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
         "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
-      }
+      },
+      "review": {
+        "verdict": "different",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Filed under MQTT-4.8.2-1 but tests the wildcard rule of MQTT-4.8.2-2; reattributed with its sibling; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that accepts a ShareName containing + or # ($share/g+/t, $share/#/t) would fail this."
     },
     {
       "version": "5.0",
-      "statement": "MQTT-4.8.2-2",
+      "statement": "MQTT-4.8.2-1",
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
@@ -2823,7 +3107,13 @@
         "result": "failed-at-assertion",
         "class": "reference-deviates",
         "note": "Mosquitto 2.1.4 grants `$share//t` (SUBACK 0x01): an empty ShareName, which the statement forbids."
-      }
+      },
+      "review": {
+        "verdict": "different",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Tested the empty ShareName (MQTT-4.8.2-1) under MQTT-4.8.2-2; reattributed with its sibling; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that accepts $share//t, a shared subscription whose ShareName is empty, would fail this."
     },
     {
       "version": "5.0",
@@ -2840,7 +3130,16 @@
       "mutant": {
         "runtime": "user-property-utf8-unchecked"
       },
-      "mutant_does": "Both strings of a User Property are read without the UTF-8 check"
+      "mutant_does": "Both strings of a User Property are read without the UTF-8 check",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a User Property whose name or value is ill-formed UTF-8 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -2946,6 +3245,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that writes a value outside the PUBREL Reason Codes table (such as 0x80) into a PUBREL would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -2967,6 +3271,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that adds a Reason String to a PUBREL that then exceeds the client's Maximum Packet Size would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3005,9 +3314,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13; pattern (b)",
-        "excludes": "A Reason String beyond the client's Maximum Packet Size on a success PUBCOMP, or on a failing one (0x92 for a PUBREL of an unknown identifier)",
         "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only a success PUBCOMP: a PUBCOMP 0x92 with a Reason String beyond the limit passes"
-      }
+      },
+      "excludes": "A Reason String beyond the client's Maximum Packet Size on a success PUBCOMP, or on a failing one (0x92 for a PUBREL of an unknown identifier)"
     },
     {
       "version": "5.0",
@@ -3027,9 +3336,9 @@
       "mutant_does": "The PUBCOMP carries a User Property beyond the peer limit",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (b)",
-        "excludes": "A User Property beyond the client's Maximum Packet Size on a success PUBCOMP, or on a failing one (0x92)"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (b)"
+      },
+      "excludes": "A User Property beyond the client's Maximum Packet Size on a success PUBCOMP, or on a failing one (0x92)"
     },
     {
       "version": "5.0",
@@ -3046,7 +3355,8 @@
       "mutant": {
         "runtime": "unsuback-reason-string"
       },
-      "mutant_does": "The UNSUBACK carries a Reason String beyond the peer limit"
+      "mutant_does": "The UNSUBACK carries a Reason String beyond the peer limit",
+      "excludes": "A broker that adds a Reason String to an UNSUBACK (0x00 or 0x11) sent to a client announcing a small Maximum Packet Size so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -3063,7 +3373,8 @@
       "mutant": {
         "runtime": "unsuback-user-property"
       },
-      "mutant_does": "The UNSUBACK carries a User Property beyond the peer limit"
+      "mutant_does": "The UNSUBACK carries a User Property beyond the peer limit",
+      "excludes": "A broker that adds a User Property to an UNSUBACK (0x00 or 0x11) sent to a client announcing a small Maximum Packet Size so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -3101,6 +3412,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that publishes a 3.1.1 Will with Will Retain 0 as a retained message, so a later subscriber receives it, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3186,7 +3502,16 @@
       "mutant": {
         "runtime": "auth-method-refusal-kept-open"
       },
-      "mutant_does": "A connection refused with CONNACK 0x8C stays open"
+      "mutant_does": "A connection refused with CONNACK 0x8C stays open",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses an unsupported Authentication Method but leaves the connection open would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3201,9 +3526,15 @@
       },
       "assertion": "legacy-takeover-closed",
       "mutant": {
-        "runtime": "legacy-takeover-disconnect"
+        "runtime": "legacy-takeover-kept-open"
       },
-      "mutant_does": "A taken-over 3.1.1 connection is sent DISCONNECT 0x8E before its close"
+      "mutant_does": "A taken-over MQTT 3.1.1 connection is left open",
+      "review": {
+        "verdict": "off-target",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "The mutant still closed the old connection and was killed by an extra DISCONNECT; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that leaves a taken-over 3.1.1 connection open (it still answers a PINGREQ), or writes any packet to it before the close, would fail this."
     },
     {
       "version": "5.0",
@@ -3224,6 +3555,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that refuses a ClientID not granted to the client certificate but leaves the connection open would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3245,6 +3581,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that silently drops an unauthorized 3.1.1 QoS 1 PUBLISH, neither acknowledging it nor closing the connection, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3272,9 +3613,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A broker that enforces a fixed interval or a factor other than one and a half whatever the client's Keep Alive: the witness checks Keep Alive 1 s and 2 s",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): A fixed Keep Alive of 1 s: a broker using a constant 1 s deadline passes"
-      }
+      },
+      "excludes": "A broker that enforces a fixed interval or a factor other than one and a half whatever the client's Keep Alive: the witness checks Keep Alive 1 s and 2 s"
     },
     {
       "version": "5.0",
@@ -3354,7 +3695,16 @@
       "mutant": {
         "runtime": "qos1-dup-set"
       },
-      "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1"
+      "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that forwards a QoS 1 PUBLISH received with DUP 1 to a subscriber with DUP 1 on its first send would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3409,6 +3759,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 CONNECT whose Will Topic is ill-formed UTF-8 instead of closing without CONNACK would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3430,6 +3785,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that keeps an earlier retained message after a QoS 0 retained PUBLISH to the same topic, and replays it to a new subscriber, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3470,7 +3830,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-9-both-layers.mutant"
       },
-      "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN"
+      "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that delivers a retained publication to an existing 3.1.1 subscriber with RETAIN 1 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3572,7 +3941,16 @@
       "mutant": {
         "runtime": "legacy-qos0-written-qos1"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH has QoS bits 01"
+      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH has QoS bits 01",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that delivers a QoS 0 publication to a QoS 0 3.1.1 subscriber with QoS bits other than 00 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3589,7 +3967,8 @@
       "mutant": {
         "runtime": "response-topic-altered"
       },
-      "mutant_does": "The forwarded Response Topic is altered"
+      "mutant_does": "The forwarded Response Topic is altered",
+      "excludes": "A broker that drops or alters the Response Topic for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3606,7 +3985,8 @@
       "mutant": {
         "runtime": "correlation-data-altered"
       },
-      "mutant_does": "The forwarded Correlation Data is altered"
+      "mutant_does": "The forwarded Correlation Data is altered",
+      "excludes": "A broker that drops or alters the Correlation Data for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3623,7 +4003,8 @@
       "mutant": {
         "runtime": "user-property-value-altered"
       },
-      "mutant_does": "Each forwarded User Property value is altered"
+      "mutant_does": "Each forwarded User Property value is altered",
+      "excludes": "A broker that drops or alters a User Property for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3640,7 +4021,8 @@
       "mutant": {
         "runtime": "user-properties-reversed"
       },
-      "mutant_does": "The forwarded User Properties are reversed"
+      "mutant_does": "The forwarded User Properties are reversed",
+      "excludes": "A broker that reorders the User Properties for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3697,7 +4079,16 @@
       "mutant": {
         "runtime": "suback-code-dropped"
       },
-      "mutant_does": "A SUBACK of several filters omits the last code"
+      "mutant_does": "A SUBACK of several filters omits the last code",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker whose SUBACK carries fewer or more Reason Codes than the SUBSCRIBE has filters would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3718,6 +4109,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker whose 3.1.1 SUBACK return codes are not in the order of the SUBSCRIBE's filters would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3807,9 +4203,9 @@
       },
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "A DISCONNECT with reserved flag bit 0, 1 or 3 set treated as a normal one (its Will discarded)"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "A DISCONNECT with reserved flag bit 0, 1 or 3 set treated as a normal one (its Will discarded)"
     },
     {
       "version": "3.1.1",
@@ -3829,9 +4225,9 @@
       "mutant_does": "A 3.1.1 DISCONNECT with flags 0010 is read as a normal DISCONNECT",
       "review": {
         "verdict": "sound",
-        "source": "pattern-checked in the regrade wave of lot 13 (a)",
-        "excludes": "A DISCONNECT with reserved flag bit 0, 1 or 3 set treated as a normal one (its Will discarded)"
-      }
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "A DISCONNECT with reserved flag bit 0, 1 or 3 set treated as a normal one (its Will discarded)"
     },
     {
       "version": "5.0",
@@ -3848,7 +4244,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.12.4-1.mutant"
       },
-      "mutant_does": "No PINGRESP is planned for a PINGREQ"
+      "mutant_does": "No PINGRESP is planned for a PINGREQ",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that does not answer a PINGREQ with a PINGRESP before processing the next packet would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3913,6 +4318,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker whose PUBCOMP carries another Packet Identifier than the PUBREL it answers would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3934,6 +4344,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker whose PUBREL carries another Packet Identifier than the PUBREC it answers would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -3951,7 +4366,16 @@
       "mutant": {
         "runtime": "pubrec-as-puback"
       },
-      "mutant_does": "A QoS 2 PUBLISH is answered with a PUBACK"
+      "mutant_does": "A QoS 2 PUBLISH is answered with a PUBACK",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that answers a QoS 2 PUBLISH with anything other than a PUBREC (such as a PUBACK) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3972,9 +4396,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A PUBREC with another identifier; and, asserted without a claim of their own: a copy received before PUBREL not answered by PUBREC or delivered twice onward, a PUBCOMP with another identifier, an identifier reused after PUBCOMP not taken as a new publication",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only the first PUBREC identifier is checked; duplicate before PUBREL, onward deduplication, PUBCOMP identity and reuse after PUBCOMP are not"
-      }
+      },
+      "excludes": "A PUBREC with another identifier; and, asserted without a claim of their own: a copy received before PUBREL not answered by PUBREC or delivered twice onward, a PUBCOMP with another identifier, an identifier reused after PUBCOMP not taken as a new publication"
     },
     {
       "version": "5.0",
@@ -3991,7 +4415,16 @@
       "mutant": {
         "runtime": "ack-identifier-high-byte-cleared"
       },
-      "mutant_does": "Every MQTT 5 PUBACK, PUBREC, PUBREL and PUBCOMP keeps only the low byte of its identifier"
+      "mutant_does": "Every MQTT 5 PUBACK, PUBREC, PUBREL and PUBCOMP keeps only the low byte of its identifier",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker whose PUBACK, PUBREC, PUBREL or PUBCOMP carries another Packet Identifier than the packet it answers (for example losing the high byte) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4008,7 +4441,16 @@
       "mutant": {
         "runtime": "suback-codes-reversed"
       },
-      "mutant_does": "An MQTT 5 SUBACK of several filters lists its codes in reverse order"
+      "mutant_does": "An MQTT 5 SUBACK of several filters lists its codes in reverse order",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker whose SUBACK Reason Codes are not in the order of the SUBSCRIBE's filters would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4165,9 +4607,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13 (complemented by the claim no-disconnect-before-connack)",
-        "excludes": "A DISCONNECT before the CONNACK of a valid CONNECT that has a refused packet pipelined behind it; with the second claim, a DISCONNECT in answer to a refused CONNECT",
         "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only a valid CONNECT with a malformed packet behind it: DISCONNECT in answer to a refused CONNECT passes"
-      }
+      },
+      "excludes": "A DISCONNECT before the CONNACK of a valid CONNECT that has a refused packet pipelined behind it; with the second claim, a DISCONNECT in answer to a refused CONNECT"
     },
     {
       "version": "5.0",
@@ -4187,9 +4629,9 @@
       "mutant_does": "A refusal written before any CONNACK, a refused CONNECT among them, is a DISCONNECT instead of a CONNACK",
       "review": {
         "verdict": "sound",
-        "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A DISCONNECT in answer to a refused CONNECT (reserved flag, Will QoS 2), before or after a refusing CONNACK"
-      }
+        "source": "fixed in the regrade wave of lot 13"
+      },
+      "excludes": "A DISCONNECT in answer to a refused CONNECT (reserved flag, Will QoS 2), before or after a refusing CONNACK"
     },
     {
       "version": "5.0",
@@ -4227,6 +4669,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that discards a session with a non-zero Session Expiry Interval when its connection closes, losing its subscription or the messages queued while offline, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4248,9 +4695,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "An expired copy delivered first, or delivered later (suppressed without being deleted): forty markers follow",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Reads only the first survivor: suppression without deletion passes"
-      }
+      },
+      "excludes": "An expired copy delivered first, or delivered later (suppressed without being deleted): forty markers follow"
     },
     {
       "version": "3.1.1",
@@ -4267,7 +4714,16 @@
       "mutant": {
         "runtime": "legacy-clean-session-0-read-as-1"
       },
-      "mutant_does": "CleanSession 0 is read as 1"
+      "mutant_does": "CleanSession 0 is read as 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that does not resume the stored session for a 3.1.1 CleanSession 0 CONNECT, reporting Session Present 0 or losing the message stored while offline, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4284,7 +4740,16 @@
       "mutant": {
         "runtime": "subscribe-reserved-option-bits-accepted"
       },
-      "mutant_does": "The reserved option bits 7-6 of an MQTT 5 SUBSCRIBE are cleared"
+      "mutant_does": "The reserved option bits 7-6 of an MQTT 5 SUBSCRIBE are cleared",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a SUBSCRIBE whose reserved Subscription Options bit 6 is set, instead of treating it as malformed, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -4301,7 +4766,16 @@
       "mutant": {
         "runtime": "legacy-identifier-before-topic"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH writes its identifier before its Topic Name"
+      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH writes its identifier before its Topic Name",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that writes anything other than the Topic Name first in the variable header of a 3.1.1 PUBLISH (such as the Packet Identifier) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -4339,6 +4813,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that publishes the Will after a DISCONNECT with Reason Code 0x00 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4399,6 +4878,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that refuses a Clean Start 0 CONNECT for which it holds no session, instead of creating a new one with Session Present 0, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4446,11 +4930,17 @@
         "target": "pending_wire",
         "path": "a_taken_over_connection_gets_disconnect_0x8e"
       },
-      "assertion": "takeover-disconnect-0x8e",
+      "assertion": "takeover-old-connection-closed",
       "mutant": {
-        "runtime": "takeover-closed-without-disconnect"
+        "runtime": "takeover-kept-open"
       },
-      "mutant_does": "A taken-over MQTT 5 connection is closed without DISCONNECT"
+      "mutant_does": "A taken-over MQTT 5 connection is sent DISCONNECT 0x8E and left open",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only the descriptive DISCONNECT 0x8E was read; a broker that sends it and leaves the old connection open passed; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that sends DISCONNECT 0x8E to the taken-over connection but leaves it open (it still answers a PINGREQ) would fail this."
     },
     {
       "version": "5.0",
@@ -4522,6 +5012,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that replays retained messages for Retain Handling 1 when the subscription already exists would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4554,9 +5049,15 @@
       },
       "assertion": "empty-retained-not-stored",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+      "mutant_does": "A zero-byte retained PUBLISH is stored as the retained message",
+      "review": {
+        "verdict": "off-target",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "The mutant left the old message (the removal clause), not storage of the zero-byte message; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that stores a zero-byte retained PUBLISH as the retained message (and replays an empty payload to a later subscriber) would fail this."
     },
     {
       "version": "3.1.1",
@@ -4571,9 +5072,10 @@
       },
       "assertion": "legacy-empty-retained-not-stored",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+      "mutant_does": "A zero-byte retained PUBLISH is stored as the retained message",
+      "excludes": "A broker that stores a zero-byte 3.1.1 retained PUBLISH as the retained message (and replays an empty payload to a later subscriber) would fail this."
     },
     {
       "version": "5.0",
@@ -4624,7 +5126,16 @@
       "mutant": {
         "runtime": "bom-stripped"
       },
-      "mutant_does": "A leading U+FEFF of an MQTT 5 Topic Name is stripped"
+      "mutant_does": "A leading U+FEFF of an MQTT 5 Topic Name is stripped",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that strips a leading U+FEFF from a Topic Name or Topic Filter, so the message matches b/t or is not delivered on the BOM topic, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4641,7 +5152,16 @@
       "mutant": {
         "runtime": "will-dropped-at-connect"
       },
-      "mutant_does": "The Will of a CONNECT with Will Flag 1 is not stored"
+      "mutant_does": "The Will of a CONNECT with Will Flag 1 is not stored",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that does not store the Will of a CONNECT with Will Flag 1, so nothing is published when the connection is lost, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4662,6 +5182,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that publishes a Will with Will Retain 1 as a non-retained message, so a later subscriber does not receive it, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4700,6 +5225,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a CONNECT with non-zero Will QoS bits and Will Flag 0 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4755,6 +5285,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a PUBLISH whose Response Topic is ill-formed UTF-8, instead of DISCONNECT 0x80 or more or a close, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4793,6 +5328,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a PUBLISH whose Content Type is ill-formed UTF-8, instead of DISCONNECT 0x80 or more or a close, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4867,7 +5407,16 @@
       "mutant": {
         "runtime": "concatenated-tail-dropped"
       },
-      "mutant_does": "Once, the bytes read after a whole packet in the same read are discarded"
+      "mutant_does": "Once, the bytes read after a whole packet in the same read are discarded",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that loses or reorders packets that arrive together in one TCP write would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4884,7 +5433,13 @@
       "mutant": {
         "runtime": "client-id-prefix"
       },
-      "mutant_does": "An MQTT 5 ClientID is cut to its first 7 bytes"
+      "mutant_does": "An MQTT 5 ClientID is cut to its first 7 bytes",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only \"a different ClientId has no session\"; the same ClientId resuming was untested; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that resumes the session of another ClientId (for example one sharing a prefix), or that does not resume the session of the same ClientId with Clean Start 0, would fail this."
     },
     {
       "version": "5.0",
@@ -4918,7 +5473,16 @@
       "mutant": {
         "runtime": "receive-maximum-ignored"
       },
-      "mutant_does": "The Receive Maximum of a CONNECT is not read"
+      "mutant_does": "The Receive Maximum of a CONNECT is not read",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that sends more unacknowledged QoS 1 PUBLISH packets than the client's Receive Maximum would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4939,6 +5503,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that frees a delivery's Receive Maximum slot at the PUBREC instead of the PUBCOMP, and so has more unfinished QoS 2 deliveries than the client's Receive Maximum, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -4960,9 +5529,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13 (the witness no longer requires the quota to equal the maximum)",
-        "excludes": "An initial send quota of zero or above the Receive Maximum (of three messages, one or two may be sent unacknowledged under a maximum of two)",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Requires exactly two sends; an initial quota of one is legal for a maximum of two"
-      }
+      },
+      "excludes": "An initial send quota of zero or above the Receive Maximum (of three messages, one or two may be sent unacknowledged under a maximum of two)"
     },
     {
       "version": "5.0",
@@ -5070,7 +5639,16 @@
       "mutant": {
         "runtime": "legacy-outgoing-identifier-zero"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0"
+      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that sends a 3.1.1 QoS 1 PUBLISH with Packet Identifier 0 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -5104,7 +5682,13 @@
       "mutant": {
         "runtime": "unsubscribe-filter-generalized"
       },
-      "mutant_does": "The last level of an UNSUBSCRIBE filter is read as +"
+      "mutant_does": "The last level of an UNSUBSCRIBE filter is read as +",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "One direction only: a wildcard UNSUBSCRIBE filter against a concrete held filter was untested; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that matches an UNSUBSCRIBE filter against held filters as a wildcard in either direction (uc/t removing uc/+, or uc/+ removing uc/a) would fail this."
     },
     {
       "version": "3.1.1",
@@ -5121,7 +5705,8 @@
       "mutant": {
         "runtime": "legacy-unsubscribe-filter-generalized"
       },
-      "mutant_does": "The last level of a 3.1.1 UNSUBSCRIBE filter is read as +"
+      "mutant_does": "The last level of a 3.1.1 UNSUBSCRIBE filter is read as +",
+      "excludes": "A broker that matches a 3.1.1 UNSUBSCRIBE filter against held filters as a wildcard in either direction (uc/t removing uc/+, or uc/+ removing uc/a) would fail this."
     },
     {
       "version": "5.0",
@@ -5176,9 +5761,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only a publication QoS above the grant: always delivering at the granted QoS passes"
-      }
+      },
+      "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation"
     },
     {
       "version": "3.1.1",
@@ -5199,9 +5784,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only a publication QoS above the grant: always delivering at the granted QoS passes"
-      }
+      },
+      "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation"
     },
     {
       "version": "5.0",
@@ -5224,7 +5809,8 @@
         "result": "failed-at-assertion",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 sends one copy per matching subscription, QoS 0 for q/t first then QoS 1 for q/+, which MQTT 5.0 3.3.4 allows (further copies MAY be sent); the witness reads the first copy only, so it encodes this broker's single delivery at the maximum QoS."
-      }
+      },
+      "excludes": "A broker that delivers at the QoS of the first-created, the last-created or the wildcard one of two overlapping subscriptions (QoS 1 and QoS 0, in either order) instead of the maximum would fail this."
     },
     {
       "version": "3.1.1",
@@ -5247,7 +5833,13 @@
         "result": "failed-at-assertion",
         "class": "witness-encodes-broker-choice",
         "note": "As MQTT 5.0 MQTT-3.3.4-2: Mosquitto 2.1.4 sends a QoS 0 copy then a QoS 1 copy (allowed, 3.1.1 section 3.3.5); the witness's first-copy reading encodes this broker's single delivery."
-      }
+      },
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "One subscription order only; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that delivers at the QoS of the first-created, the last-created or the wildcard one of two overlapping subscriptions (QoS 1 and QoS 0, in either order) instead of the maximum would fail this."
     },
     {
       "version": "5.0",
@@ -5341,6 +5933,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that treats a QoS 2 PUBLISH resent (DUP 1) before its PUBREL as a new message, delivering it onward again, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
       }
     },
     {
@@ -5443,7 +6040,13 @@
       "mutant": {
         "runtime": "legacy-reused-qos1-identifier-dropped"
       },
-      "mutant_does": "A 3.1.1 QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate"
+      "mutant_does": "A 3.1.1 QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "The reused PUBLISH was sent with DUP 0 only; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that drops as a duplicate a QoS 1 PUBLISH, with DUP 0 or DUP 1, whose Packet Identifier it has already acknowledged would fail this."
     },
     {
       "version": "3.1.1",
@@ -5494,7 +6097,13 @@
       "mutant": {
         "runtime": "legacy-topic-name-plus-accepted"
       },
-      "mutant_does": "A 3.1.1 PUBLISH Topic Name with + is accepted"
+      "mutant_does": "A 3.1.1 PUBLISH Topic Name with + is accepted",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only + was tested in the Topic Name; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that accepts a 3.1.1 PUBLISH whose Topic Name contains + or # instead of closing the connection would fail this."
     },
     {
       "version": "3.1.1",
@@ -5515,6 +6124,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that does not add a matching QoS 1 publication to a disconnected CleanSession 0 session, so it is missing on resumption, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -5532,7 +6146,13 @@
       "mutant": {
         "runtime": "legacy-will-kept-after-disconnect"
       },
-      "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss"
+      "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "CleanSession 1 made removal from the session trivial; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that keeps the Will in a CleanSession 0 session after DISCONNECT, and publishes it when a later Will-less connection of that session is lost, would fail this."
     },
     {
       "version": "3.1.1",
@@ -5549,7 +6169,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
       },
-      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again"
+      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "CleanSession 1 made removal from the session trivial; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that keeps a published Will in a CleanSession 0 session and publishes it again on a later Will-less loss of that session, or republishes it at all, would fail this."
     },
     {
       "version": "3.1.1",
@@ -5655,6 +6281,11 @@
       "review": {
         "verdict": "sound",
         "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that refuses an MQTT 5 ClientID of 1 to 23 allowed characters (for example one of 23 bytes) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
       }
     },
     {
@@ -5693,9 +6324,9 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A Message Expiry Interval sent as received, or decremented by a fixed second, after 2.2 s of waiting: at most 598 of 600",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Accepts a fixed one-second decrement after 2.2 s"
-      }
+      },
+      "excludes": "A Message Expiry Interval sent as received, or decremented by a fixed second, after 2.2 s of waiting: at most 598 of 600"
     },
     {
       "version": "5.0",
