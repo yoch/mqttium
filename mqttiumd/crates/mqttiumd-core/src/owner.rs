@@ -2237,31 +2237,26 @@ impl Owner {
                 0,
             );
         }
+        let stopped = |stop| match stop {
+            Stop::Need(need) => StepResult::NeedCapacity {
+                need,
+                work_used: planned_work,
+            },
+            Stop::Exhausted(exhaustion) => StepResult::Exhausted {
+                exhaustion,
+                work_used: planned_work,
+            },
+            Stop::Fatal(fault) => StepResult::Fatal(fault),
+        };
         // The plan reads `&self`: the revision it leads to is the one the
-        // apply installs.
-        let (change, revision) = match match self.revision.checked_next() {
-            Ok(next) => self
-                .plan_change(input, draft, &mut oracle)
-                .map(|change| (change, next)),
-            Err(_) => Err(Stop::Exhausted(Exhaustion::IdentityCounter)),
-        } {
-            Ok(planned) => planned,
-            Err(stop) => {
-                return (
-                    match stop {
-                        Stop::Need(need) => StepResult::NeedCapacity {
-                            need,
-                            work_used: planned_work,
-                        },
-                        Stop::Exhausted(exhaustion) => StepResult::Exhausted {
-                            exhaustion,
-                            work_used: planned_work,
-                        },
-                        Stop::Fatal(fault) => StepResult::Fatal(fault),
-                    },
-                    0,
-                );
-            }
+        // apply installs. The change is kept where the plan returned it,
+        // and moved only into the apply.
+        let Ok(revision) = self.revision.checked_next() else {
+            return (stopped(Stop::Exhausted(Exhaustion::IdentityCounter)), 0);
+        };
+        let change = match self.plan_change(input, draft, &mut oracle) {
+            Ok(change) => change,
+            Err(stop) => return (stopped(stop), 0),
         };
         if let Some(closed_conn) = draft.closed
             && self.pubsub.deliveries.has_qos0_ready()
@@ -3811,28 +3806,32 @@ impl Owner {
         reply: &StoreReply,
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
-        let change = self.plan_result_change(effect, operation, reply, draft)?;
+        // The planned change is returned where it was planned: it is only
+        // read here.
+        let planned = self.plan_result_change(effect, operation, reply, draft);
         if self.held_answers == 0 {
-            return Ok(change);
+            return planned;
         }
-        let (index, seen) = match change {
-            Change::Committed { slot, .. }
-            | Change::AckReady { slot, .. }
-            | Change::End { slot, .. } => (
-                slot,
+        let (index, seen) = match &planned {
+            Ok(
+                Change::Committed { slot, .. }
+                | Change::AckReady { slot, .. }
+                | Change::End { slot, .. },
+            ) => (
+                *slot,
                 Some(Seen {
-                    slot,
+                    slot: *slot,
                     order: None,
                     serial: None,
                 }),
             ),
             // The exchange stays without an answer, at its place.
-            Change::Hold { slot, .. } => (slot, None),
-            _ => return Ok(change),
+            Ok(Change::Hold { slot, .. }) => (*slot, None),
+            _ => return planned,
         };
         let session = self.slots[index].session;
         self.plan_held_release(session, seen, draft)?;
-        Ok(change)
+        planned
     }
 
     fn plan_result_change(
