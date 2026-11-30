@@ -270,6 +270,7 @@ pub(crate) enum ShardTest {
     /// Offer a request (`Request::Stop`, which commits nothing) to the
     /// writer on this shard's request lane, and send whether the lane took
     /// it.
+    #[cfg(feature = "test-hooks")]
     Probe(mpsc::SyncSender<bool>),
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
@@ -293,6 +294,7 @@ impl ShardTest {
             Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::HoldInlineBehindNeedCapacity => unreachable!("handled by worker"),
             Self::PendingInline(_) => unreachable!("handled by worker"),
+            #[cfg(feature = "test-hooks")]
             Self::Probe(_) => unreachable!("handled by worker"),
             Self::Nothing => {}
         }
@@ -1888,6 +1890,7 @@ impl DeliveryShardWorker {
                                         .collect(),
                                 );
                             }
+                            #[cfg(feature = "test-hooks")]
                             ShardTest::Probe(reply) => {
                                 let _ =
                                     reply.send(self.store.sender.try_send(Request::Stop).is_ok());

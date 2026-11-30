@@ -5351,7 +5351,7 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
         let (controls, event_path) = (&controls, &event_path);
         let releaser = scope.spawn(move || {
             let journal_has = |step: &str| {
-                std::fs::read_to_string(&event_path)
+                std::fs::read_to_string(event_path)
                     .unwrap_or_default()
                     .lines()
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
