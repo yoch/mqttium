@@ -352,6 +352,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "clean_start_0_resumes_the_stored_session",
+            "assertion": "clean-start-0-resumes"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation"
           },
@@ -364,7 +369,9 @@
             "test": "closing_transport_reconciles_late_commit_without_acknowledging_after_disconnect"
           }
         ],
-        "note": "A reconnection with Clean Start 0 gets Session Present 1, keeps its subscription and receives the messages queued while it was away."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_resumes_the_stored_session`): a session (expiry 300 s) subscribed to cr/old and left by DISCONNECT 0x00 is reconnected with Clean Start 0: a publication on cr/old is delivered before the marker of a new subscription (`clean-start-0-resumes`). Runtime mutant `clean-start-0-read-as-1`. Previous note: A reconnection with Clean Start 0 gets Session Present 1, keeps its subscription and receives the messages queued while it was away."
       },
       {
         "id": "MQTT-3.1.2-6",
@@ -1013,6 +1020,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_taken_over_connection_gets_disconnect_0x8e",
+            "assertion": "takeover-disconnect-0x8e"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections"
           },
@@ -1021,7 +1033,9 @@
             "test": "overlapping_same_client_will_connects_leave_the_replacement_connected"
           }
         ],
-        "note": "The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E (`takeover-disconnect-0x8e`). Runtime mutant `takeover-closed-without-disconnect`. Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
       },
       {
         "id": "MQTT-3.1.4-4",
@@ -1091,6 +1105,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "the_connack_comes_before_any_other_packet",
+            "assertion": "connack-first"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "fresh_connect_pipeline_cannot_send_disconnect_before_core_connack"
           },
@@ -1103,7 +1122,9 @@
             "test": "concatenated_fresh_connect_and_publish_wait_for_confirmed_session_creation"
           }
         ],
-        "note": "With CONNECT and a second packet in one write, nothing is sent before the CONNACK."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::the_connack_comes_before_any_other_packet`): a CONNECT and a PINGREQ in one write are answered CONNACK 0x00, then PINGRESP (`connack-first`). Runtime mutant `pingreq-before-connack`. Previous note: With CONNECT and a second packet in one write, nothing is sent before the CONNACK."
       },
       {
         "id": "MQTT-3.2.0-2",
@@ -1152,6 +1173,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "clean_start_1_discards_the_stored_session",
+            "assertion": "clean-start-session-present-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id"
           },
@@ -1160,7 +1186,9 @@
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           }
         ],
-        "note": "Clean Start over a stored session answers Session Present 0. The socket-level test exists in the `test-hooks` build only."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_1_discards_the_stored_session`): a Clean Start 1 reconnection over a stored session (expiry 300 s) gets Session Present 0 (`clean-start-session-present-0`). Diff mutant `MQTT-3.2.2-1.mutant` (shared). Previous note: Clean Start over a stored session answers Session Present 0. The socket-level test exists in the `test-hooks` build only."
       },
       {
         "id": "MQTT-3.2.2-3",
@@ -1168,6 +1196,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "clean_start_0_resumes_the_stored_session",
+            "assertion": "stored-session-present-1"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "known_connect_pipeline_cannot_send_disconnect_before_core_connack"
@@ -1181,7 +1214,9 @@
             "test": "zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation"
           }
         ],
-        "note": "Session Present is 1 for a stored session and 0 for an unknown ClientID, read from the socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_resumes_the_stored_session`): the CONNACK of that Clean Start 0 reconnection has Session Present 1 (`stored-session-present-1`). Diff mutant `MQTT-3.2.2-2.mutant` (shared). Previous note: Session Present is 1 for a stored session and 0 for an unknown ClientID, read from the socket."
       },
       {
         "id": "MQTT-3.2.2-4",
@@ -1548,11 +1583,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "an_empty_retained_publish_is_not_stored",
+            "assertion": "empty-retained-not-stored"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "retained_replacement_clear_and_replay_freeze"
           }
         ],
-        "note": "Store level: after the empty publication the retained table is empty."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. The diff keeps the old one; a store that kept the empty message would replay it the same way (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
         "id": "MQTT-3.3.1-8",
@@ -1577,6 +1619,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "retain_handling_0_sends_the_retained_message",
+            "assertion": "rh0-retained-sent"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "retained_survives_without_targets_and_producer"
           },
@@ -1597,7 +1644,9 @@
             "test": "a_retained_message_is_sent_again_after_unsubscribe_and_resubscribe"
           }
         ],
-        "note": "Wire tests cover Retain Handling 0 on new and repeated subscriptions. The coordinator and shard tests hold a QoS 0 output full and check delivery after the reader resumes."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_0_sends_the_retained_message`): a subscription with Retain Handling 0 to a topic holding a retained message gets it first, before a live publication (`rh0-retained-sent`). Runtime mutant `retain-handling-0-read-as-2`. Previous note: Wire tests cover Retain Handling 0 on new and repeated subscriptions. The coordinator and shard tests hold a QoS 0 output full and check delivery after the reader resumes."
       },
       {
         "id": "MQTT-3.3.1-10",
@@ -1605,6 +1654,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "retain_handling_1_replays_only_for_a_new_subscription",
+            "assertion": "rh1-existing-not-replayed"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "quota_full_replacement_and_no_local_client_identity"
@@ -1614,7 +1668,9 @@
             "test": "a_retained_message_is_sent_again_after_unsubscribe_and_resubscribe"
           }
         ],
-        "note": "The executable replays the stored message for Retain Handling 1 on a new subscription and suppresses replay on the existing filter."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_1_replays_only_for_a_new_subscription`): a first subscription with Retain Handling 1 gets the retained message (guard); the same filter again with Retain Handling 1 gets no replay: only the live publication sent after its SUBACK, before the fence (`rh1-existing-not-replayed`). Runtime mutant `retain-handling-1-read-as-0`. Previous note: The executable replays the stored message for Retain Handling 1 on a new subscription and suppresses replay on the existing filter."
       },
       {
         "id": "MQTT-3.3.1-11",
@@ -2551,6 +2607,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_subscribe_is_answered_with_a_suback",
+            "assertion": "suback-sent"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           },
@@ -2567,7 +2628,9 @@
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           }
         ],
-        "note": "A SUBSCRIBE is answered with a SUBACK, after its durable commit. A request with more than eight filters is served as unit requests and answered once; a filter longer than the profile stores is refused in the SUBACK (0x97) and its neighbours are granted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_subscribe_is_answered_with_a_suback`): a SUBSCRIBE of identifier 0x0102 is answered with a SUBACK of that identifier (`suback-sent`). Runtime mutant `suback-written-as-unsuback`. Previous note: A SUBSCRIBE is answered with a SUBACK, after its durable commit. A request with more than eight filters is served as unit requests and answered once; a filter longer than the profile stores is refused in the SUBACK (0x97) and its neighbours are granted."
       },
       {
         "id": "MQTT-3.8.4-2",
@@ -5552,6 +5615,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_new_subscription_gets_the_retained_message",
+            "assertion": "legacy-new-subscription-replay"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "retained_survives_without_targets_and_producer"
           },
@@ -5564,7 +5632,9 @@
             "test": "mqtt311_retained_qos0_replay_waits_for_the_subscriber_output"
           }
         ],
-        "note": "The coordinator grants a wildcard subscription at QoS 0, retains 16 pending sends under socket pressure and delivers all 18 matching retained messages in order when room returns. An independent subscriber receives its own copy of each."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_new_subscription_gets_the_retained_message`, level 4): a new subscription to a topic holding a retained message gets it first, before a live publication (`legacy-new-subscription-replay`). Runtime mutant `legacy-retained-replay-skipped`. Previous note: The coordinator grants a wildcard subscription at QoS 0, retains 16 pending sends under socket pressure and delivers all 18 matching retained messages in order when room returns. An independent subscriber receives its own copy of each."
       },
       {
         "id": "MQTT-3.3.1-7",
@@ -5654,11 +5724,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_empty_retained_publish_is_not_stored",
+            "assertion": "legacy-empty-retained-not-stored"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "retained_replacement_clear_and_replay_freeze"
           }
         ],
-        "note": "Store level: after the empty publication the retained table is empty."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
         "id": "MQTT-3.3.1-12",

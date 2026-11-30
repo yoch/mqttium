@@ -3758,6 +3758,193 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3.mutant"
       },
       "mutant_does": "An identical filter already held is not replayed again"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "clean_start_0_resumes_the_stored_session",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "clean_start_0_resumes_the_stored_session"
+      },
+      "assertion": "clean-start-0-resumes",
+      "mutant": {
+        "runtime": "clean-start-0-read-as-1"
+      },
+      "mutant_does": "Clean Start 0 is read as 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "clean_start_0_resumes_the_stored_session",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "clean_start_0_resumes_the_stored_session"
+      },
+      "assertion": "stored-session-present-1",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-2.mutant"
+      },
+      "mutant_does": "A resumed stored session reports Session Present 0"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "clean_start_1_discards_the_stored_session",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "clean_start_1_discards_the_stored_session"
+      },
+      "assertion": "clean-start-session-present-0",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-1.mutant"
+      },
+      "mutant_does": "A clean open that replaced a stored session reports Session Present 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_taken_over_connection_gets_disconnect_0x8e",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_taken_over_connection_gets_disconnect_0x8e"
+      },
+      "assertion": "takeover-disconnect-0x8e",
+      "mutant": {
+        "runtime": "takeover-closed-without-disconnect"
+      },
+      "mutant_does": "A taken-over MQTT 5 connection is closed without DISCONNECT"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "the_connack_comes_before_any_other_packet",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "the_connack_comes_before_any_other_packet"
+      },
+      "assertion": "connack-first",
+      "mutant": {
+        "runtime": "pingreq-before-connack"
+      },
+      "mutant_does": "A PINGREQ pipelined behind CONNECT is answered before the CONNACK"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.4-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_subscribe_is_answered_with_a_suback",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_subscribe_is_answered_with_a_suback"
+      },
+      "assertion": "suback-sent",
+      "mutant": {
+        "runtime": "suback-written-as-unsuback"
+      },
+      "mutant_does": "An MQTT 5 SUBSCRIBE is answered with packet type 11"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-9",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "retain_handling_0_sends_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "retain_handling_0_sends_the_retained_message"
+      },
+      "assertion": "rh0-retained-sent",
+      "mutant": {
+        "runtime": "retain-handling-0-read-as-2"
+      },
+      "mutant_does": "Retain Handling 0 is read as 2"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "retain_handling_1_replays_only_for_a_new_subscription",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "retain_handling_1_replays_only_for_a_new_subscription"
+      },
+      "assertion": "rh1-existing-not-replayed",
+      "mutant": {
+        "runtime": "retain-handling-1-read-as-0"
+      },
+      "mutant_does": "Retain Handling 1 is read as 0"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_new_subscription_gets_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_new_subscription_gets_the_retained_message"
+      },
+      "assertion": "legacy-new-subscription-replay",
+      "mutant": {
+        "runtime": "legacy-retained-replay-skipped"
+      },
+      "mutant_does": "A 3.1.1 subscription gets no retained replay"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "an_empty_retained_publish_is_not_stored",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "an_empty_retained_publish_is_not_stored"
+      },
+      "assertion": "empty-retained-not-stored",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+      },
+      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-11",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_empty_retained_publish_is_not_stored",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_empty_retained_publish_is_not_stored"
+      },
+      "assertion": "legacy-empty-retained-not-stored",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+      },
+      "mutant_does": "An empty retained PUBLISH leaves the retained message"
     }
   ]
 }
