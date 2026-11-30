@@ -4676,6 +4676,125 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.9.0-2.mutant"
       },
       "mutant_does": "A send quota at zero still sends one PUBLISH"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_redelivered_publish_has_dup_1",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_redelivered_publish_has_dup_1"
+      },
+      "assertion": "legacy-redelivery-dup-1",
+      "mutant": {
+        "runtime": "legacy-redelivery-dup-cleared"
+      },
+      "mutant_does": "A 3.1.1 QoS 1 PUBLISH sent again on a resumed session has DUP 0"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.3.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message"
+      },
+      "assertion": "legacy-qos1-reuse-is-new",
+      "mutant": {
+        "runtime": "legacy-reused-qos1-identifier-dropped"
+      },
+      "mutant_does": "A 3.1.1 QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.4-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_subscribe_is_answered_with_a_suback",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_subscribe_is_answered_with_a_suback"
+      },
+      "assertion": "legacy-suback-sent",
+      "mutant": {
+        "runtime": "legacy-suback-written-as-unsuback"
+      },
+      "mutant_does": "A 3.1.1 SUBSCRIBE is answered with packet type 11"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_unsubscribe_is_answered_with_an_unsuback",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_unsubscribe_is_answered_with_an_unsuback"
+      },
+      "assertion": "legacy-unsuback-sent",
+      "mutant": {
+        "runtime": "legacy-unsuback-written-as-suback"
+      },
+      "mutant_does": "A 3.1.1 UNSUBSCRIBE is answered with packet type 9"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_publish_topic_name_has_no_wildcard",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_publish_topic_name_has_no_wildcard"
+      },
+      "assertion": "legacy-topic-name-no-wildcard",
+      "mutant": {
+        "runtime": "legacy-topic-name-plus-accepted"
+      },
+      "mutant_does": "A 3.1.1 PUBLISH Topic Name with + is accepted"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.5.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_message_is_added_to_a_legacy_offline_session",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_message_is_added_to_a_legacy_offline_session"
+      },
+      "assertion": "legacy-offline-session-gets-message",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.5.0-1.mutant"
+      },
+      "mutant_does": "A session without a connection gets no copy"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "the_legacy_will_is_removed_after_disconnect",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "the_legacy_will_is_removed_after_disconnect"
+      },
+      "assertion": "legacy-will-removed-after-disconnect",
+      "mutant": {
+        "runtime": "legacy-will-kept-after-disconnect"
+      },
+      "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss"
     }
   ]
 }

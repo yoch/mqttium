@@ -507,9 +507,8 @@
             "test": "disconnect_four_before_real_open_reply_survives_source_cleanup_and_admits_once"
           }
         ],
-        "evidence_kind": "direct",
-        "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::the_will_is_removed_after_a_disconnect_0x00`): a connection with a Will (session expiry 0) sends DISCONNECT 0x00; the session ends with it, and 40 marker rounds on the Will Topic show only markers: a Will still held would be published at the end of the session. Not exercised: the half once it has been published (a Will published once, then a resumed session lost again), and the store row itself (`will-removed-after-normal-disconnect`). Runtime mutant `will-kept-after-normal-disconnect`. Previous note: The stored Will is gone after DISCONNECT 0x00 and after its publication."
+        "evidence_kind": "partial",
+        "note": "Partial with a claim (the DISCONNECT 0x00 half). Missing: the half once it has been published (a Will published, then a resumed session lost again), which needs a core mutant keeping a published Will. Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::the_will_is_removed_after_a_disconnect_0x00`): a connection with a Will (session expiry 0) sends DISCONNECT 0x00; the session ends with it, and 40 marker rounds on the Will Topic show only markers: a Will still held would be published at the end of the session. Not exercised: the half once it has been published (a Will published once, then a resumed session lost again), and the store row itself (`will-removed-after-normal-disconnect`). Runtime mutant `will-kept-after-normal-disconnect`. Previous note: The stored Will is gone after DISCONNECT 0x00 and after its publication."
       },
       {
         "id": "MQTT-3.1.2-11",
@@ -5134,6 +5133,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "the_legacy_will_is_removed_after_disconnect",
+            "assertion": "legacy-will-removed-after-disconnect"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention"
           },
@@ -5143,7 +5147,7 @@
           }
         ],
         "evidence_kind": "partial",
-        "note": "The stored Will is gone after a DISCONNECT and after its publication. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::the_legacy_will_is_removed_after_disconnect`, level 4): Partial with a claim. A level-4 connection with a Will (CleanSession 1) sends DISCONNECT; the session ends with it and 40 marker rounds show only markers. Missing: the half once it has been published (a Will published, then a resumed session lost again), which needs a core mutant keeping a published Will (`legacy-will-removed-after-disconnect`). Runtime mutant `legacy-will-kept-after-disconnect`. Previous note: The stored Will is gone after a DISCONNECT and after its publication. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.2-11",
@@ -5786,6 +5790,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_redelivered_publish_has_dup_1",
+            "assertion": "legacy-redelivery-dup-1"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -5794,8 +5803,9 @@
             "test": "resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "Core level: a delivery replayed after reconnection carries DUP 1. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_redelivered_publish_has_dup_1`, level 4): a QoS 1 delivery read with DUP 0 and not acknowledged is sent again after the connection is lost and the CleanSession 0 session resumed, with DUP 1 and the same identifier (`legacy-redelivery-dup-1`). Runtime mutant `legacy-redelivery-dup-cleared`. Previous note: Core level: a delivery replayed after reconnection carries DUP 1. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.3.1-2",
@@ -6045,12 +6055,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_publish_topic_name_has_no_wildcard",
+            "assertion": "legacy-topic-name-no-wildcard"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "A PUBLISH to `a/+` is refused; the check is shared and asserted on the MQTT 5 layout."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_publish_topic_name_has_no_wildcard`, level 4): a level-4 QoS 1 PUBLISH to a/+ closes the connection, no PUBACK (`legacy-topic-name-no-wildcard`). Runtime mutant `legacy-topic-name-plus-accepted`. Previous note: A PUBLISH to `a/+` is refused; the check is shared and asserted on the MQTT 5 layout."
       },
       {
         "id": "MQTT-3.3.2-3",
@@ -6223,6 +6239,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_subscribe_is_answered_with_a_suback",
+            "assertion": "legacy-suback-sent"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "a_share_prefixed_filter_is_an_ordinary_filter_in_3_1_1"
           },
@@ -6239,12 +6260,13 @@
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           }
         ],
-        "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:filter",
           "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
         ],
-        "note": "The independent audit of 8e4303d, 21 November 2026, found a SUBSCRIBE to `$share/x`, a valid 3.1.1 filter, closed without a SUBACK, and the reading of this register then found the same for a filter longer than 1,024 bytes. The three valid requests the profile cannot serve are now answered: a `$share/` filter is an ordinary filter the core refuses in the SUBACK (0x80), a request with more than eight filters is served as unit requests and answered once, and a filter longer than the profile stores is answered 0x80 while its neighbours are granted. Partial: the tests decode the request and encode the SUBACK; the answer on a socket is asserted by the compatibility bench (`subscribe/share-literal-filter-v4`, `subscribe/twelve-filters-v4`) and, for the long filter, on an MQTT 5 connection only."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_subscribe_is_answered_with_a_suback`, level 4): a SUBSCRIBE of identifier 0x0102 is answered with a SUBACK of that identifier. The requests the profile cannot serve stay answered as the previous note says (`legacy-suback-sent`). Runtime mutant `legacy-suback-written-as-unsuback`. Previous note: The independent audit of 8e4303d, 21 November 2026, found a SUBSCRIBE to `$share/x`, a valid 3.1.1 filter, closed without a SUBACK, and the reading of this register then found the same for a filter longer than 1,024 bytes. The three valid requests the profile cannot serve are now answered: a `$share/` filter is an ordinary filter the core refuses in the SUBACK (0x80), a request with more than eight filters is served as unit requests and answered once, and a filter longer than the profile stores is answered 0x80 while its neighbours are granted. Partial: the tests decode the request and encode the SUBACK; the answer on a socket is asserted by the compatibility bench (`subscribe/share-literal-filter-v4`, `subscribe/twelve-filters-v4`) and, for the long filter, on an MQTT 5 connection only."
       },
       {
         "id": "MQTT-3.8.4-2",
@@ -6529,6 +6551,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_unsubscribe_is_answered_with_an_unsuback",
+            "assertion": "legacy-unsuback-sent"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "an_unsubscribe_of_a_filter_that_cannot_be_subscribed_is_acknowledged_in_3_1_1"
           },
@@ -6541,13 +6568,14 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "evidence_kind": "partial",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe",
           "mqttiumd/crates/mqttiumd/src/codec.rs:encode_for",
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
-        "note": "The independent audit of 8e4303d and the reading of this register found three UNSUBSCRIBE requests closed without an UNSUBACK: a `$share/` filter, more than eight filters, a filter longer than 1,024 bytes. All three are now acknowledged: the first by the result 0x8F the 3.1.1 encoder accepts, the second served as unit requests, the third answered as a filter that holds no subscription. Partial: the socket test sends nine and ten filters, among them one that cannot be stored; no Rust test compares the identifier of an ordinary single-filter UNSUBACK with its request (the bench does)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_is_answered_with_an_unsuback`, level 4): an UNSUBSCRIBE of identifier 0x0304 is answered with the UNSUBACK [0x03, 0x04]; the identifier half is also MQTT-2.3.1-7 (`legacy-unsuback-sent`). Runtime mutant `legacy-unsuback-written-as-suback`. Previous note: The independent audit of 8e4303d and the reading of this register found three UNSUBSCRIBE requests closed without an UNSUBACK: a `$share/` filter, more than eight filters, a filter longer than 1,024 bytes. All three are now acknowledged: the first by the result 0x8F the 3.1.1 encoder accepts, the second served as unit requests, the third answered as a filter that holds no subscription. Partial: the socket test sends nine and ten filters, among them one that cannot be stored; no Rust test compares the identifier of an ordinary single-filter UNSUBACK with its request (the bench does)."
       },
       {
         "id": "MQTT-3.10.4-5",
@@ -6789,6 +6817,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message",
+            "assertion": "legacy-qos1-reuse-is-new"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "versioned_subscription_acknowledgements_and_disconnect"
           },
@@ -6801,8 +6834,9 @@
             "test": "qos1_reused_identifier_precedes_the_old_puback_write_receipt"
           }
         ],
-        "note": "Partial (lot 13 slice 4): the legacy encoder echoes a supplied PUBACK identifier and the core admits distinct same-identifier publications (cited). Not certified: the deciding code is the core's identifier admission, shared with MQTT 5; a mutant treating a reused QoS 1 identifier after PUBACK as a duplicate needs state the owner does not keep (a diff that adds it), not written this wave. Previous note: PUBACK carries the identifier of the PUBLISH after the durable admission, and a reused identifier is a new publication.",
-        "evidence_kind": "partial"
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message`, level 4): a 3.1.1 publisher: a QoS 1 PUBLISH of identifier 5 is answered PUBACK 5; a second QoS 1 PUBLISH of identifier 5 is answered PUBACK 5 and delivered as a new message (both payloads within 40 marker rounds) (`legacy-qos1-reuse-is-new`). Runtime mutant `legacy-reused-qos1-identifier-dropped`. Previous note: Partial (lot 13 slice 4): the legacy encoder echoes a supplied PUBACK identifier and the core admits distinct same-identifier publications (cited). Not certified: the deciding code is the core's identifier admission, shared with MQTT 5; a mutant treating a reused QoS 1 identifier after PUBACK as a duplicate needs state the owner does not keep (a diff that adds it), not written this wave. Previous note: PUBACK carries the identifier of the PUBLISH after the durable admission, and a reused identifier is a new publication."
       },
       {
         "id": "MQTT-4.3.3-1",
@@ -6894,12 +6928,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_message_is_added_to_a_legacy_offline_session",
+            "assertion": "legacy-offline-session-gets-message"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "A QoS 1 publication is stored for the matching offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_a_legacy_offline_session`, level 4): a CleanSession 0 session subscribed at QoS 1 and left by DISCONNECT; a QoS 1 publication taken meanwhile is delivered after the reconnection, within 40 marker rounds (`legacy-offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (shared with 5.0). Previous note: A QoS 1 publication is stored for the matching offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-4.5.0-2",
