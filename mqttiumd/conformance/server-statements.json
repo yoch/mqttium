@@ -3763,8 +3763,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
-            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+            "test": "a_puback_leaves_only_once_the_broker_owns_the_message",
             "assertion": "puback-identifier"
           },
           {
@@ -3778,7 +3778,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH of identifier 0x0A0B is answered by a PUBACK of 0x0A0B (`puback-identifier`). Runtime mutant `puback-identifier-shifted`. Previous note: The PUBACK carries the identifier of the PUBLISH and is emitted only after the durable admission."
+        "note": "Witness re-aimed at 2d4a84ee: `crates/mqttiumd/tests/admission_barrier_wire.rs::a_puback_leaves_only_once_the_broker_owns_the_message` (puback-identifier), mutant {'diff': 'mqttiumd/conformance/mutants/ack-before-ownership-qos1.mutant'}. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH of identifier 0x0A0B is answered by a PUBACK of 0x0A0B (`puback-identifier`). Runtime mutant `puback-identifier-shifted`. Previous note: The PUBACK carries the identifier of the PUBLISH and is emitted only after the durable admission."
       },
       {
         "id": "MQTT-4.3.2-5",
@@ -3954,8 +3954,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
-            "test": "acknowledgements_carry_the_identifier_they_answer",
+            "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+            "test": "a_pubrec_leaves_only_once_the_broker_owns_the_message",
             "assertion": "pubrec-identifier"
           },
           {
@@ -3969,7 +3969,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`pubrec-identifier`). Runtime mutant `pubrec-identifier-shifted`. Previous note: PUBREC with the identifier of the PUBLISH is emitted after the durable admission."
+        "note": "Witness re-aimed at 2d4a84ee: `crates/mqttiumd/tests/admission_barrier_wire.rs::a_pubrec_leaves_only_once_the_broker_owns_the_message` (pubrec-identifier), mutant {'diff': 'mqttiumd/conformance/mutants/ack-before-ownership-qos2.mutant'}. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`pubrec-identifier`). Runtime mutant `pubrec-identifier-shifted`. Previous note: PUBREC with the identifier of the PUBLISH is emitted after the durable admission."
       },
       {
         "id": "MQTT-4.3.3-9",
@@ -6969,8 +6969,8 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
-            "test": "a_legacy_pubrec_carries_the_identifier_of_its_publish",
+            "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
+            "test": "a_legacy_pubrec_leaves_only_once_the_broker_owns_the_message",
             "assertion": "legacy-pubrec-identifier"
           },
           {
@@ -6992,7 +6992,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_pubrec_carries_the_identifier_of_its_publish`, level 4): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`legacy-pubrec-identifier`). Runtime mutant `legacy-pubrec-identifier-shifted`. Previous note: Core level: PUBREC after the admission, PUBREC again without a second admission for a repeated PUBLISH, PUBCOMP after the release, and a new exchange for a reused identifier."
+        "note": "Witness re-aimed at 2d4a84ee: `crates/mqttiumd/tests/admission_barrier_wire.rs::a_legacy_pubrec_leaves_only_once_the_broker_owns_the_message` (legacy-pubrec-identifier), mutant {'diff': 'mqttiumd/conformance/mutants/ack-before-ownership-qos2.mutant'}. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_pubrec_carries_the_identifier_of_its_publish`, level 4): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`legacy-pubrec-identifier`). Runtime mutant `legacy-pubrec-identifier-shifted`. Previous note: Core level: PUBREC after the admission, PUBREC again without a second admission for a repeated PUBLISH, PUBCOMP after the release, and a new exchange for a reused identifier."
       },
       {
         "id": "MQTT-4.4.0-1",
