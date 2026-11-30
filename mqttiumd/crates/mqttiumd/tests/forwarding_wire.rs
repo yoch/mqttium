@@ -409,11 +409,14 @@ fn session_connected(broker: &Broker, client_id: &[u8], clean: bool) -> (Client,
     (client, connack)
 }
 
+/// (identifier, value bytes) of each property of a PUBLISH, in order.
+type Properties = Vec<(u8, Vec<u8>)>;
+
 /// The properties each subscriber receives for one retained publication
 /// carrying `properties`, on every path a delivery takes: a live
 /// subscriber, a later subscriber's retained replay, and a stored session's
 /// offline queue read on its resumption.
-fn forwarded_on_every_path(properties: &[u8]) -> Vec<(&'static str, Vec<(u8, Vec<u8>)>)> {
+fn forwarded_on_every_path(properties: &[u8]) -> Vec<(&'static str, Properties)> {
     let broker = Broker::start();
     let mut live = connected(&broker, V5, b"paths-live");
     subscribe(&mut live, V5, &[(b"p/t", 1)]);
