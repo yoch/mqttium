@@ -1446,6 +1446,23 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.12.4-1.mutant"
       },
       "mutant_does": "A PINGREQ is not answered"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_will_qos_beyond_the_profile_is_refused_then_closed",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_will_qos_beyond_the_profile_is_refused_then_closed"
+      },
+      "assertion": "will-qos-not-supported",
+      "mutant": {
+        "runtime": "will-qos-reason-unspecific"
+      },
+      "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B"
     }
   ]
 }

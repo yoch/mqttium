@@ -1166,6 +1166,11 @@
           {
             "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
             "test": "a_will_qos_beyond_the_profile_is_refused_then_closed",
+            "assertion": "will-qos-not-supported"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_will_qos_beyond_the_profile_is_refused_then_closed",
             "assertion": "will-qos-refused"
           },
           {
@@ -1179,7 +1184,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_will_qos_beyond_the_profile_is_refused_then_closed`): a CONNECT with the Will Flag and Will QoS 2 (the profile's Will supports QoS 1 only) gets a CONNACK with reason 0x9B (QoS not supported, the code the statement recommends) and the connection is then closed (a second CONNECT on the socket is answered by EOF) (`will-qos-refused`). Runtime mutant `will-qos2-accepted`: Will QoS 2 taken for 1, success CONNACK. Product change in slice 4 (test first): the reason was 0x83 (Implementation specific error); MQTT 3.1.1 keeps return code 3 (`a_legacy_will_qos_beyond_the_profile_gets_return_code_3_then_close`). Previous note: A Will QoS of 0 or 2 is beyond what the broker stores and the CONNECT is refused, with reason 0x83 rather than the recommended 0x9B; the closing path is asserted with another profile refusal."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_will_qos_beyond_the_profile_is_refused_then_closed`): a CONNECT with the Will Flag and Will QoS 2 (the profile's Will supports QoS 1 only) gets a CONNACK with reason 0x9B (QoS not supported, the code the statement recommends) and the connection is then closed (a second CONNECT on the socket is answered by EOF) (`will-qos-refused`), with reason 0x9B (`will-qos-not-supported`, runtime mutant `will-qos-reason-unspecific`: 0x83). Runtime mutant `will-qos2-accepted`: Will QoS 2 taken for 1, success CONNACK. Product change in slice 4 (test first): the reason was 0x83 (Implementation specific error); MQTT 3.1.1 keeps return code 3 (`a_legacy_will_qos_beyond_the_profile_gets_return_code_3_then_close`). Previous note: A Will QoS of 0 or 2 is beyond what the broker stores and the CONNECT is refused, with reason 0x83 rather than the recommended 0x9B; the closing path is asserted with another profile refusal."
       },
       {
         "id": "MQTT-3.2.2-13",
