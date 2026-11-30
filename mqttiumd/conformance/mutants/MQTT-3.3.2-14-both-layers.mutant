@@ -1,0 +1,32 @@
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/properties.rs b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
+index 231c6341..f535e46a 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/properties.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
+@@ -73,7 +73,8 @@ pub fn valid_mqtt_utf8(bytes: &[u8]) -> bool {
+ /// MQTT UTF-8 string containing no wildcard characters (`+`, `#`).
+ #[must_use]
+ pub fn valid_response_topic(bytes: &[u8]) -> bool {
+-    !bytes.is_empty() && valid_mqtt_utf8(bytes) && !bytes.iter().any(|b| matches!(*b, b'+' | b'#'))
++    // MUTANT MQTT-3.3.2-14 (with the codec): no wildcard check.
++    !bytes.is_empty() && valid_mqtt_utf8(bytes)
+ }
+ 
+ /// Immutable MQTT 5 PUBLISH application properties forwarded end-to-end.
+diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+index b479b14e..6a934e45 100644
+--- a/mqttiumd/crates/mqttiumd/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+@@ -458,11 +458,8 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
+         0x26 => Property::Pair(input.string()?, input.string()?),
+         _ => return Err(malformed("UnknownProperty")),
+     };
+-    if id == 0x08
+-        && let Property::Text(bytes) = value
+-    {
+-        topic(bytes)?;
+-    }
++    // MUTANT MQTT-3.3.2-14 (with the contract): a wildcard in the Response
++    // Topic is not checked.
+     Ok(value)
+ }
+ 

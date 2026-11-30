@@ -546,18 +546,24 @@ fn no_local_keeps_a_client_s_own_publication_from_it() {
     client.send(&publish(V5, 0, 0, b"nl/t", &[], b"own"));
     let mut publisher = connected(&broker, V5, b"no-local-marker");
     // The client's own PINGREQ follows its PUBLISH: once answered, the
-    // publication was taken before the marker is sent.
+    // publication was taken before the marker is sent. A forward of the
+    // client's own publication may come before the PINGRESP.
     client.send(&[0xc0, 0]);
-    assert_eq!(
-        client.read(),
-        Read1::Packet(0xd0, vec![]),
-        "conformance-guard: pingresp"
-    );
+    let mut own = false;
+    loop {
+        match client.read() {
+            Read1::Packet(0xd0, _) => break,
+            Read1::Packet(first, body) if first >> 4 == 3 && body[2..2 + 4] == *b"nl/t" => {
+                own = true;
+            }
+            other => panic!("conformance-guard: pingresp ({other:02x?})"),
+        }
+    }
     marker(&mut publisher, V5, b"nl/marker");
     let read = forwarded(&mut client, V5);
     assert!(
-        read.topic == b"nl/marker",
-        "conformance-assert: no-local-not-forwarded (first delivery on {:?})",
+        !own && read.topic == b"nl/marker",
+        "conformance-assert: no-local-not-forwarded (own forwarded before the PINGRESP {own}, then first delivery on {:?})",
         String::from_utf8_lossy(&read.topic)
     );
 }
