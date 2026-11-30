@@ -368,6 +368,37 @@ fn first_after_subscribe(broker: &Broker, level: u8, topic: &[u8], options: u8) 
     forwarded(&mut subscriber, level)
 }
 
+/// Every PUBLISH a new subscriber of `topic` reads when a live
+/// non-retained "live", then a non-retained "marker", are published right
+/// after its SUBACK, up to the marker: a retained replay sent before or
+/// after the live publication is among them.
+fn drained_after_subscribe(
+    broker: &Broker,
+    level: u8,
+    topic: &[u8],
+    options: u8,
+) -> Vec<Forwarded> {
+    let mut subscriber = connected(broker, level, b"late-subscriber");
+    subscribe(&mut subscriber, level, 1, topic, options, 1);
+    let mut publisher = connected(broker, level, b"live-publisher");
+    publish(&mut publisher, level, 40, topic, 1, false, b"live");
+    publish(&mut publisher, level, 41, topic, 1, false, b"marker");
+    let mut reads = Vec::new();
+    while reads.len() < 6 {
+        let read = forwarded(&mut subscriber, level);
+        let last = read.payload == b"marker";
+        reads.push(read);
+        if last {
+            break;
+        }
+    }
+    reads
+}
+
+fn payloads(reads: &[Forwarded]) -> Vec<Vec<u8>> {
+    reads.iter().map(|read| read.payload.clone()).collect()
+}
+
 #[test]
 fn retain_handling_2_sends_no_retained_message() {
     let broker = Broker::start();
@@ -381,46 +412,58 @@ fn retain_handling_2_sends_no_retained_message() {
         read.payload == b"kept" && read.first & 1 == 1,
         "conformance-guard: retained-stored ({read:02x?})"
     );
-    let read = first_after_subscribe(&broker, V5, b"r/h", 0x21);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: rh2-no-retained ({read:02x?})"
+    // Every delivery up to a marker published after the live one: the
+    // retained message may come neither before nor after it.
+    let reads = drained_after_subscribe(&broker, V5, b"r/h", 0x21);
+    assert!(
+        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: rh2-no-retained ({reads:02x?})"
     );
 }
 
-/// A subscriber of `r/c` already present, then "old" retained and an empty
-/// retained publication: what that subscriber reads (the two payloads, the
-/// empty one processed as a normal publication), and the first delivery of
-/// a later subscriber.
-fn cleared(level: u8) -> (Vec<Vec<u8>>, Forwarded) {
+/// A subscriber of `r/c` already present, then "old" retained (shown
+/// stored: a control subscriber gets it replayed with RETAIN 1) and an
+/// empty retained publication: what the first subscriber reads (the two
+/// payloads, the empty one processed as a normal publication), and every
+/// delivery of a later subscriber up to a marker.
+fn cleared(level: u8) -> (Vec<Vec<u8>>, Vec<Forwarded>) {
     let broker = Broker::start();
     let mut existing = connected(&broker, level, b"clear-existing");
     subscribe(&mut existing, level, 1, b"r/c", 0x01, 1);
     let mut publisher = connected(&broker, level, b"clear-publisher");
     publish(&mut publisher, level, 1, b"r/c", 1, true, b"old");
+    let mut control = connected(&broker, level, b"clear-control");
+    subscribe(&mut control, level, 1, b"r/c", 0x01, 1);
+    let stored = forwarded(&mut control, level);
+    assert!(
+        stored.payload == b"old" && stored.first & 1 == 1,
+        "conformance-guard: retained-stored ({stored:02x?})"
+    );
     publish(&mut publisher, level, 2, b"r/c", 1, true, b"");
     let live = vec![
         forwarded(&mut existing, level).payload,
         forwarded(&mut existing, level).payload,
     ];
-    (live, first_after_subscribe(&broker, level, b"r/c", 0x01))
+    (live, drained_after_subscribe(&broker, level, b"r/c", 0x01))
 }
 
 #[test]
 fn an_empty_retained_publish_removes_the_retained_message() {
-    let (live, read) = cleared(V5);
+    let (live, reads) = cleared(V5);
     assert!(
-        live == [b"old".to_vec(), Vec::new()] && read.payload == b"live",
-        "conformance-assert: cleared-no-retained (existing subscriber {live:02x?}; later one {read:02x?})"
+        live == [b"old".to_vec(), Vec::new()]
+            && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: cleared-no-retained (existing subscriber {live:02x?}; later one {reads:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_empty_retained_publish_removes_the_retained_message() {
-    let (live, read) = cleared(V311);
+    let (live, reads) = cleared(V311);
     assert!(
-        live == [b"old".to_vec(), Vec::new()] && read.payload == b"live",
-        "conformance-assert: legacy-cleared-no-retained (existing subscriber {live:02x?}; later one {read:02x?})"
+        live == [b"old".to_vec(), Vec::new()]
+            && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: legacy-cleared-no-retained (existing subscriber {live:02x?}; later one {reads:02x?})"
     );
 }
 
@@ -594,19 +637,19 @@ fn a_legacy_new_subscription_gets_the_retained_message() {
 
 #[test]
 fn an_empty_retained_publish_is_not_stored() {
-    let (_, read) = cleared(V5);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: empty-retained-not-stored ({read:02x?})"
+    let (_, reads) = cleared(V5);
+    assert!(
+        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: empty-retained-not-stored ({reads:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_empty_retained_publish_is_not_stored() {
-    let (_, read) = cleared(V311);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: legacy-empty-retained-not-stored ({read:02x?})"
+    let (_, reads) = cleared(V311);
+    assert!(
+        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: legacy-empty-retained-not-stored ({reads:02x?})"
     );
 }
 
@@ -645,6 +688,14 @@ fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
     let broker = Broker::start();
     let mut publisher = connected(&broker, V311, b"q0-publisher");
     publish(&mut publisher, V311, 1, b"r/z", 1, true, b"old");
+    // "old" is stored: a control subscriber gets it replayed with RETAIN 1.
+    let mut control = connected(&broker, V311, b"q0-control");
+    subscribe(&mut control, V311, 1, b"r/z", 1, 1);
+    let stored = forwarded(&mut control, V311);
+    assert!(
+        stored.payload == b"old" && stored.first & 1 == 1,
+        "conformance-guard: retained-stored ({stored:02x?})"
+    );
     // A QoS 0 retained "new", then, on the same connection, a SUBSCRIBE of
     // the topic: the replay it gets is read after the SUBACK.
     let mut body = Vec::new();
@@ -654,10 +705,22 @@ fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
     subscribe(&mut publisher, V311, 2, b"r/z", 1, 1);
     let mut live = connected(&broker, V311, b"q0-live");
     publish(&mut live, V311, 40, b"r/z", 1, false, b"live");
-    let read = forwarded(&mut publisher, V311);
+    publish(&mut live, V311, 41, b"r/z", 1, false, b"marker");
+    // Every delivery up to the marker: "old" may come neither before nor
+    // after the live one.
+    let mut reads = Vec::new();
+    while reads.len() < 6 {
+        let read = forwarded(&mut publisher, V311);
+        let last = read.payload == b"marker";
+        reads.push(read);
+        if last {
+            break;
+        }
+    }
     assert!(
-        read.payload != b"old",
-        "conformance-assert: legacy-qos0-retained-discards ({read:02x?})"
+        reads.last().is_some_and(|read| read.payload == b"marker")
+            && reads.iter().all(|read| read.payload != b"old"),
+        "conformance-assert: legacy-qos0-retained-discards ({reads:02x?})"
     );
 }
 
