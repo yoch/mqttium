@@ -1,0 +1,15 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..14c4e40e 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2986,8 +2986,9 @@ impl Owner {
+             })?;
+             return Ok(Emission::Frame(effect, connection));
+         }
++        // MUTANT MQTT-4.9.0-2: a send quota at zero still sends one PUBLISH.
+         if delivery.window != Some(generation)
+-            && self.pubsub.active(generation) >= usize::from(settings.receive_maximum)
++            && self.pubsub.active(generation) > usize::from(settings.receive_maximum)
+         {
+             return Ok(Emission::Held);
+         }

@@ -808,6 +808,15 @@ fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
 }
 
 #[test]
+fn a_send_quota_at_zero_sends_no_qos1_publish() {
+    let count = within_receive_maximum(1, b"rm-zero");
+    assert!(
+        count == 1,
+        "conformance-assert: quota-zero-stops ({count} of 2 sent with one unacknowledged, maximum 1)"
+    );
+}
+
+#[test]
 fn a_redelivered_publish_has_dup_1() {
     let broker = Broker::start();
     let (mut first, _) = session(&broker, 0x02, b"redelivery");
