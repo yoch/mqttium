@@ -167,6 +167,78 @@ the property the mutation must break.
 | `M1a-mut-late-unknown.cfg` | A late unknown replaces a commit (DEM-MU-05) | `TerminalKnowledgeStable` |
 | `M1a-live-path-no-rearm.cfg` | The deadline is not armed again | `LivePathResolves` |
 
+## M1aAccept
+
+M1a with a store adapter that answers a business `Persist` when it
+accepts it, before any later input of the owner: the direct writer of
+the single-owner runtime (`--storage-mode volatile`), which
+`Owner::set_persist_answered_on_accept` declares for the run (commit
+55bb8366). The core then draws no deadline for that `Persist`; an answer
+that leaves the outcome unknown arms the first deadline, which counts
+from that answer, and the resolution goes on as in M1a. Every `Persist`
+of M1a is an admission, a business command; session lifecycle and will
+commands, which keep their deadline, are not in the model.
+
+The module `EXTENDS M1a`: it keeps its state, its actions and its
+invariants, and adds the answers queued at acceptance (`tAnswer`) and two
+history variables, `hArms` (deadlines armed outside a resolution) and
+`hFired` (identities a deadline fired for).
+
+### What it changes
+
+| M1a | M1aAccept |
+| - | - |
+| `Submit`: the command waits in `tCmd`; the deadline is armed at acceptance | `SubmitAnswered`: the store applies the command at acceptance (commit, or fence for a taken slot or a refusal of its own) and queues its answer, the truth or unknown; no deadline |
+| `DeliverResult` of an unknown result keeps the deadline | `DeliverAnswer`: the answer queued at acceptance; an unknown answer arms the first deadline when none is armed. Results of resolutions still go through `DeliverResult` |
+| `Timeout`, `Crash`, `Quiescent` | `TimeoutA` (records the firing), `CrashA` (also erases `tAnswer`), `QuiescentA` |
+| `Represent`, `HoldCommand`, `ReleaseCommand`, `ApplyCommand`, `RejectCommand` | Not in `NextAccept`: the core never presents an unresolved identity again, and no command waits between its acceptance and its application |
+
+An answer queued at acceptance is never lost: that is the adapter's
+claim (the answer is pushed onto the owner's input queue in the same
+dispatch, and a step that needs capacity for its `ArmDeadline` keeps the
+result at the head of its lane). Results of resolutions may still be lost
+(`LoseResult`, `MaxLoss`) and fences refused (`MaxFenceFail`).
+
+### Properties and configurations
+
+`Dests = {B, C}`, `NumOps = 2`, `MaxFenceFail = 1`, `Mutation = "none"`.
+
+| Configuration | Specification | Pubs and faults | `AcceptMutation` | Declared |
+| - | - | - | - | - |
+| `M1aAccept-safety.cfg` | `SpecAccept` | {a, b}, crash 1, loss 1 | none | pass: `TypeOKAccept`, `InheritedSafety` (every invariant of `M1a-safety.cfg`), `DeadlineOnlyOnUnknown`, `ResolutionNeedsDeadline`, `OneArmingPerOperation`, `AnswerFindsSubmitted` |
+| `M1aAccept-reach-unknown-resolved.cfg` | `SpecAccept` | {a}, crash 0, loss 1 | none | violation `NoUnknownDeadlineResolution`: unknown answer at acceptance, the deadline it armed fires, the resolution returns the commit, PUBREC observed on the first connection |
+| `M1aAccept-live.cfg` | `LiveSpecAccept` | {a}, crash 0, loss 2 | none | pass `UnknownResolves` |
+| `M1aAccept-live-unknown-arms-nothing.cfg` | `LiveSpecAccept` | {a}, crash 0, loss 2 | `UnknownArmsNothing` | liveness `UnknownResolves`: nothing ever asks for a resolution |
+| `M1aAccept-mut-arm-at-accept.cfg` | `SpecAccept` | {a, b}, crash 1, loss 1 | `ArmAtAcceptToo` | violation `DeadlineOnlyOnUnknown` |
+
+| Invariant or property | Statement |
+| - | - |
+| `DeadlineOnlyOnUnknown` | A deadline runs only for an outcome the core holds as unknown |
+| `ResolutionNeedsDeadline` | A deadline fired, or a resolution is pending, only for an identity a deadline was armed for |
+| `OneArmingPerOperation` | At most one deadline per identity is armed outside a resolution; the later ones are armed by the deadline that fires |
+| `AnswerFindsSubmitted` | The answer queued at acceptance reaches the core before anything else about its identity |
+| `UnknownResolves` | Every unknown outcome eventually becomes committed or rejected, and its exchange is answered (`Answered`, as in `LivePathResolves`) |
+
+`FairAccept` is `FairBroker` with `SubmitAnswered` for `Submit` and the
+delivery of the answers queued at acceptance; nothing is assumed of the
+client, the peer or the bench.
+
+`ArmAtAcceptToo` is the behaviour before 55bb8366. With it the inherited
+invariants, `ResolutionNeedsDeadline` and `OneArmingPerOperation` still
+hold (checked by hand: 164,391 distinct states, no error), since the
+unknown answer arms nothing when a deadline is armed: it is redundant,
+not unsafe. The model has no time, so it also lets that deadline fire
+while the answer is already queued (`AnswerFindsSubmitted` is violated
+after 61 distinct states); in the runtime the answer precedes any later
+input, so that deadline could never fire first and only cost a token and
+two index entries, which is what the commit removed.
+
+Not modelled: an unknown answer at acceptance for a command the store did
+not apply. The direct writer applies every business `Persist` it accepts;
+only a scripted test store answers without executing. With such an
+answer the command is gone while the identity is still undecided, which
+`DelayedCommandKept` forbids; the resolution would then fence it.
+
 ## M1b
 
 One producer with one inbound slot, two destinations, two admission
@@ -468,6 +540,10 @@ sidecar lists no test until one does.
 | `AnswerArrives` (M1Answers) | `command.indeterminate.result.committed` and `.rejected` when retained (`Answers::names`); absorbed otherwise; a late answer after the end is `command.committed.result.duplicate` or a fault (I4) | `DeliverHeldResult` (record 0015) | `owner/tests.rs`: `resolutions_progress_when_their_answers_arrive_out_of_order`, `resolutions_progress_under_a_finite_lag_with_losses_and_duplicates`. The fault of a contradicting late answer is `a_late_commit_after_a_refusal_of_one_admission_is_a_fault`: the model has no contradicting answer, so that test is not one of its replays |
 | `AnswerLost` (M1Answers) | — | Fault `drop_result` at `store.result.ready` | `owner/tests.rs`: `the_next_landmark_progresses_when_the_answer_of_one_is_lost` |
 | `Quiescent` | — | End of the run | Not an action of the product |
+| `SubmitAnswered` (M1aAccept) | `command.prepared.submit` with no `ArmDeadline`: `Owner::plan_frozen_submission` (`owner.rs`) draws no deadline when `Owner::set_persist_answered_on_accept` holds and the recipe is not a session lifecycle or will command; the sink accepts the `Persist`, `StoreHandle::apply_persist_direct` and `DirectWriter::apply_persist_inline` (`writer.rs`) apply it and the answer is pushed onto the owner's inputs in the same dispatch (`runtime/sink.rs`, the direct branch for `Persist`) | Driven | `crates/mqttiumd-core/src/owner/tests.rs`: `a_persist_answered_on_accept_arms_a_deadline_only_on_an_unknown_answer` (core side only) |
+| `DeliverAnswer` (M1aAccept) | `command.submitted.result.*`; the unknown answer arms the first deadline in its plan (`Owner::plan_result_change`, and the pubsub result planners, `armed` of `Change::Await`), set on the flight in `Owner::apply_change` | Driven | Same test: the unknown answer emits one `ArmDeadline`, a committed answer none |
+| `TimeoutA` (M1aAccept) | As `Timeout`: `Owner::plan_deadline` emits `ResolveAndFence` then `ArmDeadline` | `FireDeadline` | Same test: the deadline armed by the unknown answer emits `ResolveAndFence` then `ArmDeadline` |
+| `CrashA`, `QuiescentA` (M1aAccept) | As `Crash` and `Quiescent` | `CrashBroker`; end of the run | Not an action of the product |
 
 Not in the model: the `defer` rules on effect capacity, PUBREL and the
 `release` rules.

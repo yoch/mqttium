@@ -1,0 +1,14 @@
+{
+  "module": "M1aAccept.tla",
+  "status": "specification",
+  "summary": "M1a with a store adapter that answers a business Persist at its acceptance (the direct writer, commit 55bb8366): no deadline is armed at acceptance, an unknown answer arms the first one, and the resolution then goes on as in M1a. The invariants of M1a hold in this mode, a deadline runs only for an unknown outcome, and every unknown outcome is eventually resolved and answered.",
+  "issues": [647],
+  "tests": [],
+  "configs": [
+    {"config": "M1aAccept-safety.cfg", "expect": "pass", "invariants": ["TypeOKAccept", "InheritedSafety", "DeadlineOnlyOnUnknown", "ResolutionNeedsDeadline", "OneArmingPerOperation", "AnswerFindsSubmitted"]},
+    {"config": "M1aAccept-reach-unknown-resolved.cfg", "expect": "violation", "invariant": "NoUnknownDeadlineResolution"},
+    {"config": "M1aAccept-mut-arm-at-accept.cfg", "expect": "violation", "invariant": "DeadlineOnlyOnUnknown"},
+    {"config": "M1aAccept-live.cfg", "expect": "pass", "property": "UnknownResolves"},
+    {"config": "M1aAccept-live-unknown-arms-nothing.cfg", "expect": "liveness", "property": "UnknownResolves"}
+  ]
+}

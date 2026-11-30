@@ -262,3 +262,29 @@ Not run: a larger `MaxRank`, more losses than above; a temporal property
 without I3 (with emission stopping at `MaxRank` it would pass
 artificially, so the counterexample is the safety one); the saturation
 of `emitted` at `u64::MAX`.
+
+## M1aAccept, campaign of 30 November 2026
+
+| | |
+| - | - |
+| Model | `M1aAccept.tla` (`EXTENDS M1a`; sidecar `M1aAccept.json`, 5 configurations) |
+| Base | `dev/lot13` at `005e26e7`, which holds commit `55bb8366` |
+| Java | OpenJDK 25.0.5; TLC as pinned by `tools/formal/run_tlc.py` |
+| Command | `python3 tools/formal/run_tlc.py --models-dir mqttiumd/models/m1` |
+| Machine | Raspberry Pi 5, 4 cores |
+| Result | 57 of 57 configurations of the directory gave their declared outcome; exit 0; 13 min 13 s in all |
+
+| Configuration | Declared | Outcome | Distinct states |
+| - | - | - | - |
+| `M1aAccept-safety.cfg` | pass | pass | 52,415 |
+| `M1aAccept-reach-unknown-resolved.cfg` | violation `NoUnknownDeadlineResolution` | violation | 43 |
+| `M1aAccept-mut-arm-at-accept.cfg` | violation `DeadlineOnlyOnUnknown` | violation | 20 |
+| `M1aAccept-live.cfg` | pass `UnknownResolves` | pass | 112 |
+| `M1aAccept-live-unknown-arms-nothing.cfg` | liveness `UnknownResolves` | liveness | 18 |
+
+Outside the campaign, on a copy of `M1aAccept-mut-arm-at-accept.cfg`:
+with `InheritedSafety`, `ResolutionNeedsDeadline` and
+`OneArmingPerOperation` instead of `DeadlineOnlyOnUnknown`, no error
+(164,391 distinct states); with `AnswerFindsSubmitted`, a violation after
+61 distinct states (the deadline fires while the answer is queued, which
+the model's lack of time allows and the runtime's input order does not).
