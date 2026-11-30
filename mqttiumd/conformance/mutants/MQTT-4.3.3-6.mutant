@@ -10,6 +10,6 @@ index 011a7e91..d961fc08 100644
 +        // MUTANT MQTT-4.3.3-6: a PUBREL phase restored from the store (no
 +        // PUBREC seen by this process) sends its PUBLISH again.
 +        if claim.await_pubcomp && delivery.pubrec_rank.is_some() {
-             let effect = draft.emit(Effect::EmitFrame {
+             let effect = draft.emit(|| Effect::EmitFrame {
                  connection,
                  frame: OutboundFrame::Pubrel {

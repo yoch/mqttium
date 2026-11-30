@@ -17,5 +17,5 @@ index 011a7e91..3684b67e 100644
 +            return Ok(Emission::TooLarge);
 +        }
          if claim.await_pubcomp {
-             let effect = draft.emit(Effect::EmitFrame {
+             let effect = draft.emit(|| Effect::EmitFrame {
                  connection,
