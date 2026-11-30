@@ -2328,3 +2328,60 @@ fn log_refuses_a_damaged_header_secret_and_cuts_nothing() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Review 2, B1: a `.mlog` holds the secret of its footers, and a local user
+/// who reads it can forge a footer through a client payload. The log is
+/// created, and created again at each rotation, readable and writable by
+/// its owner only, whatever the umask. The umask is the process's: the
+/// test plays itself again in a child process under `umask 022`.
+#[cfg(unix)]
+#[test]
+fn log_and_its_rotations_are_owner_only_under_umask_022() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "MQTTIUMD_LOG_UMASK_022_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("umask 022 && exec \"$0\" --exact log_and_its_rotations_are_owner_only_under_umask_022 --test-threads 1")
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the play under umask 022 failed");
+        return;
+    }
+    let dir = temp_dir("owner-only");
+    let path = dir.join("store.sqlite");
+    let wal_path = dir.join("store.sqlite.mlog");
+    let mode = || std::fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777;
+    let mut store = LogStore::open_or_create(
+        &path,
+        StoreIncarnation::new(3),
+        fixture_limits(),
+        None,
+        false,
+    )
+    .expect("log");
+    assert_eq!(mode(), 0o600, "the created log is not owner-only");
+    store
+        .admin(AdminCommand::CreateSession {
+            client_id: b"owner-only".to_vec(),
+        })
+        .expect("one committed frame");
+    store.compact().expect("checkpoint and rotation");
+    assert_eq!(mode(), 0o600, "the rotated log is not owner-only");
+    drop(store);
+    // A log behind its checkpoint is replaced when the store opens.
+    std::fs::remove_file(&wal_path).unwrap();
+    let store = LogStore::open_or_create(
+        &path,
+        StoreIncarnation::new(9),
+        fixture_limits(),
+        None,
+        true,
+    )
+    .expect("reopened");
+    assert_eq!(mode(), 0o600, "the log recreated at open is not owner-only");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
