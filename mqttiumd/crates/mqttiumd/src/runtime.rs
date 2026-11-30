@@ -2057,7 +2057,15 @@ impl Runtime<'_> {
                 expiry: disconnect_expiry.unwrap_or(peer.connect_expiry),
                 observed_at,
                 explicit: disconnect_expiry.is_some(),
-                will: peer.will_managed.then_some(will_disconnect.unwrap_or(true)),
+                will: peer.will_managed.then_some(will_disconnect.unwrap_or({
+                    #[cfg(feature = "mutants")]
+                    let on_loss = !(peer.will_managed
+                        && will_disconnect.is_none()
+                        && crate::mutant::active(crate::mutant::Mutant::WillNotPublishedOnLoss));
+                    #[cfg(not(feature = "mutants"))]
+                    let on_loss = true;
+                    on_loss
+                })),
             };
             for pending in self
                 .session_requests

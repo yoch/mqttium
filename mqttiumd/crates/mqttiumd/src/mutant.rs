@@ -118,6 +118,34 @@ mutants! {
         "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted (MQTT-3.2.2-12).";
     WillQosReasonUnspecific => "will-qos-reason-unspecific",
         "A CONNECT with Will QoS 2 is refused with 0x83 (Implementation specific error) instead of 0x9B (MQTT-3.2.2-12).";
+    ConnackSessionPresentReservedBit => "connack-session-present-reserved-bit",
+        "An MQTT 5 CONNACK with Session Present 1 also sets reserved flag bit 1 (MQTT-3.2.2-1).";
+    ConnackReasonUnfiltered => "connack-reason-unfiltered",
+        "A CONNACK refusal writes the error's reason even when it is not a Connect Reason Code (MQTT-3.2.2-8).";
+    DisconnectReasonUnfiltered => "disconnect-reason-unfiltered",
+        "A server DISCONNECT writes the error's reason even when it is not a Disconnect Reason Code (MQTT-3.14.2-1).";
+    PubrecQuotaCode => "pubrec-quota-code",
+        "A PUBREC refusing for quota writes 0x93, which is not a PUBREC Reason Code, instead of 0x97 (MQTT-3.5.2-1).";
+    PubcompNotFoundCode => "pubcomp-not-found-code",
+        "A PUBCOMP for an unknown identifier writes 0x80, which is not a PUBCOMP Reason Code, instead of 0x92 (MQTT-3.7.2-1).";
+    FilterAckWithoutPropertyLength => "filter-ack-without-property-length",
+        "An MQTT 5 SUBACK or UNSUBACK is written without its zero Property Length (MQTT-2.2.2-1).";
+    LegacyReplayRetainCleared => "legacy-replay-retain-cleared",
+        "Every outgoing MQTT 3.1.1 PUBLISH is written with RETAIN 0, a retained replay included (MQTT 3.1.1 MQTT-3.3.1-8).";
+    TopicNfc => "topic-nfc",
+        "An MQTT 5 PUBLISH Topic Name has each decomposed e + U+0301 rewritten as the composed U+00E9 before matching (MQTT-4.7.3-4).";
+    LegacyTopicNfc => "legacy-topic-nfc",
+        "An MQTT 3.1.1 PUBLISH Topic Name has each decomposed e + U+0301 rewritten as the composed U+00E9 before matching (MQTT 3.1.1 MQTT-4.7.3-4).";
+    LegacyBomStripped => "legacy-bom-stripped",
+        "A leading U+FEFF is stripped from an MQTT 3.1.1 PUBLISH Topic Name (MQTT 3.1.1 MQTT-1.5.3-3).";
+    PacketIdZeroAccepted => "packet-id-zero-accepted",
+        "A received Packet Identifier 0 is read as 1 (MQTT 3.1.1 MQTT-2.3.1-1).";
+    LegacyPingreqPayloadAccepted => "legacy-pingreq-payload-accepted",
+        "An MQTT 3.1.1 PINGREQ with a body is accepted (MQTT 3.1.1 MQTT-4.8.0-1).";
+    LegacyDisconnectKeepsWill => "legacy-disconnect-keeps-will",
+        "An MQTT 3.1.1 DISCONNECT publishes the Will instead of discarding it (MQTT 3.1.1 MQTT-3.14.4-3).";
+    WillNotPublishedOnLoss => "will-not-published-on-loss",
+        "A connection closed without DISCONNECT does not publish its Will (MQTT-3.1.2-8).";
     ConnectTrailingFieldsAccepted => "connect-trailing-fields-accepted",
         "An MQTT 5 CONNECT with bytes after its last field is accepted (MQTT-3.1.4-1).";
     WillPayloadOptional => "will-payload-optional",
@@ -542,6 +570,37 @@ pub fn outgoing_pfi(pfi: u8) -> u8 {
     } else {
         pfi
     }
+}
+
+/// The PUBLISH Topic Name the selected mutant matches instead of the
+/// received one: normalized (e + U+0301 composed), or without a leading BOM.
+pub fn rewritten_topic(version: Version, bytes: &[u8]) -> Option<Vec<u8>> {
+    const DECOMPOSED: &[u8] = b"e\xcc\x81";
+    let nfc = match version {
+        Version::V5 => Mutant::TopicNfc,
+        Version::V311 => Mutant::LegacyTopicNfc,
+    };
+    if bytes.windows(3).any(|w| w == DECOMPOSED) && active(nfc) {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at..].starts_with(DECOMPOSED) {
+                out.extend_from_slice(b"\xc3\xa9");
+                at += 3;
+            } else {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+        return Some(out);
+    }
+    if version == Version::V311
+        && bytes.starts_with(b"\xef\xbb\xbf")
+        && active(Mutant::LegacyBomStripped)
+    {
+        return Some(bytes[3..].to_vec());
+    }
+    None
 }
 
 /// The first byte of an outgoing PUBREL under the selected mutant.

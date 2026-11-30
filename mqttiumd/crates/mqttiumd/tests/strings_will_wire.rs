@@ -1,0 +1,590 @@
+//! Topic strings, packet identifiers and Wills read on the wire (slice 4
+//! of lot 13): no normalization in matching, a BOM kept, Packet Identifier
+//! 0 and a malformed PINGREQ at level 4, and the Will after a lost
+//! connection and after a level-4 DISCONNECT.
+//!
+//! A real executable over loopback TCP with a minimal client written here,
+//! whose decoder is independent of the product codec. Native witnesses of
+//! the conformance gate: a message `conformance-guard: <name>` names what
+//! must hold before a claim is graded, `conformance-assert: <name>` the
+//! claim's own observation. An absence is never inferred from a silent
+//! read: what must not come is read up to a fence publication, and an
+//! asynchronous Will is awaited over rounds of fresh marker publications.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const V5: u8 = 5;
+const V311: u8 = 4;
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+
+impl Broker {
+    fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-strings-will-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self { child, addr, dir }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn varint(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    varint(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+/// The body of a CONNECT at `level` with the connect `flags` byte, an empty
+/// property list at level 5, `client_id`, then `tail` as it is (Will
+/// fields, or bytes the format does not allow).
+fn connect_body(level: u8, flags: u8, client_id: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.push(level);
+    body.push(flags);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(client_id, &mut body);
+    body.extend_from_slice(tail);
+    body
+}
+
+/// What a read of one packet gives.
+#[derive(Debug, PartialEq, Eq)]
+enum Read1 {
+    Packet(u8, Vec<u8>),
+    /// EOF or a reset: the broker closed the connection.
+    Closed,
+}
+
+struct Client {
+    stream: TcpStream,
+}
+
+impl Client {
+    fn open(broker: &Broker) -> Self {
+        let stream = TcpStream::connect(broker.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Self { stream }
+    }
+
+    /// Writes `bytes`; a write the closed peer refuses is not an error here.
+    fn send(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        match self.stream.read_exact(buf) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                ) =>
+            {
+                Err(())
+            }
+            Err(e) => {
+                panic!("conformance-guard: read-decided (no packet and no close in 5 s: {e})")
+            }
+        }
+    }
+
+    fn read(&mut self) -> Read1 {
+        let mut first = [0u8; 1];
+        if self.read_exact(&mut first).is_err() {
+            return Read1::Closed;
+        }
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let mut byte = [0u8; 1];
+            if self.read_exact(&mut byte).is_err() {
+                return Read1::Closed;
+            }
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            shift += 7;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        if self.read_exact(&mut body).is_err() {
+            return Read1::Closed;
+        }
+        Read1::Packet(first[0], body)
+    }
+}
+
+/// A success CONNACK at `level`: return code / reason 0.
+fn is_success(read: &Read1) -> bool {
+    matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0)
+}
+
+fn connected(broker: &Broker, level: u8, client_id: &[u8]) -> Client {
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &connect_body(level, 0x02, client_id, &[])));
+    let first = client.read();
+    assert!(
+        is_success(&first),
+        "conformance-guard: connected ({first:02x?})"
+    );
+    client
+}
+
+fn subscribe_request(level: u8, packet_id: u16, filter: &[u8], options: u8) -> Vec<u8> {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(filter, &mut body);
+    body.push(options);
+    packet(0x82, &body)
+}
+
+/// A SUBSCRIBE of one filter, answered by a SUBACK granting `granted`.
+fn subscribe(
+    client: &mut Client,
+    level: u8,
+    packet_id: u16,
+    filter: &[u8],
+    options: u8,
+    granted: u8,
+) {
+    client.send(&subscribe_request(level, packet_id, filter, options));
+    let mut expected = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        expected.push(0);
+    }
+    expected.push(granted);
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x90, expected),
+        "conformance-guard: subscribed"
+    );
+}
+
+/// Publishes and completes the publisher's side (QoS 1 or 2).
+fn publish(
+    client: &mut Client,
+    level: u8,
+    packet_id: u16,
+    topic: &[u8],
+    qos: u8,
+    retain: bool,
+    payload: &[u8],
+) {
+    let mut body = Vec::new();
+    bytes_field(topic, &mut body);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(payload);
+    client.send(&packet(0x30 | (qos << 1) | u8::from(retain), &body));
+    let id = packet_id.to_be_bytes();
+    match (qos, client.read()) {
+        (1, Read1::Packet(0x40, ack)) if ack[..2] == id => {}
+        (2, Read1::Packet(0x50, ack)) if ack[..2] == id => {
+            client.send(&packet(0x62, &id));
+            assert!(
+                matches!(client.read(), Read1::Packet(0x70, ack) if ack[..2] == id),
+                "conformance-guard: publisher-pubcomp"
+            );
+        }
+        (_, other) => panic!("conformance-guard: publisher-ack ({other:02x?})"),
+    }
+}
+
+/// A PUBLISH as the subscriber reads it.
+#[derive(Debug)]
+#[allow(dead_code)]
+struct Forwarded {
+    first: u8,
+    topic: Vec<u8>,
+    packet_id: Option<u16>,
+    /// (identifier, value bytes) of each property, in order.
+    properties: Vec<(u8, Vec<u8>)>,
+    payload: Vec<u8>,
+}
+
+fn read_varint(bytes: &[u8]) -> (usize, usize) {
+    let (mut value, mut shift) = (0usize, 0);
+    for (index, byte) in bytes.iter().enumerate() {
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
+        }
+        shift += 7;
+    }
+    panic!("a truncated variable byte integer");
+}
+
+/// Reads one PUBLISH (completing its QoS 1 or 2 exchange) with an independent
+/// decoder of its variable header and properties.
+fn forwarded(client: &mut Client, level: u8) -> Forwarded {
+    let (first, body) = match client.read() {
+        Read1::Packet(first, body) if first >> 4 == 3 => (first, body),
+        other => panic!("conformance-guard: forwarded-publish ({other:02x?})"),
+    };
+    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let topic = body[2..2 + length].to_vec();
+    let mut at = 2 + length;
+    let packet_id = (first & 0x06 != 0).then(|| {
+        at += 2;
+        u16::from_be_bytes([body[at - 2], body[at - 1]])
+    });
+    let mut properties = Vec::new();
+    if level == V5 {
+        let (total, used) = read_varint(&body[at..]);
+        at += used;
+        let end = at + total;
+        while at < end {
+            let id = body[at];
+            at += 1;
+            let size = match id {
+                0x01 => 1,
+                0x02 => 4,
+                0x23 => 2,
+                0x03 | 0x08 | 0x09 => 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]])),
+                0x26 => {
+                    let k = 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+                    k + 2 + usize::from(u16::from_be_bytes([body[at + k], body[at + k + 1]]))
+                }
+                0x0b => read_varint(&body[at..]).1,
+                _ => panic!("conformance-guard: known-property ({id:#04x})"),
+            };
+            properties.push((id, body[at..at + size].to_vec()));
+            at += size;
+        }
+        assert_eq!(at, end, "conformance-guard: property-length");
+    }
+    let read = Forwarded {
+        first,
+        topic,
+        packet_id,
+        properties,
+        payload: body[at..].to_vec(),
+    };
+    match (read.first >> 1) & 3 {
+        1 => client.send(&packet(0x40, &read.packet_id.unwrap().to_be_bytes())),
+        2 => {
+            let id = read.packet_id.unwrap().to_be_bytes();
+            client.send(&packet(0x50, &id));
+            assert!(
+                matches!(client.read(), Read1::Packet(0x62, rel) if rel[..2] == id),
+                "conformance-guard: subscriber-pubrel"
+            );
+            client.send(&packet(0x70, &id));
+        }
+        _ => {}
+    }
+    read
+}
+
+/// The PUBLISH topics `subscriber` reads up to the fence message on
+/// `fence` (which it is subscribed to), payloads included.
+fn read_to_fence(subscriber: &mut Client, level: u8, fence: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut seen = Vec::new();
+    loop {
+        let read = forwarded(subscriber, level);
+        if read.topic == fence {
+            return seen;
+        }
+        seen.push((read.topic, read.payload));
+        assert!(seen.len() <= 8, "conformance-guard: bounded ({seen:02x?})");
+    }
+}
+
+fn no_normalization(level: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"nfc-subscriber");
+    subscribe(&mut subscriber, level, 1, b"n/\xc3\xa9", 1, 1);
+    subscribe(&mut subscriber, level, 2, b"n/fence", 1, 1);
+    let mut publisher = connected(&broker, level, b"nfc-publisher");
+    publish(
+        &mut publisher,
+        level,
+        1,
+        b"n/e\xcc\x81",
+        1,
+        false,
+        b"decomposed",
+    );
+    publish(
+        &mut publisher,
+        level,
+        2,
+        b"n/\xc3\xa9",
+        1,
+        false,
+        b"composed",
+    );
+    publish(&mut publisher, level, 3, b"n/fence", 1, false, b"fence");
+    read_to_fence(&mut subscriber, level, b"n/fence")
+}
+
+#[test]
+fn matching_does_not_normalize_a_topic_name() {
+    let seen = no_normalization(V5);
+    assert_eq!(
+        seen,
+        [(b"n/\xc3\xa9".to_vec(), b"composed".to_vec())],
+        "conformance-assert: no-normalization"
+    );
+}
+
+#[test]
+fn legacy_matching_does_not_normalize_a_topic_name() {
+    let seen = no_normalization(V311);
+    assert_eq!(
+        seen,
+        [(b"n/\xc3\xa9".to_vec(), b"composed".to_vec())],
+        "conformance-assert: legacy-no-normalization"
+    );
+}
+
+#[test]
+fn a_legacy_leading_bom_is_kept() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"bom-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"\xef\xbb\xbfb/t", 1, 1);
+    subscribe(&mut subscriber, V311, 2, b"b/t", 1, 1);
+    subscribe(&mut subscriber, V311, 3, b"b/fence", 1, 1);
+    let mut publisher = connected(&broker, V311, b"bom-publisher");
+    publish(
+        &mut publisher,
+        V311,
+        1,
+        b"\xef\xbb\xbfb/t",
+        1,
+        false,
+        b"bom",
+    );
+    publish(&mut publisher, V311, 2, b"b/fence", 1, false, b"fence");
+    let seen = read_to_fence(&mut subscriber, V311, b"b/fence");
+    assert_eq!(
+        seen,
+        [(b"\xef\xbb\xbfb/t".to_vec(), b"bom".to_vec())],
+        "conformance-assert: bom-kept"
+    );
+}
+
+#[test]
+fn a_legacy_packet_identifier_0_is_closed() {
+    let mut subscribe = 0u16.to_be_bytes().to_vec();
+    bytes_field(b"z/t", &mut subscribe);
+    subscribe.push(1);
+    let mut unsubscribe = 0u16.to_be_bytes().to_vec();
+    bytes_field(b"z/t", &mut unsubscribe);
+    let mut publish = Vec::new();
+    bytes_field(b"z/t", &mut publish);
+    publish.extend_from_slice(&[0, 0]);
+    publish.extend_from_slice(b"zero");
+    for (name, bytes) in [
+        ("SUBSCRIBE", packet(0x82, &subscribe)),
+        ("UNSUBSCRIBE", packet(0xa2, &unsubscribe)),
+        ("QoS 1 PUBLISH", packet(0x32, &publish)),
+    ] {
+        let broker = Broker::start();
+        let mut client = connected(&broker, V311, b"zero-id");
+        client.send(&bytes);
+        let read = client.read();
+        assert_eq!(
+            read,
+            Read1::Closed,
+            "conformance-assert: packet-id-zero-closed ({name})"
+        );
+    }
+}
+
+#[test]
+fn a_legacy_protocol_violation_closes_the_connection() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V311, b"violation");
+    client.send(&[0xc0, 0]);
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0xd0, vec![]),
+        "conformance-guard: valid-pingreq"
+    );
+    // A PINGREQ with a body.
+    client.send(&[0xc0, 1, 0]);
+    assert_eq!(
+        client.read(),
+        Read1::Closed,
+        "conformance-assert: violation-closed"
+    );
+}
+
+/// A CONNECT at `level` with a QoS 1 Will on `topic`.
+fn will_connect(level: u8, client_id: &[u8], topic: &[u8]) -> Vec<u8> {
+    let mut tail = Vec::new();
+    if level == V5 {
+        tail.push(0);
+    }
+    bytes_field(topic, &mut tail);
+    bytes_field(b"gone", &mut tail);
+    packet(
+        0x10,
+        &connect_body(level, 0x02 | 0x04 | 0x08, client_id, &tail),
+    )
+}
+
+/// Up to 40 rounds of a fresh marker on `topic`, 50 ms apart; returns the
+/// payloads `subscriber` read, stopping early once a "gone" is read.
+fn rounds(
+    subscriber: &mut Client,
+    publisher: &mut Client,
+    level: u8,
+    topic: &[u8],
+) -> Vec<Vec<u8>> {
+    let mut payloads = Vec::new();
+    for round in 0..40u16 {
+        publish(publisher, level, 100 + round, topic, 1, false, b"marker");
+        loop {
+            let read = forwarded(subscriber, level);
+            let marker = read.payload == b"marker";
+            payloads.push(read.payload);
+            if marker {
+                break;
+            }
+        }
+        if payloads.iter().any(|p| p == b"gone") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    payloads
+}
+
+#[test]
+fn a_will_is_published_when_the_connection_is_lost() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"will-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(V5, b"will-lost", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    drop(will);
+    let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-assert: will-published-after-loss ({} markers, no Will)",
+        payloads.len()
+    );
+}
+
+#[test]
+fn a_legacy_disconnect_discards_the_will() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"will-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V311, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(V311, b"will-normal", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    will.send(&[0xe0, 0]);
+    assert_eq!(
+        will.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    assert!(
+        payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
+        "conformance-assert: will-discarded ({payloads:?})"
+    );
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
+}

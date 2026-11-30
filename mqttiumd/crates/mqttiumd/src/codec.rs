@@ -793,7 +793,14 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
 }
 
 fn identifier(input: &mut Cursor<'_>) -> Result<InboundPacketId, Error> {
-    InboundPacketId::new(input.u16()?).ok_or_else(|| protocol("ZeroPacketIdentifier"))
+    let raw = input.u16()?;
+    #[cfg(feature = "mutants")]
+    let raw = if raw == 0 && crate::mutant::active(crate::mutant::Mutant::PacketIdZeroAccepted) {
+        1
+    } else {
+        raw
+    };
+    InboundPacketId::new(raw).ok_or_else(|| protocol("ZeroPacketIdentifier"))
 }
 
 fn versioned_properties<'a>(
@@ -874,6 +881,10 @@ fn publish(
     if !utf8_skipped {
         utf8(topic_bytes)?;
     }
+    #[cfg(feature = "mutants")]
+    let rewritten = crate::mutant::rewritten_topic(version, topic_bytes);
+    #[cfg(feature = "mutants")]
+    let topic_bytes = rewritten.as_deref().unwrap_or(topic_bytes);
     let qos = Qos::from_wire((first >> 1) & 3).ok_or_else(|| malformed("InvalidQos"))?;
     let packet_id = if qos == Qos::AtMostOnce {
         None
@@ -1085,6 +1096,18 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
         Version::V5 => vec![0x20, 3, 0, reason, 0],
         Version::V311 => legacy_connack_refusal(reason),
     })
+}
+
+/// The Connect Acknowledge Flags of an MQTT 5 success CONNACK: bit 0 is
+/// Session Present, bits 7-1 are reserved (MQTT-3.2.2-1).
+fn connack_flags(session_present: bool) -> u8 {
+    #[cfg(feature = "mutants")]
+    if session_present
+        && crate::mutant::active(crate::mutant::Mutant::ConnackSessionPresentReservedBit)
+    {
+        return 0x03;
+    }
+    u8::from(session_present)
 }
 
 fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
@@ -1367,8 +1390,26 @@ pub fn decode_for_with_cache(
         8 => subscribe(version, body, false, bounds),
         10 => subscribe(version, body, true, bounds),
         12 if body.is_empty() => Ok(Packet::Core(InboundPacket::Pingreq)),
+        #[cfg(feature = "mutants")]
+        12 if version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::LegacyPingreqPayloadAccepted) =>
+        {
+            Ok(Packet::Core(InboundPacket::Pingreq))
+        }
         12 => Err(malformed("PingreqPayload")),
         14 if version == Version::V311 && !body.is_empty() => Err(malformed("DisconnectPayload")),
+        #[cfg(feature = "mutants")]
+        14 if version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::LegacyDisconnectKeepsWill) =>
+        {
+            disconnect(body).map(|packet| match packet {
+                Packet::Disconnect { expiry, .. } => Packet::Disconnect {
+                    expiry,
+                    publish_will: true,
+                },
+                other => other,
+            })
+        }
         14 => disconnect(body),
         15 if version == Version::V5 => {
             let mut input = Cursor::new(body);
@@ -1513,6 +1554,20 @@ pub fn encode_frame_bytes(
         if (first == 0x70 && !matches!(reason, 0 | 0x92)) || (first == 0x50 && reason == 0x92) {
             return Err(protocol("InvalidOutboundAckReason"));
         }
+        #[cfg(feature = "mutants")]
+        let reason = if first == 0x50
+            && reason == 0x97
+            && crate::mutant::active(crate::mutant::Mutant::PubrecQuotaCode)
+        {
+            0x93
+        } else if first == 0x70
+            && reason == 0x92
+            && crate::mutant::active(crate::mutant::Mutant::PubcompNotFoundCode)
+        {
+            0x80
+        } else {
+            reason
+        };
         let id = packet_id.get().to_be_bytes();
         Ok(if reason == 0 {
             FrameBytes::from_slice(&[first, 2, id[0], id[1]])
@@ -1549,7 +1604,7 @@ pub fn encode_frame_bytes(
             OutboundFrame::Connack { session_present } => Ok(FrameBytes::from_slice(&[
                 0x20,
                 22,
-                u8::from(session_present),
+                connack_flags(session_present),
                 0,
                 19,
                 0x21,
@@ -1668,6 +1723,14 @@ pub fn encode_filter_ack(
     codes: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let properties = usize::from(version == Version::V5);
+    #[cfg(feature = "mutants")]
+    let properties = if properties == 1
+        && crate::mutant::active(crate::mutant::Mutant::FilterAckWithoutPropertyLength)
+    {
+        0
+    } else {
+        properties
+    };
     let codes = if unsubscribe && version == Version::V311 {
         &[][..]
     } else {
@@ -1729,20 +1792,20 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
     };
     if before_connack {
         // Do not emit a reason reserved to another packet role in CONNACK.
-        let reason = if matches!(reason,0x80..=0x8a|0x8c|0x90|0x95|0x97|0x99..=0x9d|0x9f) {
-            reason
-        } else {
-            0x83
-        };
+        let connect_reason = matches!(reason,0x80..=0x8a|0x8c|0x90|0x95|0x97|0x99..=0x9d|0x9f);
+        #[cfg(feature = "mutants")]
+        let connect_reason =
+            connect_reason || crate::mutant::active(crate::mutant::Mutant::ConnackReasonUnfiltered);
+        let reason = if connect_reason { reason } else { 0x83 };
         vec![0x20, 3, 0, reason, 0]
     } else {
         // Reasons such as Unsupported Protocol Version belong to CONNACK,
         // and cannot be reused in a server DISCONNECT.
-        let reason = if matches!(reason,0x80..=0x83|0x87|0x89|0x8b|0x8d..=0x90|0x93..=0xa2) {
-            reason
-        } else {
-            0x83
-        };
+        let disconnect_reason = matches!(reason,0x80..=0x83|0x87|0x89|0x8b|0x8d..=0x90|0x93..=0xa2);
+        #[cfg(feature = "mutants")]
+        let disconnect_reason = disconnect_reason
+            || crate::mutant::active(crate::mutant::Mutant::DisconnectReasonUnfiltered);
+        let reason = if disconnect_reason { reason } else { 0x83 };
         #[cfg(feature = "mutants")]
         {
             let mut bytes = vec![0xe0, 2, reason, 0];
@@ -2009,7 +2072,7 @@ fn encode_publication_segments(
             0x30 | (qos.to_wire() << 1) | if dup { 8 } else { 0 }
         } else {
             0x30
-        }) | u8::from(retain),
+        }) | u8::from(retain_bit(version, retain)),
     );
     push_varint_frame(&mut header, body);
     header.extend_from_slice(&(topic_name.len() as u16).to_be_bytes());
@@ -2091,6 +2154,19 @@ fn encode_publication_segments(
         total_len: total,
         expiry_value_offset,
     })
+}
+
+/// The RETAIN bit an outgoing PUBLISH writes.
+fn retain_bit(version: Version, retain: bool) -> bool {
+    #[cfg(feature = "mutants")]
+    if retain
+        && version == Version::V311
+        && crate::mutant::active(crate::mutant::Mutant::LegacyReplayRetainCleared)
+    {
+        return false;
+    }
+    let _ = version;
+    retain
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3503,5 +3579,159 @@ mod tests {
         }
         assert!(attempts < 2048);
         println!("bounded codec exploration: 256 headers and {attempts} bodies");
+    }
+}
+
+/// Native witnesses of the conformance gate (lot 13, slice 4) for the
+/// reason codes and flags the writer puts in each packet role: every value
+/// a refusal, an acknowledgement or a CONNACK can carry, read as bytes.
+#[cfg(test)]
+mod reason_witnesses {
+    use super::*;
+    use mqttiumd_contract::ids::InboundPacketId;
+    use mqttiumd_contract::packet::AckReason;
+
+    /// The Connect Reason Codes of MQTT 5 section 3.2.2.2 other than success.
+    const CONNECT_REFUSALS: &[u8] = &[
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8c, 0x90, 0x95, 0x97,
+        0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9f,
+    ];
+    /// The Disconnect Reason Codes of MQTT 5 section 3.14.2.1 a server may
+    /// send (0x04 is the client's).
+    const DISCONNECT_REASONS: &[u8] = &[
+        0x00, 0x80, 0x81, 0x82, 0x83, 0x87, 0x89, 0x8b, 0x8d, 0x8e, 0x8f, 0x90, 0x93, 0x94, 0x95,
+        0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2,
+    ];
+
+    fn error(reason: u8) -> Error {
+        Error {
+            reason,
+            ..protocol("Witness")
+        }
+    }
+
+    fn bytes(frame: OutboundFrame) -> Vec<u8> {
+        encode_frame_bytes(Version::V5, frame)
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_connack_sets_only_the_session_present_flag() {
+        for present in [false, true] {
+            let frame = bytes(OutboundFrame::Connack {
+                session_present: present,
+            });
+            assert_eq!(
+                frame[2],
+                u8::from(present),
+                "conformance-assert: connack-flags (Session Present {present}: {frame:02x?})"
+            );
+        }
+    }
+
+    #[test]
+    fn every_connack_refusal_carries_a_connect_reason_code() {
+        for reason in 0..=u8::MAX {
+            let frame = refusal(error(reason), true);
+            assert!(
+                frame[..3] == [0x20, 3, 0] && CONNECT_REFUSALS.contains(&frame[3]),
+                "conformance-assert: connack-reason (error reason {reason:#04x}: {frame:02x?})"
+            );
+            if CONNECT_REFUSALS.contains(&reason) {
+                assert_eq!(frame[3], reason, "a Connect Reason Code is kept");
+            }
+        }
+    }
+
+    #[test]
+    fn every_server_disconnect_carries_a_disconnect_reason_code() {
+        for reason in 0..=u8::MAX {
+            let frame = refusal(error(reason), false);
+            assert!(
+                frame[0] == 0xe0 && DISCONNECT_REASONS.contains(&frame[2]),
+                "conformance-assert: disconnect-reason (error reason {reason:#04x}: {frame:02x?})"
+            );
+        }
+    }
+
+    #[test]
+    fn every_pubrec_reason_is_a_pubrec_reason_code() {
+        let packet_id = InboundPacketId::new(7).unwrap();
+        let mut written = Vec::new();
+        for reason in [
+            AckReason::Success,
+            AckReason::QuotaExceeded,
+            AckReason::ImplementationSpecificError,
+        ] {
+            written.push(bytes(OutboundFrame::Pubrec { packet_id, reason }));
+        }
+        assert_eq!(
+            written,
+            [
+                vec![0x50, 2, 0, 7],
+                vec![0x50, 3, 0, 7, 0x97],
+                vec![0x50, 3, 0, 7, 0x83],
+            ],
+            "conformance-assert: pubrec-reasons"
+        );
+        assert!(
+            encode_frame_bytes(
+                Version::V5,
+                OutboundFrame::Pubrec {
+                    packet_id,
+                    reason: AckReason::PacketIdentifierNotFound,
+                }
+            )
+            .is_err(),
+            "0x92 is not a PUBREC reason"
+        );
+    }
+
+    #[test]
+    fn every_pubcomp_reason_is_a_pubcomp_reason_code() {
+        let packet_id = InboundPacketId::new(7).unwrap();
+        let written: Vec<_> = [AckReason::Success, AckReason::PacketIdentifierNotFound]
+            .into_iter()
+            .map(|reason| bytes(OutboundFrame::Pubcomp { packet_id, reason }))
+            .collect();
+        assert_eq!(
+            written,
+            [vec![0x70, 2, 0, 7], vec![0x70, 3, 0, 7, 0x92]],
+            "conformance-assert: pubcomp-reasons"
+        );
+        for reason in [
+            AckReason::QuotaExceeded,
+            AckReason::ImplementationSpecificError,
+        ] {
+            assert!(
+                encode_frame_bytes(Version::V5, OutboundFrame::Pubcomp { packet_id, reason })
+                    .is_err(),
+                "not a PUBCOMP reason"
+            );
+        }
+    }
+
+    #[test]
+    fn a_packet_without_properties_writes_a_zero_property_length() {
+        let packet_id = InboundPacketId::new(0x1234).unwrap();
+        let suback = encode_filter_ack(Version::V5, packet_id, false, &[1, 0x80]).unwrap();
+        let unsuback = encode_filter_ack(Version::V5, packet_id, true, &[0, 0x11]).unwrap();
+        let qos0 = encode_qos0_for(
+            Version::V5,
+            &SharedBytes::copy_from(b"p/t", 16).unwrap(),
+            &SharedBytes::copy_from(b"x", 16).unwrap(),
+            false,
+            None,
+        )
+        .unwrap()
+        .bytes;
+        assert!(
+            suback == [0x90, 5, 0x12, 0x34, 0, 1, 0x80]
+                && unsuback == [0xb0, 5, 0x12, 0x34, 0, 0, 0x11]
+                && qos0 == [0x30, 7, 0, 3, b'p', b'/', b't', 0, b'x'],
+            "conformance-assert: zero-property-length (SUBACK {suback:02x?}, UNSUBACK {unsuback:02x?}, PUBLISH {qos0:02x?})"
+        );
     }
 }
