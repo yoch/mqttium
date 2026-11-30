@@ -591,13 +591,18 @@ fn resumed(read: &Read1) {
 fn stored_wills(broker: &Broker, client_id: &[u8], want: usize) -> usize {
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
-            .unwrap_or_else(|e| panic!("conformance-guard: store-inspected ({e:?})"));
-        let count = state
-            .wills
-            .values()
-            .filter(|will| will.client_id.as_slice() == client_id)
-            .count();
+        // A store whose reader refuses its content (a Will row left where
+        // the store's invariants allow none) does not show the Will gone:
+        // counted as `usize::MAX`, which no assertion accepts.
+        let count =
+            match mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite")) {
+                Ok(state) => state
+                    .wills
+                    .values()
+                    .filter(|will| will.client_id.as_slice() == client_id)
+                    .count(),
+                Err(_) => usize::MAX,
+            };
         if count == want || std::time::Instant::now() >= deadline {
             return count;
         }
