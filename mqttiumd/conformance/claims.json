@@ -5069,7 +5069,7 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "8bd857ae",
+        "at": "0ef74420",
         "excludes": "A broker whose PUBACK carries a reason that is not a PUBACK reason code, on the no-subscriber success or on the refusal of a new retained topic beyond the full retained inventory (a reason of 0x80 or more), would fail this."
       },
       "finding": "A broker emitting a reserved reason only on a negative PUBACK passes the no-subscriber case => provoke an admission refusal and check its PUBACK against",
@@ -5482,7 +5482,7 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "c5c98a6d",
+        "at": "0ef74420",
         "excludes": "A broker that answers a SUBSCRIBE of three filters with more than one SUBACK, with codes other than the grants, or installs fewer than the three (each must deliver a QoS 2 publication at its grant), would fail this."
       },
       "finding": "A broker can return one perfect SUBACK while installing only the first subscription => publish distinguishable messages to all three filters and",
@@ -5509,7 +5509,7 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "c5c98a6d",
+        "at": "0ef74420",
         "excludes": "A broker that answers a 3.1.1 SUBSCRIBE of three filters with more than one SUBACK, or installs fewer than the three (each must deliver a QoS 2 publication at its grant), would fail this."
       },
       "finding": "A broker can synthesize the combined return codes while silently dropping a middle subscription => publish to every requested filter and",
@@ -5536,7 +5536,7 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "c5c98a6d",
+        "at": "0ef74420",
         "excludes": "A broker whose 3.1.1 SUBACK return codes are not, filter by filter, the QoS at which each filter then delivers a QoS 2 publication would fail this."
       },
       "finding": "A broker returning three legal but incorrect grant codes passes the count and membership checks => compare each code with its actual grant or refusal",
