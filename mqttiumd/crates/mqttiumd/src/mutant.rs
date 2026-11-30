@@ -424,6 +424,28 @@ mutants! {
         "An MQTT 3.1.1 subscription is read with Retain Handling 2: no retained replay (MQTT 3.1.1 MQTT-3.3.1-6).";
     CleanStart0ReadAs1 => "clean-start-0-read-as-1",
         "An MQTT 5 CONNECT with Clean Start 0 is read as Clean Start 1 (MQTT-3.1.2-5).";
+    WillKeptAfterNormalDisconnect => "will-kept-after-normal-disconnect",
+        "After an MQTT 5 DISCONNECT 0x00 the Will is not removed: the close is served as if no DISCONNECT had come (MQTT-3.1.2-10).";
+    WillDroppedAtConnect => "will-dropped-at-connect",
+        "The Will of an MQTT 5 CONNECT with Will Flag 1 is not stored (MQTT-3.1.2-7).";
+    WillQosWithoutFlagAccepted => "will-qos-without-flag-accepted",
+        "An MQTT 5 CONNECT with Will Flag 0 and Will QoS bits set is accepted, the bits cleared (MQTT-3.1.2-11).";
+    WillRetainWithoutFlagAccepted => "will-retain-without-flag-accepted",
+        "An MQTT 5 CONNECT with Will Flag 0 and Will Retain 1 is accepted, the bit cleared (MQTT-3.1.2-13).";
+    WillRetainCleared => "will-retain-cleared",
+        "An MQTT 5 Will with Will Retain 1 is stored with Will Retain 0 (MQTT-3.1.2-15).";
+    LegacyWillRetainCleared => "legacy-will-retain-cleared",
+        "An MQTT 3.1.1 Will with Will Retain 1 is stored with Will Retain 0 (MQTT 3.1.1 MQTT-3.1.2-17).";
+    NoLocalIgnored => "no-local-ignored",
+        "The No Local option of an MQTT 5 subscription is read as 0 (MQTT-3.8.3-3).";
+    ResponseTopicUtf8Unchecked => "response-topic-utf8-unchecked",
+        "The Response Topic of a received MQTT 5 PUBLISH is read without the UTF-8 check (MQTT-3.3.2-13).";
+    ResponseTopicWildcardAccepted => "response-topic-wildcard-accepted",
+        "A Response Topic with a wildcard character is accepted (MQTT-3.3.2-14).";
+    ContentTypeUtf8Unchecked => "content-type-utf8-unchecked",
+        "The Content Type of a received MQTT 5 PUBLISH is read without the UTF-8 check (MQTT-3.3.2-19).";
+    BomStripped => "bom-stripped",
+        "A leading U+FEFF of an MQTT 5 Topic Name or Filter is stripped (MQTT-1.5.4-3).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -848,11 +870,18 @@ pub fn inbound_ack_identifier(version: Version, first: u8, id: u16) -> u16 {
 
 /// The Will Retain of a stored Will under the selected mutant.
 pub fn will_retain(version: Version, retain: bool) -> bool {
-    let mutant = match version {
-        Version::V5 => Mutant::WillRetainForced,
-        Version::V311 => Mutant::LegacyWillRetainForced,
+    let (forced, cleared) = match version {
+        Version::V5 => (Mutant::WillRetainForced, Mutant::WillRetainCleared),
+        Version::V311 => (
+            Mutant::LegacyWillRetainForced,
+            Mutant::LegacyWillRetainCleared,
+        ),
     };
-    retain || active(mutant)
+    if retain {
+        !active(cleared)
+    } else {
+        active(forced)
+    }
 }
 
 /// Whether the selected mutant reads a CONNECT whose Protocol Name is not
@@ -934,6 +963,12 @@ pub fn connect_trailing_accepted(version: Version, will: bool) -> bool {
 /// the selected mutant checks them.
 pub fn will_bits_without_flag(version: Version, bits: u8) -> u8 {
     if version != Version::V311 {
+        if bits & 0x18 != 0 && active(Mutant::WillQosWithoutFlagAccepted) {
+            return bits & !0x18;
+        }
+        if bits & 0x20 != 0 && active(Mutant::WillRetainWithoutFlagAccepted) {
+            return bits & !0x20;
+        }
         return bits;
     }
     if bits & 0x18 != 0 && active(Mutant::LegacyWillQosWithoutFlagAccepted) {
@@ -1090,6 +1125,9 @@ pub fn rewritten_topic(version: Version, bytes: &[u8]) -> Option<Vec<u8>> {
         && bytes.starts_with(b"\xef\xbb\xbf")
         && active(Mutant::LegacyBomStripped)
     {
+        return Some(bytes[3..].to_vec());
+    }
+    if version == Version::V5 && bytes.starts_with(b"\xef\xbb\xbf") && active(Mutant::BomStripped) {
         return Some(bytes[3..].to_vec());
     }
     None

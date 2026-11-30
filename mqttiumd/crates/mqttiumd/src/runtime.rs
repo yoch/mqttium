@@ -2053,6 +2053,15 @@ impl Runtime<'_> {
                 Some(value) => value,
                 None => self.session_now()?,
             };
+            #[cfg(feature = "mutants")]
+            let will_disconnect = if will_disconnect == Some(false)
+                && peer.will_managed
+                && crate::mutant::active(crate::mutant::Mutant::WillKeptAfterNormalDisconnect)
+            {
+                None
+            } else {
+                will_disconnect
+            };
             let intent = CloseIntent {
                 expiry: disconnect_expiry.unwrap_or(peer.connect_expiry),
                 observed_at,

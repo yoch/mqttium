@@ -506,6 +506,102 @@ fn a_refusal_pipelined_behind_connect_comes_after_the_connack() {
     );
 }
 
+/// The first answer to a level-5 CONNECT with the connect `flags`.
+fn connect_answer(flags: u8, client_id: &[u8]) -> Read1 {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker);
+    client.send(&connect_v5(flags, &[], client_id));
+    client.read()
+}
+
+fn refused_or_closed(read: &Read1) -> bool {
+    *read == Read1::Closed
+        || matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80)
+}
+
+#[test]
+fn will_qos_without_the_will_flag_is_refused() {
+    let read = connect_answer(0x02 | 0x08, b"will-qos-bit");
+    assert!(
+        refused_or_closed(&read),
+        "conformance-assert: v5-will-qos-without-flag-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn will_retain_without_the_will_flag_is_refused() {
+    let read = connect_answer(0x02 | 0x20, b"will-retain-bit");
+    assert!(
+        refused_or_closed(&read),
+        "conformance-assert: v5-will-retain-without-flag-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn no_local_keeps_a_client_s_own_publication_from_it() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"no-local");
+    subscribe(&mut client, V5, 1, b"nl/t", 0x05, 1);
+    subscribe(&mut client, V5, 2, b"nl/marker", 0, 0);
+    client.send(&publish(V5, 0, 0, b"nl/t", &[], b"own"));
+    let mut publisher = connected(&broker, V5, b"no-local-marker");
+    // The client's own PINGREQ follows its PUBLISH: once answered, the
+    // publication was taken before the marker is sent.
+    client.send(&[0xc0, 0]);
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0xd0, vec![]),
+        "conformance-guard: pingresp"
+    );
+    marker(&mut publisher, V5, b"nl/marker");
+    let read = forwarded(&mut client, V5);
+    assert!(
+        read.topic == b"nl/marker",
+        "conformance-assert: no-local-not-forwarded (first delivery on {:?})",
+        String::from_utf8_lossy(&read.topic)
+    );
+}
+
+/// The answer to a QoS 1 PUBLISH carrying the property bytes `properties`.
+fn publish_answer(properties: &[u8], client_id: &[u8]) -> Read1 {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, client_id);
+    client.send(&publish(V5, 1, 9, b"pp/t", properties, b"x"));
+    client.read()
+}
+
+fn malformed_or_closed(read: &Read1) -> bool {
+    *read == Read1::Closed
+        || matches!(read, Read1::Packet(0xe0, body) if body.first().is_some_and(|r| *r >= 0x80))
+}
+
+#[test]
+fn a_response_topic_must_be_utf8() {
+    let read = publish_answer(&[0x08, 0, 3, b'r', b'/', 0xff], b"response-utf8");
+    assert!(
+        malformed_or_closed(&read),
+        "conformance-assert: response-topic-utf8 ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_response_topic_has_no_wildcard() {
+    let read = publish_answer(&[0x08, 0, 3, b'r', b'/', b'#'], b"response-wildcard");
+    assert!(
+        malformed_or_closed(&read),
+        "conformance-assert: response-topic-no-wildcard ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_content_type_must_be_utf8() {
+    let read = publish_answer(&[0x03, 0, 2, b'c', 0xff], b"content-utf8");
+    assert!(
+        malformed_or_closed(&read),
+        "conformance-assert: content-type-utf8 ({read:02x?})"
+    );
+}
+
 #[test]
 fn clean_start_1_discards_the_stored_session() {
     let broker = Broker::start();

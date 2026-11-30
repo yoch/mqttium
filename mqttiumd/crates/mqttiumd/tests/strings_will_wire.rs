@@ -603,6 +603,130 @@ fn a_disconnect_0x00_discards_the_will() {
     );
 }
 
+#[test]
+fn the_will_is_removed_after_a_disconnect_0x00() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"will-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(V5, b"will-removed", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    will.send(&[0xe0, 0]);
+    assert_eq!(
+        will.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    // The session ends with its connection (expiry 0): a Will still held
+    // would be published then.
+    let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
+    assert!(
+        payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
+        "conformance-assert: will-removed-after-normal-disconnect ({payloads:?})"
+    );
+}
+
+#[test]
+fn a_leading_bom_is_kept() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"bom-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"\xef\xbb\xbfb/t", 1, 1);
+    subscribe(&mut subscriber, V5, 2, b"b/t", 1, 1);
+    subscribe(&mut subscriber, V5, 3, b"b/fence", 1, 1);
+    let mut publisher = connected(&broker, V5, b"bom-publisher");
+    publish(&mut publisher, V5, 1, b"\xef\xbb\xbfb/t", 1, false, b"bom");
+    publish(&mut publisher, V5, 2, b"b/fence", 1, false, b"fence");
+    let seen = read_to_fence(&mut subscriber, V5, b"b/fence");
+    assert_eq!(
+        seen,
+        [(b"\xef\xbb\xbfb/t".to_vec(), b"bom".to_vec())],
+        "conformance-assert: leading-bom-kept"
+    );
+}
+
+#[test]
+fn a_will_flag_1_stores_the_will() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"will-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(V5, b"will-stored", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    drop(will);
+    let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-assert: will-stored ({} markers, no Will)",
+        payloads.len()
+    );
+}
+
+/// A Will with Will Retain 1 published after a lost connection (guard); a
+/// later subscriber of its topic then reads first the retained Will, before
+/// a live publication sent after its SUBACK.
+fn will_retained(level: u8) -> Vec<u8> {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"will-subscriber");
+    subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, level, b"will-marker");
+    let mut will = Client::open(&broker);
+    let mut tail = Vec::new();
+    if level == V5 {
+        tail.push(0);
+    }
+    bytes_field(b"w/t", &mut tail);
+    bytes_field(b"gone", &mut tail);
+    will.send(&packet(
+        0x10,
+        &connect_body(level, 0x02 | 0x04 | 0x08 | 0x20, b"will-retained", &tail),
+    ));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    drop(will);
+    let payloads = rounds(&mut subscriber, &mut publisher, level, b"w/t");
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-guard: will-published ({} markers, no Will)",
+        payloads.len()
+    );
+    let mut late = connected(&broker, level, b"late-subscriber");
+    subscribe(&mut late, level, 1, b"w/t", 1, 1);
+    publish(&mut publisher, level, 500, b"w/t", 1, false, b"live");
+    forwarded(&mut late, level).payload
+}
+
+#[test]
+fn a_will_with_will_retain_1_is_published_retained() {
+    let payload = will_retained(V5);
+    assert_eq!(
+        payload,
+        b"gone",
+        "conformance-assert: will-published-retained ({:?})",
+        String::from_utf8_lossy(&payload)
+    );
+}
+
+#[test]
+fn a_legacy_will_with_will_retain_1_is_published_retained() {
+    let payload = will_retained(V311);
+    assert_eq!(
+        payload,
+        b"gone",
+        "conformance-assert: legacy-will-published-retained ({:?})",
+        String::from_utf8_lossy(&payload)
+    );
+}
+
 // -- Slice 5: Will Retain 0, no Will ------------------------------------
 
 /// A Will with Will Retain 0 is published after a lost connection (guard);
