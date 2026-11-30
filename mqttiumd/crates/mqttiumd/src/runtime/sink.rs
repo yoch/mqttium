@@ -159,9 +159,6 @@ impl EffectSink for Sink<'_, '_> {
         if self.session_change.is_some() || !self.close.is_empty() {
             return offer.refuse(SubmitBlock::QueueFull);
         }
-        if !matches!(offer.effect().effect(), Effect::ArmDeadline { .. }) {
-            self.direct_skip_next_deadline = false;
-        }
         match offer.effect().effect() {
             Effect::EmitQos0 {
                 expiry,
@@ -462,12 +459,6 @@ impl EffectSink for Sink<'_, '_> {
                     if let Some(count) = self.queued_writer_replies.as_mut() {
                         *count += 1;
                     }
-                    self.direct_skip_next_deadline = matches!(
-                        reply,
-                        StoreReply::Outcome(
-                            StoreOutcome::Committed(_) | StoreOutcome::RejectedCertain(_)
-                        )
-                    );
                     if let Some((command_kind, details)) = submitted_meta
                         && self
                             .events
@@ -776,9 +767,6 @@ impl EffectSink for Sink<'_, '_> {
                 }
             }
             Effect::ArmDeadline { token, after } => {
-                if std::mem::take(&mut self.direct_skip_next_deadline) {
-                    return offer.accept_mut(|_| {});
-                }
                 if self.timers.len() >= self.limits.timers {
                     return offer.refuse(SubmitBlock::QueueFull);
                 }

@@ -1574,7 +1574,7 @@ fn retained_qos0_unknown_survives_source_termination_and_resolves_without_an_ack
     let resolution = apply(
         &mut owner,
         Input::Deadline {
-            token: flight.in_flight.deadline,
+            token: flight.in_flight.deadline().expect("armed"),
             now: crate::contract::ids::LogicalTime::new(10000),
         },
     );
@@ -3174,7 +3174,14 @@ fn message_expiry_every_clocked_product_subscription_freezes_the_observation_and
             reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
         },
     );
-    let deadline = owner.pubsub.control.as_ref().unwrap().in_flight.deadline;
+    let deadline = owner
+        .pubsub
+        .control
+        .as_ref()
+        .unwrap()
+        .in_flight
+        .deadline()
+        .expect("armed");
     let resolutions = apply(
         &mut owner,
         Input::Deadline {
@@ -3320,7 +3327,14 @@ fn message_expiry_puback_before_started_is_held_through_unknown_marker_and_expir
     );
     assert!(message_puback(&mut owner, key, pi).is_empty());
     assert!(message_progress(&mut owner, frame, key, FrameProgress::Started).is_empty());
-    let deadline = owner.pubsub.deliveries.row(0).in_flight().unwrap().deadline;
+    let deadline = owner
+        .pubsub
+        .deliveries
+        .row(0)
+        .in_flight()
+        .unwrap()
+        .deadline()
+        .expect("armed");
     let effects = apply(
         &mut owner,
         Input::Deadline {
@@ -3461,7 +3475,14 @@ fn message_expiry_certain_first_not_started_uses_correlated_expiry_and_unknown_r
     );
     assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), None);
     assert!(message_progress(&mut owner, frame, key, FrameProgress::Started).is_empty());
-    let deadline = owner.pubsub.deliveries.row(0).in_flight().unwrap().deadline;
+    let deadline = owner
+        .pubsub
+        .deliveries
+        .row(0)
+        .in_flight()
+        .unwrap()
+        .deadline()
+        .expect("armed");
     let effects = apply(
         &mut owner,
         Input::Deadline {
@@ -4339,7 +4360,7 @@ fn message_expiry_retained_qos0_unknown_result_survives_source_retirement_and_re
     let effects = apply(
         &mut owner,
         Input::Deadline {
-            token: flight.in_flight.deadline,
+            token: flight.in_flight.deadline().expect("armed"),
             now: crate::contract::ids::LogicalTime::new(20),
         },
     );

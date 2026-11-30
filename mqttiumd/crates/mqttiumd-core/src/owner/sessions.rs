@@ -100,7 +100,7 @@ impl Owner {
     pub fn lifecycle_dispatch(&self) -> Option<(OperationId, DeadlineToken)> {
         self.lifecycle
             .first()
-            .map(|f| (f.in_flight.operation, f.in_flight.deadline))
+            .and_then(|f| Some((f.in_flight.operation, f.in_flight.deadline()?)))
     }
     /// Number of currently in-flight session lifecycle operations.
     #[must_use]
@@ -147,7 +147,9 @@ impl Owner {
     }
     #[must_use]
     pub fn lifecycle_deadline_is_live(&self, token: DeadlineToken) -> bool {
-        self.lifecycle.iter().any(|f| f.in_flight.deadline == token)
+        self.lifecycle
+            .iter()
+            .any(|f| f.in_flight.deadline() == Some(token))
     }
     #[must_use]
     pub fn session_status(&self) -> SessionStatus {
@@ -981,7 +983,7 @@ impl Owner {
         let Some(flight) = self
             .lifecycle
             .iter()
-            .find(|f| f.in_flight.deadline == token)
+            .find(|f| f.in_flight.deadline() == Some(token))
         else {
             return Ok(None);
         };
@@ -1594,7 +1596,7 @@ mod tests {
         let resolve = apply(
             &mut owner,
             Input::Deadline {
-                token: original.in_flight.deadline,
+                token: original.in_flight.deadline().expect("armed"),
                 now: LogicalTime::new(100),
             },
         );
@@ -1955,7 +1957,7 @@ mod tests {
         let resolution = apply(
             &mut owner,
             Input::Deadline {
-                token: original.in_flight.deadline,
+                token: original.in_flight.deadline().expect("armed"),
                 now: LogicalTime::new(10_000),
             },
         );
@@ -2333,7 +2335,7 @@ mod tests {
         let resolution = apply(
             &mut owner,
             Input::Deadline {
-                token: flight.in_flight.deadline,
+                token: flight.in_flight.deadline().expect("armed"),
                 now: LogicalTime::new(10_000),
             },
         );

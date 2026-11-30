@@ -4735,7 +4735,7 @@ fn review_individually_finite_delays_do_not_imply_a_uniform_lag_bound() {
     let mut delivered = 0;
     let mut max_pending = 0;
     for rank in 1..=512usize {
-        let token = world.in_flight(7).deadline;
+        let token = world.in_flight(7).deadline().expect("armed");
         world.applied(deadline(token));
         let effects = world.drain();
         assert_eq!(kinds(&effects), ["ResolveAndFence", "ArmDeadline"]);
@@ -7700,4 +7700,60 @@ fn the_values_a_delivery_moves_do_not_grow() {
     // `Admit`, with its `InFlight` (80) and publication (32).
     assert!(size_of::<Change>() <= 224, "{}", size_of::<Change>());
     assert_eq!(size_of::<Result<Change, Stop>>(), size_of::<Change>());
+}
+
+/// With a store adapter that answers a business `Persist` when it accepts
+/// it, the admission arms no deadline: no token, no index entry, no
+/// `ArmDeadline`. An answer that leaves the outcome unknown arms the first
+/// deadline, and that deadline resolves as any other (record 0001).
+#[test]
+fn a_persist_answered_on_accept_arms_a_deadline_only_on_an_unknown_answer() {
+    let mut world = World::connected();
+    world.owner.set_persist_answered_on_accept(true);
+    world.applied(publish_with(CONN, 7, Qos::AtLeastOnce, b"qos1"));
+    let effects = world.drain();
+    assert_eq!(
+        kinds(&effects),
+        ["Persist"],
+        "no deadline for the answered Persist"
+    );
+    let (effect, Effect::Persist { command }) = &effects[0] else {
+        panic!("the admission")
+    };
+    let Recipe::AdmitPublication(admit) = command.recipe.get() else {
+        panic!("an admission")
+    };
+    assert_eq!(world.in_flight(7).deadline(), None);
+    assert!(world.owner.slot_by_deadline.is_empty());
+    let flight = Flight {
+        effect: *effect,
+        operation: admit.operation,
+        deadline: NO_DEADLINE,
+        facts: CommitFacts::PublicationAdmitted {
+            publication: admit.publication,
+            exchange: admit.source.exchange,
+        },
+    };
+    world.applied(unknown(&flight));
+    let effects = world.drain();
+    assert_eq!(
+        kinds(&effects),
+        ["ArmDeadline"],
+        "the unknown answer arms the first deadline"
+    );
+    let (_, Effect::ArmDeadline { token, .. }) = effects[0] else {
+        panic!("a deadline")
+    };
+    assert_eq!(world.in_flight(7).deadline(), Some(token));
+    assert_eq!(world.in_flight(7).phase, CommandPhase::Indeterminate);
+    world.applied(deadline(token));
+    let effects = world.drain();
+    assert_eq!(kinds(&effects), ["ResolveAndFence", "ArmDeadline"]);
+    // A certain answer to the admission ends it as on the general path.
+    let committed_flight = Flight {
+        deadline: token,
+        ..flight
+    };
+    world.applied(committed(&committed_flight));
+    assert!(!kinds(&world.drain()).contains(&"ArmDeadline"));
 }

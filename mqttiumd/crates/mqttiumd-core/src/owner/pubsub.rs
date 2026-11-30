@@ -535,6 +535,9 @@ pub(super) enum Change {
         operation: OperationId,
         phase: CommandPhase,
         resolution: Option<(DeadlineToken, EffectId)>,
+        /// The first deadline of an operation whose `Persist` ran without
+        /// one, armed because its answer left the outcome unknown.
+        armed: Option<DeadlineToken>,
     },
     Written {
         slot: usize,
@@ -755,11 +758,11 @@ impl State {
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.retained
             .as_ref()
-            .is_some_and(|f| f.in_flight.deadline == token)
+            .is_some_and(|f| f.in_flight.deadline() == Some(token))
             || self
                 .control
                 .as_ref()
-                .is_some_and(|c| c.in_flight.deadline == token)
+                .is_some_and(|c| c.in_flight.deadline() == Some(token))
             || self.deliveries.deadline_is_live(token)
     }
 
@@ -1199,6 +1202,11 @@ impl Owner {
                     operation,
                     phase: CommandPhase::Indeterminate,
                     resolution: None,
+                    armed: if flight.in_flight.deadline().is_none() {
+                        Some(self.arm_deadline(draft)?)
+                    } else {
+                        None
+                    },
                 })));
             }
             _ => return Err(IMPOSSIBLE),
@@ -3421,6 +3429,11 @@ impl Owner {
                     operation,
                     phase: CommandPhase::Indeterminate,
                     resolution: None,
+                    armed: if in_flight.deadline().is_none() {
+                        Some(self.arm_deadline(draft)?)
+                    } else {
+                        None
+                    },
                 })))
             }
             _ => Err(IMPOSSIBLE),
@@ -3460,13 +3473,13 @@ impl Owner {
             .retained
             .as_ref()
             .map(|f| &f.in_flight)
-            .filter(|f| f.deadline == token)
+            .filter(|f| f.deadline() == Some(token))
             .or_else(|| {
                 self.pubsub
                     .control
                     .as_ref()
                     .map(|c| &c.in_flight)
-                    .filter(|f| f.deadline == token)
+                    .filter(|f| f.deadline() == Some(token))
                     .or_else(|| {
                         self.pubsub
                             .deliveries
@@ -3492,6 +3505,7 @@ impl Owner {
             operation: in_flight.operation,
             phase,
             resolution: Some((deadline, effect)),
+            armed: None,
         })))
     }
 
@@ -4403,6 +4417,7 @@ impl Owner {
                 operation,
                 phase,
                 resolution,
+                armed,
             } => {
                 if let Some(control) = self
                     .pubsub
@@ -4419,6 +4434,9 @@ impl Owner {
                         );
                         control.in_flight.answers = prev.with(effect);
                     }
+                    if let Some(deadline) = armed {
+                        control.in_flight.deadline = deadline;
+                    }
                 } else if let Some(flight) = self
                     .pubsub
                     .retained
@@ -4431,6 +4449,9 @@ impl Owner {
                         let prev =
                             core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
                         flight.in_flight.answers = prev.with(effect);
+                    }
+                    if let Some(deadline) = armed {
+                        flight.in_flight.deadline = deadline;
                     }
                 } else {
                     let slot = self.pubsub.deliveries.slot_by_op(operation).ok_or(stale)?;
@@ -4445,6 +4466,9 @@ impl Owner {
                                 let prev =
                                     core::mem::replace(&mut held.answers, Answers::new(effect));
                                 held.answers = prev.with(effect);
+                            }
+                            if let Some(deadline) = armed {
+                                held.deadline = deadline;
                             }
                         }
                     });

@@ -414,8 +414,23 @@ struct InFlight {
     /// `Submitted` or `Indeterminate`.
     phase: CommandPhase,
     /// The deadline armed for its result. Each resolution arms another.
+    /// [`NO_DEADLINE`] while the store adapter answers the operation's
+    /// `Persist` when it accepts it (`Owner::set_persist_answered_on_accept`):
+    /// a deadline is armed only if that answer leaves the outcome unknown.
+    /// Read through [`InFlight::deadline`].
     deadline: DeadlineToken,
     answers: Answers,
+}
+
+/// The token of an operation for which no deadline is armed. Deadline
+/// counters start at 1 and only grow, so no armed deadline has it.
+const NO_DEADLINE: DeadlineToken = DeadlineToken::new(0);
+
+impl InFlight {
+    /// The deadline armed for its result, if one is.
+    fn deadline(&self) -> Option<DeadlineToken> {
+        (self.deadline != NO_DEADLINE).then_some(self.deadline)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -967,6 +982,9 @@ enum Change {
         slot: usize,
         phase: CommandPhase,
         resolution: Option<(DeadlineToken, EffectId)>,
+        /// The first deadline of an operation whose `Persist` ran without
+        /// one, armed because its answer left the outcome unknown.
+        armed: Option<DeadlineToken>,
     },
     /// The durable termination of the exchange is submitted, after the
     /// one the store refused if there was one.
@@ -1239,6 +1257,9 @@ pub struct Owner {
     closed: BoundedQueue<ConnectionGeneration>,
     closed_set: BTreeSet<ConnectionGeneration>,
     resolution_delay: LogicalDuration,
+    /// The store adapter answers a business `Persist` when it accepts it,
+    /// before any later input: no deadline runs for it (record 0001).
+    persist_answered_on_accept: bool,
     pubsub: pubsub::State,
     receipts: receipts::State,
     wills: will::State,
@@ -1473,6 +1494,7 @@ impl Owner {
             closed,
             closed_set: BTreeSet::new(),
             resolution_delay: config.resolution_delay,
+            persist_answered_on_accept: false,
             pubsub,
             receipts,
             wills: will::State::new(),
@@ -1561,7 +1583,7 @@ impl Owner {
                     |token| {
                         flights
                             .iter()
-                            .find(|f| f.in_flight.deadline == token)
+                            .find(|f| f.in_flight.deadline() == Some(token))
                             .map(|f| f.in_flight.operation)
                     },
                 );
@@ -1933,19 +1955,23 @@ impl Owner {
             }
             SlotState::AdmissionPending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.insert((session, packet_id), index);
                 self.slot_by_op.insert(op, index);
-                self.slot_by_deadline.insert(dl, index);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.insert(dl, index);
+                }
                 self.unanswered_slots += 1;
                 self.pending_admissions += 1;
             }
             SlotState::ReleasePending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.insert((session, packet_id), index);
                 self.slot_by_op.insert(op, index);
-                self.slot_by_deadline.insert(dl, index);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.insert(dl, index);
+                }
             }
             SlotState::ReleaseRetry(_) => {
                 self.slot_by_key.insert((session, packet_id), index);
@@ -1973,19 +1999,23 @@ impl Owner {
             }
             SlotState::AdmissionPending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.remove(&(session, packet_id));
                 self.slot_by_op.remove(&op);
-                self.slot_by_deadline.remove(&dl);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.remove(&dl);
+                }
                 self.unanswered_slots = self.unanswered_slots.saturating_sub(1);
                 self.pending_admissions = self.pending_admissions.saturating_sub(1);
             }
             SlotState::ReleasePending(f) => {
                 let op = f.operation;
-                let dl = f.deadline;
+                let dl = f.deadline();
                 self.slot_by_key.remove(&(session, packet_id));
                 self.slot_by_op.remove(&op);
-                self.slot_by_deadline.remove(&dl);
+                if let Some(dl) = dl {
+                    self.slot_by_deadline.remove(&dl);
+                }
             }
             SlotState::ReleaseRetry(_) => {
                 self.slot_by_key.remove(&(session, packet_id));
@@ -2108,6 +2138,20 @@ impl Owner {
     #[must_use]
     pub fn last_observed_puback_ignored(&self) -> bool {
         self.last_observed_puback_ignored
+    }
+
+    /// States, for the run, that the store adapter answers every `Persist`
+    /// of a business command (not a session lifecycle or will command) when
+    /// it accepts it, before any later input of this owner. The owner then
+    /// arms no deadline for such a `Persist`: none could fire before its
+    /// answer. An answer that leaves the outcome unknown arms one.
+    pub fn set_persist_answered_on_accept(&mut self, answered: bool) {
+        self.persist_answered_on_accept = answered;
+    }
+
+    #[doc(hidden)]
+    pub fn persist_answered_on_accept(&self) -> bool {
+        self.persist_answered_on_accept
     }
 
     fn new_draft(&mut self) -> Draft {
@@ -3066,20 +3110,35 @@ impl Owner {
         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
             return Err(IMPOSSIBLE);
         };
+        let answered = self.persist_answered_on_accept
+            && !matches!(
+                recipe.get(),
+                Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
+            );
         let persist = draft.emit(|| Effect::Persist {
             command: Command { recipe, payload },
         })?;
-        let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(|| Effect::ArmDeadline {
-            token: deadline,
-            after: self.resolution_delay,
-        })?;
+        let deadline = if answered {
+            NO_DEADLINE
+        } else {
+            self.arm_deadline(draft)?
+        };
         Ok(InFlight {
             operation,
             phase,
             deadline,
             answers: Answers::new(persist),
         })
+    }
+
+    /// Draws a deadline token and arms it after the resolution delay.
+    fn arm_deadline(&self, draft: &mut Draft) -> Result<DeadlineToken, Stop> {
+        let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
+        draft.emit(|| Effect::ArmDeadline {
+            token: deadline,
+            after: self.resolution_delay,
+        })?;
+        Ok(deadline)
     }
 
     fn operation(&self, draft: &mut Draft) -> Result<OperationId, Stop> {
@@ -4047,6 +4106,11 @@ impl Owner {
                 slot: index,
                 phase: CommandPhase::Indeterminate,
                 resolution: None,
+                armed: if in_flight.deadline().is_none() {
+                    Some(self.arm_deadline(draft)?)
+                } else {
+                    None
+                },
             }),
             // S0 retires no identity space: the store cannot report that
             // the detail of a result the exchange waits for is gone.
@@ -4135,7 +4199,7 @@ impl Owner {
             .copied()
             .and_then(|index| {
                 let held = self.slots[index].in_flight()?;
-                (held.deadline == token).then_some((index, held))
+                (held.deadline() == Some(token)).then_some((index, held))
             });
         // A deadline of an operation that is resolved, or that a later
         // deadline replaced, is stale.
@@ -4160,6 +4224,7 @@ impl Owner {
             slot,
             phase,
             resolution: Some((deadline, resolution)),
+            armed: None,
         })
     }
 
@@ -4792,6 +4857,7 @@ impl Owner {
                 slot,
                 phase,
                 resolution,
+                armed,
             } => {
                 if !matches!(
                     self.slots.get(slot).map(|h| &h.state),
@@ -4814,6 +4880,9 @@ impl Owner {
                     in_flight.deadline = deadline;
                     let prev = core::mem::replace(&mut in_flight.answers, Answers::new(effect));
                     in_flight.answers = prev.with(effect);
+                }
+                if let Some(deadline) = armed {
+                    in_flight.deadline = deadline;
                 }
                 self.index_slot_state(slot);
                 if unknown_now && self.delegated_inline_by_op.contains_key(&operation) {

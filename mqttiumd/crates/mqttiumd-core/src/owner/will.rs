@@ -52,7 +52,7 @@ impl State {
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
         self.flight
             .as_ref()
-            .is_some_and(|flight| flight.in_flight.deadline == token)
+            .is_some_and(|flight| flight.in_flight.deadline() == Some(token))
     }
 }
 #[derive(Debug)]
@@ -89,7 +89,7 @@ impl Owner {
         self.wills
             .flight
             .as_ref()
-            .map(|flight| (flight.in_flight.operation, flight.in_flight.deadline))
+            .and_then(|flight| Some((flight.in_flight.operation, flight.in_flight.deadline()?)))
     }
     #[must_use]
     pub fn will_operation_is_live(&self, operation: OperationId) -> bool {
@@ -331,7 +331,7 @@ impl Owner {
             .wills
             .flight
             .as_ref()
-            .filter(|flight| flight.in_flight.deadline == token)
+            .filter(|flight| flight.in_flight.deadline() == Some(token))
         else {
             return Ok(None);
         };
