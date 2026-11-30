@@ -897,9 +897,14 @@ fn the_will_is_removed_after_a_disconnect_0x00() {
         Read1::Closed,
         "conformance-guard: disconnected"
     );
-    let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
-    // The surviving session holds no Will any more, before any reconnect.
+    // The surviving session holds no Will any more, judged first: before
+    // any further traffic and before any reconnect.
     let dormant = stored_wills(&broker, b"will-removed", 0);
+    assert!(
+        dormant == 0,
+        "conformance-assert: will-removed-after-normal-disconnect ({dormant} Will stored after the DISCONNECT)"
+    );
+    let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
     let mut again = Client::open(&broker);
     again.send(&v5_session_connect(b"will-removed", 0x00, false));
     let resumed = again.read();

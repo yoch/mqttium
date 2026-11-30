@@ -921,6 +921,21 @@ fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(V
     (suback, after, delivered)
 }
 
+/// The number of filters of the first SUBSCRIBE in `bytes` (each a
+/// two-byte length, the filter, then an options byte).
+fn request_filters(bytes: &[u8], level: u8) -> usize {
+    let (length, used) = read_varint(&bytes[1..]);
+    let body = &bytes[1 + used..1 + used + length];
+    // The identifier, then (MQTT 5) an empty property list.
+    let mut at = if level == V5 { 3 } else { 2 };
+    let mut count = 0;
+    while at + 2 <= body.len() {
+        at += 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]])) + 1;
+        count += 1;
+    }
+    count
+}
+
 /// What `filters_installed` observed: the SUBACK, the fence's SUBACK,
 /// the (topic, QoS) of each delivery, and the filters the store routes.
 type Installed = (Read1, Read1, Vec<(Vec<u8>, u8)>, Vec<Vec<u8>>);
@@ -936,6 +951,17 @@ fn filters_installed(level: u8, client_id: &[u8], request: Vec<u8>, topics: &[&[
     bytes.extend_from_slice(&subscribe_request(level, 10, b"c/m", 0));
     client.send(&bytes);
     let (suback, after) = (client.read(), client.read());
+    // A SUBACK without one code per filter of the request (its last byte
+    // per filter after the identifier) is judged at once: no delivery
+    // phase on a broker that answered the request wrongly.
+    let filters = request_filters(&bytes, level);
+    let codes = match &suback {
+        Read1::Packet(0x90, body) => body.len() - 2 - usize::from(level == V5),
+        _ => 0,
+    };
+    if codes != filters {
+        return (suback, after, Vec::new(), Vec::new());
+    }
     let mut publisher = connected(&broker, level, b"three-filters-publisher");
     for (index, topic) in topics.iter().copied().enumerate() {
         let id = 20 + index as u16;
