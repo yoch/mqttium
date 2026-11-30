@@ -5088,6 +5088,40 @@
         "runtime": "connect-outside-profile-kept-open"
       },
       "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_held_copy_is_delivered_with_its_remaining_message_expiry",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_held_copy_is_delivered_with_its_remaining_message_expiry"
+      },
+      "assertion": "message-expiry-decremented",
+      "mutant": {
+        "runtime": "message-expiry-as-received"
+      },
+      "mutant_does": "The writer gives a held MQTT 5 PUBLISH the Message Expiry Interval as received, not the remaining one"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "an_unacknowledged_qos1_publish_is_sent_again",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "an_unacknowledged_qos1_publish_is_sent_again"
+      },
+      "assertion": "unacknowledged-kept",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.2-3.mutant"
+      },
+      "mutant_does": "A QoS 1 PUBLISH that may have been sent and has no PUBACK is discarded, as if acknowledged, when it is to be sent again"
     }
   ]
 }

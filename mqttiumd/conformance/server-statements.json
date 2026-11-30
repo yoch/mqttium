@@ -1965,6 +1965,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_held_copy_is_delivered_with_its_remaining_message_expiry",
+            "assertion": "message-expiry-decremented"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/net.rs",
             "test": "first_positive_progress_freezes_the_value_and_finishes_after_expiry"
           },
@@ -1973,7 +1978,9 @@
             "test": "publication_expiry_encoding_keeps_zero_present_and_exposes_only_its_value"
           }
         ],
-        "note": "The writer replaces the interval by the remaining lifetime at the first byte it sends."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_held_copy_is_delivered_with_its_remaining_message_expiry`): a QoS 1 publication with Message Expiry Interval 600 s, held 2.2 s for an offline session, is delivered on resume with an interval of at least 590 and less than 600 (`message-expiry-decremented`). Runtime mutant `message-expiry-as-received` at the writer's last decision (`net.rs:prepare_expiry`, which overwrites the interval the encoder computed). The encoder also computes the remaining interval when the frame is built: a frame built and written at once shows no difference between the two, so the mutant sits where the value is final. Previous note: The writer replaces the interval by the remaining lifetime at the first byte it sends.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.3.2-7",
@@ -3701,6 +3708,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "an_unacknowledged_qos1_publish_is_sent_again",
+            "assertion": "unacknowledged-kept"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -3709,7 +3721,9 @@
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           }
         ],
-        "note": "A delivery stays owed until its PUBACK is committed: it is replayed after a reconnection and holds its window slot."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_unacknowledged_qos1_publish_is_sent_again`): a QoS 1 delivery sent to a persistent session and not acknowledged before the connection is lost is delivered again on resume, before marker rounds end (`unacknowledged-kept`). Core diff mutant `MQTT-4.3.2-3.mutant` (`owner/pubsub.rs:plan_delivery_emit`: a QoS 1 delivery that may have started is discarded as acknowledged when it is to be sent again). Why the closing wave's mutant survived: it was the QoS 1 copy of the MQTT-4.3.3-3 diff, which also requires `delivery.frame.is_none()`; that holds after a broker restart (the 4.3.3-3 witness) but not on a reconnection to the same process, where the delivery keeps its encoded frame, so the guarded branch was never taken. The window slot held until the PUBACK is asserted in the core test cited below. Previous note: A delivery stays owed until its PUBACK is committed: it is replayed after a reconnection and holds its window slot.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-4.3.2-4",

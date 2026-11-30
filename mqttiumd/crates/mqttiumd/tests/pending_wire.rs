@@ -1598,6 +1598,41 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     );
 }
 
+/// MQTT-3.3.2-6: a copy held 2.2 s for an offline session, published with
+/// a Message Expiry Interval of 600 s, is delivered with the interval
+/// minus the time it waited (at least 590, less than 600).
+#[test]
+fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"remaining-client");
+    subscribe(&mut first, V5, 1, b"rx/t", 1, 1);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut publisher = connected(&broker, V5, b"remaining-publisher");
+    publish_acknowledged(
+        &mut publisher,
+        V5,
+        1,
+        b"rx/t",
+        &[0x02, 0, 0, 0x02, 0x58],
+        b"waited",
+    );
+    std::thread::sleep(Duration::from_millis(2200));
+    let (mut second, present) = session(&broker, 0x00, b"remaining-client");
+    assert!(present, "conformance-guard: session-resumed");
+    let read = forwarded(&mut second, V5);
+    assert!(read.payload == b"waited", "conformance-guard: delivered");
+    let interval = read
+        .properties
+        .iter()
+        .find(|(id, _)| *id == 0x02)
+        .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+    assert!(
+        interval.is_some_and(|seconds| (590..600).contains(&seconds)),
+        "conformance-assert: message-expiry-decremented (sent {interval:?} after 2.2 s of a 600 s interval)"
+    );
+}
+
 #[test]
 fn a_legacy_clean_session_0_resumes_the_stored_session() {
     let broker = Broker::start();

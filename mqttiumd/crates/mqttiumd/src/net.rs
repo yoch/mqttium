@@ -3419,6 +3419,14 @@ fn prepare_expiry(
             ));
         }
     };
+    #[cfg(feature = "mutants")]
+    let remaining = if field.is_some()
+        && crate::mutant::active(crate::mutant::Mutant::MessageExpiryAsReceived)
+    {
+        expiry.expiry.interval
+    } else {
+        remaining
+    };
     if let Some(field) = field {
         field.copy_from_slice(&remaining.to_be_bytes());
     }

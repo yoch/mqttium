@@ -510,6 +510,8 @@ mutants! {
         "A Variable Byte Integer inside a packet (such as a Property Length) may use more bytes than its value needs (MQTT-1.5.5-1).";
     RemainingLengthNoncanonicalAccepted => "remaining-length-noncanonical-accepted",
         "A Remaining Length may use more bytes than its value needs (MQTT-1.5.5-1).";
+    MessageExpiryAsReceived => "message-expiry-as-received",
+        "The writer gives a held MQTT 5 PUBLISH the Message Expiry Interval as received, not the remaining one (MQTT-3.3.2-6).";
     LegacyPubackIdentifierShifted => "legacy-puback-identifier-shifted",
         "An MQTT 3.1.1 PUBACK carries the identifier of its PUBLISH plus one (MQTT 3.1.1 MQTT-2.3.1-6).";
     LegacyPubrecIdentifierSwapped => "legacy-pubrec-identifier-swapped",
