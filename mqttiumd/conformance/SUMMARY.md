@@ -19,8 +19,8 @@ certification.
 | - | -: | -: |
 | `covered` | 190 | 113 |
 | of which `direct` | 125 | 83 |
-| `direct`, certified (witness and killed mutant) | 111 | 77 |
-| `direct`, pending certification | 14 | 6 |
+| `direct`, certified (witness and killed mutant) | 122 | 81 |
+| `direct`, pending certification | 3 | 2 |
 | of which `partial` | 13 | 20 |
 | not reviewed | 52 | 10 |
 | `implemented-untested` | 0 | 1 |

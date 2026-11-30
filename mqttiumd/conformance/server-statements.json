@@ -172,6 +172,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "every_acknowledgement_keeps_the_identifier_of_its_publish",
+            "assertion": "acks-same-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_new_identifier_after_received_puback_does_not_exceed_receive_maximum"
           },
@@ -189,7 +194,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "PUBACK and PUBREC are read from the socket with the identifier of their PUBLISH; PUBCOMP and the broker's own PUBREL are asserted at core level."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::every_acknowledgement_keeps_the_identifier_of_its_publish`): the PUBACK of a QoS 1 PUBLISH 0x0A0B, the PUBREC and PUBCOMP of a QoS 2 PUBLISH 0x0C0D carry those identifiers, and the PUBREL the subscriber reads carries the identifier of its PUBLISH (`acks-same-identifier`). Runtime mutant `ack-identifier-high-byte-cleared`. Previous note: PUBACK and PUBREC are read from the socket with the identifier of their PUBLISH; PUBCOMP and the broker's own PUBREL are asserted at core level."
       },
       {
         "id": "MQTT-2.2.1-6",
@@ -318,6 +324,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "clean_start_1_discards_the_stored_session",
+            "assertion": "clean-start-new-session"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id"
           },
@@ -331,7 +342,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Clean Start replaces a stored session by a new one with Session Present 0. The socket-level test exists in the `test-hooks` build only; the store and core tests run in both."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_1_discards_the_stored_session`): a session (expiry 300 s) subscribed to cs/old and left by DISCONNECT 0x00 is reconnected with Clean Start 1: CONNACK Session Present 0, and a publication on cs/old is not delivered before the marker on the new subscription (`clean-start-new-session`). Runtime mutant `clean-start-read-as-0`. Previous note: Clean Start replaces a stored session by a new one with Session Present 0. The socket-level test exists in the `test-hooks` build only; the store and core tests run in both."
       },
       {
         "id": "MQTT-3.1.2-5",
@@ -630,6 +642,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_session_with_an_expiry_is_kept_after_its_connection_closes",
+            "assertion": "session-stored-after-close"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport"
           },
@@ -643,7 +660,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "A session with a finite or infinite interval survives its connection and a graceful stop; one with interval 0 does not."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_with_an_expiry_is_kept_after_its_connection_closes`): a session of expiry 300 s subscribed at QoS 1 loses its connection without DISCONNECT; a QoS 1 message published meanwhile is delivered after the reconnection with Clean Start 0 (Session Present 1), within 40 marker rounds (`session-stored-after-close`). Runtime mutant `session-expiry-dropped`. Previous note: A session with a finite or infinite interval survives its connection and a graceful stop; one with interval 0 does not."
       },
       {
         "id": "MQTT-3.1.2-24",
@@ -1033,6 +1051,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "an_accepted_connect_is_answered_with_reason_0x00",
+            "assertion": "connack-success-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "concatenated_fresh_connect_and_publish_wait_for_confirmed_session_creation"
           },
@@ -1042,7 +1065,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "An accepted CONNECT is answered with CONNACK reason 0x00, on the runtime and on the real executable."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_accepted_connect_is_answered_with_reason_0x00`): an accepted CONNECT is answered with a CONNACK of flags 0 and Reason Code 0x00 (`connack-success-0`). Runtime mutant `connack-success-reason-nonzero`. Previous note: An accepted CONNECT is answered with CONNACK reason 0x00, on the runtime and on the real executable."
       },
       {
         "id": "MQTT-3.1.4-6",
@@ -1759,6 +1783,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_copy_whose_message_expiry_passed_offline_is_not_delivered",
+            "assertion": "expired-copy-deleted"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/net.rs",
             "test": "expired_queued_publication_is_disposed_without_closing_the_transport"
           },
@@ -1772,7 +1801,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "An expired copy is disposed before its first byte, on the write path and in the store."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_copy_whose_message_expiry_passed_offline_is_not_delivered`): for an offline session, a QoS 1 copy of Message Expiry 1 s then one of 600 s; reconnected after 2.5 s, the first delivery is the 600 s one (`expired-copy-deleted`). Runtime mutant `message-expiry-ignored`. Previous note: An expired copy is disposed before its first byte, on the write path and in the store."
       },
       {
         "id": "MQTT-3.3.2-6",
@@ -2591,6 +2621,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_subscribe_of_several_filters_gets_one_suback",
+            "assertion": "one-suback-for-all-filters"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -2608,7 +2643,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Several filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_subscribe_of_several_filters_gets_one_suback`): a SUBSCRIBE of three filters followed by a PINGREQ is answered with one SUBACK carrying the three codes, then the PINGRESP (`one-suback-for-all-filters`). Runtime mutant `suback-split`. Previous note: Several filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
         "id": "MQTT-3.8.4-6",
@@ -2705,12 +2741,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters",
+            "assertion": "suback-order"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           }
         ],
         "evidence_kind": "direct",
-        "note": "Core level: the results [2, 0] follow the order of the two filters."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): a SUBSCRIBE of c/0, c/1, c/2 at QoS 0, 1, 2 is answered with the codes [0, 1, 2] in that order (`suback-order`). Runtime mutant `suback-codes-reversed`. Previous note: Core level: the results [2, 0] follow the order of the two filters."
       },
       {
         "id": "MQTT-3.9.3-2",
@@ -2718,6 +2760,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters",
+            "assertion": "suback-reason-in-set"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
@@ -2732,7 +2779,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "The broker produces a granted QoS, 0x87, 0x8F or 0x97; the QoS and 0x97 results are asserted, the other two are not. The core's 0x9E for a `$share/` filter no longer reaches a MQTT 5 SUBACK since 81acd13: such a SUBSCRIBE is a Protocol Error."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): every code of the SUBACK of three filters is a Subscribe Reason Code (`suback-reason-in-set`). Runtime mutant `suback-unsuback-code`. Previous note: The broker produces a granted QoS, 0x87, 0x8F or 0x97; the QoS and 0x97 results are asserted, the other two are not. The core's 0x9E for a `$share/` filter no longer reaches a MQTT 5 SUBACK since 81acd13: such a SUBSCRIBE is a Protocol Error."
       },
       {
         "id": "MQTT-3.10.1-1",
@@ -2847,6 +2895,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "an_unsubscribe_of_several_filters_gets_one_unsuback",
+            "assertion": "unsuback-sent"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -2860,7 +2913,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Core level: each UNSUBSCRIBE produces an UNSUBACK. On a socket, an UNSUBSCRIBE of nine filters and one of sixty-five are each answered with one UNSUBACK that carries a code per filter."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_unsubscribe_of_several_filters_gets_one_unsuback`): an UNSUBSCRIBE is answered with an UNSUBACK of its identifier (`unsuback-sent`). Runtime mutant `unsuback-written-as-suback`. Previous note: Core level: each UNSUBSCRIBE produces an UNSUBACK. On a socket, an UNSUBSCRIBE of nine filters and one of sixty-five are each answered with one UNSUBACK that carries a code per filter."
       },
       {
         "id": "MQTT-3.10.4-5",
@@ -2894,6 +2948,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "an_unsubscribe_of_several_filters_gets_one_unsuback",
+            "assertion": "one-unsuback-for-all-filters"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           },
@@ -2906,11 +2965,12 @@
             "test": "a_request_of_sixty_five_filters_is_served_and_acknowledged_once"
           }
         ],
-        "evidence_kind": "direct",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
-        "note": "A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_unsubscribe_of_several_filters_gets_one_unsuback`): an UNSUBSCRIBE of u/1, u/2 and the absent u/none followed by a PINGREQ is answered with one UNSUBACK [0x00, 0x00, 0x11], then the PINGRESP; QoS 0 publications on u/1, u/2, u/keep then reach the client on u/keep first (`one-unsuback-for-all-filters`). Runtime mutant `unsuback-split`. Previous note: A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
         "id": "MQTT-3.11.2-1",
@@ -3019,6 +3079,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_refusal_pipelined_behind_connect_comes_after_the_connack",
+            "assertion": "connack-before-disconnect"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "fresh_connect_pipeline_cannot_send_disconnect_before_core_connack"
           },
@@ -3028,7 +3093,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT."
       },
       {
         "id": "MQTT-3.14.1-1",
@@ -4613,6 +4679,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_clean_session_0_resumes_the_stored_session",
+            "assertion": "legacy-session-resumed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           },
@@ -4626,7 +4697,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "CleanSession 0 decodes to a session that never expires; resumption and storage are asserted on the runtime. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_clean_session_0_resumes_the_stored_session`, level 4): a CleanSession 0 session subscribed at QoS 1 loses its connection; a message published meanwhile (MQTT 5 publisher) is delivered after the CleanSession 0 reconnection (Session Present 1), within 40 marker rounds (`legacy-session-resumed`). Runtime mutant `legacy-clean-session-0-read-as-1`. Previous note: CleanSession 0 decodes to a session that never expires; resumption and storage are asserted on the runtime. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.2-5",
@@ -5851,6 +5923,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_subscribe_of_several_filters_gets_one_suback",
+            "assertion": "legacy-one-suback-for-all-filters"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -5864,7 +5941,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "Core level: two filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_subscribe_of_several_filters_gets_one_suback`, level 4): a SUBSCRIBE of three filters followed by a PINGREQ is answered with one SUBACK carrying the three return codes, then the PINGRESP (`legacy-one-suback-for-all-filters`). Runtime mutant `legacy-suback-split`. Previous note: Core level: two filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
         "id": "MQTT-3.8.4-5",
@@ -5872,6 +5950,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_suback_has_a_return_code_per_filter",
+            "assertion": "legacy-code-per-filter"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
@@ -5882,7 +5965,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "One return code per filter: the granted QoS, or 0x80 for any failure."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_suback_has_a_return_code_per_filter`, level 4): the SUBACK of three filters has three return codes, each a granted QoS or 0x80 (`legacy-code-per-filter`). Runtime mutant `legacy-suback-code-dropped`. Previous note: One return code per filter: the granted QoS, or 0x80 for any failure."
       },
       {
         "id": "MQTT-3.8.4-6",
@@ -6113,6 +6197,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_unsubscribe_of_several_filters_gets_one_unsuback",
+            "assertion": "legacy-one-unsuback-for-all-filters"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/reactor_wake.rs",
             "test": "a_request_with_many_filters_is_served_like_its_unit_requests"
           },
@@ -6121,11 +6210,12 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "evidence_kind": "direct",
         "code": [
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
-        "note": "A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_unsubscribe_of_several_filters_gets_one_unsuback`, level 4): an UNSUBSCRIBE of three filters followed by a PINGREQ is answered with one UNSUBACK, then the PINGRESP; the removed filters receive nothing before u/keep (`legacy-one-unsuback-for-all-filters`). Runtime mutant `legacy-unsuback-split`. Previous note: A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
         "id": "MQTT-3.12.4-1",
