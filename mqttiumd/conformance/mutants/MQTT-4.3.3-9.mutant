@@ -1,0 +1,18 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+index dceec1e7..ff2d786d 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
+@@ -3942,9 +3942,11 @@ impl Owner {
+                         });
+                     }
+                     self.plan_answer(slot, frame, draft)?;
+-                    return Ok(Change::End {
++                    // MUTANT MQTT-4.3.3-9: the refused exchange is kept, so the
++                    // next PUBLISH with its identifier is taken for its copy.
++                    return Ok(Change::Committed {
+                         slot: index,
+-                        finished,
++                        admission: finished,
+                     });
+                 }
+                 // The exchange is still durably open and the client will

@@ -1,0 +1,68 @@
+{
+  "schema": "mqttiumd-conformance-claims/1",
+  "_comment": "Each claim is keyed (version, statement, witness, assertion). A register row is certified only when every citation it has is one of these claims and conformance/run.py --verify-mutants wrote a current receipt for it: the baseline passes, the guard is reached on both runs, and the mutant (a product-only patch) fails at the named assertion. See README.md.",
+  "claims": [
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-28",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/outgoing-information-and-aliases-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-outgoing-information-and-aliases-v5.toml"
+      },
+      "assertion": "no-response-information",
+      "mutant": "mqttiumd/conformance/mutants/MQTT-3.1.2-28.mutant",
+      "mutant_does": "Every CONNACK carries Response Information"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-27",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/outgoing-information-and-aliases-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-outgoing-information-and-aliases-v5.toml"
+      },
+      "assertion": "no-alias-without-maximum",
+      "mutant": "mqttiumd/conformance/mutants/MQTT-3.1.2-27.mutant",
+      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 1 with its topic name, whatever the client allowed"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-8",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/outgoing-information-and-aliases-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-outgoing-information-and-aliases-v5.toml"
+      },
+      "assertion": "alias-never-zero",
+      "mutant": "mqttiumd/conformance/mutants/MQTT-3.3.2-8.mutant",
+      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 0 with its topic name"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-11",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/outgoing-information-and-aliases-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-outgoing-information-and-aliases-v5.toml"
+      },
+      "assertion": "alias-within-maximum",
+      "mutant": "mqttiumd/conformance/mutants/MQTT-3.3.2-11.mutant",
+      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 2 with its topic name, above a maximum of 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-9",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+        "test": "a_refused_qos2_publish_identifier_can_start_a_new_admission",
+        "package": "mqttiumd-core",
+        "path": "owner::tests::a_refused_qos2_publish_identifier_can_start_a_new_admission"
+      },
+      "assertion": "second-use-admitted",
+      "mutant": "mqttiumd/conformance/mutants/MQTT-4.3.3-9.mutant",
+      "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy"
+    }
+  ]
+}

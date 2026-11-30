@@ -9,10 +9,17 @@ where a machine can: the statement set, the fields, and every citation.
     python3 mqttiumd/conformance/check.py             # check, rewrite SUMMARY.md
     python3 mqttiumd/conformance/check.py --check     # check only (what CI runs)
     python3 mqttiumd/conformance/check.py --selftest  # the checker refuses bad input
+    python3 mqttiumd/conformance/check.py --check --receipts DIR  # certified rows, against run.py's receipts
 
-Standard library only. It does not run any test and proves no behaviour:
-it shows that each cited test and file exists, not that the test passes
-or that it is sufficient.
+Standard library only. Without `--receipts` it runs no test and proves no
+behaviour: it shows that each cited test and file exists, not that the test
+passes or that it is sufficient. A row marked `certification: "certified"`
+must cite, for every piece of its evidence, a claim of `claims.json` keyed
+(version, statement, witness, assertion) whose witness defines that
+assertion and whose mutant is a product-only patch; `--receipts DIR` then
+requires, for each such claim, a receipt written by `conformance/run.py
+--verify-mutants` for the current tree that shows the baseline passing, the
+guard reached on both runs and the mutant failing at that assertion.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -47,16 +55,24 @@ ENTRY_KEYS = {
     "status",
     "evidence",
     "evidence_kind",
+    "certification",
     "code",
     "note",
 }
-REQUIRED_KEYS = ENTRY_KEYS - {"code", "evidence_kind"}
+REQUIRED_KEYS = ENTRY_KEYS - {"code", "evidence_kind", "certification"}
 # What a reader who compared the cited tests with the statement found:
 # they assert the statement on its own precondition (direct), or part of
 # it, or something it has to be inferred from (partial). A covered row
 # without a kind has not been read that way.
 EVIDENCE_KINDS = ("direct", "partial")
 EVIDENCE_KEYS = {"file", "test"}
+# Certification evidence: a native test with the assertion it names in a
+# `conformance-assert:` message, or a wire witness and one of its assertions.
+NATIVE_KEYS = {"file", "test", "assertion"}
+WIRE_KEYS = {"wire", "assertion"}
+CERTIFIED = "certified"
+CLAIMS = "mqttiumd/conformance/claims.json"
+WITNESSES = "mqttiumd/conformance/witnesses"
 # Frozen receptions (ADR 0044) are not maintained against the runtime:
 # they may be named in a note, never counted as evidence.
 FROZEN = "mqttiumd/tests/system/"
@@ -207,11 +223,26 @@ def check_fields(entry: dict, where: str, errors: list[str]) -> bool:
             errors.append(
                 f"{where}: only a covered statement has an evidence_kind, not a {status} one"
             )
+    if "certification" in entry:
+        if entry["certification"] != CERTIFIED:
+            errors.append(f"{where}: certification is {CERTIFIED!r} or absent")
+        elif status != "covered" or entry.get("evidence_kind") != "direct":
+            errors.append(f"{where}: only a covered direct statement is certified")
     return True
 
 
 def check_citation(root: Path, item, where: str, errors: list[str]) -> tuple | None:
     """One evidence entry. Returns its (file, test) pair when well formed."""
+    if isinstance(item, dict) and set(item) == WIRE_KEYS:
+        if not all(isinstance(item[k], str) and item[k] for k in WIRE_KEYS):
+            errors.append(f"{where}: a wire citation names a witness and an assertion")
+            return None
+        return item["wire"], item["assertion"]
+    if isinstance(item, dict) and set(item) == NATIVE_KEYS:
+        if not isinstance(item["assertion"], str) or not item["assertion"]:
+            errors.append(f"{where}: a native certified citation names its assertion")
+            return None
+        item = {"file": item["file"], "test": item["test"]}
     if not isinstance(item, dict) or set(item) != EVIDENCE_KEYS:
         errors.append(f'{where}: an evidence entry is {{"file": ..., "test": ...}}')
         return None
@@ -269,7 +300,105 @@ def check_code(root: Path, entry: dict, where: str, errors: list[str]) -> None:
             errors.append(f"{where}: {relative} does not contain {symbol!r}")
 
 
-def check_entry(root: Path, version: str, entry, errors: list[str]) -> None:
+def _gate(root: Path):
+    """The runner and witness loader of the tree being checked."""
+    sys.path.insert(0, str(root / "mqttiumd" / "conformance"))
+    try:
+        import run as gate_run  # noqa: PLC0415
+        import wire_witness  # noqa: PLC0415
+    finally:
+        sys.path.pop(0)
+    return gate_run, wire_witness
+
+
+def load_claims(root: Path, errors: list[str]) -> list[dict]:
+    path = root / CLAIMS
+    if not path.is_file():
+        return []
+    data = read_json(path, errors, "claims")
+    if data is None:
+        return []
+    if not isinstance(data, dict) or data.get("schema") != "mqttiumd-conformance-claims/1":
+        errors.append(f"claims: {CLAIMS} has an unknown schema")
+        return []
+    return data.get("claims", [])
+
+
+def claim_witness(claim: dict) -> str:
+    witness = claim.get("witness", {})
+    if witness.get("kind") == "wire":
+        return witness.get("scenario", "")
+    return f"{witness.get('file')}::{witness.get('test')}"
+
+
+def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
+    """Every claim of `claims.json`: its witness defines the assertion for
+    the statement, and its mutant is a product-only patch. Returns the
+    claims keyed (version, statement, witness, assertion)."""
+    keyed: dict = {}
+    if not claims:
+        return keyed
+    gate_run, wire_witness = _gate(root)
+    for index, claim in enumerate(claims):
+        where = f"claim {index + 1}"
+        try:
+            version, statement, assertion = claim["version"], claim["statement"], claim["assertion"]
+            witness, mutant = claim["witness"], claim["mutant"]
+        except (KeyError, TypeError):
+            errors.append(f"{where}: a claim has version, statement, witness, assertion and mutant")
+            continue
+        key = (version, statement, claim_witness(claim), assertion)
+        where = f"claim {':'.join(key)}"
+        if key in keyed:
+            errors.append(f"{where}: claimed twice")
+        keyed[key] = claim
+        path = repo_file(root, witness.get("file"), errors, where)
+        if path is None:
+            continue
+        if witness.get("kind") == "wire":
+            try:
+                loaded = wire_witness.load(path)
+            except wire_witness.WitnessError as error:
+                errors.append(f"{where}: {error}")
+                continue
+            if loaded.name != witness.get("scenario"):
+                errors.append(f"{where}: {witness['file']} defines {loaded.name}, not {witness.get('scenario')}")
+            found = loaded.assertions.get(assertion)
+            if found is None or found.statement != statement or loaded.version != version:
+                errors.append(f"{where}: the witness has no assertion {assertion} for MQTT {version} {statement}")
+        elif witness.get("kind") == "native":
+            if not has_test(path, witness.get("test", "")):
+                errors.append(f"{where}: {witness['file']} has no test function named {witness.get('test')}")
+            elif f"conformance-assert: {assertion}" not in path.read_text(encoding="utf-8"):
+                errors.append(f"{where}: {witness['file']} never names conformance-assert: {assertion}")
+        else:
+            errors.append(f"{where}: a witness is wire or native")
+        patch = repo_file(root, mutant, errors, where)
+        if patch is not None:
+            for problem in gate_run.check_mutant(patch.read_text(encoding="utf-8")):
+                errors.append(f"{where}: mutant {mutant}: {problem}")
+    return keyed
+
+
+def certified_claims(version: str, entry: dict, keyed: dict, where: str, errors: list[str]) -> list[dict]:
+    """The claims behind a certified row, one per piece of evidence."""
+    found = []
+    for item in entry.get("evidence", []):
+        if not isinstance(item, dict) or "assertion" not in item:
+            # A plain citation stays as complementary evidence: it certifies nothing.
+            continue
+        witness = item["wire"] if "wire" in item else f"{item.get('file')}::{item.get('test')}"
+        claim = keyed.get((version, entry["id"], witness, item["assertion"]))
+        if claim is None:
+            errors.append(f"{where}: no claim in {CLAIMS} for {witness} {item['assertion']}")
+        else:
+            found.append(claim)
+    if not found:
+        errors.append(f"{where}: a certified statement cites at least one claim (a citation with its assertion)")
+    return found
+
+
+def check_entry(root: Path, version: str, entry, errors: list[str], keyed=None, certified=None) -> None:
     if not isinstance(entry, dict):
         errors.append(f"{version}: an entry is not an object")
         return
@@ -277,6 +406,41 @@ def check_entry(root: Path, version: str, entry, errors: list[str]) -> None:
     if check_fields(entry, where, errors):
         check_evidence(root, entry, where, errors)
         check_code(root, entry, where, errors)
+        cited = [item for item in entry.get("evidence", []) if isinstance(item, dict) and "assertion" in item]
+        if entry.get("certification") == CERTIFIED and entry["status"] == "covered":
+            claims = certified_claims(version, entry, keyed or {}, where, errors)
+            if certified is not None:
+                certified.extend(claims)
+        elif cited:
+            errors.append(f"{where}: an assertion-keyed citation is certification evidence; "
+                          f"the row is not certified")
+
+
+def check_receipts(root: Path, claims: list[dict], directory: Path, errors: list[str]) -> None:
+    """Each claim of a certified row has a receipt of run.py for this tree."""
+    gate_run, _ = _gate(root)
+    receipts = {}
+    for path in sorted(directory.glob("receipts/*.json")) + sorted(directory.glob("*.json")):
+        data = read_json(path, errors, "receipt")
+        if isinstance(data, dict) and data.get("schema") == gate_run.SCHEMA:
+            receipts[data.get("claim")] = data
+    for claim in claims:
+        key = f"{claim['version']}:{claim['statement']}:{claim_witness(claim)}:{claim['assertion']}"
+        receipt = receipts.get(key)
+        if receipt is None:
+            errors.append(f"receipt {key}: missing from {directory}")
+            continue
+        ok, why = gate_run.certified(receipt)
+        if not ok:
+            errors.append(f"receipt {key}: not certified: {why}")
+        try:
+            current = gate_run.digests(claim, root=root)
+        except (OSError, subprocess.CalledProcessError) as error:
+            errors.append(f"receipt {key}: cannot compute the current digests: {error}")
+            continue
+        if receipt.get("digests") != current:
+            stale = sorted(k for k in current if receipt.get("digests", {}).get(k) != current[k])
+            errors.append(f"receipt {key}: stale ({', '.join(stale)} changed since it was written)")
 
 
 def check_statement_set(version: str, ids: list, expected: list[str], errors: list[str]) -> None:
@@ -302,7 +466,7 @@ def check_statement_set(version: str, ids: list, expected: list[str], errors: li
         )
 
 
-def validate(root: Path) -> tuple[dict, list[str]]:
+def validate(root: Path, receipts: Path | None = None) -> tuple[dict, list[str]]:
     """Read and check the register. Returns it with every error found."""
     errors: list[str] = []
     sources = source_ids(root, errors)
@@ -321,8 +485,13 @@ def validate(root: Path) -> tuple[dict, list[str]]:
             continue
         ids = [entry.get("id") if isinstance(entry, dict) else None for entry in entries]
         check_statement_set(version, ids, expected, errors)
-        for entry in entries:
-            check_entry(root, version, entry, errors)
+    keyed = check_claims(root, load_claims(root, errors), errors)
+    certified: list[dict] = []
+    for version in sources:
+        for entry in versions.get(version) or []:
+            check_entry(root, version, entry, errors, keyed, certified)
+    if receipts is not None:
+        check_receipts(root, certified, receipts, errors)
     return register, errors
 
 
@@ -341,6 +510,10 @@ def count_kind(entries: list[dict], kind: str | None) -> int:
         for entry in entries
         if entry["status"] == "covered" and entry.get("evidence_kind") == kind
     )
+
+
+def count_certified(entries: list[dict]) -> int:
+    return sum(1 for entry in entries if entry.get("certification") == CERTIFIED)
 
 
 SECTIONS = (
@@ -377,6 +550,20 @@ def render_counts(versions: dict) -> list[str]:
         ):
             counts = [str(count_kind(versions[version], kind)) for version in SOURCES]
             lines.append(f"| {label} | " + " | ".join(counts) + " |")
+            if kind == "direct":
+                certified = [count_certified(versions[version]) for version in SOURCES]
+                pending = [
+                    count_kind(versions[version], "direct") - certified[index]
+                    for index, version in enumerate(SOURCES)
+                ]
+                lines.append(
+                    "| `direct`, certified (witness and killed mutant) | "
+                    + " | ".join(map(str, certified))
+                    + " |"
+                )
+                lines.append(
+                    "| `direct`, pending certification | " + " | ".join(map(str, pending)) + " |"
+                )
     totals = [str(len(versions[version])) for version in SOURCES]
     binding = [
         str(sum(1 for entry in versions[version] if entry["applies_to_server"]))
@@ -424,6 +611,10 @@ def render_summary(register: dict) -> str:
         "compared the cited tests with the statement: `direct` when they assert it on",
         "its own precondition, `partial` when they assert part of it or something it",
         "is inferred from. The others are not reviewed, which is not a third kind.",
+        "A `direct` row is certified only when each of its citations is a claim of",
+        "`claims.json` whose witness passes and whose own mutant fails at its",
+        "assertion (`conformance/run.py --verify-mutants`); the others are pending",
+        "certification.",
         "",
     ]
     lines += render_counts(versions)
@@ -432,8 +623,8 @@ def render_summary(register: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run(root: Path, check_only: bool, out=sys.stdout) -> int:
-    register, errors = validate(root)
+def run(root: Path, check_only: bool, out=sys.stdout, receipts: Path | None = None) -> int:
+    register, errors = validate(root, receipts)
     if errors:
         raise Refused(errors)
     summary = render_summary(register)
@@ -451,9 +642,11 @@ def run(root: Path, check_only: bool, out=sys.stdout) -> int:
         kinds = ", ".join(f"{kind} {count_kind(entries, kind)}" for kind in EVIDENCE_KINDS)
         print(
             f"MQTT {version}: evidence of the covered rows: {kinds}, "
-            f"not reviewed {count_kind(entries, None)}",
+            f"not reviewed {count_kind(entries, None)}; certified {count_certified(entries)}",
             file=out,
         )
+    if receipts is not None:
+        print(f"receipts: every certified claim has a current receipt in {receipts}", file=out)
     return 0
 
 
@@ -720,11 +913,17 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument(
         "--selftest", action="store_true", help="show that the checker refuses bad input"
     )
+    parser.add_argument(
+        "--receipts",
+        type=Path,
+        metavar="DIR",
+        help="also require a current receipt of conformance/run.py for every certified claim",
+    )
     arguments = parser.parse_args(argv)
     if arguments.selftest:
         return selftest()
     try:
-        return run(repository_root(), check_only=arguments.check)
+        return run(repository_root(), check_only=arguments.check, receipts=arguments.receipts)
     except Refused as refused:
         for error in refused.errors:
             print(f"error: {error}", file=sys.stderr)

@@ -8,25 +8,73 @@ The covered rows are counted by the kind of their evidence where someone
 compared the cited tests with the statement: `direct` when they assert it on
 its own precondition, `partial` when they assert part of it or something it
 is inferred from. The others are not reviewed, which is not a third kind.
+A `direct` row is certified only when each of its citations is a claim of
+`claims.json` whose witness passes and whose own mutant fails at its
+assertion (`conformance/run.py --verify-mutants`); the others are pending
+certification.
 
 ## Counts
 
 | Status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| `covered` | 149 | 84 |
-| of which `direct` | 14 | 6 |
+| `covered` | 138 | 83 |
+| of which `direct` | 19 | 6 |
+| `direct`, certified (witness and killed mutant) | 5 | 0 |
+| `direct`, pending certification | 14 | 6 |
 | of which `partial` | 9 | 15 |
-| not reviewed | 126 | 63 |
+| not reviewed | 110 | 62 |
 | `implemented-untested` | 41 | 30 |
 | `profile-refused` | 28 | 8 |
-| `open` | 0 | 0 |
+| `open` | 11 | 1 |
 | `not-applicable` | 33 | 17 |
 | statements | 251 | 139 |
 | of which bind a server | 221 | 125 |
 
-## Open (0)
+## Open (12)
 
 Applies to a server, and either no implementation and no deliberate refusal was found, or the behaviour looks non-conformant. The note says which.
+
+### connack (2)
+
+| MQTT | Statement | Note |
+| - | - | - |
+| 5.0 | `MQTT-3.2.2-19` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features`, `session_refusal_never_invents_a_session_or_a_success_reason` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole. |
+| 5.0 | `MQTT-3.2.2-20` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features`, `session_refusal_never_invents_a_session_or_a_success_reason` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole. |
+
+### disconnect (2)
+
+| MQTT | Statement | Note |
+| - | - | - |
+| 5.0 | `MQTT-3.14.2-3` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `session_refusal_never_invents_a_session_or_a_success_reason`, `a_refusal_never_sends_a_reason_from_the_wrong_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole. |
+| 5.0 | `MQTT-3.14.2-4` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `session_refusal_never_invents_a_session_or_a_success_reason`, `a_refusal_never_sends_a_reason_from_the_wrong_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole. |
+
+### qos1 (2)
+
+| MQTT | Statement | Note |
+| - | - | - |
+| 5.0 | `MQTT-3.4.2-2` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `puback_encodes_only_reasons_valid_for_its_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole. |
+| 5.0 | `MQTT-3.4.2-3` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `puback_encodes_only_reasons_valid_for_its_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole. |
+
+### qos2 (2)
+
+| MQTT | Statement | Note |
+| - | - | - |
+| 5.0 | `MQTT-3.5.2-2` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole. |
+| 5.0 | `MQTT-3.5.2-3` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole. |
+
+### subscribe (2)
+
+| MQTT | Statement | Note |
+| - | - | - |
+| 5.0 | `MQTT-3.9.2-1` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole. |
+| 5.0 | `MQTT-3.9.2-2` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole. |
+
+### unsubscribe (2)
+
+| MQTT | Statement | Note |
+| - | - | - |
+| 5.0 | `MQTT-3.10.4-3` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent. |
+| 3.1.1 | `MQTT-3.10.4-3` | Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent. |
 
 ## Refused by the profile (36)
 
