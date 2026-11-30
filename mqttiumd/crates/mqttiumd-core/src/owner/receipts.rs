@@ -272,9 +272,9 @@ impl Owner {
         previous: Option<&Flight>,
         draft: &mut Draft,
     ) -> Result<Flight, Stop> {
-        let effect = draft.emit(Effect::CollectReceipts { collection })?;
+        let effect = draft.emit(|| Effect::CollectReceipts { collection })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
+        draft.emit(|| Effect::ArmDeadline {
             token: deadline,
             after: self.resolution_delay,
         })?;

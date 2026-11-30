@@ -1028,10 +1028,13 @@ struct Draft {
 }
 
 impl Draft {
-    /// Adds an effect under the next effect identity. Inlined, so that
-    /// the effect is built in its place of the transition.
+    /// Adds the effect `make` builds under the next effect identity. It is
+    /// built only once its place and identity are known, and nothing can
+    /// fail between its construction and its place: inlined, it is written
+    /// straight into its place of the transition, without a copy of the
+    /// whole `Effect`.
     #[inline]
-    fn emit(&mut self, effect: Effect) -> Result<EffectId, Stop> {
+    fn emit(&mut self, make: impl FnOnce() -> Effect) -> Result<EffectId, Stop> {
         let Some(place) = self.effects.items.get_mut(self.effects.count) else {
             return Err(Stop::Fatal(CoreFault::ReservationOverrun));
         };
@@ -1040,6 +1043,7 @@ impl Draft {
             owner: self.owner,
             sequence: draw(&mut self.counters.effect, EffectSeq::checked_next)?,
         };
+        let effect = make();
         if matches!(
             effect,
             Effect::Persist { .. } | Effect::ResolveAndFence { .. }
@@ -1052,7 +1056,7 @@ impl Draft {
     }
 
     fn frame(&mut self, connection: ConnectionKey, frame: OutboundFrame) -> Result<(), Stop> {
-        self.emit(Effect::EmitFrame {
+        self.emit(|| Effect::EmitFrame {
             connection,
             frame,
             publish_order: None,
@@ -1069,7 +1073,7 @@ impl Draft {
         frame: OutboundFrame,
         publish_order: Option<u64>,
     ) -> Result<EffectId, Stop> {
-        self.emit(Effect::EmitFrame {
+        self.emit(|| Effect::EmitFrame {
             connection,
             frame,
             publish_order,
@@ -1079,7 +1083,7 @@ impl Draft {
 
     fn close(&mut self, connection: ConnectionGeneration, reason: CloseReason) -> Result<(), Stop> {
         self.end(connection)?;
-        self.emit(Effect::CloseConnection { connection, reason })
+        self.emit(|| Effect::CloseConnection { connection, reason })
             .map(|_| ())
     }
 
@@ -2266,7 +2270,7 @@ impl Owner {
                 .deliveries
                 .qos0_ready_for_generation(closed_conn)
             {
-                if let Err(stop) = draft.emit(Effect::Qos0Dropped {
+                if let Err(stop) = draft.emit(|| Effect::Qos0Dropped {
                     origin: crate::contract::pubsub::Qos0Origin::Consumed {
                         delivery,
                         operation,
@@ -3057,11 +3061,11 @@ impl Owner {
         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
             return Err(IMPOSSIBLE);
         };
-        let persist = draft.emit(Effect::Persist {
+        let persist = draft.emit(|| Effect::Persist {
             command: Command { recipe, payload },
         })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
+        draft.emit(|| Effect::ArmDeadline {
             token: deadline,
             after: self.resolution_delay,
         })?;
@@ -3528,7 +3532,7 @@ impl Owner {
             &mut draft.counters.continuation,
             ContinuationId::checked_next,
         )?;
-        draft.emit(Effect::Continue { continuation })?;
+        draft.emit(|| Effect::Continue { continuation })?;
         Ok(Some(Change::ReleaseWake { continuation }))
     }
 
@@ -4137,11 +4141,11 @@ impl Owner {
         // Each resolution has its own effect identity and arms the next
         // deadline, so that a resolution whose answer is held or lost is
         // followed by another.
-        let resolution = draft.emit(Effect::ResolveAndFence {
+        let resolution = draft.emit(|| Effect::ResolveAndFence {
             operation: in_flight.operation,
         })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
+        draft.emit(|| Effect::ArmDeadline {
             token: deadline,
             after: self.resolution_delay,
         })?;

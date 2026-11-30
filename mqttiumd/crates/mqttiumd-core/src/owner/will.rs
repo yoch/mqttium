@@ -118,7 +118,7 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
-        let effect = draft.emit(Effect::LoadWills {
+        let effect = draft.emit(|| Effect::LoadWills {
             after: self.wills.after,
             limit: 1,
         })?;
@@ -339,11 +339,11 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
-        let effect = draft.emit(Effect::ResolveAndFence {
+        let effect = draft.emit(|| Effect::ResolveAndFence {
             operation: flight.in_flight.operation,
         })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
-        draft.emit(Effect::ArmDeadline {
+        draft.emit(|| Effect::ArmDeadline {
             token: deadline,
             after: self.resolution_delay,
         })?;
