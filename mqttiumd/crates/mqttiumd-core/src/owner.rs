@@ -3150,7 +3150,8 @@ impl Owner {
         let source = &self.sessions.as_slice()[session];
         let length = u64::try_from(payload.len()).unwrap_or(u64::MAX);
         let fits = |len: usize, max: u32| u32::try_from(len).is_ok_and(|len| len <= max);
-        let selected = match self.route_index.select(
+        let mut selected = routing::Selection::empty();
+        match self.route_index.select_into(
             self.routes.as_slice(),
             self.sessions.as_slice(),
             &self.session_by_id,
@@ -3158,11 +3159,12 @@ impl Owner {
             topic.as_slice(),
             qos,
             limits.max_targets,
+            &mut selected,
         ) {
-            Ok(selected) => selected,
+            Ok(()) => {}
             Err(routing::Refusal::Capacity) => return never(draft),
             Err(routing::Refusal::Revision) => return Err(IMPOSSIBLE),
-        };
+        }
         let targets = selected.len();
         if !fits(topic.len(), limits.max_topic_bytes)
             || length > limits.max_payload_bytes.get()

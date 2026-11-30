@@ -27,7 +27,7 @@ pub(super) struct Selection {
     count: usize,
 }
 impl Selection {
-    const fn empty() -> Self {
+    pub(super) const fn empty() -> Self {
         Self {
             inline: [None; INLINE_TARGETS],
             wide: None,
@@ -270,11 +270,51 @@ impl RouteIndex {
         qos: Qos,
         maximum: u32,
     ) -> Result<Selection, Refusal> {
+        let mut selected = Selection::empty();
+        self.select_into(
+            routes,
+            sessions,
+            session_by_id,
+            source,
+            topic,
+            qos,
+            maximum,
+            &mut selected,
+        )
+        .map(|()| selected)
+    }
+
+    /// [`Self::select`] into the empty `selected` of the caller, where the
+    /// selection is built: it is not moved out of a return value.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared indexed selector accepts read-only owner tables without cloning"
+    )]
+    pub(super) fn select_into(
+        &self,
+        routes: &[Route],
+        sessions: &[Session],
+        session_by_id: &FlatMap<SessionId, usize>,
+        source: SessionId,
+        topic: &[u8],
+        qos: Qos,
+        maximum: u32,
+        selected: &mut Selection,
+    ) -> Result<(), Refusal> {
         let client = session_by_id
             .get(&source)
             .and_then(|&idx| sessions.get(idx))
             .map(|session| session.client_id.as_slice());
-        self.select_client(routes, sessions, session_by_id, client, topic, qos, maximum)
+        self.select_client_into(
+            routes,
+            sessions,
+            session_by_id,
+            client,
+            topic,
+            qos,
+            maximum,
+            selected,
+        )
     }
 
     #[expect(
@@ -291,13 +331,42 @@ impl RouteIndex {
         qos: Qos,
         maximum: u32,
     ) -> Result<Selection, Refusal> {
+        let mut selected = Selection::empty();
+        self.select_client_into(
+            routes,
+            sessions,
+            session_by_id,
+            source,
+            topic,
+            qos,
+            maximum,
+            &mut selected,
+        )
+        .map(|()| selected)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared indexed selector accepts read-only owner tables without cloning"
+    )]
+    fn select_client_into(
+        &self,
+        routes: &[Route],
+        sessions: &[Session],
+        session_by_id: &FlatMap<SessionId, usize>,
+        source: Option<&[u8]>,
+        topic: &[u8],
+        qos: Qos,
+        maximum: u32,
+        selected: &mut Selection,
+    ) -> Result<(), Refusal> {
+        debug_assert_eq!(selected.count, 0, "selected into an empty selection");
         if routes.len() > crate::contract::pubsub::MAX_SUBSCRIPTIONS {
             return Err(Refusal::Capacity);
         }
         let limit = usize::try_from(maximum)
             .unwrap_or(usize::MAX)
             .min(MAX_TARGETS);
-        let mut selected = Selection::empty();
         let mut wide_positions: Option<BTreeMap<SessionId, usize>> = None;
         let mut refusal: Option<Refusal> = None;
 
@@ -404,7 +473,7 @@ impl RouteIndex {
             return Err(err);
         }
         selected.sort_canonical();
-        Ok(selected)
+        Ok(())
     }
 }
 
