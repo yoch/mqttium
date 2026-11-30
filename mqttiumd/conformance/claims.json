@@ -2622,7 +2622,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "50920eac",
+        "excludes": "A broker that does not replay the retained message on an identical 3.1.1 SUBSCRIBE, delivers the next live message at the old QoS, or loses, repeats or reorders any of 200 numbered publications sent while the replacement is processed, would fail this."
+      },
       "finding": "A broker can drop publications between removing the old subscription and installing its replacement because the live publish waits for SUBACK => admit",
       "severity": "S"
     },
@@ -5918,7 +5921,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "50920eac",
+        "excludes": "A broker that does not resend the retained message on an identical SUBSCRIBE with Retain Handling 0, or loses, repeats or reorders any of 200 numbered publications sent while the replacement is processed, would fail this."
+      },
       "finding": "A broker can lose publications during subscription replacement because the witness sends its live publication only after SUBACK => admit a numbered",
       "severity": "S"
     },

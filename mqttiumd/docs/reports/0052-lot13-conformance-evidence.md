@@ -320,19 +320,60 @@ a new retained topic refused with Quota exceeded; half a second on the
 volatile store) and used by 5.0 `3.4.2-1` (a refusing PUBACK checked as
 well). Facilities (b) and (c) are not built.
 
+**Wave 3: the reviewer's second reading, and the deadline carried through
+every read.** At `616f0aef` the reviewer certified 11 of the 32 fixed
+claims (`reviewed`: independent review, wave 2) and refused 21 (19 A,
+2 B). The refusals were again mostly one helper defect: after the refusal
+was read, the helper restored a 5 s timeout, so one further byte before
+1.5 s and the CONNECT watchdog's close at 3 s counted as a timely close,
+and a partial frame was taken for a close. Rework (`fbcb0ad6`):
+
+- *One `Deadline`, every read.* `connect_wire.rs` creates it before the
+  TCP connect and passes it to every byte read of a refused exchange; no
+  read sets a timeout of its own. A frame begun and not completed is
+  `Truncated`, never a close; after the complete refusal, the next read
+  must be raw end of stream or a reset under the same deadline. A
+  scripted-peer test of the helper covers clean EOF, refusal then EOF,
+  refusal then a byte and a late EOF, refusal then a late EOF, a partial
+  frame then EOF, a partial frame then a late EOF, and silence. All 44
+  claims of `connect_wire.rs` were gated again: killed at their assertion.
+  No refusal path of the broker relies on the watchdog.
+- *5.0 `3.1.2-2`, by the coordinator's arbitration:* the claim certifies
+  the closure only. The witness sends a valid MQTT 5 CONNECT with only its
+  level changed to 6 and the same level in the 3.1.1 layout; it accepts no
+  answer, a complete CONNACK 0x84, or the complete 3.1.1 CONNACK 0x01 (this
+  broker's answer, recorded as a broker choice in `reference`), then
+  requires the raw close. 3.1.1 `3.1.2-1` pins the profile's answer to a
+  wrong protocol name: no packet, a bare close.
+- *Wills observed in the store* (`55694bdd`): the witnesses read the
+  running broker's SQLite store; the Will intent is held while connected,
+  absent from the surviving session after DISCONNECT and after its
+  publication (5.0 `3.14.4-3`, `3.1.2-10` both claims; 3.1.1 `3.14.4-3`,
+  `3.1.2-10` published), never stored for a connection without a Will
+  (3.1.1 `3.1.2-12`, which a `$` topic would hide from `#`). 3.1.1
+  `3.8.4-5` adds a refused shared subscription (0x80) between granted
+  filters. 5.0 `3.1.2-8` is scoped to the profile's only Will case (Will
+  Delay 0; others are refused), recorded in its `reading`.
+- *Facility (c)* (`50920eac`): a publisher thread sends 200 numbered QoS 1
+  publications while the subscriber repeats its identical SUBSCRIBE; every
+  number must arrive once and in order. Used by 3.1.1 `3.8.4-3` and 5.0
+  `3.8.4-4`. Facility (b) is not built. The connected-peer closure helpers
+  of `packet_rules_wire.rs` and `strings_will_wire.rs` still read a frame
+  with their own timeout (no watchdog applies to a connected peer there).
+
 Claims by review status after this wave:
 
 | Version | certified | needs-A | needs-B | fixed, awaiting review | unreviewed |
 | - | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 84 | 27 | 59 | 21 | 2 |
-| MQTT 3.1.1 | 62 | 10 | 25 | 11 | 2 |
+| MQTT 5.0 | 93 | 26 | 59 | 13 | 2 |
+| MQTT 3.1.1 | 64 | 8 | 25 | 11 | 2 |
 
 Rows by grade (a row is certified only when every claim it cites is):
 
 | Version | direct: certified | direct: killed-unreviewed | partial | not reviewed |
 | - | -: | -: | -: | -: |
-| MQTT 5.0 | 78 | 100 | 10 | 2 |
-| MQTT 3.1.1 | 56 | 45 | 11 | 1 |
+| MQTT 5.0 | 87 | 91 | 10 | 2 |
+| MQTT 3.1.1 | 58 | 43 | 11 | 1 |
 
 ## 4. Product changes the lot caused
 
@@ -480,11 +521,11 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 - **The decision record "Conformance certification".** The register's
   evidence rule, its schema and its guide changed; the mission says this
   needs a record, which is the owner's. Proposed text in the annex below.
-- **The work list of the full review** (section 3a): 37 claims need a
+- **The work list of the full review** (section 3a): 34 claims need a
   correction (A) and 84 a completion (B), each with the reviewer's finding
-  in `claims.json`; the 32 fixed and awaiting review and the four outside the pass
-  wait for an independent reading. Facilities still to build: a logical
-  clock (b), live traffic during a subscription replacement (c).
+  in `claims.json`; the 24 fixed and awaiting review and the four outside the pass
+  wait for an independent reading. Facility still to build: a logical
+  clock (b).
 - The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
   `4.8.0-2` and 3.1.1 `4.1.0-2`, and the second-guard and exact-deadline
   rows if a mutant on both guards is accepted as one deviation.
