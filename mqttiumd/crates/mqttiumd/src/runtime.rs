@@ -5261,8 +5261,13 @@ impl Runtime<'_> {
                             .is_ok()
                     {
                         #[cfg(feature = "mutants")]
-                        let kept_open = !p.connected
-                            && crate::mutant::refusal_kept_open(response_version, error.code());
+                        let kept_open = (!p.connected
+                            && crate::mutant::refusal_kept_open(response_version, error.code()))
+                            || (p.connected
+                                && crate::mutant::connected_refusal_kept_open(
+                                    response_version,
+                                    error.reason_code(),
+                                ));
                         #[cfg(not(feature = "mutants"))]
                         let kept_open = false;
                         if !kept_open {

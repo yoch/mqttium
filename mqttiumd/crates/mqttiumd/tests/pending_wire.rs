@@ -327,11 +327,21 @@ fn forwarded(client: &mut Client, level: u8) -> Forwarded {
 /// A CONNECT at level 5 with the connect `flags`, the property bytes
 /// `properties`, and `client_id`.
 fn connect_v5(flags: u8, properties: &[u8], client_id: &[u8]) -> Vec<u8> {
+    connect_v5_keep_alive(flags, 60, properties, client_id)
+}
+
+/// As `connect_v5`, with the Keep Alive `keep_alive` (seconds).
+fn connect_v5_keep_alive(
+    flags: u8,
+    keep_alive: u16,
+    properties: &[u8],
+    client_id: &[u8],
+) -> Vec<u8> {
     let mut body = Vec::new();
     bytes_field(b"MQTT", &mut body);
     body.push(V5);
     body.push(flags);
-    body.extend_from_slice(&60u16.to_be_bytes());
+    body.extend_from_slice(&keep_alive.to_be_bytes());
     varint(properties.len(), &mut body);
     body.extend_from_slice(properties);
     bytes_field(client_id, &mut body);
@@ -605,6 +615,220 @@ fn a_content_type_must_be_utf8() {
     assert!(
         malformed_or_closed(&read),
         "conformance-assert: content-type-utf8 ({read:02x?})"
+    );
+}
+
+/// A level-5 client with Keep Alive 1 s sends a SUBSCRIBE whose options
+/// byte is `options`: the DISCONNECT it reads, and the time from it to the
+/// close (a connection left open is closed by Keep Alive, after 1.5 s).
+fn refused_then(options: u8, client_id: &[u8]) -> (Read1, Read1, Duration) {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker);
+    client.send(&connect_v5_keep_alive(0x02, 1, &[], client_id));
+    let read = client.read();
+    assert!(
+        is_success(&read),
+        "conformance-guard: connected ({read:02x?})"
+    );
+    client.send(&subscribe_request(V5, 1, b"e/t", options));
+    let disconnect = client.read();
+    let at = std::time::Instant::now();
+    let after = client.read();
+    (disconnect, after, at.elapsed())
+}
+
+#[test]
+fn a_malformed_packet_closes_the_connection() {
+    let (disconnect, after, elapsed) = refused_then(0xc0, b"malformed-closed");
+    assert!(
+        matches!(&disconnect, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
+        "conformance-guard: disconnect-0x81 ({disconnect:02x?})"
+    );
+    assert!(
+        after == Read1::Closed && elapsed < Duration::from_millis(500),
+        "conformance-assert: malformed-closed ({after:02x?} after {elapsed:?})"
+    );
+}
+
+#[test]
+fn a_server_disconnect_is_followed_by_the_close() {
+    let (disconnect, after, elapsed) = refused_then(0x03, b"protocol-error-closed");
+    assert!(
+        matches!(&disconnect, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)),
+        "conformance-guard: disconnect-0x82 ({disconnect:02x?})"
+    );
+    assert!(
+        after == Read1::Closed && elapsed < Duration::from_millis(500),
+        "conformance-assert: disconnect-then-close ({after:02x?} after {elapsed:?})"
+    );
+}
+
+#[test]
+fn a_server_disconnect_carries_no_session_expiry() {
+    let (disconnect, _, _) = refused_then(0xc0, b"disconnect-properties");
+    let Read1::Packet(0xe0, body) = &disconnect else {
+        panic!("conformance-guard: disconnect ({disconnect:02x?})");
+    };
+    let mut ids = Vec::new();
+    if body.len() > 1 {
+        let (total, used) = read_varint(&body[1..]);
+        let (mut at, end) = (1 + used, 1 + used + total);
+        assert_eq!(end, body.len(), "conformance-guard: property-length");
+        while at < end {
+            let id = body[at];
+            at += 1;
+            ids.push(id);
+            at += match id {
+                0x11 => 4,
+                0x1f | 0x1c => 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]])),
+                0x26 => {
+                    let k = 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+                    k + 2 + usize::from(u16::from_be_bytes([body[at + k], body[at + k + 1]]))
+                }
+                _ => panic!("conformance-guard: known-property ({id:#04x})"),
+            };
+        }
+    }
+    assert!(
+        !ids.contains(&0x11),
+        "conformance-assert: disconnect-no-session-expiry ({disconnect:02x?})"
+    );
+}
+
+#[test]
+fn packets_concatenated_in_one_write_are_all_read() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"concatenated-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"cc/t", 0, 0);
+    let mut publisher = connected(&broker, V5, b"concatenated-publisher");
+    let mut bytes = publish(V5, 0, 0, b"cc/t", &[], b"one");
+    bytes.extend_from_slice(&publish(V5, 0, 0, b"cc/t", &[], b"two"));
+    publisher.send(&bytes);
+    std::thread::sleep(Duration::from_millis(100));
+    publisher.send(&publish(V5, 0, 0, b"cc/t", &[], b"three"));
+    let first = forwarded(&mut subscriber, V5).payload;
+    let second = forwarded(&mut subscriber, V5).payload;
+    assert!(
+        first == b"one" && second == b"two",
+        "conformance-assert: stream-lossless ({:?}, {:?})",
+        String::from_utf8_lossy(&first),
+        String::from_utf8_lossy(&second)
+    );
+}
+
+#[test]
+fn distinct_client_ids_name_distinct_sessions() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"session-alpha");
+    subscribe(&mut first, V5, 1, b"id/t", 0, 0);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let (_second, present) = session(&broker, 0x00, b"session-beta");
+    assert!(!present, "conformance-assert: client-id-identifies-session");
+}
+
+#[test]
+fn a_session_whose_expiry_passed_is_discarded() {
+    let broker = Broker::start();
+    let mut first = Client::open(&broker);
+    first.send(&connect_v5(0x02, &[0x11, 0, 0, 0, 1], b"short-session"));
+    assert!(is_success(&first.read()), "conformance-guard: connected");
+    subscribe(&mut first, V5, 1, b"ex/t", 0, 0);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+    let (_second, present) = session(&broker, 0x00, b"short-session");
+    assert!(!present, "conformance-assert: expired-session-discarded");
+}
+
+/// A subscriber of Receive Maximum `maximum` subscribed to `rm/t` at QoS 1
+/// and `rm/marker` at QoS 0; `maximum + 1` QoS 1 publications, then a QoS 0
+/// marker. Returns the topics it reads, acknowledging nothing, up to the
+/// marker.
+fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> Vec<Vec<u8>> {
+    let broker = Broker::start();
+    let mut subscriber = Client::open(&broker);
+    let mut properties = vec![0x21];
+    properties.extend_from_slice(&maximum.to_be_bytes());
+    subscriber.send(&connect_v5(0x02, &properties, client_id));
+    assert!(
+        is_success(&subscriber.read()),
+        "conformance-guard: connected"
+    );
+    subscribe(&mut subscriber, V5, 1, b"rm/t", 1, 1);
+    subscribe(&mut subscriber, V5, 2, b"rm/marker", 0, 0);
+    let mut publisher = connected(&broker, V5, b"rm-publisher");
+    for id in 1..=maximum + 1 {
+        publish_acknowledged(&mut publisher, V5, id, b"rm/t", &[], b"q");
+    }
+    marker(&mut publisher, V5, b"rm/marker");
+    let mut topics = Vec::new();
+    loop {
+        let Read1::Packet(first, body) = subscriber.read() else {
+            panic!("conformance-guard: delivery");
+        };
+        assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
+        let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        let topic = body[2..2 + length].to_vec();
+        let done = topic == b"rm/marker";
+        topics.push(topic);
+        if done || topics.len() > usize::from(maximum) + 2 {
+            return topics;
+        }
+    }
+}
+
+#[test]
+fn unacknowledged_publishes_stay_within_the_receive_maximum() {
+    let topics = within_receive_maximum(1, b"rm-one");
+    assert!(
+        topics == [b"rm/t".to_vec(), b"rm/marker".to_vec()],
+        "conformance-assert: within-receive-maximum ({topics:?})"
+    );
+}
+
+#[test]
+fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
+    let topics = within_receive_maximum(2, b"rm-two");
+    assert!(
+        topics == [b"rm/t".to_vec(), b"rm/t".to_vec(), b"rm/marker".to_vec()],
+        "conformance-assert: initial-quota-within-receive-maximum ({topics:?})"
+    );
+}
+
+#[test]
+fn a_redelivered_publish_has_dup_1() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"redelivery");
+    subscribe(&mut first, V5, 1, b"rd/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"redelivery-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"rd/t", &[], b"again");
+    let read = first.read();
+    let Read1::Packet(sent, body) = &read else {
+        panic!("conformance-guard: first-delivery ({read:02x?})");
+    };
+    assert!(
+        *sent & 0x0e == 0x02,
+        "conformance-guard: first-send-qos1-dup0 ({sent:02x})"
+    );
+    let id = [body[6], body[7]];
+    // Not acknowledged: the connection is lost.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let (mut second, present) = session(&broker, 0x00, b"redelivery");
+    assert!(present, "conformance-guard: resumed");
+    let again = second.read();
+    assert!(
+        matches!(&again, Read1::Packet(first, body) if *first & 0x0e == 0x0a && body[6..8] == id),
+        "conformance-assert: redelivery-dup-1 ({again:02x?})"
     );
 }
 

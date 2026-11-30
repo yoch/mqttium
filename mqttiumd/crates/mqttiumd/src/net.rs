@@ -3110,6 +3110,14 @@ impl Parser {
                         body.extend_from_slice(&avail[header.encoded_len..total]);
                         source.advance_scratch(total);
                         self.consumed = self.consumed.wrapping_add(total);
+                        #[cfg(feature = "mutants")]
+                        {
+                            let rest = source.scratch_slice().len();
+                            if rest > 0 && crate::mutant::drop_concatenated_tail() {
+                                source.advance_scratch(rest);
+                                self.consumed = self.consumed.wrapping_add(rest);
+                            }
+                        }
                         let observed = self.observe(clock, cached_fixed);
                         return Ok(Some(Incoming::Packet {
                             first: header.first,

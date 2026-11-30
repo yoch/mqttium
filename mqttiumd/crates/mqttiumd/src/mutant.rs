@@ -440,6 +440,24 @@ mutants! {
         "The No Local option of an MQTT 5 subscription is read as 0 (MQTT-3.8.3-3).";
     BomStripped => "bom-stripped",
         "A leading U+FEFF of an MQTT 5 Topic Name or Filter is stripped (MQTT-1.5.4-3).";
+    MalformedRefusalKeptOpen => "malformed-refusal-kept-open",
+        "A connected MQTT 5 client whose packet is malformed is sent DISCONNECT 0x81 and the connection is kept open (MQTT-4.13.1-1).";
+    ProtocolErrorDisconnectKeptOpen => "protocol-error-disconnect-kept-open",
+        "After the DISCONNECT 0x82 of a Protocol Error the broker keeps the connection open (MQTT-3.14.4-2).";
+    ConcatenatedTailDropped => "concatenated-tail-dropped",
+        "Once, the bytes read with a whole packet after it, in the same socket read, are discarded (MQTT-4.2-1).";
+    ClientIdPrefix => "client-id-prefix",
+        "The ClientID of an MQTT 5 CONNECT longer than 7 bytes is cut to its first 7 (MQTT-3.1.3-2).";
+    SessionExpiryReadAsNever => "session-expiry-read-as-never",
+        "A finite Session Expiry Interval of an MQTT 5 CONNECT is read as never expiring (MQTT-4.1.0-2).";
+    ReceiveMaximumIgnored => "receive-maximum-ignored",
+        "The Receive Maximum of an MQTT 5 CONNECT is not read (MQTT-3.3.4-9).";
+    ReceiveMaximumPlusOne => "receive-maximum-plus-one",
+        "The Receive Maximum of an MQTT 5 CONNECT is read one higher (MQTT-4.9.0-1).";
+    RedeliveryDupCleared => "redelivery-dup-cleared",
+        "An MQTT 5 QoS 1 PUBLISH sent again on a resumed session has DUP 0 (MQTT-3.3.1-1).";
+    DisconnectSessionExpiry => "disconnect-session-expiry",
+        "A DISCONNECT the broker sends carries a Session Expiry Interval (MQTT-3.14.2-2).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -481,6 +499,7 @@ impl Mutant {
             | PubcompUserProperty
             | UnsubackUserProperty
             | DisconnectUserProperty => Some(USER),
+            DisconnectSessionExpiry => Some(&[0x11, 0, 0, 0, 0]),
             _ => None,
         }
     }
@@ -501,9 +520,10 @@ pub const UNSUBACK_DIAGNOSTICS: [Mutant; 2] =
     [Mutant::UnsubackReasonString, Mutant::UnsubackUserProperty];
 pub const SUBACK_DIAGNOSTICS: [Mutant; 2] =
     [Mutant::SubackReasonString, Mutant::SubackUserProperty];
-pub const DISCONNECT_DIAGNOSTICS: [Mutant; 2] = [
+pub const DISCONNECT_DIAGNOSTICS: [Mutant; 3] = [
     Mutant::DisconnectReasonString,
     Mutant::DisconnectUserProperty,
+    Mutant::DisconnectSessionExpiry,
 ];
 
 static SELECTED: OnceLock<Option<Mutant>> = OnceLock::new();
@@ -651,6 +671,9 @@ pub fn refusal_unbounded() -> bool {
 
 /// The ClientId of an MQTT 3.1.1 CONNECT under the selected mutant.
 pub fn legacy_client_id(version: Version, client_id: &[u8]) -> &[u8] {
+    if version == Version::V5 && client_id.len() > 7 && active(Mutant::ClientIdPrefix) {
+        return &client_id[..7];
+    }
     if version == Version::V311 && client_id.len() > 7 && active(Mutant::LegacyClientIdPrefix) {
         &client_id[..7]
     } else {
@@ -672,6 +695,11 @@ pub fn legacy_clean_session(
         }
         if !clean_start && active(Mutant::CleanStart0ReadAs1) {
             return (true, expiry);
+        }
+        if matches!(expiry, Some(SessionExpiry::After(_)))
+            && active(Mutant::SessionExpiryReadAsNever)
+        {
+            return (clean_start, Some(SessionExpiry::Never));
         }
         if expiry != SessionExpiry::from_wire(0) && active(Mutant::SessionExpiryDropped) {
             return (clean_start, SessionExpiry::from_wire(0));
@@ -1289,4 +1317,24 @@ pub fn retain_handling(version: Version, options: u8) -> u8 {
         Version::V311 if active(Mutant::LegacyRetainedReplaySkipped) => options | 0x20,
         _ => options,
     }
+}
+
+/// Whether the selected mutant discards the bytes read after a whole
+/// packet in the same socket read: true once.
+pub fn drop_concatenated_tail() -> bool {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    selected() == Some(Mutant::ConcatenatedTailDropped)
+        && !DONE.swap(true, Ordering::Relaxed)
+        && active(Mutant::ConcatenatedTailDropped)
+}
+
+/// Whether a refusal of a connected peer keeps its connection open under
+/// the selected mutant, by the refusal's reason.
+pub fn connected_refusal_kept_open(version: Version, reason: u8) -> bool {
+    version == Version::V5
+        && match reason {
+            0x81 => active(Mutant::MalformedRefusalKeptOpen),
+            0x82 => active(Mutant::ProtocolErrorDisconnectKeptOpen),
+            _ => false,
+        }
 }

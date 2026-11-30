@@ -511,6 +511,16 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
         match (context, id, value) {
             (Context::Connect, 0x11, Property::Four(n)) => result.expiry = Some(n),
             (Context::Connect, 0x27, Property::Four(n)) => result.max_packet = Some(n),
+            #[cfg(feature = "mutants")]
+            (Context::Connect, 0x21, Property::Two(_))
+                if crate::mutant::active(crate::mutant::Mutant::ReceiveMaximumIgnored) => {}
+            #[cfg(feature = "mutants")]
+            (Context::Connect, 0x21, Property::Two(n))
+                if n < u16::MAX
+                    && crate::mutant::active(crate::mutant::Mutant::ReceiveMaximumPlusOne) =>
+            {
+                result.receive_maximum = Some(n + 1)
+            }
             (Context::Connect, 0x21, Property::Two(n)) => result.receive_maximum = Some(n),
             (Context::Connect, 0x22, Property::Two(n)) => result.alias_maximum = Some(n),
             (Context::Connect, 0x17, Property::Byte(n)) => {
@@ -2359,6 +2369,11 @@ fn encode_publication_segments(
     let header_len = total - payload.len();
     let mut header = crate::net::FrameBytes::try_with_capacity(header_len)
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;
+    #[cfg(feature = "mutants")]
+    let dup = dup
+        && !(version == Version::V5
+            && matches!(packet, Some((_, Qos::AtLeastOnce)))
+            && crate::mutant::active(crate::mutant::Mutant::RedeliveryDupCleared));
     #[cfg(feature = "mutants")]
     let dup = dup
         || (matches!(packet, Some((_, Qos::ExactlyOnce)))
