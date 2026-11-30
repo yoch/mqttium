@@ -98,7 +98,10 @@ impl Mutant {
     /// The mutant called `name`, if there is one.
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|mutant| mutant.name() == name)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|mutant| mutant.name() == name)
     }
 
     /// The property this mutant inserts into a short MQTT 5 frame, when it
@@ -112,10 +115,16 @@ impl Mutant {
         const USER: &[u8] = b"\x26\x00\x0dproperty name\x00\x0dbeyond limits";
         match self {
             ConnackResponseInformation => Some(&[0x1a, 0, 1, b'r']),
-            ConnackReasonString | SubackReasonString | PubackReasonString
-            | PubrecReasonString | DisconnectReasonString => Some(REASON),
-            ConnackUserProperty | SubackUserProperty | PubackUserProperty
-            | PubrecUserProperty | DisconnectUserProperty => Some(USER),
+            ConnackReasonString
+            | SubackReasonString
+            | PubackReasonString
+            | PubrecReasonString
+            | DisconnectReasonString => Some(REASON),
+            ConnackUserProperty
+            | SubackUserProperty
+            | PubackUserProperty
+            | PubrecUserProperty
+            | DisconnectUserProperty => Some(USER),
             _ => None,
         }
     }
@@ -124,11 +133,16 @@ impl Mutant {
 /// The diagnostic mutants of each packet the gate reads.
 pub const CONNACK_DIAGNOSTICS: [Mutant; 2] =
     [Mutant::ConnackReasonString, Mutant::ConnackUserProperty];
-pub const PUBACK_DIAGNOSTICS: [Mutant; 2] = [Mutant::PubackReasonString, Mutant::PubackUserProperty];
-pub const PUBREC_DIAGNOSTICS: [Mutant; 2] = [Mutant::PubrecReasonString, Mutant::PubrecUserProperty];
-pub const SUBACK_DIAGNOSTICS: [Mutant; 2] = [Mutant::SubackReasonString, Mutant::SubackUserProperty];
-pub const DISCONNECT_DIAGNOSTICS: [Mutant; 2] =
-    [Mutant::DisconnectReasonString, Mutant::DisconnectUserProperty];
+pub const PUBACK_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::PubackReasonString, Mutant::PubackUserProperty];
+pub const PUBREC_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::PubrecReasonString, Mutant::PubrecUserProperty];
+pub const SUBACK_DIAGNOSTICS: [Mutant; 2] =
+    [Mutant::SubackReasonString, Mutant::SubackUserProperty];
+pub const DISCONNECT_DIAGNOSTICS: [Mutant; 2] = [
+    Mutant::DisconnectReasonString,
+    Mutant::DisconnectUserProperty,
+];
 
 static SELECTED: OnceLock<Option<Mutant>> = OnceLock::new();
 static REACHED: AtomicBool = AtomicBool::new(false);
@@ -372,7 +386,12 @@ mod tests {
                 strings += 1;
             }
             assert_eq!(at, bytes.len(), "{}", mutant.name());
-            assert_eq!(strings, if bytes[0] == 0x26 { 2 } else { 1 }, "{}", mutant.name());
+            assert_eq!(
+                strings,
+                if bytes[0] == 0x26 { 2 } else { 1 },
+                "{}",
+                mutant.name()
+            );
         }
     }
 }

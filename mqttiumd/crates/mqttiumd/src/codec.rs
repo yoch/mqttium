@@ -1612,7 +1612,8 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
         #[cfg(feature = "mutants")]
         {
             let mut bytes = vec![0xe0, 2, reason, 0];
-            if crate::mutant::insert_property(&crate::mutant::DISCONNECT_DIAGNOSTICS, &mut bytes, 3) {
+            if crate::mutant::insert_property(&crate::mutant::DISCONNECT_DIAGNOSTICS, &mut bytes, 3)
+            {
                 return bytes;
             }
         }

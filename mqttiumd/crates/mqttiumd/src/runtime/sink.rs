@@ -646,7 +646,9 @@ impl EffectSink for Sink<'_, '_> {
                     #[cfg(feature = "mutants")]
                     Ok(bytes)
                         if bytes.len() > peer.max_packet_bytes()
-                            && crate::mutant::active(crate::mutant::Mutant::SinkSizeCheckLifted) =>
+                            && crate::mutant::active(
+                                crate::mutant::Mutant::SinkSizeCheckLifted,
+                            ) =>
                     {
                         bytes
                     }

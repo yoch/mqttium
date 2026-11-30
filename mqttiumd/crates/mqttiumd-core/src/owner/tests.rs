@@ -7628,7 +7628,10 @@ fn a_refused_qos2_publish_identifier_can_start_a_new_admission() {
                 "conformance-guard: first-refusal"
             );
             world.applied(written(&refusal[0]));
-            assert!(world.drain().is_empty(), "conformance-guard: refusal-written");
+            assert!(
+                world.drain().is_empty(),
+                "conformance-guard: refusal-written"
+            );
 
             // The identifier holds no exchange: the next PUBLISH is new.
             assert_eq!(
@@ -7639,16 +7642,17 @@ fn a_refused_qos2_publish_identifier_can_start_a_new_admission() {
             let Input::Packet {
                 connection,
                 ingress_order,
-                packet: InboundPacket::Publish {
-                    expiry,
-                    properties,
-                    topic,
-                    qos,
-                    retain,
-                    packet_id,
-                    payload,
-                    ..
-                },
+                packet:
+                    InboundPacket::Publish {
+                        expiry,
+                        properties,
+                        topic,
+                        qos,
+                        retain,
+                        packet_id,
+                        payload,
+                        ..
+                    },
             } = publish(7)
             else {
                 panic!("a publication")
