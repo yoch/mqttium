@@ -3173,10 +3173,13 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
-            "test": "message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl"
+            "test": "message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl",
+            "assertion": "pubcomp-after-expiry"
           }
         ],
-        "note": "An expired inbound QoS 2 message keeps its exchange until PUBREL and PUBCOMP."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified by the core witness `message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl` (design 9), QoS 2 with and without retain: PUBREC(7, Success) is written after the admission commits; the clock passes the message's expiry (2 s seen at 10 s, now 20 s); the late PUBREL(7) gives a release of that exchange, and its commit is answered by exactly one successful PUBCOMP(7), with no new admission and no exchange left (`pubcomp-after-expiry`; diff mutant `MQTT-4.3.3-13.mutant`: under a running message clock the release ends without PUBCOMP). The SQLite zero-TTL witness `zero_replacement_at_capacity_and_qos2_continuation` stays as the evidence that expiry removed the application message. Previous note: An expired inbound QoS 2 message keeps its exchange until PUBREL and PUBCOMP."
       },
       {
         "id": "MQTT-4.4.0-1",
