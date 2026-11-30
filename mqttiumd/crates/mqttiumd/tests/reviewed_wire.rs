@@ -839,32 +839,126 @@ fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
     );
 }
 
+/// `three_filters_answered`, then a QoS 2 publication on each of `c/0`,
+/// `c/1` and `c/2` and a QoS 0 one on the fence's `c/m`: the (topic, QoS)
+/// of every delivery the subscriber reads up to `c/m`. Each installed
+/// filter delivers at its grant (the publication's QoS 2 at most).
+fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(Vec<u8>, u8)>) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, client_id);
+    let mut bytes = three_filters(level);
+    bytes.extend_from_slice(&subscribe_request(level, 10, b"c/m", 0));
+    client.send(&bytes);
+    let (suback, after) = (client.read(), client.read());
+    let mut publisher = connected(&broker, level, b"three-filters-publisher");
+    for (index, topic) in [&b"c/0"[..], b"c/1", b"c/2"].into_iter().enumerate() {
+        let id = 20 + index as u16;
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"x");
+        publisher.send(&packet(0x34, &body));
+        let pubrec = publisher.read();
+        assert!(
+            matches!(&pubrec, Read1::Packet(0x50, b) if b[..2] == id.to_be_bytes()),
+            "conformance-guard: publisher-pubrec ({pubrec:02x?})"
+        );
+        publisher.send(&packet(0x62, &id.to_be_bytes()));
+        let pubcomp = publisher.read();
+        assert!(
+            matches!(&pubcomp, Read1::Packet(0x70, b) if b[..2] == id.to_be_bytes()),
+            "conformance-guard: publisher-pubcomp ({pubcomp:02x?})"
+        );
+    }
+    let mut marker = Vec::new();
+    bytes_field(b"c/m", &mut marker);
+    if level == V5 {
+        marker.push(0);
+    }
+    marker.extend_from_slice(b"m");
+    publisher.send(&packet(0x30, &marker));
+    // Every PUBLISH up to the marker, each acknowledged as it comes (a
+    // PUBREL of a QoS 2 delivery may follow a later PUBLISH).
+    let mut delivered = Vec::new();
+    let mut reads = 0;
+    while reads < 12 {
+        reads += 1;
+        match client.read() {
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = body[2..2 + length].to_vec();
+                let qos = (first >> 1) & 3;
+                let id = &body[2 + length..2 + length + 2.min(usize::from(qos) * 2)];
+                match qos {
+                    1 => client.send(&packet(0x40, id)),
+                    2 => client.send(&packet(0x50, id)),
+                    _ => {}
+                }
+                let last = topic == b"c/m";
+                delivered.push((topic, qos));
+                if last {
+                    break;
+                }
+            }
+            Read1::Packet(0x62, body) => client.send(&packet(0x70, &body[..2])),
+            other => panic!("conformance-guard: three-filters-delivery ({other:02x?})"),
+        }
+    }
+    (suback, after, delivered)
+}
+
+/// Each of the three filters delivered at its grant, then the fence.
+fn installed_at_grants() -> Vec<(Vec<u8>, u8)> {
+    vec![
+        (b"c/0".to_vec(), 0),
+        (b"c/1".to_vec(), 1),
+        (b"c/2".to_vec(), 2),
+        (b"c/m".to_vec(), 0),
+    ]
+}
+
 #[test]
 fn a_subscribe_of_several_filters_gets_one_suback() {
-    let (suback, after) = three_filters_answered(V5, b"one-suback");
+    let (suback, after, delivered) = three_filters_installed(V5, b"one-suback");
     assert!(
-        suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2]) && after == fence_suback(V5),
-        "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2])
+            && after == fence_suback(V5)
+            && delivered == installed_at_grants(),
+        "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?}; delivered {delivered:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_subscribe_of_several_filters_gets_one_suback() {
-    let (suback, after) = three_filters_answered(V311, b"one-suback");
+    let (suback, after, delivered) = three_filters_installed(V311, b"one-suback");
     assert!(
-        suback == Read1::Packet(0x90, vec![0, 9, 0, 1, 2]) && after == fence_suback(V311),
-        "conformance-assert: legacy-one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 1, 2])
+            && after == fence_suback(V311)
+            && delivered == installed_at_grants(),
+        "conformance-assert: legacy-one-suback-for-all-filters ({suback:02x?} then {after:02x?}; delivered {delivered:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_suback_has_a_return_code_per_filter() {
-    let (suback, _) = three_filters_answered(V311, b"code-per-filter");
+    // Each code is compared with the grant the filter then shows: its
+    // delivery of a QoS 2 publication at that QoS.
+    let (suback, _, delivered) = three_filters_installed(V311, b"code-per-filter");
+    let codes = match &suback {
+        Read1::Packet(0x90, body) if body.len() == 5 && body[..2] == [0, 9] => body[2..].to_vec(),
+        _ => Vec::new(),
+    };
+    let shown: Vec<u8> = delivered
+        .iter()
+        .filter(|(topic, _)| topic != b"c/m")
+        .map(|(_, qos)| *qos)
+        .collect();
     assert!(
-        matches!(&suback, Read1::Packet(0x90, body) if body.len() == 5
-            && body[..2] == [0, 9]
-            && body[2..].iter().all(|code| matches!(code, 0 | 1 | 2 | 0x80))),
-        "conformance-assert: legacy-code-per-filter ({suback:02x?})"
+        codes.len() == 3 && codes == shown && delivered == installed_at_grants(),
+        "conformance-assert: legacy-code-per-filter ({suback:02x?}; delivered {delivered:02x?})"
     );
 }
 
