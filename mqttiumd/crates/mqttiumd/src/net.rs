@@ -3324,7 +3324,7 @@ impl Parser {
             if count == 0 {
                 #[cfg(feature = "mutants")]
                 if state.offset > 0
-                    && state.offset + 1 < state.body.len()
+                    && state.offset + 1 < header.remaining
                     && crate::mutant::lose_split_byte()
                 {
                     state.offset += 1;

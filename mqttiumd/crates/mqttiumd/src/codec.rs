@@ -989,12 +989,6 @@ fn valid_publish(
         Some(identifier(&mut input)?)
     };
     #[cfg(feature = "mutants")]
-    if let Some(id) = packet_id
-        && crate::mutant::reused_identifier_dropped(version, qos == Qos::ExactlyOnce, id.get())
-    {
-        return Ok(Packet::Core(InboundPacket::Pingreq));
-    }
-    #[cfg(feature = "mutants")]
     let packet_id = match packet_id {
         Some(id)
             if version == Version::V5
@@ -1157,6 +1151,19 @@ struct ValidPublish {
 }
 
 impl ValidPublish {
+    /// The mutants that drop a PUBLISH reusing the previous identifier,
+    /// decided on the identifier as received.
+    #[cfg(feature = "mutants")]
+    fn reused_identifier_dropped(&self, version: Version) -> bool {
+        self.packet_id.is_some_and(|id| {
+            crate::mutant::reused_identifier_dropped(
+                version,
+                self.qos == Qos::ExactlyOnce,
+                id.get(),
+            )
+        })
+    }
+
     fn with_payload(self, payload: SharedBytes) -> Packet {
         let packet = InboundPacket::Publish {
             topic: self.topic,
@@ -1201,6 +1208,10 @@ fn publish(
     topic_cache: Option<&mut TopicCache>,
 ) -> Result<Packet, Error> {
     let valid = valid_publish(version, first, body, bounds, topic_cache)?;
+    #[cfg(feature = "mutants")]
+    if valid.reused_identifier_dropped(version) {
+        return Ok(Packet::Core(InboundPacket::Pingreq));
+    }
     let payload = SharedBytes::copy_from(&body[valid.payload_start..], bounds.max_payload)
         .map_err(|_| oversized("PayloadTooLarge"))?;
     Ok(valid.with_payload(payload))
@@ -1586,6 +1597,10 @@ pub fn decode_frame(
     }
     frame_admitted(first, frame.len(), bounds)?;
     let valid = valid_publish(version, first, frame, bounds, topic_cache)?;
+    #[cfg(feature = "mutants")]
+    if valid.reused_identifier_dropped(version) {
+        return Ok(Packet::Core(InboundPacket::Pingreq));
+    }
     // Checked before the frame is taken, so that no refusal empties it
     // (`valid_publish` refuses this already; this keeps the promise if it
     // ever stops to).
