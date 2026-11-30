@@ -889,15 +889,20 @@ impl Writer {
     /// submit nothing to this writer. What the lanes already hold is still
     /// the writer's to read.
     pub(crate) fn close_shard_lanes(&self) {
-        for (_index, lanes) in self.shard_closers.iter().enumerate() {
+        #[cfg(test)]
+        let mut index = 0;
+        for lanes in &self.shard_closers {
             lanes.requests.close();
             lanes.controls.close();
             #[cfg(test)]
-            BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
-                if let Some(seam) = seam.borrow_mut().as_mut() {
-                    seam(_index);
-                }
-            });
+            {
+                BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
+                    if let Some(seam) = seam.borrow_mut().as_mut() {
+                        seam(index);
+                    }
+                });
+                index += 1;
+            }
         }
     }
 
