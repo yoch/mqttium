@@ -294,6 +294,10 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
     if bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
         return Ok(());
     }
+    #[cfg(feature = "mutants")]
+    if crate::mutant::utf8_accepted(bytes) {
+        return Ok(());
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| malformed("InvalidUtf8"))?;
     // MQTT forbids NUL; the experimental profile also rejects the disallowed
     // controls and noncharacters of MQTT 5 section 1.5.4. BOM is preserved.
@@ -588,7 +592,14 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     if (flags >> 3) & 3 == 3 {
         return Err(malformed("ReservedWillQos"));
     }
-    if !will && flags & 0x38 != 0 {
+    let will_bits = flags & 0x38;
+    #[cfg(feature = "mutants")]
+    let will_bits = if will {
+        will_bits
+    } else {
+        crate::mutant::will_bits_without_flag(version, will_bits)
+    };
+    if !will && will_bits != 0 {
         return Err(protocol("InvalidWillFlags"));
     }
     let keep_alive = input.u16()?;
@@ -598,6 +609,16 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         let will_properties = versioned_properties(version, &mut input, Context::Will)?;
         let will_topic = input.string()?;
         topic(will_topic)?;
+        #[cfg(feature = "mutants")]
+        let will_payload = if version == Version::V5
+            && input.is_empty()
+            && crate::mutant::active(crate::mutant::Mutant::WillPayloadOptional)
+        {
+            &[][..]
+        } else {
+            input.binary()?
+        };
+        #[cfg(not(feature = "mutants"))]
         let will_payload = input.binary()?;
         Some((will_topic, will_payload, will_properties))
     } else {
@@ -609,13 +630,24 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     if flags & 0x40 != 0 {
         input.binary()?;
     }
-    input.end()?;
+    #[cfg(feature = "mutants")]
+    let trailing_accepted =
+        !input.is_empty() && crate::mutant::connect_trailing_accepted(version, will);
+    #[cfg(not(feature = "mutants"))]
+    let trailing_accepted = false;
+    if !trailing_accepted {
+        input.end()?;
+    }
     // These response limits are trusted only after every field has been
     // validated. A malformed or truncated CONNECT supplies no such context.
     let peer_maximum = Some(props.max_packet.unwrap_or(u32::MAX));
     if client_id.is_empty() {
+        #[cfg(feature = "mutants")]
+        let reason = crate::mutant::client_id_reason(version, true, 0x85);
+        #[cfg(not(feature = "mutants"))]
+        let reason = 0x85;
         return Err(Error {
-            reason: 0x85,
+            reason,
             peer_maximum,
             ..unsupported("ExplicitClientIdRequired")
         });
@@ -635,6 +667,17 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("CredentialsOutsideProfile")
         });
     }
+    // The flags the profile checks below: the mutant takes Will QoS 2 for 1.
+    #[cfg(feature = "mutants")]
+    let flags = if version == Version::V5
+        && will
+        && (flags >> 3) & 3 == 2
+        && crate::mutant::active(crate::mutant::Mutant::WillQos2Accepted)
+    {
+        (flags & !0x18) | 0x08
+    } else {
+        flags
+    };
     let will_outside_profile = will_fields.as_ref().is_some_and(|(_, _, properties)| {
         ((flags >> 3) & 3) != 1
             || properties.will_delay.is_some_and(|delay| delay != 0)
@@ -678,9 +721,21 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     }
     #[cfg(feature = "mutants")]
     let client_id = crate::mutant::legacy_client_id(version, client_id);
-    let client_id = SharedBytes::copy_from(client_id, bounds.max_client_id).map_err(|_| Error {
+    #[cfg(feature = "mutants")]
+    let max_client_id = crate::mutant::client_id_limit(version, client_id, bounds.max_client_id);
+    #[cfg(not(feature = "mutants"))]
+    let max_client_id = bounds.max_client_id;
+    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| Error {
         peer_maximum,
-        reason: if version == Version::V311 { 0x85 } else { 0x95 },
+        reason: if version == Version::V311 {
+            #[cfg(feature = "mutants")]
+            let reason = crate::mutant::client_id_reason(version, false, 0x85);
+            #[cfg(not(feature = "mutants"))]
+            let reason = 0x85;
+            reason
+        } else {
+            0x95
+        },
         ..oversized("ClientIdTooLarge")
     })?;
     let will = will_fields
@@ -997,6 +1052,8 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
 
 fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
     let code = match reason {
+        #[cfg(feature = "mutants")]
+        0x84 if crate::mutant::active(crate::mutant::Mutant::LegacyUnacceptableLevelCode) => 3,
         0x84 => 1, // Unacceptable protocol version.
         0x85 => 2, // Identifier rejected.
         0x86 => 4, // Bad username or password.
@@ -1480,6 +1537,17 @@ pub fn encode_frame_bytes(
         };
     }
     match frame {
+        #[cfg(feature = "mutants")]
+        OutboundFrame::Connack { session_present }
+            if crate::mutant::active(crate::mutant::Mutant::LegacyConnackSuccessCode) =>
+        {
+            Ok(FrameBytes::from_slice(&[
+                0x20,
+                2,
+                u8::from(session_present),
+                5,
+            ]))
+        }
         OutboundFrame::Connack { session_present } => Ok(FrameBytes::from_slice(&[
             0x20,
             2,

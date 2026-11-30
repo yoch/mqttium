@@ -5166,6 +5166,12 @@ impl Runtime<'_> {
                             cap
                         }
                     });
+                    #[cfg(feature = "mutants")]
+                    let cap = cap.or_else(|| {
+                        (!p.connected)
+                            .then(|| crate::mutant::malformed_legacy_connect_cap(first, &body))
+                            .flatten()
+                    });
                     let response_version = version
                         .or_else(|| {
                             (first >> 4 == 1)
@@ -5187,7 +5193,14 @@ impl Runtime<'_> {
                             })
                             .is_ok()
                     {
-                        p.set_closing(("packet_refused", Instant::now()));
+                        #[cfg(feature = "mutants")]
+                        let kept_open = !p.connected
+                            && crate::mutant::refusal_kept_open(response_version, error.code());
+                        #[cfg(not(feature = "mutants"))]
+                        let kept_open = false;
+                        if !kept_open {
+                            p.set_closing(("packet_refused", Instant::now()));
+                        }
                         self.pending_peers.insert(generation);
                         return Ok(());
                     }

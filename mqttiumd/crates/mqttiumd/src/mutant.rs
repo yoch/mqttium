@@ -104,6 +104,40 @@ mutants! {
         "An MQTT 3.1.1 session is identified by the first seven bytes of its ClientId (MQTT 3.1.1 MQTT-3.1.3-2).";
     LegacySessionNotKept => "legacy-session-not-kept",
         "An MQTT 3.1.1 CleanSession 0 session ends with its connection (MQTT 3.1.1 MQTT-4.1.0-1).";
+    UnsupportedLevelKeptOpen => "unsupported-level-kept-open",
+        "The refusal of an unsupported protocol level is written but the connection stays open (MQTT-3.1.2-2).";
+    LegacyUnacceptableLevelCode => "legacy-unacceptable-level-code",
+        "An unsupported protocol level is refused with return code 3 (Server unavailable) instead of 1 (MQTT 3.1.1 MQTT-3.1.2-2).";
+    Utf8SurrogateAccepted => "utf8-surrogate-accepted",
+        "A received string holding the encoding of a surrogate (U+D800..U+DFFF) is accepted (MQTT-1.5.4-1).";
+    Utf8OverlongAccepted => "utf8-overlong-accepted",
+        "A received string holding an overlong two-byte encoding (lead byte 0xC0 or 0xC1) is accepted (MQTT 3.1.1 MQTT-1.5.3-1).";
+    Utf8NulAccepted => "utf8-nul-accepted",
+        "A received string holding U+0000 is accepted (MQTT 3.1.1 MQTT-1.5.3-2).";
+    WillQos2Accepted => "will-qos2-accepted",
+        "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted (MQTT-3.2.2-12).";
+    ConnectTrailingFieldsAccepted => "connect-trailing-fields-accepted",
+        "An MQTT 5 CONNECT with bytes after its last field is accepted (MQTT-3.1.4-1).";
+    WillPayloadOptional => "will-payload-optional",
+        "An MQTT 5 CONNECT with the Will Flag whose packet ends before the Will Payload is read as an empty Will Payload (MQTT-3.1.2-9).";
+    EmptyClientIdNotAuthorized => "empty-client-id-not-authorized",
+        "An MQTT 3.1.1 CONNECT with an empty ClientId is refused with return code 5 (Not authorized) instead of 2 (MQTT 3.1.1 MQTT-3.1.3-8).";
+    LegacyLongClientIdNotAuthorized => "legacy-long-client-id-not-authorized",
+        "An MQTT 3.1.1 ClientId longer than the profile is refused with return code 5 (Not authorized) instead of 2 (MQTT 3.1.1 MQTT-3.1.3-9).";
+    LegacyRefusalKeptOpen => "legacy-refusal-kept-open",
+        "An MQTT 3.1.1 CONNACK refusal is written but the connection stays open (MQTT 3.1.1 MQTT-3.2.2-5).";
+    LegacyConnackSuccessCode => "legacy-connack-success-code",
+        "The success CONNACK of an MQTT 3.1.1 connection carries return code 5 instead of 0 (MQTT 3.1.1 MQTT-3.1.4-4).";
+    LegacyClientIdLimit22 => "legacy-client-id-limit-22",
+        "An MQTT 3.1.1 ClientId of more than 22 bytes is refused as too long (MQTT 3.1.1 MQTT-3.1.3-5).";
+    LegacyWillQosWithoutFlagAccepted => "legacy-will-qos-without-flag-accepted",
+        "An MQTT 3.1.1 CONNECT with the Will Flag 0 and a Will QoS bit set is accepted (MQTT 3.1.1 MQTT-3.1.2-13).";
+    LegacyWillRetainWithoutFlagAccepted => "legacy-will-retain-without-flag-accepted",
+        "An MQTT 3.1.1 CONNECT with the Will Flag 0 and Will Retain 1 is accepted (MQTT 3.1.1 MQTT-3.1.2-15).";
+    LegacyWillFieldsWithoutFlagAccepted => "legacy-will-fields-without-flag-accepted",
+        "An MQTT 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted (MQTT 3.1.1 MQTT-3.1.2-11).";
+    LegacyMalformedConnectAnswered => "legacy-malformed-connect-answered",
+        "A malformed MQTT 3.1.1 CONNECT is answered by a CONNACK refusal before the close (MQTT 3.1.1 MQTT-3.1.4-1).";
 }
 
 impl Mutant {
@@ -330,6 +364,95 @@ pub fn legacy_clean_session(
         return (false, Some(SessionExpiry::OnDisconnect));
     }
     (clean_start, expiry)
+}
+
+/// Whether the selected mutant accepts this received string, which the
+/// product's UTF-8 rules refuse.
+pub fn utf8_accepted(bytes: &[u8]) -> bool {
+    let surrogate = bytes
+        .windows(2)
+        .any(|pair| pair[0] == 0xed && (0xa0..=0xbf).contains(&pair[1]));
+    let overlong = bytes.iter().any(|&byte| matches!(byte, 0xc0 | 0xc1));
+    let nul = bytes.contains(&0)
+        && std::str::from_utf8(bytes).is_ok_and(|text| {
+            !text.chars().any(|c| {
+                let n = u32::from(c);
+                n != 0 && (n <= 0x1f || (0x7f..=0x9f).contains(&n))
+            })
+        });
+    (surrogate && active(Mutant::Utf8SurrogateAccepted))
+        || (overlong && active(Mutant::Utf8OverlongAccepted))
+        || (nul && active(Mutant::Utf8NulAccepted))
+}
+
+/// Whether the selected mutant accepts the bytes left after the last field
+/// of a CONNECT.
+pub fn connect_trailing_accepted(version: Version, will: bool) -> bool {
+    match version {
+        Version::V5 => active(Mutant::ConnectTrailingFieldsAccepted),
+        Version::V311 => !will && active(Mutant::LegacyWillFieldsWithoutFlagAccepted),
+    }
+}
+
+/// The Will QoS and Will Retain bits of a CONNECT without the Will Flag, as
+/// the selected mutant checks them.
+pub fn will_bits_without_flag(version: Version, bits: u8) -> u8 {
+    if version != Version::V311 {
+        return bits;
+    }
+    if bits & 0x18 != 0 && active(Mutant::LegacyWillQosWithoutFlagAccepted) {
+        return bits & !0x18;
+    }
+    if bits & 0x20 != 0 && active(Mutant::LegacyWillRetainWithoutFlagAccepted) {
+        return bits & !0x20;
+    }
+    bits
+}
+
+/// The reason of a refused ClientId (empty, or longer than the profile),
+/// under the selected mutant.
+pub fn client_id_reason(version: Version, empty: bool, reason: u8) -> u8 {
+    let mutant = if empty {
+        Mutant::EmptyClientIdNotAuthorized
+    } else {
+        Mutant::LegacyLongClientIdNotAuthorized
+    };
+    if version == Version::V311 && active(mutant) {
+        0x87
+    } else {
+        reason
+    }
+}
+
+/// The ClientId bound of the profile, under the selected mutant.
+pub fn client_id_limit(version: Version, client_id: &[u8], limit: usize) -> usize {
+    if version == Version::V311 && client_id.len() > 22 && active(Mutant::LegacyClientIdLimit22) {
+        22
+    } else {
+        limit
+    }
+}
+
+/// Whether the selected mutant leaves open the connection whose CONNECT was
+/// just refused by a written CONNACK.
+pub fn refusal_kept_open(version: Version, code: &str) -> bool {
+    if code == "UnsupportedProtocolVersion" {
+        active(Mutant::UnsupportedLevelKeptOpen)
+    } else {
+        version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
+    }
+}
+
+/// The response limit the selected mutant gives the refusal of a malformed
+/// MQTT 3.1.1 CONNECT, which the product closes without a packet.
+pub fn malformed_legacy_connect_cap(first: u8, body: &[u8]) -> Option<u32> {
+    (first >> 4 == 1
+        && body
+            .strip_prefix(b"\0\x04MQTT")
+            .and_then(|rest| rest.first())
+            == Some(&4)
+        && active(Mutant::LegacyMalformedConnectAnswered))
+    .then_some(u32::MAX)
 }
 
 /// The Topic Alias the selected mutant puts on every outgoing MQTT 5
