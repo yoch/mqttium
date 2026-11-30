@@ -71,6 +71,16 @@ EVIDENCE_KEYS = {"file", "test"}
 NATIVE_KEYS = {"file", "test", "assertion"}
 WIRE_KEYS = {"wire", "assertion"}
 CERTIFIED = "certified"
+# A direct row whose claims were all witnessed and killed, but at least one
+# of whose claims nobody has compared with the statement's text: the
+# witness may test a weaker or another requirement than the clause.
+KILLED_UNREVIEWED = "killed-unreviewed"
+GRADES = (CERTIFIED, KILLED_UNREVIEWED)
+# A claim's `review`: what a reader who compared its witness and mutant with
+# the statement's text found. Only "sound" lets a row be certified; the
+# others name what the witness misses and keep the row killed-unreviewed.
+REVIEW_VERDICTS = ("sound", "weaker", "different", "off-target")
+REVIEW_KEYS = {"verdict", "source", "excludes", "note"}
 CLAIMS = "mqttiumd/conformance/claims.json"
 WITNESSES = "mqttiumd/conformance/witnesses"
 # Frozen receptions (ADR 0044) are not maintained against the runtime:
@@ -224,8 +234,8 @@ def check_fields(entry: dict, where: str, errors: list[str]) -> bool:
                 f"{where}: only a covered statement has an evidence_kind, not a {status} one"
             )
     if "certification" in entry:
-        if entry["certification"] != CERTIFIED:
-            errors.append(f"{where}: certification is {CERTIFIED!r} or absent")
+        if entry["certification"] not in GRADES:
+            errors.append(f"{where}: certification is one of {list(GRADES)} or absent")
         elif status != "covered" or entry.get("evidence_kind") != "direct":
             errors.append(f"{where}: only a covered direct statement is certified")
     return True
@@ -355,6 +365,7 @@ def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
             continue
         key = (version, statement, claim_witness(claim), assertion)
         where = f"claim {':'.join(key)}"
+        check_review(claim.get("review"), where, errors)
         if key in keyed:
             errors.append(f"{where}: claimed twice")
         keyed[key] = claim
@@ -397,6 +408,31 @@ def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
     return keyed
 
 
+def check_review(review, where: str, errors: list[str]) -> None:
+    """A claim's review: a verdict, who gave it, and for a sound verdict not
+    taken from an audit, the violating behaviour the witness excludes."""
+    if review is None:
+        return
+    if not isinstance(review, dict) or not set(review) <= REVIEW_KEYS:
+        errors.append(f"{where}: a review has only {sorted(REVIEW_KEYS)}")
+        return
+    if review.get("verdict") not in REVIEW_VERDICTS:
+        errors.append(f"{where}: review verdict is one of {list(REVIEW_VERDICTS)}")
+    if not isinstance(review.get("source"), str) or not review["source"]:
+        errors.append(f"{where}: a review names its source")
+    elif (
+        review.get("verdict") == "sound"
+        and not review["source"].startswith("audit:")
+        and not (isinstance(review.get("excludes"), str) and review["excludes"])
+    ):
+        errors.append(f"{where}: a sound review not taken from an audit states the violating behaviour it excludes")
+
+
+def is_sound(claim: dict) -> bool:
+    review = claim.get("review")
+    return isinstance(review, dict) and review.get("verdict") == "sound"
+
+
 def certified_claims(version: str, entry: dict, keyed: dict, where: str, errors: list[str]) -> list[dict]:
     """The claims behind a certified row, one per piece of evidence."""
     found = []
@@ -424,8 +460,15 @@ def check_entry(root: Path, version: str, entry, errors: list[str], keyed=None, 
         check_evidence(root, entry, where, errors)
         check_code(root, entry, where, errors)
         cited = [item for item in entry.get("evidence", []) if isinstance(item, dict) and "assertion" in item]
-        if entry.get("certification") == CERTIFIED and entry["status"] == "covered":
+        if entry.get("certification") in GRADES and entry["status"] == "covered":
             claims = certified_claims(version, entry, keyed or {}, where, errors)
+            if keyed and claims:
+                sound = all(is_sound(claim) for claim in claims)
+                if entry["certification"] == CERTIFIED and not sound:
+                    errors.append(f"{where}: a certified row has only claims a review found sound; "
+                                  f"the others make it {KILLED_UNREVIEWED}")
+                if entry["certification"] == KILLED_UNREVIEWED and sound:
+                    errors.append(f"{where}: every claim of the row was reviewed sound: it is {CERTIFIED}")
             if certified is not None:
                 certified.extend(claims)
         elif cited and entry["status"] == "covered" and entry.get("evidence_kind") == "partial":
@@ -536,8 +579,8 @@ def count_kind(entries: list[dict], kind: str | None) -> int:
     )
 
 
-def count_certified(entries: list[dict]) -> int:
-    return sum(1 for entry in entries if entry.get("certification") == CERTIFIED)
+def count_certified(entries: list[dict], grade: str = CERTIFIED) -> int:
+    return sum(1 for entry in entries if entry.get("certification") == grade)
 
 
 SECTIONS = (
@@ -576,13 +619,19 @@ def render_counts(versions: dict) -> list[str]:
             lines.append(f"| {label} | " + " | ".join(counts) + " |")
             if kind == "direct":
                 certified = [count_certified(versions[version]) for version in SOURCES]
+                unreviewed = [count_certified(versions[version], KILLED_UNREVIEWED) for version in SOURCES]
                 pending = [
-                    count_kind(versions[version], "direct") - certified[index]
+                    count_kind(versions[version], "direct") - certified[index] - unreviewed[index]
                     for index, version in enumerate(SOURCES)
                 ]
                 lines.append(
-                    "| `direct`, certified (witness and killed mutant) | "
+                    "| `direct`, certified (killed mutant, claims reviewed against the clause) | "
                     + " | ".join(map(str, certified))
+                    + " |"
+                )
+                lines.append(
+                    "| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | "
+                    + " | ".join(map(str, unreviewed))
                     + " |"
                 )
                 lines.append(
@@ -637,8 +686,10 @@ def render_summary(register: dict) -> str:
         "is inferred from. The others are not reviewed, which is not a third kind.",
         "A `direct` row is certified only when each of its citations is a claim of",
         "`claims.json` whose witness passes and whose own mutant fails at its",
-        "assertion (`conformance/run.py --verify-mutants`); the others are pending",
-        "certification.",
+        "assertion (`conformance/run.py --verify-mutants`), and a reviewer compared",
+        "each claim with the statement's text and found it sound. A row whose",
+        "mutants are killed but one of whose claims has no sound review is",
+        "`killed-unreviewed`; the others are pending certification.",
         "",
     ]
     lines += render_counts(versions)
@@ -666,7 +717,8 @@ def run(root: Path, check_only: bool, out=sys.stdout, receipts: Path | None = No
         kinds = ", ".join(f"{kind} {count_kind(entries, kind)}" for kind in EVIDENCE_KINDS)
         print(
             f"MQTT {version}: evidence of the covered rows: {kinds}, "
-            f"not reviewed {count_kind(entries, None)}; certified {count_certified(entries)}",
+            f"not reviewed {count_kind(entries, None)}; certified {count_certified(entries)}, "
+            f"killed-unreviewed {count_certified(entries, KILLED_UNREVIEWED)}",
             file=out,
         )
     if receipts is not None:

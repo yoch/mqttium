@@ -394,6 +394,27 @@ class Checker(unittest.TestCase):
         register_path.write_text(json.dumps(register))
         self.assertTrue(any("is listed twice" in e for e in self.errors()))
 
+    def test_certified_needs_every_claim_reviewed_sound(self):
+        register_path, claims_path = self.root / check.REGISTER, self.root / check.CLAIMS
+        register = json.loads(register_path.read_text())
+        row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
+        cited = {item["assertion"] for item in row["evidence"] if "assertion" in item}
+        data = json.loads(claims_path.read_text())
+        claim = next(c for c in data["claims"]
+                     if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
+        claim["review"] = {"verdict": "weaker", "source": "audit:test", "note": "a weaker requirement"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("a certified row has only claims a review found sound" in e for e in self.errors()))
+        row["certification"] = "killed-unreviewed"
+        register_path.write_text(json.dumps(register))
+        self.assertEqual(self.errors(), [])
+        claim["review"] = {"verdict": "sound", "source": "fixed"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("states the violating behaviour it excludes" in e for e in self.errors()))
+        claim["review"]["excludes"] = "a broker that does otherwise"
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("it is certified" in e for e in self.errors()))
+
     def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
         register_path = self.root / check.REGISTER
         register = json.loads(register_path.read_text())

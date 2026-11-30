@@ -25,7 +25,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_surrogate_in_a_received_string_is_refused`): a connected MQTT 5 client sends a SUBSCRIBE whose User Property value holds ED A0 80 (U+D800); the broker answers by a DISCONNECT >= 0x80 or a close, never a SUBACK (`surrogate-refused`). Runtime mutant `utf8-surrogate-accepted` (`codec::utf8`): the string is accepted and the SUBACK comes. The string is a User Property because a ClientID, a Topic Name or Filter and a Will Topic are checked a second time below the codec (contract), which hides the decoder's rule on the wire. The overlong case stays asserted by the cited codec test. Previous note: Every received string passes `Cursor::string`; the test refuses an overlong sequence in a ClientID. Surrogates are refused by the same `from_utf8` call but are not asserted."
       },
       {
@@ -49,7 +49,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_nul_in_a_received_string_is_refused`): a SUBSCRIBE whose User Property value holds 00 is answered with DISCONNECT >= 0x80 or a close, never a SUBACK. The mutant is scoped to the User Property (a field no contract re-checks); the shared decoder rule for other strings is witnessed by 3.1.1 MQTT-1.5.3-2 (`nul-refused`). Runtime mutant `user-property-nul-accepted`. Previous note: A ClientID containing U+0000 is refused as malformed, and a filter containing it is not a valid filter."
       },
       {
@@ -69,7 +69,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_leading_bom_is_kept`): a publication on EF BB BF b/t reaches the subscription of EF BB BF b/t, not that of b/t, before the fence (`leading-bom-kept`). Runtime mutant `bom-stripped`. Previous note: A ClientID starting with EF BB BF is kept byte for byte."
       },
       {
@@ -103,7 +103,7 @@
         ],
         "evidence_kind": "direct",
         "note": "Certified on the wire for both Variable Byte Integers a client sends: a PINGREQ whose Remaining Length 0 is written C0 80 00 is refused, C0 00 gets a PINGRESP (`crates/mqttiumd/tests/packet_rules_wire.rs::a_remaining_length_on_more_bytes_than_needed_is_refused`, `noncanonical-remaining-length-refused`, runtime mutant `remaining-length-noncanonical-accepted` in `codec::header`); a QoS 1 PUBLISH whose Property Length 0 is written 80 00 is refused, the same PUBLISH with 00 gets a PUBACK (`a_property_length_on_more_bytes_than_needed_is_refused`, `noncanonical-property-length-refused`, runtime mutant `variable-integer-noncanonical-accepted` in `Cursor::variable`). The lengths the broker writes are checked by the codec tests cited below. Previous note: A non-minimal Remaining Length is malformed and closes the connection; sent lengths are checked at the 128 and 16,384 boundaries. The same rule for a Property Length (`Cursor::variable`) is not asserted.",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-1.5.7-1",
@@ -118,7 +118,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_user_property_is_refused`): a SUBSCRIBE whose User Property has FF in its value, then in its name, is refused (DISCONNECT with an error reason or a close), not answered by a SUBACK (`user-property-utf8`). Runtime mutant `user-property-utf8-unchecked`. (`codec::property`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:property) Both strings of a User Property are read with `Cursor::string`; no test sends an invalid one."
       },
       {
@@ -142,7 +142,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::every_written_control_packet_has_its_required_flags`): one MQTT 5 connection drives CONNACK, SUBACK, PUBACK, PUBREC, PUBCOMP, a QoS 2 PUBLISH delivery, PUBREL, UNSUBACK, PINGRESP and DISCONNECT (every packet type the server writes without AUTH); each first byte is the one the statement's table requires (0x20, 0x90, 0x40, 0x50, 0x70, 0x34, 0x62, 0xB0, 0xD0, 0xE0) (`written-flags`). Runtime mutant `pubrel-header-0x60`: PUBREL written with flags 0000. Not exercised: AUTH (no authentication method is supported), the PUBLISH flags of QoS 0/1 and retained deliveries (asserted elsewhere). Previous note: A PUBREL with flag bits 0000 is malformed, and the first byte of the sent CONNACK, PUBREC and PINGRESP is asserted. The other reserved-flag cases of `flags` are not asserted one by one."
       },
       {
@@ -162,7 +162,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_qos0_forward_has_qos_0_dup_0_and_no_identifier`): a QoS 0 publication reaches a QoS 0 subscriber with exactly topic, empty property list and payload: no Packet Identifier (`qos0-no-identifier`). Runtime mutant `qos0-identifier-written`. Previous note: A received QoS 0 PUBLISH decodes without an identifier and the sent one is compared byte for byte."
       },
       {
@@ -194,7 +194,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`identifiers-non-zero`). Runtime mutant `outgoing-identifier-zero`. Previous note: Core level: two outgoing deliveries get identifiers 1 and 2, and an identifier stays unavailable until the finish of its exchange is known."
       },
       {
@@ -226,7 +226,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::every_acknowledgement_keeps_the_identifier_of_its_publish`): the PUBACK of a QoS 1 PUBLISH 0x0A0B, the PUBREC and PUBCOMP of a QoS 2 PUBLISH 0x0C0D carry those identifiers, and the PUBREL the subscriber reads carries the identifier of its PUBLISH (`acks-same-identifier`). Runtime mutant `ack-identifier-high-byte-cleared`. Previous note: PUBACK and PUBREC are read from the socket with the identifier of their PUBLISH; PUBCOMP and the broker's own PUBREL are asserted at core level."
       },
       {
@@ -242,7 +242,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::suback_and_unsuback_carry_the_identifier_of_their_request`): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half of the same witness is the claim of MQTT-3.8.4-2 (`unsuback-identifier`). Runtime mutant `unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd/src/codec.rs:encode) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
       },
       {
@@ -266,7 +266,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::a_packet_without_properties_writes_a_zero_property_length`, native): SUBACK and UNSUBACK without properties (which have no short form) and a QoS 0 PUBLISH without properties are written with an explicit Property Length 0 (`zero-property-length`). Runtime mutant `filter-ack-without-property-length` (`encode_filter_ack`). The acknowledgements and DISCONNECT that use their legal short form are not concerned. Previous note: A sent PUBLISH without properties carries a zero Property Length, and a SUBSCRIBE without one is malformed."
       },
       {
@@ -290,7 +290,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_second_connect_closes_the_connection_without_a_second_connack`): a second CONNECT written with a PINGREQ on a connected client is followed by a close (at most a DISCONNECT with an error reason before it), never a PINGRESP (`second-connect-closed`). Runtime mutant `second-connect-ignored` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection (event `second_connect`) without a DISCONNECT. No test of the product runtime sends one."
       },
       {
@@ -306,7 +306,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp gets no success CONNACK and the connection is closed (a second valid CONNECT on the socket meets EOF) (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
       },
       {
@@ -330,7 +330,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_protocol_level_is_refused_then_closed`): a CONNECT with Protocol Version 6 gets a refusal CONNACK (the broker answers a level other than 5 in the 3.1.1 format, return code 1, the MAY of the statement) and the connection is then closed: a second, valid CONNECT sent on the same socket is answered by EOF or a reset, never a CONNACK (`unsupported-level-closed`). Runtime mutant `unsupported-level-kept-open`: the refusal is written and the connection stays open. Previous note: Level 4 is served as MQTT 3.1.1. Any other level gets a 3.1.1-format CONNACK with return code 1 (asserted on the encoder) and the connection is closed; the closing path is asserted with another refusal cause."
       },
       {
@@ -346,7 +346,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_connect_with_the_reserved_flag_is_refused_then_closed`): a level-5 CONNECT with the reserved flag set gets no success CONNACK and is closed (`reserved-flag-refused`). Runtime mutant `connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
@@ -374,7 +374,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_1_discards_the_stored_session`): a session (expiry 300 s) subscribed to cs/old and left by DISCONNECT 0x00 is reconnected with Clean Start 1: CONNACK Session Present 0, and a publication on cs/old is not delivered before the marker on the new subscription (`clean-start-new-session`). Runtime mutant `clean-start-read-as-0`. Previous note: Clean Start replaces a stored session by a new one with Session Present 0. The socket-level test exists in the `test-hooks` build only; the store and core tests run in both."
       },
       {
@@ -402,7 +402,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_resumes_the_stored_session`): a session (expiry 300 s) subscribed to cr/old and left by DISCONNECT 0x00 is reconnected with Clean Start 0: a publication on cr/old is delivered before the marker of a new subscription (`clean-start-0-resumes`). Runtime mutant `clean-start-0-read-as-1`. Previous note: A reconnection with Clean Start 0 gets Session Present 1, keeps its subscription and receives the messages queued while it was away."
       },
       {
@@ -446,7 +446,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_flag_1_stores_the_will`): a CONNECT with Will Flag 1 whose connection is then lost: its Will is published within 40 marker rounds (`will-stored`). Runtime mutant `will-dropped-at-connect`. Previous note: The Will is durable in the store before the CONNECT result is relayed. Only a QoS 1, zero-delay, property-free Will is accepted."
       },
       {
@@ -482,7 +482,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_is_published_when_the_connection_is_lost`): a client with a QoS 1 Will (Will Delay 0) drops its socket; a subscriber of the Will Topic reads the Will within 40 rounds of fresh markers 50 ms apart (`will-published-after-loss`). Runtime mutant `will-not-published-on-loss` (`runtime.rs`, close intent of a lost connection). DISCONNECT 0x00 and take-over stay cited below; a non-zero Will Delay is refused by the profile. Previous note: The Will is admitted once after a DISCONNECT whose reason code is not 0x00 (0x04, 0x80 and 0x83 are asserted, and the Will PUBLISH is read on a subscriber's socket), after a take-over and after a restart, and not after DISCONNECT 0x00. A non-zero Will Delay Interval is refused, so that branch does not exist."
       },
       {
@@ -502,7 +502,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_will_flag_without_its_will_payload_is_closed`): an MQTT 5 CONNECT with the Will Flag, Will QoS 1, Will Properties and Will Topic but no Will Payload is not accepted and the connection is closed (`will-payload-required`); runtime mutant `will-payload-optional` reads the missing field as an empty payload. Missing Will Properties or Will Topic alone are left to the codec tests cited. Previous note: A CONNECT with the Will Flag and no Will fields is malformed."
       },
       {
@@ -531,7 +531,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire for both halves. DISCONNECT 0x00 (`crates/mqttiumd/tests/strings_will_wire.rs::the_will_is_removed_after_a_disconnect_0x00`): a connection with a Will (session expiry 0) sends DISCONNECT 0x00; the session ends with it, and 40 marker rounds on the Will Topic show only markers (`will-removed-after-normal-disconnect`, runtime mutant `will-kept-after-normal-disconnect`). Once published (`a_published_will_is_removed`, last wave of lot 13): a Will is published when its connection is lost, then 40 more marker rounds read no second copy (`will-removed-once-published`, store diff mutant `MQTT-3.1.2-10-published.mutant`: the published Will is not deleted, stays pending and is published again). Not exercised: the store row inspected directly, and a resumed session lost again after the publication. Previous note: The stored Will is gone after DISCONNECT 0x00 and after its publication."
       },
       {
@@ -582,7 +582,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::will_retain_without_the_will_flag_is_refused`): a CONNECT with Will Flag 0 and Will Retain 1 gets a CONNACK >= 0x80 or a close, never a success CONNACK (`v5-will-retain-without-flag-refused`). Runtime mutant `will-retain-without-flag-accepted`. Previous note: Will Flag 0 with Will Retain 1 is `InvalidWillFlags`."
       },
       {
@@ -598,7 +598,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_with_will_retain_0_leaves_no_retained_message`): a Will with Will Retain 0 is published after a lost connection (guard, 40 marker rounds); a later subscriber of its topic reads first a live publication sent after its SUBACK, not a retained Will (`will-not-retained`). Runtime mutant `will-retain-forced`. (`codec::client_connect`, the retain bit of the WillSpec that `plan_will_page` follows). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page) The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
       },
       {
@@ -665,7 +665,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_password_without_its_flag_is_refused_then_closed`): a CONNECT with Password Flag 0 followed by a Password (binary, not UTF-8) gets no success CONNACK and is closed (`password-absent`). Runtime mutant `password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
@@ -812,7 +812,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_too_large_delivery_is_discarded_as_if_completed`, last wave of lot 13): a subscriber of Maximum Packet Size 128 and Receive Maximum 1 is sent a 300-byte QoS 1 message, then a short one. The large PUBLISH is never read (`too-large-not-sent`; diff mutant `MQTT-3.1.2-25-sent.mutant` lifts both size tests, the core's in `owner/pubsub.rs:plan_delivery_emit` and the writer's in `runtime/sink.rs`, since either alone stops it), and the delivery behaves as completed: the short one is read within forty marker rounds, the Receive Maximum slot not held (`discarded-as-completed`; core diff mutant `MQTT-3.1.2-25.mutant`: the too large delivery stays owed). Previous note: A QoS 1 or 2 delivery whose PUBLISH would exceed the client's Maximum Packet Size is not sent and ends through the FinishDelivery guarded by its claim; the connection stays open and the next delivery is sent (record 0025 as amended). The core tests cover QoS 1 and 2, with and without Message Expiry; the cited runtime and executable tests cover QoS 1 and 2 on the wire."
       },
       {
@@ -930,7 +930,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::distinct_client_ids_name_distinct_sessions`): a session of session-alpha (expiry 300 s) is kept; a Clean Start 0 CONNECT of session-beta (same first 7 bytes) gets Session Present 0 (`client-id-identifies-session`). Runtime mutant `client-id-prefix`. Previous note: The session found at reconnection, with its subscription and queued messages, is the one of the ClientID."
       },
       {
@@ -1012,7 +1012,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_empty_client_id_is_refused_then_closed`): an empty ClientID gets CONNACK 0x85 (guard) and the connection is then closed (`client-id-refused-closed`). Runtime mutant `client-id-refusal-kept-open`. Not exercised: a ClientID above the profile's 1,024 bytes is refused with 0x95 (Packet too large); the closing is the same path. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
       },
       {
@@ -1050,7 +1050,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed`): a valid Will Topic is accepted (guard); the Will Topic w/FF gets no success CONNACK and the connection is closed (`will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
@@ -1093,7 +1093,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_connect_with_bytes_after_its_last_field_is_closed`): an MQTT 5 CONNECT with one byte after its ClientID (no Will, User Name or Password flag) is not answered by a success CONNACK and the connection is closed (`malformed-connect-closed`); runtime mutant `connect-trailing-fields-accepted` lets the trailing byte through. Other malformations (`a_will_flag_without_its_will_payload_is_closed`, the 3.1.1 Will-flag tests) are separate claims. Previous note: Codec level: malformed and contradictory CONNECT packets are refused. On the socket, the close of a refused CONNECT that gets no CONNACK is asserted with a well-formed one; no runtime test sends a malformed CONNECT."
       },
       {
@@ -1133,7 +1133,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_taken_over_connection_gets_disconnect_0x8e`): a second CONNECT with the ClientID of a connected MQTT 5 client: the first connection reads DISCONNECT 0x8E (`takeover-disconnect-0x8e`). Runtime mutant `takeover-closed-without-disconnect`. Previous note: The previous connection of the ClientID reads DISCONNECT 0x8E and is closed before the new session opens."
       },
       {
@@ -1161,7 +1161,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_is_processed_both_ways`): a session (expiry 300 s) reconnected with Clean Start 0 gets Session Present 1, then with Clean Start 1 Session Present 0 (`clean-start-processed`). Runtime mutant `clean-start-inverted`. Previous note: Both values of Clean Start are exercised against a stored session."
       },
       {
@@ -1185,7 +1185,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_accepted_connect_is_answered_with_reason_0x00`): an accepted CONNECT is answered with a CONNACK of flags 0 and Reason Code 0x00 (`connack-success-0`). Runtime mutant `connack-success-reason-nonzero`. Previous note: An accepted CONNECT is answered with CONNACK reason 0x00, on the runtime and on the real executable."
       },
       {
@@ -1229,7 +1229,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::the_connack_comes_before_any_other_packet`): a CONNECT and a PINGREQ in one write are answered CONNACK 0x00, then PINGRESP (`connack-first`). Runtime mutant `pingreq-before-connack`. Previous note: With CONNECT and a second packet in one write, nothing is sent before the CONNACK."
       },
       {
@@ -1245,7 +1245,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_second_connect_closes_the_connection_without_a_second_connack`): after the CONNACK of the first CONNECT, no CONNACK is read before the close that answers a second CONNECT (`no-second-connack`). Runtime mutant `second-connect-answered` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection before any second CONNACK could be produced. Not asserted."
       },
       {
@@ -1269,7 +1269,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::a_connack_sets_only_the_session_present_flag`, native): the MQTT 5 success CONNACK the runtime writes (`encode_frame_bytes`) has the Connect Acknowledge Flags byte exactly 0 with Session Present 0 and exactly 1 with Session Present 1 (`connack-flags`). Runtime mutant `connack-session-present-reserved-bit`. The wire shows the same byte in the Session Present witnesses (`legacy_session_wire.rs`, `resume_phases_wire.rs`). Previous note: The acknowledge flags byte is 0 or 1 in every CONNACK the encoder produces."
       },
       {
@@ -1293,7 +1293,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_1_discards_the_stored_session`): a Clean Start 1 reconnection over a stored session (expiry 300 s) gets Session Present 0 (`clean-start-session-present-0`). Diff mutant `MQTT-3.2.2-1.mutant` (shared). Previous note: Clean Start over a stored session answers Session Present 0. The socket-level test exists in the `test-hooks` build only."
       },
       {
@@ -1321,7 +1321,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_resumes_the_stored_session`): the CONNACK of that Clean Start 0 reconnection has Session Present 1 (`stored-session-present-1`). Diff mutant `MQTT-3.2.2-2.mutant` (shared). Previous note: Session Present is 1 for a stored session and 0 for an unknown ClientID, read from the socket."
       },
       {
@@ -1361,7 +1361,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for Will QoS 2: the CONNACK 0x9B has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
       },
       {
@@ -1382,7 +1382,7 @@
         ],
         "evidence_kind": "direct",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, 0x9B) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.2.2-8",
@@ -1405,7 +1405,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_connack_refusal_carries_a_connect_reason_code`, native): for every one of the 256 reason values a decoding error can carry, the CONNACK refusal written before CONNACK carries a Connect Reason Code (0x80..0x8A, 0x8C, 0x90, 0x95, 0x97, 0x99..0x9D, 0x9F), the error's own when it is one, else 0x83 (`connack-reason`). Runtime mutant `connack-reason-unfiltered` lifts that mapping. The wire refusals (0x85, 0x9B, 0x83, the legacy codes) are asserted in `connect_wire.rs`. Previous note: A reason that is not a Connect Reason Code is replaced by 0x83 before it is written."
       },
       {
@@ -1525,7 +1525,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `connack-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.2.2-20",
@@ -1540,7 +1540,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `connack-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.2.2-21",
@@ -1563,7 +1563,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::the_client_keep_alive_is_the_one_enforced`): a CONNECT with Keep Alive 1 s gets a CONNACK without Server Keep Alive (guard); after a last PINGREQ the silent client is closed between 1.5 s and 2.5 s later (the bounds of the runtime Keep Alive tests, with margin) (`client-keep-alive-used`). Runtime mutant `keep-alive-factor-doubled`. (`runtime.rs:keep_alive_ms`, used by both the deadline queue and the deadline check). Exact deadlines are bucketed, per the mission. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connect, mqttiumd/crates/mqttiumd/src/runtime.rs:connections) No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
       },
       {
@@ -1591,7 +1591,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_redelivered_publish_has_dup_1`): a QoS 1 delivery read with DUP 0 and not acknowledged is sent again after the connection is lost and the session resumed, with DUP 1 and the same identifier (`redelivery-dup-1`). Runtime mutant `redelivery-dup-cleared`. Previous note: Core level: a delivery replayed after reconnection carries DUP 1, at QoS 1 and 2."
       },
       {
@@ -1615,7 +1615,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_qos0_forward_has_qos_0_dup_0_and_no_identifier`): the QoS 0 forward has DUP 0 (`qos0-dup-0`). Runtime mutant `qos0-dup-set`. Previous note: The sent QoS 0 PUBLISH is compared byte for byte, and a received one with DUP is answered with DISCONNECT 0x81 and closed."
       },
       {
@@ -1631,7 +1631,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_incoming_dup_is_not_propagated`): a QoS 1 PUBLISH received with DUP 1 is forwarded as a first send with first byte 0x32 (DUP 0); the clause constrains the outgoing flag only, whose decision is the delivery's retransmission state, so no incoming state is needed (`dup-not-propagated`). Runtime mutant `qos1-dup-set`. The DUP 1 of a retransmission after resume is certified under MQTT-4.3.3-3 / 4.3.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: not attempted with a mutant: the incoming DUP is not kept by the core, so a deviation that propagates it needs added state (the mission's \"state the core does not keep\")."
       },
       {
@@ -1647,7 +1647,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_publish_with_qos_bits_11_is_refused`): after a valid QoS 1 PUBLISH is acknowledged (guard), the same PUBLISH with QoS bits 11 gets a DISCONNECT with an error reason or a close, not a PUBACK (`qos3-refused`). Runtime mutant `publish-qos3-read-as-1`. (`codec::flags` and `codec::publish`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) QoS 3 is `InvalidQos` in the header parser: the connection is answered with DISCONNECT 0x81 and closed. The test of that answer sends the DUP flag at QoS 0, not QoS 3."
       },
       {
@@ -1692,7 +1692,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, SQLite store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -1712,7 +1712,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. The diff keeps the old one; a store that kept the empty message would replay it the same way (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -1728,7 +1728,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_non_retained_publish_leaves_the_retained_message`): after a retained \"old\" and a non-retained \"plain\" on the same topic, a later subscriber reads first the retained \"old\" (RETAIN 1), before a live publication sent after its SUBACK (`non-retained-keeps-retained`). Core diff mutant `MQTT-3.3.1-8-non-retained.mutant`. A non-retained QoS 0 PUBLISH (plan_qos0_packet) is not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission) Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
       },
       {
@@ -1764,7 +1764,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_0_sends_the_retained_message`): a subscription with Retain Handling 0 to a topic holding a retained message gets it first, before a live publication (`rh0-retained-sent`). Runtime mutant `retain-handling-0-read-as-2`. Previous note: Wire tests cover Retain Handling 0 on new and repeated subscriptions. The coordinator and shard tests hold a QoS 0 output full and check delivery after the reader resumes."
       },
       {
@@ -1832,7 +1832,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::retain_as_published_decides_the_forwarded_retain_flag`): one subscriber holds rap/0 with Retain As Published 0 and rap/1 with 1; a RETAIN=1 QoS 1 publication to rap/0 is forwarded live with RETAIN 0 (`rap0-retain-cleared`). Core diff mutant `MQTT-3.3.1-12.mutant`: the live retain mask ignores RAP (both selection sites, `owner.rs` and `owner/pubsub.rs`). Previous note: Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
       },
       {
@@ -1856,7 +1856,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::retain_as_published_decides_the_forwarded_retain_flag`): on the rap/1 subscription (Retain As Published 1) a RETAIN=1 publication is forwarded with RETAIN 1 and a RETAIN=0 one with RETAIN 0 (`rap1-retain-as-published`), after the RAP 0 assertion of the 3.3.1-12 row. Core diff mutant `MQTT-3.3.1-13.mutant`: the live retain mask is empty. Previous note: Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
       },
       {
@@ -1880,7 +1880,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_topic_name_is_refused`): a QoS 1 PUBLISH whose Topic Name is t/<FF> is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`topic-name-utf8`). Runtime mutant `topic-name-utf8-unchecked` reads the first field as binary data. The presence of the field as the first one is asserted by the codec tests cited. Previous note: The Topic Name is the first field decoded and the first field written."
       },
       {
@@ -1900,7 +1900,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_hash_in_a_topic_name_is_refused`): a connected MQTT 5 client, whose SUBSCRIBE of t/+, t/# and # was granted, sends a QoS 1 PUBLISH to t/#; the first packet after it is a DISCONNECT >= 0x80 or a close, never the PUBACK an accepted PUBLISH gets (`hash-topic-name-refused`). Runtime mutant `topic-name-hash-accepted` (`codec::publish_topic`). Previous note: A PUBLISH to `a/+` is a Protocol Error (reason 0x90)."
       },
       {
@@ -1948,7 +1948,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_payload_format_indicator_of_zero_is_forwarded_unaltered`): a publication carrying an explicit Payload Format Indicator 0 reaches a live subscriber with exactly one PFI property, value 0 (`pfi-zero-forwarded`). Runtime mutant `pfi-zero-written-one`. PFI 1 stays covered by the cited publish_properties tests (live QoS 0/1/2 and retained replay). Previous note: Payload Format Indicator (0x01) is validated (UTF-8 enforced when 1) and forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts (ADR 0053)."
       },
       {
@@ -1976,7 +1976,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_copy_whose_message_expiry_passed_offline_is_not_delivered`): for an offline session, a QoS 1 copy of Message Expiry 1 s then one of 600 s; reconnected after 2.5 s, the first delivery is the 600 s one (`expired-copy-deleted`). Runtime mutant `message-expiry-ignored`. Previous note: An expired copy is disposed before its first byte, on the write path and in the store."
       },
       {
@@ -2001,7 +2001,7 @@
         ],
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_held_copy_is_delivered_with_its_remaining_message_expiry`): a QoS 1 publication with Message Expiry Interval 600 s, held 2.2 s for an offline session, is delivered on resume with an interval of at least 590 and less than 600 (`message-expiry-decremented`). Runtime mutant `message-expiry-as-received` at the writer's last decision (`net.rs:prepare_expiry`, which overwrites the interval the encoder computed). The encoder also computes the remaining interval when the frame is built: a frame built and written at once shows no difference between the two, so the mutant sits where the value is final. Previous note: The writer replaces the interval by the remaining lifetime at the first byte it sends.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.3.2-7",
@@ -2124,7 +2124,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_response_topic_has_no_wildcard`): a QoS 1 PUBLISH whose Response Topic is r/# is answered with DISCONNECT >= 0x80 or a close, never a PUBACK (`response-topic-no-wildcard`). Diff mutant `MQTT-3.3.2-14-both-layers.mutant`: the codec and the contract both check this field (both stay: the decoder's grammar, and the boundary into the pure crates); a mutant of one layer alone survives. Previous note: Response Topic containing '+' or '#' is rejected as a Protocol Error (0x82) and never forwarded (ADR 0053)."
       },
       {
@@ -2144,7 +2144,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): a QoS 1 PUBLISH with Response Topic resp/topic, Correlation Data 01 02 03 04 and three User Properties (a name repeated) is forwarded with the Response Topic byte for byte (`response-topic-unaltered`). Runtime mutant `response-topic-altered`. Previous note: Response Topic (0x08) is forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
@@ -2164,7 +2164,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the Correlation Data byte for byte (`correlation-data-unaltered`). Runtime mutant `correlation-data-altered`. Previous note: Correlation Data (0x09) binary bytes are forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
@@ -2188,7 +2188,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the three User Properties byte for byte (as a multiset) (`user-properties-unaltered`). Runtime mutant `user-property-value-altered`. Previous note: All User Properties (0x26) are forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts, and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
@@ -2212,7 +2212,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the User Properties in their received order, a repeated name included (`user-properties-in-order`). Runtime mutant `user-properties-reversed`. Previous note: User Properties (0x26) preserve exact insertion order, including duplicate keys, across QoS 0/1/2 and retained restarts (ADR 0053)."
       },
       {
@@ -2256,7 +2256,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_content_type_is_forwarded_unaltered_to_a_live_subscriber`): a live subscriber receives exactly one Content Type, byte for byte the published one (`content-type-forwarded`). Runtime mutant `content-type-altered` (shared outgoing encoder, so the retained replay of the cited test goes through the same point). Previous note: Content Type (0x03) and all other PUBLISH application properties survive retained storage and broker restarts (ADR 0053)."
       },
       {
@@ -2284,7 +2284,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH is answered by a PUBACK and a QoS 2 PUBLISH by a PUBREC (`qos2-answered-by-pubrec`). Runtime mutant `pubrec-as-puback`. Previous note: QoS 1 is answered with PUBACK and QoS 2 with PUBREC on the socket; QoS 0 produces no acknowledgement."
       },
       {
@@ -2308,7 +2308,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::overlapping_subscriptions_deliver_at_their_maximum_qos`): with q/+ at QoS 1 and q/t at QoS 0, a QoS 1 publication on q/t is delivered (once) at QoS 1 (`overlap-maximum-qos`). Core diff mutant `MQTT-3.3.4-2.mutant` (shared with 3.1.1 MQTT-3.3.5-1). Previous note: Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
       },
       {
@@ -2398,7 +2398,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire for both QoS. QoS 1 (`crates/mqttiumd/tests/pending_wire.rs::unacknowledged_publishes_stay_within_the_receive_maximum`): a subscriber of Receive Maximum 1 acknowledges nothing; of two QoS 1 publications it reads one, then the QoS 0 marker published after them (`within-receive-maximum`, runtime mutant `receive-maximum-ignored`). QoS 2 (`an_unfinished_qos2_exchange_stays_within_the_receive_maximum`, added in the last wave of lot 13 after an audit found the QoS 2 half unwitnessed): Receive Maximum 1, two QoS 2 deliveries; the subscriber answers the first with a positive PUBREC and reads the PUBREL but sends no PUBCOMP; over ten marker rounds the second PUBLISH is not sent (`qos2-within-receive-maximum`, core diff mutant `MQTT-3.3.4-9-qos2.mutant`: a positive PUBREC gives the slot back). Not exercised on the wire: the slot a PUBREC of 0x80 or more gives back. Previous note: With Receive Maximum 8, eight of twelve queued messages are written and the rest follow the PUBACKs."
       },
       {
@@ -2427,7 +2427,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL within PINGREQ rounds (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH); SUBACK(7) arrives within rounds of QoS 0 markers (`suback-at-zero-quota`, diff mutant `MQTT-3.3.4-10-controls.mutant`: SUBSCRIBE/UNSUBSCRIBE held at zero quota). QoS 0 markers need no quota, so each round ends on a positive observation; the bound is 40 rounds 50 ms apart. `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
@@ -2447,7 +2447,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
       },
       {
@@ -2463,7 +2463,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#puback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBACK (reason 0x10, 5 bytes) of a QoS 1 PUBLISH nobody subscribes to, and no PUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `puback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.4.2-3",
@@ -2478,7 +2478,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#puback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBACK (reason 0x10, 5 bytes) of a QoS 1 PUBLISH nobody subscribes to, and no PUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `puback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.5.2-1",
@@ -2517,7 +2517,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#pubrec-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBREC (4 bytes) of a QoS 2 PUBLISH, whose exchange then completes, and no PUBREC carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `pubrec-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.5.2-3",
@@ -2532,7 +2532,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#pubrec-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBREC (4 bytes) of a QoS 2 PUBLISH, whose exchange then completes, and no PUBREC carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `pubrec-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.6.1-1",
@@ -2551,7 +2551,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_pubrel_with_flags_0000_is_refused`): a valid PUBREL (0x62) for identifier 9 is answered by PUBCOMP (guard); a PUBREL with flags 0000 on a fresh connection is refused by DISCONNECT >= 0x80 or a close (`pubrel-flags-refused`). Runtime mutant `pubrel-flags-0000-accepted` (`codec::flags`): the PUBCOMP comes. Previous note: A PUBREL with flag bits 0000 is malformed; the reader closes the connection on a header error."
       },
       {
@@ -2599,7 +2599,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a User Property (`pubrel-user-property-within-limit`). Runtime mutant `pubrel-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
@@ -2639,7 +2639,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a Reason String (`pubcomp-reason-string-within-limit`). Runtime mutant `pubcomp-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
@@ -2655,7 +2655,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a User Property (`pubcomp-user-property-within-limit`). Runtime mutant `pubcomp-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
@@ -2671,7 +2671,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_with_flags_0011_is_refused`): the SUBSCRIBE answered by a SUBACK with flags 0010 (guard) is refused (DISCONNECT with an error reason or a close) with flags 0011 (`subscribe-flags-refused`). Runtime mutant `subscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for SUBSCRIBE."
       },
       {
@@ -2687,7 +2687,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -2731,7 +2731,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::no_local_keeps_a_client_s_own_publication_from_it`): a client subscribed to nl/t with No Local 1 publishes on nl/t (taken, PINGRESP) then a marker of another client on nl/marker: its first delivery is the marker (`no-local-not-forwarded`). Runtime mutant `no-local-ignored`. Previous note: Core and store level: a No Local subscription gets neither the live nor the retained message of its own ClientID."
       },
       {
@@ -2770,7 +2770,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::reserved_subscription_option_bits_make_the_subscribe_malformed`): a SUBSCRIBE whose options byte is 0x41 (bit 6 reserved) is answered with DISCONNECT 0x81 or a close, never a SUBACK (`reserved-option-bits-malformed`). Runtime mutant `subscribe-reserved-option-bits-accepted`. Previous note: The independent audit of 8e4303d, 21 November 2026, observed DISCONNECT 0x82 (Protocol Error) for reserved option bits. Since 81acd13 the decoder treats them as a Malformed Packet: the test requires the kind Malformed and the reason 0x81 for the bits 0x40, 0x80 and 0xC0 of a MQTT 5 SUBSCRIBE. That the connection is then closed after DISCONNECT 0x81 is not asserted by a Rust test; the compatibility scenario `subscribe/reserved-option-bits-v5` observes it on a socket."
       },
       {
@@ -2802,7 +2802,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_subscribe_is_answered_with_a_suback`): a SUBSCRIBE of identifier 0x0102 is answered with a SUBACK of that identifier (`suback-sent`). Runtime mutant `suback-written-as-unsuback`. Previous note: A SUBSCRIBE is answered with a SUBACK, after its durable commit. A request with more than eight filters is served as unit requests and answered once; a filter longer than the profile stores is refused in the SUBACK (0x97) and its neighbours are granted."
       },
       {
@@ -2818,7 +2818,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::suback_and_unsuback_carry_the_identifier_of_their_request`): a SUBSCRIBE of identifier 0x1234 is answered by a SUBACK of identifier 0x1234 (`suback-identifier`). Runtime mutant `suback-identifier-shifted`. The SUBACK assembled for a request of several parts (`encode_filter_ack`) is not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet) The SUBACK is built from the identifier of the SUBSCRIBE; no test compares the two."
       },
       {
@@ -2842,7 +2842,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_identical_subscription_replaces_the_existing_one`): a subscription of q/t at QoS 1 then the same filter at QoS 0: a QoS 1 publication is delivered at QoS 0 (`subscription-replaced`). Core and store diff mutant `MQTT-3.8.4-3-v5-options.mutant` (the existing route keeps its QoS and options, in the route index and in the store row). The retained replay of the replacement is witnessed by MQTT-3.8.4-4. Previous note: Core level: subscribing again to the same filter leaves one route with the last QoS and options."
       },
       {
@@ -2866,7 +2866,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
@@ -2898,7 +2898,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_subscribe_of_several_filters_gets_one_suback`): a SUBSCRIBE of three filters followed by a PINGREQ is answered with one SUBACK carrying the three codes, then the PINGRESP (`one-suback-for-all-filters`). Runtime mutant `suback-split`. Previous note: Several filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
@@ -2922,7 +2922,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_has_one_code_per_filter`): a SUBSCRIBE of three filters at QoS 0, 1, 2 is answered by a SUBACK of exactly [0, 1, 2] (`one-code-per-filter`). Runtime mutant `suback-code-dropped`. Previous note: One reason code per filter, asserted at core level and on the encoder."
       },
       {
@@ -2946,7 +2946,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_suback_code_is_the_qos_granted`): the SUBACK code of a QoS 1 subscription equals the QoS at which a QoS 1 publication is then delivered (`suback-code-is-granted-qos`). Runtime mutant `suback-granted-understated`. Previous note: The reason is the granted QoS, which is the requested one, or a failure such as 0x97."
       },
       {
@@ -2970,7 +2970,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_delivery_has_the_minimum_of_the_publication_and_subscription_qos`): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 3.1.1 MQTT-3.8.4-6). Previous note: Core and store level: a live or retained delivery has the minimum of the published and granted QoS."
       },
       {
@@ -2986,7 +2986,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `suback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.9.2-2",
@@ -3001,7 +3001,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `suback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.9.3-1",
@@ -3020,7 +3020,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): a SUBSCRIBE of c/0, c/1, c/2 at QoS 0, 1, 2 is answered with the codes [0, 1, 2] in that order (`suback-order`). Runtime mutant `suback-codes-reversed`. Previous note: Core level: the results [2, 0] follow the order of the two filters."
       },
       {
@@ -3048,7 +3048,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): every code of the SUBACK of three filters is a Subscribe Reason Code (`suback-reason-in-set`). Runtime mutant `suback-unsuback-code`. Previous note: The broker produces a granted QoS, 0x87, 0x8F or 0x97; the QoS and 0x97 results are asserted, the other two are not. The core's 0x9E for a `$share/` filter no longer reaches a MQTT 5 SUBACK since 81acd13: such a SUBSCRIBE is a Protocol Error."
       },
       {
@@ -3064,7 +3064,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_with_flags_0011_is_refused`): the UNSUBSCRIBE answered by an UNSUBACK with flags 0010 (guard) is refused with flags 0011 (`unsubscribe-flags-refused`). Runtime mutant `unsubscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for UNSUBSCRIBE."
       },
       {
@@ -3080,7 +3080,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -3096,7 +3096,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_without_a_filter_is_refused`): an UNSUBSCRIBE without any filter gets DISCONNECT 0x82 or a close (`empty-unsubscribe-refused`). Runtime mutant `empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
       },
       {
@@ -3120,7 +3120,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_unsubscribe_filter_is_compared_character_by_character`): with uc/+ subscribed, an UNSUBSCRIBE of uc/t is answered 0x11 and a publication on uc/t is still delivered, before the marker (`unsubscribe-exact-match`). Runtime mutant `unsubscribe-filter-generalized`. Previous note: Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#` and answers 0x11; the exact filter removes it."
       },
       {
@@ -3140,7 +3140,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (design 2, `a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_*`) at level 5: after the UNSUBACK of `old/+`, a QoS 1 publication on `old/a` accepted by the broker (PUBACK to the publisher) and then a marker on `barrier`: the subscriber's first PUBLISH is the marker (`no-delivery-after-unsuback`). Mutant `conformance/mutants/MQTT-3.10.4-2.mutant`: the route of a removed filter is kept. The core test stays as complementary evidence (route removed when the UNSUBACK is produced). Previous note: Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
       },
       {
@@ -3161,7 +3161,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 5: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: the acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored. The running broker's SQLite store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
@@ -3189,7 +3189,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_unsubscribe_of_several_filters_gets_one_unsuback`): an UNSUBSCRIBE is answered with an UNSUBACK of its identifier (`unsuback-sent`). Runtime mutant `unsuback-written-as-suback`. Previous note: Core level: each UNSUBSCRIBE produces an UNSUBACK. On a socket, an UNSUBSCRIBE of nine filters and one of sixty-five are each answered with one UNSUBACK that carries a code per filter."
       },
       {
@@ -3214,7 +3214,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire at level 5 (`unsubscribe_wire.rs`): an UNSUBSCRIBE (identifier 0x1235) of two filters the session never subscribed to, followed by PINGREQ, is answered by an UNSUBACK before the PINGRESP (`unsuback-answers`, mutant `MQTT-3.10.4-5-answered.mutant`: no UNSUBACK when nothing was deleted) and that UNSUBACK carries 0x1235 (`unsuback-same-identifier`, mutant `MQTT-3.10.4-5-identifier.mutant`: the next identifier); whole body [0x12,0x35,0,0x11,0x11]. Earlier citations stay as complementary evidence. Previous note: Core level: an UNSUBSCRIBE that removes nothing is answered with 0x11. The identifier of the UNSUBACK is not compared with the request."
       },
       {
@@ -3245,7 +3245,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_unsubscribe_of_several_filters_gets_one_unsuback`): an UNSUBSCRIBE of u/1, u/2 and the absent u/none followed by a PINGREQ is answered with one UNSUBACK [0x00, 0x00, 0x11], then the PINGRESP; QoS 0 publications on u/1, u/2, u/keep then reach the client on u/keep first (`one-unsuback-for-all-filters`). Runtime mutant `unsuback-split`. Previous note: A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
@@ -3261,7 +3261,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a Reason String (`unsuback-reason-string-within-limit`). Runtime mutant `unsuback-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
@@ -3277,7 +3277,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a User Property (`unsuback-user-property-within-limit`). Runtime mutant `unsuback-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
@@ -3293,7 +3293,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::unsuback_reason_codes_follow_the_order_of_the_filters`): after a SUBSCRIBE of o/1, an UNSUBSCRIBE of [o/1, o/2] is answered by exactly [0x00, 0x11] (`unsuback-order`). Runtime mutant `unsuback-codes-reversed`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes) One code is appended per filter in packet order; no test sends several filters."
       },
       {
@@ -3317,7 +3317,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`an_mqtt5_unsuback_answers_each_filter_with_an_unsubscribe_reason_code`): an UNSUBSCRIBE of a held filter and an absent one is answered with one Unsubscribe Reason Code per filter, [0x00, 0x11] (`unsubscribe-reason-codes`); runtime mutant `unsuback-subscribe-code` writes 0x01, a SUBACK code, for 0x11. The encoder's refusal of a non-Unsubscribe code stays cited. Previous note: The encoder refuses a code that is not an Unsubscribe Reason Code; 0x00 and 0x11 are asserted at core level."
       },
       {
@@ -3345,7 +3345,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_pingreq_is_answered_by_pingresp`): a PINGREQ followed by a SUBSCRIBE (the later positive marker) is answered first by a PINGRESP (`pingresp`). Diff mutant `MQTT-3.12.4-1.mutant`. The core diff mutant is shared with the 3.1.1 row (the decision is the same). Previous note: A PINGREQ written to the socket is answered with PINGRESP."
       },
       {
@@ -3369,7 +3369,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT."
       },
       {
@@ -3392,7 +3392,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_disconnect_with_reserved_flags_is_malformed`): a client with a Will sends DISCONNECT with flags 0001: the connection is closed (DISCONNECT 0x81 or a close, guard) and the Will is published within 40 marker rounds, as after a Malformed Packet, not discarded as after a normal DISCONNECT (`disconnect-flags-malformed`). Runtime mutant `disconnect-flags-0001-accepted`. Previous note: Non-zero flag bits are `InvalidFixedFlags`, a Malformed Packet: the client reads DISCONNECT 0x81 and the connection is closed, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types."
       },
       {
@@ -3420,7 +3420,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_server_disconnect_carries_a_disconnect_reason_code`, native): for every one of the 256 reason values a decoding or protocol error can carry, the server DISCONNECT written after CONNACK carries a Disconnect Reason Code a server may send (`disconnect-reason`). Runtime mutant `disconnect-reason-unfiltered` lifts the mapping. The fixed reasons the runtime writes by name (0x8D Keep Alive, 0x8E take-over, 0x93) are cited in their own rows. Previous note: A reason that is not a Disconnect Reason Code is replaced by 0x83 before it is written; a received server-only reason is a Protocol Error."
       },
       {
@@ -3440,7 +3440,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_server_disconnect_carries_no_session_expiry`): the DISCONNECT 0x81 the broker sends has no Session Expiry Interval among its decoded properties (or no property list) (`disconnect-no-session-expiry`). Runtime mutant `disconnect-session-expiry`. Previous note: The broker's DISCONNECT is a fixed four-byte layout with a zero Property Length."
       },
       {
@@ -3456,7 +3456,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `disconnect-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.14.2-4",
@@ -3471,7 +3471,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `disconnect-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.14.4-1",
@@ -3490,7 +3490,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::nothing_follows_a_server_disconnect`): after the DISCONNECT 0x81 of a malformed SUBSCRIBE the next read is the end of the stream (`nothing-after-disconnect`). Runtime mutant `disconnect-followed-by-pingresp`. Previous note: After its DISCONNECT the broker writes nothing more, even when a pending commit completes."
       },
       {
@@ -3514,7 +3514,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_server_disconnect_is_followed_by_the_close`): a connected client (Keep Alive 1 s) sends a SUBSCRIBE with options QoS 3: DISCONNECT 0x82, then the close within 500 ms (`disconnect-then-close`). Runtime mutant `protocol-error-disconnect-kept-open`. Previous note: After the broker's DISCONNECT has been written the connection is closed."
       },
       {
@@ -3558,7 +3558,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_auth_with_flags_0001_is_refused_as_malformed`): an AUTH with flags 0001 gets DISCONNECT 0x81 (Malformed Packet) or a close; the same AUTH with flags 0000 is a Protocol Error (0x82) for this profile, which refuses enhanced authentication (`auth-flags-malformed`). Runtime mutant `auth-flags-0001-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Non-zero flag bits on AUTH are `InvalidFixedFlags` and the reader closes the connection. Not asserted."
       },
       {
@@ -3636,7 +3636,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_whose_expiry_passed_is_discarded`): a session of expiry 1 s left by DISCONNECT 0x00 is reconnected 2.5 s later with Clean Start 0: Session Present 0. Exact-deadline class: bucketed (1 s vs 2.5 s) (`expired-session-discarded`). Runtime mutant `session-expiry-read-as-never`. Previous note: A detached session is removed from the store at its deadline, and at once when the interval is 0, whether the CONNECT or a DISCONNECT of any legal reason code set it."
       },
       {
@@ -3660,7 +3660,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::packets_concatenated_in_one_write_are_all_read`): two QoS 0 PUBLISHes written in one write, then a third 100 ms later: the subscriber reads the first two in order. With 3.1.1 MQTT-7.1.1-1 (a packet split across reads) both framing paths are witnessed (`stream-lossless`). Runtime mutant `concatenated-tail-dropped`. Previous note: TCP, and TLS 1.3 over TCP on the secure listener. Framing is independent of segment boundaries."
       },
       {
@@ -3680,7 +3680,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_qos0_forward_has_qos_0_dup_0_and_no_identifier`): the QoS 0 forward has QoS bits 00; its DUP 0 is the claim of MQTT-3.3.1-2 on the same witness (`qos0-qos-0`). Runtime mutant `qos0-written-qos1`. Previous note: The sent QoS 0 PUBLISH is compared byte for byte: QoS 0, DUP 0."
       },
       {
@@ -3704,7 +3704,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): the two unacknowledged QoS 1 deliveries carry distinct identifiers. The other duties of the sender are witnessed by MQTT-4.3.2-2 (QoS 1, DUP 0) and MQTT-3.3.1-1 (resent, DUP 1) (`identifiers-unused`). Runtime mutant `outgoing-identifier-constant`. Previous note: Core level: each new delivery draws an identifier that no unfinished claim holds."
       },
       {
@@ -3749,7 +3749,7 @@
         ],
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_unacknowledged_qos1_publish_is_sent_again`): a QoS 1 delivery sent to a persistent session and not acknowledged before the connection is lost is delivered again on resume, before marker rounds end (`unacknowledged-kept`). Core diff mutant `MQTT-4.3.2-3.mutant` (`owner/pubsub.rs:plan_delivery_emit`: a QoS 1 delivery that may have started is discarded as acknowledged when it is to be sent again). Why the closing wave's mutant survived: it was the QoS 1 copy of the MQTT-4.3.3-3 diff, which also requires `delivery.frame.is_none()`; that holds after a broker restart (the 4.3.3-3 witness) but not on a reconnection to the same process, where the delivery keeps its encoded frame, so the guarded branch was never taken. The window slot held until the PUBACK is asserted in the core test cited below. Previous note: A delivery stays owed until its PUBACK is committed: it is replayed after a reconnection and holds its window slot.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-4.3.2-4",
@@ -3772,7 +3772,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH of identifier 0x0A0B is answered by a PUBACK of 0x0A0B (`puback-identifier`). Runtime mutant `puback-identifier-shifted`. Previous note: The PUBACK carries the identifier of the PUBLISH and is emitted only after the durable admission."
       },
       {
@@ -3796,7 +3796,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos1_identifier_reused_after_its_puback_is_a_new_message`): after the PUBACK of a QoS 1 PUBLISH of identifier 5, a second QoS 1 PUBLISH of identifier 5 is acknowledged and delivered as a new message (both payloads within 40 marker rounds) (`qos1-reuse-is-new`). Runtime mutant `reused-qos1-identifier-dropped`. Previous note: A PUBLISH reusing an acknowledged identifier, DUP set or not, is a new admission."
       },
       {
@@ -3830,7 +3830,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_first_qos2_delivery_has_dup_0`): a subscriber at QoS 2 reads the first delivery of a QoS 2 publication with first byte 0x34 (QoS 2, DUP 0) (`qos2-first-dup-0`). Runtime mutant `qos2-first-dup-set`. (the outgoing PUBLISH encoder, which writes the delivery's `may_have_started`). The DUP 1 of a resumed delivery is certified under MQTT-4.3.3-3. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) DUP is `may_have_started` for both QoS; the first emission is asserted with DUP 0 for QoS 1 only."
       },
       {
@@ -3894,7 +3894,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/resume_phases_wire.rs::an_unanswered_pubrel_is_sent_again_on_resume`): a QoS 2 delivery reaches its PUBREL, which the subscriber reads and does not answer with PUBCOMP; it goes away and resumes on the same broker process, and the PUBREL is sent again within forty PINGREQ rounds (`pubrel-unacknowledged-until-pubcomp`); after the PUBCOMP nothing of it comes before a fresh marker. Core diff mutant `MQTT-4.3.3-5.mutant` (`owner/pubsub.rs:plan_delivery_emit`): a PUBREL once written counts as acknowledged and is never released again. The first send of a PUBREL and its resend share that branch; the mutant tells them apart by the frame a written PUBREL leaves on the delivery, so it does not reach a resend after a restart (the recovered delivery has none), which `a_resumed_sender_continues_each_phase_with_its_original_identifier_v5` shows without a claim of this row. Previous note: Core level: the exchange stays open until PUBCOMP and its PUBREL is replayed after recovery."
       },
       {
@@ -3939,7 +3939,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire for the QoS 2 sender the statement is about (`crates/mqttiumd/tests/resume_phases_wire.rs::a_sent_qos2_publish_is_not_expired_on_resume`): two QoS 2 PUBLISH packets with Message Expiry 1 s are sent to a persistent subscriber; it answers neither X nor (after its PUBREC and the PUBREL) the release of Y, and resumes after 2.5 s on the same process: X is sent again as a DUP PUBLISH with its identifier (`sent-qos2-publish-not-expired`, core diff mutant `MQTT-4.3.3-7.mutant`: a started delivery not yet awaiting PUBCOMP is subject to expiry) and the PUBREL of Y again (`released-qos2-not-expired`, core diff mutant `MQTT-4.3.3-7-released.mutant`: a delivery awaiting PUBCOMP is subject to expiry), both before a fresh marker (`owner/deliveries.rs:expiry_allows_send`). Regraded in the last wave of lot 13: the row was certified until then with a QoS 1 witness (`a_sent_publish_is_not_expired_on_resume`, kept as complementary evidence without a claim), which does not reach the statement's QoS 2 sender. Not exercised: the remaining interval the writer gives a started frame (`net.rs:prepare_expiry`), and a resume after a restart."
       },
       {
@@ -3963,7 +3963,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`pubrec-identifier`). Runtime mutant `pubrec-identifier-shifted`. Previous note: PUBREC with the identifier of the PUBLISH is emitted after the durable admission."
       },
       {
@@ -3987,7 +3987,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Core level. Certified by the native witness `a_refused_qos2_publish_identifier_can_start_a_new_admission` (design 5): after a negative PUBREC(7) for each current refusal reason is written, a PUBLISH with identifier 7 on the same connection, DUP clear and DUP set, is a fresh admission (a new operation) whose commit is answered by a successful PUBREC; its mutant (`conformance/mutants/MQTT-4.3.3-9.mutant`, the refused exchange kept) fails at `conformance-assert: second-use-admitted`. The receive-credit test stays as complementary evidence. Previous note: After a refusing PUBREC the identifier is free and its receive credit returned."
       },
       {
@@ -4059,7 +4059,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos2_identifier_reused_after_its_pubcomp_is_a_new_message`): after the PUBCOMP of a QoS 2 exchange of identifier 5, a second QoS 2 PUBLISH of identifier 5 gets PUBREC 5 and is delivered as a new message (`qos2-reuse-is-new`). Runtime mutant `reused-qos2-identifier-dropped`. Previous note: A PUBLISH reusing the identifier after PUBCOMP is a new exchange."
       },
       {
@@ -4079,7 +4079,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified by the core witness `message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl` (design 9), QoS 2 with and without retain: PUBREC(7, Success) is written after the admission commits; the clock passes the message's expiry (2 s seen at 10 s, now 20 s); the late PUBREL(7) gives a release of that exchange, and its commit is answered by exactly one successful PUBCOMP(7), with no new admission and no exchange left (`pubcomp-after-expiry`; diff mutant `MQTT-4.3.3-13.mutant`: under a running message clock the release ends without PUBCOMP). The SQLite zero-TTL witness `zero_replacement_at_capacity_and_qos2_continuation` stays as the evidence that expiry removed the application message. Previous note: An expired inbound QoS 2 message keeps its exchange until PUBREL and PUBCOMP."
       },
       {
@@ -4136,7 +4136,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (design 6, `crates/mqttiumd/tests/negative_ack_wire.rs`): a persistent MQTT 5 subscriber answers the first send of a QoS 1 PUBLISH with PUBACK 0x80, or of a QoS 2 PUBLISH with PUBREC 0x80. After a PINGRESP fence, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no retransmission (`negative-puback-retires`, `negative-pubrec-retires`; diff mutants `MQTT-4.4.0-2-puback` and `-pubrec`: the negative acknowledgement ignored), and the negative PUBREC is followed by the PINGRESP, not a PUBREL (`negative-pubrec-no-pubrel`; mutant `-pubrel`: PUBREL prepared). The running broker's SQLite store is read after each: the session has no claim or obligation left (baseline assertions). Not witnessed: a resume across a broker restart. The owner test stays as complementary evidence. Previous note: Core level: a PUBACK with 0x80 finishes the delivery. The same rule for a refusing PUBREC (`after_pubrec`) is not asserted."
       },
       {
@@ -4160,7 +4160,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_an_offline_matching_session`): a session (expiry 300 s) subscribed at QoS 1 and left by DISCONNECT 0x00; a QoS 1 publication taken meanwhile (PUBACK) is delivered after the Clean Start 0 reconnection, within 40 marker rounds (`offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (route selection skips a session without a connection, at both selection sites). The connected case is every live-delivery witness. Previous note: A QoS 1 publication is stored for the matching offline session before its PUBACK and delivered at reconnection."
       },
       {
@@ -4264,7 +4264,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_in_a_topic_name_is_refused_while_filters_hold_it`): the same client has the Topic Filters t/+, t/# and # granted (guard), then its QoS 1 PUBLISH to t/+ is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`plus-topic-name-refused`). Runtime mutant `topic-name-plus-accepted`. The # case is the 3.3.2-2 row's witness. Previous note: A Topic Name containing a wildcard is refused."
       },
       {
@@ -4280,7 +4280,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_misplaced_hash_in_a_filter_is_not_granted`): SUBSCRIBE of a/#/b, a#, a/b# each gets DISCONNECT 0x82 or a close; under the mutant the core answers SUBACK 0x8F, which names a correctly formed filter (`misplaced-hash-refused`). Runtime mutant `filter-hash-misplaced-accepted`. (`codec::filter`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
@@ -4296,7 +4296,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_not_filling_its_level_is_not_granted`): SUBSCRIBE of a/b+, +a/b, a/+b/c each gets DISCONNECT 0x82 or a close; under the mutant SUBACK 0x8F (`misplaced-plus-refused`). Runtime mutant `filter-plus-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
@@ -4320,7 +4320,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_wildcard_filter_does_not_match_a_dollar_topic`): a subscriber of # and +/t: a publication on $d/t is not delivered, the marker on m/t is the first delivery (`dollar-not-matched`). Core diff mutant `MQTT-4.7.2-1.mutant` (route index and contract matcher; shared by both versions). Previous note: `#` and `+/x` do not match `$SYS/x`; `$SYS/#` does."
       },
       {
@@ -4348,7 +4348,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_empty_topic_filter_is_refused`): a SUBSCRIBE of an empty Topic Filter gets DISCONNECT 0x82 or a close (`empty-filter-refused`). Runtime mutant `empty-filter-accepted`. The empty Topic Name half is not exercised on the gate (its codec test `an_empty_publish_topic_without_an_alias_is_a_protocol_error` has no mutant). Previous note: An empty Will Topic is refused as Topic Name Invalid (0x90). An empty PUBLISH topic designates nothing without a Topic Alias, and none is accepted: it is a Protocol Error (0x82), asserted on the wire. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
@@ -4372,7 +4372,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire for Topic Names (`crates/mqttiumd/tests/packet_rules_wire.rs::a_nul_in_a_topic_name_is_refused`): a QoS 1 PUBLISH to t/a<NUL>b is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`nul-topic-name-refused`). Runtime mutant `topic-name-nul-accepted` (the PUBLISH topic's UTF-8 check skipped for a name holding NUL). Topic Filters: the filter grammar test cited below refuses NUL (no wire claim; the contract checks filters a second time). Previous note: U+0000 is refused in every string and in the core's filter grammar."
       },
       {
@@ -4410,7 +4410,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::matching_does_not_normalize_a_topic_name`): a subscriber of n/U+00E9 (composed) reads, before a fence, only the publication on the composed name, not the one on n/e U+0301 (decomposed, canonically equivalent) (`no-normalization`). Runtime mutant `topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `é/#` the topic `e/x`."
       },
       {
@@ -4426,7 +4426,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t gets DISCONNECT 0x9E (guard: shared subscriptions are refused); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. Not exercised: a $share/ filter without a second /. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) The shape of a `$share/` filter is checked on the wire (Protocol Error) although shared subscriptions are refused. Not asserted."
       },
       {
@@ -4442,7 +4442,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_empty_share_name_is_a_protocol_error`): $share//t gets DISCONNECT 0x82 or a close, not the 0x9E of a well-formed shared filter (`share-name-empty-refused`). Runtime mutant `share-name-empty-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) The shape of a `$share/` filter is checked on the wire (Protocol Error) although shared subscriptions are refused. Not asserted."
       },
       {
@@ -4514,7 +4514,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::the_initial_send_quota_does_not_exceed_the_receive_maximum`): a subscriber of Receive Maximum 2 acknowledges nothing; of three QoS 1 publications it reads two, then the QoS 0 marker (`initial-quota-within-receive-maximum`). Runtime mutant `receive-maximum-plus-one`. Previous note: The send quota of a connection is the Receive Maximum of its CONNECT."
       },
       {
@@ -4542,7 +4542,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_send_quota_at_zero_sends_no_qos1_publish`): a subscriber of Receive Maximum 1 acknowledges nothing: of two QoS 1 publications one is sent, the quota is then zero and the second is held over ten marker rounds (`quota-zero-stops`). Core diff mutant `MQTT-4.9.0-2.mutant` (the window check `active >= receive_maximum` becomes `>`). The return of quota at PUBACK is not separately witnessed here. Previous note: No PUBLISH above the quota is emitted until an acknowledgement returns a slot."
       },
       {
@@ -4571,7 +4571,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL within PINGREQ rounds (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH); the subscriber's own QoS 1 PUBLISH is answered by PUBACK(9) within rounds of QoS 0 markers (`puback-at-zero-quota`, diff mutant `MQTT-4.9.0-3.mutant`: inbound QoS 1/2 PUBLISH not processed at zero quota). QoS 0 markers need no quota, so each round ends on a positive observation; the bound is 40 rounds 50 ms apart. `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
@@ -4587,7 +4587,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_authentication_method_is_refused_then_closed`): a CONNECT with Authentication Method SCRAM-SHA-1 gets an error CONNACK (0x8C, guard) and the connection is then closed (`auth-method-refused-closed`). Runtime mutant `auth-method-refusal-kept-open`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:properties, mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A CONNECT with an Authentication Method is refused with CONNACK 0x8C and closed (0x83 before 81acd13). `unsupported_features_are_refused_with_their_own_reason` asserts the reason the decoder gives; no Rust test asserts the closure, which the compatibility scenario `connect/authentication-method-v5` observes on a socket."
       },
       {
@@ -4701,7 +4701,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_malformed_packet_closes_the_connection`): a connected client (Keep Alive 1 s) sends a SUBSCRIBE with options 0xC0: DISCONNECT 0x81, then the close within 500 ms (a connection left open would be closed by Keep Alive after 1.5 s) (`malformed-closed`). Runtime mutant `malformed-refusal-kept-open`. Previous note: A refused fixed header is answered with DISCONNECT 0x81, or 0x95 for a packet larger than the transport reads, and the connection is closed; a refused packet or an exceeded Receive Maximum is answered with a DISCONNECT and closed."
       },
       {
@@ -4725,7 +4725,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with Will QoS 2 gets CONNACK 0x9B, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {
@@ -4788,7 +4788,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_string_is_closed_without_connack`): a level-4 CONNECT whose User Name holds an overlong encoding (C0 AF), then one holding a surrogate (ED A0 80), is closed without any packet (`ill-formed-utf8-closed`); the same CONNECT with a well-formed User Name gets [0x00, 0x04] (the profile refuses credentials), so the close is the decoder's. Runtime mutant `utf8-overlong-accepted`: the overlong string passes and the CONNACK refusal comes. The User Name carries the string because the ClientId, the Topic Names and Filters and the Will Topic are checked again below the codec. Previous note: Every received string passes `Cursor::string`, in both protocol versions; the refusal is asserted on the decoder, the socket close for this cause is not."
       },
       {
@@ -4812,7 +4812,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_nul_in_a_string_is_closed_without_connack`): a level-4 CONNECT whose User Name holds U+0000 is closed without any packet (`nul-closed`); a well-formed User Name gets [0x00, 0x04] (see the 1.5.3-1 row). Runtime mutant `utf8-nul-accepted`: the NUL passes and the CONNACK refusal comes. NUL in a Topic Name or Filter is refused again below the codec (contract `topic.rs`), cited by the existing evidence. Previous note: A string containing U+0000 is refused as malformed; the refusal is asserted on the decoder, the socket close for this cause is not."
       },
       {
@@ -4832,7 +4832,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_leading_bom_is_kept`, level 4): a subscriber of both BOM+b/t and b/t reads, before a fence, exactly one PUBLISH whose topic bytes are EF BB BF b/t (`bom-kept`). Runtime mutant `legacy-bom-stripped`. Previous note: A ClientID starting with EF BB BF is kept byte for byte."
       },
       {
@@ -4856,7 +4856,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::every_written_legacy_control_packet_has_its_required_flags`): one level-4 connection drives CONNACK, SUBACK, PUBACK, PUBREC, PUBCOMP, a QoS 2 PUBLISH delivery, PUBREL, UNSUBACK and PINGRESP; each first byte is the one the 3.1.1 table requires (`legacy-written-flags`). Runtime mutant `legacy-pubrel-header-0x60`: the legacy PUBREL written with flags 0000. Previous note: A PUBREL with other flag bits is refused; the other reserved-flag cases of `flags` are not asserted one by one."
       },
       {
@@ -4880,7 +4880,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_with_flags_0000_is_closed`): at level 4 a SUBSCRIBE with flags 0010 is answered by SUBACK (guard); the same SUBSCRIBE with flags 0000 is closed without any packet (`legacy-reserved-flags-closed`). Runtime mutant `subscribe-flags-0000-accepted` (`codec::flags`). The PUBREL case is the 3.6.1-1 row's witness; the other reserved nibbles go through the same `codec::flags` match, not exercised one by one. Previous note: Invalid flags are a header error and a header error ends the reader; the two halves are asserted separately, not as one invalid-flags packet on a socket."
       },
       {
@@ -4904,7 +4904,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_packet_identifier_0_is_closed`, level 4): a SUBSCRIBE, an UNSUBSCRIBE and a QoS 1 PUBLISH with Packet Identifier 0, each on a fresh connection, are closed without any packet (`packet-id-zero-closed`). Runtime mutant `packet-id-zero-accepted` (`codec::identifier`). Previous note: A PUBLISH or PUBREL with identifier 0 is refused; the broker's own identifiers are non-zero by type."
       },
       {
@@ -4944,7 +4944,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_outgoing_identifiers_are_non_zero_and_unused`, level 4): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`legacy-identifiers-non-zero`). Runtime mutant `legacy-outgoing-identifier-zero`. Previous note: Core level: an identifier is unused when drawn, kept for the replay and free again after the acknowledgement is committed. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -4968,7 +4968,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier`, level 4): as the 5.0 MQTT-2.2.1-2 row at level 4 (`legacy-qos0-no-identifier`). Runtime mutant `legacy-qos0-identifier-written`. Previous note: The 3.1.1 QoS 0 PUBLISH is decoded and written without an identifier."
       },
       {
@@ -5007,7 +5007,7 @@
         ],
         "evidence_kind": "direct",
         "note": "Certified on all three halves (remainder wave): the server's PUBREL carries the identifier of the PUBLISH it releases (`resume_phases_wire.rs`, `pubrel-same-identifier`, diff mutant `MQTT-2.3.1-6.mutant`), and the server's PUBACK and PUBREC to a level-4 publisher carry the identifiers of its QoS 1 (0x0a0b) and QoS 2 (0x0c0d) PUBLISH (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish`, `legacy-puback-same-identifier`, runtime mutant `legacy-puback-identifier-shifted`; `legacy-pubrec-same-identifier`, runtime mutant `legacy-pubrec-identifier-swapped`). Previous note: Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `pubrel-same-identifier` (the server's PUBREL carries B's identifier); diff mutant `MQTT-2.3.1-6.mutant`. Partial: the identifiers of the server's PUBACK and PUBREC to the publisher are asserted by the witness's client but no mutant changes them. Previous note: The 3.1.1 acknowledgements are two bytes of identifier; the core gives them the identifier of the exchange.",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-2.3.1-7",
@@ -5022,7 +5022,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::legacy_suback_and_unsuback_carry_the_identifier_of_their_request`, level 4): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half is the claim of MQTT-3.8.4-2 (`legacy-unsuback-identifier`). Runtime mutant `legacy-unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd/src/codec.rs:encode_for) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
       },
       {
@@ -5046,7 +5046,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_second_connect_closes_the_connection`, level 4): a second CONNECT written with a PINGREQ is followed by the close and nothing else (`legacy-second-connect-closed`). Runtime mutant `legacy-second-connect-ignored` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection (event `second_connect`). No test of the product runtime sends one."
       },
       {
@@ -5062,7 +5062,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_wrong_protocol_name_is_not_accepted`, level 4): a CONNECT named MQIsdp is not accepted (no success CONNACK) and the connection is closed (`legacy-protocol-name-refused`). Runtime mutant `legacy-protocol-name-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed and the connection is closed. Not asserted."
       },
       {
@@ -5082,7 +5082,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_unacceptable_protocol_level_gets_return_code_1_then_close`): a CONNECT with Protocol Level 3 is answered by exactly the CONNACK [0x00, 0x01] (`unacceptable-level-code-1`), then the connection is closed (a second CONNECT on the socket gets EOF; asserted, its own mutant is the 5.0 row's). Runtime mutant `legacy-unacceptable-level-code`: return code 3. Previous note: A level other than 4 or 5 is answered with return code 0x01, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
@@ -5098,7 +5098,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`, level 4): a CONNECT with the reserved flag set is closed without any packet (`malformed-connect-no-connack`, shared with MQTT-3.1.4-1). Runtime mutant `legacy-connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
@@ -5126,7 +5126,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_clean_session_0_resumes_the_stored_session`, level 4): a CleanSession 0 session subscribed at QoS 1 loses its connection; a message published meanwhile (MQTT 5 publisher) is delivered after the CleanSession 0 reconnection (Session Present 1), within 40 marker rounds (`legacy-session-resumed`). Runtime mutant `legacy-clean-session-0-read-as-1`. Previous note: CleanSession 0 decodes to a session that never expires; resumption and storage are asserted on the runtime. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -5213,7 +5213,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_flag_without_its_will_message_is_closed_without_connack`, level 4): Will Flag 1 with a Will Topic and no Will Message is closed without any packet (`legacy-will-message-required`). Runtime mutant `legacy-will-payload-optional`. A missing Will Topic is not exercised separately (the same TruncatedField path). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Missing Will fields are `TruncatedField`, malformed; this is asserted for the MQTT 5 layout only."
       },
       {
@@ -5242,7 +5242,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire at level 4 for both halves. DISCONNECT (`crates/mqttiumd/tests/strings_will_wire.rs::the_legacy_will_is_removed_after_disconnect`): a level-4 connection with a Will (CleanSession 1) sends DISCONNECT; the session ends with it and 40 marker rounds show only markers (`legacy-will-removed-after-disconnect`, runtime mutant `legacy-will-kept-after-disconnect`). Once published (`a_published_legacy_will_is_removed`, last wave of lot 13): a level-4 Will is published when its connection is lost, then 40 more marker rounds read no second copy (`legacy-will-removed-once-published`, store diff mutant `MQTT-3.1.2-10-published.mutant`, shared with the MQTT 5.0 row: the deciding store code is the same). Previous note: The stored Will is gone after a DISCONNECT and after its publication."
       },
       {
@@ -5262,7 +5262,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::legacy_will_fields_without_the_will_flag_are_closed_without_connack`): a level-4 CONNECT with the Will Flag 0 and a Will Topic and Will Message after its ClientId is closed without any packet (`will-fields-without-flag-refused`). Runtime mutant `legacy-will-fields-without-flag-accepted`: the bytes after the ClientId are ignored and the success CONNACK comes. The Will QoS and Will Retain halves of the statement are the 3.1.2-13 and 3.1.2-15 rows, each with its own witness and mutant. Previous note: Will Flag 0 with Will QoS or Will Retain set is `InvalidWillFlags`; the flag check precedes the version-specific fields and is asserted on an MQTT 5 CONNECT. Trailing Will fields are `TrailingFields`."
       },
       {
@@ -5278,7 +5278,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_connection_without_a_will_publishes_none_when_lost`, level 4): a control connection with a Will, lost, shows its Will within 40 marker rounds (guard); a connection without the Will Flag, lost the same way, leaves 40 rounds of markers only (`no-will-no-publication`). Runtime mutant `legacy-will-without-flag`. The absence is bounded by the rounds the control needed, not proven for all time. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:finish_close) Without a Will no Will operation is opened for the connection; no test asserts the absence of a publication at its end."
       },
       {
@@ -5298,7 +5298,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_qos_without_the_will_flag_is_closed_without_connack`): a level-4 CONNECT with the Will Flag 0 and Will QoS 1 is closed without any packet (`will-qos-without-flag-refused`). Runtime mutant `legacy-will-qos-without-flag-accepted` clears the bits at the check, and the success CONNACK comes. Will QoS 2 without the flag is also outside the profile and not a separate case here. Previous note: Will Flag 0 with a non-zero Will QoS is `InvalidWillFlags`, asserted on an MQTT 5 CONNECT."
       },
       {
@@ -5329,7 +5329,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_retain_without_the_will_flag_is_closed_without_connack`): a level-4 CONNECT with the Will Flag 0 and Will Retain 1 is closed without any packet (`will-retain-without-flag-refused`). Runtime mutant `legacy-will-retain-without-flag-accepted`: the bit is ignored and the success CONNACK comes. Previous note: Will Flag 0 with Will Retain 1 is `InvalidWillFlags`, asserted on an MQTT 5 CONNECT."
       },
       {
@@ -5365,7 +5365,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_will_with_will_retain_1_is_published_retained`, level 4): a Will with Will Retain 1 published after a lost connection is then replayed to a later subscriber of its topic before a live publication (`legacy-will-published-retained`). Runtime mutant `legacy-will-retain-cleared`. Previous note: Store level: a Will with Will Retain 1 becomes the retained message of its topic."
       },
       {
@@ -5381,7 +5381,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_user_name_without_its_flag_is_closed_without_connack`, level 4): User Name Flag 0 followed by a User Name is closed without any packet (`legacy-user-name-absent`). Runtime mutant `legacy-user-name-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
@@ -5408,7 +5408,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_password_without_its_flag_is_closed_without_connack`, level 4): Password Flag 0 followed by a Password (binary, not UTF-8) is closed without any packet (`legacy-password-absent`). Runtime mutant `legacy-password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
@@ -5540,7 +5540,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::legacy_client_ids_of_1_to_23_allowed_characters_are_accepted`): level-4 ClientIds covering all 62 allowed characters, of 23, 23, 16 and 1 bytes, each get [0x00, 0x00] (`allowed-id-accepted`). Runtime mutant `legacy-client-id-limit-22`: the ClientId bound lowered to 22 bytes. A mutant refusing a character class is not exercised: no decision point of the product looks at the characters of a ClientId beyond UTF-8. Previous note: ClientIDs up to 1,024 bytes are accepted. The tests use a few identifiers, not the whole alphabet and every length; on the mTLS listener the ClientID must also be granted to the certificate."
       },
       {
@@ -5579,7 +5579,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
@@ -5599,7 +5599,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_rejected_client_id_is_identifier_rejected`): a level-4 ClientId of 1025 bytes (the profile admits 1024) is answered by exactly [0x00, 0x02] (`rejected-id-code-2`), then the connection is closed. Runtime mutant `legacy-long-client-id-not-authorized`: return code 5. The empty ClientId is the 3.1.3-8 row's case. Previous note: A refused ClientID (empty, or above 1,024 bytes) maps to return code 0x02; the empty case is asserted on the encoder."
       },
       {
@@ -5642,7 +5642,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`): a level-4 CONNECT with the reserved connect flag set is closed without any packet, no CONNACK (`malformed-connect-no-connack`). Runtime mutant `legacy-malformed-connect-answered` (`runtime.rs`, refusal path): the malformed CONNECT gets a response limit and a CONNACK refusal is written before the close. The other malformed level-4 CONNECTs of the same file (Will bits and fields without the flag, ill-formed strings) are closed the same way. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A malformed CONNECT carries no validated response limit, so nothing is written and the connection is closed. No test asserts the absence of a CONNACK for a malformed 3.1.1 CONNECT."
       },
       {
@@ -5658,7 +5658,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_taken_over_connection_is_closed_without_a_packet`, level 4): a second level-4 CONNECT of the same ClientID is accepted and the first connection is then closed without any packet (3.1.1 has no server DISCONNECT) (`legacy-takeover-closed`). Runtime mutant `legacy-takeover-disconnect`. (`runtime.rs:start_takeover`). The mutant shows the 3.1.1 branch; a predecessor left open is not a mutant this runtime can hold (one binding per session). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:start_takeover) A 3.1.1 predecessor is closed without a packet. The take-over tests drive MQTT 5 connections, whose branch writes DISCONNECT 0x8E first; the 3.1.1 branch is not exercised."
       },
       {
@@ -5686,7 +5686,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `previous-session-discarded`; runtime mutant `legacy-clean-session-ignored`: the CleanSession flag ignored, every session persistent. Previous note: Both values of CleanSession are decoded and both session paths are exercised. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -5706,7 +5706,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_valid_legacy_connect_gets_return_code_0`): a valid level-4 CONNECT is answered on its own socket by exactly [0x00, 0x00] (`success-code-0`), and a PINGREQ is then answered by PINGRESP. Runtime mutant `legacy-connack-success-code`: return code 5 on the success CONNACK. Previous note: The 3.1.1 CONNACK of an accepted CONNECT is 20 02 with return code 0."
       },
       {
@@ -5722,7 +5722,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::legacy_data_after_a_refused_connect_is_not_processed`, level 4): a CONNECT refused with return code 2, written together with a valid CONNECT of a ClientID held by a connected client and a PINGREQ: after the refusal the connection is closed, nothing else is read, and the holder still answers three PINGREQ rounds (no take-over) (`legacy-refused-input-ignored`). Runtime mutant `legacy-refused-input-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connections) A refused connection is marked closing and its input is no longer read. No test sends data after a refused CONNECT."
       },
       {
@@ -5844,7 +5844,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_connack_has_session_present_0`, level 4): as the 5.0 row at level 4 (return code 3) (`legacy-refusal-session-present-0`). Runtime mutant `legacy-refusal-session-present`. Previous note: Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
       },
       {
@@ -5864,7 +5864,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_is_followed_by_a_close`): after the nonzero CONNACK of a refused level-4 CONNECT (empty ClientId, CleanSession 1, refused by this profile: return code 2), a second, valid CONNECT on the same socket is answered by EOF or a reset (`refusal-closed`), so the close is observed, not inferred from silence. Runtime mutant `legacy-refusal-kept-open`: the refusal is written, the connection stays open and the second CONNECT is accepted. Previous note: After a refusing CONNACK the connection is gone. The test refuses an MQTT 5 CONNECT; the same lines write and close for 3.1.1."
       },
       {
@@ -5900,7 +5900,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_redelivered_publish_has_dup_1`, level 4): a QoS 1 delivery read with DUP 0 and not acknowledged is sent again after the connection is lost and the CleanSession 0 session resumed, with DUP 1 and the same identifier (`legacy-redelivery-dup-1`). Runtime mutant `legacy-redelivery-dup-cleared`. Previous note: Core level: a delivery replayed after reconnection carries DUP 1. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -5924,7 +5924,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier`, level 4): the QoS 0 forward has DUP 0 (`legacy-qos0-dup-0`). Runtime mutant `legacy-qos0-dup-set`. Previous note: The 3.1.1 QoS 0 PUBLISH is written with first byte 0x30."
       },
       {
@@ -5940,7 +5940,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_incoming_dup_is_not_propagated`, level 4): as the 5.0 row at level 4 (`legacy-dup-not-propagated`). Runtime mutant `legacy-qos1-dup-set`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: as the 5.0 row: the incoming DUP is not kept, a propagating mutant needs added state."
       },
       {
@@ -5976,7 +5976,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_retained_message_keeps_its_qos_2`, level 4, SQLite store): a retained QoS 2 publication is replayed to a new subscriber granted QoS 2 as a QoS 2 PUBLISH with RETAIN 1 (`retained-qos-kept`), which a value stored at QoS 1 could not give. Store diff mutant `MQTT-3.3.1-5.mutant`: replay capped at QoS 1. Previous note: Store level: the retained message is kept with its QoS, without subscribers and after its producer is gone."
       },
       {
@@ -6004,7 +6004,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_new_subscription_gets_the_retained_message`, level 4): a new subscription to a topic holding a retained message gets it first, before a live publication (`legacy-new-subscription-replay`). Runtime mutant `legacy-retained-replay-skipped`. Previous note: The coordinator grants a wildcard subscription at QoS 0, retains 16 pending sends under socket pressure and delivers all 18 matching retained messages in order when room returns. An independent subscriber receives its own copy of each."
       },
       {
@@ -6040,7 +6040,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_retained_replay_sets_retain_1`, level 4): the replay of a retained QoS 1 message to a new subscription has the fixed header 0x33, RETAIN 1 (`legacy-replay-retain-1`). Runtime mutant `legacy-replay-retain-cleared`. Previous note: Store level: a replayed delivery carries the retain mark. The 3.1.1 writer keeps it only for a replay (`try_submit`), which no test reads on a socket."
       },
       {
@@ -6061,7 +6061,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0`, level 4): a level-4 subscriber of a live retained QoS 1 publication reads it with RETAIN 0 (`legacy-live-retain-0`). Diff mutant `MQTT-3.3.1-9-both-layers.mutant`. The mutant sets every target of the core retain mask and keeps RETAIN in the 3.1.1 writer together; the writer alone is certified by the cross-level claim of this row. Previous note: Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_level_5_rap_route_resumed_at_level_4_gets_retain_0`, level 4): a session made at level 5 with a Retain As Published 1 subscription, resumed at level 4: a live retained QoS 1 publication arrives with RETAIN 0. For that route the core retain mask keeps RETAIN; only the 3.1.1 writer clears it (`runtime/sink.rs`, `delivery_shard.rs`, through `codec::legacy_live_retain_kept`) (`legacy-resumed-rap-retain-0`). Runtime mutant `legacy-live-retain-kept`. A route made at level 4 has RAP 0 and is cleared by both layers: `a_legacy_live_delivery_has_retain_0`, claim with the diff mutant `MQTT-3.3.1-9-both-layers.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit) For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised."
       },
       {
@@ -6085,7 +6085,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, SQLite store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -6105,7 +6105,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -6121,7 +6121,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_non_retained_publish_leaves_the_retained_message`, level 4): as the 5.0 MQTT-3.3.1-8 row, whose diff mutant it shares (the core decision is the same) (`legacy-non-retained-keeps-retained`). Core diff mutant `MQTT-3.3.1-8-non-retained.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission) Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
       },
       {
@@ -6141,7 +6141,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publish_has_its_topic_name_first`, level 4): the forwarded QoS 1 PUBLISH begins its variable header with the Topic Name (length 8, tn/first), then its identifier, then the payload (`legacy-topic-first`). Runtime mutant `legacy-identifier-before-topic`. Previous note: The Topic Name is the first field of the decoded and of the written 3.1.1 PUBLISH."
       },
       {
@@ -6161,7 +6161,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_publish_topic_name_has_no_wildcard`, level 4): a level-4 QoS 1 PUBLISH to a/+ closes the connection, no PUBACK (`legacy-topic-name-no-wildcard`). Runtime mutant `legacy-topic-name-plus-accepted`. Previous note: A PUBLISH to `a/+` is refused; the check is shared and asserted on the MQTT 5 layout."
       },
       {
@@ -6185,7 +6185,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_legacy_forwarded_topic_name_is_the_published_one`): at level 4 a subscriber of f/+/x receives the publication of f/abc/x with exactly that Topic Name (`legacy-forwarded-topic-matches`). Runtime mutant `legacy-publish-topic-altered`. Previous note: A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
       },
       {
@@ -6213,7 +6213,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::legacy_publish_acknowledgements_follow_the_qos`): on a level-4 connection, a QoS 0 PUBLISH then a PINGREQ get the PINGRESP first (no acknowledgement), a QoS 1 PUBLISH gets PUBACK [0,1], a QoS 2 PUBLISH gets PUBREC [0,2] (`legacy-qos-acks`), then PUBREL gets PUBCOMP. Runtime mutant `legacy-pubrec-as-puback` (legacy branch of `codec::encode_frame_bytes`). A mutant omitting the PUBACK is not separate: the answer type is decided in the core, shared with MQTT 5. Previous note: QoS 1 is answered with PUBACK and QoS 2 with PUBREC. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6233,7 +6233,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_overlapping_subscriptions_deliver_at_their_maximum_qos`, level 4): with q/+ at QoS 1 and q/t at QoS 0, a QoS 1 publication on q/t is delivered at QoS 1 (`legacy-overlap-maximum-qos`). Core diff mutant `MQTT-3.3.4-2.mutant` (shared with 5.0 MQTT-3.3.4-2). Previous note: Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
       },
       {
@@ -6269,7 +6269,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_pubrel_with_flags_1010_is_closed`): at level 4 a valid PUBREL (0x62) is answered by PUBCOMP (guard); a PUBREL with flags 1010 is closed without any packet (`legacy-pubrel-flags-closed`). Runtime mutant `pubrel-flags-1010-accepted` (`codec::flags`). Previous note: A 3.1.1 PUBREL with flag bits 1010 is refused."
       },
       {
@@ -6285,7 +6285,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_with_flags_1010_is_closed`, level 4): the SUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 1010 (`legacy-subscribe-flags-closed`). Runtime mutant `subscribe-flags-1010-accepted`. Flags 0000 are certified under MQTT-2.2.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for SUBSCRIBE."
       },
       {
@@ -6301,7 +6301,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -6361,7 +6361,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_subscribe_is_answered_with_a_suback`, level 4): a SUBSCRIBE of identifier 0x0102 is answered with a SUBACK of that identifier. The requests the profile cannot serve stay answered as the previous note says (`legacy-suback-sent`). Runtime mutant `legacy-suback-written-as-unsuback`. Previous note: The independent audit of 8e4303d, 21 November 2026, found a SUBSCRIBE to `$share/x`, a valid 3.1.1 filter, closed without a SUBACK, and the reading of this register then found the same for a filter longer than 1,024 bytes. The three valid requests the profile cannot serve are now answered: a `$share/` filter is an ordinary filter the core refuses in the SUBACK (0x80), a request with more than eight filters is served as unit requests and answered once, and a filter longer than the profile stores is answered 0x80 while its neighbours are granted. Partial: the tests decode the request and encode the SUBACK; the answer on a socket is asserted by the compatibility bench (`subscribe/share-literal-filter-v4`, `subscribe/twelve-filters-v4`) and, for the long filter, on an MQTT 5 connection only."
       },
       {
@@ -6377,7 +6377,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::legacy_suback_and_unsuback_carry_the_identifier_of_their_request`, level 4): a SUBSCRIBE of identifier 0x1234 is answered by a SUBACK of identifier 0x1234 (`legacy-suback-identifier`). Runtime mutant `legacy-suback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet) The SUBACK is built from the identifier of the SUBSCRIBE; no test compares the two."
       },
       {
@@ -6405,7 +6405,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6433,7 +6433,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_subscribe_of_several_filters_gets_one_suback`, level 4): a SUBSCRIBE of three filters followed by a PINGREQ is answered with one SUBACK carrying the three return codes, then the PINGRESP (`legacy-one-suback-for-all-filters`). Runtime mutant `legacy-suback-split`. Previous note: Core level: two filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
@@ -6457,7 +6457,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_suback_has_a_return_code_per_filter`, level 4): the SUBACK of three filters has three return codes, each a granted QoS or 0x80 (`legacy-code-per-filter`). Runtime mutant `legacy-suback-code-dropped`. Previous note: One return code per filter: the granted QoS, or 0x80 for any failure."
       },
       {
@@ -6481,7 +6481,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos`, level 4): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`legacy-delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 5.0 MQTT-3.8.4-8). Previous note: Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one."
       },
       {
@@ -6525,7 +6525,7 @@
         ],
         "note": "Certified by the wire witness `subscribe/v311-failure-codes-v4` (`mqttiumd/conformance/witnesses/`), at level 4: a SUBSCRIBE of `$share/g/t`, which the core refuses (0x9e in MQTT 5), is answered SUBACK [0x80] through the 3.1.1 branch of `encode_frame_bytes` (`v311-refusal-is-0x80`); a SUBSCRIBE of that filter, a filter of 1100 bytes and `w/t` is answered [0x80, 0x80, 0x01], assembled from the parts' answers and the decoder's answer for the unstorable filter (`v311-unstorable-is-0x80`). The runtime mutants `suback-v311-reason-passthrough` and `suback-v311-unstorable-code` (`crates/mqttiumd/src/mutant.rs`) each fail their own assertion. The encoder test stays as complementary evidence: it maps 0x97 to 0x80.",
         "evidence_kind": "direct",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-3.10.1-1",
@@ -6540,7 +6540,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_with_flags_0000_is_closed`, level 4): the UNSUBSCRIBE answered with flags 0010 (guard) is closed without any packet with flags 0000 (`legacy-unsubscribe-flags-closed`). Runtime mutant `unsubscribe-flags-0000-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags` and the reader closes the connection. Not asserted for UNSUBSCRIBE."
       },
       {
@@ -6572,7 +6572,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_unsubscribe_without_a_filter_is_closed`, level 4): an UNSUBSCRIBE without any filter is closed without any packet (`legacy-empty-unsubscribe-closed`). Runtime mutant `legacy-empty-unsubscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) An UNSUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
       },
       {
@@ -6596,7 +6596,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_filter_is_compared_character_by_character`, level 4): with uc/+ subscribed, an UNSUBSCRIBE of uc/t is acknowledged and a publication on uc/t is still delivered, before the marker (`legacy-unsubscribe-exact-match`). Runtime mutant `legacy-unsubscribe-filter-generalized`. Previous note: Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#`; the exact filter removes it."
       },
       {
@@ -6637,7 +6637,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 4: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: the acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored. The running broker's SQLite store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
@@ -6670,7 +6670,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_is_answered_with_an_unsuback`, level 4): an UNSUBSCRIBE of identifier 0x0304 is answered with the UNSUBACK [0x03, 0x04]; the identifier half is also MQTT-2.3.1-7 (`legacy-unsuback-sent`). Runtime mutant `legacy-unsuback-written-as-suback`. Previous note: The independent audit of 8e4303d and the reading of this register found three UNSUBSCRIBE requests closed without an UNSUBACK: a `$share/` filter, more than eight filters, a filter longer than 1,024 bytes. All three are now acknowledged: the first by the result 0x8F the 3.1.1 encoder accepts, the second served as unit requests, the third answered as a filter that holds no subscription. Partial: the socket test sends nine and ten filters, among them one that cannot be stored; no Rust test compares the identifier of an ordinary single-filter UNSUBACK with its request (the bench does)."
       },
       {
@@ -6699,7 +6699,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire at level 4 (`unsubscribe_wire.rs`): an UNSUBSCRIBE (identifier 0x1235) of two filters the session never subscribed to, followed by PINGREQ, is answered by an UNSUBACK before the PINGRESP (`unsuback-answers`, mutant `MQTT-3.10.4-5-answered.mutant`: no UNSUBACK when nothing was deleted) and that UNSUBACK carries 0x1235 (`unsuback-same-identifier`, mutant `MQTT-3.10.4-5-identifier.mutant`: the next identifier); whole body [0x12,0x35]. Earlier citations stay as complementary evidence. Previous note: An UNSUBSCRIBE that removes nothing gives the result 0x11, which the 3.1.1 encoder writes as a plain UNSUBACK."
       },
       {
@@ -6726,7 +6726,7 @@
           "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_unsubscribe_of_several_filters_gets_one_unsuback`, level 4): an UNSUBSCRIBE of three filters followed by a PINGREQ is answered with one UNSUBACK, then the PINGRESP; the removed filters receive nothing before u/keep (`legacy-one-unsuback-for-all-filters`). Runtime mutant `legacy-unsuback-split`. Previous note: A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
@@ -6750,7 +6750,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_legacy_pingreq_is_answered_by_pingresp`): a level-4 client writes PINGREQ and a SUBSCRIBE together; the first packet read is PINGRESP (`legacy-pingresp`), then the SUBACK, the positive marker that shows nothing was skipped. Core diff mutant `MQTT-3.12.4-1.mutant`: the owner answers no PINGREQ (shared with MQTT 5; this claim is the level-4 one). Previous note: A PINGREQ written to the socket is answered with PINGRESP. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6773,7 +6773,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_disconnect_with_reserved_flags_is_malformed`, level 4): as the 5.0 row at level 4 with flags 0010 (`legacy-disconnect-flags-malformed`). Runtime mutant `legacy-disconnect-flags-0010-accepted`. Previous note: Non-zero flag bits are `InvalidFixedFlags` and the connection is closed without an answer, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types. A 3.1.1 DISCONNECT with a body is refused (asserted in the codec)."
       },
       {
@@ -6817,7 +6817,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_disconnect_discards_the_will`, level 4): a client with a QoS 1 Will sends DISCONNECT (its socket is then closed by the broker, guard); a subscriber of the Will Topic reads only markers over 40 rounds 50 ms apart, never the Will (`will-discarded`). Runtime mutant `legacy-disconnect-keeps-will`: the Will arrives within the rounds. Previous note: A 3.1.1 DISCONNECT decodes to 'do not publish the Will', and that disposition cancels the stored Will."
       },
       {
@@ -6879,7 +6879,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier`, level 4): the QoS 0 forward has QoS bits 00 (DUP 0: MQTT-3.3.1-2) (`legacy-qos0-qos-0`). Runtime mutant `legacy-qos0-written-qos1`. Previous note: The 3.1.1 QoS 0 PUBLISH is written with first byte 0x30: QoS 0, DUP 0."
       },
       {
@@ -6903,7 +6903,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_outgoing_identifiers_are_non_zero_and_unused`, level 4): the two unacknowledged QoS 1 deliveries carry distinct identifiers (`legacy-identifiers-unused`). Runtime mutant `legacy-outgoing-identifier-constant`. Previous note: Core level: a new delivery draws an unused identifier, is first sent with DUP 0 and stays owed until its PUBACK. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6931,7 +6931,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message`, level 4): a 3.1.1 publisher: a QoS 1 PUBLISH of identifier 5 is answered PUBACK 5; a second QoS 1 PUBLISH of identifier 5 is answered PUBACK 5 and delivered as a new message (both payloads within 40 marker rounds) (`legacy-qos1-reuse-is-new`). Runtime mutant `legacy-reused-qos1-identifier-dropped`. Previous note: Partial (lot 13 slice 4): the legacy encoder echoes a supplied PUBACK identifier and the core admits distinct same-identifier publications (cited). Not certified: the deciding code is the core's identifier admission, shared with MQTT 5; a mutant treating a reused QoS 1 identifier after PUBACK as a duplicate needs state the owner does not keep (a diff that adds it), not written this wave. Previous note: PUBACK carries the identifier of the PUBLISH after the durable admission, and a reused identifier is a new publication."
       },
       {
@@ -6986,7 +6986,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_pubrec_carries_the_identifier_of_its_publish`, level 4): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`legacy-pubrec-identifier`). Runtime mutant `legacy-pubrec-identifier-shifted`. Previous note: Core level: PUBREC after the admission, PUBREC again without a second admission for a repeated PUBLISH, PUBCOMP after the release, and a new exchange for a reused identifier."
       },
       {
@@ -7200,7 +7200,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::legacy_wildcards_in_a_topic_name_are_closed`): a level-4 client has the Topic Filters t/+, t/# and # granted (guard), then a QoS 1 PUBLISH to t/# and, on another connection, to t/+ are each closed without any packet, not a PUBACK (`legacy-wildcard-topic-name-closed`). Runtime mutant `legacy-topic-name-wildcard-accepted`. Previous note: A Topic Name containing a wildcard is refused."
       },
       {
@@ -7256,7 +7256,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_wildcard_filter_does_not_match_a_dollar_topic`, level 4): a subscriber of # and +/t: a publication on $d/t is not delivered, the marker on m/t is the first delivery (`legacy-dollar-not-matched`). Core diff mutant `MQTT-4.7.2-1.mutant` (shared by both versions). Previous note: `#` and `+/x` do not match `$SYS/x`; `$SYS/#` does."
       },
       {
@@ -7284,7 +7284,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_empty_topic_filter_is_closed`, level 4): a SUBSCRIBE of an empty Topic Filter is closed without any packet (`legacy-empty-filter-closed`). Runtime mutant `legacy-empty-filter-accepted`. The empty Topic Name half is not exercised. Previous note: An empty Will Topic and an empty PUBLISH topic are refused; MQTT 3.1.1 has no reason code and the connection is closed. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
@@ -7309,7 +7309,7 @@
         ],
         "evidence_kind": "direct",
         "note": "Certified on the wire at level 4 for Topic Names (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_nul_in_a_topic_name_is_closed`): a level-4 QoS 1 PUBLISH to t/a<NUL>b closes the connection, no PUBACK (`legacy-nul-topic-name-closed`). Runtime mutant `legacy-topic-name-nul-accepted` (the level-4 Topic Name's UTF-8 check skipped for a name holding NUL). Topic Filters: the filter grammar test cited below refuses NUL (no wire claim, as the MQTT 5.0 row). Previous note: U+0000 is refused in every string and in the core's filter grammar.",
-        "certification": "certified"
+        "certification": "killed-unreviewed"
       },
       {
         "id": "MQTT-4.7.3-3",
@@ -7346,7 +7346,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::legacy_matching_does_not_normalize_a_topic_name`, level 4): as the 5.0 row (`legacy-no-normalization`). Runtime mutant `legacy-topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `é/#` the topic `e/x`."
       },
       {
@@ -7370,7 +7370,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire for one violation (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_protocol_violation_closes_the_connection`, level 4): after a valid PINGREQ is answered (guard), a PINGREQ with a body is closed without any packet (`violation-closed`). Runtime mutant `legacy-pingreq-payload-accepted`. The other level-4 violations closed silently are certified in their rows (`connect_wire.rs`, `packet_rules_wire.rs`, `a_legacy_packet_identifier_0_is_closed`). Previous note: A header error ends the reader and the decoder refuses the 3.1.1 violations it is given. The close that follows a refused 3.1.1 packet body (`packet_refused`, no packet written) is not asserted."
       },
       {
@@ -7464,7 +7464,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publish_split_across_writes_arrives_whole`, level 4): a QoS 0 PUBLISH written in three parts 100 ms apart, its body cut twice, then a PINGREQ: the subscriber reads the PUBLISH byte for byte. Plain TCP; the TLS listener shares the parser (`legacy-stream-lossless`). Runtime mutant `split-read-byte-lost`. Previous note: TCP, and TLS 1.3 over TCP on the secure listener. Framing is independent of segment boundaries."
       },
       {

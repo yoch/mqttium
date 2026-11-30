@@ -77,7 +77,7 @@ the source index.
 | `status` | One of the five values below |
 | `evidence` | For `covered` only: a list of `{"file", "test"}`, a repository-relative path and the exact name of a test function in it. Empty for every other status |
 | `evidence_kind` | Optional, for `covered` only: `direct` or `partial`, the result of comparing the cited tests with the statement (see below). Absent when the row has not been reviewed that way |
-| `certification` | Optional, `"certified"` on a `covered` `direct` row whose claims were witnessed end to end (see *Certification*). A `direct` row without it is pending certification |
+| `certification` | Optional, on a `covered` `direct` row whose claims were witnessed end to end (see *Certification*): `"certified"` when every one of those claims was also reviewed against the statement's text and found sound, `"killed-unreviewed"` otherwise. A `direct` row without it is pending certification |
 | `code` | A list of `"path:symbol"`: a repository-relative file and a function or constant in it. Required for `implemented-untested` and `profile-refused`, optional elsewhere. The symbol may be omitted |
 | `note` | What the test asserts, what it leaves out, or what a client observes |
 
@@ -153,6 +153,17 @@ witness, assertion) was witnessed end to end by `run.py --verify-mutants`:
    reason of that assertion (not a timeout, a crash, a guard not reached or
    another field); for a native witness exactly one test runs and panics
    with `conformance-assert: <assertion>`.
+
+A killed mutant shows that the witness fails without one behaviour; it does
+not show that the witness tests what the statement requires. Each claim
+may therefore carry a `review`: `verdict` (`sound`, `weaker`, `different`
+or `off-target`), `source` (an audit, `audit:<name>`, or the change that
+fixed the claim), an optional `note`, and, for a sound verdict that does not
+come from an audit, `excludes`: the violating behaviour the witness now
+rejects. A row is `certified` only when every claim it cites was reviewed
+sound; a row whose claims are all killed but one of them is not reviewed
+sound is `killed-unreviewed`, and `check.py` refuses either grade where
+the other holds. `SUMMARY.md` counts the two apart.
 
 A mutant is of one of two kinds. A **runtime mutant** (`{"runtime":
 "<name>"}`) is a named deviation at one decision point of the runtime crate,
