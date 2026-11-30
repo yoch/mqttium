@@ -1141,6 +1141,7 @@ impl Owner {
             }),
         }))
     }
+    #[inline(never)]
     fn plan_retained_qos0_result(
         &self,
         effect: EffectId,

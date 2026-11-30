@@ -4290,6 +4290,8 @@ impl Owner {
     /// Each check compares a fact with the table it joins, held and read
     /// so far, and the size of that table is checked first: the work of a
     /// page is bounded by `Owner::cost`.
+    #[cold]
+    #[inline(never)]
     fn plan_recovery(&self, facts: &[RecoveredFact], last: bool) -> Result<Change, Stop> {
         let Some(mut order) = self.recovery.clone() else {
             return Err(IMPOSSIBLE);
@@ -5046,6 +5048,8 @@ impl Owner {
     }
 
     /// Adds one fact of a page the plan accepted.
+    #[cold]
+    #[inline(never)]
     fn recover(&mut self, fact: &RecoveredFact) -> Result<(), CoreFault> {
         const STALE: CoreFault = CoreFault::StalePlan;
         if let Some(order) = self.recovery.as_mut() {

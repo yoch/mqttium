@@ -263,6 +263,8 @@ impl Owner {
             in_flight,
         })))
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn plan_will_result(
         &self,
         effect: EffectId,
@@ -352,6 +354,8 @@ impl Owner {
             resolution: Some((deadline, effect)),
         })))
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn apply_will(&mut self, change: Change) -> Result<(), CoreFault> {
         match change {
             Change::Scan(read) => self.wills.read = Some(read),

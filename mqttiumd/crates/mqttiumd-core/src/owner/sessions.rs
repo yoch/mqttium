@@ -687,6 +687,8 @@ impl Owner {
         )
         .map(Some)
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn plan_session_result(
         &self,
         effect: EffectId,
@@ -1004,6 +1006,8 @@ impl Owner {
             resolution: Some((deadline, effect)),
         })))
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn apply_session(&mut self, change: Change) -> Result<(), CoreFault> {
         self.lifecycle_dispatch_dirty = true;
         match change {
