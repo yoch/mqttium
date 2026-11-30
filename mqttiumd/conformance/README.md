@@ -155,15 +155,25 @@ witness, assertion) was witnessed end to end by `run.py --verify-mutants`:
    with `conformance-assert: <assertion>`.
 
 A killed mutant shows that the witness fails without one behaviour; it does
-not show that the witness tests what the statement requires. Each claim
-may therefore carry a `review`: `verdict` (`sound`, `weaker`, `different`
-or `off-target`), `source` (an audit, `audit:<name>`, or the change that
-fixed the claim), an optional `note`, and, for a sound verdict that does not
-come from an audit, `excludes`: the violating behaviour the witness now
-rejects. A row is `certified` only when every claim it cites was reviewed
-sound; a row whose claims are all killed but one of them is not reviewed
-sound is `killed-unreviewed`, and `check.py` refuses either grade where
-the other holds. `SUMMARY.md` counts the two apart.
+not show that the witness tests what the statement requires. Review is
+therefore a condition of the grade. A claim may carry:
+
+- `review`: the reader's `verdict` (`sound`, `weaker`, `different` or
+  `off-target`), its `source` (an audit, `audit:<name>`, or the change that
+  fixed the claim) and an optional `note`;
+- `excludes`: one sentence naming the violating behaviour the witness rules
+  out, in the reviews' form ("a broker that ... would fail this"); required
+  with a sound verdict; the witness's author may write it;
+- `reviewed`: `{"by": ..., "at": "<commit>"}`, who compared the witness and
+  mutant with the clause text and at which revision. Only an independent
+  reader records it, never the author of the witness.
+
+A row is `certified` only when every claim it cites has a sound verdict,
+`excludes` and `reviewed`; a row whose claims are all killed but one of them
+lacks any of these is `killed-unreviewed`, and `check.py` refuses either
+grade where the other holds. A claim fixed by its author therefore stays
+killed-unreviewed until an independent review records it. `SUMMARY.md`
+counts the two apart.
 
 A mutant is of one of two kinds. A **runtime mutant** (`{"runtime":
 "<name>"}`) is a named deviation at one decision point of the runtime crate,

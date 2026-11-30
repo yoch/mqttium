@@ -102,13 +102,13 @@ After, at the head of section 9:
 
 | Version | direct: certified | direct: killed-unreviewed | partial | not reviewed | implemented-untested | profile-refused | not-applicable | open |
 | - | -: | -: | -: | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 50 | 128 | 10 | 2 | 0 | 28 | 33 | 0 |
+| MQTT 5.0 | 46 | 132 | 10 | 2 | 0 | 28 | 33 | 0 |
 | MQTT 3.1.1 | 30 | 71 | 11 | 1 | 1 | 8 | 17 | 0 |
 
 Every direct row's mutants are killed; no direct row is pending. Before the
-regrade wave all 279 were counted "certified direct"; 199 of them are now
+regrade wave all 279 were counted "certified direct"; 203 of them are now
 killed-unreviewed, because a claim they cite was never compared with the
-clause text (section 3a). The 14 wrong
+clause text by an independent reader who recorded it (section 3a, batch 2). The 14 wrong
 citations were replaced by witnesses (12 certified in slices 1 and 2;
 `3.10.4-3` in both versions certified in slice 3). The 71
 implemented-untested rows of the mission were each witnessed, graded
@@ -202,7 +202,7 @@ remain flagged, with their reason:
 | 5.0 `4.3.3-13` (QoS 2 sequence continues after expiry) | Off-target mutant; a witness must observe an applied expiry on an inbound exchange, which needs the core's logical clock |
 | 5.0 `4.3.2-4`, `4.3.3-8` (acknowledge after accepting ownership) | Needs the admission stalled by a test barrier (`test-hooks`) and the acknowledgement order observed |
 | 5.0 `3.8.4-4`, 3.1.1 `3.8.4-3` (replacement of an identical subscription) | Needs live traffic during the replacement, a race a socket witness cannot order without a barrier |
-| 5.0 `3.2.2-20` (CONNACK User Property within the limit) | Needs a refusing CONNACK to a client whose limit equals that CONNACK's size; the wire format has no refused-connect step yet |
+| 5.0 `3.2.2-20` (CONNACK User Property within the limit) | Witness widened in batch 2 (a refusing CONNACK 0x8C under the limit, below); awaiting an independent review |
 
 **The recurring patterns, applied to all claims.**
 - (a) *"Any other value" with one wrong value*: every fixed-header flag
@@ -226,6 +226,83 @@ remain flagged, with their reason:
   Noted, not changed: 5.0 `2.2.1-4` ("non zero ... currently unused") is
   claimed on its non-zero half, the "unused" half sitting in the claim of
   `4.3.2-1`.
+
+### Batch 2 of the claims review, and review as a gate condition
+
+A second random review read 40 of the 208 claims still unreviewed at
+`a8eafed7` (seeded draw, recorded in the review) and compared each witness
+and mutant with the clause text.
+
+- **14 of 40 need regrading, 35 %** (90 % Wilson interval 24 % to 48 %, about
+  50 to 100 of the 208): 11 weaker witnesses, 1 testing another statement,
+  2 mutants off-target, and a swap found beside the draw (5.0 `4.8.2-1` and
+  `4.8.2-2` carried each other's claim). **Serious: 9 of 40, 22.5 %**
+  (13.6 % to 34.9 %).
+- **Both random samples together: 23 of 80 faulty** (9 + 14), 29 %.
+- **The pattern fixes of the regrade wave did not measurably lower the rate**
+  among the claims still unreviewed: the point estimates rose (22.5 % to
+  35 %, serious 7.5 % to 22.5 %) and the intervals overlap. They were applied
+  to the clause families named, which a random draw seldom hits; most
+  remaining faults sit in the session, retained, Will and takeover families.
+- Three new patterns: (A) the mutant or the marker on a sibling or
+  descriptive rule instead of the MUST; (B) "all subscribers" witnessed on the
+  live path only; (C) a symmetric relation tested one way.
+
+**The 14 and the swap: 13 fixed, the swap undone, 5.0 `3.3.1-7` not fixed**
+(witness tightened so that the violating broker the review names fails, or
+the mutant moved onto the MUST); no tightened witness failed on the
+unmodified broker, **no product defect**:
+
+| Claim | Fix |
+| - | - |
+| 5.0 `3.1.4-3` takeover | After the DISCONNECT 0x8E the old connection must close within 3 s (`takeover-old-connection-closed`), judged before the new CONNACK is read; runtime mutant `takeover-kept-open` (0x8E sent, connection left open) replaces the one on the descriptive 0x8E |
+| 3.1.1 `3.1.4-2` takeover | Runtime mutant `legacy-takeover-kept-open` replaces `legacy-takeover-disconnect` (which still closed); the old connection must close within 3 s, judged before the new CONNACK is read (a kept-open predecessor keeps the new CONNECT from completing here) |
+| 3.1.1 `3.3.1-5` retained QoS | Also QoS 1 retained under a QoS 2 subscription, replayed at QoS 1 |
+| 3.1.1 `4.3.2-2` reused identifier | The reused PUBLISH also with DUP 1 |
+| 5.0 `3.3.2-20` Content Type | Live, retained replay and offline queue |
+| 3.1.1 `3.3.5-1` overlap | Both subscription orders |
+| 5.0 `3.3.1-7` not stored | **Not fixed.** A diff installing the zero-byte message as the retained one makes the store refuse the later SUBSCRIBE (the witness stops at its guard): no clean deviation. The claim keeps the removal diff and its off-target verdict |
+| 5.0 `3.10.4-1` exact match | Also a wildcard UNSUBSCRIBE filter against a concrete held filter |
+| 5.0 `4.8.2-1` / `4.8.2-2` | The two claims swapped back to the statements they witness |
+| 3.1.1 `3.1.2-10` (both claims) | The Will client keeps its session (CleanSession 0); a later Will-less connection of it is lost and no Will may follow |
+| 3.1.1 `3.3.2-2` | `#` as well as `+` in the Topic Name |
+| 5.0 `3.5.2-3` | Only the success path is reachable: the PUBREC failures this broker writes (0x97, 0x83) need a store at capacity, which no witness produces yet; recorded in `excludes`, not widened |
+| 5.0 `3.1.3-2` | The same ClientId resumes (Session Present 1) as well as another not |
+
+**The patterns where they recur.** (A): 3.1.1 `3.3.1-11` shares the
+off-target removal diff of 5.0 `3.3.1-7` and stays with it, for the same
+reason. (B): 5.0 `3.3.2-4` (Payload Format Indicator 0), `3.3.2-15`
+(Response Topic), `3.3.2-16` (Correlation Data), `3.3.2-17` and `3.3.2-18`
+(User Properties) are asserted on the live, retained and offline-queue paths;
+5.0 `3.3.2-5`/`-6` (Message Expiry) were not changed. (C): 5.0 `3.3.4-2`
+(overlap, both orders), 3.1.1 `3.10.4-1` (UNSUBSCRIBE both ways). Pattern (b)
+of the regrade wave: a refusing CONNACK 0x8C (unsupported Authentication
+Method) under Maximum Packet Size 24 for 5.0 `3.2.2-19`/`-20` (the wire
+format now takes string properties); an UNSUBACK 0x11 for `3.11.2-1`/`-2`
+(this broker writes no UNSUBACK failure code a client can provoke); PUBACK and
+PUBREC (`3.4.2-2/-3`, `3.5.2-2/-3`) still see no failure acknowledgement, for
+the reason above.
+
+**Review is now a condition of the grade.** A claim backs a certified row
+only if it records, beside a sound verdict, `excludes` (one sentence: "a
+broker that ... would fail this") and `reviewed` (`{by, at}`: who compared
+the witness with the clause text, and at which commit). `check.py` refuses a
+certified row otherwise, and a sound verdict without `excludes`, a malformed
+`reviewed`, or a `reviewed` without a verdict whatever the grade (selftest
+`test_certified_needs_excludes_and_reviewed`). The author of a witness may
+write `excludes`, never `reviewed`. The 85 claims the three independent
+reviews judged sound (the risk-biased audit's 28, batch 1's 31, batch 2's 26)
+carry both; the 29 claims their author judged sound after a fix (the regrade
+wave) carry `excludes` only and fall back to killed-unreviewed, as do the
+claims fixed in this wave. Claims: 303; reviewed sound 85, author-sound 29,
+weaker 17, off-target 3, different 2, unreviewed 167; `excludes` on 141.
+
+Rows by grade after this wave:
+
+| Version | direct: certified | direct: killed-unreviewed | partial | not reviewed |
+| - | -: | -: | -: | -: |
+| MQTT 5.0 | 46 | 132 | 10 | 2 |
+| MQTT 3.1.1 | 30 | 71 | 11 | 1 |
 
 ## 4. Product changes the lot caused
 

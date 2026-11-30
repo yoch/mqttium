@@ -1713,7 +1713,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. A store that kept the empty message would replay an empty payload first (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-7.mutant` (the zero-byte message installed as the retained one; shared with 3.1.1 MQTT-3.3.1-11; the removal diff `MQTT-3.3.1-10.mutant` sat on the sibling removal clause). Previous note: Store level: after the empty publication the retained table is empty."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. The diff keeps the old one; a store that kept the empty message would replay it the same way (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
         "id": "MQTT-3.3.1-8",
@@ -6111,7 +6111,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-7.mutant` (the zero-byte message installed as the retained one; it replaced the removal diff `MQTT-3.3.1-10.mutant`, which sat on the sibling removal clause) (shared). Previous note: Store level: after the empty publication the retained table is empty."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
         "id": "MQTT-3.3.1-12",

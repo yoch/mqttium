@@ -165,6 +165,25 @@ impl Client {
         }
     }
 
+    /// Whether the broker closes the connection within `limit`: end of
+    /// stream or a reset. A packet, or silence until `limit`, leaves it open.
+    fn closed_within(&mut self, limit: Duration) -> bool {
+        self.stream.set_read_timeout(Some(limit)).unwrap();
+        let mut byte = [0u8; 1];
+        let closed = match self.stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ),
+        };
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        closed
+    }
+
     fn read(&mut self) -> Read1 {
         let mut first = [0u8; 1];
         if self.read_exact(&mut first).is_err() {
@@ -1037,21 +1056,18 @@ fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
         Read1::Packet(0x20, vec![0, 0]),
         "conformance-guard: connected"
     );
+    // The old connection is judged before the new CONNACK is read: a broker
+    // that keeps it open may not complete the new one.
     let mut new = Client::open(&broker);
     new.send(&legacy_connect(b"taken", false));
+    assert!(
+        old.closed_within(Duration::from_secs(3)),
+        "conformance-assert: legacy-takeover-closed"
+    );
     assert_eq!(
         new.read(),
         Read1::Packet(0x20, vec![0, 0]),
         "conformance-guard: new-connected"
-    );
-    // An open connection answers a PINGREQ; a closed one gives EOF or a
-    // reset, and no packet comes before it.
-    old.send(&[0xc0, 0]);
-    let read = old.read();
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-takeover-closed"
     );
 }
 

@@ -513,16 +513,22 @@ fn will_connect_flags(level: u8, session: u8, client_id: &[u8], topic: &[u8]) ->
 
 /// A 3.1.1 connection of `client_id` with CleanSession 0 and no Will,
 /// resuming the session, then lost without DISCONNECT: a Will still held
-/// in the session would be published by this loss.
-fn resume_without_will_then_lose(broker: &Broker, client_id: &[u8]) {
+/// in the session would be published by this loss. Returns its CONNACK,
+/// which the caller checks (Session Present 1) after its own assertion.
+fn resume_without_will_then_lose(broker: &Broker, client_id: &[u8]) -> Read1 {
     let mut again = Client::open(broker);
     again.send(&packet(0x10, &connect_body(V311, 0x00, client_id, &[])));
     let read = again.read();
+    drop(again);
+    read
+}
+
+/// The guard on what `resume_without_will_then_lose` read.
+fn resumed(read: &Read1) {
     assert!(
-        matches!(&read, Read1::Packet(0x20, body) if body[..] == [1, 0]),
+        matches!(read, Read1::Packet(0x20, body) if body[..] == [1, 0]),
         "conformance-guard: resumed-without-will ({read:02x?})"
     );
-    drop(again);
 }
 
 /// Up to 40 rounds of a fresh marker on `topic`, 50 ms apart; returns the
@@ -555,7 +561,7 @@ fn rounds(
 /// MQTT-3.1.2-10, the "once it has been published" half: a Will is
 /// published when its connection is lost, then forty more marker rounds
 /// read no second copy: the Will was removed with its publication.
-fn will_published_once(level: u8, client_id: &[u8]) -> Vec<Vec<u8>> {
+fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, Option<Read1>) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"once-subscriber");
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
@@ -576,9 +582,7 @@ fn will_published_once(level: u8, client_id: &[u8]) -> Vec<Vec<u8>> {
         "conformance-guard: will-published ({} markers, no Will)",
         first.len()
     );
-    if level == V311 {
-        resume_without_will_then_lose(&broker, client_id);
-    }
+    let resumption = (level == V311).then(|| resume_without_will_then_lose(&broker, client_id));
     let mut after = Vec::new();
     for round in 0..40u16 {
         publish(
@@ -600,12 +604,12 @@ fn will_published_once(level: u8, client_id: &[u8]) -> Vec<Vec<u8>> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    after
+    (after, resumption)
 }
 
 #[test]
 fn a_published_will_is_removed() {
-    let after = will_published_once(V5, b"once-will");
+    let (after, _) = will_published_once(V5, b"once-will");
     assert!(
         after.iter().all(|p| p == b"marker"),
         "conformance-assert: will-removed-once-published ({} read, {} Will)",
@@ -616,13 +620,14 @@ fn a_published_will_is_removed() {
 
 #[test]
 fn a_published_legacy_will_is_removed() {
-    let after = will_published_once(V311, b"once-legacy-will");
+    let (after, resumption) = will_published_once(V311, b"once-legacy-will");
     assert!(
         after.iter().all(|p| p == b"marker"),
         "conformance-assert: legacy-will-removed-once-published ({} read, {} Will)",
         after.len(),
         after.iter().filter(|p| *p == b"gone").count()
     );
+    resumed(resumption.as_ref().expect("a 3.1.1 resumption"));
 }
 
 #[test]
@@ -840,12 +845,13 @@ fn the_legacy_will_is_removed_after_disconnect() {
         Read1::Closed,
         "conformance-guard: disconnected"
     );
-    resume_without_will_then_lose(&broker, b"will-removed");
+    let resumption = resume_without_will_then_lose(&broker, b"will-removed");
     let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
     assert!(
         payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
         "conformance-assert: legacy-will-removed-after-disconnect ({payloads:?})"
     );
+    resumed(&resumption);
 }
 
 // -- Slice 5: Will Retain 0, no Will ------------------------------------

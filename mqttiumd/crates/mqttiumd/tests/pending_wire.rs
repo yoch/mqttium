@@ -165,6 +165,25 @@ impl Client {
         }
     }
 
+    /// Whether the broker closes the connection within `limit`: end of
+    /// stream or a reset. A packet, or silence until `limit`, leaves it open.
+    fn closed_within(&mut self, limit: Duration) -> bool {
+        self.stream.set_read_timeout(Some(limit)).unwrap();
+        let mut byte = [0u8; 1];
+        let closed = match self.stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ),
+        };
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        closed
+    }
+
     fn read(&mut self) -> Read1 {
         let mut first = [0u8; 1];
         if self.read_exact(&mut first).is_err() {
@@ -1724,21 +1743,25 @@ fn clean_start_0_resumes_the_stored_session() {
 fn a_taken_over_connection_gets_disconnect_0x8e() {
     let broker = Broker::start();
     let mut old = connected(&broker, V5, b"taken-over");
-    let _new = connected(&broker, V5, b"taken-over");
+    // The new CONNECT is sent and the old connection judged before the new
+    // CONNACK is read: a broker that keeps the old connection open may not
+    // complete the new one.
+    let mut new = Client::open(&broker);
+    new.send(&packet(0x10, &connect_body(V5, 0x02, b"taken-over", &[])));
     let read = old.read();
     assert!(
         matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x8e)),
         "conformance-assert: takeover-disconnect-0x8e ({read:02x?})"
     );
     // The MUST of the statement: the existing Network Connection is closed.
-    // An open connection answers a PINGREQ; a closed one gives EOF or a
-    // reset.
-    old.send(&[0xc0, 0]);
-    let after = old.read();
-    assert_eq!(
-        after,
-        Read1::Closed,
+    assert!(
+        old.closed_within(Duration::from_secs(3)),
         "conformance-assert: takeover-old-connection-closed"
+    );
+    let connack = new.read();
+    assert!(
+        is_success(&connack),
+        "conformance-guard: new-connected ({connack:02x?})"
     );
 }
 

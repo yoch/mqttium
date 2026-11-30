@@ -5049,13 +5049,13 @@
       },
       "assertion": "empty-retained-not-stored",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
-      "mutant_does": "A zero-byte retained PUBLISH is stored as the retained message",
+      "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "review": {
         "verdict": "off-target",
         "source": "audit:random-sample-40-batch-2 (a8eafed7)",
-        "note": "The mutant left the old message (the removal clause), not storage of the zero-byte message; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+        "note": "The mutant leaves the old message (the removal clause), not storage of the zero-byte message. Not fixed: a mutant installing the zero-byte message as the retained one makes the store refuse the later SUBSCRIBE (the witness stops at its subscribed guard), so it is no clean deviation; the claim stays off-target"
       },
       "excludes": "A broker that stores a zero-byte retained PUBLISH as the retained message (and replays an empty payload to a later subscriber) would fail this."
     },
@@ -5072,9 +5072,9 @@
       },
       "assertion": "legacy-empty-retained-not-stored",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
-      "mutant_does": "A zero-byte retained PUBLISH is stored as the retained message",
+      "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "excludes": "A broker that stores a zero-byte 3.1.1 retained PUBLISH as the retained message (and replays an empty payload to a later subscriber) would fail this."
     },
     {
