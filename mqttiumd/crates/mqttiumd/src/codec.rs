@@ -2172,6 +2172,10 @@ fn encode_publication_segments(
     let header_len = total - payload.len();
     let mut header = crate::net::FrameBytes::try_with_capacity(header_len)
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;
+    #[cfg(feature = "mutants")]
+    let dup = dup
+        || (matches!(packet, Some((_, Qos::ExactlyOnce)))
+            && crate::mutant::active(crate::mutant::Mutant::Qos2FirstDupSet));
     header.push(
         (if let Some((_, qos)) = packet {
             0x30 | (qos.to_wire() << 1) | if dup { 8 } else { 0 }

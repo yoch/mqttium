@@ -891,6 +891,97 @@ fn legacy_data_after_a_refused_connect_is_not_processed() {
     );
 }
 
+#[test]
+fn an_unsupported_authentication_method_is_refused_then_closed() {
+    let broker = Broker::start();
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.push(V5);
+    body.push(0x02);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    let mut properties = vec![0x15];
+    bytes_field(b"SCRAM-SHA-1", &mut properties);
+    varint(properties.len(), &mut body);
+    body.extend_from_slice(&properties);
+    bytes_field(b"auth-method", &mut body);
+    let (first, closed) = refused_and_closed(&broker, V5, &packet(0x10, &body));
+    assert!(
+        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
+        "conformance-guard: auth-method-refusal ({first:02x?})"
+    );
+    assert!(
+        closed,
+        "conformance-assert: auth-method-refused-closed (after {first:02x?}, the connection stayed open)"
+    );
+}
+
+/// A CONNECT at `level` with a Will (QoS 1) whose topic is `topic`.
+fn with_will_topic(level: u8, topic: &[u8]) -> Vec<u8> {
+    let mut tail = Vec::new();
+    if level == V5 {
+        tail.push(0);
+    }
+    bytes_field(topic, &mut tail);
+    bytes_field(b"gone", &mut tail);
+    packet(
+        0x10,
+        &connect_body(level, 0x02 | 0x04 | 0x08, b"will-topic", &tail),
+    )
+}
+
+#[test]
+fn an_ill_formed_utf8_will_topic_is_refused_then_closed() {
+    let broker = Broker::start();
+    let mut control = Client::open(&broker);
+    control.send(&with_will_topic(V5, b"w/ok"));
+    let first = control.read();
+    assert!(
+        is_success(&first),
+        "conformance-guard: will-topic-accepted ({first:02x?})"
+    );
+    let (first, closed) = refused_and_closed(&broker, V5, &with_will_topic(V5, b"w/\xff"));
+    assert!(
+        !is_success(&first) && closed,
+        "conformance-assert: will-topic-utf8 (Will Topic w/FF: {first:02x?}, closed {closed})"
+    );
+}
+
+#[test]
+fn a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack() {
+    let broker = Broker::start();
+    let first = legacy_malformed(&broker, &with_will_topic(V311, b"w/\xff"));
+    assert_eq!(
+        first,
+        Read1::Closed,
+        "conformance-assert: legacy-will-topic-utf8"
+    );
+}
+
+#[test]
+fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
+    let broker = Broker::start();
+    let mut old = Client::open(&broker);
+    old.send(&legacy_connect(b"taken", false));
+    assert_eq!(
+        old.read(),
+        Read1::Packet(0x20, vec![0, 0]),
+        "conformance-guard: connected"
+    );
+    let mut new = Client::open(&broker);
+    new.send(&legacy_connect(b"taken", false));
+    assert_eq!(
+        new.read(),
+        Read1::Packet(0x20, vec![0, 0]),
+        "conformance-guard: new-connected"
+    );
+    let read = old.read();
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-takeover-closed"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

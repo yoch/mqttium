@@ -559,6 +559,39 @@ fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
     );
 }
 
+#[test]
+fn a_first_qos2_delivery_has_dup_0() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"dup-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"d/2", 2, 2);
+    let mut publisher = connected(&broker, V5, b"dup-publisher");
+    publish(&mut publisher, V5, 1, b"d/2", 2, false, b"first");
+    let read = forwarded(&mut subscriber, V5);
+    assert_eq!(read.payload, b"first", "conformance-guard: delivered");
+    assert_eq!(
+        read.first, 0x34,
+        "conformance-assert: qos2-first-dup-0 ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_live_delivery_has_retain_0() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"live-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"r/l", 1, 1);
+    let mut publisher = connected(&broker, V311, b"live-publisher");
+    publish(&mut publisher, V311, 1, b"r/l", 1, true, b"retained-live");
+    let read = forwarded(&mut subscriber, V311);
+    assert_eq!(
+        read.payload, b"retained-live",
+        "conformance-guard: delivered"
+    );
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: legacy-live-retain-0 ({read:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

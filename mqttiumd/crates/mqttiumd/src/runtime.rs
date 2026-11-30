@@ -4890,7 +4890,12 @@ impl Runtime<'_> {
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
         // The old transport closes before the new Will/Open can be accepted.
         if let Some(peer) = self.peers.get_mut(&old) {
-            if peer.version == Some(codec::Version::V311) {
+            #[cfg(feature = "mutants")]
+            let legacy_close = peer.version == Some(codec::Version::V311)
+                && !crate::mutant::active(crate::mutant::Mutant::LegacyTakeoverDisconnect);
+            #[cfg(not(feature = "mutants"))]
+            let legacy_close = peer.version == Some(codec::Version::V311);
+            if legacy_close {
                 return self.close(old, "session_taken_over");
             }
             let bytes = codec::disconnect_reason(0x8e);

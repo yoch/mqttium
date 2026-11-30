@@ -298,6 +298,12 @@ mutants! {
         "An MQTT 5 Will with Will Retain 0 is stored with Will Retain 1 (MQTT-3.1.2-14).";
     LegacyWillRetainForced => "legacy-will-retain-forced",
         "An MQTT 3.1.1 Will with Will Retain 0 is stored with Will Retain 1 (MQTT 3.1.1 MQTT-3.1.2-16).";
+    Qos2FirstDupSet => "qos2-first-dup-set",
+        "Every outgoing QoS 2 PUBLISH, its first emission included, has DUP 1 (MQTT-4.3.3-2).";
+    LegacyTakeoverDisconnect => "legacy-takeover-disconnect",
+        "A taken-over MQTT 3.1.1 connection is sent the MQTT 5 DISCONNECT 0x8E before its close (MQTT 3.1.1 MQTT-3.1.4-2).";
+    AuthMethodRefusalKeptOpen => "auth-method-refusal-kept-open",
+        "An MQTT 5 connection refused with CONNACK 0x8C for its Authentication Method stays open (MQTT-4.12.0-1).";
     LegacyWillWithoutFlag => "legacy-will-without-flag",
         "An MQTT 3.1.1 CONNECT without the Will Flag gets a Will on w/t (MQTT 3.1.1 MQTT-3.1.2-12).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",
@@ -778,6 +784,8 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
         active(Mutant::UnsupportedLevelKeptOpen)
     } else if code == "ExplicitClientIdRequired" && version == Version::V5 {
         active(Mutant::ClientIdRefusalKeptOpen)
+    } else if code == "AuthenticationMethodNotSupported" && version == Version::V5 {
+        active(Mutant::AuthMethodRefusalKeptOpen)
     } else {
         version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
     }
