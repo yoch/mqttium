@@ -817,6 +817,35 @@ fn a_send_quota_at_zero_sends_no_qos1_publish() {
 }
 
 #[test]
+fn an_unacknowledged_qos1_publish_is_sent_again() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"unacknowledged");
+    subscribe(&mut first, V5, 1, b"ua/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"unacknowledged-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"ua/t", &[], b"owed");
+    let read = first.read();
+    assert!(
+        matches!(&read, Read1::Packet(sent, _) if *sent & 0x06 == 0x02),
+        "conformance-guard: first-delivery ({read:02x?})"
+    );
+    // Not acknowledged: the connection is lost.
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let (mut second, present) = session(&broker, 0x00, b"unacknowledged");
+    assert!(present, "conformance-guard: resumed");
+    let delivered = subscribe_resumed(&mut second, V5, b"ua/marker", b"ua/t", b"owed")
+        || delivered_within_markers(
+            &mut second,
+            &mut publisher,
+            V5,
+            b"ua/marker",
+            b"ua/t",
+            b"owed",
+        );
+    assert!(delivered, "conformance-assert: unacknowledged-kept");
+}
+
+#[test]
 fn a_redelivered_publish_has_dup_1() {
     let broker = Broker::start();
     let (mut first, _) = session(&broker, 0x02, b"redelivery");
