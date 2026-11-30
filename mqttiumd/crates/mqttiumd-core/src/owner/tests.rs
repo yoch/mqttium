@@ -7677,3 +7677,27 @@ fn a_closed_connection_finishes_its_acknowledgements_in_slot_order() {
         "finished in slot order"
     );
 }
+
+/// The values a QoS 1 delivery moves on its steady path keep their sizes:
+/// each is set by a variant that path uses, and most of it is identifiers
+/// (`moves.md`). A cold variant that grew one of them would make every
+/// move of the hot ones larger.
+#[test]
+fn the_values_a_delivery_moves_do_not_grow() {
+    use crate::contract::outcome::StoreReply;
+    use core::mem::size_of;
+    // `StoreResult { effect 24, operation 32, reply }`, the reply of a
+    // finished delivery `{ delivery 40, target 8, packet_id, claim 32 }`.
+    assert!(size_of::<Input>() <= 152, "{}", size_of::<Input>());
+    assert!(size_of::<StoreReply>() <= 88, "{}", size_of::<StoreReply>());
+    // `EmitPublish { connection 16, delivery 40, claim 32, topic, payload, .. }`
+    // under its 24-byte identity.
+    assert!(
+        size_of::<OwnedEffect>() <= 176,
+        "{}",
+        size_of::<OwnedEffect>()
+    );
+    // `Admit`, with its `InFlight` (80) and publication (32).
+    assert!(size_of::<Change>() <= 224, "{}", size_of::<Change>());
+    assert_eq!(size_of::<Result<Change, Stop>>(), size_of::<Change>());
+}
