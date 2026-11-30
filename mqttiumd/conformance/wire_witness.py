@@ -10,7 +10,9 @@ A witness file (`conformance/witnesses/<area>-<what>-vN.toml`) holds:
     names of `mqttwire.PROPERTIES`), `clean` (default true), `stimulus` (a
     mark on the recorded CONNECT) and `mark` (on the CONNACK read);
   - `subscribe`: `conn`, `packet_id`, `filters` as `[topic, options byte]`
-    pairs, `mark` (on the SUBACK read);
+    pairs (a topic may be `{ fill = "f", length = N }`, N copies of one
+    character, for a filter longer than a profile), `mark` (on the SUBACK
+    read);
   - `publish`: `conn`, `topic`, `payload`, `qos` 0 (followed by a
     PINGREQ/PINGRESP fence) or 1 (with `packet_id`, read up to its PUBACK),
     `stimulus` (a mark on the recorded PUBLISH) and `mark` (on the PINGRESP
@@ -42,6 +44,11 @@ declared) and, when the guard holds, a verdict with a reason:
   topic name (the topic, or the one its alias stands for) and payload is one
   of the messages sent, each once. A rule broken gives the reason
   `rule:<rule>`; a wrong effective topic or payload `consistency`.
+- `suback-codes`: `suback` (the mark of a subscribe step), `codes` (the
+  exact list expected). Guard: the record is one decoded SUBACK at the
+  connection's level, with the Packet Identifier of that step and one code
+  per filter it sent. Check: the codes are the expected ones, in order; any
+  other list gives the reason `codes`.
 """
 from __future__ import annotations
 
@@ -73,6 +80,7 @@ STEP_FIELDS = {
 CHECK_FIELDS = {
     "connack-omits": {"property", "connections"},
     "outbound-aliases": {"rule", "sent", "subscribers"},
+    "suback-codes": {"suback", "codes"},
 }
 ASSERTION_FIELDS = {"name", "statement", "requires", "check"}
 RULES = ("none", "nonzero", "within-maximum")
@@ -91,6 +99,8 @@ class Assertion:
     def marks(self) -> list[str]:
         if self.check == "connack-omits":
             return [mark for pair in self.fields["connections"] for mark in pair]
+        if self.check == "suback-codes":
+            return [self.fields["suback"]]
         return list(self.fields["sent"]) + [mark for pair in self.fields["subscribers"] for mark in pair]
 
 
@@ -102,6 +112,7 @@ class Witness:
     level: int
     scenario: object  # dsl.Scenario
     assertions: dict
+    subscriptions: dict  # SUBACK mark -> (packet identifier, filter count)
 
 
 def _expect(condition: bool, message: str) -> None:
@@ -150,6 +161,7 @@ def load(path: Path, known_statements=None) -> Witness:
     steps: list = []
     marks: set[str] = set()
     connected: set[str] = set()
+    subscriptions: dict = {}
 
     def new_mark(value, where):
         mark = _text(value, f"{where}: mark")
@@ -189,9 +201,17 @@ def load(path: Path, known_statements=None) -> Witness:
             pairs = []
             for item in filters:
                 _expect(isinstance(item, list) and len(item) == 2, f"{where}: a filter is [topic, options byte]")
-                pairs.append((_text(item[0], f"{where}: filter"), _int(item[1], f"{where}: options byte", 0, 255)))
-            steps += dsl.subscribe(conn, _int(step["packet_id"], f"{where}: packet_id", 1, 0xFFFF), pairs,
-                                   level=level)
+                topic = item[0]
+                if isinstance(topic, dict):
+                    _expect(set(topic) == {"fill", "length"}, f"{where}: a long filter is {{fill, length}}")
+                    fill = _text(topic["fill"], f"{where}: fill")
+                    _expect(len(fill) == 1, f"{where}: fill is one character")
+                    topic = fill * _int(topic["length"], f"{where}: length", 1, 0xFFFF)
+                pairs.append((_text(topic, f"{where}: filter"), _int(item[1], f"{where}: options byte", 0, 255)))
+            packet_id = _int(step["packet_id"], f"{where}: packet_id", 1, 0xFFFF)
+            steps += dsl.subscribe(conn, packet_id, pairs, level=level)
+            if "mark" in step:
+                subscriptions[step["mark"]] = (packet_id, len(pairs))
         elif action == "publish":
             qos = _int(step["qos"], f"{where}: qos", 0, 1)
             topic = _text(step["topic"], f"{where}: topic")
@@ -241,6 +261,13 @@ def load(path: Path, known_statements=None) -> Witness:
         if check == "connack-omits":
             _expect(fields["property"] in PROPERTY_NAMES, f"{where}: unknown property {fields['property']!r}")
             pairs = fields["connections"]
+        elif check == "suback-codes":
+            _expect(fields["suback"] in subscriptions, f"{where}: suback is the mark of a subscribe step")
+            codes = fields["codes"]
+            _expect(isinstance(codes, list) and codes and all(type(c) is int and 0 <= c <= 255 for c in codes),
+                    f"{where}: codes is a non-empty list of bytes")
+            _expect(len(codes) == subscriptions[fields["suback"]][1], f"{where}: one code per filter")
+            pairs = [["", ""]]
         else:
             _expect(fields["rule"] in RULES, f"{where}: rule is one of {list(RULES)}")
             _expect(isinstance(fields["sent"], list) and fields["sent"], f"{where}: sent is a non-empty list")
@@ -261,7 +288,7 @@ def load(path: Path, known_statements=None) -> Witness:
         dsl.REGISTRY.pop(name, None)
         if previous is not None:
             dsl.REGISTRY[name] = previous
-    return Witness(path, name, version, level, scenario, assertions)
+    return Witness(path, name, version, level, scenario, assertions, subscriptions)
 
 
 # -- evaluation on one raw transcript -----------------------------------------
@@ -295,6 +322,20 @@ def _connect_stimulus(records, mark):
 
 def evaluate(witness: Witness, assertion: Assertion, transcript) -> Verdict:
     records = _records(transcript)
+    if assertion.check == "suback-codes":
+        mark = assertion.fields["suback"]
+        packet_id, count = witness.subscriptions[mark]
+        record = records.get(mark)
+        got = record.get("got", []) if record else []
+        if not record or record.get("end") != "ok" or len(got) != 1 or got[0].get("type") != "SUBACK" \
+                or got[0].get("packet_id") != packet_id or len(got[0].get("codes", [])) != count:
+            return _guard_failed(f"{mark}: no decoded SUBACK {packet_id} with {count} codes")
+        codes = got[0]["codes"]
+        observed = f"{mark}: SUBACK {packet_id} codes {[hex(c) for c in codes]}"
+        if codes != assertion.fields["codes"]:
+            return Verdict(True, False, "codes",
+                           observed + f" | expected {[hex(c) for c in assertion.fields['codes']]}")
+        return Verdict(True, True, "ok", observed)
     if assertion.check == "connack-omits":
         seen = []
         for stimulus_mark, mark in assertion.fields["connections"]:

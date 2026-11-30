@@ -7703,7 +7703,11 @@ fn a_refused_qos2_publish_identifier_can_start_a_new_admission() {
                 first.operation,
                 "conformance-assert: second-use-admitted (the first operation again)"
             );
-            assert_eq!(world.phase(7), PENDING);
+            assert_eq!(
+                world.phase(7),
+                PENDING,
+                "conformance-assert: second-use-admitted (not pending, dup {dup})"
+            );
             let second = Flight {
                 effect: *effect,
                 operation: command.recipe.operation(),
@@ -7716,9 +7720,21 @@ fn a_refused_qos2_publish_identifier_can_start_a_new_admission() {
             world.flights.push(second);
             world.applied(committed(&second));
             let answer = world.drain();
-            assert_eq!(kinds(&answer), ["EmitPubrec"]);
-            assert_eq!(answer[0].1, frame_to(CONN, pubrec(AckReason::Success)));
-            assert_eq!(world.phase(7), AWAIT);
+            assert_eq!(
+                kinds(&answer),
+                ["EmitPubrec"],
+                "conformance-assert: second-use-admitted (no PUBREC, dup {dup})"
+            );
+            assert_eq!(
+                answer[0].1,
+                frame_to(CONN, pubrec(AckReason::Success)),
+                "conformance-assert: second-use-admitted (not a successful PUBREC, dup {dup})"
+            );
+            assert_eq!(
+                world.phase(7),
+                AWAIT,
+                "conformance-assert: second-use-admitted (not awaiting PUBREL, dup {dup})"
+            );
         }
     }
 }
