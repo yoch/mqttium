@@ -202,9 +202,9 @@ unreviewed. `check.py` counts the claims as certified, needs-A, needs-B,
 fixed awaiting review and unreviewed, and refuses a `needs` or `fixed`
 beside a sound review.
 
-**What this wave fixed** (branch `lot13/bar`). Twenty claims of group A,
-all of serious severity, each left killed-unreviewed with `fixed: {at,
-excludes}` for the reviewer:
+**What this wave fixed** (branch `lot13/bar`). Twenty-eight claims of
+group A (24 of serious severity, 4 unrated), each left killed-unreviewed
+with `fixed: {at, excludes}` for the reviewer:
 
 - *The close after a refusal, observed passively* (`f9e74a53`,
   `12416e72`). The CONNECT refusals of `connect_wire.rs` sent a second
@@ -240,6 +240,20 @@ excludes}` for the reviewer:
   witness with the product features it declares (`witness.features`,
   `test-hooks` only).
 
+- *What the clause allows, and nothing else* (`c7d5f5f2`): 5.0 `3.1.2-1`
+  (a wrong Protocol Name: nothing or CONNACK 0x84, then the close within
+  1.5 s), 5.0 `3.1.0-2` (a second CONNECT: only DISCONNECT 0x82 may
+  precede the close), 3.1.1 `3.1.2-3` (a malformed level-4 CONNECT closes
+  within 1.5 s with no packet; silence until the CONNECT deadline no
+  longer passes).
+- *Every delivery up to a marker, the old value shown stored first*: 5.0
+  `3.3.1-11` (Retain Handling 2), 3.1.1 `3.3.1-10` (cleared by an empty
+  retained PUBLISH), 3.1.1 `3.3.1-7` (QoS 0 retained discards the old
+  value) at `391ab07a`; 5.0 `3.1.2-14`, 3.1.1 `3.1.2-16` (a Will with Will
+  Retain 0 is not retained) at `3c3e32a0`. A later subscriber reads every
+  PUBLISH until a marker sent after the live one, so a forbidden replay
+  after the live delivery is seen.
+
 No tightened witness failed on the unmodified broker: **no product
 defect**. Facility (d), a failure acknowledgement a client can provoke,
 exists in the product (a new retained topic beyond the retained inventory
@@ -251,8 +265,8 @@ Claims by review status after this wave:
 
 | Version | certified | needs-A | needs-B | fixed, awaiting review | unreviewed |
 | - | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 80 | 37 | 60 | 14 | 2 |
-| MQTT 3.1.1 | 58 | 19 | 25 | 6 | 2 |
+| MQTT 5.0 | 80 | 33 | 60 | 18 | 2 |
+| MQTT 3.1.1 | 58 | 15 | 25 | 10 | 2 |
 
 Rows by grade (a row is certified only when every claim it cites is):
 
@@ -407,9 +421,9 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 - **The decision record "Conformance certification".** The register's
   evidence rule, its schema and its guide changed; the mission says this
   needs a record, which is the owner's. Proposed text in the annex below.
-- **The work list of the full review** (section 3a): 56 claims need a
+- **The work list of the full review** (section 3a): 48 claims need a
   correction (A) and 85 a completion (B), each with the reviewer's finding
-  in `claims.json`; the 20 fixed in this wave and the four outside the pass
+  in `claims.json`; the 28 fixed in this wave and the four outside the pass
   wait for an independent reading. Facilities still to build: a witness of
   the provokable failure acknowledgement (d), a logical clock (b), live
   traffic during a subscription replacement (c).

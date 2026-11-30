@@ -2489,7 +2489,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "391ab07a",
+        "excludes": "A broker that sends the retained message to a Retain Handling 2 subscription before, or after, the live publication that follows its SUBACK (up to a later marker) would fail this."
+      },
       "finding": "A broker can send the live publication first and the forbidden retained replay second because the witness reads only one PUBLISH => drain through subsequent",
       "severity": "S"
     },
@@ -2536,7 +2539,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "391ab07a",
+        "excludes": "A broker that, after an empty retained PUBLISH removed a value shown stored, replays the old value (or an empty one) to a later subscriber before or after its live deliveries up to a marker, or does not forward the empty PUBLISH to an existing subscriber, would fail this."
+      },
       "finding": "A broker that never stores the original retained value passes because the existing subscriber saw it live, and a broker that replays it after the",
       "severity": "S"
     },
@@ -2804,7 +2810,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c7d5f5f2",
+        "excludes": "A broker that answers a CONNECT whose Protocol Name is MQIsdp with anything but nothing or CONNACK 0x84, or leaves the connection open with nothing more sent for 1.5 s, would fail this."
+      },
       "finding": "A broker that sends PINGRESP for MQIsdp and closes only upon the helper’s second CONNECT passes !is_success && closed. => Accept immediate EOF or an"
     },
     {
@@ -2901,7 +2910,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c7d5f5f2",
+        "excludes": "A broker that answers a second CONNECT with anything but an optional DISCONNECT 0x82 followed by the close (a PINGREQ sent with it gets no PINGRESP) would fail this."
+      },
       "finding": "A broker that reports the second CONNECT as an authorization failure passes because the witness accepts any DISCONNECT reason ≥0x80. => Send the second"
     },
     {
@@ -3038,7 +3050,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c7d5f5f2",
+        "excludes": "A broker that answers a 3.1.1 CONNECT with the reserved flag set with a packet, or does not close the connection within 1.5 s (before its CONNECT deadline), would fail this."
+      },
       "finding": "A broker that ignores the malformed CONNECT until its three-second CONNECT watchdog fires passes the five-second read. => Require passive EOF"
     },
     {
@@ -4131,7 +4146,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "3c3e32a0",
+        "excludes": "A broker that publishes a Will Retain 0 Will (seen live by a subscriber) and also keeps it as the retained message, replaying it to a later subscriber before or after its live deliveries up to a marker, would fail this."
+      },
       "finding": "A broker can retain the Will and replay it after the late subscriber’s first live message => verify the retained store after Will publication and drain the",
       "severity": "S"
     },
@@ -4155,7 +4173,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "3c3e32a0",
+        "excludes": "A broker that publishes a 3.1.1 Will Retain 0 Will (seen live by a subscriber) and also keeps it as the retained message, replaying it to a later subscriber before or after its live deliveries up to a marker, would fail this."
+      },
       "finding": "A broker can deliver the Will live, retain it, and pass if the later subscriber receives the live marker first => check retained state after loss",
       "severity": "S"
     },
@@ -4596,7 +4617,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "391ab07a",
+        "excludes": "A broker that keeps a retained value shown stored after a QoS 0 retained PUBLISH on its topic, replaying it to a later subscription before or after its live deliveries up to a marker, would fail this."
+      },
       "finding": "A broker can keep the old retained value and pass if the live marker arrives before its replay => first prove old is retained, then verify",
       "severity": "S"
     },

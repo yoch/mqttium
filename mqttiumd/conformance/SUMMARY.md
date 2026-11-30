@@ -46,9 +46,9 @@ author and awaiting an independent review; or not read under the bar.
 | Review status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
 | certified | 80 | 58 |
-| needs-A | 37 | 19 |
+| needs-A | 33 | 15 |
 | needs-B | 60 | 25 |
-| fixed, awaiting review | 14 | 6 |
+| fixed, awaiting review | 18 | 10 |
 | unreviewed | 2 | 2 |
 | claims | 193 | 110 |
 
