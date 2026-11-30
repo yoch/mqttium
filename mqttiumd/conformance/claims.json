@@ -1377,13 +1377,10 @@
       "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that answers a level-6 CONNECT with anything but nothing, CONNACK 0x84 or the 3.1.1 return code 0x01, or that leaves the connection open with nothing more sent for 1.5 s after its answer, would fail this."
-      },
-      "finding": "A broker can leave the refused socket open until closed() sends a second CONNECT. The guard also accepts any nonzero code and rejects permitted silent",
+      "needs": "A",
+      "finding": "a legacy CONNACK 0x01 passes the MQTT 5 guard, and ignoring CONNECT until the 3 s watchdog fires also passes the 5 s first read => change only the version byte of a valid MQTT 5 CONNECT, accept passive closure with at most a valid 0x84 CONNACK before one absolute deadline, and record legacy fallback separately. MQTT 5 §3.1.2.2 (https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)",
       "severity": "S"
     },
     {
@@ -1428,13 +1425,10 @@
       "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or refuses it but leaves the connection open with nothing more sent for 1.5 s, would fail this."
-      },
-      "finding": "A broker can send the expected 0x9B and leave the connection open until the helper sends another CONNECT => read EOF/reset immediately after the refusal",
+      "needs": "A",
+      "finding": "a broker can send its refusal 2 s after accept and leave closure to the 3 s watchdog, inside the helper’s subsequent 1.5 s wait => measure from before TCP connect through passive EOF and treat an overrun as inconclusive.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -1461,13 +1455,10 @@
       "mutant_does": "An MQTT 5 CONNECT with bytes after its last field is accepted",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or refuses it and leaves the connection open with nothing more sent for 1.5 s, would fail this."
-      },
-      "finding": "A broker can answer the trailing-byte CONNECT with a refusal but close only upon the helper’s second CONNECT => observe closure passively after the",
+      "needs": "A",
+      "finding": "ignoring the malformed CONNECT passes because the 5 s first read accepts the watchdog’s EOF at 3 s => require EOF before an absolute pre-watchdog cutoff, including the first read.",
       "severity": "S"
     },
     {
@@ -1512,13 +1503,10 @@
       "mutant_does": "An unsupported protocol level is refused with return code 3 instead of 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that answers a level-3 CONNECT with anything but CONNACK return code 0x01, or leaves the connection open with nothing more sent for 1.5 s after it, would fail this."
-      },
-      "finding": "A broker can send return code 1 for level 3 and stay open until the helper sends a valid CONNECT => require the exact refusal followed by passive",
+      "needs": "A",
+      "finding": "a late 0x01 followed only by watchdog closure passes => require the exact CONNACK and passive EOF within one budget from connection start, and exercise a second unsupported level.",
       "severity": "S"
     },
     {
@@ -1539,13 +1527,10 @@
       "mutant_does": "A 3.1.1 CONNECT with an empty ClientId is refused with return code 5 instead of 2",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but return code 0x02, or leaves the connection open with nothing more sent for 1.5 s after it, would fail this."
-      },
-      "finding": "A broker can return code 2 for an empty persistent ClientId but leave the socket open until another CONNECT => read EOF/reset after the exact CONNACK with no",
+      "needs": "A",
+      "finding": "a late 0x02 for the empty persistent ClientId makes watchdog EOF look like refusal-driven closure => require 0x02 and EOF before the same absolute cutoff.",
       "severity": "S"
     },
     {
@@ -1566,13 +1551,10 @@
       "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that answers a 1,025-byte ClientId with anything but return code 0x02, or leaves the connection open with nothing more sent for 1.5 s after it, would fail this."
-      },
-      "finding": "A broker can correctly refuse the 1,025-byte ClientId yet defer closure until the helper’s second CONNECT => require passive EOF/reset after return code",
+      "needs": "A",
+      "finding": "a late 0x02 for the 1,025-byte ClientId passes even when only the watchdog closes the connection => bound the complete refusal-and-EOF sequence from connection start.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -1599,13 +1581,10 @@
       "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that sends a refusing CONNACK and leaves the connection open with nothing more sent for 1.5 s would fail this."
-      },
-      "finding": "A broker that sends a refusal CONNACK and leaves the socket open until the helper sends a second CONNECT passes => after reading the refusal, send no further",
+      "needs": "A",
+      "finding": "a late nonzero CONNACK can be followed by watchdog EOF and only return code 0x02 is exercised => use one absolute cutoff and exercise codes 0x01 and 0x02.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -1964,13 +1943,10 @@
       "mutant_does": "A PUBREL whose fixed-header flags are 0000 is accepted",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that reads a PUBREL under any of the 15 flag values other than 0010, or answers it with a DISCONNECT of reason 0x80 or more and leaves the connection open with nothing more sent for 3 s, would fail this."
-      },
-      "finding": "A broker can emit an error DISCONNECT and keep the socket open because refused checks only the first packet and the table samples five invalid nibbles =>",
+      "needs": "A",
+      "finding": "classifying invalid PUBREL flags as Not Authorized passes because any DISCONNECT reason ≥0x80 counts => retain all 15 flag values and require passive closure with 0x81 if the broker sends a reason.",
       "severity": "S"
     },
     {
@@ -2301,13 +2277,10 @@
       "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B, or sends 0x9B and leaves the connection open with nothing more sent for 1.5 s, would fail this."
-      },
-      "finding": "A broker can return the recommended 0x9B and stay open until the helper sends a second CONNECT => after the refusal, send no further bytes and require",
+      "needs": "A",
+      "finding": "a late 0x9B followed only by watchdog EOF passes => require 0x9B and EOF before one absolute cutoff and describe 0x9B as the profile’s implementation of the clause’s SHOULD.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -2486,15 +2459,14 @@
       },
       "mutant_does": "Retain Handling 2 replays like 0",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "391ab07a",
-        "excludes": "A broker that sends the retained message to a Retain Handling 2 subscription before, or after, the live publication that follows its SUBACK (up to a later marker) would fail this."
-      },
-      "finding": "A broker can send the live publication first and the forbidden retained replay second because the witness reads only one PUBLISH => drain through subsequent",
-      "severity": "S"
+      "excludes": "Excludes replaying a confirmed retained message to a Retain Handling 2 subscriber before the subsequent live-delivery marker.",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "5.0",
@@ -2536,15 +2508,14 @@
       },
       "mutant_does": "An empty retained PUBLISH leaves the retained message",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "391ab07a",
-        "excludes": "A broker that, after an empty retained PUBLISH removed a value shown stored, replays the old value (or an empty one) to a later subscriber before or after its live deliveries up to a marker, or does not forward the empty PUBLISH to an existing subscriber, would fail this."
-      },
-      "finding": "A broker that never stores the original retained value passes because the existing subscriber saw it live, and a broker that replays it after the",
-      "severity": "S"
+      "excludes": "Excludes dropping the empty retained PUBLISH for an existing subscriber or replaying the confirmed old value or an empty retained value to a later",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "3.1.1",
@@ -2808,13 +2779,10 @@
       "mutant_does": "A level-5 CONNECT is read whatever its Protocol Name",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "c7d5f5f2",
-        "excludes": "A broker that answers a CONNECT whose Protocol Name is MQIsdp with anything but nothing or CONNACK 0x84, or leaves the connection open with nothing more sent for 1.5 s, would fail this."
-      },
-      "finding": "A broker that sends PINGRESP for MQIsdp and closes only upon the helper’s second CONNECT passes !is_success && closed. => Accept immediate EOF or an"
+      "needs": "A",
+      "finding": "ignoring the wrong protocol name until the watchdog closes the connection passes as an immediate refusal => require passive EOF, with at most a valid 0x84 CONNACK, before one absolute pre-watchdog cutoff."
     },
     {
       "version": "5.0",
@@ -2907,14 +2875,14 @@
       },
       "mutant_does": "A second MQTT 5 CONNECT is dropped and the connection stays open",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "c7d5f5f2",
-        "excludes": "A broker that answers a second CONNECT with anything but an optional DISCONNECT 0x82 followed by the close (a PINGREQ sent with it gets no PINGRESP) would fail this."
-      },
-      "finding": "A broker that reports the second CONNECT as an authorization failure passes because the witness accepts any DISCONNECT reason ≥0x80. => Send the second"
+      "excludes": "Excludes continuing an established connection after a second CONNECT or reporting a different DISCONNECT reason before closure.",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "5.0",
@@ -2992,13 +2960,10 @@
       "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that sends CONNACK 0x85 for an empty ClientID and leaves the connection open with nothing more sent for 1.5 s would fail this."
-      },
-      "finding": "A broker that sends 0x85 but closes only after the helper writes another CONNECT passes. => After reading 0x85, write nothing and require EOF before the",
+      "needs": "A",
+      "finding": "a late 0x85 can pass with watchdog closure alone => require the refusal and passive EOF before one absolute cutoff measured from connection start.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3048,13 +3013,10 @@
       "mutant_does": "The reserved flag of a level-4 CONNECT is ignored",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "c7d5f5f2",
-        "excludes": "A broker that answers a 3.1.1 CONNECT with the reserved flag set with a packet, or does not close the connection within 1.5 s (before its CONNECT deadline), would fail this."
-      },
-      "finding": "A broker that ignores the malformed CONNECT until its three-second CONNECT watchdog fires passes the five-second read. => Require passive EOF"
+      "needs": "A",
+      "finding": "a peer left open can be reported closed because read_within maps an interrupted read to Closed, and its relative timeout does not check elapsed connection age => retry interruptions and accept only EOF/reset observed before an absolute cutoff."
     },
     {
       "version": "3.1.1",
@@ -3280,13 +3242,10 @@
       "mutant_does": "A SUBSCRIBE with flags 0011 is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that reads a SUBSCRIBE under any of the 15 flag values other than 0010, or answers it with an error DISCONNECT and leaves the connection open with nothing more sent for 3 s, would fail this."
-      },
-      "finding": "A broker can send an error DISCONNECT and leave the socket open because refused reads only the first response => exercise all 15 invalid flag values",
+      "needs": "A",
+      "finding": "classifying invalid SUBSCRIBE flags as Not Authorized passes for all 15 values => require passive closure with 0x81 if a DISCONNECT reason is sent.",
       "severity": "S"
     },
     {
@@ -3333,13 +3292,10 @@
       "mutant_does": "An UNSUBSCRIBE with flags 0011 is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that reads an UNSUBSCRIBE under any of the 15 flag values other than 0010, or answers it with an error DISCONNECT and leaves the connection open with nothing more sent for 3 s, would fail this."
-      },
-      "finding": "A broker can leave the connection open after an error DISCONNECT for malformed UNSUBSCRIBE flags => cover all 15 invalid values and require closure",
+      "needs": "A",
+      "finding": "classifying invalid UNSUBSCRIBE flags as Not Authorized passes for all 15 values => require passive closure with 0x81 if a DISCONNECT reason is sent.",
       "severity": "S"
     },
     {
@@ -3386,13 +3342,10 @@
       "mutant_does": "An AUTH with flags 0001 is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that reads an AUTH under any of the 15 nonzero flag values, answers it with a reason other than 0x81, or sends DISCONNECT 0x81 and leaves the connection open with nothing more sent for 3 s, would fail this."
-      },
-      "finding": "A broker can send DISCONNECT 0x81 and stay open, or accept an untested combination such as AUTH flags 0011 => exercise all 15 nonzero nibbles and",
+      "needs": "A",
+      "finding": "ignoring all AUTH flags and silently closing for unsolicited Continue Authentication passes because this connection negotiated no Authentication Method => assert the malformed-header decision independently of authentication state and retain the wire closure check.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -4143,15 +4096,14 @@
       },
       "mutant_does": "A Will with Will Retain 0 is stored with Will Retain 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "3c3e32a0",
-        "excludes": "A broker that publishes a Will Retain 0 Will (seen live by a subscriber) and also keeps it as the retained message, replaying it to a later subscriber before or after its live deliveries up to a marker, would fail this."
-      },
-      "finding": "A broker can retain the Will and replay it after the late subscriber’s first live message => verify the retained store after Will publication and drain the",
-      "severity": "S"
+      "excludes": "Excludes publishing a Will Retain 0 Will live and then replaying it to a later subscriber before the marker.",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "3.1.1",
@@ -4170,15 +4122,14 @@
       },
       "mutant_does": "A 3.1.1 Will with Will Retain 0 is stored with Will Retain 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "3c3e32a0",
-        "excludes": "A broker that publishes a 3.1.1 Will Retain 0 Will (seen live by a subscriber) and also keeps it as the retained message, replaying it to a later subscriber before or after its live deliveries up to a marker, would fail this."
-      },
-      "finding": "A broker can deliver the Will live, retain it, and pass if the later subscriber receives the live marker first => check retained state after loss",
-      "severity": "S"
+      "excludes": "Excludes publishing an MQTT 3.1.1 Will Retain 0 Will live and then replaying it to a later subscriber before the marker.",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "3.1.1",
@@ -4296,13 +4247,10 @@
       "mutant_does": "A connection refused with CONNACK 0x8C stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that answers an unsupported Authentication Method with a CONNACK other than 0x8C or 0x87, or leaves the connection open with nothing more sent for 1.5 s, would fail this."
-      },
-      "finding": "A broker can send an arbitrary failure CONNACK and remain open until the helper sends another CONNECT => accept immediate closure or CONNACK",
+      "needs": "A",
+      "finding": "ignoring the unsupported Authentication Method until watchdog EOF passes as a silent refusal => require passive closure, with at most a valid 0x8C or 0x87 CONNACK, before one absolute cutoff.",
       "severity": "S"
     },
     {
@@ -4614,15 +4562,14 @@
       },
       "mutant_does": "A QoS 0 retained PUBLISH is admitted as a plain QoS 0 one",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "391ab07a",
-        "excludes": "A broker that keeps a retained value shown stored after a QoS 0 retained PUBLISH on its topic, replaying it to a later subscription before or after its live deliveries up to a marker, would fail this."
-      },
-      "finding": "A broker can keep the old retained value and pass if the live marker arrives before its replay => first prove old is retained, then verify",
-      "severity": "S"
+      "excludes": "Excludes replaying the confirmed old retained value through the marker after a QoS 0 retained PUBLISH on the same topic, whether the broker",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "3.1.1",
@@ -5143,15 +5090,14 @@
       },
       "mutant_does": "A DISCONNECT with flags 0001 is read as a normal DISCONNECT",
       "review": {
-        "verdict": "different",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that reads a DISCONNECT under any of the 15 nonzero flag values as a normal one (its Will not published), closes without DISCONNECT 0x81, or sends 0x81 and leaves the connection open with nothing more sent for 3 s, would fail this."
+      "excludes": "Excludes treating any nonzero DISCONNECT flag nibble as normal or closing silently without sending Malformed Packet reason 0x81.",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
       },
-      "finding": "A broker that silently closes and publishes the Will passes without sending the cited 0x81 response, and a broker that ignores flag 0x4 also",
-      "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -5176,15 +5122,14 @@
       },
       "mutant_does": "A 3.1.1 DISCONNECT with flags 0010 is read as a normal DISCONNECT",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that reads a 3.1.1 DISCONNECT under any of the 15 nonzero flag values as a normal one (its Will not published), or answers it with a packet instead of closing, would fail this."
-      },
-      "finding": "A broker accepting flag 0x4 passes the three tested values, and the helper accepts a server DISCONNECT without proving EOF => exercise",
-      "severity": "S"
+      "excludes": "Excludes leaving the connection open or treating any nonzero DISCONNECT flag nibble as a normal disconnect that suppresses the Will.",
+      "reviewed": {
+        "by": "independent review, wave 1",
+        "at": "4f7f3f8e"
+      }
     },
     {
       "version": "5.0",
@@ -5233,13 +5178,10 @@
       "mutant_does": "The PUBACK of a QoS 1 PUBLISH leaves when its admission is planned, before the store owns the message",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "2d4a84ee",
-        "excludes": "A broker that sends a PUBACK while the admission of the QoS 1 PUBLISH is not committed, or whose PUBACK after it does not carry the PUBLISH identifier with an accepting reason, would fail this."
-      },
-      "finding": "A broker can send the correct PUBACK before taking ownership and lose the message if admission fails => hold admission pending, verify no positive PUBACK,",
+      "needs": "A",
+      "finding": "the receipt confirms PUBACK during the held transaction kills the mutant, but a PUBACK sent after barrier release and before COMMIT passes => record successful commit and ACK emission for the same admission and assert their order alongside the wire identifier.",
       "severity": "S"
     },
     {
@@ -5263,13 +5205,10 @@
       "mutant_does": "The PUBREC of a QoS 2 PUBLISH leaves when its admission is planned, before the store owns the message",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "2d4a84ee",
-        "excludes": "A broker that sends a PUBREC while the admission of the QoS 2 PUBLISH is not committed, or whose PUBREC after it does not carry the PUBLISH identifier with reason 0x00, would fail this."
-      },
-      "finding": "A broker can send a successful same-ID PUBREC before owning the QoS 2 message and still pass the completed exchange => hold the store result pending, verify",
+      "needs": "A",
+      "finding": "a same-identifier PUBREC sent between barrier release and COMMIT passes even though ownership is still pending => retain the pre-release wire check and assert successful commit precedes PUBREC emission for that admission.",
       "severity": "S"
     },
     {
@@ -5367,13 +5306,10 @@
       "mutant_does": "The PUBREC of a QoS 2 PUBLISH leaves when its admission is planned, before the store owns the message",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "2d4a84ee",
-        "excludes": "A broker that sends a 3.1.1 PUBREC while the admission of the QoS 2 PUBLISH is not committed, or whose PUBREC after it does not carry the PUBLISH identifier, would fail this."
-      },
-      "finding": "A broker can acknowledge before ownership, and a delayed duplicate of first escapes observation once second arrives => gate PUBREC on admission",
+      "needs": "A",
+      "finding": "a broker can pass the initial PUBREC check and then redeliver a duplicate or omit PUBCOMP because the publisher never sends a duplicate or PUBREL => verify commit-before-PUBREC, repeat PUBLISH before PUBREL, check one onward delivery and matching PUBCOMP, then reuse the identifier for a new payload.",
       "severity": "S"
     },
     {
@@ -7686,13 +7622,10 @@
       "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave-1 certification (4f7f3f8e)"
       },
-      "fixed": {
-        "at": "12416e72",
-        "excludes": "A broker that sends a CONNACK of reason 0x80 or more and leaves the connection open with nothing more sent for 1.5 s would fail this."
-      },
-      "finding": "A broker that leaves the refused connection open and closes only when the helper sends a second CONNECT passes. => After the refusal, write nothing and"
+      "needs": "A",
+      "finding": "a late 0x83 followed only by watchdog closure passes, and the ≥0x80 boundary is untested => require CONNACK and passive EOF before one absolute cutoff and cover 0x80 plus another refusal code."
     },
     {
       "version": "5.0",

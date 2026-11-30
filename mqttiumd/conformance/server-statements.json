@@ -290,7 +290,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_second_connect_closes_the_connection_without_a_second_connack`): a second CONNECT written with a PINGREQ on a connected client is followed by a close (at most a DISCONNECT with an error reason before it), never a PINGRESP (`second-connect-closed`). Runtime mutant `second-connect-ignored` (`runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A second CONNECT closes the connection (event `second_connect`) without a DISCONNECT. No test of the product runtime sends one."
       },
       {
@@ -598,7 +598,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_with_will_retain_0_leaves_no_retained_message`): a Will with Will Retain 0 is published after a lost connection (guard, 40 marker rounds); a later subscriber of its topic reads first a live publication sent after its SUBACK, not a retained Will (`will-not-retained`). Runtime mutant `will-retain-forced`. (`codec::client_connect`, the retain bit of the WillSpec that `plan_will_page` follows). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page) The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
       },
       {
@@ -1808,7 +1808,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_2_sends_no_retained_message`, SQLite store): with a retained message on r/h (a Retain Handling 0 subscriber gets it, guard), a new subscriber with Retain Handling 2 reads first the live publication sent after its SUBACK, no retained replay (`rh2-no-retained`). Store diff mutant `MQTT-3.3.1-11.mutant` (`mqttiumd-store-sqlite/src/retained.rs`): Retain Handling 2 replays. The volatile store's copy of the rule (`mqttiumd-store-volatile`) is not exercised here. Previous note: Store level, asserted through one filter subscribed three times (Retain Handling 2, 1, 0): only the last adds replays."
       },
       {
@@ -3397,7 +3397,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_disconnect_with_reserved_flags_is_malformed`): a client with a Will sends DISCONNECT with flags 0001: the connection is closed (DISCONNECT 0x81 or a close, guard) and the Will is published within 40 marker rounds, as after a Malformed Packet, not discarded as after a normal DISCONNECT (`disconnect-flags-malformed`). Runtime mutant `disconnect-flags-0001-accepted`. Previous note: Non-zero flag bits are `InvalidFixedFlags`, a Malformed Packet: the client reads DISCONNECT 0x81 and the connection is closed, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types."
       },
       {
@@ -5350,7 +5350,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_will_with_will_retain_0_leaves_no_retained_message`, level 4): as the 5.0 row (`legacy-will-not-retained`). Runtime mutant `legacy-will-retain-forced`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page) The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
       },
       {
@@ -6025,7 +6025,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message`, level 4): after a retained QoS 1 \"old\", a QoS 0 retained \"new\" then a SUBSCRIBE of the topic on the same connection: the first PUBLISH it reads is not \"old\" (`legacy-qos0-retained-discards`). Diff mutant `MQTT-3.3.1-7-both-layers.mutant`. Two layers: the dispatcher sends a retained QoS 0 PUBLISH to `plan_retained_qos0`, and `plan_qos0_packet` admits only `retain: false` (its precondition, closing as a Protocol Error otherwise). The mutant changes both; the dispatcher alone made the broker close the connection. The SHOULD (store the QoS 0 message) is not asserted. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0) A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026)."
       },
       {
@@ -6090,7 +6090,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_removes_the_retained_message`, level 4, SQLite store): after a retained r/c then an empty retained r/c, a new level-4 subscriber reads first the live publication sent after its SUBACK (`legacy-cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant`. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -6778,7 +6778,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_disconnect_with_reserved_flags_is_malformed`, level 4): as the 5.0 row at level 4 with flags 0010 (`legacy-disconnect-flags-malformed`). Runtime mutant `legacy-disconnect-flags-0010-accepted`. Previous note: Non-zero flag bits are `InvalidFixedFlags` and the connection is closed without an answer, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types. A 3.1.1 DISCONNECT with a body is refused (asserted in the codec)."
       },
       {
