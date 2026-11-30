@@ -71,8 +71,8 @@ python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
 also be played against the pinned Mosquitto (`--reference`); agreement with
 it certifies nothing.
 
-At the end of the lot: 298 claims (MQTT 5.0: 189, MQTT 3.1.1: 109); 17 on
-wire witnesses, 281 on native ones; 229 runtime mutants and 69 claims on 48
+At the end of the lot: 302 claims (MQTT 5.0: 192, MQTT 3.1.1: 110); 17 on
+wire witnesses, 285 on native ones; 229 runtime mutants and 73 claims on 51
 diff mutants. The last full run on the Pi 5 is in section 9.
 
 ## 3. The register before and after
@@ -93,8 +93,8 @@ After, at the head of section 9:
 
 | Version | covered: certified direct | partial | not reviewed | implemented-untested | profile-refused | not-applicable | open |
 | - | -: | -: | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 176 | 11 | 3 | 0 | 28 | 33 | 0 |
-| MQTT 3.1.1 | 100 | 12 | 1 | 1 | 8 | 17 | 0 |
+| MQTT 5.0 | 178 | 10 | 2 | 0 | 28 | 33 | 0 |
+| MQTT 3.1.1 | 101 | 11 | 1 | 1 | 8 | 17 | 0 |
 
 Every direct row is certified; no direct row is pending. The 14 wrong
 citations were replaced by witnesses (12 certified in slices 1 and 2;
@@ -134,6 +134,15 @@ subject. Eight rows were flagged:
 The search matches words; it does not find a witness of the wrong
 direction or phase whose name carries the right words. That remains for
 the human review (section 8).
+
+### Rows certified in the last wave
+
+5.0 `4.3.3-5` (the PUBREL sent again on resume until PUBCOMP), 5.0 `3.1.2-6`
+(Clean Start 0 without a session creates one), 5.0 `3.1.2-25` (a too large
+delivery is not sent, mutant on the core's and the writer's size tests, and
+ends as completed, mutant keeping it owed), and `3.1.2-10` in both versions
+on its "once published" half (a store mutant that keeps the published Will
+gets it published again). No defect was found.
 
 ## 4. Product changes the lot caused
 
@@ -176,7 +185,7 @@ in its claim's `reference` field:
   chooses, the reason code of a malformed packet where the statement names
   none (0x82 here, 0x81 there), a copy per overlapping subscription, or
   shared subscriptions supported.
-- **Mosquitto deviates** (nine observations):
+- **Mosquitto deviates** (nine statements):
   1. 5.0 `3.15.1-1`: AUTH with reserved flags answered 0x82, not as
      malformed;
   2. 5.0 `3.8.3-2`: SUBSCRIBE without a filter answered 0x81, a Protocol
@@ -188,10 +197,12 @@ in its claim's `reference` field:
      Protocol Error by the statement;
   7. 5.0 `3.2.2-22`: a Keep Alive of 1 s closed 5 to 6 s after the last
      packet, beyond one and a half times;
-  8. 5.0 `4.3.3-7` as then witnessed: a sent, unacknowledged QoS 1 PUBLISH
-     dropped at its expiry on resume (a resend MQTT-4.4.0-1 requires); the
-     QoS 2 witness that now certifies the row has not been played against
-     Mosquitto, so this observation is attached to no claim any more;
+  8. 5.0 `4.3.3-7`: a sent, unacknowledged PUBLISH dropped at its expiry on
+     resume. First seen with the QoS 1 witness the row had; the QoS 2
+     witness that now certifies it was played against Mosquitto in the last
+     wave and fails at `sent-qos2-publish-not-expired` (nothing before the
+     marker: neither the QoS 2 PUBLISH nor the PUBREL of the released
+     message is sent again); the deviation is recorded on both claims;
   9. 3.1.1 `3.3.1-9`: RETAIN 1 forwarded to a level-4 client on a level-5
      Retain As Published route.
 - **mqttiumd deviates**: none.
@@ -202,7 +213,7 @@ selftests (65) pass.
 
 ## 6. Rows that are not certified
 
-MQTT 5.0 (14) and MQTT 3.1.1 (14), by reason.
+MQTT 5.0 (12) and MQTT 3.1.1 (13), by reason.
 
 **Deferred to the concurrency lot (lot 14).** Order under a stalled commit,
 sharding or takeover: 5.0 `4.6.0-5`, `4.6.0-6`; 3.1.1 `4.6.0-2`, `4.6.0-3`,
@@ -230,9 +241,6 @@ connection; the observation the statement asks for is not reached. A
 mutant on both guards would describe two deviations at once.
 
 **One half missing.**
-- 5.0 and 3.1.1 `3.1.2-10`: the Will removed after DISCONNECT is
-  certified; "once it has been published" needs a core mutant that keeps a
-  published Will and a witness that loses the resumed session again.
 - 5.0 `4.4.0-1`: the resend on resume is certified; "MUST NOT resend at any
   other time" has no in-session resend to mutate.
 - 5.0 `3.1.2-24`: certified at the smallest reachable cap; a cap that
@@ -246,13 +254,14 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 "deemed applicable"; the reading is in the row.
 
 **Not reviewed** (no claim yet; each has a reading in its note).
-- 5.0 `3.1.2-25` (too large: discard and behave as completed): the size
-  check is the mutant of `3.1.2-24`; the "as completed" half needs a core
-  mutant keeping the oversized delivery owed.
 - 5.0 `3.3.1-5` (retained replace): store replacement mutants trip the
   store's cost check (a crash, not the observation).
-- 5.0 `4.1.0-1` (no discard while attached): expiry is planned only for a
-  detached session with a matching detachment; a mutant must fake both.
+- 5.0 `4.1.0-1` (no discard while attached): no expiry timer is armed for
+  an attached session, and the expiry is refused twice while attached (the
+  core's `plan_session_expire` requires no connection and the same
+  detachment; the store's guard requires the detachment it recorded). A
+  mutant must invent a detachment and lift both guards, which describes
+  more than this statement's deviation; close to absence by construction.
 - 3.1.1 `4.8.0-2` (a transient error closes): what is transient is the
   server's; a witness through the store's kill-point faults is not written.
 
@@ -282,10 +291,11 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 - **A human review of clause coverage**: a reader comparing each certified
   claim with its statement, which the mission's slice 1 acceptance names
   and nobody has done.
-- The rows of section 6, of which the not-reviewed four and the missing
-  halves of `3.1.2-10` and 3.1.1 `4.1.0-2` are witnessable within the lot.
-- The full product suites (`cargo test --workspace`, the `test-hooks`
-  configuration) on the lot's head; the gate runs the cited tests only.
+- The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
+  `4.8.0-2` and 3.1.1 `4.1.0-2`, and the second-guard and exact-deadline
+  rows if a mutant on both guards is accepted as one deviation.
+- The `test-hooks` configuration of the product suites on the lot's head
+  (the workspace suite result is in section 9).
 
 ## 9. Final run
 
@@ -296,6 +306,8 @@ follows it and changes no source, witness, claim or mutant):
   (builds 609 s, plays 254 s).
 - `check.py --check --receipts` on that run: accepted; `check.py
   --selftest`, `test_gate.py` and the compatibility selftests: pass.
+- `cargo test --workspace --locked --no-fail-fast` at `a2e3b505`: 106 test
+  binaries, 1863 passed, 0 failed, 1 ignored.
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
   --locked -- -D warnings`, and clippy of `mqttiumd` with `--features
   mutants`: clean.
