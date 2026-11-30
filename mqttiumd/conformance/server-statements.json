@@ -1887,6 +1887,11 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
+            "test": "a_full_publish_window_does_not_delay_a_suback",
+            "assertion": "suback-at-zero-quota"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
             "test": "a_full_publish_window_still_answers_every_other_control_packet"
           },
           {
@@ -1894,8 +1899,9 @@
             "test": "resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "Witnessed on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged while a second, QoS 1, waits for the window; its PUBREC is answered by PUBREL before the PINGRESP that follows (`pubrel-at-zero-quota`, certified, diff mutant `MQTT-3.3.4-10.mutant`: a PUBREL held like a PUBLISH at zero quota), and the waiting PUBLISH is sent only after PUBCOMP. Partial: the same peer's PINGREQ, SUBSCRIBE, UNSUBSCRIBE and inbound QoS 1 and QoS 2 PUBLISH/PUBREL are answered at zero quota (`a_full_publish_window_still_answers_every_other_control_packet`), but no mutant holds those answers, so that part is not certified; a malformed packet at zero quota (DISCONNECT 0x81) is not exercised. Previous note: Core level: with a full window of one, the PUBREL of another exchange is still emitted. No socket-level test holds a full window and reads another packet type on the same connection."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL within PINGREQ rounds (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH); SUBACK(7) arrives within rounds of QoS 0 markers (`suback-at-zero-quota`, diff mutant `MQTT-3.3.4-10-controls.mutant`: SUBSCRIBE/UNSUBSCRIBE held at zero quota). QoS 0 markers need no quota, so each round ends on a positive observation; the bound is 40 rounds 50 ms apart. `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
         "id": "MQTT-3.4.2-1",
@@ -3580,6 +3586,11 @@
           },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
+            "test": "a_full_publish_window_still_answers_an_inbound_publish",
+            "assertion": "puback-at-zero-quota"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
             "test": "a_full_publish_window_still_answers_every_other_control_packet"
           },
           {
@@ -3587,8 +3598,9 @@
             "test": "resumed_qos2_pubrel_is_independent_of_the_reduced_publish_window"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "Witnessed on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged while a second, QoS 1, waits for the window; its PUBREC is answered by PUBREL before the PINGRESP that follows (`pubrel-at-zero-quota`, certified, diff mutant `MQTT-3.3.4-10.mutant`: a PUBREL held like a PUBLISH at zero quota), and the waiting PUBLISH is sent only after PUBCOMP. Partial: the same peer's PINGREQ, SUBSCRIBE, UNSUBSCRIBE and inbound QoS 1 and QoS 2 PUBLISH/PUBREL are answered at zero quota (`a_full_publish_window_still_answers_every_other_control_packet`), but no mutant holds those answers, so that part is not certified; a malformed packet at zero quota (DISCONNECT 0x81) is not exercised. Previous note: Core level: PUBREL is emitted with a full window. No socket-level test holds a full window and reads another packet type on the same connection."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL within PINGREQ rounds (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH); the subscriber's own QoS 1 PUBLISH is answered by PUBACK(9) within rounds of QoS 0 markers (`puback-at-zero-quota`, diff mutant `MQTT-4.9.0-3.mutant`: inbound QoS 1/2 PUBLISH not processed at zero quota). QoS 0 markers need no quota, so each round ends on a positive observation; the bound is 40 rounds 50 ms apart. `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
         "id": "MQTT-4.12.0-1",
