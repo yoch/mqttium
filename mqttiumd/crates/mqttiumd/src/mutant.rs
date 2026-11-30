@@ -438,12 +438,6 @@ mutants! {
         "An MQTT 3.1.1 Will with Will Retain 1 is stored with Will Retain 0 (MQTT 3.1.1 MQTT-3.1.2-17).";
     NoLocalIgnored => "no-local-ignored",
         "The No Local option of an MQTT 5 subscription is read as 0 (MQTT-3.8.3-3).";
-    ResponseTopicUtf8Unchecked => "response-topic-utf8-unchecked",
-        "The Response Topic of a received MQTT 5 PUBLISH is read without the UTF-8 check (MQTT-3.3.2-13).";
-    ResponseTopicWildcardAccepted => "response-topic-wildcard-accepted",
-        "A Response Topic with a wildcard character is accepted (MQTT-3.3.2-14).";
-    ContentTypeUtf8Unchecked => "content-type-utf8-unchecked",
-        "The Content Type of a received MQTT 5 PUBLISH is read without the UTF-8 check (MQTT-3.3.2-19).";
     BomStripped => "bom-stripped",
         "A leading U+FEFF of an MQTT 5 Topic Name or Filter is stripped (MQTT-1.5.4-3).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",

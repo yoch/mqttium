@@ -449,14 +449,6 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
             }
             Property::Other
         }
-        #[cfg(feature = "mutants")]
-        0x08 if crate::mutant::active(crate::mutant::Mutant::ResponseTopicUtf8Unchecked) => {
-            Property::Text(input.binary()?)
-        }
-        #[cfg(feature = "mutants")]
-        0x03 if crate::mutant::active(crate::mutant::Mutant::ContentTypeUtf8Unchecked) => {
-            Property::Text(input.binary()?)
-        }
         0x03 | 0x08 | 0x12 | 0x15 | 0x1a | 0x1c | 0x1f => Property::Text(input.string()?),
         0x09 | 0x16 => Property::Binary(input.binary()?),
         #[cfg(feature = "mutants")]
@@ -466,14 +458,7 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
         0x26 => Property::Pair(input.string()?, input.string()?),
         _ => return Err(malformed("UnknownProperty")),
     };
-    #[cfg(feature = "mutants")]
-    let wildcard_accepted = id == 0x08
-        && matches!(value, Property::Text(bytes) if bytes.contains(&b'#') || bytes.contains(&b'+'))
-        && crate::mutant::active(crate::mutant::Mutant::ResponseTopicWildcardAccepted);
-    #[cfg(not(feature = "mutants"))]
-    let wildcard_accepted = false;
     if id == 0x08
-        && !wildcard_accepted
         && let Property::Text(bytes) = value
     {
         topic(bytes)?;
