@@ -127,8 +127,34 @@ enum Read1 {
     Packet(u8, Vec<u8>),
     /// EOF or a reset: the broker closed the connection.
     Closed,
-    /// Neither a packet nor a close within a bounded wait.
+    /// Neither a packet nor a close before the deadline.
     Silent,
+    /// A frame begun and not completed: its first bytes, then end of
+    /// stream, a reset, or the deadline. Never a close.
+    Truncated,
+}
+
+/// The one deadline of an exchange: taken before the TCP connect and
+/// passed to every read of that exchange; no read sets a timeout of its
+/// own.
+#[derive(Clone, Copy, Debug)]
+struct Deadline(Instant);
+
+impl Deadline {
+    /// What is left of it; `None` once it has passed.
+    fn left(self) -> Option<Duration> {
+        let left = self.0.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then_some(left)
+    }
+}
+
+/// How one read under a deadline ended without a byte.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// End of stream or a reset.
+    Eof,
+    /// The deadline passed.
+    Timeout,
 }
 
 struct Client {
@@ -151,35 +177,28 @@ impl Client {
         Self { stream, started }
     }
 
-    /// The instant by which a refusal and the close after it must both
-    /// have been read: `REFUSAL_BUDGET` after the connection's start, well
-    /// before the broker's CONNECT deadline (3 s), which closes an
-    /// unconnected peer whatever its refusal did.
-    fn deadline(&self) -> Instant {
-        self.started + REFUSAL_BUDGET
+    /// The deadline of a refused exchange: `REFUSAL_BUDGET` after the
+    /// connection's start, well before the broker's CONNECT deadline (3 s),
+    /// which closes an unconnected peer whatever its refusal did.
+    fn deadline(&self) -> Deadline {
+        Deadline(self.started + REFUSAL_BUDGET)
     }
 
-    /// One packet, a close (end of stream or a reset), or `Silent` when
-    /// neither has begun before `deadline`. An interrupted read is retried;
-    /// a timed-out read is never a close.
-    fn read_until(&mut self, deadline: Instant) -> Read1 {
-        let mut first = [0u8; 1];
+    /// One byte before `deadline`: an interrupted read is retried, and the
+    /// timeout of every read is what is left of the deadline.
+    fn byte_by(&mut self, deadline: Deadline) -> Result<u8, End> {
+        let mut byte = [0u8; 1];
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Read1::Silent;
-            }
+            let Some(left) = deadline.left() else {
+                return Err(End::Timeout);
+            };
             self.stream.set_read_timeout(Some(left)).unwrap();
-            let read = self.stream.read(&mut first);
-            self.stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            match read {
-                Ok(0) => return Read1::Closed,
-                Ok(_) => return self.read_rest(first[0]),
+            match self.stream.read(&mut byte) {
+                Ok(0) => return Err(End::Eof),
+                Ok(_) => return Ok(byte[0]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    return Read1::Silent;
+                    return Err(End::Timeout);
                 }
                 Err(e)
                     if matches!(
@@ -189,11 +208,50 @@ impl Client {
                             | ErrorKind::BrokenPipe
                     ) =>
                 {
-                    return Read1::Closed;
+                    return Err(End::Eof);
                 }
                 Err(e) => panic!("conformance-guard: read-decided ({e})"),
             }
         }
+    }
+
+    /// One complete frame before `deadline`; `Closed` only for end of
+    /// stream or a reset before its first byte, `Silent` when nothing came,
+    /// `Truncated` when a frame began and did not complete in time.
+    fn frame_by(&mut self, deadline: Deadline) -> Read1 {
+        let first = match self.byte_by(deadline) {
+            Ok(byte) => byte,
+            Err(End::Eof) => return Read1::Closed,
+            Err(End::Timeout) => return Read1::Silent,
+        };
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let Ok(byte) = self.byte_by(deadline) else {
+                return Read1::Truncated;
+            };
+            length |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if shift > 21 {
+                return Read1::Truncated;
+            }
+        }
+        let mut body = Vec::with_capacity(length);
+        while body.len() < length {
+            let Ok(byte) = self.byte_by(deadline) else {
+                return Read1::Truncated;
+            };
+            body.push(byte);
+        }
+        Read1::Packet(first, body)
+    }
+
+    /// Whether the next thing read before `deadline` is end of stream or a
+    /// reset, with no byte before it.
+    fn raw_close_by(&mut self, deadline: Deadline) -> bool {
+        self.byte_by(deadline) == Err(End::Eof)
     }
 
     /// Writes `bytes`; a write the closed peer refuses is not an error here.
@@ -225,7 +283,7 @@ impl Client {
     /// passively: end of stream or a reset. A packet, or silence until
     /// `limit`, leaves it open.
     fn closed_within(&mut self, limit: Duration) -> bool {
-        self.read_until(Instant::now() + limit) == Read1::Closed
+        self.raw_close_by(Deadline(Instant::now() + limit))
     }
 
     fn read(&mut self) -> Read1 {
@@ -275,12 +333,16 @@ const REFUSAL_BUDGET: Duration = Duration::from_millis(1500);
 fn refused_and_closed(broker: &Broker, connect: &[u8]) -> (Read1, bool) {
     let mut client = Client::open(broker);
     client.send(connect);
+    // One deadline from before the connect for every read: the complete
+    // answer (or none), then raw end of stream or a reset with no byte
+    // before it. A partial frame, a further byte or the deadline is not a
+    // close.
     let deadline = client.deadline();
-    let first = client.read_until(deadline);
+    let first = client.frame_by(deadline);
     let closed = match first {
         Read1::Closed => true,
-        Read1::Silent => false,
-        Read1::Packet(..) => client.read_until(deadline) == Read1::Closed,
+        Read1::Silent | Read1::Truncated => false,
+        Read1::Packet(..) => client.raw_close_by(deadline),
     };
     (first, closed)
 }
@@ -290,25 +352,35 @@ fn refused_and_closed(broker: &Broker, connect: &[u8]) -> (Read1, bool) {
 #[test]
 fn an_unsupported_protocol_level_is_refused_then_closed() {
     let broker = Broker::start();
-    // A level-6 CONNECT laid out as level 5.
-    let (first, closed) = refused_and_closed(
-        &broker,
-        &packet(0x10, &connect_body(6, 0x02, b"level-six", &[0])),
-    );
-    // The broker MAY answer with CONNACK 0x84 before the close it MUST
-    // make. A broker that also serves MQTT 3.1.1 may instead give the
-    // answer MQTT 3.1.1 MQTT-3.1.2-2 requires of it for a level it does not
-    // support, the two-byte CONNACK of return code 0x01: the level-6 client
-    // is of neither version. Any other answer is not this refusal.
+    // A valid MQTT 5 CONNECT whose only change is the level byte (6: a
+    // client extending MQTT 5, Property Length before the ClientID), and
+    // the same level in the layout of MQTT 3.1.1 (no Property Length).
+    let v5_shaped = {
+        let mut body = connect_body(V5, 0x02, b"level-six", &[]);
+        body[6] = 6;
+        body
+    };
+    let v4_shaped = connect_body(6, 0x02, b"level-six", &[]);
+    // The clause obliges the close; the answer before it is the broker's
+    // choice among those this witness accepts: none, a complete MQTT 5
+    // CONNACK 0x84, or the complete 3.1.1 CONNACK of return code 0x01
+    // (what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for a level it
+    // does not support; this broker's answer).
+    let answers: Vec<_> = [v5_shaped, v4_shaped]
+        .iter()
+        .map(|body| refused_and_closed(&broker, &packet(0x10, body)))
+        .collect();
+    for (first, _) in &answers {
+        assert!(
+            *first == Read1::Closed
+                || *first == Read1::Packet(0x20, vec![0, 1])
+                || *first == Read1::Packet(0x20, vec![0, 0x84, 0]),
+            "conformance-guard: unsupported-level-refusal ({first:02x?})"
+        );
+    }
     assert!(
-        first == Read1::Closed
-            || first == Read1::Packet(0x20, vec![0, 1])
-            || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x84),
-        "conformance-guard: unsupported-level-refusal ({first:02x?})"
-    );
-    assert!(
-        closed,
-        "conformance-assert: unsupported-level-closed (after {first:02x?}, the connection stayed open)"
+        answers.iter().all(|(_, closed)| *closed),
+        "conformance-assert: unsupported-level-closed (answer and raw close within the budget: {answers:02x?})"
     );
 }
 
@@ -345,7 +417,7 @@ fn a_surrogate_in_a_received_string_is_refused() {
     let refused = match &first {
         Read1::Closed => true,
         Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
-        Read1::Packet(..) | Read1::Silent => false,
+        Read1::Packet(..) | Read1::Silent | Read1::Truncated => false,
     };
     assert!(
         refused,
@@ -370,7 +442,7 @@ fn a_nul_in_a_received_string_is_refused() {
     let refused = match &first {
         Read1::Closed => true,
         Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
-        Read1::Packet(..) | Read1::Silent => false,
+        Read1::Packet(..) | Read1::Silent | Read1::Truncated => false,
     };
     assert!(
         refused,
@@ -655,7 +727,7 @@ fn legacy_malformed(broker: &Broker, connect: &[u8]) -> Read1 {
     let mut client = Client::open(broker);
     client.send(connect);
     let deadline = client.deadline();
-    client.read_until(deadline)
+    client.frame_by(deadline)
 }
 
 #[test]
@@ -805,8 +877,11 @@ fn after_refusal(broker: &Broker, refused: &[u8], level: u8) -> Vec<Read1> {
     let deadline = client.deadline();
     let mut reads = Vec::new();
     loop {
-        let read = client.read_until(deadline);
-        let last = matches!(read, Read1::Closed | Read1::Silent | Read1::Packet(0xd0, _));
+        let read = client.frame_by(deadline);
+        let last = matches!(
+            read,
+            Read1::Closed | Read1::Silent | Read1::Truncated | Read1::Packet(0xd0, _)
+        );
         reads.push(read);
         if last || reads.len() > 4 {
             return reads;
@@ -966,7 +1041,8 @@ fn a_legacy_wrong_protocol_name_is_not_accepted() {
                 refused_and_closed(&broker, &connect_named(name, V311, b"wrong-name"));
             (String::from_utf8_lossy(name).into_owned(), first, closed)
         })
-        .filter(|(_, first, closed)| is_success(first) || !closed)
+        // This profile's answer: no MQTT packet at all, a bare close.
+        .filter(|(_, first, closed)| !(*first == Read1::Closed && *closed))
         .collect();
     assert!(
         accepted.is_empty(),
@@ -1225,7 +1301,9 @@ fn silent_client_closed_after(keep_alive: u16) -> Duration {
         match client.read() {
             Read1::Closed => break sent.elapsed(),
             Read1::Packet(first, body) => rest.push((first, body)),
-            Read1::Silent => unreachable!("a read without a limit is never silent"),
+            Read1::Silent | Read1::Truncated => {
+                unreachable!("a read without a deadline is never silent or truncated")
+            }
         }
     };
     assert!(
@@ -1337,40 +1415,77 @@ fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command 
 
 // -- The read helper itself -----------------------------------------------
 
-/// `read_until` reports a close only on end of stream or a reset before
-/// its deadline: silence, and a packet that begins after the deadline, are
-/// `Silent`, never a close.
-#[test]
-fn the_read_helper_reports_a_close_only_before_its_deadline() {
-    use std::net::TcpListener;
-    let serve = |behaviour: fn(TcpStream)| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || behaviour(listener.accept().unwrap().0));
-        (addr, server)
+/// A scripted peer on a local listener: `behaviour` runs on the accepted
+/// stream; the client is opened at once.
+fn scripted(behaviour: fn(TcpStream)) -> (Client, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || behaviour(listener.accept().unwrap().0));
+    (Client::open_at(addr), server)
+}
+
+/// The exchange of `refused_and_closed`, on a scripted peer, with a
+/// deadline of 400 ms from before the connect.
+fn scripted_refusal(behaviour: fn(TcpStream)) -> (Read1, bool) {
+    let (mut client, server) = scripted(behaviour);
+    let deadline = Deadline(client.started + Duration::from_millis(400));
+    let first = client.frame_by(deadline);
+    let closed = match first {
+        Read1::Closed => true,
+        Read1::Silent | Read1::Truncated => false,
+        Read1::Packet(..) => client.raw_close_by(deadline),
     };
-    // Closed at once: a close.
-    let (addr, server) = serve(drop);
-    let mut client = Client::open_at(addr);
-    let deadline = client.started + Duration::from_millis(500);
-    assert_eq!(client.read_until(deadline), Read1::Closed);
     server.join().unwrap();
-    // A packet at once: the packet.
-    let (addr, server) = serve(|mut stream| stream.write_all(&[0x20, 2, 0, 1]).unwrap());
-    let mut client = Client::open_at(addr);
-    let deadline = client.started + Duration::from_millis(500);
-    assert_eq!(client.read_until(deadline), Read1::Packet(0x20, vec![0, 1]));
-    server.join().unwrap();
-    // A packet, then a close, after the deadline: silence, at the deadline.
-    let (addr, server) = serve(|mut stream| {
-        std::thread::sleep(Duration::from_millis(600));
-        stream.write_all(&[0x20, 2, 0, 1]).unwrap();
-    });
-    let mut client = Client::open_at(addr);
-    let deadline = client.started + Duration::from_millis(300);
-    assert_eq!(client.read_until(deadline), Read1::Silent);
-    assert!(Instant::now() < client.started + Duration::from_millis(550));
-    // The deadline is absolute: a second read after it is silent at once.
-    assert_eq!(client.read_until(deadline), Read1::Silent);
-    server.join().unwrap();
+    (first, closed)
+}
+
+/// Each case a refusal witness must tell apart: the deadline is carried
+/// through every read, a partial frame or a further byte is never a close,
+/// and a close after the deadline (as the broker's CONNECT watchdog would
+/// make it) does not count.
+#[test]
+fn the_read_helper_carries_one_deadline_through_every_read() {
+    // A clean EOF at once: a bare close.
+    assert_eq!(scripted_refusal(drop), (Read1::Closed, true));
+    // A complete refusal, then a clean EOF: the refusal and its close.
+    assert_eq!(
+        scripted_refusal(|mut s| s.write_all(&[0x20, 2, 0, 1]).unwrap()),
+        (Read1::Packet(0x20, vec![0, 1]), true)
+    );
+    // A complete refusal, one more byte, then EOF after the deadline.
+    assert_eq!(
+        scripted_refusal(|mut s| {
+            s.write_all(&[0x20, 2, 0, 1, 0xe0]).unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+        }),
+        (Read1::Packet(0x20, vec![0, 1]), false)
+    );
+    // A complete refusal, then EOF only after the deadline.
+    assert_eq!(
+        scripted_refusal(|mut s| {
+            s.write_all(&[0x20, 2, 0, 1]).unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+        }),
+        (Read1::Packet(0x20, vec![0, 1]), false)
+    );
+    // A partial frame (a CONNACK header byte), then EOF at once.
+    assert_eq!(
+        scripted_refusal(|mut s| s.write_all(&[0x20]).unwrap()),
+        (Read1::Truncated, false)
+    );
+    // A partial frame, then EOF after the deadline.
+    assert_eq!(
+        scripted_refusal(|mut s| {
+            s.write_all(&[0x20, 2, 0]).unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+        }),
+        (Read1::Truncated, false)
+    );
+    // Nothing before the deadline: silence, at the deadline.
+    let started = Instant::now();
+    assert_eq!(
+        scripted_refusal(|_s| std::thread::sleep(Duration::from_millis(700))),
+        (Read1::Silent, false)
+    );
+    assert!(started.elapsed() >= Duration::from_millis(390));
 }
