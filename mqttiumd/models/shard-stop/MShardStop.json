@@ -1,14 +1,15 @@
 {
   "module": "MShardStop.tla",
   "status": "refinement",
-  "summary": "Ordered delivery-shard shutdown, its deadline, and panic reporting (--delivery-shards K >= 1, ADR 0066), for two shards: ShardPool::shutdown_reporting sets an atomic stop flag outside each bounded CoordToShard lane so a full lane never drops stop, a shard that exits cleanly drained all prior lane messages and in-flight store commands, catch_unwind publishes ShardToCoord::Fatal on panic, the join phase ends with every shard joined or at the deadline with some left running, the writer's stop then goes through requested (the shard lanes to the writer are closed), accepted, consumed and joined, and the outcome is clean only when every shard was joined. Configurations prove the safety invariants, reach the deadline path, and refute six mutants.",
+  "summary": "Ordered delivery-shard shutdown, its deadline, and panic reporting (--delivery-shards K >= 1, ADR 0066), for two shards: ShardPool::shutdown_reporting sets an atomic stop flag outside each bounded CoordToShard lane so a full lane never drops stop, a shard that exits cleanly drained all prior lane messages and in-flight store commands, catch_unwind publishes ShardToCoord::Fatal on panic, the join phase ends with every shard joined or at the deadline with some left running, the writer's stop then goes through requested (journalled), the close of each shard lane to the writer one at a time, accepted (offered only after the last close), consumed and joined, and the outcome is clean only when every shard was joined. Configurations prove the safety invariants, reach the deadline path and a run between two lane closes, and refute seven mutants.",
   "issues": [
     685
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
     "mqttiumd/crates/mqttiumd/src/delivery_shard/notice_tests.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/writer.rs"
   ],
   "replays": [
     {
@@ -38,9 +39,21 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
       "test": "a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/writer.rs",
+      "test": "shard_lanes_close_one_at_a_time_and_all_refuse_once_stop_is_accepted"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+      "test": "a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+      "test": "a_shard_started_before_a_failed_spawn_is_joined_or_reported_left_running"
     }
   ],
-  "not_replayed": "All safety invariants and mutant counterexamples are replayed by deterministic tests in sharded_faults.rs, notice_tests.rs and runtime_tests.rs. CleanOnWriterSuccess is replayed by a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped (the B11 fail-first commit db3408b6 shows the runtime half); OpenLanes by a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop (fail-first commit of Lot 14). The model does not count time: the deadline may fall at any point of the join phase, which over-approximates the runtime's single deadline. CoordWriterIncomplete (writer_deadline, writer_stop_unconsumed) has no deterministic replay.",
+  "not_replayed": "All safety invariants and mutant counterexamples are replayed by deterministic tests in sharded_faults.rs, notice_tests.rs and runtime_tests.rs. CleanOnWriterSuccess is replayed by a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped (the B11 fail-first commit db3408b6 shows the runtime half); OpenLanes by a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop (fail-first commit of Lot 14). The model does not count time: the deadline may fall at any point of the join phase, which over-approximates the runtime's single deadline. CloseLane and StopBeforeLastClose are replayed by shard_lanes_close_one_at_a_time_and_all_refuse_once_stop_is_accepted (writer.rs; a seam between two closes: the closed lane refuses, the open one takes a request, both refuse once Stop is accepted); the model closes lanes in any order, an over-approximation of the code's fixed order. The model has no startup: a shard started before a failed spawn is a shard of the join phase (a_shard_started_before_a_failed_spawn_is_joined_or_reported_left_running). A writer that answers Stop and ends at the deadline is WriterConsumeStop then WriterJoin, never CoordWriterIncomplete (a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted); CoordWriterIncomplete itself (writer_deadline, writer_stop_unconsumed) has no deterministic replay.",
   "configs": [
     {
       "config": "MShardStop-safety.cfg",
@@ -52,13 +65,19 @@
         "PanicAlwaysReported",
         "WriterStopsAfterJoins",
         "NoSubmitAfterStopAccepted",
-        "CleanOnlyWhenAllJoined"
+        "CleanOnlyWhenAllJoined",
+        "LanesClosedBeforeStopAccepted"
       ]
     },
     {
       "config": "MShardStop-reach-deadline.cfg",
       "expect": "violation",
       "invariant": "NeverWriterStopWithShardRunning"
+    },
+    {
+      "config": "MShardStop-reach-partial-close.cfg",
+      "expect": "violation",
+      "invariant": "NeverPartlyClosedWhileShardRuns"
     },
     {
       "config": "MShardStop-mut-lane-stop.cfg",
@@ -87,6 +106,11 @@
     },
     {
       "config": "MShardStop-mut-open-lanes.cfg",
+      "expect": "violation",
+      "invariant": "NoSubmitAfterStopAccepted"
+    },
+    {
+      "config": "MShardStop-mut-stop-before-last-close.cfg",
       "expect": "violation",
       "invariant": "NoSubmitAfterStopAccepted"
     }

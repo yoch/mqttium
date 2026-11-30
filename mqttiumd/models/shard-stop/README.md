@@ -33,6 +33,10 @@ a run is checked instead (`CleanOnlyWhenAllJoined`).
   (`PanicAlwaysReported`)
 - Is the deadline path, the writer stopped while a shard runs, in the
   model? (`NeverWriterStopWithShardRunning` violated in `reach-deadline`)
+- Is Stop accepted only once every shard lane is closed, the lanes being
+  closed one at a time after the request was journalled?
+  (`LanesClosedBeforeStopAccepted`; a run between two closes is reached,
+  `NeverPartlyClosedWhileShardRuns` violated in `reach-partial-close`)
 
 ## Configurations
 
@@ -42,12 +46,14 @@ Two shards, `LaneCap = 2`, `MaxSent = 2` per shard.
 | - | - | - |
 | `safety` | `None`, `AllowPanic = TRUE` | all safety invariants hold |
 | `reach-deadline` | `None` | `NeverWriterStopWithShardRunning` violated (the writer stops while a shard is left running) |
+| `reach-partial-close` | `None` | `NeverPartlyClosedWhileShardRuns` violated (a shard with work runs between two lane closes) |
 | `mut-lane-stop` | `LaneStop` (sends stop inside bounded lane) | `StopNeverLost` violated |
 | `mut-drop-inflight` | `DropInflight` (exits without draining lane/store) | `CleanExitDrainedAll` violated |
 | `mut-empty-before-stop` | `EmptyBeforeStop` (sets `stopping` on stale `Empty` before `stop` without re-draining lane) | `CleanExitDrainedAll` violated |
 | `mut-silent-panic` | `SilentPanic` (panic does not publish `Fatal`) | `PanicAlwaysReported` violated |
 | `mut-clean-on-writer-success` | `CleanOnWriterSuccess` (a joined writer is reported clean although a shard was left) | `CleanOnlyWhenAllJoined` violated |
 | `mut-open-lanes` | `OpenLanes` (the shard lanes stay open after the stop request, as before Lot 14) | `NoSubmitAfterStopAccepted` violated |
+| `mut-stop-before-last-close` | `StopBeforeLastClose` (Stop offered before the last lane is closed) | `NoSubmitAfterStopAccepted` violated |
 
 The model does not count time: the deadline may end the join phase at any
 point, an over-approximation of the runtime's single deadline.
@@ -77,8 +83,9 @@ python ../tools/formal/run_tlc.py --models-dir models/shard-stop
 | `ShardPanic` | `catch_unwind` -> `Notices::publish(ShardToCoord::Fatal)` | `a_shard_that_panics_is_reported_to_the_coordinator`, `fatal_survives_saturated_close_lane` |
 | `CoordJoin` | `ShardPool::shutdown_reporting` (`handle.is_finished()`, then `join`) | `a_failed_shard_does_not_mask_one_left_past_its_shutdown_deadline` |
 | `CoordJoinsDone` | `ShardPool::shutdown_reporting` (all joined, or the deadline: `shard_shutdown_deadline`) | `a_shard_past_its_shutdown_deadline_leaves_no_clean_stopped` |
-| `WriterRequestStop` | `finish_threaded`: `shutdown_step` `writer_stop_requested`, then `Writer::close_shard_lanes` | `a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined`, `a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop` |
-| `WriterAcceptStop` | `finish_threaded`: `try_send(Request::Stop)` taken, `writer_stop_accepted` | `a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined` |
+| `WriterRequestStop` | `finish_threaded`: `shutdown_step` `writer_stop_requested` (no lane closed yet) | `a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined`, `a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop` |
+| `CloseLane` | `Writer::close_shard_lanes`: one `LaneCloser::close` (a shard's request or control lane) | `shard_lanes_close_one_at_a_time_and_all_refuse_once_stop_is_accepted` |
+| `WriterAcceptStop` | `finish_threaded`: `try_send(Request::Stop)` taken once `close_shard_lanes` returned, `writer_stop_accepted` | `a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined` |
 | `WriterConsumeStop` | the writer reads Stop and answers `Response::Stopped`; `finish_threaded` journals `writer_stop_consumed` when it reads the answer | `a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined` |
 | `WriterJoin` | `Writer::join_finished`, `writer_joined` | `a_stop_journals_each_of_its_steps_and_never_a_held_shard_as_joined` |
 | `CoordWriterIncomplete` | `finish_threaded`: `shutdown_incomplete` `writer_deadline` or `writer_stop_unconsumed` | none: `writer_deadline` and `writer_stop_unconsumed` have no deterministic replay (sidecar, `not_replayed`) |
