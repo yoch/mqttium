@@ -21,14 +21,19 @@
       "log-fresh",
       "mtls",
       "qos0-bursts",
-      "qos2"
+      "qos2",
+      "so-pairs-q1",
+      "so-pairs-q0",
+      "so-fanout",
+      "so-connect"
     ],
     "held_out": [
       "idle-heavy",
       "slow-sub",
       "churn",
       "mixed-payload",
-      "log-restart"
+      "log-restart",
+      "so-sparse-q1"
     ]
   },
   "tier1_shapes": [
@@ -108,6 +113,34 @@
         "x86-atom": [15000],
         "x86-xeon": [35000],
         "arm64-pi": [10000]
+      }
+    },
+    {
+      "id": "so-pairs-4-q1",
+      "family": "so-sparse-q1",
+      "pgo_role": "held_out",
+      "description": "Single-owner runtime (--io-threads 0): 4 pairs, QoS 1, 256-byte payloads at a moderate rate, the cell where cold code dominates. No single-owner training run uses 4 pairs, QoS 1 and 256 B at any rate (checked by validate_pgo_manifest).",
+      "driver": "pairs",
+      "storage_mode": "volatile",
+      "mosquitto_comparable": true,
+      "io_threads": 0,
+      "pairs": 4,
+      "qos": 1,
+      "payload_bytes": 256,
+      "tls": false,
+      "send_window": 8,
+      "warmup_ms": 500,
+      "window_ms": 5000,
+      "fractions": [],
+      "frozen_s": {
+        "x86-atom": 25000,
+        "x86-xeon": 60000,
+        "arm64-pi": 18000
+      },
+      "absolute_rates": {
+        "x86-atom": [5000],
+        "x86-xeon": [10000],
+        "arm64-pi": [4000]
       }
     },
     {

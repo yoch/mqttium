@@ -11,7 +11,11 @@
 # the existing load drivers, one LLVM_PROFILE_FILE directory per shape; a
 # shape fails the build when a run exits non-zero, when its driver reports
 # a disconnect, a refusal, an invalid packet or a lost QoS 1 delivery, or
-# when it left no profile data. Each shape is merged with the pinned
+# when it left no profile data. Shapes declare an io_mode: the threaded
+# runtime or the single-owner loop (--io-threads 0); one build is trained on
+# both. For every io_mode in the manifest's profile_coverage, each shape of
+# that mode and the merged profile must contain the named functions with a
+# non-zero count, or the build fails. Each shape is merged with the pinned
 # toolchain's llvm-profdata, scaled so that its maximum function count
 # equals the largest of all shapes, and merged again with the manifest's
 # weight. Stage 2 builds the one PGO `dist` executable (-Cprofile-use) in
@@ -130,7 +134,8 @@ print(
     f"manifest: {summary['training_shapes']} training shapes "
     f"({summary['saturation_shapes']} saturation, {summary['sub_saturation_shapes']} sub-saturation), "
     f"{len(summary['trained_families'])} trained families, "
-    f"{len(summary['held_out_families'])} held-out families (0 overlap), weights sum 100"
+    f"{len(summary['held_out_families'])} held-out families (0 overlap), weights sum 100, "
+    f"io modes {summary['io_modes']}, held-out cells {summary['held_out_cells']}"
 )
 PY
 
@@ -253,6 +258,23 @@ def show(path):
     return {k: int(v) for k, v in fields.items()}
 
 
+def coverage_problems(path, names):
+    """Names of profile_coverage functions absent from a profile, or present with a zero count."""
+    problems = []
+    for name in names:
+        text = subprocess.run([profdata, "show", "--counts", f"--function={name}", str(path)],
+                              capture_output=True, text=True, check=True).stdout
+        blocks = re.findall(r"^\s*Block counts: \[([0-9, ]*)\]$", text, re.M)
+        if not blocks:
+            problems.append(f"{name} absent")
+        elif not any(int(c) for b in blocks for c in b.replace(",", " ").split()):
+            problems.append(f"{name} never ran")
+    return problems
+
+
+coverage = manifest.get("profile_coverage", {})
+
+
 def sha256(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -270,7 +292,8 @@ for shape in manifest["training"]:
     for index, run in enumerate(shape["runs"]):
         with tempfile.TemporaryDirectory(dir=work, prefix=f"{sid}-") as scratch:
             values = {"python": python, "bin": binary, "bin_pinned": str(work / "mqttiumd-pinned"),
-                      "work": scratch, "out": str(shape_out), "broker_cpus": broker_cpus, "gen_cpus": gen_cpus}
+                      "work": scratch, "out": str(shape_out), "broker_cpus": broker_cpus,
+                      "owner_cpu": re.split(r"[,-]", broker_cpus)[0], "gen_cpus": gen_cpus}
             argv = [re.sub(r"\{([a-z_]+)\}", lambda m: values[m.group(1)], a) for a in run["argv"]]
             if run.get("taskset"):
                 argv = ["taskset", "-c", gen_cpus, *argv]
@@ -293,7 +316,10 @@ for shape in manifest["training"]:
     counts = show(shape_profile)
     if not counts.get("Total functions") or not counts.get("Maximum function count"):
         fail(f"{sid} produced an empty profile: {counts}")
-    shapes.append({"id": sid, "family": shape["family"], "regime": shape["regime"],
+    missing = coverage_problems(shape_profile, coverage.get(shape["io_mode"], []))
+    if missing:
+        fail(f"{sid} ({shape['io_mode']}) did not cover its runtime loop: {', '.join(missing)}")
+    shapes.append({"id": sid, "io_mode": shape["io_mode"], "family": shape["family"], "regime": shape["regime"],
                    "weight": shape["weight"], "profraw_files": len(raws),
                    "profdata_sha256": sha256(shape_profile), **{k.lower().replace(" ", "_"): v
                    for k, v in counts.items()}, "runs": runs})
@@ -311,6 +337,11 @@ subprocess.run([profdata, "merge", "-o", str(merged),
                 *(f"--weighted-input={s['scaled_weight']},{out / 'profiles' / (s['id'] + '.profdata')}"
                   for s in shapes)], check=True)
 total = show(merged)
+missing = [f"{mode}: {problem}" for mode, names in coverage.items()
+           for problem in coverage_problems(merged, names)]
+if missing:
+    fail(f"the merged profile does not cover {'; '.join(missing)}")
+total["coverage"] = {mode: names for mode, names in coverage.items()}
 (work / "training.json").write_text(json.dumps({"shapes": shapes, "merged": total}, indent=2) + "\n")
 print(f"  merged: {total}", flush=True)
 PY

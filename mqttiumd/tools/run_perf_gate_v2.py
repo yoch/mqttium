@@ -50,10 +50,14 @@ PGO_TRAINING_PLACEHOLDERS = {
     "work",
     "out",
     "broker_cpus",
+    "owner_cpu",
     "gen_cpus",
 }
 PGO_ALLOWED_CHECKS = {"campaign", "qos0", "qos1", "profile"}
 PGO_ALLOWED_REGIMES = {"saturation", "sub-saturation"}
+# The runtime a training shape exercises: the default threaded runtime, or the
+# single-owner loop of `--io-threads 0`.
+PGO_IO_MODES = {"threaded": None, "single-owner": 0}
 
 STORAGE_ARGS: dict[str, list[str]] = {
     "volatile": ["--storage-mode", "volatile", "--no-db"],
@@ -130,6 +134,11 @@ class ParsedRun:
     valid: bool
     invalid_flags: dict[str, bool]
     invalid_reasons: list[str]
+    # Cost that a broker can move to its peers: the generator's CPU per
+    # delivery over the same window, and the PUBACK latency the publishers saw.
+    generator_cpu_us_per_delivery: float | None = None
+    puback_p50_ms: float | None = None
+    puback_p99_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +176,12 @@ class CellVerdict:
     capacity_ratio: float | None = None
     reasons: list[str] = field(default_factory=list)
     confirmed: bool = False
+    gen_cpu_base_us: float | None = None
+    gen_cpu_cand_us: float | None = None
+    puback_p50_base_ms: float | None = None
+    puback_p50_cand_ms: float | None = None
+    puback_p99_base_ms: float | None = None
+    puback_p99_cand_ms: float | None = None
 
 
 def load_config(path: Path | str = DEFAULT_CONFIG) -> dict[str, Any]:
@@ -205,6 +220,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError(f"shape {sid} family {fam!r} not listed in pgo_families.held_out")
         if role not in ("training", "held_out"):
             raise ValueError(f"shape {sid} invalid pgo_role: {role!r}")
+        if "io_threads" in shape:
+            io = shape["io_threads"]
+            if not isinstance(io, int) or isinstance(io, bool) or not 0 <= io <= 32:
+                raise ValueError(f"shape {sid} io_threads must be an integer in 0..32: {io!r}")
+            if io == 0 and (shape.get("tls") or shape.get("driver") not in ("pairs", "matrix")):
+                raise ValueError(f"shape {sid}: io_threads 0 (single-owner) runs plain TCP pairs or matrix only")
         if fam == "idle-heavy":
             ka_ms = int(shape.get("keepalive_s", 30)) * 1000
             if int(shape["window_ms"]) < ka_ms:
@@ -268,6 +289,39 @@ def _cases_in_argv(argv: list[str]) -> list[str]:
     return cases
 
 
+def _argv_value(argv: list[str], flag: str) -> str | None:
+    for idx, token in enumerate(argv):
+        if token == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if token.startswith(flag + "="):
+            return token.split("=", 1)[1]
+    return None
+
+
+def held_out_cells(gate_cfg: dict[str, Any]) -> dict[tuple[int, int, int, int], str]:
+    """(io_threads, pairs, qos, payload_bytes) of every held-out pairs shape that pins its runtime."""
+    cells: dict[tuple[int, int, int, int], str] = {}
+    for s in gate_cfg["tier1_shapes"]:
+        if s["pgo_role"] == "held_out" and s.get("driver") == "pairs" and "io_threads" in s:
+            key = (int(s["io_threads"]), int(s["pairs"]), int(s["qos"]), int(s["payload_bytes"]))
+            cells[key] = s["id"]
+    return cells
+
+
+def training_argv_cells(argv: list[str]) -> list[tuple[int, int, int, int]]:
+    """The (io_threads, pairs, qos, payload_bytes) cells a pairs-campaign training argv runs, any rate."""
+    if _argv_value(argv, "--driver") != "pairs":
+        return []
+    io = int(_argv_value(argv, "--io-threads") or 2)
+    payload = int(_argv_value(argv, "--payload") or 256)
+    cells = []
+    for case in _cases_in_argv(argv):
+        fields = case.split(":")
+        if len(fields) >= 2 and all(f.isdigit() for f in fields[:2]):
+            cells.append((io, int(fields[0]), int(fields[1]), payload))
+    return cells
+
+
 def validate_pgo_manifest(
     manifest: dict[str, Any],
     gate_cfg: dict[str, Any],
@@ -311,6 +365,15 @@ def validate_pgo_manifest(
     training = manifest.get("training")
     if not isinstance(training, list) or not training:
         raise ValueError("PGO manifest training list must be non-empty")
+    forbidden_cells = held_out_cells(gate_cfg)
+    coverage = manifest.get("profile_coverage", {})
+    if not isinstance(coverage, dict) or any(
+        mode not in PGO_IO_MODES or not isinstance(names, list) or not names
+        or not all(isinstance(n, str) and n for n in names)
+        for mode, names in coverage.items()
+    ):
+        raise ValueError(f"PGO manifest profile_coverage must map io modes to function names: {coverage!r}")
+    modes_trained: set[str] = set()
 
     seen_ids: set[str] = set()
     weights: list[int] = []
@@ -341,6 +404,13 @@ def validate_pgo_manifest(
             sat_count += 1
         else:
             sub_sat_count += 1
+
+        io_mode = entry.get("io_mode")
+        if io_mode not in PGO_IO_MODES:
+            raise ValueError(
+                f"PGO training shape {sid!r} invalid io_mode {io_mode!r}; expected one of {sorted(PGO_IO_MODES)}"
+            )
+        modes_trained.add(io_mode)
 
         fam = entry.get("family")
         if not isinstance(fam, str) or not fam:
@@ -375,6 +445,18 @@ def validate_pgo_manifest(
                 raise ValueError(
                     f"PGO family overlap: training shape {sid!r} argv uses --idle-conns (held-out family 'idle-heavy')"
                 )
+            io_arg = _argv_value(argv, "--io-threads")
+            if io_mode == "single-owner" and io_arg != "0":
+                raise ValueError(f"PGO training shape {sid!r} is single-owner but its argv lacks --io-threads 0")
+            if io_mode == "threaded" and io_arg == "0":
+                raise ValueError(f"PGO training shape {sid!r} is threaded but its argv runs --io-threads 0")
+            leaked_cells = sorted(
+                forbidden_cells[c] for c in training_argv_cells(argv) if c in forbidden_cells
+            )
+            if leaked_cells:
+                raise ValueError(
+                    f"PGO held-out cell: training shape {sid!r} argv runs the cell of held-out shapes {leaked_cells}"
+                )
             leaked_cases = sorted(set(_cases_in_argv(argv)) & forbidden_cases)
             if leaked_cases:
                 raise ValueError(
@@ -386,6 +468,16 @@ def validate_pgo_manifest(
         raise ValueError(f"PGO training weights sum to {sum(weights)}, expected 100")
     if sub_sat_count == 0:
         raise ValueError("PGO manifest must include at least one sub-saturation training shape")
+    for mode in coverage:
+        if mode not in modes_trained:
+            raise ValueError(f"PGO manifest profile_coverage names io mode {mode!r} that no shape trains")
+    held_modes = {
+        "single-owner" if s.get("io_threads") == 0 else "threaded" for s in held_shapes
+    }
+    for mode in sorted(held_modes - modes_trained):
+        raise ValueError(f"PGO manifest gates io mode {mode!r} with held-out shapes but trains none")
+    if "single-owner" in modes_trained and "single-owner" not in coverage:
+        raise ValueError("PGO manifest trains single-owner shapes without a single-owner profile_coverage")
 
     # Defensive check if an explicit held_out list is also supplied in the manifest.
     for entry in manifest.get("held_out", []):
@@ -410,6 +502,9 @@ def validate_pgo_manifest(
         "sub_saturation_shapes": sub_sat_count,
         "trained_families": sorted(trained_fams),
         "held_out_families": sorted(held_fams),
+        "io_modes": sorted(modes_trained),
+        "held_out_cells": sorted(forbidden_cells.values()),
+        "profile_coverage": coverage,
         "overlap": overlap,
     }
 
@@ -627,7 +722,7 @@ def expand_profile_points(
             not in {
                 "id", "family", "pgo_role", "driver", "storage_mode",
                 "mosquitto_comparable", "window_ms", "warmup_ms", "send_window",
-                "fractions", "frozen_s", "absolute_rates", "idle_conns",
+                "fractions", "frozen_s", "absolute_rates", "idle_conns", "description",
             }
         }
         if idle_val > 0:
@@ -771,6 +866,7 @@ def parse_driver_row(
         win_deliv = int(row.get("window_deliveries", 0))
         delivered_mps = float(row.get("deliv_fast_mps", 0.0))
         gen_util = float(row["generator_cpu_util"]) if "generator_cpu_util" in row else None
+        ack = row.get("ack_fast_ms")
 
         win_cpu = row.get("broker_cpu_window_s", row.get("broker_cpu_s"))
         if is_v2 and row.get("broker_cpu_synced") and win_deliv > 0 and win_cpu is not None:
@@ -817,6 +913,7 @@ def parse_driver_row(
         win_deliv = int(row.get("window_deliveries", 0))
         delivered_mps = float(row.get("delivered_mps", 0.0))
         gen_util = float(row["generator_cpu_util"]) if "generator_cpu_util" in row else None
+        ack = row.get("ack_ms")
 
         win_cpu = row.get("broker_cpu_window_s", row.get("broker_cpu_s"))
         if is_v2 and row.get("broker_cpu_synced") and win_deliv > 0 and win_cpu is not None:
@@ -862,6 +959,7 @@ def parse_driver_row(
         win_deliv = delivered
         delivered_mps = float(row.get("completed_per_second", 0.0))
         gen_util = None
+        ack = None
         proc_cpu = row.get("process", {}).get("cpu_seconds")
         cpu_us = (1e6 * float(proc_cpu) / delivered) if (proc_cpu is not None and delivered > 0) else None
         if delivered < expected or int(wt.get("observed_pubcomp", delivered)) < expected:
@@ -881,6 +979,7 @@ def parse_driver_row(
         win_deliv = delivered
         delivered_mps = float(row.get("delivered_mps", row.get("rate", 0.0)))
         gen_util = None
+        ack = None
         cpu_us = float(row["broker_cpu_us_per_delivery"]) if row["broker_cpu_us_per_delivery"] is not None else None
         if int(row.get("missing", 0)) > 0:
             flags["delivery_incomplete"] = True
@@ -908,6 +1007,8 @@ def parse_driver_row(
     p99_is_inf = bool(lat and len(lat) >= 3 and lat[2] is None)
     submit_p99 = _opt_float(sub_lat, 2)
     lag_p99 = _opt_float(lag, 2)
+    gen_window_s = row.get("generator_cpu_window_s")
+    gen_us = (1e6 * float(gen_window_s) / win_deliv) if (gen_window_s is not None and win_deliv > 0) else None
 
     if gen_util is not None and gen_util > th["max_gen_util"]:
         flags["generator_saturated"] = True
@@ -957,7 +1058,22 @@ def parse_driver_row(
         valid=valid,
         invalid_flags=flags,
         invalid_reasons=sorted(reasons),
+        generator_cpu_us_per_delivery=gen_us,
+        puback_p50_ms=_opt_float(ack, 0),
+        puback_p99_ms=_opt_float(ack, 2),
     )
+
+
+def peer_cost_fields(base_runs: list[ParsedRun], cand_runs: list[ParsedRun]) -> dict[str, float | None]:
+    """Generator CPU and PUBACK latency medians beside broker CPU: cost moved to the peer stays visible."""
+    return {
+        "gen_cpu_base_us": _median_opt([r.generator_cpu_us_per_delivery for r in base_runs]),
+        "gen_cpu_cand_us": _median_opt([r.generator_cpu_us_per_delivery for r in cand_runs]),
+        "puback_p50_base_ms": _median_opt([r.puback_p50_ms for r in base_runs]),
+        "puback_p50_cand_ms": _median_opt([r.puback_p50_ms for r in cand_runs]),
+        "puback_p99_base_ms": _median_opt([r.puback_p99_ms for r in base_runs]),
+        "puback_p99_cand_ms": _median_opt([r.puback_p99_ms for r in cand_runs]),
+    }
 
 
 def _median_opt(vals: list[float | None]) -> float | None:
@@ -1048,6 +1164,7 @@ def evaluate_matched_cell(
             aa_eps=aa_eps,
             reasons=reasons,
             confirmed=confirmed,
+            **peer_cost_fields(base_runs, cand_runs),
         )
 
     inv_reasons: set[str] = set()
@@ -1078,6 +1195,12 @@ def evaluate_matched_cell(
     fail_reasons: list[str] = []
     if not _p99_ok(p99_base, p99_cand, max_p99, p99_floor):
         fail_reasons.append(f"p99_regressed:{p99_cand:.3f}ms_vs_{p99_base:.3f}ms")
+    # The acknowledgement path is judged like delivery: a PUBACK held back is a latency
+    # regression even when deliveries are on time.
+    peer = peer_cost_fields(base_runs, cand_runs)
+    ack_base, ack_cand = peer["puback_p99_base_ms"], peer["puback_p99_cand_ms"]
+    if not _p99_ok(ack_base, ack_cand, max_p99, p99_floor):
+        fail_reasons.append(f"puback_p99_regressed:{ack_cand:.3f}ms_vs_{ack_base:.3f}ms")
 
     if cpu_ratio > confirm_cpu:
         fail_reasons.append(f"cpu_regressed:{cpu_ratio:.4f}>{confirm_cpu:.2f}")
@@ -1139,6 +1262,7 @@ def evaluate_stop_rule_cell(
             gen_util_cand=gen_util_cand,
             aa_eps=aa_eps,
             reasons=reasons,
+            **peer_cost_fields(mosq_runs, cand_runs),
         )
 
     inv_reasons: set[str] = set()
@@ -1290,8 +1414,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             [
                 "## Tier 1 — Matched-Rate Verdicts (per shape / rate / host)",
                 "",
-                "| Cell | Family | Rate | Base µs/del | Cand µs/del | CPU B/A | CO p99 (B→C ms) | CO p99.9 | Sub p99 | Lag p99 | Gen U | ε_AA | Verdict | Reasons |",
-                "| - | - | -: | -: | -: | -: | -: | -: | -: | -: | -: | -: | - | - |",
+                "| Cell | Family | Rate | Base µs/del | Cand µs/del | CPU B/A | Gen µs/del (B→C) | PUBACK p50 (B→C ms) | PUBACK p99 (B→C ms) | CO p99 (B→C ms) | CO p99.9 | Sub p99 | Lag p99 | Gen U | ε_AA | Verdict | Reasons |",
+                "| - | - | -: | -: | -: | -: | -: | -: | -: | -: | -: | -: | -: | -: | -: | - | - |",
             ]
         )
         for v in t1:
@@ -1299,10 +1423,14 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                 return "-" if x is None else format(x, fmt)
 
             p99_pair = f"{_f(v['p99_base_ms'])}→{_f(v['p99_cand_ms'])}"
+            gen_pair = f"{_f(v.get('gen_cpu_base_us'))}→{_f(v.get('gen_cpu_cand_us'))}"
+            ack50 = f"{_f(v.get('puback_p50_base_ms'))}→{_f(v.get('puback_p50_cand_ms'))}"
+            ack99 = f"{_f(v.get('puback_p99_base_ms'))}→{_f(v.get('puback_p99_cand_ms'))}"
             reasons = ", ".join(v["reasons"]) if v["reasons"] else "-"
             lines.append(
                 f"| `{v['cell_id']}` | {v['family']} | {v['offered_rate']} | "
                 f"{_f(v['base_cpu_us'])} | {_f(v['cand_cpu_us'])} | {_f(v['cpu_ratio'], '.3f')} | "
+                f"{gen_pair} | {ack50} | {ack99} | "
                 f"{p99_pair} | {_f(v['p999_cand_ms'])} | {_f(v['submit_p99_cand_ms'])} | "
                 f"{_f(v['lag_p99_cand_ms'])} | {_f(v['gen_util_cand'], '.3f')} | "
                 f"{_f(v['aa_eps'], '.3f')} | **{v['status']}** | {reasons} |"
@@ -1493,6 +1621,22 @@ def _pinned_wrapper(binary: str, broker_cpus: str, td: Path) -> str:
     return str(wrapper)
 
 
+def with_io_threads(extra: list[str], io_threads: int) -> list[str]:
+    out: list[str] = []
+    skip = False
+    for idx, token in enumerate(extra):
+        if skip:
+            skip = False
+            continue
+        if token == "--io-threads":
+            skip = idx + 1 < len(extra)
+            continue
+        if token.startswith("--io-threads="):
+            continue
+        out.append(token)
+    return ["--io-threads", str(io_threads), *out]
+
+
 def _execute_point(
     point: ShapePoint,
     kind: str,
@@ -1510,6 +1654,9 @@ def _execute_point(
     import run_matrix_bench as rm
 
     load = _load_average()
+    if "io_threads" in point.params:
+        # A shape that pins its runtime overrides the run's --io-threads.
+        broker_extra = with_io_threads(broker_extra, int(point.params["io_threads"]))
     mode_args = [] if kind == "mosquitto" else [*STORAGE_ARGS[point.storage_mode], *broker_extra]
 
     if point.driver == "pairs":

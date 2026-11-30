@@ -566,6 +566,10 @@ def run_one(
             conf = d / "mosquitto.conf"
             lines = [
                 f"listener {port} 127.0.0.1",
+                # mqttiumd sets TCP_NODELAY on every connection. Without it here
+                # Mosquitto's small PUBACK waits for Nagle and the kernel sends it
+                # later from the publisher's softirq, charging the client's CPU.
+                "set_tcp_nodelay true",
                 "max_connections -1",
                 f"max_inflight_messages {eff_mosq}",
                 "max_queued_messages 0",
