@@ -2270,6 +2270,23 @@ fn encode_publication_segments(
     })
 }
 
+/// Whether a live (not replayed) MQTT 3.1.1 delivery keeps its RETAIN
+/// flag: never in the product (MQTT 3.1.1 MQTT-3.3.1-9); its run-time
+/// mutant keeps it. A level-4 connection can resume a session whose route
+/// was made at level 5 with Retain As Published 1: the core's retain mask
+/// then keeps RETAIN, and only the writer clears it.
+#[inline]
+pub(crate) fn legacy_live_retain_kept() -> bool {
+    #[cfg(feature = "mutants")]
+    {
+        crate::mutant::active(crate::mutant::Mutant::LegacyLiveRetainKept)
+    }
+    #[cfg(not(feature = "mutants"))]
+    {
+        false
+    }
+}
+
 /// The RETAIN bit an outgoing PUBLISH writes.
 fn retain_bit(version: Version, retain: bool) -> bool {
     #[cfg(feature = "mutants")]

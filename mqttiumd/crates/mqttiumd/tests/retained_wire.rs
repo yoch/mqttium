@@ -634,6 +634,52 @@ fn a_legacy_incoming_dup_is_not_propagated() {
     );
 }
 
+/// A session made at level 5 with a Retain As Published subscription,
+/// resumed at level 4: a live retained publication reaches it with
+/// RETAIN 0. The core's retain mask keeps RETAIN for this route; the 3.1.1
+/// writer clears it.
+#[test]
+fn a_level_5_rap_route_resumed_at_level_4_gets_retain_0() {
+    let broker = Broker::start();
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    // Level 5, Clean Start 0, Session Expiry 300 s.
+    body.extend_from_slice(&[V5, 0x00, 0, 60, 5, 0x11, 0, 0, 0x01, 0x2c]);
+    bytes_field(b"cross-level", &mut body);
+    let mut first = Client::open(&broker);
+    first.send(&packet(0x10, &body));
+    assert!(is_success(&first.read()), "conformance-guard: connected");
+    // QoS 1, Retain As Published 1.
+    subscribe(&mut first, V5, 1, b"r/x", 0x09, 1);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let mut resumed = Client::open(&broker);
+    resumed.send(&packet(
+        0x10,
+        &connect_body(V311, 0x00, b"cross-level", &[]),
+    ));
+    assert_eq!(
+        resumed.read(),
+        Read1::Packet(0x20, vec![1, 0]),
+        "conformance-guard: resumed-at-level-4"
+    );
+    let mut publisher = connected(&broker, V5, b"cross-publisher");
+    publish(&mut publisher, V5, 1, b"r/x", 1, true, b"retained-live");
+    let read = forwarded(&mut resumed, V311);
+    assert_eq!(
+        read.payload, b"retained-live",
+        "conformance-guard: delivered"
+    );
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: legacy-resumed-rap-retain-0 ({read:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

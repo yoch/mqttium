@@ -314,6 +314,8 @@ mutants! {
         "Every outgoing MQTT 5 QoS 1 PUBLISH, a first emission included, has DUP 1 (MQTT-3.3.1-3).";
     LegacyQos1DupSet => "legacy-qos1-dup-set",
         "Every outgoing MQTT 3.1.1 QoS 1 PUBLISH, a first emission included, has DUP 1 (MQTT 3.1.1 MQTT-3.3.1-3).";
+    LegacyLiveRetainKept => "legacy-live-retain-kept",
+        "A live MQTT 3.1.1 delivery keeps the RETAIN flag the core's retain mask left (MQTT 3.1.1 MQTT-3.3.1-9).";
     LegacyWillWithoutFlag => "legacy-will-without-flag",
         "An MQTT 3.1.1 CONNECT without the Will Flag gets a Will on w/t (MQTT 3.1.1 MQTT-3.1.2-12).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",

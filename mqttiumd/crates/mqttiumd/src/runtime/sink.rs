@@ -226,7 +226,9 @@ impl EffectSink for Sink<'_, '_> {
                         topic,
                         payload,
                         *retain
-                            && (version == Version::V5 || *cause == DeliveryCause::RetainedReplay),
+                            && (version == Version::V5
+                                || *cause == DeliveryCause::RetainedReplay
+                                || codec::legacy_live_retain_kept()),
                         expiry_val.map(|value| value.interval),
                         properties.as_deref(),
                     ) {
@@ -885,8 +887,10 @@ impl EffectSink for Sink<'_, '_> {
                     return SubmitResult::Accepted;
                 };
                 let version = peer.version.unwrap_or_default();
-                let retain =
-                    retain && (version == Version::V5 || *cause == DeliveryCause::RetainedReplay);
+                let retain = retain
+                    && (version == Version::V5
+                        || *cause == DeliveryCause::RetainedReplay
+                        || codec::legacy_live_retain_kept());
                 let expiry_val = expiry.as_deref().copied();
                 let encoded = match codec::encode_delivery_segments(
                     version,
