@@ -5176,30 +5176,8 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant), or at the granted QoS above the publication's (claim delivered-qos-minimum-publication)",
+        "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only a publication QoS above the grant: always delivering at the granted QoS passes"
-      }
-    },
-    {
-      "version": "5.0",
-      "statement": "MQTT-3.8.4-8",
-      "witness": {
-        "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
-        "test": "a_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
-        "package": "mqttiumd",
-        "target": "pending_wire",
-        "path": "a_delivery_has_the_minimum_of_the_publication_and_subscription_qos"
-      },
-      "assertion": "delivered-qos-minimum-publication",
-      "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-8-granted.mutant"
-      },
-      "mutant_does": "The publication QoS is ignored: every delivery takes the granted QoS",
-      "review": {
-        "verdict": "sound",
-        "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A QoS 0 publication delivered at QoS 2 (the granted QoS) instead of the minimum"
       }
     },
     {
@@ -5221,30 +5199,8 @@
       "review": {
         "verdict": "sound",
         "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant), or at the granted QoS above the publication's (claim legacy-delivered-qos-minimum-publication)",
+        "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation",
         "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only a publication QoS above the grant: always delivering at the granted QoS passes"
-      }
-    },
-    {
-      "version": "3.1.1",
-      "statement": "MQTT-3.8.4-6",
-      "witness": {
-        "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
-        "test": "a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
-        "package": "mqttiumd",
-        "target": "pending_wire",
-        "path": "a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos"
-      },
-      "assertion": "legacy-delivered-qos-minimum-publication",
-      "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-8-granted.mutant"
-      },
-      "mutant_does": "The publication QoS is ignored: every delivery takes the granted QoS",
-      "review": {
-        "verdict": "sound",
-        "source": "fixed in the regrade wave of lot 13",
-        "excludes": "A QoS 0 publication delivered at QoS 2 (the granted QoS) instead of the minimum"
       }
     },
     {

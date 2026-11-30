@@ -71,9 +71,18 @@ python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
 also be played against the pinned Mosquitto (`--reference`); agreement with
 it certifies nothing.
 
-At the end of the lot: 302 claims (MQTT 5.0: 192, MQTT 3.1.1: 110); 17 on
-wire witnesses, 285 on native ones; 229 runtime mutants and 73 claims on 51
-diff mutants. The last full run on the Pi 5 is in section 9.
+At the end of the lot: 303 claims (MQTT 5.0: 193, MQTT 3.1.1: 110); 17 on
+wire witnesses, 286 on native ones; 230 runtime mutants and 73 claims on 51
+diff mutants.
+
+A killed mutant shows that the witness fails without one behaviour, not
+that the witness tests what the clause requires. Since the regrade wave
+(section 3a), a claim may carry a `review` (verdict, source, and the
+violating behaviour the witness excludes), and a covered direct row has one
+of two grades: **certified** when every claim it cites was compared with
+the clause text and found sound, **killed-unreviewed** when its mutants are
+killed but at least one of its claims has no sound review. `check.py`
+enforces both directions and counts them apart. The last full run on the Pi 5 is in section 9.
 
 ## 3. The register before and after
 
@@ -91,12 +100,15 @@ No row was certified: nothing showed that a cited test would fail.
 
 After, at the head of section 9:
 
-| Version | covered: certified direct | partial | not reviewed | implemented-untested | profile-refused | not-applicable | open |
-| - | -: | -: | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 178 | 10 | 2 | 0 | 28 | 33 | 0 |
-| MQTT 3.1.1 | 101 | 11 | 1 | 1 | 8 | 17 | 0 |
+| Version | direct: certified | direct: killed-unreviewed | partial | not reviewed | implemented-untested | profile-refused | not-applicable | open |
+| - | -: | -: | -: | -: | -: | -: | -: | -: |
+| MQTT 5.0 | 50 | 128 | 10 | 2 | 0 | 28 | 33 | 0 |
+| MQTT 3.1.1 | 30 | 71 | 11 | 1 | 1 | 8 | 17 | 0 |
 
-Every direct row is certified; no direct row is pending. The 14 wrong
+Every direct row's mutants are killed; no direct row is pending. Before the
+regrade wave all 279 were counted "certified direct"; 199 of them are now
+killed-unreviewed, because a claim they cite was never compared with the
+clause text (section 3a). The 14 wrong
 citations were replaced by witnesses (12 certified in slices 1 and 2;
 `3.10.4-3` in both versions certified in slice 3). The 71
 implemented-untested rows of the mission were each witnessed, graded
@@ -144,6 +156,77 @@ ends as completed, mutant keeping it owed), and `3.1.2-10` in both versions
 on its "once published" half (a store mutant that keeps the published Will
 gets it published again). No defect was found.
 
+## 3a. Two audits of the certified claims, and the regrade
+
+Two independent, read-only audits compared certified claims with the clause
+texts at `4a935bef` (298 claims then). Neither ran anything; both accepted
+every recorded kill.
+
+- A **risk-biased sample of 43 claims** (chosen where a weaker witness was
+  likely): 15 to regrade, 35 %. Two mutants fail before the clause's
+  decision is made (5.0 `4.3.3-9`, `4.3.3-13`); thirteen witnesses test a
+  weaker or another requirement than the clause.
+- A **random sample of 40** of the 238 claims the first audit had not
+  touched (seed recorded in the audit): 9 to regrade, 22.5 % (90 % Wilson
+  interval 13.6 % to 34.9 %); 3 serious, 7.5 % (5.0 `3.8.4-7`, 3.1.1
+  `3.10.4-5` filed under the wrong statement, 5.0 `3.14.0-1`), six of low
+  severity (one value of an "any other value" clause, or only the success
+  path of a size limit).
+
+What fails is never the kill: a witness sets up an easier case than the
+clause (a grant equal to the request, a valid CONNECT, no existing
+subscriber, a fixed Keep Alive), tests one direction of a minimum, one value
+of a parametric clause, or only a success acknowledgement under a size
+limit.
+
+**The regrade.** Each audit verdict is recorded on its claim (`review`).
+The 31 sound claims of the random sample and the sound list of the
+risk-biased one keep certification; every other claim is unreviewed, and a
+row citing one is killed-unreviewed.
+
+**The 24 flagged claims.** 17 are fixed: the witness was tightened so that
+the violating broker the audit described fails, and the claim states what
+it now excludes. One claim was moved to the statement it witnesses (3.1.1
+UNSUBACK identifier, from `3.10.4-5` to `3.10.4-4`); a runtime mutant was
+added for the half the witness did not cover (`refused-connect-disconnect`
+for 5.0 `3.14.0-1`). For the other direction of the minimum (5.0 `3.8.4-8`,
+3.1.1 `3.8.4-6`) the witness now asserts it, but the mutant written for it
+(every delivery at the granted QoS) survived: a QoS 0 publication does not
+take the route index's minimum computation, so that half has no claim. No tightened witness
+failed on the unmodified broker: **no product defect was found**. Seven
+remain flagged, with their reason:
+
+| Claim | Why it is not fixed |
+| - | - |
+| 5.0 `3.8.4-7` (SUBACK code is the grant) | The precondition is unreachable here: the broker accepts only `max_qos 2` and grants every QoS requested, so a grant below the request cannot be set up |
+| 5.0 `4.3.3-13` (QoS 2 sequence continues after expiry) | Off-target mutant; a witness must observe an applied expiry on an inbound exchange, which needs the core's logical clock |
+| 5.0 `4.3.2-4`, `4.3.3-8` (acknowledge after accepting ownership) | Needs the admission stalled by a test barrier (`test-hooks`) and the acknowledgement order observed |
+| 5.0 `3.8.4-4`, 3.1.1 `3.8.4-3` (replacement of an identical subscription) | Needs live traffic during the replacement, a race a socket witness cannot order without a barrier |
+| 5.0 `3.2.2-20` (CONNACK User Property within the limit) | Needs a refusing CONNACK to a client whose limit equals that CONNACK's size; the wire format has no refused-connect step yet |
+
+**The recurring patterns, applied to all claims.**
+- (a) *"Any other value" with one wrong value*: every fixed-header flag
+  claim now plays a table (0000, 0011, 0110, 1010, 1110 where 0010 is
+  required; each reserved bit for AUTH and DISCONNECT): 5.0 `3.6.1-1`,
+  `3.8.1-1`, `3.10.1-1`, `3.14.1-1`, `3.15.1-1`; 3.1.1 `2.2.2-2`,
+  `3.6.1-1`, `3.8.1-1`, `3.10.1-1`, `3.14.1-1`. The Topic Name wildcard
+  claims (5.0 `3.3.2-2`, `4.7.0-1`) play several names and positions.
+- (b) *Size limits seen on the success path only*: the wire witness adds a
+  failing SUBACK (0x97) for 5.0 `3.9.2-1` and `3.9.2-2`; the native one a
+  PUBCOMP 0x92 for `3.7.2-2` and `3.7.2-3`. Not yet: CONNACK
+  (`3.2.2-19/-20`), PUBACK and PUBREC (`3.4.2-2/-3`, `3.5.2-2/-3`), UNSUBACK
+  (`3.11.2-1/-2`), whose failing forms the witnesses do not produce; the
+  DISCONNECT claims are refusals already.
+- (c) *Minimum and maximum*: 5.0 `3.8.4-8` and 3.1.1 `3.8.4-6` assert both
+  directions (the second without a killed mutant, above); 5.0 `4.9.0-1` accepts every legal quota; the Receive Maximum
+  claims (`3.3.4-9`) already bound from both sides (one sent, not two).
+- (d) *A helper's assertion attributed to its neighbour*: every witness
+  serving several statements (22) was compared with the statement texts;
+  one misattribution was found and moved (3.1.1 `3.10.4-5` to `3.10.4-4`).
+  Noted, not changed: 5.0 `2.2.1-4` ("non zero ... currently unused") is
+  claimed on its non-zero half, the "unused" half sitting in the claim of
+  `4.3.2-1`.
+
 ## 4. Product changes the lot caused
 
 No witness found an MQTT non-conformance of mqttiumd. Two behaviours
@@ -169,8 +252,10 @@ The last wave changed no product code.
 
 ## 5. Reference comparison against Mosquitto 2.1.4
 
-Every witness was played against the pinned Mosquitto 2.1.4 built by
-`tests/compat/build-reference.sh`: the 17 wire witnesses through
+The witnesses that existed before the last wave were played against the
+pinned Mosquitto 2.1.4 built by `tests/compat/build-reference.sh` (the
+witnesses added or tightened in the last waves were not, except the QoS 2
+witnesses of 5.0 `4.3.3-7` and `4.3.3-5`): the 17 wire witnesses through
 `--reference`, and the native witnesses by running their test executables
 against Mosquitto behind a shim that stands for the broker binary (outside
 the repository; there is no `--reference` path for native witnesses). Of
@@ -288,9 +373,11 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 - **The decision record "Conformance certification".** The register's
   evidence rule, its schema and its guide changed; the mission says this
   needs a record, which is the owner's. Proposed text in the annex below.
-- **A human review of clause coverage**: a reader comparing each certified
-  claim with its statement, which the mission's slice 1 acceptance names
-  and nobody has done.
+- **A review of the killed-unreviewed claims against their clause text**
+  (section 3a): 199 direct rows wait for it. The two audits read 83 claims;
+  the random one estimates that about a fifth of the rest test a weaker
+  requirement, mostly of low severity. The patterns of section 3a lower
+  that share; only a reading moves a row to certified.
 - The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
   `4.8.0-2` and 3.1.1 `4.1.0-2`, and the second-guard and exact-deadline
   rows if a mutant on both guards is accepted as one deviation.
@@ -354,7 +441,11 @@ Decision.
    and refuses a missing, failing or stale receipt. Receipts are CI
    artifacts, regenerated on every candidate tree, never committed.
 5. Grades. `certification: "certified"` only on a covered direct row whose
-   claim citations all have current receipts. A direct row without it is
+   claim citations all have current receipts and were each reviewed against
+   the clause text and found sound (the claim's `review` names its source
+   and, when it is not an audit, the violating behaviour the witness
+   excludes); `"killed-unreviewed"` on such a row when a claim lacks that
+   review. A direct row without it is
    pending. A covered partial row may cite claims (held to receipts) and
    names its missing case in its note; a row certified on one half of its
    statement is partial; a claim must witness the statement it is filed

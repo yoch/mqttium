@@ -2961,11 +2961,6 @@
             "assertion": "delivered-qos-minimum"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
-            "test": "a_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
-            "assertion": "delivered-qos-minimum-publication"
-          },
-          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
@@ -2976,7 +2971,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_delivery_has_the_minimum_of_the_publication_and_subscription_qos`): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 3.1.1 MQTT-3.8.4-6). Previous note: Core and store level: a live or retained delivery has the minimum of the published and granted QoS. Regrade wave of lot 13: the other direction is witnessed too (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0, `delivered-qos-minimum-publication`, diff mutant `MQTT-3.8.4-8-granted.mutant`)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_delivery_has_the_minimum_of_the_publication_and_subscription_qos`): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 3.1.1 MQTT-3.8.4-6). Previous note: Core and store level: a live or retained delivery has the minimum of the published and granted QoS. Regrade wave of lot 13: the witness also asserts the other direction (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0); a mutant giving every delivery the granted QoS survived, since QoS 0 publications do not take the minimum computation of the route index, so that half has no claim."
       },
       {
         "id": "MQTT-3.9.2-1",
@@ -6482,11 +6477,6 @@
             "assertion": "legacy-delivered-qos-minimum"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
-            "test": "a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
-            "assertion": "legacy-delivered-qos-minimum-publication"
-          },
-          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
@@ -6497,7 +6487,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos`, level 4): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`legacy-delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 5.0 MQTT-3.8.4-8). Previous note: Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one. Regrade wave of lot 13: the other direction is witnessed too (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0, `legacy-delivered-qos-minimum-publication`, diff mutant `MQTT-3.8.4-8-granted.mutant`)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos`, level 4): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`legacy-delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 5.0 MQTT-3.8.4-8). Previous note: Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one. Regrade wave of lot 13: the witness also asserts the other direction (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0); a mutant giving every delivery the granted QoS survived, since QoS 0 publications do not take the minimum computation of the route index, so that half has no claim."
       },
       {
         "id": "MQTT-3.9.3-1",
