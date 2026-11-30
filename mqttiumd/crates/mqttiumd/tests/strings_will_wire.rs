@@ -493,6 +493,12 @@ fn a_legacy_protocol_violation_closes_the_connection() {
 
 /// A CONNECT at `level` with a QoS 1 Will on `topic`.
 fn will_connect(level: u8, client_id: &[u8], topic: &[u8]) -> Vec<u8> {
+    will_connect_flags(level, 0x02, client_id, topic)
+}
+
+/// As `will_connect`, with the session bits `session` (0x02 CleanSession
+/// or Clean Start, 0 to keep a 3.1.1 session).
+fn will_connect_flags(level: u8, session: u8, client_id: &[u8], topic: &[u8]) -> Vec<u8> {
     let mut tail = Vec::new();
     if level == V5 {
         tail.push(0);
@@ -501,8 +507,22 @@ fn will_connect(level: u8, client_id: &[u8], topic: &[u8]) -> Vec<u8> {
     bytes_field(b"gone", &mut tail);
     packet(
         0x10,
-        &connect_body(level, 0x02 | 0x04 | 0x08, client_id, &tail),
+        &connect_body(level, session | 0x04 | 0x08, client_id, &tail),
     )
+}
+
+/// A 3.1.1 connection of `client_id` with CleanSession 0 and no Will,
+/// resuming the session, then lost without DISCONNECT: a Will still held
+/// in the session would be published by this loss.
+fn resume_without_will_then_lose(broker: &Broker, client_id: &[u8]) {
+    let mut again = Client::open(broker);
+    again.send(&packet(0x10, &connect_body(V311, 0x00, client_id, &[])));
+    let read = again.read();
+    assert!(
+        matches!(&read, Read1::Packet(0x20, body) if body[..] == [1, 0]),
+        "conformance-guard: resumed-without-will ({read:02x?})"
+    );
+    drop(again);
 }
 
 /// Up to 40 rounds of a fresh marker on `topic`, 50 ms apart; returns the
@@ -541,7 +561,10 @@ fn will_published_once(level: u8, client_id: &[u8]) -> Vec<Vec<u8>> {
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
     let mut publisher = connected(&broker, level, b"once-marker");
     let mut will = Client::open(&broker);
-    will.send(&will_connect(level, client_id, b"w/t"));
+    // A 3.1.1 Will client keeps its session (CleanSession 0), so that a
+    // published Will left in the session could be published again.
+    let session = if level == V311 { 0x00 } else { 0x02 };
+    will.send(&will_connect_flags(level, session, client_id, b"w/t"));
     assert!(
         is_success(&will.read()),
         "conformance-guard: will-connected"
@@ -553,6 +576,9 @@ fn will_published_once(level: u8, client_id: &[u8]) -> Vec<Vec<u8>> {
         "conformance-guard: will-published ({} markers, no Will)",
         first.len()
     );
+    if level == V311 {
+        resume_without_will_then_lose(&broker, client_id);
+    }
     let mut after = Vec::new();
     for round in 0..40u16 {
         publish(
@@ -801,7 +827,9 @@ fn the_legacy_will_is_removed_after_disconnect() {
     subscribe(&mut subscriber, V311, 1, b"w/t", 1, 1);
     let mut publisher = connected(&broker, V311, b"will-marker");
     let mut will = Client::open(&broker);
-    will.send(&will_connect(V311, b"will-removed", b"w/t"));
+    // CleanSession 0: the session outlives the DISCONNECT, so a Will left
+    // in it would be published by the loss of a later Will-less connection.
+    will.send(&will_connect_flags(V311, 0x00, b"will-removed", b"w/t"));
     assert!(
         is_success(&will.read()),
         "conformance-guard: will-connected"
@@ -812,8 +840,7 @@ fn the_legacy_will_is_removed_after_disconnect() {
         Read1::Closed,
         "conformance-guard: disconnected"
     );
-    // CleanSession 1: the session ends with its connection; a Will still
-    // held would be published then.
+    resume_without_will_then_lose(&broker, b"will-removed");
     let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
     assert!(
         payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),

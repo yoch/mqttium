@@ -766,8 +766,13 @@ fn distinct_client_ids_name_distinct_sessions() {
         Read1::Closed,
         "conformance-guard: disconnected"
     );
+    // The same ClientId resumes its session; another one does not.
+    let (_again, resumed) = session(&broker, 0x00, b"session-alpha");
     let (_second, present) = session(&broker, 0x00, b"session-beta");
-    assert!(!present, "conformance-assert: client-id-identifies-session");
+    assert!(
+        resumed && !present,
+        "conformance-assert: client-id-identifies-session (alpha resumed {resumed}, beta present {present})"
+    );
 }
 
 #[test]
@@ -1120,44 +1125,62 @@ fn legacy_outgoing_identifiers_are_non_zero_and_unused() {
     );
 }
 
-/// Subscribes `uc/+` and `mk/x`, unsubscribes `uc/t`: the UNSUBACK, then the
-/// first delivery after publications on `uc/t` and `mk/x`.
-fn unsubscribe_exact(level: u8) -> (Read1, Forwarded) {
+/// Subscribes `held` and `mk/x`, unsubscribes `removed`: the UNSUBACK, then
+/// the first delivery after publications on `published` and `mk/x`.
+fn unsubscribe_exact_with(
+    level: u8,
+    held: &[u8],
+    removed: &[u8],
+    published: &[u8],
+) -> (Read1, Forwarded) {
     let broker = Broker::start();
     let mut client = connected(&broker, level, b"exact-unsubscriber");
-    subscribe(&mut client, level, 1, b"uc/+", 0, 0);
+    subscribe(&mut client, level, 1, held, 0, 0);
     subscribe(&mut client, level, 2, b"mk/x", 0, 0);
     let mut body = 3u16.to_be_bytes().to_vec();
     if level == V5 {
         body.push(0);
     }
-    bytes_field(b"uc/t", &mut body);
+    bytes_field(removed, &mut body);
     client.send(&packet(0xa2, &body));
     let unsuback = client.read();
     let mut publisher = connected(&broker, V5, b"exact-publisher");
-    publisher.send(&publish(V5, 0, 0, b"uc/t", &[], b"kept"));
+    publisher.send(&publish(V5, 0, 0, published, &[], b"kept"));
     marker(&mut publisher, V5, b"mk/x");
     (unsuback, forwarded(&mut client, level))
 }
 
 #[test]
 fn an_unsubscribe_filter_is_compared_character_by_character() {
-    let (unsuback, first) = unsubscribe_exact(V5);
-    assert!(
-        unsuback == Read1::Packet(0xb0, vec![0, 3, 0, 0x11]) && first.topic == b"uc/t",
-        "conformance-assert: unsubscribe-exact-match ({unsuback:02x?}, first delivery on {:?})",
-        String::from_utf8_lossy(&first.topic)
-    );
+    // Both directions: a concrete UNSUBSCRIBE filter does not remove a held
+    // wildcard filter, and a wildcard UNSUBSCRIBE filter does not remove a
+    // held concrete one.
+    for (held, removed, published) in [
+        (&b"uc/+"[..], &b"uc/t"[..], &b"uc/t"[..]),
+        (b"uc/a", b"uc/+", b"uc/a"),
+    ] {
+        let (unsuback, first) = unsubscribe_exact_with(V5, held, removed, published);
+        assert!(
+            unsuback == Read1::Packet(0xb0, vec![0, 3, 0, 0x11]) && first.topic == published,
+            "conformance-assert: unsubscribe-exact-match ({unsuback:02x?}, first delivery on {:?})",
+            String::from_utf8_lossy(&first.topic)
+        );
+    }
 }
 
 #[test]
 fn a_legacy_unsubscribe_filter_is_compared_character_by_character() {
-    let (unsuback, first) = unsubscribe_exact(V311);
-    assert!(
-        unsuback == Read1::Packet(0xb0, vec![0, 3]) && first.topic == b"uc/t",
-        "conformance-assert: legacy-unsubscribe-exact-match ({unsuback:02x?}, first delivery on {:?})",
-        String::from_utf8_lossy(&first.topic)
-    );
+    for (held, removed, published) in [
+        (&b"uc/+"[..], &b"uc/t"[..], &b"uc/t"[..]),
+        (b"uc/a", b"uc/+", b"uc/a"),
+    ] {
+        let (unsuback, first) = unsubscribe_exact_with(V311, held, removed, published);
+        assert!(
+            unsuback == Read1::Packet(0xb0, vec![0, 3]) && first.topic == published,
+            "conformance-assert: legacy-unsubscribe-exact-match ({unsuback:02x?}, first delivery on {:?})",
+            String::from_utf8_lossy(&first.topic)
+        );
+    }
 }
 
 /// A subscriber of `#` and `+/t`: its first delivery after QoS 0
@@ -1263,20 +1286,28 @@ fn an_identical_subscription_replaces_the_existing_one() {
 
 #[test]
 fn overlapping_subscriptions_deliver_at_their_maximum_qos() {
-    let first = delivered_first(V5, &[(b"q/+", 1), (b"q/t", 0)]);
-    assert!(
-        first & 6 == 2,
-        "conformance-assert: overlap-maximum-qos ({first:02x})"
-    );
+    // Both orders: the maximum, not the first-created or the wildcard
+    // subscription's QoS.
+    for order in [[(&b"q/+"[..], 1), (b"q/t", 0)], [(b"q/+", 0), (b"q/t", 1)]] {
+        let first = delivered_first(V5, &order);
+        assert!(
+            first & 6 == 2,
+            "conformance-assert: overlap-maximum-qos ({order:?}: {first:02x})"
+        );
+    }
 }
 
 #[test]
 fn legacy_overlapping_subscriptions_deliver_at_their_maximum_qos() {
-    let first = delivered_first(V311, &[(b"q/+", 1), (b"q/t", 0)]);
-    assert!(
-        first & 6 == 2,
-        "conformance-assert: legacy-overlap-maximum-qos ({first:02x})"
-    );
+    // Both orders: the maximum, not the first-created or the wildcard
+    // subscription's QoS.
+    for order in [[(&b"q/+"[..], 1), (b"q/t", 0)], [(b"q/+", 0), (b"q/t", 1)]] {
+        let first = delivered_first(V311, &order);
+        assert!(
+            first & 6 == 2,
+            "conformance-assert: legacy-overlap-maximum-qos ({order:?}: {first:02x})"
+        );
+    }
 }
 
 /// Payloads `subscriber` reads on topics other than `markers` while
@@ -1391,6 +1422,16 @@ fn identifier_reused(qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
 
 /// As `identifier_reused`, the publisher at `level`.
 fn identifier_reused_at(level: u8, qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
+    identifier_reused_with_dup(level, qos, client_id, false)
+}
+
+/// As `identifier_reused_at`, the reused PUBLISH sent with DUP `dup`.
+fn identifier_reused_with_dup(
+    level: u8,
+    qos: u8,
+    client_id: &[u8],
+    dup: bool,
+) -> (Read1, Vec<Vec<u8>>) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V5, client_id);
     subscribe(&mut subscriber, V5, 1, b"ri/t", 0, 0);
@@ -1417,7 +1458,11 @@ fn identifier_reused_at(level: u8, qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec
             "conformance-guard: puback"
         );
     }
-    publisher.send(&publish(level, qos, 5, b"ri/t", &[], b"two"));
+    let mut reused = publish(level, qos, 5, b"ri/t", &[], b"two");
+    if dup {
+        reused[0] |= 0x08;
+    }
+    publisher.send(&reused);
     let answer = publisher.read();
     if qos == 2 && answer == Read1::Packet(0x50, vec![0, 5]) {
         publisher.send(&[0x62, 2, 0, 5]);
@@ -1564,11 +1609,17 @@ fn a_legacy_redelivered_publish_has_dup_1() {
 
 #[test]
 fn a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message() {
-    let (answer, payloads) = identifier_reused_at(V311, 1, b"legacy-reuse-1");
-    assert!(
-        answer == Read1::Packet(0x40, vec![0, 5]) && payloads == [b"one".to_vec(), b"two".to_vec()],
-        "conformance-assert: legacy-qos1-reuse-is-new ({answer:02x?}, {payloads:?})"
-    );
+    // "Irrespective of the setting of its DUP flag": the reused identifier
+    // arrives once with DUP 0 and once with DUP 1, and is a new message both
+    // times.
+    for dup in [false, true] {
+        let (answer, payloads) = identifier_reused_with_dup(V311, 1, b"legacy-reuse-1", dup);
+        assert!(
+            answer == Read1::Packet(0x40, vec![0, 5])
+                && payloads == [b"one".to_vec(), b"two".to_vec()],
+            "conformance-assert: legacy-qos1-reuse-is-new (DUP {dup}: {answer:02x?}, {payloads:?})"
+        );
+    }
 }
 
 #[test]
@@ -1600,15 +1651,18 @@ fn a_legacy_unsubscribe_is_answered_with_an_unsuback() {
 
 #[test]
 fn a_legacy_publish_topic_name_has_no_wildcard() {
-    let broker = Broker::start();
-    let mut client = connected(&broker, V311, b"legacy-wildcard-topic");
-    client.send(&publish(V311, 1, 6, b"a/+", &[], b"x"));
-    let read = client.read();
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-topic-name-no-wildcard"
-    );
+    for topic in [&b"a/+"[..], b"a/#"] {
+        let broker = Broker::start();
+        let mut client = connected(&broker, V311, b"legacy-wildcard-topic");
+        client.send(&publish(V311, 1, 6, topic, &[], b"x"));
+        let read = client.read();
+        assert_eq!(
+            read,
+            Read1::Closed,
+            "conformance-assert: legacy-topic-name-no-wildcard ({})",
+            String::from_utf8_lossy(topic)
+        );
+    }
 }
 
 #[test]
@@ -1675,6 +1729,16 @@ fn a_taken_over_connection_gets_disconnect_0x8e() {
     assert!(
         matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x8e)),
         "conformance-assert: takeover-disconnect-0x8e ({read:02x?})"
+    );
+    // The MUST of the statement: the existing Network Connection is closed.
+    // An open connection answers a PINGREQ; a closed one gives EOF or a
+    // reset.
+    old.send(&[0xc0, 0]);
+    let after = old.read();
+    assert_eq!(
+        after,
+        Read1::Closed,
+        "conformance-assert: takeover-old-connection-closed"
     );
 }
 

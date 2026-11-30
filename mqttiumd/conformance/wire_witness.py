@@ -7,7 +7,7 @@ A witness file (`conformance/witnesses/<area>-<what>-vN.toml`) holds:
   checks it (an area of `dsl.AREAS`, `-v4` or `-v5`); `doc`: one paragraph;
 - `[[step]]` tables, played in order, each with `do` one of:
   - `connect`: `conn`, `client_id`, optional `properties` (MQTT 5 only,
-    names of `mqttwire.PROPERTIES`), `clean` (default true), `stimulus` (a
+    names of `mqttwire.PROPERTIES`, a number or a UTF-8 string), `clean` (default true), `stimulus` (a
     mark on the recorded CONNECT) and `mark` (on the CONNACK read);
   - `subscribe`: `conn`, `packet_id`, `filters` as `[topic, options byte]`
     pairs (a topic may be `{ fill = "f", length = N }`, N copies of one
@@ -162,7 +162,10 @@ def _properties(value, level: int, where: str) -> dict:
     for name, item in value.items():
         _expect(name in PROPERTY_NAMES, f"{where}: unknown property {name!r}")
         kind = PROPERTY_NAMES[name]
-        _expect(kind in ("byte", "u16", "u32", "varint"), f"{where}: property {name} is not a number")
+        if kind == "utf8":
+            _text(item, f"{where}: property {name}")
+            continue
+        _expect(kind in ("byte", "u16", "u32", "varint"), f"{where}: property {name} is not a number or a string")
         _int(item, f"{where}: property {name}", 0, {"byte": 0xFF, "u16": 0xFFFF}.get(kind, 0xFFFFFFFF))
     return dict(value)
 

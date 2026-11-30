@@ -1044,6 +1044,9 @@ fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
         Read1::Packet(0x20, vec![0, 0]),
         "conformance-guard: new-connected"
     );
+    // An open connection answers a PINGREQ; a closed one gives EOF or a
+    // reset, and no packet comes before it.
+    old.send(&[0xc0, 0]);
     let read = old.read();
     assert_eq!(
         read,

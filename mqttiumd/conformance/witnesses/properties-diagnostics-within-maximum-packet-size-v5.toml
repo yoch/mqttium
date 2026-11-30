@@ -13,7 +13,8 @@
 # `codec::disconnect_reason`). A second client with the same limit has a
 # SUBSCRIBE with reserved option bits refused by the decoder
 # (`codec::refusal`), the other DISCONNECT encoder. A third announces 23:
-# its connection is closed without any packet. The limits are negotiated on
+# its connection is closed without any packet. A fourth, under 24, is
+# refused with CONNACK 0x8C (an unsupported Authentication Method). The limits are negotiated on
 # the wire, none is seeded.
 # Loaded by conformance/wire_witness.py (its docstring is the format).
 
@@ -92,6 +93,17 @@ conn = "d"
 bytes = "8207000900000174c0"
 mark = "disconnect-decoded"
 
+# A refusing CONNACK, where a broker would explain itself: an
+# Authentication Method this profile does not support is refused with
+# CONNACK 0x8C under the same limit.
+[[step]]
+do = "connect"
+conn = "refused"
+client_id = "w-diagnostics-refused"
+properties = { maximum_packet_size = 24, authentication_method = "none" }
+stimulus = "connect-refused"
+mark = "connack-refused"
+
 [[step]]
 do = "connect"
 conn = "small"
@@ -108,7 +120,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "reason_string"
-packets = [["connack", "CONNACK"]]
+packets = [["connack", "CONNACK"], ["connack-refused", "CONNACK"]]
 
 [[assertion]]
 name = "connack-user-property-within-limit"
@@ -118,7 +130,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "user_property"
-packets = [["connack", "CONNACK"]]
+packets = [["connack", "CONNACK"], ["connack-refused", "CONNACK"]]
 
 [[assertion]]
 name = "puback-reason-string-within-limit"

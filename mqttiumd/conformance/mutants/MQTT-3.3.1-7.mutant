@@ -1,0 +1,14 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
+index 973d312d..1ed8111e 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
+@@ -1297,7 +1297,8 @@ fn stage_publication_with_claim(
+             .checked_sub(admit.costs.payload_bytes)
+             .ok_or(Abort::Refused(failed))?;
+     }
+-    if retained_mask.is_some() && length > 0 && !expired {
++    // MUTANT MQTT-3.3.1-7: a zero-byte retained PUBLISH is stored as the retained message.
++    if retained_mask.is_some() && !expired {
+         retained::install(
+             conn,
+             admit.topic.as_slice(),

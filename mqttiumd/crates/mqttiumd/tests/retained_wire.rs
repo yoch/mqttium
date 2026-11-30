@@ -426,21 +426,27 @@ fn a_legacy_empty_retained_publish_removes_the_retained_message() {
 
 #[test]
 fn a_legacy_retained_message_keeps_its_qos_2() {
-    let broker = Broker::start();
-    let mut publisher = connected(&broker, V311, b"q2-publisher");
-    publish(&mut publisher, V311, 1, b"r/q", 2, true, b"exactly");
-    let mut subscriber = connected(&broker, V311, b"q2-subscriber");
-    subscribe(&mut subscriber, V311, 1, b"r/q", 2, 2);
-    let read = forwarded(&mut subscriber, V311);
-    assert!(
-        read.payload == b"exactly" && read.first & 1 == 1,
-        "conformance-guard: retained-replay ({read:02x?})"
-    );
-    assert_eq!(
-        (read.first >> 1) & 3,
-        2,
-        "conformance-assert: retained-qos-kept ({read:02x?})"
-    );
+    // The stored QoS is the publication's: QoS 2 kept under a QoS 2
+    // subscription, and QoS 1 kept (not raised to the grant) under a QoS 2
+    // subscription, so a broker that stores no QoS and replays at the
+    // granted one fails.
+    for stored in [2u8, 1] {
+        let broker = Broker::start();
+        let mut publisher = connected(&broker, V311, b"q2-publisher");
+        publish(&mut publisher, V311, 1, b"r/q", stored, true, b"exactly");
+        let mut subscriber = connected(&broker, V311, b"q2-subscriber");
+        subscribe(&mut subscriber, V311, 1, b"r/q", 2, 2);
+        let read = forwarded(&mut subscriber, V311);
+        assert!(
+            read.payload == b"exactly" && read.first & 1 == 1,
+            "conformance-guard: retained-replay ({read:02x?})"
+        );
+        assert_eq!(
+            (read.first >> 1) & 3,
+            stored,
+            "conformance-assert: retained-qos-kept (stored QoS {stored}: {read:02x?})"
+        );
+    }
 }
 
 #[test]
