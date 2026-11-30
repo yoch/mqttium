@@ -3966,9 +3966,6 @@ impl Owner {
         Ok(())
     }
 
-    /// Inlined into its one caller, the change is read where the plan left
-    /// it instead of being copied whole into an argument.
-    #[inline]
     pub(super) fn apply_pubsub(&mut self, change: Change, input: &Input) -> Result<(), CoreFault> {
         let stale = CoreFault::StalePlan;
         if matches!(input, Input::Continue { continuation, .. } if self.release_continuation == Some(*continuation))
