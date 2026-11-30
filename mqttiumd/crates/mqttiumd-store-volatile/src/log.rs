@@ -90,6 +90,12 @@ const WAL_HEADER_V1_LEN: u64 = 24;
 /// created) and `header_crc: u32 BE`, the CRC-32C of the 40 bytes before
 /// it. A header that fails its check is refused before anything is cut.
 const WAL_HEADER_LEN: u64 = 44;
+/// The flag only the keyed layout sets (review 2, B2): a v2 log written
+/// before its footers were keyed has flags 0 and no other marker, and its
+/// first frame could satisfy the header check by coincidence. A v2 header
+/// with any other flags is refused (`OpenError::UnsupportedLogFormat`);
+/// a v1 header keeps flags 0.
+const WAL_FLAG_KEYED_FOOTERS: u16 = 0x0001;
 const FOOTER_KEY_LEN: usize = 16;
 const FRAME_HEADER_LEN: u64 = 4;
 const FRAME_FOOTER_MAGIC: &[u8; 4] = b"MLGE";
@@ -253,7 +259,7 @@ fn encode_wal_header(
     let mut header = [0u8; WAL_HEADER_LEN as usize];
     header[0..4].copy_from_slice(WAL_MAGIC);
     header[4..6].copy_from_slice(&WAL_VERSION.to_be_bytes());
-    header[6..8].copy_from_slice(&0u16.to_be_bytes());
+    header[6..8].copy_from_slice(&WAL_FLAG_KEYED_FOOTERS.to_be_bytes());
     header[8..16].copy_from_slice(&incarnation.get().to_be_bytes());
     header[16..24].copy_from_slice(&base_revision.to_be_bytes());
     header[24..40].copy_from_slice(key);
@@ -284,7 +290,11 @@ fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, StoreIncarnation, u64), 
     }
     let version = u16::from_be_bytes([header[4], header[5]]);
     let flags = u16::from_be_bytes([header[6], header[7]]);
-    if (version != WAL_VERSION && version != WAL_VERSION_V1) || flags != 0 {
+    if version == WAL_VERSION {
+        if flags != WAL_FLAG_KEYED_FOOTERS {
+            return Err(OpenError::UnsupportedLogFormat);
+        }
+    } else if version != WAL_VERSION_V1 || flags != 0 {
         return Err(OpenError::Corrupt);
     }
     let incarnation = StoreIncarnation::new(u64::from_be_bytes([

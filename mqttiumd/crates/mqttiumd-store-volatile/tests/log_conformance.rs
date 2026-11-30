@@ -1359,8 +1359,9 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             .write(true)
             .open(&log_v1.wal_path)
             .unwrap();
+        // Version 1, flags 0.
         f.seek(SeekFrom::Start(4)).unwrap();
-        f.write_all(&1u16.to_be_bytes()).unwrap();
+        f.write_all(&[0, 1, 0, 0]).unwrap();
         f.sync_all().unwrap();
     }
     let err = LogStore::open_or_create(
@@ -1505,9 +1506,11 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
     {
         let mut hdr = std::fs::read(&wal_path).unwrap();
         assert_eq!(hdr.len() as u64, V2_HEADER);
-        // A v1 header is the 24-byte prefix of a v2 one.
+        // A v1 header is the 24-byte prefix of a v2 one, with version 1 and
+        // flags 0 (only the keyed layout sets its flag).
         hdr.truncate(24);
         hdr[4..6].copy_from_slice(&1u16.to_be_bytes());
+        hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
         std::fs::write(&wal_path, &hdr).unwrap();
 
         let reopened =
@@ -1527,6 +1530,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         let mut raw = std::fs::read(&wal_path).unwrap();
         raw.truncate(24);
         raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
         raw[16..24].copy_from_slice(&(ckpt_rev - 1).to_be_bytes());
         raw.extend_from_slice(b"stale-v1-pre-checkpoint-frame-bytes");
         std::fs::write(&wal_path, &raw).unwrap();
@@ -1548,6 +1552,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         let mut raw = std::fs::read(&wal_path).unwrap();
         raw.truncate(24);
         raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
         raw[16..24].copy_from_slice(&ckpt_rev.to_be_bytes());
         raw.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
         std::fs::write(&wal_path, &raw).unwrap();
