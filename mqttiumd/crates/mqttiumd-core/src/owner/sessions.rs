@@ -2739,6 +2739,87 @@ mod tests {
         let _ = op3;
     }
 
+    /// A recovered owner whose session table is full (`max_sessions = 2`):
+    /// `detached-1` (session 1, no connection) and `active-2` (session 2).
+    fn mixed_capacity_owner() -> Owner {
+        let incarnation = StoreIncarnation::new(1);
+        let epoch = RunEpoch::new(2);
+        let mut opening = EpochOpening::new(incarnation, StartupNonce::new([9; 16]));
+        let command = opening.submit(RunEpoch::new(1)).unwrap();
+        let _ = opening
+            .observe(OpeningReply {
+                command,
+                outcome: OpeningOutcome::Committed(EpochOpened { incarnation, epoch }),
+            })
+            .unwrap();
+        let mut authority =
+            OwnerAuthority::from_grant(opening.hand_over().unwrap(), bound(1)).unwrap();
+        let outbox = authority
+            .create_outbox(
+                LogicalOwnerId::new(4),
+                NonZeroUsize::new(64).unwrap(),
+                bound(8),
+            )
+            .unwrap();
+        let mut owner = Owner::new(
+            OwnerConfig {
+                max_sessions: bound(2),
+                max_routes: bound(4),
+                max_exchanges: bound(8),
+                session_qos2_exchanges: NonZeroU32::MAX,
+                account: AccountId::new(1),
+                payload_bytes: PayloadBytes::new(1024),
+                resolution_delay: LogicalDuration::new(1),
+                retained_operations: bound(16),
+                remembered_connections: bound(8),
+            },
+            outbox,
+        )
+        .unwrap();
+        let facts = [
+            RecoveredFact::Epoch {
+                incarnation: owner.incarnation,
+                epoch: owner.epoch,
+            },
+            RecoveredFact::Limits {
+                max_targets_per_admission: 2,
+                max_topic_bytes: 128,
+                max_payload_bytes: PayloadBytes::new(128),
+            },
+            RecoveredFact::RouteTable {
+                revision: Revision::new(0),
+            },
+            RecoveredFact::Session {
+                session: SessionId::new(1),
+                client_id: bytes(b"detached-1"),
+                revision: Revision::new(1),
+                expiry: SessionExpiry::Never,
+                opened_by: None,
+                detached: None,
+            },
+            RecoveredFact::Session {
+                session: SessionId::new(2),
+                client_id: bytes(b"active-2"),
+                revision: Revision::new(1),
+                expiry: SessionExpiry::Never,
+                opened_by: None,
+                detached: None,
+            },
+        ];
+        assert!(
+            apply(
+                &mut owner,
+                Input::Recovery {
+                    facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
+                    last: true,
+                },
+            )
+            .is_empty()
+        );
+        assert_eq!(owner.sessions.len(), 2);
+        owner
+    }
+
     /// Mirrors `MSessionOpenBatch-reach-mixed-capacity.cfg`: with a full
     /// session table (`max_sessions = 2`) and no active flights, a fresh
     /// opening is marked batch-safe and a distinct detached session can resume
@@ -2747,81 +2828,7 @@ mod tests {
     #[test]
     fn mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume() {
         for refuse_first in [true, false] {
-            let incarnation = StoreIncarnation::new(1);
-            let epoch = RunEpoch::new(2);
-            let mut opening = EpochOpening::new(incarnation, StartupNonce::new([9; 16]));
-            let command = opening.submit(RunEpoch::new(1)).unwrap();
-            let _ = opening
-                .observe(OpeningReply {
-                    command,
-                    outcome: OpeningOutcome::Committed(EpochOpened { incarnation, epoch }),
-                })
-                .unwrap();
-            let mut authority =
-                OwnerAuthority::from_grant(opening.hand_over().unwrap(), bound(1)).unwrap();
-            let outbox = authority
-                .create_outbox(
-                    LogicalOwnerId::new(4),
-                    NonZeroUsize::new(64).unwrap(),
-                    bound(8),
-                )
-                .unwrap();
-            let mut owner = Owner::new(
-                OwnerConfig {
-                    max_sessions: bound(2),
-                    max_routes: bound(4),
-                    max_exchanges: bound(8),
-                    session_qos2_exchanges: NonZeroU32::MAX,
-                    account: AccountId::new(1),
-                    payload_bytes: PayloadBytes::new(1024),
-                    resolution_delay: LogicalDuration::new(1),
-                    retained_operations: bound(16),
-                    remembered_connections: bound(8),
-                },
-                outbox,
-            )
-            .unwrap();
-            let facts = [
-                RecoveredFact::Epoch {
-                    incarnation: owner.incarnation,
-                    epoch: owner.epoch,
-                },
-                RecoveredFact::Limits {
-                    max_targets_per_admission: 2,
-                    max_topic_bytes: 128,
-                    max_payload_bytes: PayloadBytes::new(128),
-                },
-                RecoveredFact::RouteTable {
-                    revision: Revision::new(0),
-                },
-                RecoveredFact::Session {
-                    session: SessionId::new(1),
-                    client_id: bytes(b"detached-1"),
-                    revision: Revision::new(1),
-                    expiry: SessionExpiry::Never,
-                    opened_by: None,
-                    detached: None,
-                },
-                RecoveredFact::Session {
-                    session: SessionId::new(2),
-                    client_id: bytes(b"active-2"),
-                    revision: Revision::new(1),
-                    expiry: SessionExpiry::Never,
-                    opened_by: None,
-                    detached: None,
-                },
-            ];
-            assert!(
-                apply(
-                    &mut owner,
-                    Input::Recovery {
-                        facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
-                        last: true,
-                    },
-                )
-                .is_empty()
-            );
-            assert_eq!(owner.sessions.len(), 2);
+            let mut owner = mixed_capacity_owner();
 
             // 1. Fresh client at capacity is admitted with batch_safe = true when idle.
             assert!(matches!(
@@ -2925,6 +2932,130 @@ mod tests {
 
             assert_eq!(owner.lifecycle_count(), 0);
             assert_eq!(owner.sessions.len(), 2);
+            assert_eq!(
+                owner.connection_of(SessionId::new(1)),
+                Some(ConnectionGeneration::new(11))
+            );
+            assert_eq!(owner.connection_of(SessionId::new(3)), None);
+        }
+    }
+
+    /// Lot 14, slice 2: the mixed batch of `mixed_capacity_owner` whose
+    /// group commit was durable while both answers were lost
+    /// (`PendingOrUnknown`, a logged commit whose call failed). The owner
+    /// knows nothing yet and keeps both flights; each is resolved by its
+    /// own `ResolveAndFence`, answered from its receipt as the SQLite store
+    /// answers it (`a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts`):
+    /// the fresh open refused at capacity, the resume committed. The owner
+    /// then holds what the store holds, in either order of resolution.
+    #[test]
+    fn a_mixed_batch_answered_unknown_is_resolved_from_each_receipt() {
+        for refuse_first in [true, false] {
+            let mut owner = mixed_capacity_owner();
+            for (connection, client_id) in [(10, b"fresh-3".as_slice()), (11, b"detached-1")] {
+                apply(
+                    &mut owner,
+                    Input::OpenSessionWillAt {
+                        connection: ConnectionGeneration::new(connection),
+                        client_id: bytes(client_id),
+                        clean_start: false,
+                        expiry: SessionExpiry::Never,
+                        now: connection,
+                        will: None,
+                    },
+                );
+            }
+            let flights = owner.lifecycle.as_slice().to_vec();
+            assert_eq!(flights.len(), 2, "both opens are in flight together");
+            for flight in &flights {
+                let out = apply(
+                    &mut owner,
+                    Input::StoreResult {
+                        effect: flight.in_flight.answers.persist_id(),
+                        operation: flight.command.operation,
+                        reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                    },
+                );
+                assert!(
+                    !out.iter().any(|(_, e)| matches!(
+                        e,
+                        Effect::EmitFrame { .. } | Effect::SessionRefused { .. }
+                    )),
+                    "an unknown answer is neither a CONNACK nor a refusal: {out:?}"
+                );
+            }
+            assert_eq!(owner.lifecycle_count(), 2, "nothing is guessed");
+            assert_eq!(owner.connection_of(SessionId::new(1)), None);
+
+            // The receipt of each operation, as the store returns it.
+            let receipt = |connection: ConnectionGeneration| {
+                if connection == ConnectionGeneration::new(10) {
+                    StoreOutcome::RejectedCertain(RejectReason::SessionCapacityExceeded)
+                } else {
+                    let mut change = opened(1, SessionExpiry::Never);
+                    if let SessionChange::Opened {
+                        session_present, ..
+                    } = &mut change
+                    {
+                        *session_present = true;
+                    }
+                    StoreOutcome::Committed(CommitFacts::SessionLifecycle(change))
+                }
+            };
+            let mut order = flights.clone();
+            if !refuse_first {
+                order.reverse();
+            }
+            let mut refused = false;
+            let mut connack = false;
+            for flight in &order {
+                let resolve = apply(
+                    &mut owner,
+                    Input::Deadline {
+                        token: flight.in_flight.deadline,
+                        now: LogicalTime::new(10_000),
+                    },
+                );
+                let (effect, operation) = resolve
+                    .iter()
+                    .find_map(|(id, e)| match e {
+                        Effect::ResolveAndFence { operation } => Some((*id, *operation)),
+                        _ => None,
+                    })
+                    .expect("the timed-out open is resolved by the store");
+                assert_eq!(operation, flight.command.operation);
+                let out = apply(
+                    &mut owner,
+                    Input::StoreResult {
+                        effect,
+                        operation,
+                        reply: StoreReply::Outcome(receipt(flight.connection)),
+                    },
+                );
+                refused |= out.iter().any(|(_, e)| {
+                    matches!(
+                        e,
+                        Effect::SessionRefused {
+                            connection,
+                            reason: 0x97,
+                        } if *connection == ConnectionGeneration::new(10)
+                    )
+                });
+                connack |= out.iter().any(|(_, e)| {
+                    matches!(
+                        e,
+                        Effect::EmitFrame {
+                            connection,
+                            frame: OutboundFrame::Connack { session_present: true },
+                            ..
+                        } if connection.generation == ConnectionGeneration::new(11)
+                    )
+                });
+            }
+            assert!(refused, "the fresh open is refused from its receipt");
+            assert!(connack, "the resume is acknowledged from its receipt");
+            assert_eq!(owner.lifecycle_count(), 0);
+            assert_eq!(owner.sessions.len(), 2, "what the store holds");
             assert_eq!(
                 owner.connection_of(SessionId::new(1)),
                 Some(ConnectionGeneration::new(11))
