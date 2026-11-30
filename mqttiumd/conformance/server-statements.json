@@ -4052,6 +4052,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "previous-session-discarded"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "clean-state-not-reused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           },
@@ -4064,7 +4074,9 @@
             "test": "ephemeral_sessions_return_owner_cache_and_durable_capacity"
           }
         ],
-        "note": "CleanSession 1 decodes to Clean Start with an interval of 0: a stored session is replaced and the new one ends with its connection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `previous-session-discarded` (runtime mutant `legacy-clean-session-resumes`: CleanSession 1 resumes) and `clean-state-not-reused` (runtime mutant `legacy-clean-session-persists`: the clean session outlives its connection). Previous note: CleanSession 1 decodes to Clean Start with an interval of 0: a stored session is replaced and the new one ends with its connection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.2-8",
@@ -4301,6 +4313,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "distinct-client-new-session"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation"
           },
@@ -4309,7 +4326,9 @@
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           }
         ],
-        "note": "The session found at reconnection is the one of the ClientID. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `distinct-client-new-session` (B, another ClientId opened while A's session is stored, gets a new session: [0,0]); runtime mutant `legacy-client-id-prefix`: sessions identified by the first seven bytes of the ClientId. B's own state after A's clean session is asserted too. Previous note: The session found at reconnection is the one of the ClientID. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.3-3",
@@ -4441,6 +4460,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "previous-session-discarded"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           },
@@ -4453,7 +4477,9 @@
             "test": "copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id"
           }
         ],
-        "note": "Both values of CleanSession are decoded and both session paths are exercised. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `previous-session-discarded`; runtime mutant `legacy-clean-session-ignored`: the CleanSession flag ignored, every session persistent. Previous note: Both values of CleanSession are decoded and both session paths are exercised. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.1.4-4",
@@ -4503,6 +4529,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "clean-session-present-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/session_lifecycle.rs",
             "test": "replacement_at_the_full_session_quota_reuses_only_its_own_slot"
           },
@@ -4515,7 +4546,9 @@
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           }
         ],
-        "note": "A clean open reports no stored session (store and runtime), and the 3.1.1 CONNACK encodes that as 0."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `clean-session-present-0` (A with CleanSession 1 replacing its stored session: [0,0]); diff mutant `MQTT-3.2.2-1.mutant`: Session Present 1 when a clean open replaced a stored session. Previous note: A clean open reports no stored session (store and runtime), and the 3.1.1 CONNACK encodes that as 0."
       },
       {
         "id": "MQTT-3.2.2-2",
@@ -4523,6 +4556,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "stored-session-present-1"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "known_connect_pipeline_cannot_send_disconnect_before_core_connack"
@@ -4536,7 +4574,9 @@
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           }
         ],
-        "note": "Session Present 1 is read from the socket for a stored session. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `stored-session-present-1` (A after the restart: [1,0]); diff mutant `MQTT-3.2.2-2.mutant`: Session Present 0 on a resume. Previous note: Session Present 1 is read from the socket for a stored session. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.2.2-3",
@@ -4544,6 +4584,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "unknown-session-present-0"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "fresh_connect_pipeline_cannot_send_disconnect_before_core_connack"
@@ -4557,7 +4602,9 @@
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           }
         ],
-        "note": "Session Present 0 is read from the socket for an unknown ClientID. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `unknown-session-present-0` (A's first open: [0,0]); diff mutant `MQTT-3.2.2-3.mutant`: Session Present 1 when no session was stored. Previous note: Session Present 0 is read from the socket for an unknown ClientID. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-3.2.2-4",
@@ -5309,6 +5356,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+            "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+            "assertion": "session-state-kept"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           },
@@ -5317,7 +5369,9 @@
             "test": "graceful_shutdown_finishes_zero_sessions_and_preserves_persistent_state"
           }
         ],
-        "note": "Subscriptions and queued messages are kept while the session exists, across a disconnection and a graceful stop. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Witness (design 8, `crates/mqttiumd/tests/legacy_session_wire.rs::legacy_clean_session_replaces_only_the_named_durable_session`, level 4): unrelated persistent clients A and B each hold an unacknowledged QoS 1 delivery; after a clean restart on the same store each resumes [1,0] with exactly its own DUP delivery (original identifier) and subscription before a fence; A with CleanSession 1 gets [0,0] and neither its old delivery nor its route; the clean session's route and delivery are gone when A returns with CleanSession 0 ([0,0]); B then resumes [1,0] with its original claim and old filter; the stopped store holds no claim or obligation of either session. Certified at `session-state-kept` (A's subscription and held delivery after the restart); runtime mutant `legacy-session-not-kept`: a CleanSession 0 session ends with its connection. A clean restart is not a cut transaction: crash atomicity rests on the killed campaigns. Previous note: Subscriptions and queued messages are kept while the session exists, across a disconnection and a graceful stop. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-4.1.0-2",
