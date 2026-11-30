@@ -1410,6 +1410,11 @@ mod tests {
             let Some(bytes) = mutant.property() else {
                 continue;
             };
+            if bytes[0] == 0x11 {
+                // Session Expiry Interval: a Four Byte Integer.
+                assert_eq!(bytes.len(), 5, "{}", mutant.name());
+                continue;
+            }
             let mut at = 1;
             let mut strings = 0;
             while at < bytes.len() {
