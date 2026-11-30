@@ -1269,46 +1269,6 @@ pub fn with_alias(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_mutant_has_a_distinct_name_that_finds_it() {
-        for mutant in Mutant::ALL {
-            assert_eq!(Mutant::named(mutant.name()), Some(*mutant));
-        }
-        let mut names: Vec<_> = Mutant::ALL.iter().map(|m| m.name()).collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), Mutant::ALL.len());
-        assert_eq!(Mutant::named("no-such-mutant"), None);
-    }
-
-    #[test]
-    fn every_property_a_mutant_inserts_is_well_formed() {
-        for mutant in Mutant::ALL {
-            let Some(bytes) = mutant.property() else {
-                continue;
-            };
-            let mut at = 1;
-            let mut strings = 0;
-            while at < bytes.len() {
-                let length = usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
-                at += 2 + length;
-                strings += 1;
-            }
-            assert_eq!(at, bytes.len(), "{}", mutant.name());
-            assert_eq!(
-                strings,
-                if bytes[0] == 0x26 { 2 } else { 1 },
-                "{}",
-                mutant.name()
-            );
-        }
-    }
-}
-
 /// A SUBACK or UNSUBACK of several codes, `bytes`, whose codes start at
 /// `codes` (after the identifier and, at level 5, the property length),
 /// written as two packets: one for the first code, one for the others. An
@@ -1426,4 +1386,44 @@ pub fn reused_identifier_dropped(qos2: bool, id: u16) -> bool {
     }
     let previous = LAST[usize::from(qos2)].swap(u32::from(id), Ordering::Relaxed);
     previous == u32::from(id) && active(mutant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mutant_has_a_distinct_name_that_finds_it() {
+        for mutant in Mutant::ALL {
+            assert_eq!(Mutant::named(mutant.name()), Some(*mutant));
+        }
+        let mut names: Vec<_> = Mutant::ALL.iter().map(|m| m.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Mutant::ALL.len());
+        assert_eq!(Mutant::named("no-such-mutant"), None);
+    }
+
+    #[test]
+    fn every_property_a_mutant_inserts_is_well_formed() {
+        for mutant in Mutant::ALL {
+            let Some(bytes) = mutant.property() else {
+                continue;
+            };
+            let mut at = 1;
+            let mut strings = 0;
+            while at < bytes.len() {
+                let length = usize::from(u16::from_be_bytes([bytes[at], bytes[at + 1]]));
+                at += 2 + length;
+                strings += 1;
+            }
+            assert_eq!(at, bytes.len(), "{}", mutant.name());
+            assert_eq!(
+                strings,
+                if bytes[0] == 0x26 { 2 } else { 1 },
+                "{}",
+                mutant.name()
+            );
+        }
+    }
 }
