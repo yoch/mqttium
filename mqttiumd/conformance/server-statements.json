@@ -3865,7 +3865,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_empty_topic_filter_is_refused`): a SUBSCRIBE of an empty Topic Filter gets DISCONNECT 0x82 or a close (`empty-filter-refused`). Runtime mutant `empty-filter-accepted`. The empty Topic Name half is certified elsewhere (`codec.rs::an_empty_publish_topic_without_an_alias_is_a_protocol_error` is not a gate witness; not exercised here). Previous note: An empty Will Topic is refused as Topic Name Invalid (0x90). An empty PUBLISH topic designates nothing without a Topic Alias, and none is accepted: it is a Protocol Error (0x82), asserted on the wire. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_empty_topic_filter_is_refused`): a SUBSCRIBE of an empty Topic Filter gets DISCONNECT 0x82 or a close (`empty-filter-refused`). Runtime mutant `empty-filter-accepted`. The empty Topic Name half is not exercised on the gate (its codec test `an_empty_publish_topic_without_an_alias_is_a_protocol_error` has no mutant). Previous note: An empty Will Topic is refused as Topic Name Invalid (0x90). An empty PUBLISH topic designates nothing without a Topic Alias, and none is accepted: it is a Protocol Error (0x82), asserted on the wire. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
         "id": "MQTT-4.7.3-2",
