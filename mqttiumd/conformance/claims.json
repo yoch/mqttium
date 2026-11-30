@@ -1379,7 +1379,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that, for a level-6 CONNECT in the MQTT 5 or the 3.1.1 layout, answers otherwise than with nothing, a complete CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "both level-6 layouts now exercise the agreed close-only scope, but byte_by accepts watchdog EOF if the reader is descheduled after deadline.left() and resumes after 3 s => check the absolute deadline immediately after read, before accepting a byte, EOF, or reset.",
       "severity": "S",
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
@@ -1434,7 +1437,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or whose complete refusal and raw close are not both observed before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "a broker that refuses Will QoS 2 but leaves closure to the watchdog can pass if the final read starts late with a previously computed timeout => reject EOF/reset observed after the deadline.",
       "severity": "S",
       "reference": {
@@ -1464,7 +1470,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or whose answer and raw close are not both observed before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "ignoring the trailing-byte CONNECT until the watchdog fires can still look like a bare refusal if the reader pauses between computing the timeout and reading => check the clock after the first read as well as before it.",
       "severity": "S"
     },
@@ -1512,7 +1521,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers a CONNECT of level 3 or 6 with anything but the complete CONNACK 0x01, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "after the correct 0x01 for level 3 or 6, a delayed reader can count watchdog EOF as refusal-driven closure => enforce the absolute deadline when the raw close is observed.",
       "severity": "S"
     },
@@ -1536,7 +1548,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but the complete CONNACK 0x02, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "after 0x02 for the empty persistent ClientId, late watchdog EOF can satisfy a read whose timeout was computed before the reader paused => check the deadline on return from read.",
       "severity": "S"
     },
@@ -1560,7 +1575,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers a 1,025-byte ClientId with anything but the complete CONNACK 0x02, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "the 1,025-byte ClientId can receive 0x02 while the watchdog supplies the only close during a reader pause => require the EOF/reset observation itself to precede the cutoff.",
       "severity": "S",
       "reference": {
@@ -1590,7 +1608,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that, after the complete refusing CONNACK 0x01 or 0x02, does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline would fail this."
+      },
       "finding": "after either tested nonzero CONNACK, raw_close_by can accept overdue watchdog EOF => apply the post-read clock check to both return codes.",
       "severity": "S",
       "reference": {
@@ -2288,7 +2309,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B, or whose complete 0x9B and raw close are not both observed before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "sending the profile’s 0x9B but leaving the socket open until the watchdog can pass under a delayed final read => check the absolute deadline after receiving EOF/reset.",
       "severity": "S",
       "reference": {
@@ -2587,7 +2611,10 @@
         "test": "a_legacy_identical_subscribe_replaces_and_replays",
         "package": "mqttiumd",
         "target": "retained_wire",
-        "path": "a_legacy_identical_subscribe_replaces_and_replays"
+        "path": "a_legacy_identical_subscribe_replaces_and_replays",
+        "features": [
+          "test-hooks"
+        ]
       },
       "assertion": "resubscribe-replaces",
       "mutant": {
@@ -2598,7 +2625,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that does not replay the retained message on an identical 3.1.1 SUBSCRIBE, or loses, repeats or reorders numbered publications written while the replacement's store command is held (and those after it), would fail this."
+      },
       "finding": "the signal after publication 20 establishes no overlap with replacement: packets 21–200 can all route outside the interval where a broker temporarily removes the subscription => hold replacement pending, establish that a numbered publication enters during that interval, then release and verify delivery.",
       "severity": "S"
     },
@@ -2795,7 +2825,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers a CONNECT named MQIsdp otherwise than with nothing or a complete CONNACK 0x84, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "ignoring MQIsdp until the watchdog closes the socket can pass as a bare refusal if the reader resumes late => reject any terminal read observed beyond the absolute cutoff."
     },
     {
@@ -2976,7 +3009,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker whose complete CONNACK 0x85 is not followed by its raw close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline would fail this."
+      },
       "finding": "a complete 0x85 followed only by watchdog closure can pass if the final reader is descheduled => check elapsed time after the raw EOF/reset.",
       "reference": {
         "mosquitto": "2.1.4",
@@ -3005,7 +3041,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers a 3.1.1 CONNECT named MQIsdp, mqtt or MQTTx with any packet, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "a broker that ignores one of the three incorrect names can receive credit for the watchdog’s bare EOF after a reader pause => verify the deadline after observing EOF/reset.",
       "severity": "L"
     },
@@ -3029,7 +3068,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers a 3.1.1 CONNECT with the reserved flag set with any byte, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "ignoring the reserved CONNECT bit until the watchdog closes can still pass if the reader pauses after setting its timeout => add a scripted case that pauses the reader at that point and require the late EOF to count as timeout."
     },
     {
@@ -4171,7 +4213,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that holds a Will intent for a 3.1.1 connection without a Will, while connected or at its loss (a Will is published only from one, whatever its topic), or publishes anything on any # topic then, would fail this."
+      },
       "finding": "a broker that has no stored Will while connected but generates a $-topic Will at loss passes both the pre-loss store check and the # subscription => observe publication attributable to that session at loss, independently of topic matching.",
       "severity": "S"
     },
@@ -4269,7 +4314,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that answers an unsupported Authentication Method otherwise than with nothing or a complete CONNACK 0x8C or 0x87, or does not close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline, would fail this."
+      },
       "finding": "watchdog EOF can masquerade as silent rejection of the unsupported method, or as closure after 0x8C or 0x87, if the reader resumes late => apply the post-read deadline check on both paths.",
       "severity": "S"
     },
@@ -5488,7 +5536,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker whose 3.1.1 SUBACK codes are not 0x00, 0x80, 0x01, 0x02 for c/0, a 1,100-byte filter the profile cannot store, c/1 and c/2, as each granted filter delivers a QoS 2 publication at its grant and the store holds no route for the refused one, would fail this."
+      },
       "finding": "returning 0x80 but installing the literal filter $share/g/s passes because the witness publishes to s; ADR 0049 identifies $share/g/s as an ordinary MQTT 3.1.1 filter => probe the literal topic through the marker or inspect the session’s routes.",
       "severity": "S"
     },
@@ -5859,7 +5910,10 @@
         "test": "an_identical_subscribe_with_retain_handling_0_resends_the_retained_message",
         "package": "mqttiumd",
         "target": "retained_wire",
-        "path": "an_identical_subscribe_with_retain_handling_0_resends_the_retained_message"
+        "path": "an_identical_subscribe_with_retain_handling_0_resends_the_retained_message",
+        "features": [
+          "test-hooks"
+        ]
       },
       "assertion": "rh0-resubscribe-resends",
       "mutant": {
@@ -5870,7 +5924,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that does not resend the retained message on an identical SUBSCRIBE with Retain Handling 0, or loses, repeats or reorders numbered publications written while the replacement's store command is held (and those after it), would fail this."
+      },
       "finding": "the mutant kills retained replay, but all 200 publications can route outside the replacement interval and leave a temporary routing gap untested => establish a publication pending during replacement and verify its delivery alongside the RH0 retained replay.",
       "severity": "S"
     },
@@ -6183,14 +6240,17 @@
       },
       "assertion": "will-removed-after-normal-disconnect",
       "mutant": {
-        "runtime": "will-kept-after-normal-disconnect"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-normal-kept.mutant"
       },
-      "mutant_does": "After DISCONNECT 0x00 the Will is not removed; the close is served as a loss",
+      "mutant_does": "The Will of a session ended by a normal DISCONNECT is neither published nor deleted from the store",
       "review": {
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that leaves the Will stored in the surviving session after DISCONNECT 0x00 (seen in the store before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
+      },
       "finding": "the mutant leaves zero stored Wills in its kill receipt; publication after converting normal disconnect into loss kills the assertion, so omitted removal is never exercised => preserve normal close intent and mutate deletion of the stored Will.",
       "severity": "S"
     },
@@ -6214,7 +6274,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that publishes a Will more than once, or keeps it in its store after its publication (seen before the session resumes), would fail this."
+      },
       "finding": "retaining the Will through a second publication and then deleting it passes if both publications precede the first marker: the initial batch checks only any(gone) => count distinct Will publications across that batch and the later observation, retaining the pre-resume store check.",
       "severity": "S"
     },
@@ -7486,7 +7549,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker that publishes a 3.1.1 Will more than once, or keeps it in its store after its publication (seen before the CleanSession 0 session resumes), would fail this."
+      },
       "finding": "the same helper accepts two initial Will publications followed by deletion before store inspection => require exactly one distinct Will publication across both observation periods and an empty Will row before resume."
     },
     {
@@ -7660,7 +7726,10 @@
         "verdict": "weaker",
         "source": "audit:wave 3 (46aed480)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7b188297",
+        "excludes": "A broker whose complete refusing CONNACK (0x83, 0x85, 0x8C, 0x9B) is not followed by its raw close before one deadline 1.5 s after the moment before the TCP connect, every observation (a frame, end of stream, a reset) counted only if the clock read after its read is still before the deadline would fail this."
+      },
       "finding": "a delayed final read can credit watchdog closure after any of the four refusals, and the table still omits the named 0x80 boundary => enforce the deadline after the raw read and exercise 0x80 at the refusal decision if it cannot be provoked on the wire."
     },
     {

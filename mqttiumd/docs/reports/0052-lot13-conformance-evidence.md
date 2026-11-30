@@ -361,19 +361,47 @@ and a partial frame was taken for a close. Rework (`fbcb0ad6`):
   of `packet_rules_wire.rs` and `strings_will_wire.rs` still read a frame
   with their own timeout (no watchdog applies to a connected peer there).
 
+**Wave 4, the last rework of these claims in this lot.** At `46aed480` the
+reviewer certified 3 and refused 21. At `7b188297`:
+
+- *Late is not closed.* The lowest read of `connect_wire.rs` takes the
+  clock after every read returns; a byte, end of stream or a reset seen
+  once the deadline has passed is `Late`, a failure distinct from a close
+  (the thread may have been descheduled between computing the timeout and
+  reading). Past the deadline a read only looks at what is already there.
+  The helper test adds three scripted cases: end of stream read after the
+  deadline, a refusal's close read after it, a frame read after it. The
+  fourteen refusal claims record it. The named 0x80 boundary of 5.0
+  `3.2.2-7` is not added: this broker writes CONNACK 0x80 only when the
+  store rejects a session open for a reason other than capacity, which no
+  client can provoke without a fault.
+- *Replacement overlap by construction* (3.1.1 `3.8.4-3`, 5.0 `3.8.4-4`):
+  the identical SUBSCRIBE is held at the test barrier
+  `subscription.prepared`; numbered publications are written while it is
+  held, then it is released; every number must arrive once, in order. The
+  witnesses are built with `test-hooks`.
+- *Wills:* 5.0 `3.1.2-10` (normal DISCONNECT) is killed by a new store
+  diff mutant that keeps the Will without publishing it, so the store check
+  decides; 5.0 and 3.1.1 `3.1.2-10` (published) require exactly one Will
+  publication and an empty store after it; 3.1.1 `3.1.2-12` checks the
+  store at the loss as well.
+- *3.1.1 `3.8.4-5`:* the refused filter is one the profile cannot store
+  (1,100 bytes, 0x80 at level 4; `$share/g/s` is an ordinary 3.1.1 filter
+  under record 0049), and the store holds no route for it.
+
 Claims by review status after this wave:
 
 | Version | certified | needs-A | needs-B | fixed, awaiting review | unreviewed |
 | - | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 93 | 26 | 59 | 13 | 2 |
-| MQTT 3.1.1 | 64 | 8 | 25 | 11 | 2 |
+| MQTT 5.0 | 95 | 26 | 59 | 11 | 2 |
+| MQTT 3.1.1 | 65 | 8 | 25 | 10 | 2 |
 
 Rows by grade (a row is certified only when every claim it cites is):
 
 | Version | direct: certified | direct: killed-unreviewed | partial | not reviewed |
 | - | -: | -: | -: | -: |
-| MQTT 5.0 | 87 | 91 | 10 | 2 |
-| MQTT 3.1.1 | 58 | 43 | 11 | 1 |
+| MQTT 5.0 | 89 | 89 | 10 | 2 |
+| MQTT 3.1.1 | 59 | 42 | 11 | 1 |
 
 ## 4. Product changes the lot caused
 
@@ -523,7 +551,7 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
   needs a record, which is the owner's. Proposed text in the annex below.
 - **The work list of the full review** (section 3a): 34 claims need a
   correction (A) and 84 a completion (B), each with the reviewer's finding
-  in `claims.json`; the 24 fixed and awaiting review and the four outside the pass
+  in `claims.json`; the 21 fixed and awaiting review and the four outside the pass
   wait for an independent reading. Facility still to build: a logical
   clock (b).
 - The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
