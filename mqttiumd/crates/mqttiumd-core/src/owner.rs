@@ -3810,12 +3810,12 @@ impl Owner {
         reply: &StoreReply,
         draft: &mut Draft,
     ) -> Result<Change, Stop> {
-        // The planned change is returned where it was planned: it is only
-        // read here.
-        let planned = self.plan_result_change(effect, operation, reply, draft);
+        // Without a held answer the result plan is the plan: its change is
+        // written straight into the place of this one's.
         if self.held_answers == 0 {
-            return planned;
+            return self.plan_result_change(effect, operation, reply, draft);
         }
+        let planned = self.plan_result_change(effect, operation, reply, draft);
         let (index, seen) = match &planned {
             Ok(
                 Change::Committed { slot, .. }
