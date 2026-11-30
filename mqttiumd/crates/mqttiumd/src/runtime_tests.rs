@@ -13,6 +13,14 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 
+/// How long a test waits for what must happen: the boot of a store, an
+/// answer of the writer, a state the runtime reaches. Bounds of one to
+/// three seconds were exceeded by the durable commits of a store when the
+/// tests of this file ran together on a slow disk. A long bound costs
+/// nothing where the thing happens, and only delays the report of a real
+/// failure.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct Directory(PathBuf);
@@ -153,11 +161,7 @@ fn with_runtime_at(
         ),
     };
     let mut writer = writer.unwrap();
-    let boot = writer
-        .boot
-        .recv_timeout(Duration::from_secs(3))
-        .unwrap()
-        .unwrap();
+    let boot = writer.boot.recv_timeout(PATIENCE).unwrap().unwrap();
     let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
     let mut authority =
         OwnerAuthority::from_grant(boot.grant, nz(1 + u32::try_from(shards).unwrap())).unwrap();
@@ -341,7 +345,7 @@ fn with_runtime_at(
                 .writer
                 .threaded_mut()
                 .receiver
-                .recv_timeout(Duration::from_secs(3))
+                .recv_timeout(PATIENCE)
                 .unwrap()
             else {
                 panic!("recovery response");
@@ -507,7 +511,7 @@ fn pump(runtime: &mut Runtime<'_>) {
 
 #[track_caller]
 fn until(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
-    until_within(runtime, Duration::from_secs(1), condition);
+    until_within(runtime, PATIENCE, condition);
 }
 
 /// `until` for a wait that spans several durable commits, one after the
@@ -1682,7 +1686,7 @@ fn expiring_received_puback_disconnect_preserves_exact_durable_finish() {
             let receipt = runtime.peers[&subscriber]
                 .io
                 .written
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(PATIENCE)
                 .unwrap();
             genuine_started |= matches!(&receipt, net::Written::Started { correlation: Some((effect, key)) } if *effect == target.frame && *key == connection);
             let complete = matches!(&receipt, net::Written::Complete { correlation: Some((effect, key)), .. } if *effect == target.frame && *key == connection);
@@ -3180,7 +3184,7 @@ fn a_new_identifier_after_received_puback_does_not_exceed_receive_maximum() {
         } = runtime.peers[&generation]
             .io
             .incoming
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(PATIENCE)
             .unwrap()
         else {
             panic!("network PUBLISH");
@@ -3236,7 +3240,7 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
         } = runtime.peers[&generation]
             .io
             .incoming
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(PATIENCE)
             .unwrap()
         else {
             panic!("network PUBLISH");
@@ -4013,7 +4017,7 @@ fn a_full_ordinary_lane_still_collects_an_authentic_writer_reply() {
             .writer
             .threaded_mut()
             .receiver
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(PATIENCE)
             .unwrap();
         assert!(matches!(
             &response,
@@ -4418,7 +4422,7 @@ fn a_frozen_reader_clock_error_or_domain_change_cannot_refresh_a_timed_publish()
             } = runtime.peers[&generation]
                 .io
                 .incoming
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(PATIENCE)
                 .unwrap()
             else {
                 panic!("actual framed PUBLISH");
@@ -4479,7 +4483,7 @@ fn an_untimed_packet_does_not_acquire_a_reader_clock_dependency() {
         } = runtime.peers[&generation]
             .io
             .incoming
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(PATIENCE)
             .unwrap()
         else {
             panic!("actual PINGREQ");
@@ -6270,7 +6274,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
             let mut admission_released = false;
             for _ in 0..=IN_FLIGHT {
                 let response = worker_receiver
-                    .recv_timeout(Duration::from_secs(3))
+                    .recv_timeout(PATIENCE)
                     .expect("the real worker completes an accepted admission");
                 let admission = matches!(
                     &response,
@@ -8784,13 +8788,13 @@ fn overlapping_same_client_will_connects_leave_the_replacement_connected() {
             .writer
             .threaded_mut()
             .control_receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(PATIENCE)
             .unwrap();
         let two = runtime
             .writer
             .threaded_mut()
             .control_receiver
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(PATIENCE)
             .unwrap();
         assert!(matches!(
             &one,
@@ -9155,7 +9159,7 @@ fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
                 runtime.peers[&generation]
                     .io
                     .incoming
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(PATIENCE)
                     .unwrap(),
             );
         }
@@ -9421,7 +9425,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
             // Take the real socket receipt before the reactor can see it.
             let wire = &runtime.peers[&slow].io.written;
             let old_completion = loop {
-                match wire.recv_timeout(Duration::from_secs(1)).unwrap() {
+                match wire.recv_timeout(PATIENCE).unwrap() {
                     net::Written::Complete {
                         correlation: Some((effect, connection)),
                         bytes,
@@ -9505,7 +9509,7 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 .writer
                 .threaded_mut()
                 .receiver
-                .recv_timeout(Duration::from_secs(1))
+                .recv_timeout(PATIENCE)
                 .unwrap();
             let Response::Store {
                 effect,
