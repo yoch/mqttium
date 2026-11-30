@@ -964,5 +964,141 @@ class PgoReleaseVerdictsAndArtifact(unittest.TestCase):
                 )
 
 
+class SingleOwnerPgoAndPeerCost(unittest.TestCase):
+    """One PGO build trained on both runtimes, a held-out single-owner cell, and peer cost beside broker CPU."""
+
+    def setUp(self) -> None:
+        self.cfg = gate.load_config()
+        self.manifest = json.loads(gate.DEFAULT_PGO_MANIFEST.read_text())
+
+    def _single_owner_pairs_entry(self, manifest: dict) -> dict:
+        for entry in manifest["training"]:
+            if entry["io_mode"] == "single-owner" and "pairs" in entry["runs"][0]["argv"]:
+                return entry
+        raise AssertionError("no single-owner pairs training shape")
+
+    def test_real_manifest_trains_both_runtimes_and_covers_the_single_owner_loop(self) -> None:
+        summary = gate.validate_pgo_manifest(self.manifest, self.cfg)
+        self.assertEqual(summary["io_modes"], ["single-owner", "threaded"])
+        self.assertIn("so-pairs-4-q1", summary["held_out_cells"])
+        self.assertTrue(summary["profile_coverage"]["single-owner"])
+        for entry in self.manifest["training"]:
+            for run in entry["runs"]:
+                io = gate._argv_value(run["argv"], "--io-threads")
+                self.assertEqual(io == "0", entry["io_mode"] == "single-owner", entry["id"])
+
+    def test_pgo_release_judges_the_single_owner_cell_under_io_threads_0(self) -> None:
+        points, _, _ = gate.expand_profile_points(self.cfg, "pgo-release", "x86-atom")
+        so = [p for p in points if p.shape_id == "so-pairs-4-q1"]
+        self.assertEqual([p.point_id for p in so], ["so-pairs-4-q1@5000"])
+        self.assertEqual(so[0].params["io_threads"], 0)
+        self.assertEqual((so[0].params["pairs"], so[0].params["qos"], so[0].params["payload_bytes"]), (4, 1, 256))
+        self.assertNotIn("description", so[0].params)
+
+    def test_training_the_held_out_single_owner_cell_at_any_rate_fails(self) -> None:
+        for cases in ("4:1:5000", "4:1:9000", "2:1:2000,4:1:300000"):
+            broken = copy.deepcopy(self.manifest)
+            entry = self._single_owner_pairs_entry(broken)
+            argv = entry["runs"][0]["argv"]
+            argv[argv.index("--cases") + 1] = cases
+            argv[argv.index("--payload") + 1] = "256"
+            with self.assertRaisesRegex(ValueError, "PGO held-out cell"):
+                gate.validate_pgo_manifest(broken, self.cfg)
+        # The same pairs and QoS with another payload, or under the threaded runtime, is another cell.
+        other = copy.deepcopy(self.manifest)
+        argv = self._single_owner_pairs_entry(other)["runs"][0]["argv"]
+        argv[argv.index("--cases") + 1] = "4:1:5000"
+        argv[argv.index("--payload") + 1] = "1024"
+        gate.validate_pgo_manifest(other, self.cfg)
+        self.assertEqual(gate.training_argv_cells(["--driver", "pairs", "--cases", "4:1:4000"]), [(2, 4, 1, 256)])
+
+    def test_io_mode_must_match_the_argv_and_be_declared(self) -> None:
+        broken = copy.deepcopy(self.manifest)
+        argv = self._single_owner_pairs_entry(broken)["runs"][0]["argv"]
+        argv[argv.index("--io-threads") + 1] = "2"
+        with self.assertRaisesRegex(ValueError, "lacks --io-threads 0"):
+            gate.validate_pgo_manifest(broken, self.cfg)
+        broken = copy.deepcopy(self.manifest)
+        broken["training"][0]["runs"][0]["argv"] = [
+            "0" if a == "2" and i and broken["training"][0]["runs"][0]["argv"][i - 1] == "--io-threads" else a
+            for i, a in enumerate(broken["training"][0]["runs"][0]["argv"])
+        ]
+        with self.assertRaisesRegex(ValueError, "threaded but its argv runs --io-threads 0"):
+            gate.validate_pgo_manifest(broken, self.cfg)
+        broken = copy.deepcopy(self.manifest)
+        del broken["training"][0]["io_mode"]
+        with self.assertRaisesRegex(ValueError, "invalid io_mode"):
+            gate.validate_pgo_manifest(broken, self.cfg)
+
+    def test_single_owner_training_requires_loop_coverage_and_a_gated_mode_requires_training(self) -> None:
+        broken = copy.deepcopy(self.manifest)
+        del broken["profile_coverage"]
+        with self.assertRaisesRegex(ValueError, "without a single-owner profile_coverage"):
+            gate.validate_pgo_manifest(broken, self.cfg)
+        broken = copy.deepcopy(self.manifest)
+        broken["profile_coverage"]["single-owner"] = []
+        with self.assertRaisesRegex(ValueError, "profile_coverage"):
+            gate.validate_pgo_manifest(broken, self.cfg)
+        threaded_only = copy.deepcopy(self.manifest)
+        threaded_only["training"] = [e for e in threaded_only["training"] if e["io_mode"] == "threaded"]
+        for entry in threaded_only["training"]:
+            entry["weight"] = 1
+        threaded_only["training"][0]["weight"] += 100 - len(threaded_only["training"])
+        del threaded_only["profile_coverage"]
+        with self.assertRaisesRegex(ValueError, "gates io mode 'single-owner'"):
+            gate.validate_pgo_manifest(threaded_only, self.cfg)
+
+    def test_shape_io_threads_overrides_the_run_runtime(self) -> None:
+        self.assertEqual(gate.with_io_threads(["--io-threads", "2", "--x"], 0), ["--io-threads", "0", "--x"])
+        self.assertEqual(gate.with_io_threads(["--io-threads=1"], 0), ["--io-threads", "0"])
+        bad = copy.deepcopy(self.cfg)
+        next(s for s in bad["tier1_shapes"] if s["id"] == "so-pairs-4-q1")["tls"] = True
+        with self.assertRaisesRegex(ValueError, "single-owner"):
+            gate.validate_config(bad)
+
+    def test_generator_cpu_and_puback_latency_reach_the_cell_and_report(self) -> None:
+        row = _make_v2_pairs_row(cpu_s=0.75, window_deliveries=15000)
+        row["ack_ms"] = [0.21, 0.23, 0.24, 0.27]
+        p = gate.parse_driver_row(row)
+        self.assertAlmostEqual(p.generator_cpu_us_per_delivery, 60.0)  # 0.90 s / 15000
+        self.assertAlmostEqual(p.puback_p50_ms, 0.21)
+        self.assertAlmostEqual(p.puback_p99_ms, 0.24)
+        nagle = dict(row, ack_ms=[0.90, 0.91, 0.92, 1.67], generator_cpu_window_s=1.5)
+        q = gate.parse_driver_row(nagle)
+        rules = self.cfg["profiles"]["stop-rule"]["rules"]
+        v = gate.evaluate_stop_rule_cell("c", "s", "f", "x86-atom", 5000, [q], [p], rules)
+        self.assertAlmostEqual(v.gen_cpu_base_us, 100.0)
+        self.assertAlmostEqual(v.gen_cpu_cand_us, 60.0)
+        self.assertAlmostEqual(v.puback_p99_base_ms, 0.92)
+        self.assertAlmostEqual(v.puback_p50_cand_ms, 0.21)
+        m = gate.evaluate_matched_cell("c", "s", "f", "x86-atom", 5000, [p], [q], rules)
+        self.assertAlmostEqual(m.gen_cpu_cand_us, 100.0)
+        report = gate.build_report_dict(
+            profile="stop-rule", host_class="x86-atom", base="a", cand="b", mosquitto="m",
+            rules=rules, verdicts=[v, m], raw_runs=[],
+        )
+        text = gate.render_markdown_report(report)
+        self.assertIn("PUBACK p99", text)
+        self.assertIn("100.00→60.00", text)
+        self.assertIn("0.92→0.24", text)
+        matrix = {"deliv_fast_ms": [0.4, 0.8, 1.2, 1.8], "ack_fast_ms": [0.3, 0.5, 0.7, 0.9], "schema_version": 2,
+                  "window_deliveries": 100, "generator_cpu_window_s": 0.01}
+        self.assertAlmostEqual(gate.parse_driver_row(matrix).puback_p99_ms, 0.7)
+        self.assertAlmostEqual(gate.parse_driver_row(matrix).generator_cpu_us_per_delivery, 100.0)
+
+    def test_campaign_figures_carry_generator_cpu_and_puback(self) -> None:
+        row = dict(_make_v2_pairs_row(cpu_s=0.75, window_deliveries=15000), ack_ms=[0.2, 0.3, 0.4, 0.5])
+        f = camp.figures(row)
+        self.assertAlmostEqual(f["gen_cpu_us_per_delivery"], 60.0)
+        self.assertAlmostEqual(f["puback_p50_ms"], 0.2)
+        self.assertAlmostEqual(f["puback_p99_ms"], 0.4)
+        self.assertAlmostEqual(f["broker_cpu_us_per_delivery"], 50.0)
+
+    def test_mosquitto_runs_with_tcp_nodelay_in_both_runners(self) -> None:
+        for module in (rb, rm):
+            text = Path(module.__file__).read_text()
+            self.assertIn("set_tcp_nodelay true", text, module.__name__)
+
+
 if __name__ == "__main__":
     unittest.main()
