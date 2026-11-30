@@ -1,0 +1,20 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
+index 003868a2..f5f4ada4 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/will.rs
+@@ -463,10 +463,12 @@ pub(super) fn publish(
+         value.live_retain.as_ref(),
+         payload,
+     )?;
++    // MUTANT MQTT-3.1.2-10 (published): the published Will stays in the stored state.
+     if conn
+-        .prepare_cached("DELETE FROM wills WHERE id=?1 AND state=2")?
+-        .execute([value.will.to_be_bytes().as_slice()])?
+-        != 1
++        .prepare_cached("SELECT 1 FROM wills WHERE id=?1 AND state=2")?
++        .query([value.will.to_be_bytes().as_slice()])?
++        .next()?
++        .is_none()
+     {
+         return refused(RejectReason::PreconditionFailed);
+     }

@@ -532,6 +532,73 @@ fn rounds(
     payloads
 }
 
+/// MQTT-3.1.2-10, the "once it has been published" half: a Will is
+/// published when its connection is lost, then forty more marker rounds
+/// read no second copy: the Will was removed with its publication.
+fn will_published_once(level: u8, client_id: &[u8]) -> Vec<Vec<u8>> {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"once-subscriber");
+    subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, level, b"once-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(level, client_id, b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    drop(will);
+    let first = rounds(&mut subscriber, &mut publisher, level, b"w/t");
+    assert!(
+        first.iter().any(|p| p == b"gone"),
+        "conformance-guard: will-published ({} markers, no Will)",
+        first.len()
+    );
+    let mut after = Vec::new();
+    for round in 0..40u16 {
+        publish(
+            &mut publisher,
+            level,
+            200 + round,
+            b"w/t",
+            1,
+            false,
+            b"marker",
+        );
+        loop {
+            let read = forwarded(&mut subscriber, level);
+            let marker = read.payload == b"marker";
+            after.push(read.payload);
+            if marker {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    after
+}
+
+#[test]
+fn a_published_will_is_removed() {
+    let after = will_published_once(V5, b"once-will");
+    assert!(
+        after.iter().all(|p| p == b"marker"),
+        "conformance-assert: will-removed-once-published ({} read, {} Will)",
+        after.len(),
+        after.iter().filter(|p| *p == b"gone").count()
+    );
+}
+
+#[test]
+fn a_published_legacy_will_is_removed() {
+    let after = will_published_once(V311, b"once-legacy-will");
+    assert!(
+        after.iter().all(|p| p == b"marker"),
+        "conformance-assert: legacy-will-removed-once-published ({} read, {} Will)",
+        after.len(),
+        after.iter().filter(|p| *p == b"gone").count()
+    );
+}
+
 #[test]
 fn a_will_is_published_when_the_connection_is_lost() {
     let broker = Broker::start();

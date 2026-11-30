@@ -4206,6 +4206,23 @@
     },
     {
       "version": "5.0",
+      "statement": "MQTT-3.1.2-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_published_will_is_removed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_published_will_is_removed"
+      },
+      "assertion": "will-removed-once-published",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
+      },
+      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again"
+    },
+    {
+      "version": "5.0",
       "statement": "MQTT-1.5.4-3",
       "witness": {
         "kind": "native",
@@ -5077,6 +5094,23 @@
         "runtime": "legacy-will-kept-after-disconnect"
       },
       "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_published_legacy_will_is_removed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_published_legacy_will_is_removed"
+      },
+      "assertion": "legacy-will-removed-once-published",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
+      },
+      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again"
     },
     {
       "version": "3.1.1",
