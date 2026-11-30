@@ -2018,8 +2018,12 @@ impl Owner {
         self.unindex_slot_state(index);
     }
 
-    fn push_slot(&mut self, slot: Slot) -> Result<(), CoreFault> {
-        let index = self.slots.insert(slot).map_err(|_| CoreFault::StalePlan)?;
+    /// Adds the slot `make` builds, in its place of the table.
+    fn push_slot(&mut self, make: impl FnOnce() -> Slot) -> Result<(), CoreFault> {
+        let index = self
+            .slots
+            .insert_with(make)
+            .map_err(|_| CoreFault::StalePlan)?;
         self.index_slot(index);
         Ok(())
     }
@@ -4576,7 +4580,7 @@ impl Owner {
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;
-                let slot = Slot {
+                self.push_slot(|| Slot {
                     session,
                     packet_id,
                     exchange,
@@ -4590,8 +4594,7 @@ impl Owner {
                     release_preparations: 0,
                     state: SlotState::AdmissionPending(in_flight),
                     retired: false,
-                };
-                self.push_slot(slot)?;
+                })?;
                 if !inline_claims.is_empty() {
                     let Some(Input::Packet {
                         packet:
@@ -5059,7 +5062,7 @@ impl Owner {
                 };
                 let cost = Credits::new(PayloadBytes::ZERO, ExchangeSlots::new(1));
                 self.leases.restore(lease, cost).map_err(|_| STALE)?;
-                let slot = Slot {
+                self.push_slot(|| Slot {
                     session: exchange.session,
                     packet_id: *packet_id,
                     exchange: *exchange,
@@ -5073,8 +5076,7 @@ impl Owner {
                     release_preparations: 0,
                     state: SlotState::AwaitPubrel,
                     retired: false,
-                };
-                self.push_slot(slot)?;
+                })?;
             }
             // What an older epoch established about its operations
             // changes nothing here: a committed admission is found through
