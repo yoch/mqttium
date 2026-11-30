@@ -306,7 +306,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_wrong_protocol_name_is_refused_then_closed`): a level-5 CONNECT named MQIsdp gets no success CONNACK and the connection is closed (a second valid CONNECT on the socket meets EOF) (`protocol-name-refused`). Runtime mutant `protocol-name-unchecked` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed: the connection is closed without a CONNACK. Not asserted."
       },
       {
@@ -330,7 +330,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_protocol_level_is_refused_then_closed`): a CONNECT with Protocol Version 6 gets a refusal CONNACK (the broker answers a level other than 5 in the 3.1.1 format, return code 1, the MAY of the statement) and the connection is then closed: a second, valid CONNECT sent on the same socket is answered by EOF or a reset, never a CONNACK (`unsupported-level-closed`). Runtime mutant `unsupported-level-kept-open`: the refusal is written and the connection stays open. Previous note: Level 4 is served as MQTT 3.1.1. Any other level gets a 3.1.1-format CONNACK with return code 1 (asserted on the encoder) and the connection is closed; the closing path is asserted with another refusal cause."
       },
       {
@@ -531,7 +531,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire for both halves. DISCONNECT 0x00 (`crates/mqttiumd/tests/strings_will_wire.rs::the_will_is_removed_after_a_disconnect_0x00`): a connection with a Will (session expiry 0) sends DISCONNECT 0x00; the session ends with it, and 40 marker rounds on the Will Topic show only markers (`will-removed-after-normal-disconnect`, runtime mutant `will-kept-after-normal-disconnect`). Once published (`a_published_will_is_removed`, last wave of lot 13): a Will is published when its connection is lost, then 40 more marker rounds read no second copy (`will-removed-once-published`, store diff mutant `MQTT-3.1.2-10-published.mutant`: the published Will is not deleted, stays pending and is published again). Not exercised: the store row inspected directly, and a resumed session lost again after the publication. Previous note: The stored Will is gone after DISCONNECT 0x00 and after its publication."
       },
       {
@@ -1012,7 +1012,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_empty_client_id_is_refused_then_closed`): an empty ClientID gets CONNACK 0x85 (guard) and the connection is then closed (`client-id-refused-closed`). Runtime mutant `client-id-refusal-kept-open`. Not exercised: a ClientID above the profile's 1,024 bytes is refused with 0x95 (Packet too large); the closing is the same path. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) An empty ClientID gets CONNACK 0x85 and one above 1,024 bytes CONNACK 0x95, then the connection is closed. The MQTT 5 bytes for these two causes are not asserted."
       },
       {
@@ -1093,7 +1093,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_connect_with_bytes_after_its_last_field_is_closed`): an MQTT 5 CONNECT with one byte after its ClientID (no Will, User Name or Password flag) is not answered by a success CONNACK and the connection is closed (`malformed-connect-closed`); runtime mutant `connect-trailing-fields-accepted` lets the trailing byte through. Other malformations (`a_will_flag_without_its_will_payload_is_closed`, the 3.1.1 Will-flag tests) are separate claims. Previous note: Codec level: malformed and contradictory CONNECT packets are refused. On the socket, the close of a refused CONNECT that gets no CONNACK is asserted with a well-formed one; no runtime test sends a malformed CONNECT."
       },
       {
@@ -1458,7 +1458,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_will_qos_beyond_the_profile_is_refused_then_closed`): a CONNECT with the Will Flag and Will QoS 2 (the profile's Will supports QoS 1 only) gets a CONNACK with reason 0x9B (QoS not supported, the code the statement recommends) and the connection is then closed (a second CONNECT on the socket is answered by EOF) (`will-qos-refused`), with reason 0x9B (`will-qos-not-supported`, runtime mutant `will-qos-reason-unspecific`: 0x83). Runtime mutant `will-qos2-accepted`: Will QoS 2 taken for 1, success CONNACK. Product change in slice 4 (test first): the reason was 0x83 (Implementation specific error); MQTT 3.1.1 keeps return code 3 (`a_legacy_will_qos_beyond_the_profile_gets_return_code_3_then_close`). Previous note: A Will QoS of 0 or 2 is beyond what the broker stores and the CONNECT is refused, with reason 0x83 rather than the recommended 0x9B; the closing path is asserted with another profile refusal."
       },
       {
@@ -2866,7 +2866,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
@@ -4592,7 +4592,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_unsupported_authentication_method_is_refused_then_closed`): a CONNECT with Authentication Method SCRAM-SHA-1 gets an error CONNACK (0x8C, guard) and the connection is then closed (`auth-method-refused-closed`). Runtime mutant `auth-method-refusal-kept-open`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:properties, mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A CONNECT with an Authentication Method is refused with CONNACK 0x8C and closed (0x83 before 81acd13). `unsupported_features_are_refused_with_their_own_reason` asserts the reason the decoder gives; no Rust test asserts the closure, which the compatibility scenario `connect/authentication-method-v5` observes on a socket."
       },
       {
@@ -5067,7 +5067,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_wrong_protocol_name_is_not_accepted`, level 4): a CONNECT named MQIsdp is not accepted (no success CONNACK) and the connection is closed (`legacy-protocol-name-refused`). Runtime mutant `legacy-protocol-name-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Any other protocol name is malformed and the connection is closed. Not asserted."
       },
       {
@@ -5087,7 +5087,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_unacceptable_protocol_level_gets_return_code_1_then_close`): a CONNECT with Protocol Level 3 is answered by exactly the CONNACK [0x00, 0x01] (`unacceptable-level-code-1`), then the connection is closed (a second CONNECT on the socket gets EOF; asserted, its own mutant is the 5.0 row's). Runtime mutant `legacy-unacceptable-level-code`: return code 3. Previous note: A level other than 4 or 5 is answered with return code 0x01, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
@@ -5103,7 +5103,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`, level 4): a CONNECT with the reserved flag set is closed without any packet (`malformed-connect-no-connack`, shared with MQTT-3.1.4-1). Runtime mutant `legacy-connect-reserved-flag-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) A set reserved flag is `ReservedConnectFlag`, malformed, closed without a CONNACK. Not asserted."
       },
       {
@@ -5584,7 +5584,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected`): a level-4 CONNECT with CleanSession 0 and a zero-byte ClientId is answered by exactly [0x00, 0x02] (`empty-id-code-2`), then the connection is closed (second CONNECT answered by EOF). Runtime mutant `empty-client-id-not-authorized`: return code 5. Previous note: A zero-length ClientID with CleanSession 0 is answered with return code 0x02, asserted on the encoder; the socket path that writes it and closes is asserted with an MQTT 5 refusal only."
       },
       {
@@ -5604,7 +5604,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_rejected_client_id_is_identifier_rejected`): a level-4 ClientId of 1025 bytes (the profile admits 1024) is answered by exactly [0x00, 0x02] (`rejected-id-code-2`), then the connection is closed. Runtime mutant `legacy-long-client-id-not-authorized`: return code 5. The empty ClientId is the 3.1.3-8 row's case. Previous note: A refused ClientID (empty, or above 1,024 bytes) maps to return code 0x02; the empty case is asserted on the encoder."
       },
       {
@@ -5869,7 +5869,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_is_followed_by_a_close`): after the nonzero CONNACK of a refused level-4 CONNECT (empty ClientId, CleanSession 1, refused by this profile: return code 2), a second, valid CONNECT on the same socket is answered by EOF or a reset (`refusal-closed`), so the close is observed, not inferred from silence. Runtime mutant `legacy-refusal-kept-open`: the refusal is written, the connection stays open and the second CONNECT is accepted. Previous note: After a refusing CONNACK the connection is gone. The test refuses an MQTT 5 CONNECT; the same lines write and close for 3.1.1."
       },
       {
@@ -6410,7 +6410,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_identical_subscribe_replaces_and_replays`, level 4): a subscriber holding r/s at QoS 1 (retained replay read, guard) subscribes r/s again at QoS 0 (SUBACK [0]); then a live QoS 1 publication and a fence are sent; before the fence it reads exactly the retained message re-sent at QoS 0 with RETAIN 1, then the live one once, at QoS 0 (`resubscribe-replaces`): replaced (new QoS, no second route) and replayed. Store diff mutant `MQTT-3.8.4-3.mutant`: no replay for an identical filter already held. Trap: the live publication must wait for the second SUBACK, else it may be routed under the old subscription (QoS 1), which is allowed. Previous note: One route remains after a repeated filter, its retained messages are replayed and a delivery already owed survives. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6462,7 +6462,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_suback_has_a_return_code_per_filter`, level 4): the SUBACK of three filters has three return codes, each a granted QoS or 0x80 (`legacy-code-per-filter`). Runtime mutant `legacy-suback-code-dropped`. Previous note: One return code per filter: the granted QoS, or 0x80 for any failure."
       },
       {

@@ -610,6 +610,15 @@ fn stored_wills(broker: &Broker, client_id: &[u8], want: usize) -> usize {
     }
 }
 
+/// What `stored_wills` found, in words for a failure message.
+fn wills_found(count: usize) -> String {
+    if count == usize::MAX {
+        "the store refused by its reader (no proof that the Will is gone)".to_owned()
+    } else {
+        format!("{count} Will(s) stored")
+    }
+}
+
 /// Up to 40 rounds of a fresh marker on `topic`, 50 ms apart; returns the
 /// payloads `subscriber` read, stopping early once a "gone" is read.
 fn rounds(
@@ -907,7 +916,8 @@ fn the_will_is_removed_after_a_disconnect_0x00() {
     let dormant = stored_wills(&broker, b"will-removed", 0);
     assert!(
         dormant == 0,
-        "conformance-assert: will-removed-after-normal-disconnect ({dormant} Will stored after the DISCONNECT)"
+        "conformance-assert: will-removed-after-normal-disconnect ({} after the DISCONNECT)",
+        wills_found(dormant)
     );
     let payloads = rounds(&mut subscriber, &mut publisher, V5, b"w/t");
     let mut again = Client::open(&broker);
