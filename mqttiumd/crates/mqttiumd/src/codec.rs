@@ -205,7 +205,11 @@ pub fn header(bytes: &[u8], max_packet: usize) -> Result<Option<Header>, Error> 
             .checked_add(usize::from(byte & 0x7f) << (digit * 7))
             .ok_or_else(|| oversized("RemainingLengthOverflow"))?;
         if byte & 0x80 == 0 {
-            if digit > 0 && byte == 0 {
+            #[cfg(feature = "mutants")]
+            let accepted = crate::mutant::noncanonical_remaining_length_accepted(digit, byte);
+            #[cfg(not(feature = "mutants"))]
+            let accepted = false;
+            if digit > 0 && byte == 0 && !accepted {
                 return Err(malformed("NonCanonicalRemainingLength"));
             }
             let encoded_len = digit + 2;
@@ -263,6 +267,10 @@ impl<'a> Cursor<'a> {
             let byte = self.byte()?;
             value |= u32::from(byte & 0x7f) << (digit * 7);
             if byte & 0x80 == 0 {
+                #[cfg(feature = "mutants")]
+                if digit > 0 && byte == 0 && crate::mutant::noncanonical_variable_accepted() {
+                    return Ok(value);
+                }
                 return if digit > 0 && byte == 0 {
                     Err(malformed("NonCanonicalVariableInteger"))
                 } else {
@@ -2055,6 +2063,10 @@ pub fn encode_frame_bytes(
             packet_id,
             reason: PubackReason::Success | PubackReason::NoMatchingSubscribers,
         } => {
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::inbound_ack_identifier(version, 0x40, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
             Ok(FrameBytes::from_slice(&[0x40, 2, high, low]))
         }

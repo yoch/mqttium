@@ -656,6 +656,25 @@ fn a_legacy_pubrec_carries_the_identifier_of_its_publish() {
     );
 }
 
+/// MQTT 3.1.1 MQTT-2.3.1-6 for the acknowledgements the server writes to a
+/// publisher: the PUBACK and the PUBREC carry the identifier of the
+/// PUBLISH they answer (the PUBREL half is witnessed in
+/// `resume_phases_wire.rs`).
+#[test]
+fn a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish() {
+    let ([puback, pubrec, _], _, _) = exchanges(V311);
+    assert_eq!(
+        ack_of(&puback, 0x40),
+        Some([0x0a, 0x0b]),
+        "conformance-assert: legacy-puback-same-identifier ({puback:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubrec, 0x50),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: legacy-pubrec-same-identifier ({pubrec:02x?})"
+    );
+}
+
 #[test]
 fn every_acknowledgement_keeps_the_identifier_of_its_publish() {
     let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);

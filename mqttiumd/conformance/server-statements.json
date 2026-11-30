@@ -79,6 +79,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_property_length_on_more_bytes_than_needed_is_refused",
+            "assertion": "noncanonical-property-length-refused"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_remaining_length_on_more_bytes_than_needed_is_refused",
+            "assertion": "noncanonical-remaining-length-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "remaining_length_is_canonical_and_at_most_four_bytes"
           },
@@ -91,8 +101,9 @@
             "test": "expiry_overhead_counts_remaining_length_boundary_growth"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "A non-minimal Remaining Length is malformed and closes the connection; sent lengths are checked at the 128 and 16,384 boundaries. The same rule for a Property Length (`Cursor::variable`) is not asserted."
+        "evidence_kind": "direct",
+        "note": "Certified on the wire for both Variable Byte Integers a client sends: a PINGREQ whose Remaining Length 0 is written C0 80 00 is refused, C0 00 gets a PINGRESP (`crates/mqttiumd/tests/packet_rules_wire.rs::a_remaining_length_on_more_bytes_than_needed_is_refused`, `noncanonical-remaining-length-refused`, runtime mutant `remaining-length-noncanonical-accepted` in `codec::header`); a QoS 1 PUBLISH whose Property Length 0 is written 80 00 is refused, the same PUBLISH with 00 gets a PUBACK (`a_property_length_on_more_bytes_than_needed_is_refused`, `noncanonical-property-length-refused`, runtime mutant `variable-integer-noncanonical-accepted` in `Cursor::variable`). The lengths the broker writes are checked by the codec tests cited below. Previous note: A non-minimal Remaining Length is malformed and closes the connection; sent lengths are checked at the 128 and 16,384 boundaries. The same rule for a Property Length (`Cursor::variable`) is not asserted.",
+        "certification": "certified"
       },
       {
         "id": "MQTT-1.5.7-1",
@@ -924,6 +935,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "client_ids_of_1_to_23_allowed_characters_are_accepted",
+            "assertion": "allowed-id-accepted-v5"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "supported_will_preserves_owned_bytes_and_redacts_debug"
           },
@@ -936,8 +952,9 @@
             "test": "capacity_blocked_publish_does_not_starve_another_clients_release_or_result"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "The decoder accepts the identifiers `plain` and `small`, and the runtime opens a session for `first` and for `second` and serves a QoS 2 exchange on them. That is four identifiers of five or six lower-case letters: lengths 1 and 23, digits and upper-case letters are not exercised, and no test sends such a CONNECT on a socket and reads CONNACK 0 (the runtime test checks the type of the CONNACK, not its reason). The tests cited before used identifiers outside the domain of the statement, a hyphen or 1,024 bytes (independent audit of 8e4303d, 21 November 2026). On the mTLS listener the ClientID must also be granted to the certificate."
+        "evidence_kind": "direct",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::client_ids_of_1_to_23_allowed_characters_are_accepted`): level-5 CONNECTs with ClientIDs of 23 bytes (digits, lower and upper case, three chunks of the 62 allowed characters) and of 1 byte (q, 7, Z) each get a success CONNACK (`allowed-id-accepted-v5`). Runtime mutant `client-id-limit-22`. On the mTLS listener the ClientID must also be granted to the certificate. Previous note: The decoder accepts the identifiers `plain` and `small`, and the runtime opens a session for `first` and for `second` and serves a QoS 2 exchange on them. That is four identifiers of five or six lower-case letters: lengths 1 and 23, digits and upper-case letters are not exercised, and no test sends such a CONNECT on a socket and reads CONNACK 0 (the runtime test checks the type of the CONNACK, not its reason). The tests cited before used identifiers outside the domain of the statement, a hyphen or 1,024 bytes (independent audit of 8e4303d, 21 November 2026). On the mTLS listener the ClientID must also be granted to the certificate.",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.1.3-6",
@@ -1333,12 +1350,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_refusing_connack_is_followed_by_the_close",
+            "assertion": "refusing-connack-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_validated_unsupported_connect_flushes_its_bounded_failure_before_close"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "After a refusing CONNACK the connection is gone."
+        "evidence_kind": "direct",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusing_connack_is_followed_by_the_close`): a level-5 CONNECT with a User Name (outside the profile) gets CONNACK 0x83 (guard) and the connection is then closed: a second CONNECT on it reads the close (`refusing-connack-closed`). Runtime mutant `connect-outside-profile-kept-open`. The other refusals (0x84, 0x85, 0x8C, 0x9B) have their own close claims under MQTT-3.1.2-2, MQTT-3.1.3-8, MQTT-4.12.0-1 and MQTT-4.13.2-1. Previous note: After a refusing CONNACK the connection is gone.",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.2.2-8",
@@ -4899,6 +4922,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish",
+            "assertion": "legacy-pubrec-same-identifier"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish",
+            "assertion": "legacy-puback-same-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
             "test": "a_resumed_sender_continues_each_phase_with_its_original_identifier_v311",
             "assertion": "pubrel-same-identifier"
@@ -4916,8 +4949,9 @@
             "test": "rule_inbound_qos2_release_pending_committed_complete"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `pubrel-same-identifier` (the server's PUBREL carries B's identifier); diff mutant `MQTT-2.3.1-6.mutant`. Partial: the identifiers of the server's PUBACK and PUBREC to the publisher are asserted by the witness's client but no mutant changes them. Previous note: The 3.1.1 acknowledgements are two bytes of identifier; the core gives them the identifier of the exchange."
+        "evidence_kind": "direct",
+        "note": "Certified on all three halves (remainder wave): the server's PUBREL carries the identifier of the PUBLISH it releases (`resume_phases_wire.rs`, `pubrel-same-identifier`, diff mutant `MQTT-2.3.1-6.mutant`), and the server's PUBACK and PUBREC to a level-4 publisher carry the identifiers of its QoS 1 (0x0a0b) and QoS 2 (0x0c0d) PUBLISH (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish`, `legacy-puback-same-identifier`, runtime mutant `legacy-puback-identifier-shifted`; `legacy-pubrec-same-identifier`, runtime mutant `legacy-pubrec-identifier-swapped`). Previous note: Witness (design 1, `crates/mqttiumd/tests/resume_phases_wire.rs`, level 4): a persistent QoS 2 subscriber goes away; A (QoS 1), B and C (QoS 2) are published and acknowledged to the publisher; on resume (Session Present 1) the three come before a fresh marker as first sends with distinct identifiers; PUBREC(B) alone is answered by PUBREL(B) within PINGREQ rounds, nothing else; after a clean broker restart on the same store, A and C come again as DUP PUBLISH and B as PUBREL with their original identifiers and payloads, before a marker; once every handshake ends the session has no outbound claim or obligation in SQLite and a last resume reads a fresh marker first. Certified at `pubrel-same-identifier` (the server's PUBREL carries B's identifier); diff mutant `MQTT-2.3.1-6.mutant`. Partial: the identifiers of the server's PUBACK and PUBREC to the publisher are asserted by the witness's client but no mutant changes them. Previous note: The 3.1.1 acknowledgements are two bytes of identifier; the core gives them the identifier of the exchange.",
+        "certification": "certified"
       },
       {
         "id": "MQTT-2.3.1-7",
@@ -7198,6 +7232,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_nul_in_a_topic_name_is_closed",
+            "assertion": "legacy-nul-topic-name-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-contract/src/topic.rs",
             "test": "independent_filter_grammar"
           },
@@ -7206,8 +7245,9 @@
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           }
         ],
-        "evidence_kind": "partial",
-        "note": "U+0000 is refused in every string and in the core's filter grammar."
+        "evidence_kind": "direct",
+        "note": "Certified on the wire at level 4 for Topic Names (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_nul_in_a_topic_name_is_closed`): a level-4 QoS 1 PUBLISH to t/a<NUL>b closes the connection, no PUBACK (`legacy-nul-topic-name-closed`). Runtime mutant `legacy-topic-name-nul-accepted` (the level-4 Topic Name's UTF-8 check skipped for a name holding NUL). Topic Filters: the filter grammar test cited below refuses NUL (no wire claim, as the MQTT 5.0 row). Previous note: U+0000 is refused in every string and in the core's filter grammar.",
+        "certification": "certified"
       },
       {
         "id": "MQTT-4.7.3-3",

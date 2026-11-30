@@ -294,6 +294,54 @@ fn a_nul_in_a_topic_name_is_refused() {
 }
 
 #[test]
+fn a_legacy_nul_in_a_topic_name_is_closed() {
+    let read = publish_answer(V311, b"t/a\0b");
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-nul-topic-name-closed"
+    );
+}
+
+/// MQTT-1.5.5-1 for the Remaining Length: a PINGREQ whose length 0 is
+/// written on two bytes (C0 80 00) is malformed; C0 00 gets a PINGRESP.
+#[test]
+fn a_remaining_length_on_more_bytes_than_needed_is_refused() {
+    let valid = answer(V5, &[0xc0, 0]);
+    assert!(
+        matches!(valid, Read1::Packet(0xd0, _)),
+        "conformance-guard: valid-pingreq-answered ({valid:02x?})"
+    );
+    let read = answer(V5, &[0xc0, 0x80, 0x00]);
+    assert!(
+        refused(&read),
+        "conformance-assert: noncanonical-remaining-length-refused ({read:02x?})"
+    );
+}
+
+/// MQTT-1.5.5-1 for a Variable Byte Integer inside a packet: a PUBLISH whose
+/// Property Length 0 is written on two bytes (80 00) is malformed. The same
+/// PUBLISH with the one-byte length is acknowledged.
+#[test]
+fn a_property_length_on_more_bytes_than_needed_is_refused() {
+    let valid = answer(V5, &publish_qos1(V5, b"q/t", 7));
+    assert!(
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    let mut body = Vec::new();
+    bytes_field(b"q/t", &mut body);
+    body.extend_from_slice(&7u16.to_be_bytes());
+    body.extend_from_slice(&[0x80, 0x00]);
+    body.extend_from_slice(b"payload");
+    let read = answer(V5, &packet(0x32, &body));
+    assert!(
+        refused(&read),
+        "conformance-assert: noncanonical-property-length-refused ({read:02x?})"
+    );
+}
+
+#[test]
 fn an_ill_formed_utf8_topic_name_is_refused() {
     let read = publish_answer(V5, b"t/\xff");
     assert!(

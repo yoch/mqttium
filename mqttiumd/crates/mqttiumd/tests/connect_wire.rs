@@ -487,6 +487,51 @@ fn legacy_client_ids_of_1_to_23_allowed_characters_are_accepted() {
     }
 }
 
+/// MQTT-3.1.3-5 at level 5: ClientIDs of 1 to 23 bytes of the 62 allowed
+/// characters (both lengths, digits, lower and upper case) each get a
+/// success CONNACK.
+#[test]
+fn client_ids_of_1_to_23_allowed_characters_are_accepted() {
+    let broker = Broker::start();
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut ids: Vec<&[u8]> = alphabet.chunks(23).collect();
+    ids.extend([&b"q"[..], &b"7"[..], &b"Z"[..]]);
+    assert!(ids.iter().any(|id| id.len() == 23) && ids.iter().any(|id| id.len() == 1));
+    for id in ids {
+        let mut client = Client::open(&broker);
+        client.send(&packet(0x10, &connect_body(V5, 0x02, id, &[])));
+        let first = client.read();
+        assert!(
+            matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[..2] == [0, 0]),
+            "conformance-assert: allowed-id-accepted-v5 ({:?}, {} bytes: {first:02x?})",
+            String::from_utf8_lossy(id),
+            id.len()
+        );
+    }
+}
+
+/// MQTT-3.2.2-7: a level-5 CONNECT with a User Name, outside this profile,
+/// gets a refusing CONNACK (reason >= 0x80) and the connection is closed.
+#[test]
+fn a_refusing_connack_is_followed_by_the_close() {
+    let broker = Broker::start();
+    let mut tail = Vec::new();
+    bytes_field(b"user", &mut tail);
+    let (first, closed) = refused_and_closed(
+        &broker,
+        V5,
+        &packet(0x10, &connect_body(V5, 0x82, b"with-user", &tail)),
+    );
+    assert!(
+        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
+        "conformance-guard: refusing-connack ({first:02x?})"
+    );
+    assert!(
+        closed,
+        "conformance-assert: refusing-connack-closed (after {first:02x?}, the connection stayed open)"
+    );
+}
+
 /// A malformed level-4 CONNECT: closed without any packet (MQTT 3.1.1
 /// MQTT-3.1.4-1 forbids a CONNACK for it).
 fn legacy_malformed(broker: &Broker, connect: &[u8]) -> Read1 {

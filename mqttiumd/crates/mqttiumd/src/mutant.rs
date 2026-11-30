@@ -500,6 +500,20 @@ mutants! {
         "An MQTT 3.1.1 PUBLISH Topic Name with + is accepted (MQTT 3.1.1 MQTT-3.3.2-2).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
+    LegacyTopicNameNulAccepted => "legacy-topic-name-nul-accepted",
+        "An MQTT 3.1.1 PUBLISH Topic Name holding U+0000 is accepted (MQTT 3.1.1 MQTT-4.7.3-2).";
+    ClientIdLimit22 => "client-id-limit-22",
+        "An MQTT 5 ClientID of more than 22 bytes is refused as too long (MQTT-3.1.3-5).";
+    ConnectOutsideProfileKeptOpen => "connect-outside-profile-kept-open",
+        "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open (MQTT-3.2.2-7).";
+    VariableIntegerNoncanonicalAccepted => "variable-integer-noncanonical-accepted",
+        "A Variable Byte Integer inside a packet (such as a Property Length) may use more bytes than its value needs (MQTT-1.5.5-1).";
+    RemainingLengthNoncanonicalAccepted => "remaining-length-noncanonical-accepted",
+        "A Remaining Length may use more bytes than its value needs (MQTT-1.5.5-1).";
+    LegacyPubackIdentifierShifted => "legacy-puback-identifier-shifted",
+        "An MQTT 3.1.1 PUBACK carries the identifier of its PUBLISH plus one (MQTT 3.1.1 MQTT-2.3.1-6).";
+    LegacyPubrecIdentifierSwapped => "legacy-pubrec-identifier-swapped",
+        "An MQTT 3.1.1 PUBREC carries the identifier of its PUBLISH with its two bytes swapped (MQTT 3.1.1 MQTT-2.3.1-6).";
 }
 
 impl Mutant {
@@ -918,10 +932,14 @@ pub fn inbound_ack_identifier(version: Version, first: u8, id: u16) -> u16 {
     {
         return (id & 0xff).max(1);
     }
+    if version == Version::V311 && first == 0x50 && active(Mutant::LegacyPubrecIdentifierSwapped) {
+        return id.swap_bytes().max(1);
+    }
     let mutant = match (version, first) {
         (Version::V5, 0x40) => Mutant::PubackIdentifierShifted,
         (Version::V5, 0x50) => Mutant::PubrecIdentifierShifted,
         (Version::V311, 0x50) => Mutant::LegacyPubrecIdentifierShifted,
+        (Version::V311, 0x40) => Mutant::LegacyPubackIdentifierShifted,
         (Version::V5, 0x70) => Mutant::PubcompIdentifierShifted,
         (Version::V5, 0x62) => Mutant::PubrelIdentifierShifted,
         _ => return id,
@@ -1062,7 +1080,11 @@ pub fn client_id_reason(version: Version, empty: bool, reason: u8) -> u8 {
 
 /// The ClientId bound of the profile, under the selected mutant.
 pub fn client_id_limit(version: Version, client_id: &[u8], limit: usize) -> usize {
-    if version == Version::V311 && client_id.len() > 22 && active(Mutant::LegacyClientIdLimit22) {
+    let mutant = match version {
+        Version::V5 => Mutant::ClientIdLimit22,
+        Version::V311 => Mutant::LegacyClientIdLimit22,
+    };
+    if client_id.len() > 22 && active(mutant) {
         22
     } else {
         limit
@@ -1080,6 +1102,8 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
         active(Mutant::AuthMethodRefusalKeptOpen)
     } else if code == "WillQosNotSupported" && version == Version::V5 {
         active(Mutant::WillQosRefusalKeptOpen)
+    } else if code == "ConnectOutsideProfile" && version == Version::V5 {
+        active(Mutant::ConnectOutsideProfileKeptOpen)
     } else {
         version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
     }
@@ -1116,13 +1140,26 @@ pub fn topic_name_accepted(version: Version, bytes: &[u8]) -> bool {
 /// Whether the selected mutant skips the UTF-8 check of this MQTT 5
 /// PUBLISH Topic Name.
 pub fn topic_name_utf8_skipped(version: Version, bytes: &[u8]) -> bool {
-    if version != Version::V5 {
-        return false;
+    match (version, std::str::from_utf8(bytes)) {
+        (Version::V5, Err(_)) => active(Mutant::TopicNameUtf8Unchecked),
+        (Version::V5, Ok(text)) => text.contains('\0') && active(Mutant::TopicNameNulAccepted),
+        (Version::V311, Ok(text)) => {
+            text.contains('\0') && active(Mutant::LegacyTopicNameNulAccepted)
+        }
+        (Version::V311, Err(_)) => false,
     }
-    match std::str::from_utf8(bytes) {
-        Err(_) => active(Mutant::TopicNameUtf8Unchecked),
-        Ok(text) => text.contains('\0') && active(Mutant::TopicNameNulAccepted),
-    }
+}
+
+/// Whether the selected mutant accepts this Variable Byte Integer that uses
+/// more bytes than its value needs.
+pub fn noncanonical_variable_accepted() -> bool {
+    active(Mutant::VariableIntegerNoncanonicalAccepted)
+}
+
+/// Whether the selected mutant accepts this last Remaining Length byte of a
+/// longer encoding than its value needs.
+pub fn noncanonical_remaining_length_accepted(digit: usize, byte: u8) -> bool {
+    digit > 0 && byte == 0 && active(Mutant::RemainingLengthNoncanonicalAccepted)
 }
 
 /// Whether the selected mutant accepts these reserved fixed-header flags.
