@@ -175,6 +175,8 @@ fn flags(first: u8) -> Result<(), Error> {
     let low = first & 0x0f;
     match first >> 4 {
         0 => Err(malformed("ReservedPacketType")),
+        #[cfg(feature = "mutants")]
+        _ if crate::mutant::reserved_flags_accepted(first) => Ok(()),
         3 if (first >> 1) & 3 == 3 => Err(malformed("InvalidQos")),
         3 if (first >> 1) & 3 == 0 && first & 8 != 0 => Err(malformed("DupAtQosZero")),
         3 => Ok(()),
@@ -828,6 +830,16 @@ impl TopicCache {
     }
 }
 
+/// The Topic Name rules of a received PUBLISH.
+fn publish_topic(version: Version, bytes: &[u8]) -> Result<(), Error> {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::topic_name_accepted(version, bytes) {
+        return Ok(());
+    }
+    let _ = version;
+    topic(bytes)
+}
+
 fn publish(
     version: Version,
     first: u8,
@@ -836,7 +848,14 @@ fn publish(
     mut topic_cache: Option<&mut TopicCache>,
 ) -> Result<Packet, Error> {
     let mut input = Cursor::new(body);
-    let topic_bytes = input.string()?;
+    let topic_bytes = input.binary()?;
+    #[cfg(feature = "mutants")]
+    let utf8_skipped = crate::mutant::topic_name_utf8_skipped(version, topic_bytes);
+    #[cfg(not(feature = "mutants"))]
+    let utf8_skipped = false;
+    if !utf8_skipped {
+        utf8(topic_bytes)?;
+    }
     let qos = Qos::from_wire((first >> 1) & 3).ok_or_else(|| malformed("InvalidQos"))?;
     let packet_id = if qos == Qos::AtMostOnce {
         None
@@ -857,7 +876,7 @@ fn publish(
         if topic_bytes.is_empty() {
             return Err(protocol("EmptyTopicName"));
         }
-        topic(topic_bytes)?;
+        publish_topic(version, topic_bytes)?;
         let payload = &body[input.at..];
         if topic_bytes.len() > bounds.max_topic {
             return Err(oversized("TopicTooLarge"));
@@ -890,7 +909,7 @@ fn publish(
     if topic_bytes.is_empty() {
         return Err(protocol("EmptyTopicName"));
     }
-    topic(topic_bytes)?;
+    publish_topic(version, topic_bytes)?;
     let payload = input.take(body.len() - input.at)?;
     if props.unsupported {
         return Err(unsupported("PublishPropertiesOutsideProfile"));
@@ -1502,7 +1521,11 @@ pub fn encode_frame_bytes(
             OutboundFrame::Pubcomp { packet_id, reason } => ack(0x70, packet_id, reason),
             OutboundFrame::Pubrel { packet_id } => {
                 let [high, low] = packet_id.get().to_be_bytes();
-                Ok(FrameBytes::from_slice(&[0x62, 2, high, low]))
+                #[cfg(feature = "mutants")]
+                let first = crate::mutant::pubrel_header(version);
+                #[cfg(not(feature = "mutants"))]
+                let first = 0x62;
+                Ok(FrameBytes::from_slice(&[first, 2, high, low]))
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
             OutboundFrame::Connack { session_present } => Ok(FrameBytes::from_slice(&[
@@ -1574,7 +1597,11 @@ pub fn encode_frame_bytes(
         }
         OutboundFrame::Pubrel { packet_id } => {
             let [high, low] = packet_id.get().to_be_bytes();
-            Ok(FrameBytes::from_slice(&[0x62, 2, high, low]))
+            #[cfg(feature = "mutants")]
+            let first = crate::mutant::pubrel_header(version);
+            #[cfg(not(feature = "mutants"))]
+            let first = 0x62;
+            Ok(FrameBytes::from_slice(&[first, 2, high, low]))
         }
         OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
         OutboundFrame::Suback { packet_id, results } => {

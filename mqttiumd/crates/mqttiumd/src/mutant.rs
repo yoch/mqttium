@@ -138,6 +138,26 @@ mutants! {
         "An MQTT 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted (MQTT 3.1.1 MQTT-3.1.2-11).";
     LegacyMalformedConnectAnswered => "legacy-malformed-connect-answered",
         "A malformed MQTT 3.1.1 CONNECT is answered by a CONNACK refusal before the close (MQTT 3.1.1 MQTT-3.1.4-1).";
+    TopicNameHashAccepted => "topic-name-hash-accepted",
+        "An MQTT 5 PUBLISH Topic Name holding # is accepted (MQTT-3.3.2-2).";
+    TopicNamePlusAccepted => "topic-name-plus-accepted",
+        "An MQTT 5 PUBLISH Topic Name holding + is accepted (MQTT-4.7.0-1).";
+    LegacyTopicNameWildcardAccepted => "legacy-topic-name-wildcard-accepted",
+        "An MQTT 3.1.1 PUBLISH Topic Name holding + or # is accepted (MQTT 3.1.1 MQTT-4.7.1-1).";
+    TopicNameNulAccepted => "topic-name-nul-accepted",
+        "An MQTT 5 PUBLISH Topic Name holding U+0000 is accepted (MQTT-4.7.3-2).";
+    TopicNameUtf8Unchecked => "topic-name-utf8-unchecked",
+        "An MQTT 5 PUBLISH Topic Name is read as binary data, without its UTF-8 check (MQTT-3.3.2-1).";
+    PubrelFlags0000Accepted => "pubrel-flags-0000-accepted",
+        "A PUBREL whose fixed-header flags are 0000 is accepted (MQTT-3.6.1-1).";
+    PubrelFlags1010Accepted => "pubrel-flags-1010-accepted",
+        "A PUBREL whose fixed-header flags are 1010 is accepted (MQTT 3.1.1 MQTT-3.6.1-1).";
+    SubscribeFlags0000Accepted => "subscribe-flags-0000-accepted",
+        "A SUBSCRIBE whose fixed-header flags are 0000 is accepted (MQTT 3.1.1 MQTT-2.2.2-2).";
+    PubrelHeader60 => "pubrel-header-0x60",
+        "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010 (MQTT-2.1.3-1).";
+    LegacyPubrelHeader60 => "legacy-pubrel-header-0x60",
+        "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010 (MQTT 3.1.1 MQTT-2.2.2-1).";
 }
 
 impl Mutant {
@@ -453,6 +473,52 @@ pub fn malformed_legacy_connect_cap(first: u8, body: &[u8]) -> Option<u32> {
             == Some(&4)
         && active(Mutant::LegacyMalformedConnectAnswered))
     .then_some(u32::MAX)
+}
+
+/// Whether the selected mutant accepts this PUBLISH Topic Name, which the
+/// product refuses.
+pub fn topic_name_accepted(version: Version, bytes: &[u8]) -> bool {
+    let wildcard = |c: u8| bytes.contains(&c);
+    match version {
+        Version::V5 => {
+            (wildcard(b'#') && active(Mutant::TopicNameHashAccepted))
+                || (wildcard(b'+') && active(Mutant::TopicNamePlusAccepted))
+        }
+        Version::V311 => {
+            (wildcard(b'#') || wildcard(b'+')) && active(Mutant::LegacyTopicNameWildcardAccepted)
+        }
+    }
+}
+
+/// Whether the selected mutant skips the UTF-8 check of this MQTT 5
+/// PUBLISH Topic Name.
+pub fn topic_name_utf8_skipped(version: Version, bytes: &[u8]) -> bool {
+    if version != Version::V5 {
+        return false;
+    }
+    match std::str::from_utf8(bytes) {
+        Err(_) => active(Mutant::TopicNameUtf8Unchecked),
+        Ok(text) => text.contains('\0') && active(Mutant::TopicNameNulAccepted),
+    }
+}
+
+/// Whether the selected mutant accepts these reserved fixed-header flags.
+pub fn reserved_flags_accepted(first: u8) -> bool {
+    match first {
+        0x60 => active(Mutant::PubrelFlags0000Accepted),
+        0x6a => active(Mutant::PubrelFlags1010Accepted),
+        0x80 => active(Mutant::SubscribeFlags0000Accepted),
+        _ => false,
+    }
+}
+
+/// The first byte of an outgoing PUBREL under the selected mutant.
+pub fn pubrel_header(version: Version) -> u8 {
+    let mutant = match version {
+        Version::V5 => Mutant::PubrelHeader60,
+        Version::V311 => Mutant::LegacyPubrelHeader60,
+    };
+    if active(mutant) { 0x60 } else { 0x62 }
 }
 
 /// The Topic Alias the selected mutant puts on every outgoing MQTT 5
