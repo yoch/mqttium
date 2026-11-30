@@ -6,6 +6,8 @@ pub mod config;
 pub mod delivery_shard;
 
 pub mod events;
+#[cfg(feature = "mutants")]
+pub mod mutant;
 pub mod net;
 pub mod policy_transition;
 pub mod runtime;

@@ -1096,6 +1096,15 @@ fn subscribe(
                 .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?;
         }
         count += 1;
+        #[cfg(feature = "mutants")]
+        if text.len() > bounds.max_topic
+            && !unsubscribe
+            && version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::SubackV311UnstorableCode)
+        {
+            answers.push(Some(0x97));
+            continue;
+        }
         if text.len() > bounds.max_topic {
             answers.push(Some(unstorable));
         } else {
@@ -1395,6 +1404,10 @@ pub fn encode_frame_bytes(
             FrameBytes::from_slice(&[first, 3, id[0], id[1], reason])
         })
     };
+    #[cfg(feature = "mutants")]
+    if let Some(bytes) = crate::mutant::control_frame(version, frame) {
+        return Ok(FrameBytes::from(bytes));
+    }
     if version == Version::V5 {
         return match frame {
             OutboundFrame::Puback { packet_id, reason } => {
@@ -1481,6 +1494,13 @@ pub fn encode_frame_bytes(
                 .ok_or_else(|| protocol("InvalidFilterResults"))?;
             let [high, low] = packet_id.get().to_be_bytes();
             let mut bytes = FrameBytes::from_slice(&[0x90, (2 + codes.len()) as u8, high, low]);
+            #[cfg(feature = "mutants")]
+            if codes.iter().any(|&code| code > 2)
+                && crate::mutant::active(crate::mutant::Mutant::SubackV311ReasonPassthrough)
+            {
+                bytes.extend_from_slice(codes);
+                return Ok(bytes);
+            }
             for &code in codes {
                 bytes.push(if code <= 2 { code } else { 0x80 });
             }
@@ -1891,6 +1911,19 @@ fn encode_publication_segments(
         None
     };
     debug_assert_eq!(header.len(), header_len);
+    #[cfg(feature = "mutants")]
+    if version == Version::V5
+        && let Some(alias) = crate::mutant::publish_alias()
+    {
+        return Ok(crate::mutant::with_alias(
+            &header,
+            alias,
+            topic_name.len(),
+            packet.is_some(),
+            payload,
+            expiry_value_offset,
+        ));
+    }
     Ok(EncodedSegments {
         header,
         payload: (!payload.is_empty()).then(|| payload.clone()),

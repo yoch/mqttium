@@ -30,6 +30,10 @@ zeroize = "=1.9.2"
 [features]
 default = []
 test-hooks = ["mqttiumd-store-sqlite/kill-points", "mqttiumd-store-volatile/log-write-points"]
+# Statement-scoped conformance mutants selected at run time by
+# MQTTIUMD_MUTANT (src/mutant.rs). Test-only: refused without debug
+# assertions, so never in a release or dist executable.
+mutants = []
 
 [lints]
 workspace = true
