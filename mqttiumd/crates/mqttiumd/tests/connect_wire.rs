@@ -6,10 +6,11 @@
 //! whose decoder is independent of the product codec. Native witnesses of
 //! the conformance gate: a message `conformance-guard: <name>` names what
 //! must hold before a claim is graded, `conformance-assert: <name>` the
-//! claim's own observation. A close is never inferred from a silent read:
-//! after a refusal the client sends a second, valid CONNECT on the same
-//! socket, which an open connection answers by a CONNACK (the peer is
-//! still unconnected) and a closed one by EOF or a reset.
+//! claim's own observation. A close is observed passively: after a refusal
+//! the client sends nothing more and reads end of stream or a reset within
+//! 3 s; a packet, or silence until then, leaves the connection open. (A
+//! second packet from the client could itself cause the close, so it would
+//! not show that the refused CONNECT did.)
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -207,20 +208,6 @@ impl Client {
         }
         Read1::Packet(first[0], body)
     }
-
-    /// Whether the connection is closed, decided by a positive observation:
-    /// a valid CONNECT at `level` is sent; an open, unconnected connection
-    /// answers it, a closed one gives EOF or a reset.
-    fn closed(&mut self, level: u8) -> bool {
-        self.send(&packet(
-            0x10,
-            &connect_body(level, 0x02, b"second-try", &[]),
-        ));
-        match self.read() {
-            Read1::Closed => true,
-            Read1::Packet(..) => false,
-        }
-    }
 }
 
 /// A success CONNACK at `level`: return code / reason 0.
@@ -228,13 +215,16 @@ fn is_success(read: &Read1) -> bool {
     matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0)
 }
 
-/// A CONNECT the broker must refuse: the first read is anything but a
-/// success CONNACK, and the connection is then closed.
-fn refused_and_closed(broker: &Broker, level: u8, connect: &[u8]) -> (Read1, bool) {
+/// How long a refused connection may stay open before it counts as kept.
+const CLOSE_LIMIT: Duration = Duration::from_secs(3);
+
+/// A CONNECT the broker must refuse: the first read, and whether the
+/// connection is then closed (passively observed: nothing more is sent).
+fn refused_and_closed(broker: &Broker, connect: &[u8]) -> (Read1, bool) {
     let mut client = Client::open(broker);
     client.send(connect);
     let first = client.read();
-    let closed = first == Read1::Closed || client.closed(level);
+    let closed = first == Read1::Closed || client.closed_within(CLOSE_LIMIT);
     (first, closed)
 }
 
@@ -246,11 +236,17 @@ fn an_unsupported_protocol_level_is_refused_then_closed() {
     // A level-6 CONNECT laid out as level 5.
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(0x10, &connect_body(6, 0x02, b"level-six", &[0])),
     );
+    // The broker MAY answer with CONNACK 0x84 before the close it MUST
+    // make. A broker that also serves MQTT 3.1.1 may instead give the
+    // answer MQTT 3.1.1 MQTT-3.1.2-2 requires of it for a level it does not
+    // support, the two-byte CONNACK of return code 0x01: the level-6 client
+    // is of neither version. Any other answer is not this refusal.
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] != 0),
+        first == Read1::Closed
+            || first == Read1::Packet(0x20, vec![0, 1])
+            || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x84),
         "conformance-guard: unsupported-level-refusal ({first:02x?})"
     );
     assert!(
@@ -334,7 +330,6 @@ fn a_will_qos_beyond_the_profile_is_refused_then_closed() {
     bytes_field(b"gone", &mut tail);
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(
             0x10,
             &connect_body(V5, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
@@ -345,8 +340,8 @@ fn a_will_qos_beyond_the_profile_is_refused_then_closed() {
         "conformance-assert: will-qos-refused (Will QoS 2: {first:02x?}, closed {closed})"
     );
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body[1] == 0x9b),
-        "conformance-assert: will-qos-not-supported (0x9B QoS not supported: {first:02x?})"
+        matches!(&first, Read1::Packet(0x20, body) if body[1] == 0x9b) && closed,
+        "conformance-assert: will-qos-not-supported (0x9B QoS not supported: {first:02x?}, closed {closed})"
     );
 }
 
@@ -360,7 +355,6 @@ fn a_legacy_will_qos_beyond_the_profile_gets_return_code_3_then_close() {
     bytes_field(b"gone", &mut tail);
     let (first, closed) = refused_and_closed(
         &broker,
-        V311,
         &packet(
             0x10,
             &connect_body(V311, 0x02 | 0x04 | 0x10, b"will-qos2", &tail),
@@ -375,7 +369,6 @@ fn a_connect_with_bytes_after_its_last_field_is_closed() {
     let broker = Broker::start();
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(0x10, &connect_body(V5, 0x02, b"trailing", b"\x00")),
     );
     assert!(
@@ -392,7 +385,6 @@ fn a_will_flag_without_its_will_payload_is_closed() {
     bytes_field(b"will/t", &mut tail);
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(
             0x10,
             &connect_body(V5, 0x02 | 0x04 | 0x08, b"no-payload", &tail),
@@ -419,47 +411,40 @@ fn a_legacy_unacceptable_protocol_level_gets_return_code_1_then_close() {
     let broker = Broker::start();
     let (first, closed) = refused_and_closed(
         &broker,
-        V311,
         &packet(0x10, &connect_body(3, 0x02, b"level-three", &[])),
     );
-    assert_eq!(
-        first,
-        Read1::Packet(0x20, vec![0, 1]),
-        "conformance-assert: unacceptable-level-code-1"
+    assert!(
+        first == Read1::Packet(0x20, vec![0, 1]) && closed,
+        "conformance-assert: unacceptable-level-code-1 ({first:02x?}, closed {closed})"
     );
-    assert!(closed, "the connection is closed after the refusal");
 }
 
 #[test]
 fn a_legacy_empty_client_id_with_clean_session_0_is_identifier_rejected() {
     let broker = Broker::start();
-    let (first, closed) = refused_and_closed(&broker, V311, &legacy_connect(b"", true));
-    assert_eq!(
-        first,
-        Read1::Packet(0x20, vec![0, 2]),
-        "conformance-assert: empty-id-code-2"
+    let (first, closed) = refused_and_closed(&broker, &legacy_connect(b"", true));
+    assert!(
+        first == Read1::Packet(0x20, vec![0, 2]) && closed,
+        "conformance-assert: empty-id-code-2 ({first:02x?}, closed {closed})"
     );
-    assert!(closed, "the connection is closed after the refusal");
 }
 
 #[test]
 fn a_legacy_rejected_client_id_is_identifier_rejected() {
     let broker = Broker::start();
     // Longer than the profile admits (1024 bytes).
-    let (first, closed) = refused_and_closed(&broker, V311, &legacy_connect(&[b'x'; 1025], false));
-    assert_eq!(
-        first,
-        Read1::Packet(0x20, vec![0, 2]),
-        "conformance-assert: rejected-id-code-2"
+    let (first, closed) = refused_and_closed(&broker, &legacy_connect(&[b'x'; 1025], false));
+    assert!(
+        first == Read1::Packet(0x20, vec![0, 2]) && closed,
+        "conformance-assert: rejected-id-code-2 ({first:02x?}, closed {closed})"
     );
-    assert!(closed, "the connection is closed after the refusal");
 }
 
 #[test]
 fn a_legacy_refusal_is_followed_by_a_close() {
     let broker = Broker::start();
     // An empty ClientId with CleanSession 1: refused by this profile.
-    let (first, closed) = refused_and_closed(&broker, V311, &legacy_connect(b"", false));
+    let (first, closed) = refused_and_closed(&broker, &legacy_connect(b"", false));
     assert!(
         matches!(&first, Read1::Packet(0x20, body) if body.len() == 2 && body[1] != 0),
         "conformance-guard: legacy-refusal ({first:02x?})"
@@ -538,7 +523,6 @@ fn a_refusing_connack_is_followed_by_the_close() {
     bytes_field(b"user", &mut tail);
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(0x10, &connect_body(V5, 0x82, b"with-user", &tail)),
     );
     assert!(
@@ -732,8 +716,7 @@ fn still_open(client: &mut Client) -> Vec<Read1> {
 #[test]
 fn a_wrong_protocol_name_is_refused_then_closed() {
     let broker = Broker::start();
-    let (first, closed) =
-        refused_and_closed(&broker, V5, &connect_named(b"MQIsdp", V5, b"wrong-name"));
+    let (first, closed) = refused_and_closed(&broker, &connect_named(b"MQIsdp", V5, b"wrong-name"));
     assert!(
         !is_success(&first) && closed,
         "conformance-assert: protocol-name-refused (Protocol Name MQIsdp: {first:02x?}, closed {closed})"
@@ -745,7 +728,6 @@ fn a_connect_with_the_reserved_flag_is_refused_then_closed() {
     let broker = Broker::start();
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(0x10, &connect_body(V5, 0x02 | 0x01, b"reserved-bit", &[])),
     );
     assert!(
@@ -761,7 +743,6 @@ fn a_user_name_without_its_flag_is_refused_then_closed() {
     bytes_field(b"user", &mut tail);
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(0x10, &connect_body(V5, 0x02, b"no-user-flag", &tail)),
     );
     assert!(
@@ -778,7 +759,6 @@ fn a_password_without_its_flag_is_refused_then_closed() {
     bytes_field(b"\xff\xfe", &mut tail);
     let (first, closed) = refused_and_closed(
         &broker,
-        V5,
         &packet(0x10, &connect_body(V5, 0x02, b"no-pass-flag", &tail)),
     );
     assert!(
@@ -839,11 +819,8 @@ fn data_after_a_refused_connect_is_not_processed() {
 #[test]
 fn an_empty_client_id_is_refused_then_closed() {
     let broker = Broker::start();
-    let (first, closed) = refused_and_closed(
-        &broker,
-        V5,
-        &packet(0x10, &connect_body(V5, 0x02, b"", &[])),
-    );
+    let (first, closed) =
+        refused_and_closed(&broker, &packet(0x10, &connect_body(V5, 0x02, b"", &[])));
     assert!(
         matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x85),
         "conformance-guard: client-id-refusal ({first:02x?})"
@@ -857,11 +834,8 @@ fn an_empty_client_id_is_refused_then_closed() {
 #[test]
 fn a_legacy_wrong_protocol_name_is_not_accepted() {
     let broker = Broker::start();
-    let (first, closed) = refused_and_closed(
-        &broker,
-        V311,
-        &connect_named(b"MQIsdp", V311, b"wrong-name"),
-    );
+    let (first, closed) =
+        refused_and_closed(&broker, &connect_named(b"MQIsdp", V311, b"wrong-name"));
     assert!(
         !is_success(&first) && closed,
         "conformance-assert: legacy-protocol-name-refused (Protocol Name MQIsdp: {first:02x?}, closed {closed})"
@@ -993,9 +967,12 @@ fn an_unsupported_authentication_method_is_refused_then_closed() {
     varint(properties.len(), &mut body);
     body.extend_from_slice(&properties);
     bytes_field(b"auth-method", &mut body);
-    let (first, closed) = refused_and_closed(&broker, V5, &packet(0x10, &body));
+    let (first, closed) = refused_and_closed(&broker, &packet(0x10, &body));
+    // The broker MAY answer with CONNACK 0x8C or 0x87 before the close it
+    // MUST make; any other answer is not this clause's refusal.
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
+        first == Read1::Closed
+            || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && matches!(body[1], 0x8c | 0x87)),
         "conformance-guard: auth-method-refusal ({first:02x?})"
     );
     assert!(
@@ -1028,7 +1005,7 @@ fn an_ill_formed_utf8_will_topic_is_refused_then_closed() {
         is_success(&first),
         "conformance-guard: will-topic-accepted ({first:02x?})"
     );
-    let (first, closed) = refused_and_closed(&broker, V5, &with_will_topic(V5, b"w/\xff"));
+    let (first, closed) = refused_and_closed(&broker, &with_will_topic(V5, b"w/\xff"));
     assert!(
         !is_success(&first) && closed,
         "conformance-assert: will-topic-utf8 (Will Topic w/FF: {first:02x?}, closed {closed})"

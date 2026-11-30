@@ -145,6 +145,26 @@ impl Client {
         let _ = self.stream.write_all(bytes);
     }
 
+    /// Whether the broker closes the connection within `limit`, observed
+    /// passively (nothing is sent): end of stream or a reset. A packet, or
+    /// silence until `limit`, leaves it open.
+    fn closed_within(&mut self, limit: Duration) -> bool {
+        self.stream.set_read_timeout(Some(limit)).unwrap();
+        let mut byte = [0u8; 1];
+        let closed = match self.stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ),
+        };
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        closed
+    }
+
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
         match self.stream.read_exact(buf) {
             Ok(()) => Ok(()),
@@ -943,7 +963,7 @@ fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
 
 /// A DISCONNECT with reserved flags set is malformed, not a normal
 /// DISCONNECT: the Will is published.
-fn will_after_malformed_disconnect(level: u8, first: u8) -> Vec<Vec<u8>> {
+fn will_after_malformed_disconnect(level: u8, first: u8) -> (Read1, bool, Vec<Vec<u8>>) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"will-subscriber");
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
@@ -955,48 +975,55 @@ fn will_after_malformed_disconnect(level: u8, first: u8) -> Vec<Vec<u8>> {
         "conformance-guard: will-connected"
     );
     will.send(&[first, 0]);
+    // The broker's answer, then the close observed passively: nothing more
+    // is sent on this connection.
     let read = will.read();
-    assert!(
-        read == Read1::Closed
-            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
-        "conformance-guard: closed ({read:02x?})"
-    );
-    rounds(&mut subscriber, &mut publisher, level, b"w/t")
+    let closed = read == Read1::Closed || will.closed_within(Duration::from_secs(3));
+    (
+        read,
+        closed,
+        rounds(&mut subscriber, &mut publisher, level, b"w/t"),
+    )
+}
+
+/// The flag values of a DISCONNECT that are not 0000, with what each gave
+/// when it was not `expected` (the broker's answer and its close) or did
+/// not publish the Will, which only a DISCONNECT read as malformed does.
+fn disconnect_flags_not_malformed(
+    level: u8,
+    expected: fn(&Read1, bool) -> bool,
+) -> Vec<(u8, Read1, bool, bool)> {
+    (0x1u8..=0xf)
+        .map(|flags| {
+            let (read, closed, wills) = will_after_malformed_disconnect(level, 0xe0 | flags);
+            let will = wills.iter().any(|p| p == b"gone");
+            (flags, read, closed, will)
+        })
+        .filter(|(_, read, closed, will)| !(expected(read, *closed) && *will))
+        .collect()
 }
 
 #[test]
 fn a_disconnect_with_reserved_flags_is_malformed() {
-    // Bit 0 alone, bit 1 alone (a check of one bit misses the other) and
-    // bit 3: each is malformed, so each publishes the Will.
-    let no_will: Vec<u8> = [0x1u8, 0x2, 0x8]
-        .into_iter()
-        .filter(|flags| {
-            !will_after_malformed_disconnect(V5, 0xe0 | flags)
-                .iter()
-                .any(|p| p == b"gone")
-        })
-        .collect();
+    // Each of the 15 flag values but 0000 is malformed: the broker sends a
+    // DISCONNECT 0x81 (Malformed Packet), closes, and publishes the Will.
+    let wrong = disconnect_flags_not_malformed(V5, |read, closed| {
+        matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)) && closed
+    });
     assert!(
-        no_will.is_empty(),
-        "conformance-assert: disconnect-flags-malformed (no Will after flags {no_will:02x?})"
+        wrong.is_empty(),
+        "conformance-assert: disconnect-flags-malformed (flags, answer, closed, Will published: {wrong:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_disconnect_with_reserved_flags_is_malformed() {
-    // Bit 0 alone, bit 1 alone (a check of one bit misses the other) and
-    // bit 3: each is malformed, so each publishes the Will.
-    let no_will: Vec<u8> = [0x1u8, 0x2, 0x8]
-        .into_iter()
-        .filter(|flags| {
-            !will_after_malformed_disconnect(V311, 0xe0 | flags)
-                .iter()
-                .any(|p| p == b"gone")
-        })
-        .collect();
+    // Each of the 15 flag values but 0000 is malformed: the broker closes
+    // (MQTT 3.1.1 has no DISCONNECT from a server) and publishes the Will.
+    let wrong = disconnect_flags_not_malformed(V311, |read, _| *read == Read1::Closed);
     assert!(
-        no_will.is_empty(),
-        "conformance-assert: legacy-disconnect-flags-malformed (no Will after flags {no_will:02x?})"
+        wrong.is_empty(),
+        "conformance-assert: legacy-disconnect-flags-malformed (flags, answer, closed, Will published: {wrong:02x?})"
     );
 }
 
