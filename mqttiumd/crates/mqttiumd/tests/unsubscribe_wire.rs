@@ -308,6 +308,43 @@ impl Client {
     }
 }
 
+/// The Packet Identifiers of the outbound claims, and the number of
+/// obligations, of the session of `client_id` in the running broker's
+/// SQLite store, read every 20 ms for at most 5 s until `done` holds; the
+/// last reading either way.
+fn store_until(
+    broker: &Broker,
+    client_id: &str,
+    done: impl Fn(&[u16], usize) -> bool,
+) -> (Vec<u16>, usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+            .expect("inspect the store");
+        let session = state
+            .sessions
+            .iter()
+            .find(|(_, record)| record.client_id == client_id.as_bytes())
+            .map(|(id, _)| *id)
+            .expect("the session is stored");
+        let claims: Vec<u16> = state
+            .outbound
+            .values()
+            .filter(|r| r.target == session)
+            .map(|r| r.packet_id.get())
+            .collect();
+        let obligations = state
+            .obligations
+            .values()
+            .filter(|r| r.target == session)
+            .count();
+        if done(&claims, obligations) || Instant::now() >= deadline {
+            return (claims, obligations);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The subscriber's persistent session, subscribed to `old/+` at `qos` and
 /// to `barrier` at QoS 1, with a publisher on its own connection.
 fn subscribed(broker: &Broker, level: u8, name: &str, qos: u8) -> (Client, Client) {
@@ -355,6 +392,13 @@ fn unsubscribe_lets_a_started_qos2_delivery_reach_pubrel(level: u8) {
     let broker = Broker::start(&format!("qos2-{level}"));
     let (mut subscriber, mut publisher) = subscribed(&broker, level, "started-qos2", 2);
     let packet_id = start_then_unsubscribe(&mut subscriber, &mut publisher, 2);
+    let (claims, _) = store_until(&broker, "started-qos2", |claims, _| {
+        claims.contains(&packet_id)
+    });
+    assert!(
+        claims.contains(&packet_id),
+        "the started claim is durable after the UNSUBACK: {claims:?}"
+    );
     // The exchange started before the UNSUBSCRIBE goes on: a successful
     // PUBREC is answered by the PUBREL of the same identifier, and by nothing
     // else, within rounds of PINGREQ.
@@ -370,12 +414,28 @@ fn unsubscribe_lets_a_started_qos2_delivery_reach_pubrel(level: u8) {
     );
     subscriber.ack(0x70, packet_id);
     subscriber.ping();
+    let work = store_until(&broker, "started-qos2", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        work,
+        (vec![], 0),
+        "the completed delivery left no claim or obligation"
+    );
 }
 
 fn unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback(level: u8) {
     let broker = Broker::start(&format!("qos1-{level}"));
     let (mut subscriber, mut publisher) = subscribed(&broker, level, "started-qos1", 1);
     let packet_id = start_then_unsubscribe(&mut subscriber, &mut publisher, 1);
+    // Before its PUBACK the started delivery is still a durable claim.
+    let (claims, _) = store_until(&broker, "started-qos1", |claims, _| {
+        claims.contains(&packet_id)
+    });
+    assert!(
+        claims.contains(&packet_id),
+        "the started claim is durable after the UNSUBACK: {claims:?}"
+    );
     // The PUBACK after the UNSUBACK completes the delivery started before
     // it: the resumed session holds nothing of it, so the first PUBLISH the
     // subscriber reads after resuming is a fresh marker, not a DUP of
@@ -394,6 +454,14 @@ fn unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback(level: u8) {
     );
     subscriber.ack(0x40, read.packet_id.expect("a QoS 1 marker"));
     subscriber.ping();
+    let work = store_until(&broker, "started-qos1", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        work,
+        (vec![], 0),
+        "the completed delivery left no claim or obligation"
+    );
 }
 
 fn a_publication_after_the_unsuback_is_not_delivered(level: u8) {

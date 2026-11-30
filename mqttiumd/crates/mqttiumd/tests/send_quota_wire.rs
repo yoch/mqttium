@@ -291,6 +291,43 @@ impl Client {
     }
 }
 
+/// The Packet Identifiers of the outbound claims, and the number of
+/// obligations, of the session of `client_id` in the running broker's
+/// SQLite store, read every 20 ms for at most 5 s until `done` holds; the
+/// last reading either way.
+fn store_until(
+    broker: &Broker,
+    client_id: &str,
+    done: impl Fn(&[u16], usize) -> bool,
+) -> (Vec<u16>, usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+            .expect("inspect the store");
+        let session = state
+            .sessions
+            .iter()
+            .find(|(_, record)| record.client_id == client_id.as_bytes())
+            .map(|(id, _)| *id)
+            .expect("the session is stored");
+        let claims: Vec<u16> = state
+            .outbound
+            .values()
+            .filter(|r| r.target == session)
+            .map(|r| r.packet_id.get())
+            .collect();
+        let obligations = state
+            .obligations
+            .values()
+            .filter(|r| r.target == session)
+            .count();
+        if done(&claims, obligations) || Instant::now() >= deadline {
+            return (claims, obligations);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A persistent subscriber with Receive Maximum 1 holding the first send
 /// of a QoS 2 PUBLISH on `win/a` unacknowledged, and a second publication,
 /// QoS 1 on `win/b`, accepted by the broker and waiting for that window.
@@ -307,6 +344,15 @@ fn full_window(broker: &Broker, name: &str) -> (Client, Client, u16) {
     );
     let packet_id = read.packet_id.expect("conformance-guard: window-full");
     publisher.publish(11, "win/b", b"second", 1);
+    // In the store: two obligations, the second waiting for the window (it
+    // may already hold a claimed identifier; the wire shows it unsent).
+    let (claims, obligations) = store_until(broker, name, |claims, obligations| {
+        claims.contains(&packet_id) && obligations == 2
+    });
+    assert!(
+        claims.contains(&packet_id) && obligations == 2,
+        "conformance-guard: second-delivery-waiting (claims {claims:?}, obligations {obligations})"
+    );
     (subscriber, publisher, packet_id)
 }
 

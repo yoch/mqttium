@@ -295,6 +295,43 @@ impl Client {
     }
 }
 
+/// The Packet Identifiers of the outbound claims, and the number of
+/// obligations, of the session of `client_id` in the running broker's
+/// SQLite store, read every 20 ms for at most 5 s until `done` holds; the
+/// last reading either way.
+fn store_until(
+    broker: &Broker,
+    client_id: &str,
+    done: impl Fn(&[u16], usize) -> bool,
+) -> (Vec<u16>, usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+            .expect("inspect the store");
+        let session = state
+            .sessions
+            .iter()
+            .find(|(_, record)| record.client_id == client_id.as_bytes())
+            .map(|(id, _)| *id)
+            .expect("the session is stored");
+        let claims: Vec<u16> = state
+            .outbound
+            .values()
+            .filter(|r| r.target == session)
+            .map(|r| r.packet_id.get())
+            .collect();
+        let obligations = state
+            .obligations
+            .values()
+            .filter(|r| r.target == session)
+            .count();
+        if done(&claims, obligations) || Instant::now() >= deadline {
+            return (claims, obligations);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A persistent MQTT 5 subscriber of `neg/+` at `qos` and of `barrier` at
 /// QoS 1, and a publisher. The publisher's message on `neg/a` is read as a
 /// first send; returns its identifier.
@@ -358,6 +395,14 @@ fn a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again() {
         marker,
         "conformance-assert: negative-puback-retires ({seen})"
     );
+    let work = store_until(&broker, "neg-puback", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        work,
+        (vec![], 0),
+        "the refused delivery retired from the store"
+    );
 }
 
 #[test]
@@ -371,6 +416,14 @@ fn a_negative_pubrec_is_answered_by_no_pubrel() {
     assert!(
         read.iter().all(|(first, _)| *first != 0x62),
         "conformance-assert: negative-pubrec-no-pubrel (read {read:02x?})"
+    );
+    let work = store_until(&broker, "neg-pubrel", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        work,
+        (vec![], 0),
+        "the refused delivery retired from the store"
     );
 }
 
@@ -386,6 +439,14 @@ fn a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again() {
     assert!(
         marker,
         "conformance-assert: negative-pubrec-retires ({seen})"
+    );
+    let work = store_until(&broker, "neg-pubrec", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        work,
+        (vec![], 0),
+        "the refused delivery retired from the store"
     );
 }
 
