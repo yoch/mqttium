@@ -437,9 +437,13 @@ thread_local! {
     /// What a test does in `finish_threaded` of its thread once the
     /// writer's stop loop ended, right before the coordinator asks whether
     /// the writer finished.
-    pub(super) static AT_WRITER_DEADLINE: std::cell::RefCell<Option<Box<dyn FnOnce(&Writer)>>> =
+    pub(super) static AT_WRITER_DEADLINE: std::cell::RefCell<Option<WriterDeadlineSeam>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// What a test does at the writer's stop deadline (`AT_WRITER_DEADLINE`).
+#[cfg(test)]
+pub(super) type WriterDeadlineSeam = Box<dyn FnOnce(&Writer)>;
 
 /// What a test does to the shards of a run (`BEFORE_SHARD_STOP`).
 #[cfg(test)]

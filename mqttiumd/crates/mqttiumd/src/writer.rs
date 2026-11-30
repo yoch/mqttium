@@ -819,9 +819,28 @@ thread_local! {
     /// What a test does in `Writer::close_shard_lanes` of its thread once
     /// the lanes of the shard of the given index are closed, before the
     /// next shard's.
-    pub(crate) static BETWEEN_SHARD_LANE_CLOSES: std::cell::RefCell<Option<Box<dyn FnMut(usize)>>> =
+    pub(crate) static BETWEEN_SHARD_LANE_CLOSES: std::cell::RefCell<Option<LaneCloseSeam>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// What a test does between two shard lane closes
+/// (`BETWEEN_SHARD_LANE_CLOSES`), given the index of the shard just closed.
+#[cfg(test)]
+pub(crate) type LaneCloseSeam = Box<dyn FnMut(usize)>;
+
+/// Runs the seam of `BETWEEN_SHARD_LANE_CLOSES`, if a test set one.
+#[cfg(test)]
+fn between_shard_lane_closes(index: usize) {
+    BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam(index);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn between_shard_lane_closes(_index: usize) {}
 
 /// The two lanes a delivery shard submits on, closable by the coordinator.
 struct ShardLaneCloser {
@@ -889,20 +908,10 @@ impl Writer {
     /// submit nothing to this writer. What the lanes already hold is still
     /// the writer's to read.
     pub(crate) fn close_shard_lanes(&self) {
-        #[cfg(test)]
-        let mut index = 0;
-        for lanes in &self.shard_closers {
+        for (index, lanes) in self.shard_closers.iter().enumerate() {
             lanes.requests.close();
             lanes.controls.close();
-            #[cfg(test)]
-            {
-                BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
-                    if let Some(seam) = seam.borrow_mut().as_mut() {
-                        seam(index);
-                    }
-                });
-                index += 1;
-            }
+            between_shard_lane_closes(index);
         }
     }
 
@@ -5009,7 +5018,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let shards: Rc<Vec<ShardStoreHandle>> = Rc::new(writer.take_shard_handles());
-        let between: Rc<std::cell::RefCell<Vec<(usize, bool, bool)>>> = Rc::default();
+        // Per close: the shard just closed, whether shard 0 and shard 1 took a request.
+        type Between = Vec<(usize, bool, bool)>;
+        let between: Rc<std::cell::RefCell<Between>> = Rc::default();
         let (seam_shards, seam_between) = (Rc::clone(&shards), Rc::clone(&between));
         BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(move |index| {
