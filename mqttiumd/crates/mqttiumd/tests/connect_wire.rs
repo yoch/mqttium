@@ -958,11 +958,19 @@ fn an_empty_client_id_is_refused_then_closed() {
 #[test]
 fn a_legacy_wrong_protocol_name_is_not_accepted() {
     let broker = Broker::start();
-    let (first, closed) =
-        refused_and_closed(&broker, &connect_named(b"MQIsdp", V311, b"wrong-name"));
+    // The 3.1 name, the right name in lower case, and a near match.
+    let accepted: Vec<_> = [&b"MQIsdp"[..], b"mqtt", b"MQTTx"]
+        .into_iter()
+        .map(|name| {
+            let (first, closed) =
+                refused_and_closed(&broker, &connect_named(name, V311, b"wrong-name"));
+            (String::from_utf8_lossy(name).into_owned(), first, closed)
+        })
+        .filter(|(_, first, closed)| is_success(first) || !closed)
+        .collect();
     assert!(
-        !is_success(&first) && closed,
-        "conformance-assert: legacy-protocol-name-refused (Protocol Name MQIsdp: {first:02x?}, closed {closed})"
+        accepted.is_empty(),
+        "conformance-assert: legacy-protocol-name-refused (name, answer, closed: {accepted:02x?})"
     );
 }
 
