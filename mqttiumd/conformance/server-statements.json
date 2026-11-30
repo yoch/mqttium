@@ -412,6 +412,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "clean_start_0_without_a_session_creates_a_new_one",
+            "assertion": "new-session-created"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "concatenated_fresh_connect_and_publish_wait_for_confirmed_session_creation"
           },
@@ -420,7 +425,9 @@
             "test": "fresh_connect_pipeline_cannot_send_disconnect_before_core_connack"
           }
         ],
-        "note": "An unknown ClientID with Clean Start 0 gets a new session and Session Present 0."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_without_a_session_creates_a_new_one`): a CONNECT with Clean Start 0, Session Expiry 300 s and a ClientID no session has is answered by a success CONNACK with Session Present 0 (`new-session-created`), and the next connection of that ClientID with Clean Start 0 resumes it (Session Present 1). Core diff mutant `MQTT-3.1.2-6.mutant` (`owner/sessions.rs:plan_session_open`): such a CONNECT creates no session and is refused with CONNACK 0x80. Previous note: An unknown ClientID with Clean Start 0 gets a new session and Session Present 0."
       },
       {
         "id": "MQTT-3.1.2-7",
@@ -2355,6 +2362,11 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "an_unfinished_qos2_exchange_stays_within_the_receive_maximum",
+            "assertion": "qos2-within-receive-maximum"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
             "test": "unacknowledged_publishes_stay_within_the_receive_maximum",
             "assertion": "within-receive-maximum"
           },
@@ -2373,7 +2385,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::unacknowledged_publishes_stay_within_the_receive_maximum`): a subscriber of Receive Maximum 1 acknowledges nothing; of two QoS 1 publications it reads one, then the QoS 0 marker published after them (`within-receive-maximum`). Runtime mutant `receive-maximum-ignored`. Previous note: With Receive Maximum 8, eight of twelve queued messages are written and the rest follow the PUBACKs."
+        "note": "Certified on the wire for both QoS. QoS 1 (`crates/mqttiumd/tests/pending_wire.rs::unacknowledged_publishes_stay_within_the_receive_maximum`): a subscriber of Receive Maximum 1 acknowledges nothing; of two QoS 1 publications it reads one, then the QoS 0 marker published after them (`within-receive-maximum`, runtime mutant `receive-maximum-ignored`). QoS 2 (`an_unfinished_qos2_exchange_stays_within_the_receive_maximum`, added in the last wave of lot 13 after an audit found the QoS 2 half unwitnessed): Receive Maximum 1, two QoS 2 deliveries; the subscriber answers the first with a positive PUBREC and reads the PUBREL but sends no PUBCOMP; over ten marker rounds the second PUBLISH is not sent (`qos2-within-receive-maximum`, core diff mutant `MQTT-3.3.4-9-qos2.mutant`: a positive PUBREC gives the slot back). Not exercised on the wire: the slot a PUBREC of 0x80 or more gives back. Previous note: With Receive Maximum 8, eight of twelve queued messages are written and the rest follow the PUBACKs."
       },
       {
         "id": "MQTT-3.3.4-10",
@@ -3854,6 +3866,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "an_unanswered_pubrel_is_sent_again_on_resume",
+            "assertion": "pubrel-unacknowledged-until-pubcomp"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           },
@@ -3862,7 +3879,9 @@
             "test": "recovered_qos2_phase_selects_pubrel_even_with_publish_bytes_available"
           }
         ],
-        "note": "Core level: the exchange stays open until PUBCOMP and its PUBREL is replayed after recovery."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/resume_phases_wire.rs::an_unanswered_pubrel_is_sent_again_on_resume`): a QoS 2 delivery reaches its PUBREL, which the subscriber reads and does not answer with PUBCOMP; it goes away and resumes on the same broker process, and the PUBREL is sent again within forty PINGREQ rounds (`pubrel-unacknowledged-until-pubcomp`); after the PUBCOMP nothing of it comes before a fresh marker. Core diff mutant `MQTT-4.3.3-5.mutant` (`owner/pubsub.rs:plan_delivery_emit`): a PUBREL once written counts as acknowledged and is never released again. The first send of a PUBREL and its resend share that branch; the mutant tells them apart by the frame a written PUBREL leaves on the delivery, so it does not reach a resend after a restart (the recovered delivery has none), which `a_resumed_sender_continues_each_phase_with_its_original_identifier_v5` shows without a claim of this row. Previous note: Core level: the exchange stays open until PUBCOMP and its PUBREL is replayed after recovery."
       },
       {
         "id": "MQTT-4.3.3-6",
@@ -3892,13 +3911,22 @@
         "evidence": [
           {
             "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
-            "test": "a_sent_publish_is_not_expired_on_resume",
-            "assertion": "sent-publish-not-expired"
+            "test": "a_sent_qos2_publish_is_not_expired_on_resume",
+            "assertion": "sent-qos2-publish-not-expired"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_sent_qos2_publish_is_not_expired_on_resume",
+            "assertion": "released-qos2-not-expired"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_sent_publish_is_not_expired_on_resume"
           }
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/resume_phases_wire.rs::a_sent_publish_is_not_expired_on_resume`): a QoS 1 PUBLISH with Message Expiry 1 s is sent to a persistent subscriber, which leaves without PUBACK and resumes after 2.5 s: the delivery is sent again with DUP 1 before a fresh marker (`sent-publish-not-expired`). Core diff mutant `MQTT-4.3.3-7.mutant`. (`owner/deliveries.rs:expiry_allows_send`). QoS 2 awaiting PUBCOMP and the remaining interval the writer gives a started frame are not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:expiry_allows_send, mqttiumd/crates/mqttiumd/src/net.rs:prepare_expiry) A delivery whose PUBLISH is known to have started, or that awaits PUBCOMP, is sent again whatever its lifetime (`expiry_allows_send`), and the writer gives a started frame a remaining interval of 0 instead of withholding it (`prepare_expiry`). No test exercises this for an outgoing QoS 2 delivery, the sender the statement is about: `a_known_started_exchange_replays_with_zero_after_expiry_or_clock_uncertainty` writes a QoS 0 frame (`encode_qos0_expiring`) and `message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi` replays a QoS 1 delivery (independent audit of 8e4303d, 21 November 2026); no test with an outgoing QoS 2 delivery that carries an expiry was found."
+        "note": "Certified on the wire for the QoS 2 sender the statement is about (`crates/mqttiumd/tests/resume_phases_wire.rs::a_sent_qos2_publish_is_not_expired_on_resume`): two QoS 2 PUBLISH packets with Message Expiry 1 s are sent to a persistent subscriber; it answers neither X nor (after its PUBREC and the PUBREL) the release of Y, and resumes after 2.5 s on the same process: X is sent again as a DUP PUBLISH with its identifier (`sent-qos2-publish-not-expired`, core diff mutant `MQTT-4.3.3-7.mutant`: a started delivery not yet awaiting PUBCOMP is subject to expiry) and the PUBREL of Y again (`released-qos2-not-expired`, core diff mutant `MQTT-4.3.3-7-released.mutant`: a delivery awaiting PUBCOMP is subject to expiry), both before a fresh marker (`owner/deliveries.rs:expiry_allows_send`). Regraded in the last wave of lot 13: the row was certified until then with a QoS 1 witness (`a_sent_publish_is_not_expired_on_resume`, kept as complementary evidence without a claim), which does not reach the statement's QoS 2 sender. Not exercised: the remaining interval the writer gives a started frame (`net.rs:prepare_expiry`), and a resume after a restart."
       },
       {
         "id": "MQTT-4.3.3-8",
