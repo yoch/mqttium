@@ -177,6 +177,8 @@ def run_case(
             conf = td_path / "mosquitto.conf"
             conf.write_text(
                 f"listener {port} 127.0.0.1\n"
+                # Both brokers then send acknowledgements at once (mqttiumd sets TCP_NODELAY).
+                "set_tcp_nodelay true\n"
                 "max_connections -1\n"
                 f"max_inflight_messages {resolved['mosquitto_max_inflight']}\n"
                 "max_queued_messages 0\n"

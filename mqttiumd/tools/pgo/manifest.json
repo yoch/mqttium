@@ -2,13 +2,14 @@
   "schema": "mqttiumd-pgo-manifest/2",
   "families_source": "../perf_gate_shapes.json",
   "held_out_gate_profile": "pgo-release",
-  "description": "Training workload of the opt-in profile-guided dist build (tools/build_pgo_dist.sh). Workload families and held-out gate shapes are defined once in tools/perf_gate_shapes.json (pgo_families); both build_pgo_dist.sh and run_perf_gate_v2.py fail if any family appears in both training and held-out gate shapes. Training covers both saturation (dense batching) and sub-saturation matched-rate regimes (sleep/wake, epoll_wait, small-batch dispatch) so a build judged at matched rate is trained there too. Every argv runs from mqttiumd/ with existing drivers. Placeholders: {python}, {bin}, {bin_pinned}, {work}, {out}, {broker_cpus}, {gen_cpus}. Weights sum to 100 after scaling each shape's maximum function count to the largest across all shapes.",
+  "description": "Training workload of the opt-in profile-guided dist build (tools/build_pgo_dist.sh). Workload families and held-out gate shapes are defined once in tools/perf_gate_shapes.json (pgo_families); both build_pgo_dist.sh and run_perf_gate_v2.py fail if any family appears in both training and held-out gate shapes. Training covers both saturation (dense batching) and sub-saturation matched-rate regimes (sleep/wake, epoll_wait, small-batch dispatch) so a build judged at matched rate is trained there too. Every argv runs from mqttiumd/ with existing drivers. Placeholders: {python}, {bin}, {bin_pinned}, {work}, {out}, {broker_cpus}, {owner_cpu} (the first CPU of --broker-cpus), {gen_cpus}. Weights sum to 100 after scaling each shape's maximum function count to the largest across all shapes. Every shape declares an io_mode: 'threaded' shapes run the default --io-threads 2 runtime, 'single-owner' shapes run --io-threads 0 (one owner thread, plain TCP, no delivery shards); one build is trained on both. profile_coverage names, per io_mode, mangled-name fragments of functions (here the single-owner reactor's inline_drive and inline_wait, which only --io-threads 0 runs) that the merged profile (and each shape of that mode) must contain with a non-zero count, or the build fails. Single-owner held-out cells (perf_gate_shapes.json shapes with io_threads) are refused in any training argv of the same io-threads, pairs, QoS and payload size, at any rate.",
   "training": [
     {
       "id": "T1-pairs-volatile-q1",
+      "io_mode": "threaded",
       "family": "pairs-q1",
       "regime": "saturation",
-      "weight": 15,
+      "weight": 9,
       "covers": "Saturation MQTT 5 QoS 1 between publisher/subscriber pairs, volatile store, TCP, 256-byte payloads, 2, 4 and 32 pairs (dense batching)",
       "runs": [
         {
@@ -19,9 +20,10 @@
     },
     {
       "id": "T1b-pairs-volatile-q1-matched",
+      "io_mode": "threaded",
       "family": "pairs-q1",
       "regime": "sub-saturation",
-      "weight": 15,
+      "weight": 9,
       "covers": "Sub-saturation matched-rate MQTT 5 QoS 1 pairs (4 pairs @ 4k/s and 10k/s, 32 pairs @ 8k/s), volatile store, 256-byte payloads — exercises wake/sleep, epoll_wait, ReadyQueue and small-batch dispatch below instrumented saturation",
       "runs": [
         {
@@ -32,9 +34,10 @@
     },
     {
       "id": "T2-pairs-volatile-q0",
+      "io_mode": "threaded",
       "family": "pairs-q0",
       "regime": "saturation",
-      "weight": 3,
+      "weight": 2,
       "covers": "Saturation MQTT 5 QoS 0 between pairs, volatile store, TCP, 4 and 32 pairs",
       "runs": [
         {
@@ -45,9 +48,10 @@
     },
     {
       "id": "T2b-pairs-volatile-q0-matched",
+      "io_mode": "threaded",
       "family": "pairs-q0",
       "regime": "sub-saturation",
-      "weight": 4,
+      "weight": 2,
       "covers": "Sub-saturation matched-rate MQTT 5 QoS 0 pairs (4 pairs @ 10k/s, 32 pairs @ 15k/s), volatile store — partial-load QoS 0 dispatch without loss",
       "runs": [
         {
@@ -58,9 +62,10 @@
     },
     {
       "id": "T3-qos0-bursts-x4",
+      "io_mode": "threaded",
       "family": "qos0-bursts",
       "regime": "saturation",
-      "weight": 6,
+      "weight": 4,
       "covers": "QoS 0 bursts of 100 fenced by PINGREQ, one publisher fanned out to 4 subscribers, 64-byte payloads, durable store (session connect only; QoS 0 is not stored)",
       "runs": [
         {
@@ -72,9 +77,10 @@
     },
     {
       "id": "T4-qos1-window-x2",
+      "io_mode": "threaded",
       "family": "pairs-q1",
       "regime": "sub-saturation",
-      "weight": 4,
+      "weight": 2,
       "covers": "QoS 1 pairs with Receive Maximum window of 8, 2 pairs, 64-byte payloads, volatile store",
       "runs": [
         {
@@ -86,9 +92,10 @@
     },
     {
       "id": "T5-fanout-volatile",
+      "io_mode": "threaded",
       "family": "fanout",
       "regime": "saturation",
-      "weight": 6,
+      "weight": 4,
       "covers": "Saturation fan-out 1 to 16 at QoS 1 and QoS 0 (2 groups, 34 connections), volatile store",
       "runs": [
         {
@@ -99,9 +106,10 @@
     },
     {
       "id": "T5b-fanout-volatile-matched",
+      "io_mode": "threaded",
       "family": "fanout",
       "regime": "sub-saturation",
-      "weight": 6,
+      "weight": 4,
       "covers": "Sub-saturation matched-rate fan-out 1 to 16 (600 pub/s QoS 1 = 9.6k deliv/s, 2000 pub/s QoS 0 = 32k deliv/s), volatile store",
       "runs": [
         {
@@ -112,9 +120,10 @@
     },
     {
       "id": "T6-log-q1",
+      "io_mode": "threaded",
       "family": "log-fresh",
       "regime": "saturation",
-      "weight": 8,
+      "weight": 5,
       "covers": "Fresh log store (never restarted .mlog): saturation QoS 1 pairs at 4 and 32 pairs and fan-in 32 to 1",
       "runs": [
         {
@@ -129,9 +138,10 @@
     },
     {
       "id": "T6b-log-q1-matched",
+      "io_mode": "threaded",
       "family": "log-fresh",
       "regime": "sub-saturation",
-      "weight": 8,
+      "weight": 5,
       "covers": "Fresh log store (never restarted .mlog): sub-saturation matched-rate QoS 1 pairs (4 pairs @ 4k/s, 32 pairs @ 6k/s) — exercises partial-load writer thread group-commit and Wake round-trips",
       "runs": [
         {
@@ -142,9 +152,10 @@
     },
     {
       "id": "T7-mtls-pairs-q1",
+      "io_mode": "threaded",
       "family": "mtls",
       "regime": "saturation",
-      "weight": 5,
+      "weight": 3,
       "covers": "Saturation TLS 1.3 mTLS QoS 1, 4 pairs, volatile store",
       "runs": [
         {
@@ -155,9 +166,10 @@
     },
     {
       "id": "T7b-mtls-pairs-q1-matched",
+      "io_mode": "threaded",
       "family": "mtls",
       "regime": "sub-saturation",
-      "weight": 5,
+      "weight": 3,
       "covers": "Sub-saturation matched-rate TLS 1.3 mTLS QoS 1 (4 pairs @ 3k/s), volatile store — small-record sealing and partial-load TLS wake cycles",
       "runs": [
         {
@@ -168,9 +180,10 @@
     },
     {
       "id": "T8-mtls-connect-close",
+      "io_mode": "threaded",
       "family": "mtls",
       "regime": "sub-saturation",
-      "weight": 5,
+      "weight": 3,
       "covers": "mTLS handshake, MQTT 3.1.1 CONNECT/CONNACK and DISCONNECT, 100 sequential connections",
       "runs": [
         {
@@ -182,9 +195,10 @@
     },
     {
       "id": "T9-qos2-inbound",
+      "io_mode": "threaded",
       "family": "qos2",
       "regime": "sub-saturation",
-      "weight": 10,
+      "weight": 5,
       "covers": "MQTT 3.1.1 inbound QoS 2 (PUBLISH, PUBREC, PUBREL, PUBCOMP) pipelined 12 deep to a QoS 0 subscriber, and 64 sessions each holding 8 QoS 2 exchanges, volatile store",
       "runs": [
         {
@@ -198,12 +212,115 @@
           "argv": ["{python}", "tools/runtime_load/profiles.py", "bounds", "--binary", "{bin}", "--sessions", "64", "--broker-cpus", "{broker_cpus}", "--out", "{out}/bounds"]
         }
       ]
+    },
+    {
+      "id": "S1-so-pairs-q1-32-matched",
+      "io_mode": "single-owner",
+      "family": "so-pairs-q1",
+      "regime": "sub-saturation",
+      "weight": 8,
+      "covers": "Single-owner (--io-threads 0) QoS 1, 32 pairs at 4,000/s, 256-byte payloads, volatile store: the sleep/wake owner loop at moderate rate",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "32:1:4000", "--passes", "1", "--payload", "256", "--duration-ms", "6000", "--gen-threads", "2", "--window", "8", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "S2-so-pairs-q1-32-saturation",
+      "io_mode": "single-owner",
+      "family": "so-pairs-q1",
+      "regime": "saturation",
+      "weight": 6,
+      "covers": "Single-owner QoS 1, 32 pairs at saturation (offered 200,000/s), 256-byte payloads: dense batching in the owner loop",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "32:1:200000", "--passes", "1", "--payload", "256", "--duration-ms", "6000", "--gen-threads", "2", "--window", "8", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "S3-so-pairs-q1-8-1k",
+      "io_mode": "single-owner",
+      "family": "so-pairs-q1",
+      "regime": "sub-saturation",
+      "weight": 6,
+      "covers": "Single-owner QoS 1, 8 pairs at 3,000/s, 1 KiB payloads",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "8:1:3000", "--passes", "1", "--payload", "1024", "--duration-ms", "6000", "--gen-threads", "2", "--window", "8", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "S4-so-pairs-q1-2-64b",
+      "io_mode": "single-owner",
+      "family": "so-pairs-q1",
+      "regime": "sub-saturation",
+      "weight": 5,
+      "covers": "Single-owner QoS 1, 2 pairs at 2,000/s, 64-byte payloads",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "2:1:2000", "--passes", "1", "--payload", "64", "--duration-ms", "6000", "--gen-threads", "2", "--window", "8", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "S5-so-pairs-q0-16",
+      "io_mode": "single-owner",
+      "family": "so-pairs-q0",
+      "regime": "sub-saturation",
+      "weight": 5,
+      "covers": "Single-owner QoS 0, 16 pairs at 6,000/s, 256-byte payloads",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "16:0:6000", "--passes", "1", "--payload", "256", "--duration-ms", "6000", "--gen-threads", "2", "--window", "8", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "S6-so-fanout",
+      "io_mode": "single-owner",
+      "family": "so-fanout",
+      "regime": "sub-saturation",
+      "weight": 5,
+      "covers": "Single-owner fan-out 1 to 16 (2 groups) at QoS 1 600 pub/s and QoS 0 2,000 pub/s, volatile store",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "matrix", "--mode", "volatile", "--cases", "fanout-1x16-q1@600,fanout-1x16-q0@2000", "--passes", "1", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
+    },
+    {
+      "id": "S7-so-connect-subscribe",
+      "io_mode": "single-owner",
+      "family": "so-connect",
+      "regime": "sub-saturation",
+      "weight": 5,
+      "covers": "Single-owner cold start and connect/subscribe phase: 4 broker starts, each accepting 256 then 128 connections (CONNECT, SUBSCRIBE) and serving a short low-rate QoS 0 and QoS 1 run, so start-up, accept and subscribe paths are laid out too",
+      "runs": [
+        {
+          "check": "campaign",
+          "argv": ["{python}", "tools/arm64_bench/run_ab_campaign.py", "--driver", "pairs", "--mode", "volatile", "--cases", "128:0:2000,64:1:2000", "--passes", "4", "--payload", "256", "--duration-ms", "500", "--gen-threads", "2", "--window", "8", "--io-threads", "0", "--work-dir", "{work}", "--broker-cpus", "{owner_cpu}", "--gen-cpus", "{gen_cpus}", "--target", "pgo={bin}", "--out", "{out}/runs.jsonl"]
+        }
+      ]
     }
   ],
   "not_trained": [
     "All held-out gate families in tools/perf_gate_shapes.json (idle-heavy, slow-sub, churn, mixed-payload, log-restart): never trained so pgo-release measures true out-of-family generalization",
+    "Single-owner (--io-threads 0) held-out cells of tools/perf_gate_shapes.json (so-pairs-4-q1: 4 pairs, QoS 1, 256 B): no single-owner training run uses that pair count, QoS and payload at any rate. The threaded shapes T1/T1b do run 4 pairs, QoS 1, 256 B under --io-threads 2, so code shared by both runtimes (protocol, store, routing) is trained on that size; the single-owner loop and inline transport are not.",
+    "Session churn (matrix churners) in either mode: churn is a held-out family; S7 only exercises sequential connect/subscribe at broker start.",
     "QoS 2 in log or durable mode, and outbound QoS 2: no existing driver produces them",
     "QoS 1 or QoS 2 publications on the durable (SQLite) store",
     "TLS without client certificates: every TLS driver presents one"
-  ]
+  ],
+  "profile_coverage": {
+    "single-owner": ["reactor12inline_drive", "reactor11inline_wait"]
+  }
 }

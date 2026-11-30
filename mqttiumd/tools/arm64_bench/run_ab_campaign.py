@@ -262,6 +262,7 @@ def figures(row: dict) -> dict:
         cpu_s = row["broker_cpu_window_s"]
         cpu_deliveries = row["window_deliveries"] if (row.get("broker_cpu_synced") and row.get("window_deliveries", 0) > 0) else reconciled_deliveries
         gen_cpu = row["generator_cpu_window_s"]
+        ack = row.get("ack_fast_ms" if "deliv_fast_mps" in row else "ack_ms") or [None, None, None]
         return {
             "deliv_per_s": round(delivered_per_s),
             "p50_ms": _num_or_inf(latency[0]),
@@ -277,6 +278,10 @@ def figures(row: dict) -> dict:
             "broker_cpu_us_per_delivery": round(1e6 * cpu_s / max(1, cpu_deliveries), 2),
             "gen_cpu_window_s": round(gen_cpu, 3),
             "gen_cpu_util": round(row["generator_cpu_util"], 3),
+            # Beside broker CPU, the cost a broker can move to its peers.
+            "gen_cpu_us_per_delivery": round(1e6 * gen_cpu / max(1, cpu_deliveries), 2),
+            "puback_p50_ms": _num_or_inf(ack[0]),
+            "puback_p99_ms": _num_or_inf(ack[2]),
         }
 
     # Explicit legacy v1 schema (only reachable when --allow-legacy-v1 is passed to summary)
