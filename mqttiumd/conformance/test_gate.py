@@ -224,23 +224,45 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(run.wire_verdict(killed, ["panic"], "rule:none")["result"], "crash")
 
     def test_certified_is_recomputed_from_the_results(self):
-        good = {"baseline": {"build_ok": True, "result": "passed"},
-                "mutant": {"applied": True, "scope_errors": [], "build_ok": True, "result": "failed-at-assertion"},
+        runtime = {"dirty": False, "baseline": {"build_ok": True, "result": "passed"},
+                   "switched_off": {"build_ok": True, "result": "passed", "reached": False},
+                   "mutant": {"kind": "runtime", "name": "m", "defined": True, "build_ok": True, "reached": True,
+                              "result": "failed-at-assertion"},
+                   "certified": True}
+        diff = {"dirty": False, "baseline": {"build_ok": True, "result": "passed"},
+                "mutant": {"kind": "diff", "applied": True, "scope_errors": [], "build_ok": True,
+                           "result": "failed-at-assertion"},
                 "certified": True}
-        self.assertTrue(run.certified(good)[0])
-        for change, why in (
-            ({"mutant": {**good["mutant"], "result": "passed"}}, "survived"),
-            ({"mutant": {**good["mutant"], "result": "timeout"}}, "not killed"),
-            ({"mutant": {**good["mutant"], "result": "crash"}}, "not killed"),
-            ({"mutant": {**good["mutant"], "result": "unrelated-failure"}}, "not killed"),
-            ({"mutant": {**good["mutant"], "result": "guard-not-reached"}}, "not killed"),
-            ({"mutant": {**good["mutant"], "build_ok": False}}, "did not build"),
-            ({"baseline": {"build_ok": True, "result": "guard-not-reached"}}, "baseline did not pass"),
-            ({"mutant": {**good["mutant"], "scope_errors": ["x"]}}, "product-only"),
-        ):
-            receipt = {**good, **change}  # the recorded flag stays True: it is never read
-            ok, reason = run.certified(receipt)
-            self.assertFalse(ok)
+        self.assertTrue(run.certified(runtime)[0])
+        self.assertTrue(run.certified(diff)[0])
+        cases = []
+        for good in (runtime, diff):
+            cases += [
+                (good, {"mutant": {**good["mutant"], "result": "passed"}}, "survived"),
+                (good, {"mutant": {**good["mutant"], "result": "timeout"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "crash"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "unrelated-failure"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "guard-not-reached"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "skipped"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "build_ok": False}}, "did not build"),
+                (good, {"baseline": {"build_ok": True, "result": "guard-not-reached"}}, "baseline did not pass"),
+                (good, {"dirty": True}, "not clean"),
+                (good, {"dirty": None}, "not clean"),
+                (good, {"mutant": {k: v for k, v in good["mutant"].items() if k != "kind"}}, "no kind"),
+            ]
+        cases += [
+            (runtime, {"mutant": {**runtime["mutant"], "reached": False}}, "not reached"),
+            (runtime, {"mutant": {**runtime["mutant"], "defined": False}}, "not defined"),
+            (runtime, {"switched_off": {**runtime["switched_off"], "result": "unrelated-failure"}}, "no mutant selected"),
+            (runtime, {"switched_off": {**runtime["switched_off"], "reached": True}}, "reached with none"),
+            (runtime, {"switched_off": {}}, "no mutant selected"),
+            (diff, {"mutant": {**diff["mutant"], "scope_errors": ["x"]}}, "product-only"),
+            (diff, {"mutant": {**diff["mutant"], "applied": False}}, "did not apply"),
+        ]
+        for good, change, why in cases:
+            receipt = {key: value for key, value in {**good, **change}.items() if value is not None}
+            ok, reason = run.certified(receipt)  # the recorded flag stays True: it is never read
+            self.assertFalse(ok, (change, why))
             self.assertIn(why, reason)
 
     def test_a_mutant_touches_product_source_only(self):
@@ -294,9 +316,11 @@ class Checker(unittest.TestCase):
         for claim in self.claims:
             key = f"{claim['version']}:{claim['statement']}:{check.claim_witness(claim)}:{claim['assertion']}"
             receipt = {"schema": run.SCHEMA, "claim": key, "digests": run.digests(claim, root=self.root),
-                       "baseline": {"build_ok": True, "result": "passed"},
-                       "mutant": {"applied": True, "scope_errors": [], "build_ok": True,
-                                  "result": "failed-at-assertion"}, "certified": True}
+                       "dirty": False, "baseline": {"build_ok": True, "result": "passed"},
+                       "switched_off": {"build_ok": True, "result": "passed", "reached": False},
+                       "mutant": {"kind": run.mutant_kind(claim), "defined": True, "reached": True, "applied": True,
+                                  "scope_errors": [], "build_ok": True, "result": "failed-at-assertion"},
+                       "certified": True}
             if change:
                 change(receipt)
             (directory / (claim["statement"] + claim["assertion"] + ".json")).write_text(json.dumps(receipt))
@@ -357,10 +381,25 @@ class Checker(unittest.TestCase):
     def test_a_claim_whose_mutant_touches_a_test_is_refused(self):
         claims_path = self.root / check.CLAIMS
         data = json.loads(claims_path.read_text())
-        mutant = self.root / data["claims"][0]["mutant"]
-        mutant.write_text(mutant.read_text().replace("mqttiumd/crates/mqttiumd/src/codec.rs",
-                                                     "mqttiumd/crates/mqttiumd/tests/codec.rs"))
+        claim = next(c for c in data["claims"] if "diff" in c["mutant"])
+        mutant = self.root / claim["mutant"]["diff"]
+        mutant.write_text(mutant.read_text().replace("mqttiumd/crates/mqttiumd-core/src/owner.rs",
+                                                     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs"))
         self.assertTrue(any("is not product source" in e for e in self.errors()))
+
+    def test_a_runtime_mutant_must_exist_and_serve_one_claim(self):
+        claims_path = self.root / check.CLAIMS
+        data = json.loads(claims_path.read_text())
+        runtime = [c for c in data["claims"] if "runtime" in c["mutant"]]
+        runtime[0]["mutant"] = {"runtime": "no-such-mutant"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("no runtime mutant 'no-such-mutant'" in e for e in self.errors()))
+        runtime[0]["mutant"] = dict(runtime[1]["mutant"])
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("serves more than one claim" in e for e in self.errors()))
+        runtime[0]["mutant"] = {"runtime": "x", "diff": "y"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("a mutant is" in e for e in self.errors()))
 
     def test_a_claim_for_an_assertion_the_witness_lacks_is_refused(self):
         claims_path = self.root / check.CLAIMS

@@ -332,6 +332,25 @@ def play_wire(claim, binary: Path | None, build: dict, label: str, work: Path, m
     return result
 
 
+def play_reference(claim, reference: Path, work: Path) -> dict:
+    """The witness against the pinned Mosquitto: a diagnostic kept apart,
+    which certifies nothing (agreement with the reference is no evidence)."""
+    witness = wire_witness.load(REPO / claim["witness"]["file"])
+    assertion = witness.assertions[claim["assertion"]]
+    if str(COMPAT) not in sys.path:
+        sys.path.insert(0, str(COMPAT))
+    import harness  # noqa: PLC0415
+
+    binary = harness.reference_binary(reference)
+    with tempfile.TemporaryDirectory(prefix="conformance-reference-") as scratch:
+        transcript, running = harness.run_scenario(witness.scenario, harness.REFERENCE, binary, Path(scratch))
+    (work / "transcripts").mkdir(parents=True, exist_ok=True)
+    (work / "transcripts" / "reference.raw.json").write_text(json.dumps(transcript, indent=1))
+    return {"version": harness.reference_version(binary), "certifies": False,
+            "verdict": wire_witness.evaluate(witness, assertion, transcript).as_dict(),
+            "incidents": running.incidents()}
+
+
 def native_argv(witness: dict, features: list[str]) -> list[str]:
     argv = ["cargo", "test", "-p", witness["package"], "--locked"]
     target = witness.get("target", "lib")
@@ -412,6 +431,8 @@ class Gate:
         work = self.out / slug
         work.mkdir(parents=True, exist_ok=True)
         receipt["baseline"] = self.play(claim, REPO, "product", "baseline", work, [], None)
+        if self.args.reference is not None and claim["witness"]["kind"] == "wire":
+            receipt["reference"] = play_reference(claim, self.args.reference, work)
         mutant: dict = {"kind": kind}
         receipt["mutant"] = mutant
         if kind == "runtime":
@@ -454,6 +475,7 @@ def main(argv=None) -> int:
     parser.add_argument("--verify-mutants", action="store_true", help="build and play each claim's mutant")
     parser.add_argument("--out", required=True, type=Path, help="a new directory for receipts and artifacts")
     parser.add_argument("--target-dir", type=Path, help="the cargo target directory (default under --out)")
+    parser.add_argument("--reference", type=Path, help="the pinned Mosquitto, played beside wire witnesses")
     parser.add_argument("--keep-worktrees", action="store_true")
     args = parser.parse_args(argv)
     if args.out.exists() and any(args.out.iterdir()):

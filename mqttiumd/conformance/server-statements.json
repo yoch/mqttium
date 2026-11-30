@@ -650,7 +650,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "The encoder tests stay as complementary evidence: the encoder writes no Topic Alias. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#no-alias-without-maximum` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias to the subscribers whose maximum is absent or 0. Its mutant (`conformance/mutants/MQTT-3.1.2-27.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
+        "note": "The encoder tests stay as complementary evidence: the encoder writes no Topic Alias. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#no-alias-without-maximum` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias to the subscribers whose maximum is absent or 0. Its runtime mutant `publish-alias-one` (`crates/mqttiumd/src/mutant.rs`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.1.2-28",
@@ -665,7 +665,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "The former citation(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` were wrong (standalone encoders, no client CONNECT) and are removed. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#no-response-information` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no CONNACK carries Response Information. Its mutant (`conformance/mutants/MQTT-3.1.2-28.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
+        "note": "The former citation(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` were wrong (standalone encoders, no client CONNECT) and are removed. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#no-response-information` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no CONNACK carries Response Information. Its runtime mutant `connack-response-information` (`crates/mqttiumd/src/mutant.rs`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.1.2-29",
@@ -1571,7 +1571,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "The encoder tests stay as complementary evidence: the encoder writes no Topic Alias. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#alias-never-zero` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias 0 (no alias at all) to the subscribers with a positive maximum. Its mutant (`conformance/mutants/MQTT-3.3.2-8.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
+        "note": "The encoder tests stay as complementary evidence: the encoder writes no Topic Alias. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#alias-never-zero` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias 0 (no alias at all) to the subscribers with a positive maximum. Its runtime mutant `publish-alias-zero` (`crates/mqttiumd/src/mutant.rs`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.3.2-9",
@@ -1602,7 +1602,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "certified",
-        "note": "The former citation(s) `qos0_has_no_mqtt_identifier_ack_or_duplicate_flag`, `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` were wrong (standalone encoders, no client CONNECT) and are removed. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#alias-within-maximum` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias at all (omission is valid), so none above the maxima 1 and 2. Its mutant (`conformance/mutants/MQTT-3.3.2-11.mutant`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
+        "note": "The former citation(s) `qos0_has_no_mqtt_identifier_ack_or_duplicate_flag`, `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` were wrong (standalone encoders, no client CONNECT) and are removed. Certified by the wire witness `properties/outgoing-information-and-aliases-v5#alias-within-maximum` (`mqttiumd/conformance/witnesses/`): four fresh MQTT 5 subscribers send Request Response Information 0 and a Topic Alias Maximum absent, 0, 1 and 2; a separate publisher sends a/x, a/y, a/x, a/z, a/x, a/y at QoS 0 and 1; every CONNACK and outgoing PUBLISH is decoded on the subscriber and resolved through the witness's own alias map. Observed: no Topic Alias at all (omission is valid), so none above the maxima 1 and 2. Its runtime mutant `publish-alias-two` (`crates/mqttiumd/src/mutant.rs`) fails that assertion (`conformance/claims.json`, receipt of `conformance/run.py --verify-mutants`)."
       },
       {
         "id": "MQTT-3.3.2-12",
@@ -4852,11 +4852,21 @@
         "status": "covered",
         "evidence": [
           {
+            "wire": "subscribe/v311-failure-codes-v4",
+            "assertion": "v311-refusal-is-0x80"
+          },
+          {
+            "wire": "subscribe/v311-failure-codes-v4",
+            "assertion": "v311-unstorable-is-0x80"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "versioned_subscription_acknowledgements_and_disconnect"
           }
         ],
-        "note": "The 3.1.1 encoder maps every result above 2 to 0x80."
+        "note": "Certified by the wire witness `subscribe/v311-failure-codes-v4` (`mqttiumd/conformance/witnesses/`), at level 4: a SUBSCRIBE of `$share/g/t`, which the core refuses (0x9e in MQTT 5), is answered SUBACK [0x80] through the 3.1.1 branch of `encode_frame_bytes` (`v311-refusal-is-0x80`); a SUBSCRIBE of that filter, a filter of 1100 bytes and `w/t` is answered [0x80, 0x80, 0x01], assembled from the parts' answers and the decoder's answer for the unstorable filter (`v311-unstorable-is-0x80`). The runtime mutants `suback-v311-reason-passthrough` and `suback-v311-unstorable-code` (`crates/mqttiumd/src/mutant.rs`) each fail their own assertion. The encoder test stays as complementary evidence: it maps 0x97 to 0x80.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.10.1-1",
