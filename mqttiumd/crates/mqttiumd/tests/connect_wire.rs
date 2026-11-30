@@ -297,8 +297,12 @@ fn a_will_qos_beyond_the_profile_is_refused_then_closed() {
         ),
     );
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x9b) && closed,
-        "conformance-assert: will-qos-refused (Will QoS 2, 0x9B QoS not supported: {first:02x?}, closed {closed})"
+        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80) && closed,
+        "conformance-assert: will-qos-refused (Will QoS 2: {first:02x?}, closed {closed})"
+    );
+    assert!(
+        matches!(&first, Read1::Packet(0x20, body) if body[1] == 0x9b),
+        "conformance-assert: will-qos-not-supported (0x9B QoS not supported: {first:02x?})"
     );
 }
 

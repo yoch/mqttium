@@ -116,6 +116,8 @@ mutants! {
         "A received string holding U+0000 is accepted (MQTT 3.1.1 MQTT-1.5.3-2).";
     WillQos2Accepted => "will-qos2-accepted",
         "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted (MQTT-3.2.2-12).";
+    WillQosReasonUnspecific => "will-qos-reason-unspecific",
+        "A CONNECT with Will QoS 2 is refused with 0x83 (Implementation specific error) instead of 0x9B (MQTT-3.2.2-12).";
     ConnectTrailingFieldsAccepted => "connect-trailing-fields-accepted",
         "An MQTT 5 CONNECT with bytes after its last field is accepted (MQTT-3.1.4-1).";
     WillPayloadOptional => "will-payload-optional",

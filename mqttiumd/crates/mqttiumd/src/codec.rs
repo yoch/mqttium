@@ -696,9 +696,17 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     // supported (MQTT-3.2.2-12); MQTT 3.1.1 has no such return code and
     // maps it to 3 (Server unavailable).
     if will_fields.is_some() && (flags >> 3) & 3 == 2 {
+        #[cfg(feature = "mutants")]
+        let reason = if crate::mutant::active(crate::mutant::Mutant::WillQosReasonUnspecific) {
+            0x83
+        } else {
+            0x9b
+        };
+        #[cfg(not(feature = "mutants"))]
+        let reason = 0x9b;
         return Err(Error {
             peer_maximum,
-            reason: 0x9b,
+            reason,
             ..unsupported("WillQosNotSupported")
         });
     }
