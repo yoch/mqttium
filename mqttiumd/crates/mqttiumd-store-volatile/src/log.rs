@@ -302,22 +302,22 @@ fn write_fresh_wal_atomic(
     wal_path: &Path,
     incarnation: StoreIncarnation,
     base_revision: u64,
-    secured: bool,
 ) -> Result<(File, FooterKey), OpenError> {
     let key = fresh_footer_key()?;
     let tmp = wal_temp_path(wal_path);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
+    // The log holds the secret of its footers: owner-only whatever the
+    // umask, secured or not (review 2, B1). A reader of the secret could
+    // forge a footer through a client payload.
     #[cfg(unix)]
-    opts.mode(if secured { 0o600 } else { 0o666 });
+    opts.mode(0o600);
     let mut file = opts.open(&tmp).map_err(OpenError::WriterLock)?;
-    if secured {
-        #[cfg(unix)]
-        if let Err(err) = file.set_permissions(Permissions::from_mode(0o600)) {
-            drop(file);
-            let _ = remove_file(&tmp);
-            return Err(OpenError::WriterLock(err));
-        }
+    #[cfg(unix)]
+    if let Err(err) = file.set_permissions(Permissions::from_mode(0o600)) {
+        drop(file);
+        let _ = remove_file(&tmp);
+        return Err(OpenError::WriterLock(err));
     }
     let header = encode_wal_header(incarnation, base_revision, &key);
     if let Err(err) = file.write_all(&header).and_then(|()| file.sync_all()) {
@@ -407,8 +407,7 @@ impl LogStore {
             let store = VolatileStore::create(incarnation, limits);
             let initial_state = store.snapshot().map_err(OpenError::Read)?;
             save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
-            let (wal, footer_key) =
-                write_fresh_wal_atomic(&wal_path, incarnation, 0, policy.is_some())?;
+            let (wal, footer_key) = write_fresh_wal_atomic(&wal_path, incarnation, 0)?;
             return Ok(Self {
                 store,
                 path: path.to_path_buf(),
@@ -451,12 +450,8 @@ impl LogStore {
         };
 
         let (wal, footer_key, wal_len, wal_alloc_len) = if !wal_exists {
-            let (wal, key) = write_fresh_wal_atomic(
-                &wal_path,
-                checkpoint_incarnation,
-                checkpoint_rev,
-                policy.is_some(),
-            )?;
+            let (wal, key) =
+                write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
             (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
         } else {
             let mut file = OpenOptions::new()
@@ -494,12 +489,8 @@ impl LogStore {
                 // Crash occurred after atomic checkpoint rename and before WAL rotation
                 // (including upgrading past a stale v1 WAL behind the checkpoint).
                 drop(file);
-                let (wal, key) = write_fresh_wal_atomic(
-                    &wal_path,
-                    checkpoint_incarnation,
-                    checkpoint_rev,
-                    policy.is_some(),
-                )?;
+                let (wal, key) =
+                    write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
                 (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else if wal_version == WAL_VERSION_V1 {
                 // ADR 0068: a cleanly compacted header-only v1 WAL (no frames
@@ -509,12 +500,8 @@ impl LogStore {
                     return Err(OpenError::Corrupt);
                 }
                 drop(file);
-                let (wal, key) = write_fresh_wal_atomic(
-                    &wal_path,
-                    checkpoint_incarnation,
-                    checkpoint_rev,
-                    policy.is_some(),
-                )?;
+                let (wal, key) =
+                    write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
                 (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
             } else {
                 let key = key.ok_or(OpenError::Corrupt)?;
@@ -611,8 +598,7 @@ impl LogStore {
             return Ok(());
         };
         debug_assert_eq!(self.store.revision, revision);
-        let (wal, footer_key) =
-            write_fresh_wal_atomic(&self.wal_path, incarnation, revision, self.policy.is_some())?;
+        let (wal, footer_key) = write_fresh_wal_atomic(&self.wal_path, incarnation, revision)?;
         self.wal = wal;
         self.footer_key = footer_key;
         self.wal_len = WAL_HEADER_LEN;
