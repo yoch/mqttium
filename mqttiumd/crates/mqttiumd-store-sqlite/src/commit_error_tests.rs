@@ -28,13 +28,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use mqttiumd_contract::command::Command;
+use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{OperationId, Revision};
-use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
+use mqttiumd_contract::outcome::{CommitFacts, RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::packet::SharedBytes;
+use mqttiumd_contract::session::{
+    SessionAction, SessionChange, SessionExpiry, SessionGuard, SessionLifecycle,
+};
 use mqttiumd_lab::store::conformance::{
-    World, accounts_match_what_is_held, altered, fixture_limits,
+    World, accounts_match_what_is_held, altered, fixture_limits, operation_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
+use mqttiumd_store_api::Limits;
 use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved};
 
 use crate::{SqliteStore, UNKNOWN};
@@ -103,6 +108,10 @@ struct Trio {
 
 impl Trio {
     fn new(name: &str) -> Self {
+        Self::with_limits(name, fixture_limits())
+    }
+
+    fn with_limits(name: &str, limits: Limits) -> Self {
         let directory = fresh_directory(name);
         let faulted_path = directory.join("faulted.sqlite");
         let reference_path = directory.join("reference.sqlite");
@@ -111,13 +120,13 @@ impl Trio {
                 &|incarnation, limits| {
                     SqliteStore::create(path, incarnation, limits).expect("a new store")
                 },
-                fixture_limits(),
+                limits,
             )
         };
         let trio = Self {
             faulted: world(&faulted_path),
             reference: world(&reference_path),
-            model: World::with_limits(&MemoryStore::create, fixture_limits()),
+            model: World::with_limits(&MemoryStore::create, limits),
             faulted_path,
             reference_path,
             directory,
@@ -559,6 +568,152 @@ fn a_command_whose_durable_commit_returns_an_error_is_reconciled_without_a_secon
         );
     }
     assert_eq!(reopened.try_snapshot().expect("decodes"), committed);
+    assert_eq!(tables(&faulted_path), rows);
+    drop(reopened);
+    drop(reference);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+/// A session Open of `client_id`, numbered `n` in the epoch of the fixture.
+fn opening(
+    world: &World<SqliteStore>,
+    n: u64,
+    client_id: &[u8],
+    expected: Option<SessionGuard>,
+) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation: operation_id(world.epoch, n),
+            action: SessionAction::Open {
+                client_id: SharedBytes::copy_from(client_id, 1024).expect("a client id"),
+                expected,
+                clean_start: false,
+                expiry: SessionExpiry::Never,
+            },
+        }))
+        .expect("a valid lifecycle recipe"),
+        payload: None,
+    }
+}
+
+/// Lot 14, slice 2: the mixed open group of the runtime (a fresh open
+/// refused at capacity and a detached resume committed, in one
+/// `apply_group`, `MSessionOpenBatch` `reach-mixed-capacity`) on a real
+/// SQLite store whose durable commit returns an error. Both members are
+/// answered `PendingOrUnknown`, so what the owner knows is not what the
+/// store decided: the refusal has its receipt and the resume is
+/// committed. Each operation is then resolved from its receipt, to the
+/// outcome a store that never failed gave, nothing is fenced, the
+/// members presented again are recognised, and the same holds after the
+/// file was closed and opened again.
+#[test]
+fn a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts() {
+    // The three sessions of the fixture fill the table.
+    let mut limits = fixture_limits();
+    limits.max_sessions = 3;
+    let mut trio = Trio::with_limits("mixed-open", limits);
+    let before = trio.faulted.store.snapshot().expect("healthy snapshot");
+    assert_eq!(before.sessions.len(), 3, "the session table is full");
+
+    let resumed = trio.reference.b;
+    let commands = vec![
+        opening(&trio.reference, 101, b"l14-fresh", None),
+        opening(
+            &trio.reference,
+            102,
+            b"p1-b",
+            Some(SessionGuard {
+                session: resumed,
+                opened_by: None,
+            }),
+        ),
+    ];
+    let members: Vec<&Command> = commands.iter().collect();
+
+    let logged = fail_logged_commits(&mut trio.faulted.store);
+    assert_eq!(
+        trio.faulted.store.apply_group(&members),
+        Ok(vec![UNKNOWN; 2]),
+        "the owner is told nothing certain of either member"
+    );
+    assert_eq!(logged.load(Ordering::SeqCst), 1, "one logged commit");
+
+    // What the store decided, as stores that did not fail answer it.
+    let expected = trio.sequentially(&commands);
+    assert!(
+        matches!(
+            expected[0].reply,
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::SessionCapacityExceeded
+            ))
+        ) && !expected[0].committed_now
+            && expected[0].wrote,
+        "the fresh open is refused at capacity, with its receipt: {:?}",
+        expected[0]
+    );
+    assert!(
+        matches!(
+            expected[1].reply,
+            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+                SessionChange::Opened {
+                    session,
+                    session_present: true,
+                    retired: None,
+                    ..
+                }
+            ))) if session == resumed
+        ) && expected[1].committed_now,
+        "the detached session resumes: {:?}",
+        expected[1]
+    );
+
+    // The group is durable although its call failed.
+    let committed = trio.faulted.store.snapshot().expect("healthy snapshot");
+    assert_ne!(committed, before, "the resume and the receipt are written");
+    assert_eq!(committed.sessions.len(), 3, "no session beyond capacity");
+    trio.same_state();
+    assert_eq!(trio.image("after-the-error"), committed);
+
+    // Each member resolved from its receipt: the refusal stays a refusal,
+    // the resume is a commit, nothing is fenced and nothing is written.
+    trio.reconcile(&commands, &expected);
+
+    // Presented again while commits still fail: recognised, no commit.
+    let rows = tables(&trio.faulted_path);
+    assert_eq!(
+        trio.faulted.store.apply_group(&members),
+        Ok(recognised(&expected))
+    );
+    assert_eq!(logged.load(Ordering::SeqCst), 1, "no second commit");
+    assert_eq!(tables(&trio.faulted_path), rows, "no second effect");
+
+    // The same after the file was closed and opened again.
+    heal(&mut trio.faulted.store);
+    let Trio {
+        directory,
+        faulted,
+        faulted_path,
+        reference,
+        ..
+    } = trio;
+    drop(faulted);
+    let mut reopened = SqliteStore::open(&faulted_path).expect("opened again");
+    assert_eq!(reopened.try_snapshot().expect("decodes"), committed);
+    for (command, applied) in commands.iter().zip(&expected) {
+        assert_eq!(
+            reopened.resolve_and_fence(operation(command)),
+            Resolved {
+                outcome: outcome(applied),
+                fenced_now: false,
+            },
+            "resolved from its receipt after the restart"
+        );
+    }
+    assert_eq!(reopened.apply_group(&members), Ok(recognised(&expected)));
+    assert_eq!(
+        reopened.try_snapshot().expect("decodes"),
+        reference.store.snapshot().expect("healthy snapshot")
+    );
     assert_eq!(tables(&faulted_path), rows);
     drop(reopened);
     drop(reference);

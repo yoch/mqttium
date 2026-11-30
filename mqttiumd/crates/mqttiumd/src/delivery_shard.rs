@@ -1889,8 +1889,8 @@ impl DeliveryShardWorker {
                                 );
                             }
                             ShardTest::Probe(reply) => {
-                                let _ = reply
-                                    .send(self.store.sender.try_send(Request::Stop).is_ok());
+                                let _ =
+                                    reply.send(self.store.sender.try_send(Request::Stop).is_ok());
                             }
                             other => other.run(),
                         },
