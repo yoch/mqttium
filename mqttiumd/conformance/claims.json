@@ -494,6 +494,40 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-pubrel.mutant"
       },
       "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is taken for a positive one: PUBREL is prepared and sent"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
+        "test": "a_pubrel_is_not_delayed_by_a_full_publish_window",
+        "package": "mqttiumd",
+        "target": "send_quota_wire",
+        "path": "a_pubrel_is_not_delayed_by_a_full_publish_window"
+      },
+      "assertion": "pubrel-at-zero-quota",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-10.mutant"
+      },
+      "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.9.0-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/send_quota_wire.rs",
+        "test": "a_pubrel_is_not_delayed_by_a_full_publish_window",
+        "package": "mqttiumd",
+        "target": "send_quota_wire",
+        "path": "a_pubrel_is_not_delayed_by_a_full_publish_window"
+      },
+      "assertion": "pubrel-at-zero-quota",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-10.mutant"
+      },
+      "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero"
     }
   ]
 }
