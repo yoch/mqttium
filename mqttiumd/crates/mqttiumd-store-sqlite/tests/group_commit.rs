@@ -25,14 +25,16 @@ use mqttiumd_contract::command::{
     UpdateSubscriptions,
 };
 use mqttiumd_contract::ids::{DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch};
-use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply, StoreViolation};
+use mqttiumd_contract::outcome::{
+    CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
+};
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
     GrantedSubscriptionChange, SubscriptionChange, SubscriptionOptions,
 };
 use mqttiumd_contract::retained::{ReplaySubscriptions, RetainedPublication};
 use mqttiumd_contract::session::{
-    SessionAction, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
+    SessionAction, SessionChange, SessionEndReason, SessionExpiry, SessionGuard, SessionLifecycle,
 };
 use mqttiumd_contract::will::WillSpec;
 use mqttiumd_lab::store::conformance::{
@@ -571,18 +573,45 @@ fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
     for client in [b"will-first".as_slice(), b"will-second"] {
         assert_eq!(twin.grouped.store.has_will_for_client(client), Ok(true));
     }
-    // A client that still has a Will is refused in the group as outside it.
+    // A client that still has a Will is refused in a group as outside it,
+    // and by its Will alone: each reopening names the exact session it
+    // replaces, so the guard of the session lets both through, and the
+    // one of a client without a Will is committed. Both come after a
+    // member that installs a Will.
+    let opened = |reply: &Applied| match reply.reply {
+        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+            SessionChange::Opened { session, .. },
+        ))) => session,
+        other => panic!("not opened: {other:?}"),
+    };
     let world = &twin.sequential;
+    let reopening = |sequence: u64, client: &[u8], first: &Applied, opened_by: u64| {
+        command(Recipe::SessionLifecycle(SessionLifecycle {
+            operation: operation_id(world.epoch, sequence),
+            action: SessionAction::OpenWillAt {
+                client_id: SharedBytes::copy_from(client, 1024).expect("fits"),
+                expected: Some(SessionGuard {
+                    session: opened(first),
+                    opened_by: Some(operation_id(world.epoch, opened_by)),
+                }),
+                clean_start: true,
+                expiry: SessionExpiry::OnDisconnect,
+                now: 0,
+                will: None,
+            },
+        }))
+    };
     let again = [
         first_open(world, 25, b"will-third", true),
-        first_open(world, 26, b"will-third", true),
+        reopening(26, b"will-first", &replies[0], 21),
+        reopening(27, b"after-wills-timed", &replies[2], 23),
     ];
     let replies = twin.compare(&again);
-    assert_eq!(committed_now(&replies), [true, false]);
+    assert_eq!(committed_now(&replies), [true, false, true]);
     assert_eq!(
         replies[1].reply,
         rejected(RejectReason::PreconditionFailed),
-        "the second member saw the Will of the first"
+        "the Will of the client refuses its reopening"
     );
 }
 

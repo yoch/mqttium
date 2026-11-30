@@ -1079,6 +1079,66 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
     );
 }
 
+/// The session opens of a burst are committed as one group on the durable
+/// store too, and the members after one that installs a Will are answered
+/// like it: every connection gets its CONNACK. The SQLite store answered
+/// `PendingOrUnknown` to every member after the first Will of a group, and
+/// those opens stayed in flight; the burst above runs on the log store
+/// and without Wills.
+#[test]
+fn a_burst_of_session_opens_with_wills_is_one_group_of_the_durable_store() {
+    with_runtime(128, |runtime, directory| {
+        let mut clients = Vec::new();
+        for index in 0..12usize {
+            let (generation, socket) = peer(runtime);
+            runtime
+                .connect(
+                    generation,
+                    will_connect(
+                        format!("burst-will-{index}").as_bytes(),
+                        SessionExpiry::OnDisconnect,
+                    ),
+                )
+                .unwrap();
+            clients.push(socket);
+        }
+        // Every answer of the Will barrier is collected first, so the opens
+        // enter the core together and reach the writer one after the other.
+        let barrier_deadline = Instant::now() + PATIENCE;
+        while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
+            runtime.writer_results().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.will_connects.is_empty());
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        until(runtime, |r| {
+            r.session_requests.is_empty()
+                && r.lifecycle_inflight.is_empty()
+                && !r.owner.session_status().lifecycle_pending
+                && r.frames.is_empty()
+                && r.owner.outbox_is_empty()
+        });
+        for socket in &mut clients {
+            let (first, body) = served_frame(runtime, socket);
+            assert_eq!((first, &body[..2]), (0x20, &[0, 0][..]));
+        }
+        assert_eq!(runtime.sessions.len(), 12);
+        // The schedule the test is about did happen: at least one group of
+        // several opens, with a Will installed by each of the twelve.
+        let events = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let count = |kind: &str| {
+            events
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|event| event["kind"] == kind)
+                .count()
+        };
+        assert!(count("store_group") >= 1, "no group was committed");
+        assert_eq!(count("will_installed"), 12);
+    });
+}
+
 /// Review R7 (audit A8 at the runtime): with the session table at capacity,
 /// a fresh open admitted alone and the resume of a detached session that
 /// joins it are persisted by one `Writer::apply_group` in log mode. The
