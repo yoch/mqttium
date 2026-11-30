@@ -372,6 +372,10 @@ pub enum OpenError {
     SecurityPolicyMismatch,
     /// The file names another format, or a durable value does not decode.
     Corrupt,
+    /// The `.mlog` journal of a log store has a layout this build does not
+    /// read (a v2 log written before its footers were keyed): refused from
+    /// its header, before anything is replayed or cut.
+    UnsupportedLogFormat,
     /// A bounded semantic read refused the file without exposing its value.
     Read(ReadError),
     /// `PRAGMA quick_check` found the file damaged; its first lines.

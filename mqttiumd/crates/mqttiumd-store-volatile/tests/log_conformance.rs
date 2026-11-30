@@ -1359,8 +1359,9 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             .write(true)
             .open(&log_v1.wal_path)
             .unwrap();
+        // Version 1, flags 0.
         f.seek(SeekFrom::Start(4)).unwrap();
-        f.write_all(&1u16.to_be_bytes()).unwrap();
+        f.write_all(&[0, 1, 0, 0]).unwrap();
         f.sync_all().unwrap();
     }
     let err = LogStore::open_or_create(
@@ -1505,9 +1506,11 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
     {
         let mut hdr = std::fs::read(&wal_path).unwrap();
         assert_eq!(hdr.len() as u64, V2_HEADER);
-        // A v1 header is the 24-byte prefix of a v2 one.
+        // A v1 header is the 24-byte prefix of a v2 one, with version 1 and
+        // flags 0 (only the keyed layout sets its flag).
         hdr.truncate(24);
         hdr[4..6].copy_from_slice(&1u16.to_be_bytes());
+        hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
         std::fs::write(&wal_path, &hdr).unwrap();
 
         let reopened =
@@ -1527,6 +1530,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         let mut raw = std::fs::read(&wal_path).unwrap();
         raw.truncate(24);
         raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
         raw[16..24].copy_from_slice(&(ckpt_rev - 1).to_be_bytes());
         raw.extend_from_slice(b"stale-v1-pre-checkpoint-frame-bytes");
         std::fs::write(&wal_path, &raw).unwrap();
@@ -1548,6 +1552,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         let mut raw = std::fs::read(&wal_path).unwrap();
         raw.truncate(24);
         raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
         raw[16..24].copy_from_slice(&ckpt_rev.to_be_bytes());
         raw.extend_from_slice(&[0, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8]);
         std::fs::write(&wal_path, &raw).unwrap();
@@ -2324,6 +2329,109 @@ fn log_refuses_a_damaged_header_secret_and_cuts_nothing() {
             std::fs::read(&wal_path).unwrap(),
             wal,
             "byte {damaged_at}: nothing is cut"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Review 2, B1: a `.mlog` holds the secret of its footers, and a local user
+/// who reads it can forge a footer through a client payload. The log is
+/// created, and created again at each rotation, readable and writable by
+/// its owner only, whatever the umask. The umask is the process's: the
+/// test plays itself again in a child process under `umask 022`.
+#[cfg(unix)]
+#[test]
+fn log_and_its_rotations_are_owner_only_under_umask_022() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "MQTTIUMD_LOG_UMASK_022_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("umask 022 && exec \"$0\" --exact log_and_its_rotations_are_owner_only_under_umask_022 --test-threads 1")
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the play under umask 022 failed");
+        return;
+    }
+    let dir = temp_dir("owner-only");
+    let path = dir.join("store.sqlite");
+    let wal_path = dir.join("store.sqlite.mlog");
+    let mode = || std::fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777;
+    let mut store = LogStore::open_or_create(
+        &path,
+        StoreIncarnation::new(3),
+        fixture_limits(),
+        None,
+        false,
+    )
+    .expect("log");
+    assert_eq!(mode(), 0o600, "the created log is not owner-only");
+    store
+        .admin(AdminCommand::CreateSession {
+            client_id: b"owner-only".to_vec(),
+        })
+        .expect("one committed frame");
+    store.compact().expect("checkpoint and rotation");
+    assert_eq!(mode(), 0o600, "the rotated log is not owner-only");
+    drop(store);
+    // A log behind its checkpoint is replaced when the store opens.
+    std::fs::remove_file(&wal_path).unwrap();
+    let store = LogStore::open_or_create(
+        &path,
+        StoreIncarnation::new(9),
+        fixture_limits(),
+        None,
+        true,
+    )
+    .expect("reopened");
+    assert_eq!(mode(), 0o600, "the log recreated at open is not owner-only");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review 2, B2: a v2 log written before its footers were keyed has a
+/// 24-byte header and no marker of its own; its first frame's bytes can,
+/// by coincidence, satisfy the check of the keyed header. Only the keyed
+/// layout sets its flag: a v2 header without it is refused, typed, and
+/// the file is left as it was. The fixture is such a coincidence: a legacy
+/// header, then frame-shaped bytes whose bytes 40..44 are the CRC-32C of
+/// the 40 before them, with and without bytes after them.
+#[test]
+fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() {
+    for trailing in [0usize, 300] {
+        let dir = temp_dir("legacy-v2-coincident");
+        let path = dir.join("store.sqlite");
+        let wal_path = dir.join("store.sqlite.mlog");
+        let limits = fixture_limits();
+        drop(
+            LogStore::open_or_create(&path, StoreIncarnation::new(3), limits, None, false)
+                .expect("log"),
+        );
+        let keyed = std::fs::read(&wal_path).unwrap();
+        // The legacy header: magic, version 2, flags 0, incarnation,
+        // base revision (those of the checkpoint).
+        let mut legacy = keyed[..24].to_vec();
+        legacy[6..8].copy_from_slice(&0u16.to_be_bytes());
+        // A first frame: its length, then body bytes.
+        legacy.extend_from_slice(&64u32.to_be_bytes());
+        legacy.extend((0..12).map(|i| 0xA0 + i as u8));
+        let crc = crc32c_bitwise(&legacy[..40]);
+        legacy.extend_from_slice(&crc.to_be_bytes());
+        legacy.extend((0..trailing).map(|i| (i % 251) as u8 | 1));
+        std::fs::write(&wal_path, &legacy).unwrap();
+
+        let err = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits, None, true)
+            .expect_err("a legacy v2 log is refused");
+        assert!(
+            matches!(err, OpenError::UnsupportedLogFormat),
+            "{trailing} trailing bytes: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            legacy,
+            "{trailing} trailing bytes: the file is left as it was"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
