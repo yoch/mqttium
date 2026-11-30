@@ -1,13 +1,14 @@
 {
   "module": "MSessionOpenBatch.tla",
   "status": "refinement",
-  "summary": "Bounded concurrent distinct-client_id session openings batched into one Writer::apply_group transaction (reserve R4, amending ADR 0048 LIFECYCLE_IN_FLIGHT = 1). Distinct non-destructive Open flights run concurrently up to MaxConcurrent under headroom and distinct-client guards, while exclusive transitions (takeovers, destructive CleanStart, Close, Detach, Expire) run strictly serialized when no other flight is active. Configurations prove capacity, single-flight-per-client, exclusive isolation, and idle consistency, witness multi-open group commits, and check three targeted mutants removing each guard.",
+  "summary": "Bounded concurrent distinct-client_id session openings batched into one Writer::apply_group transaction (reserve R4, amending ADR 0048 LIFECYCLE_IN_FLIGHT = 1). Distinct non-destructive Open flights run concurrently up to MaxConcurrent under headroom and distinct-client guards, while exclusive transitions (takeovers, destructive CleanStart, Close, Detach, Expire) run strictly serialized when no other flight is active. Configurations prove capacity, single-flight-per-client, exclusive isolation, and idle consistency, witness multi-open group commits, and check three targeted mutants removing each guard. Lot 14, slice 2: the store's durable decision (a receipt per operation) is kept apart from the owner's knowledge; with Faults a group commit may be durable while every answer is lost (a logged commit whose call fails, record 0045) or roll back, and a timed-out flight is resolved from its receipt, or fenced and refused when none exists. KnowledgeMatchesDecision holds; the mixed at-capacity group answered unknown and a resolved rolled-back member are reachable; two mutants that resolve by a guess (always refuse, the model before Lot 14, and always commit) are refuted.",
   "issues": [
     685
   ],
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
-    "mqttiumd/crates/mqttiumd/src/runtime_tests.rs"
+    "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
+    "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs"
   ],
   "replays": [
     {
@@ -25,9 +26,17 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
       "test": "at_capacity_fresh_open_and_detached_resume_share_one_log_group"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs",
+      "test": "a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
+      "test": "a_mixed_batch_answered_unknown_is_resolved_from_each_receipt"
     }
   ],
-  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, burst_of_distinct_session_opens_batches_into_fewer_log_commits, and at_capacity_fresh_open_and_detached_resume_share_one_log_group (real Writer::apply_group of a mixed at-capacity batch in log mode, and its reopen).",
+  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, burst_of_distinct_session_opens_batches_into_fewer_log_commits, and at_capacity_fresh_open_and_detached_resume_share_one_log_group (real Writer::apply_group of a mixed at-capacity batch in log mode, and its reopen). The Lot 14 additions are replayed in two halves on the real components, not as one run: the SQLite store (a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts: the mixed group durable while answered unknown, resolved from its receipts, before and after a reopen) and the core owner (a_mixed_batch_answered_unknown_is_resolved_from_each_receipt: the same answers and receipts). No runtime test injects a logged-commit error: the product's kill hook cannot make COMMIT fail, and with test hooks the writer forms groups of one. GroupRollback has no deterministic replay; the mutants ResolveRefuses and ResolveCommits are refuted in the model only (the code resolves from the reply of resolve_and_fence and guesses nothing).",
   "configs": [
     {
       "config": "MSessionOpenBatch-safety.cfg",
@@ -38,7 +47,8 @@
         "AtMostOneFlightPerClient",
         "NoExclusiveOverlap",
         "OwnerStoreConsistentWhenIdle",
-        "NoUnexpectedBatchRefusal"
+        "NoUnexpectedBatchRefusal",
+        "KnowledgeMatchesDecision"
       ]
     },
     {
@@ -50,6 +60,16 @@
       "config": "MSessionOpenBatch-reach-mixed-capacity.cfg",
       "expect": "violation",
       "invariant": "NeverMixedCapacityBatch"
+    },
+    {
+      "config": "MSessionOpenBatch-reach-mixed-unanswered.cfg",
+      "expect": "violation",
+      "invariant": "NeverMixedBatchUnanswered"
+    },
+    {
+      "config": "MSessionOpenBatch-reach-rollback-resolved.cfg",
+      "expect": "violation",
+      "invariant": "NeverRollbackResolved"
     },
     {
       "config": "MSessionOpenBatch-mut-same-client.cfg",
@@ -65,6 +85,16 @@
       "config": "MSessionOpenBatch-mut-exclusive-overlap.cfg",
       "expect": "violation",
       "invariant": "NoExclusiveOverlap"
+    },
+    {
+      "config": "MSessionOpenBatch-mut-resolve-refuses.cfg",
+      "expect": "violation",
+      "invariant": "KnowledgeMatchesDecision"
+    },
+    {
+      "config": "MSessionOpenBatch-mut-resolve-commits.cfg",
+      "expect": "violation",
+      "invariant": "KnowledgeMatchesDecision"
     }
   ]
 }
