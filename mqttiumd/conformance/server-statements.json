@@ -871,6 +871,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "distinct_client_ids_name_distinct_sessions",
+            "assertion": "client-id-identifies-session"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "zero_expiry_reconnect_first_resumes_then_ends_the_existing_incarnation"
           },
@@ -879,7 +884,9 @@
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           }
         ],
-        "note": "The session found at reconnection, with its subscription and queued messages, is the one of the ClientID."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::distinct_client_ids_name_distinct_sessions`): a session of session-alpha (expiry 300 s) is kept; a Clean Start 0 CONNECT of session-beta (same first 7 bytes) gets Session Present 0 (`client-id-identifies-session`). Runtime mutant `client-id-prefix`. Previous note: The session found at reconnection, with its subscription and queued messages, is the one of the ClientID."
       },
       {
         "id": "MQTT-3.1.3-3",
@@ -1502,6 +1509,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_redelivered_publish_has_dup_1",
+            "assertion": "redelivery-dup-1"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -1514,7 +1526,9 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "note": "Core level: a delivery replayed after reconnection carries DUP 1, at QoS 1 and 2."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_redelivered_publish_has_dup_1`): a QoS 1 delivery read with DUP 0 and not acknowledged is sent again after the connection is lost and the session resumed, with DUP 1 and the same identifier (`redelivery-dup-1`). Runtime mutant `redelivery-dup-cleared`. Previous note: Core level: a delivery replayed after reconnection carries DUP 1, at QoS 1 and 2."
       },
       {
         "id": "MQTT-3.3.1-2",
@@ -2283,6 +2297,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "unacknowledged_publishes_stay_within_the_receive_maximum",
+            "assertion": "within-receive-maximum"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           },
@@ -2295,7 +2314,9 @@
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "With Receive Maximum 8, eight of twelve queued messages are written and the rest follow the PUBACKs."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::unacknowledged_publishes_stay_within_the_receive_maximum`): a subscriber of Receive Maximum 1 acknowledges nothing; of two QoS 1 publications it reads one, then the QoS 0 marker published after them (`within-receive-maximum`). Runtime mutant `receive-maximum-ignored`. Previous note: With Receive Maximum 8, eight of twelve queued messages are written and the rest follow the PUBACKs."
       },
       {
         "id": "MQTT-3.3.4-10",
@@ -3298,11 +3319,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_server_disconnect_carries_no_session_expiry",
+            "assertion": "disconnect-no-session-expiry"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           }
         ],
-        "note": "The broker's DISCONNECT is a fixed four-byte layout with a zero Property Length."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_server_disconnect_carries_no_session_expiry`): the DISCONNECT 0x81 the broker sends has no Session Expiry Interval among its decoded properties (or no property list) (`disconnect-no-session-expiry`). Runtime mutant `disconnect-session-expiry`. Previous note: The broker's DISCONNECT is a fixed four-byte layout with a zero Property Length."
       },
       {
         "id": "MQTT-3.14.2-3",
@@ -3354,6 +3382,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_server_disconnect_is_followed_by_the_close",
+            "assertion": "disconnect-then-close"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "fresh_connect_pipeline_cannot_send_disconnect_before_core_connack"
           },
@@ -3362,7 +3395,9 @@
             "test": "eight_live_qos2_exchanges_still_refuse_a_genuine_ninth_identifier"
           }
         ],
-        "note": "After the broker's DISCONNECT has been written the connection is closed."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_server_disconnect_is_followed_by_the_close`): a connected client (Keep Alive 1 s) sends a SUBSCRIBE with options QoS 3: DISCONNECT 0x82, then the close within 500 ms (`disconnect-then-close`). Runtime mutant `protocol-error-disconnect-kept-open`. Previous note: After the broker's DISCONNECT has been written the connection is closed."
       },
       {
         "id": "MQTT-3.14.4-3",
@@ -3461,6 +3496,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_session_whose_expiry_passed_is_discarded",
+            "assertion": "expired-session-discarded"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "finite_expiry_uses_exact_clock_boundary_and_never_expires_an_active_transport"
           },
@@ -3477,7 +3517,9 @@
             "test": "unspecified_error_disconnect_with_zero_expiry_ends_the_session_and_publishes_the_will_once"
           }
         ],
-        "note": "A detached session is removed from the store at its deadline, and at once when the interval is 0, whether the CONNECT or a DISCONNECT of any legal reason code set it."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_whose_expiry_passed_is_discarded`): a session of expiry 1 s left by DISCONNECT 0x00 is reconnected 2.5 s later with Clean Start 0: Session Present 0. Exact-deadline class: bucketed (1 s vs 2.5 s) (`expired-session-discarded`). Runtime mutant `session-expiry-read-as-never`. Previous note: A detached session is removed from the store at its deadline, and at once when the interval is 0, whether the CONNECT or a DISCONNECT of any legal reason code set it."
       },
       {
         "id": "MQTT-4.2-1",
@@ -3485,6 +3527,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "packets_concatenated_in_one_write_are_all_read",
+            "assertion": "stream-lossless"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/net.rs",
             "test": "fragmented_and_concatenated_packets_keep_their_boundaries"
@@ -3494,7 +3541,9 @@
             "test": "a_publication_is_delivered_without_waiting_for_a_timer"
           }
         ],
-        "note": "TCP, and TLS 1.3 over TCP on the secure listener. Framing is independent of segment boundaries."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::packets_concatenated_in_one_write_are_all_read`): two QoS 0 PUBLISHes written in one write, then a third 100 ms later: the subscriber reads the first two in order. With 3.1.1 MQTT-7.1.1-1 (a packet split across reads) both framing paths are witnessed (`stream-lossless`). Runtime mutant `concatenated-tail-dropped`. Previous note: TCP, and TLS 1.3 over TCP on the secure listener. Framing is independent of segment boundaries."
       },
       {
         "id": "MQTT-4.3.1-1",
@@ -4268,6 +4317,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "the_initial_send_quota_does_not_exceed_the_receive_maximum",
+            "assertion": "initial-quota-within-receive-maximum"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           },
@@ -4276,7 +4330,9 @@
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           }
         ],
-        "note": "The send quota of a connection is the Receive Maximum of its CONNECT."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::the_initial_send_quota_does_not_exceed_the_receive_maximum`): a subscriber of Receive Maximum 2 acknowledges nothing; of three QoS 1 publications it reads two, then the QoS 0 marker (`initial-quota-within-receive-maximum`). Runtime mutant `receive-maximum-plus-one`. Previous note: The send quota of a connection is the Receive Maximum of its CONNECT."
       },
       {
         "id": "MQTT-4.9.0-2",
@@ -4433,6 +4489,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_malformed_packet_closes_the_connection",
+            "assertion": "malformed-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/net.rs",
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           },
@@ -4449,7 +4510,9 @@
             "test": "a_refused_header_is_named_before_the_close"
           }
         ],
-        "note": "A refused fixed header is answered with DISCONNECT 0x81, or 0x95 for a packet larger than the transport reads, and the connection is closed; a refused packet or an exceeded Receive Maximum is answered with a DISCONNECT and closed."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_malformed_packet_closes_the_connection`): a connected client (Keep Alive 1 s) sends a SUBSCRIBE with options 0xC0: DISCONNECT 0x81, then the close within 500 ms (a connection left open would be closed by Keep Alive after 1.5 s) (`malformed-closed`). Runtime mutant `malformed-refusal-kept-open`. Previous note: A refused fixed header is answered with DISCONNECT 0x81, or 0x95 for a packet larger than the transport reads, and the connection is closed; a refused packet or an exceeded Receive Maximum is answered with a DISCONNECT and closed."
       },
       {
         "id": "MQTT-4.13.2-1",
