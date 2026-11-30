@@ -2761,7 +2761,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7c43fd2d",
+        "excludes": "A broker that publishes the Will while its connection is alive (within forty marker rounds), or not within forty rounds after the connection is lost, would fail this."
+      },
       "finding": "A broker publishing the Will at CONNECT passes because the subscriber is first read after socket loss => fence while connected, then test",
       "severity": "S"
     },
@@ -2785,7 +2788,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker that publishes a 3.1.1 Will after a normal DISCONNECT, or keeps it in the CleanSession 0 session and publishes it when the same ClientId resumes without a Will and is lost, would fail this."
+      },
       "finding": "A broker can retain the Will after normal DISCONNECT and publish it on a later loss while passing all 40 immediate markers => reconnect the same ClientId",
       "severity": "S"
     },
@@ -3025,7 +3031,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7c43fd2d",
+        "excludes": "A broker that accepts a 3.1.1 CONNECT named MQIsdp, mqtt or MQTTx, or whose refusal and close are not both read within 1.5 s of the moment before the TCP connect, would fail this."
+      },
       "finding": "A broker that accepts protocol names case-insensitively rejects MQIsdp and passes => also send mqtt and a near-match such as MQTTx and verify",
       "severity": "L"
     },
@@ -4197,7 +4206,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker that publishes anything, on any topic, when a 3.1.1 connection without a Will is lost would fail this."
+      },
       "finding": "A broker publishing a spurious Will on a topic other than w/t passes all 40 markers => observe publication events attributable to the no-Will",
       "severity": "S"
     },
@@ -5056,7 +5068,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "B",
+      "fixed": {
+        "at": "8bd857ae",
+        "excludes": "A broker whose PUBACK carries a reason that is not a PUBACK reason code, on the no-subscriber success or on the refusal of a new retained topic beyond the full retained inventory (a reason of 0x80 or more), would fail this."
+      },
       "finding": "A broker emitting a reserved reason only on a negative PUBACK passes the no-subscriber case => provoke an admission refusal and check its PUBACK against",
       "severity": "L"
     },
@@ -5466,7 +5481,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker that answers a SUBSCRIBE of three filters with more than one SUBACK, with codes other than the grants, or installs fewer than the three (each must deliver a QoS 2 publication at its grant), would fail this."
+      },
       "finding": "A broker can return one perfect SUBACK while installing only the first subscription => publish distinguishable messages to all three filters and",
       "severity": "S"
     },
@@ -5490,7 +5508,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker that answers a 3.1.1 SUBSCRIBE of three filters with more than one SUBACK, or installs fewer than the three (each must deliver a QoS 2 publication at its grant), would fail this."
+      },
       "finding": "A broker can synthesize the combined return codes while silently dropping a middle subscription => publish to every requested filter and",
       "severity": "S"
     },
@@ -5514,7 +5535,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker whose 3.1.1 SUBACK return codes are not, filter by filter, the QoS at which each filter then delivers a QoS 2 publication would fail this."
+      },
       "finding": "A broker returning three legal but incorrect grant codes passes the count and membership checks => compare each code with its actual grant or refusal",
       "severity": "S"
     },
@@ -5870,7 +5894,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker that publishes a Will after DISCONNECT 0x00, or keeps it in the session (Session Expiry 60 s) and publishes it when the same ClientID resumes without a Will and is lost, would fail this."
+      },
       "finding": "A broker can suppress immediate Will publication yet keep the Will in a persistent session because the witness uses expiry zero => repeat",
       "severity": "S"
     },
@@ -6214,7 +6241,10 @@
         "verdict": "off-target",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7c43fd2d",
+        "excludes": "A broker that publishes the Will after DISCONNECT 0x00, or leaves it dormant in the session (Session Expiry 60 s) and publishes it when the same ClientID resumes without a Will and is lost, would fail this."
+      },
       "finding": "A broker leaving a dormant Will in a surviving session passes; the mutant fails by treating normal DISCONNECT as loss and publishing",
       "severity": "S"
     },
@@ -6238,7 +6268,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "7c43fd2d",
+        "excludes": "A broker that publishes a published Will again, or keeps it in the session (Session Expiry 60 s) and publishes it when the same ClientID resumes without a Will and is lost, would fail this."
+      },
       "finding": "A broker can leave the published Will stored but ineligible for immediate replay; the MQTT 5 witness neither resumes a surviving session nor",
       "severity": "S"
     },
@@ -6286,7 +6319,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "c5c98a6d",
+        "excludes": "A broker that does not store each client's Will with its own session (one loss of two Will clients publishing the other's Will, both, or none) would fail this."
+      },
       "finding": "A broker keeping one global Will rather than associating it with its session passes with one Will publisher => connect two clients with distinct Wills, verify",
       "severity": "S"
     },

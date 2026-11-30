@@ -261,19 +261,78 @@ of 4,096 is refused with PUBACK 0x97, `delivery_shards.rs`) but no witness
 uses it yet; (b), a logical clock for expiry claims, and (c), live traffic
 during a subscription replacement, are not built.
 
+**Wave 2: the reviewer's reading of the 28, and the rework.** The
+independent reviewer read the 28 fixed claims under the bar at
+`4f7f3f8e`: 8 certified (`reviewed`: independent review, wave 1), 20
+refused. Most of the 20 had one structural defect: the broker closes any
+peer that has not completed CONNECT 3 s after it connected, and a witness
+that waited 1.5 s *after reading the refusal* could not tell a
+refusal-driven close from that watchdog (a broker answering late and never
+closing passed). Rework (`90def523`):
+
+- *One absolute budget.* `connect_wire.rs` reads the refusal and the close
+  against one deadline, 1.5 s after the moment before the TCP connect; its
+  read helper retries an interrupted read and never maps a timed-out one to
+  a close (the helper has a test of its own). Every refusal, malformed
+  CONNECT and refused-input witness of the file uses it: 16 of the 20
+  through the shared helper. No refusal path of the broker relied on the
+  watchdog: every tightened witness passes on the unmodified broker.
+- *The reason the clause names.* A wrong-flags PUBREL, SUBSCRIBE or
+  UNSUBSCRIBE may be answered only by DISCONNECT 0x81 (no longer any
+  reason of 0x80 or more, such as Not Authorized); an AUTH with wrong flags
+  must get 0x81 while a well-formed unsolicited AUTH gets 0x82, so the
+  malformed header decides, not the authentication state.
+- *More values.* 3.1.1 levels 3 and 6; return codes 0x01 and 0x02 for
+  3.1.1 `3.2.2-5`; MQTT 5 refusals 0x83, 0x85, 0x8C and 0x9B for
+  `3.2.2-7` (no CONNACK 0x80 is provokable here).
+- *5.0 `3.1.2-2`, a level-6 CONNECT.* It falls under MQTT 5 `3.1.2-2`
+  (MAY CONNACK 0x84, MUST close) and MQTT 3.1.1 `3.1.2-2` (MUST answer
+  return code 0x01 and disconnect a level the server does not support). A
+  broker serving both is bound by both; the 3.1.1 answer satisfies both
+  texts, 0x84 only the MQTT 5 one. The broker sends `20 02 00 01`; the
+  witness accepts that, 0x84 or nothing, and asserts the close within the
+  budget. The reading is recorded in the claim (`reading`) for the
+  reviewer, who held the opposite view.
+- *Ownership against the commit* (5.0 `4.3.2-4`, `4.3.3-8`, 3.1.1
+  `4.3.3-2`). The admission is held at `admission.prepared` and again at
+  `admission.committed` (COMMIT returned, the store's answer not yet given
+  to the broker), the same operation at both: nothing may be acknowledged
+  before then. The 3.1.1 witness adds a duplicate PUBLISH before PUBREL (a
+  PUBREC again, no second delivery), PUBREL answered by PUBCOMP, and the
+  identifier reused for a new owned message.
+
+The intermittent 3.1.2-10 witnesses: under their mutant the broker
+publishes the kept Will again and again; the flooded subscriber sometimes
+waited more than 5 s on a marker behind those copies and stopped at a read
+guard. The first Will read after the publication decides, so the reading
+now stops there (`77660143`).
+
+New group-A fixes of wave 2, awaiting review: 5.0 `3.8.4-5`, 3.1.1
+`3.8.4-4`, `3.8.4-5` (every filter of the SUBSCRIBE then delivers a QoS 2
+publication at its grant); 3.1.1 and 5.0 `3.14.4-3` (the Will client keeps
+its session and is lost again after resuming without a Will); 5.0
+`3.1.2-7` (two clients' Wills, one per loss); 3.1.1 `3.1.2-12` (watched on
+every topic) at `c5c98a6d`; 5.0 `3.1.2-8` (no Will while connected), 5.0
+`3.1.2-10` both claims (surviving session resumed and lost), 3.1.1
+`3.1.2-1` (MQIsdp, mqtt, MQTTx) at `7c43fd2d`. Facility (d) is built
+(`refused_by_full_retained_inventory`: the retained inventory filled, then
+a new retained topic refused with Quota exceeded; half a second on the
+volatile store) and used by 5.0 `3.4.2-1` (a refusing PUBACK checked as
+well). Facilities (b) and (c) are not built.
+
 Claims by review status after this wave:
 
 | Version | certified | needs-A | needs-B | fixed, awaiting review | unreviewed |
 | - | -: | -: | -: | -: | -: |
-| MQTT 5.0 | 80 | 33 | 60 | 18 | 2 |
-| MQTT 3.1.1 | 58 | 15 | 25 | 10 | 2 |
+| MQTT 5.0 | 84 | 27 | 59 | 21 | 2 |
+| MQTT 3.1.1 | 62 | 10 | 25 | 11 | 2 |
 
 Rows by grade (a row is certified only when every claim it cites is):
 
 | Version | direct: certified | direct: killed-unreviewed | partial | not reviewed |
 | - | -: | -: | -: | -: |
-| MQTT 5.0 | 74 | 104 | 10 | 2 |
-| MQTT 3.1.1 | 52 | 49 | 11 | 1 |
+| MQTT 5.0 | 78 | 100 | 10 | 2 |
+| MQTT 3.1.1 | 56 | 45 | 11 | 1 |
 
 ## 4. Product changes the lot caused
 
@@ -421,12 +480,11 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 - **The decision record "Conformance certification".** The register's
   evidence rule, its schema and its guide changed; the mission says this
   needs a record, which is the owner's. Proposed text in the annex below.
-- **The work list of the full review** (section 3a): 48 claims need a
-  correction (A) and 85 a completion (B), each with the reviewer's finding
-  in `claims.json`; the 28 fixed in this wave and the four outside the pass
-  wait for an independent reading. Facilities still to build: a witness of
-  the provokable failure acknowledgement (d), a logical clock (b), live
-  traffic during a subscription replacement (c).
+- **The work list of the full review** (section 3a): 37 claims need a
+  correction (A) and 84 a completion (B), each with the reviewer's finding
+  in `claims.json`; the 32 fixed and awaiting review and the four outside the pass
+  wait for an independent reading. Facilities still to build: a logical
+  clock (b), live traffic during a subscription replacement (c).
 - The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
   `4.8.0-2` and 3.1.1 `4.1.0-2`, and the second-guard and exact-deadline
   rows if a mutant on both guards is accepted as one deviation.
