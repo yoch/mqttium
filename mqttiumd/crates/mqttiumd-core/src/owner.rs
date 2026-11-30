@@ -2283,7 +2283,7 @@ impl Owner {
                     target: Some(target),
                     reason: crate::contract::pubsub::Qos0DropReason::ConnectionClosed,
                 }) {
-                    Self::rollback_delegated_change(&change, &mut oracle);
+                    Self::rollback_delegated_change(change, &mut oracle);
                     return (
                         match stop {
                             Stop::Need(need) => StepResult::NeedCapacity {
@@ -2314,7 +2314,7 @@ impl Owner {
         if let Some(missing) = work_used.checked_sub(grant.work_limit)
             && missing > WorkUnits::ZERO
         {
-            Self::rollback_delegated_change(&change, &mut oracle);
+            Self::rollback_delegated_change(change, &mut oracle);
             return (
                 StepResult::NeedCapacity {
                     need: CapacityNeed {
@@ -2332,7 +2332,7 @@ impl Owner {
             && draft.effects.count > 0
             && self.outbox.free_slots() < draft.effects.count.saturating_add(2)
         {
-            Self::rollback_delegated_change(&change, &mut oracle);
+            Self::rollback_delegated_change(change, &mut oracle);
             return (
                 StepResult::NeedCapacity {
                     need: CapacityNeed {
@@ -2357,7 +2357,7 @@ impl Owner {
             (None, _) => None,
             (Some(slots), true) => {
                 if let Err(refusal) = self.outbox.check_reserve(slots) {
-                    Self::rollback_delegated_change(&change, &mut oracle);
+                    Self::rollback_delegated_change(change, &mut oracle);
                     return (StepResult::reservation_refused(refusal, planned_work), 0);
                 }
                 None
@@ -2365,7 +2365,7 @@ impl Owner {
             (Some(slots), false) => match self.outbox.reserve(slots) {
                 Ok(key) => Some(key),
                 Err(refusal) => {
-                    Self::rollback_delegated_change(&change, &mut oracle);
+                    Self::rollback_delegated_change(change, &mut oracle);
                     return (StepResult::reservation_refused(refusal, planned_work), 0);
                 }
             },
