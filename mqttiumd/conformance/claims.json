@@ -2766,7 +2766,11 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "B",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that publishes the Will while its connection is alive (within forty marker rounds), or not within forty rounds after the connection is lost, would fail this, in this profile's only Will case: Will Delay Interval 0 (any other is refused with CONNACK 0x83) and Session Expiry 0."
+      },
+      "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here.",
       "finding": "always publishing immediately on loss passes because both Will Delay and Session Expiry are zero => distinguish delay expiry, earlier session end, and cancellation by timely reconnect or normal DISCONNECT, or scope the claim to the supported zero-delay case.",
       "severity": "S"
     },
@@ -2790,7 +2794,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that keeps the Will of a 3.1.1 CleanSession 0 session in its store after a normal DISCONNECT (seen before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
+      },
       "finding": "retaining a dormant Will until the next CONNECT clears it passes both observation periods => inspect the surviving session after normal DISCONNECT and before reconnect, alongside the no-publication check.",
       "severity": "S"
     },
@@ -4202,7 +4209,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that stores a Will for a 3.1.1 connection without one (on any topic, $ topics included), or publishes anything on any # topic when it is lost, would fail this."
+      },
       "finding": "publishing a spurious Will on a topic beginning with $ passes because # cannot receive it => observe Will publication attributable to the disconnected session independently of the subscriber’s filter.",
       "severity": "S"
     },
@@ -5522,7 +5532,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "B",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker whose 3.1.1 SUBACK codes are not, filter by filter, 0x00, 0x80 (a shared subscription this profile refuses), 0x01 and 0x02, as each filter then delivers a QoS 2 publication at its grant or (the refused one) not at all, would fail this."
+      },
       "finding": "returning a grant code for a refused filter passes because all three filters succeed => include a refused filter alongside a granted one and verify its 0x80 result in position and the absence of its route.",
       "severity": "S"
     },
@@ -5878,7 +5891,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that keeps the Will in its store after DISCONNECT 0x00 (Session Expiry 60 s, seen before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
+      },
       "finding": "keeping the Will dormant until the Will-less reconnect clears it passes => verify the Will is absent from the surviving session after DISCONNECT 0x00 and before reconnect.",
       "severity": "S"
     },
@@ -6222,7 +6238,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that leaves the Will stored in the surviving session after DISCONNECT 0x00 (seen in the store before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
+      },
       "finding": "leaving the stored Will dormant passes, while the mutant fails by converting normal disconnect into loss and publishing immediately => inspect the Will row before reconnect and mutate removal without changing the close reason.",
       "severity": "S"
     },
@@ -6246,7 +6265,10 @@
         "verdict": "weaker",
         "source": "audit:wave 2 (616f0aef)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that keeps a published Will in its store (seen before the session resumes), or publishes it again, would fail this."
+      },
       "finding": "retaining a published Will in an ineligible state passes because the assertion observes only subsequent deliveries => after observing publication, check the surviving session’s Will row before reconnect and retain the deletion mutant.",
       "severity": "S"
     },
@@ -7518,7 +7540,10 @@
         "verdict": "weaker",
         "source": "audit:full-pass (ff3547fe)"
       },
-      "needs": "A",
+      "fixed": {
+        "at": "55694bdd",
+        "excludes": "A broker that keeps a published 3.1.1 Will in its store (seen before the CleanSession 0 session resumes), or publishes it again, would fail this."
+      },
       "finding": "A broker that republishes a retained Will twice before the first marker and then clears it passes because the first batch checks only"
     },
     {
