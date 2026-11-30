@@ -551,6 +551,23 @@ After the full review under the bar (section 3a), branch `lot13/bar` at
   --locked -- -D warnings`, clippy of `mqttiumd` with `--features mutants`
   and with `--features test-hooks`: clean.
 
+Wave 2 of the bar, branch `lot13/bar` at `d98452a0` (later commits change
+documentation only):
+
+- `run.py --all --verify-mutants`: 303 of 303 claims witnessed and killed
+  in 1,020 s (builds 593 s, plays 390 s); `check.py --check --receipts`
+  accepts the register. A first full run had three mutants stop at a guard
+  (a split SUBACK read where a delivery was expected; a PUBACK of a
+  reserved reason stopping the filling of the retained inventory); the
+  witnesses now judge their assertion first.
+- `check.py --selftest`, `test_gate.py` (24): pass. Test targets changed
+  (`connect_wire`, `packet_rules_wire`, `pending_wire`,
+  `strings_will_wire`, `reviewed_wire`, and `admission_barrier_wire` with
+  `--features test-hooks`): pass; no full workspace run.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
+  --locked -- -D warnings`, clippy of `mqttiumd` with `--features mutants`
+  and with `--features test-hooks`: clean.
+
 ## Annex: proposed decision record "Conformance certification"
 
 Context. The server register cited tests that may not reach their clause
