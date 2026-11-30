@@ -282,6 +282,31 @@ fn a_surrogate_in_a_received_string_is_refused() {
 }
 
 #[test]
+fn a_nul_in_a_received_string_is_refused() {
+    let broker = Broker::start();
+    let mut client = connected_v5(&broker, b"nul");
+    let mut properties = vec![0x26];
+    bytes_field(b"k", &mut properties);
+    bytes_field(b"a\x00b", &mut properties);
+    let mut body = 7u16.to_be_bytes().to_vec();
+    varint(properties.len(), &mut body);
+    body.extend_from_slice(&properties);
+    bytes_field(b"s/t", &mut body);
+    body.push(1);
+    client.send(&packet(0x82, &body));
+    let first = client.read();
+    let refused = match &first {
+        Read1::Closed => true,
+        Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
+        Read1::Packet(..) => false,
+    };
+    assert!(
+        refused,
+        "conformance-assert: nul-refused (U+0000 in a User Property: {first:02x?})"
+    );
+}
+
+#[test]
 fn a_will_qos_beyond_the_profile_is_refused_then_closed() {
     let broker = Broker::start();
     // Will Flag, Will QoS 2; empty Will Properties, Will Topic, Will Payload.

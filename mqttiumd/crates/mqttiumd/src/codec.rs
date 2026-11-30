@@ -455,6 +455,15 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
         0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyUtf8Unchecked) => {
             Property::Pair(input.binary()?, input.binary()?)
         }
+        #[cfg(feature = "mutants")]
+        0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyNulAccepted) => {
+            let (name, value) = (input.binary()?, input.binary()?);
+            for text in [name, value] {
+                let without: Vec<u8> = text.iter().copied().filter(|b| *b != 0).collect();
+                utf8(&without)?;
+            }
+            Property::Pair(name, value)
+        }
         0x26 => Property::Pair(input.string()?, input.string()?),
         _ => return Err(malformed("UnknownProperty")),
     };

@@ -1,0 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs
+index 423c9ff9..38838407 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/pubsub.rs
+@@ -91,8 +91,10 @@ fn route_updates<'a>(
+                 .optional()?
+                 .is_some();
+             if present {
++                // MUTANT MQTT-3.8.4-3: an identical filter keeps the existing
++                // subscription's QoS and options.
+                 conn.prepare_cached(
+-                    "UPDATE routes SET qos=?3,options=?4 WHERE topic=?1 AND session=?2",
++                    "UPDATE routes SET qos=qos,options=options WHERE topic=?1 AND session=?2 AND ?3 = ?3 AND ?4 = ?4",
+                 )?
+                 .execute(params![
+                     topic,

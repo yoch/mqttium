@@ -484,6 +484,8 @@ mutants! {
         "An MQTT 5 QoS 2 PUBLISH that reuses the identifier of the previous, completed one is taken for a duplicate and dropped (MQTT-4.3.3-12).";
     DuplicateQos2Renumbered => "duplicate-qos2-renumbered",
         "An MQTT 5 QoS 2 PUBLISH with DUP 1 is read with its identifier plus 1000, a new exchange (MQTT-4.3.3-10).";
+    UserPropertyNulAccepted => "user-property-nul-accepted",
+        "A U+0000 in either string of a received MQTT 5 User Property is accepted (MQTT-1.5.4-2).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }

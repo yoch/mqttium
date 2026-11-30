@@ -1038,6 +1038,15 @@ fn a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
 }
 
 #[test]
+fn an_identical_subscription_replaces_the_existing_one() {
+    let first = delivered_first(V5, &[(b"q/t", 1), (b"q/t", 0)]);
+    assert!(
+        first & 6 == 0,
+        "conformance-assert: subscription-replaced ({first:02x})"
+    );
+}
+
+#[test]
 fn overlapping_subscriptions_deliver_at_their_maximum_qos() {
     let first = delivered_first(V5, &[(b"q/+", 1), (b"q/t", 0)]);
     assert!(
