@@ -1380,8 +1380,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that answers a level-6 CONNECT with anything but nothing, CONNACK 0x84 or the 3.1.1 return code 0x01, or that leaves the connection open with nothing more sent for 3 s after its answer, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that answers a level-6 CONNECT with anything but nothing, CONNACK 0x84 or the 3.1.1 return code 0x01, or that leaves the connection open with nothing more sent for 1.5 s after its answer, would fail this."
       },
       "finding": "A broker can leave the refused socket open until closed() sends a second CONNECT. The guard also accepts any nonzero code and rejects permitted silent",
       "severity": "S"
@@ -1431,8 +1431,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or refuses it but leaves the connection open with nothing more sent for 3 s, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or refuses it but leaves the connection open with nothing more sent for 1.5 s, would fail this."
       },
       "finding": "A broker can send the expected 0x9B and leave the connection open until the helper sends another CONNECT => read EOF/reset immediately after the refusal",
       "severity": "S",
@@ -1464,8 +1464,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or refuses it and leaves the connection open with nothing more sent for 3 s, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or refuses it and leaves the connection open with nothing more sent for 1.5 s, would fail this."
       },
       "finding": "A broker can answer the trailing-byte CONNECT with a refusal but close only upon the helper’s second CONNECT => observe closure passively after the",
       "severity": "S"
@@ -1515,8 +1515,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that answers a level-3 CONNECT with anything but CONNACK return code 0x01, or leaves the connection open with nothing more sent for 3 s after it, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that answers a level-3 CONNECT with anything but CONNACK return code 0x01, or leaves the connection open with nothing more sent for 1.5 s after it, would fail this."
       },
       "finding": "A broker can send return code 1 for level 3 and stay open until the helper sends a valid CONNECT => require the exact refusal followed by passive",
       "severity": "S"
@@ -1542,8 +1542,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but return code 0x02, or leaves the connection open with nothing more sent for 3 s after it, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but return code 0x02, or leaves the connection open with nothing more sent for 1.5 s after it, would fail this."
       },
       "finding": "A broker can return code 2 for an empty persistent ClientId but leave the socket open until another CONNECT => read EOF/reset after the exact CONNACK with no",
       "severity": "S"
@@ -1569,8 +1569,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that answers a 1,025-byte ClientId with anything but return code 0x02, or leaves the connection open with nothing more sent for 3 s after it, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that answers a 1,025-byte ClientId with anything but return code 0x02, or leaves the connection open with nothing more sent for 1.5 s after it, would fail this."
       },
       "finding": "A broker can correctly refuse the 1,025-byte ClientId yet defer closure until the helper’s second CONNECT => require passive EOF/reset after return code",
       "severity": "S",
@@ -1602,8 +1602,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that sends a refusing CONNACK and leaves the connection open with nothing more sent for 3 s would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that sends a refusing CONNACK and leaves the connection open with nothing more sent for 1.5 s would fail this."
       },
       "finding": "A broker that sends a refusal CONNACK and leaves the socket open until the helper sends a second CONNECT passes => after reading the refusal, send no further",
       "severity": "S",
@@ -2304,8 +2304,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B, or sends 0x9B and leaves the connection open with nothing more sent for 3 s, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B, or sends 0x9B and leaves the connection open with nothing more sent for 1.5 s, would fail this."
       },
       "finding": "A broker can return the recommended 0x9B and stay open until the helper sends a second CONNECT => after the refusal, send no further bytes and require",
       "severity": "S",
@@ -2983,8 +2983,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that sends CONNACK 0x85 for an empty ClientID and leaves the connection open with nothing more sent for 3 s would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that sends CONNACK 0x85 for an empty ClientID and leaves the connection open with nothing more sent for 1.5 s would fail this."
       },
       "finding": "A broker that sends 0x85 but closes only after the helper writes another CONNECT passes. => After reading 0x85, write nothing and require EOF before the",
       "reference": {
@@ -4278,8 +4278,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that answers an unsupported Authentication Method with a CONNACK other than 0x8C or 0x87, or leaves the connection open with nothing more sent for 3 s, would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that answers an unsupported Authentication Method with a CONNACK other than 0x8C or 0x87, or leaves the connection open with nothing more sent for 1.5 s, would fail this."
       },
       "finding": "A broker can send an arbitrary failure CONNACK and remain open until the helper sends another CONNECT => accept immediate closure or CONNACK",
       "severity": "S"
@@ -7665,8 +7665,8 @@
         "source": "audit:full-pass (ff3547fe)"
       },
       "fixed": {
-        "at": "f9e74a53",
-        "excludes": "A broker that sends a CONNACK of reason 0x80 or more and leaves the connection open with nothing more sent for 3 s would fail this."
+        "at": "12416e72",
+        "excludes": "A broker that sends a CONNACK of reason 0x80 or more and leaves the connection open with nothing more sent for 1.5 s would fail this."
       },
       "finding": "A broker that leaves the refused connection open and closes only when the helper sends a second CONNECT passes. => After the refusal, write nothing and"
     },

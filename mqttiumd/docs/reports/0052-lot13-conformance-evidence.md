@@ -156,153 +156,110 @@ ends as completed, mutant keeping it owed), and `3.1.2-10` in both versions
 on its "once published" half (a store mutant that keeps the published Will
 gets it published again). No defect was found.
 
-## 3a. Two audits of the certified claims, and the regrade
+## 3a. The full review under the written bar
 
-Two independent, read-only audits compared certified claims with the clause
-texts at `4a935bef` (298 claims then). Neither ran anything; both accepted
-every recorded kill.
+Earlier reviews read samples of the claims (a risk-biased audit of 43, two
+random batches of 40) and an internal pass judged 153 claims sound. That
+internal pass was too lenient: a blind calibration of 25 of its "sound"
+claims, read cold by the independent reviewer, found 16 weaker. The
+independent reviewer then judged **every claim** at `ff3547fe` against its
+clause text: 299 claims (the four added since were not in the pass). Its
+later chunks had applied an unbounded standard (any conceivable violating
+broker); they were re-tagged under the written bar below, which the owner
+is adopting.
 
-- A **risk-biased sample of 43 claims** (chosen where a weaker witness was
-  likely): 15 to regrade, 35 %. Two mutants fail before the clause's
-  decision is made (5.0 `4.3.3-9`, `4.3.3-13`); thirteen witnesses test a
-  weaker or another requirement than the clause.
-- A **random sample of 40** of the 238 claims the first audit had not
-  touched (seed recorded in the audit): 9 to regrade, 22.5 % (90 % Wilson
-  interval 13.6 % to 34.9 %); 3 serious, 7.5 % (5.0 `3.8.4-7`, 3.1.1
-  `3.10.4-5` filed under the wrong statement, 5.0 `3.14.0-1`), six of low
-  severity (one value of an "any other value" clause, or only the success
-  path of a size limit).
+**The bar for "certified".** (1) the witness sets up the precondition that
+makes the clause bite; (2) its assertion observes the effect the clause
+obliges, not a proxy (precision: a second packet from the test that can
+itself cause the observed closure does not establish that the first packet
+caused it — use passive EOF/reset); (3) the mutant deviates at the decision
+the clause is about and is killed on that assertion; (4) a parametric or
+quantified clause ("any other value", "every", "minimum of", both
+directions) is exercised at two or more distinct values of the parameter
+the clause names, including a boundary, and on each path the clause names.
+NOT required: excluding a broker whose violation depends on a condition the
+clause does not mention. It is the definition of certified in
+[`conformance/README.md`](../../conformance/README.md) and the text proposed
+for the owner's decision record.
 
-What fails is never the kill: a witness sets up an easier case than the
-clause (a grant equal to the request, a valid CONNECT, no existing
-subscriber, a fixed Keep Alive), tests one direction of a minimum, one value
-of a parametric clause, or only a success acknowledgement under a size
-limit.
+**Outcome of the full pass.**
 
-**The regrade.** Each audit verdict is recorded on its claim (`review`).
-The 31 sound claims of the random sample and the sound list of the
-risk-biased one keep certification; every other claim is unreviewed, and a
-row citing one is killed-unreviewed.
+| Verdict under the bar | Claims |
+| - | -: |
+| certified (meets (1) to (4)) | 138 |
+| needs a completion, B (fails only (4)) | 85 |
+| needs a correction, A (fails (1), (2) or (3)) | 76 |
+| judged | 299 |
 
-**The 24 flagged claims.** 17 are fixed: the witness was tightened so that
-the violating broker the audit described fails, and the claim states what
-it now excludes. One claim was moved to the statement it witnesses (3.1.1
-UNSUBACK identifier, from `3.10.4-5` to `3.10.4-4`); a runtime mutant was
-added for the half the witness did not cover (`refused-connect-disconnect`
-for 5.0 `3.14.0-1`). For the other direction of the minimum (5.0 `3.8.4-8`,
-3.1.1 `3.8.4-6`) the witness now asserts it, but the mutant written for it
-(every delivery at the granted QoS) survived: a QoS 0 publication does not
-take the route index's minimum computation, so that half has no claim. No tightened witness
-failed on the unmodified broker: **no product defect was found**. Seven
-remain flagged, with their reason:
+Every claim records its outcome (`README.md`, *Certified*): the 138 carry a
+sound review, the reviewer's `excludes` and `reviewed` (`independent
+review, full pass`, `ff3547fe`); the 161 others carry `needs` (`A` or `B`),
+the reviewer's `finding` ("violating broker => fix") and its severity, so
+the registry is the work list. Claims an earlier reviewer had judged sound
+and this pass tagged A or B lost their certification; the four claims
+outside the pass keep their earlier reading in a note and count as
+unreviewed. `check.py` counts the claims as certified, needs-A, needs-B,
+fixed awaiting review and unreviewed, and refuses a `needs` or `fixed`
+beside a sound review.
 
-| Claim | Why it is not fixed |
-| - | - |
-| 5.0 `3.8.4-7` (SUBACK code is the grant) | The precondition is unreachable here: the broker accepts only `max_qos 2` and grants every QoS requested, so a grant below the request cannot be set up |
-| 5.0 `4.3.3-13` (QoS 2 sequence continues after expiry) | Off-target mutant; a witness must observe an applied expiry on an inbound exchange, which needs the core's logical clock |
-| 5.0 `4.3.2-4`, `4.3.3-8` (acknowledge after accepting ownership) | Needs the admission stalled by a test barrier (`test-hooks`) and the acknowledgement order observed |
-| 5.0 `3.8.4-4`, 3.1.1 `3.8.4-3` (replacement of an identical subscription) | Needs live traffic during the replacement, a race a socket witness cannot order without a barrier |
-| 5.0 `3.2.2-20` (CONNACK User Property within the limit) | Witness widened in batch 2 (a refusing CONNACK 0x8C under the limit, below); awaiting an independent review |
+**What this wave fixed** (branch `lot13/bar`). Twenty claims of group A,
+all of serious severity, each left killed-unreviewed with `fixed: {at,
+excludes}` for the reviewer:
 
-**The recurring patterns, applied to all claims.**
-- (a) *"Any other value" with one wrong value*: every fixed-header flag
-  claim now plays a table (0000, 0011, 0110, 1010, 1110 where 0010 is
-  required; each reserved bit for AUTH and DISCONNECT): 5.0 `3.6.1-1`,
-  `3.8.1-1`, `3.10.1-1`, `3.14.1-1`, `3.15.1-1`; 3.1.1 `2.2.2-2`,
-  `3.6.1-1`, `3.8.1-1`, `3.10.1-1`, `3.14.1-1`. The Topic Name wildcard
-  claims (5.0 `3.3.2-2`, `4.7.0-1`) play several names and positions.
-- (b) *Size limits seen on the success path only*: the wire witness adds a
-  failing SUBACK (0x97) for 5.0 `3.9.2-1` and `3.9.2-2`; the native one a
-  PUBCOMP 0x92 for `3.7.2-2` and `3.7.2-3`. Not yet: CONNACK
-  (`3.2.2-19/-20`), PUBACK and PUBREC (`3.4.2-2/-3`, `3.5.2-2/-3`), UNSUBACK
-  (`3.11.2-1/-2`), whose failing forms the witnesses do not produce; the
-  DISCONNECT claims are refusals already.
-- (c) *Minimum and maximum*: 5.0 `3.8.4-8` and 3.1.1 `3.8.4-6` assert both
-  directions (the second without a killed mutant, above); 5.0 `4.9.0-1` accepts every legal quota; the Receive Maximum
-  claims (`3.3.4-9`) already bound from both sides (one sent, not two).
-- (d) *A helper's assertion attributed to its neighbour*: every witness
-  serving several statements (22) was compared with the statement texts;
-  one misattribution was found and moved (3.1.1 `3.10.4-5` to `3.10.4-4`).
-  Noted, not changed: 5.0 `2.2.1-4` ("non zero ... currently unused") is
-  claimed on its non-zero half, the "unused" half sitting in the claim of
-  `4.3.2-1`.
+- *The close after a refusal, observed passively* (`f9e74a53`,
+  `12416e72`). The CONNECT refusals of `connect_wire.rs` sent a second
+  CONNECT to decide whether the connection was closed, a packet that could
+  itself cause the close. They now send nothing and require end of stream
+  or a reset within 1.5 s. A first cut waited 3 s and the gate showed five
+  kept-open mutants surviving: the broker closes every unconnected peer 3 s
+  after it connected (its CONNECT deadline), whatever the refusal did, so
+  the wait must end before that deadline. The claims: 5.0 `3.1.2-2`, `3.2.2-12` (both claims), `3.1.4-1`, `3.1.3-8`,
+  `3.2.2-7`, `4.12.0-1`; 3.1.1 `3.1.2-2`, `3.1.3-8`, `3.1.3-9`, `3.2.2-5`.
+  The exact return code and the close are one assertion where the clause
+  binds both. The refusal of an unsupported level accepts only nothing,
+  CONNACK 0x84, or the 3.1.1 return code 0x01 that a broker serving both
+  versions owes a level-6 client under MQTT 3.1.1 `3.1.2-2` (the broker
+  sends the latter; the two clauses overlap on a level that is neither);
+  the refusal of an authentication method accepts only nothing, 0x8C or
+  0x87.
+- *Every forbidden flag value, then the close* (`f9e74a53`): 5.0 `3.6.1-1`
+  (PUBREL), `3.8.1-1` (SUBSCRIBE), `3.10.1-1` (UNSUBSCRIBE) play the 15
+  values other than 0010, `3.15.1-1` (AUTH) the 15 nonzero values; each
+  requires the error DISCONNECT (0x81 for AUTH) and then the passive close.
+  DISCONNECT with reserved flags, 5.0 and 3.1.1 `3.14.1-1`: the 15 nonzero
+  values, DISCONNECT 0x81 then the close at level 5, a close without a
+  packet at level 4, and the Will published each time.
+- *Acknowledgement after ownership* (`2d4a84ee`), the bar's facility (a):
+  5.0 `4.3.2-4` (PUBACK), `4.3.3-8` (PUBREC), 3.1.1 `4.3.3-2` (PUBREC).
+  The witness `admission_barrier_wire.rs` holds the admission at the
+  existing `test-hooks` barrier `admission.prepared` (rows written, COMMIT
+  not called), requires silence while it is held, then the acknowledgement
+  of the PUBLISH identifier and the delivery once released. Two new core
+  diff mutants send the acknowledgement when the admission is planned
+  (`ack-before-ownership-qos1`, `-qos2`). The gate now builds a native
+  witness with the product features it declares (`witness.features`,
+  `test-hooks` only).
 
-### Batch 2 of the claims review, and review as a gate condition
+No tightened witness failed on the unmodified broker: **no product
+defect**. Facility (d), a failure acknowledgement a client can provoke,
+exists in the product (a new retained topic beyond the retained inventory
+of 4,096 is refused with PUBACK 0x97, `delivery_shards.rs`) but no witness
+uses it yet; (b), a logical clock for expiry claims, and (c), live traffic
+during a subscription replacement, are not built.
 
-A second random review read 40 of the 208 claims still unreviewed at
-`a8eafed7` (seeded draw, recorded in the review) and compared each witness
-and mutant with the clause text.
+Claims by review status after this wave:
 
-- **14 of 40 need regrading, 35 %** (90 % Wilson interval 24 % to 48 %, about
-  50 to 100 of the 208): 11 weaker witnesses, 1 testing another statement,
-  2 mutants off-target, and a swap found beside the draw (5.0 `4.8.2-1` and
-  `4.8.2-2` carried each other's claim). **Serious: 9 of 40, 22.5 %**
-  (13.6 % to 34.9 %).
-- **Both random samples together: 23 of 80 faulty** (9 + 14), 29 %.
-- **The pattern fixes of the regrade wave did not measurably lower the rate**
-  among the claims still unreviewed: the point estimates rose (22.5 % to
-  35 %, serious 7.5 % to 22.5 %) and the intervals overlap. They were applied
-  to the clause families named, which a random draw seldom hits; most
-  remaining faults sit in the session, retained, Will and takeover families.
-- Three new patterns: (A) the mutant or the marker on a sibling or
-  descriptive rule instead of the MUST; (B) "all subscribers" witnessed on the
-  live path only; (C) a symmetric relation tested one way.
+| Version | certified | needs-A | needs-B | fixed, awaiting review | unreviewed |
+| - | -: | -: | -: | -: | -: |
+| MQTT 5.0 | 80 | 37 | 60 | 14 | 2 |
+| MQTT 3.1.1 | 58 | 19 | 25 | 6 | 2 |
 
-**The 14 and the swap: 13 fixed, the swap undone, 5.0 `3.3.1-7` not fixed**
-(witness tightened so that the violating broker the review names fails, or
-the mutant moved onto the MUST); no tightened witness failed on the
-unmodified broker, **no product defect**:
-
-| Claim | Fix |
-| - | - |
-| 5.0 `3.1.4-3` takeover | After the DISCONNECT 0x8E the old connection must close within 3 s (`takeover-old-connection-closed`), judged before the new CONNACK is read; runtime mutant `takeover-kept-open` (0x8E sent, connection left open) replaces the one on the descriptive 0x8E |
-| 3.1.1 `3.1.4-2` takeover | Runtime mutant `legacy-takeover-kept-open` replaces `legacy-takeover-disconnect` (which still closed); the old connection must close within 3 s, judged before the new CONNACK is read (a kept-open predecessor keeps the new CONNECT from completing here) |
-| 3.1.1 `3.3.1-5` retained QoS | Also QoS 1 retained under a QoS 2 subscription, replayed at QoS 1 |
-| 3.1.1 `4.3.2-2` reused identifier | The reused PUBLISH also with DUP 1 |
-| 5.0 `3.3.2-20` Content Type | Live, retained replay and offline queue |
-| 3.1.1 `3.3.5-1` overlap | Both subscription orders |
-| 5.0 `3.3.1-7` not stored | **Not fixed.** A diff installing the zero-byte message as the retained one makes the store refuse the later SUBSCRIBE (the witness stops at its guard): no clean deviation. The claim keeps the removal diff and its off-target verdict |
-| 5.0 `3.10.4-1` exact match | Also a wildcard UNSUBSCRIBE filter against a concrete held filter |
-| 5.0 `4.8.2-1` / `4.8.2-2` | The two claims swapped back to the statements they witness |
-| 3.1.1 `3.1.2-10` (both claims) | The Will client keeps its session (CleanSession 0); a later Will-less connection of it is lost and no Will may follow |
-| 3.1.1 `3.3.2-2` | `#` as well as `+` in the Topic Name |
-| 5.0 `3.5.2-3` | Only the success path is reachable: the PUBREC failures this broker writes (0x97, 0x83) need a store at capacity, which no witness produces yet; recorded in `excludes`, not widened |
-| 5.0 `3.1.3-2` | The same ClientId resumes (Session Present 1) as well as another not |
-
-**The patterns where they recur.** (A): 3.1.1 `3.3.1-11` shares the
-off-target removal diff of 5.0 `3.3.1-7` and stays with it, for the same
-reason. (B): 5.0 `3.3.2-4` (Payload Format Indicator 0), `3.3.2-15`
-(Response Topic), `3.3.2-16` (Correlation Data), `3.3.2-17` and `3.3.2-18`
-(User Properties) are asserted on the live, retained and offline-queue paths;
-5.0 `3.3.2-5`/`-6` (Message Expiry) were not changed. (C): 5.0 `3.3.4-2`
-(overlap, both orders), 3.1.1 `3.10.4-1` (UNSUBSCRIBE both ways). Pattern (b)
-of the regrade wave: a refusing CONNACK 0x8C (unsupported Authentication
-Method) under Maximum Packet Size 24 for 5.0 `3.2.2-19`/`-20` (the wire
-format now takes string properties); an UNSUBACK 0x11 for `3.11.2-1`/`-2`
-(this broker writes no UNSUBACK failure code a client can provoke); PUBACK and
-PUBREC (`3.4.2-2/-3`, `3.5.2-2/-3`) still see no failure acknowledgement, for
-the reason above.
-
-**Review is now a condition of the grade.** A claim backs a certified row
-only if it records, beside a sound verdict, `excludes` (one sentence: "a
-broker that ... would fail this") and `reviewed` (`{by, at}`: who compared
-the witness with the clause text, and at which commit). `check.py` refuses a
-certified row otherwise, and a sound verdict without `excludes`, a malformed
-`reviewed`, or a `reviewed` without a verdict whatever the grade (selftest
-`test_certified_needs_excludes_and_reviewed`). The author of a witness may
-write `excludes`, never `reviewed`. The 85 claims the three independent
-reviews judged sound (the risk-biased audit's 28, batch 1's 31, batch 2's 26)
-carry both; the 29 claims their author judged sound after a fix (the regrade
-wave) carry `excludes` only and fall back to killed-unreviewed, as do the
-claims fixed in this wave. Claims: 303; reviewed sound 85, author-sound 29,
-weaker 17, off-target 3, different 2, unreviewed 167; `excludes` on 141.
-
-Rows by grade after this wave:
+Rows by grade (a row is certified only when every claim it cites is):
 
 | Version | direct: certified | direct: killed-unreviewed | partial | not reviewed |
 | - | -: | -: | -: | -: |
-| MQTT 5.0 | 46 | 132 | 10 | 2 |
-| MQTT 3.1.1 | 30 | 71 | 11 | 1 |
+| MQTT 5.0 | 74 | 104 | 10 | 2 |
+| MQTT 3.1.1 | 52 | 49 | 11 | 1 |
 
 ## 4. Product changes the lot caused
 
@@ -450,11 +407,12 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 - **The decision record "Conformance certification".** The register's
   evidence rule, its schema and its guide changed; the mission says this
   needs a record, which is the owner's. Proposed text in the annex below.
-- **A review of the killed-unreviewed claims against their clause text**
-  (section 3a): 199 direct rows wait for it. The two audits read 83 claims;
-  the random one estimates that about a fifth of the rest test a weaker
-  requirement, mostly of low severity. The patterns of section 3a lower
-  that share; only a reading moves a row to certified.
+- **The work list of the full review** (section 3a): 56 claims need a
+  correction (A) and 85 a completion (B), each with the reviewer's finding
+  in `claims.json`; the 20 fixed in this wave and the four outside the pass
+  wait for an independent reading. Facilities still to build: a witness of
+  the provokable failure acknowledgement (d), a logical clock (b), live
+  traffic during a subscription replacement (c).
 - The rows of section 6. Within the lot's reach: 5.0 `3.3.1-5`, 3.1.1
   `4.8.0-2` and 3.1.1 `4.1.0-2`, and the second-guard and exact-deadline
   rows if a mutant on both guards is accepted as one deviation.
@@ -541,10 +499,10 @@ Decision.
    and refuses a missing, failing or stale receipt. Receipts are CI
    artifacts, regenerated on every candidate tree, never committed.
 5. Grades. `certification: "certified"` only on a covered direct row whose
-   claim citations all have current receipts and were each reviewed against
-   the clause text and found sound (the claim's `review` names its source
-   and, when it is not an audit, the violating behaviour the witness
-   excludes); `"killed-unreviewed"` on such a row when a claim lacks that
+   claim citations all have current receipts and were each reviewed by an
+   independent reader against the clause text and found to meet the bar of
+   section 3a (the claim records the violating behaviour the witness
+   excludes, who reviewed it and at which commit, and nothing left to do); `"killed-unreviewed"` on such a row when a claim lacks that
    review. A direct row without it is
    pending. A covered partial row may cite claims (held to receipts) and
    names its missing case in its note; a row certified on one half of its
