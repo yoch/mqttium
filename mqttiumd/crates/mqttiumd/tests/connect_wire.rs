@@ -165,6 +165,25 @@ impl Client {
         }
     }
 
+    /// Whether the broker closes the connection within `limit`: end of
+    /// stream or a reset. A packet, or silence until `limit`, leaves it open.
+    fn closed_within(&mut self, limit: Duration) -> bool {
+        self.stream.set_read_timeout(Some(limit)).unwrap();
+        let mut byte = [0u8; 1];
+        let closed = match self.stream.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ),
+        };
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        closed
+    }
+
     fn read(&mut self) -> Read1 {
         let mut first = [0u8; 1];
         if self.read_exact(&mut first).is_err() {
@@ -485,6 +504,51 @@ fn legacy_client_ids_of_1_to_23_allowed_characters_are_accepted() {
             id.len()
         );
     }
+}
+
+/// MQTT-3.1.3-5 at level 5: ClientIDs of 1 to 23 bytes of the 62 allowed
+/// characters (both lengths, digits, lower and upper case) each get a
+/// success CONNACK.
+#[test]
+fn client_ids_of_1_to_23_allowed_characters_are_accepted() {
+    let broker = Broker::start();
+    let alphabet = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut ids: Vec<&[u8]> = alphabet.chunks(23).collect();
+    ids.extend([&b"q"[..], &b"7"[..], &b"Z"[..]]);
+    assert!(ids.iter().any(|id| id.len() == 23) && ids.iter().any(|id| id.len() == 1));
+    for id in ids {
+        let mut client = Client::open(&broker);
+        client.send(&packet(0x10, &connect_body(V5, 0x02, id, &[])));
+        let first = client.read();
+        assert!(
+            matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[..2] == [0, 0]),
+            "conformance-assert: allowed-id-accepted-v5 ({:?}, {} bytes: {first:02x?})",
+            String::from_utf8_lossy(id),
+            id.len()
+        );
+    }
+}
+
+/// MQTT-3.2.2-7: a level-5 CONNECT with a User Name, outside this profile,
+/// gets a refusing CONNACK (reason >= 0x80) and the connection is closed.
+#[test]
+fn a_refusing_connack_is_followed_by_the_close() {
+    let broker = Broker::start();
+    let mut tail = Vec::new();
+    bytes_field(b"user", &mut tail);
+    let (first, closed) = refused_and_closed(
+        &broker,
+        V5,
+        &packet(0x10, &connect_body(V5, 0x82, b"with-user", &tail)),
+    );
+    assert!(
+        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
+        "conformance-guard: refusing-connack ({first:02x?})"
+    );
+    assert!(
+        closed,
+        "conformance-assert: refusing-connack-closed (after {first:02x?}, the connection stayed open)"
+    );
 }
 
 /// A malformed level-4 CONNECT: closed without any packet (MQTT 3.1.1
@@ -992,30 +1056,30 @@ fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
         Read1::Packet(0x20, vec![0, 0]),
         "conformance-guard: connected"
     );
+    // The old connection is judged before the new CONNACK is read: a broker
+    // that keeps it open may not complete the new one.
     let mut new = Client::open(&broker);
     new.send(&legacy_connect(b"taken", false));
+    assert!(
+        old.closed_within(Duration::from_secs(3)),
+        "conformance-assert: legacy-takeover-closed"
+    );
     assert_eq!(
         new.read(),
         Read1::Packet(0x20, vec![0, 0]),
         "conformance-guard: new-connected"
     );
-    let read = old.read();
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-takeover-closed"
-    );
 }
 
-/// Keep Alive 1 s and no Server Keep Alive in the CONNACK: the silent
-/// client is closed one and a half Keep Alive after its last packet, and
-/// soon after (the bounds of the runtime's Keep Alive tests, with margin).
-#[test]
-fn the_client_keep_alive_is_the_one_enforced() {
+/// Keep Alive `keep_alive` s and no Server Keep Alive in the CONNACK: how
+/// long after its last packet the silent client is closed.
+fn silent_client_closed_after(keep_alive: u16) -> Duration {
     let broker = Broker::start();
     let mut body = Vec::new();
     bytes_field(b"MQTT", &mut body);
-    body.extend_from_slice(&[V5, 0x02, 0, 1, 0]);
+    body.extend_from_slice(&[V5, 0x02]);
+    body.extend_from_slice(&keep_alive.to_be_bytes());
+    body.push(0);
     bytes_field(b"keep-alive", &mut body);
     let mut client = Client::open(&broker);
     client.send(&packet(0x10, &body));
@@ -1058,9 +1122,23 @@ fn the_client_keep_alive_is_the_one_enforced() {
         rest.iter().all(|(first, _)| *first == 0xe0),
         "conformance-guard: nothing-but-disconnect ({rest:02x?})"
     );
+    end
+}
+
+/// Keep Alive 1 s, then 2 s: each silent client is closed one and a half
+/// Keep Alive after its last packet, and soon after (the bounds of the
+/// runtime's Keep Alive tests, with margin). The second value refuses a
+/// broker that enforces a fixed interval whatever the client asked.
+#[test]
+fn the_client_keep_alive_is_the_one_enforced() {
+    let one = silent_client_closed_after(1);
+    let two = silent_client_closed_after(2);
     assert!(
-        end >= Duration::from_millis(1500) && end < Duration::from_millis(2500),
-        "conformance-assert: client-keep-alive-used (closed {end:?} after the last packet, Keep Alive 1 s)"
+        one >= Duration::from_millis(1500)
+            && one < Duration::from_millis(2500)
+            && two >= Duration::from_millis(3000)
+            && two < Duration::from_millis(4000),
+        "conformance-assert: client-keep-alive-used (closed {one:?} after the last packet at Keep Alive 1 s, {two:?} at 2 s)"
     );
 }
 

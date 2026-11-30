@@ -1,0 +1,15 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index fadce19f..e94dbf95 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2983,6 +2983,10 @@ impl Owner {
+             session: delivery.target,
+             generation,
+         };
++        // MUTANT MQTT-4.3.3-5: a PUBREL once written counts as acknowledged and is never sent again.
++        if claim.await_pubcomp && delivery.frame.is_some() {
++            return Ok(Emission::Held);
++        }
+         if claim.await_pubcomp {
+             let effect = draft.emit(|| Effect::EmitFrame {
+                 connection,

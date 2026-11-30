@@ -1,0 +1,19 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
+index 61b714eb..0afbc910 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
+@@ -259,6 +259,14 @@ impl Owner {
+             return Err(IMPOSSIBLE);
+         }
+         let creates_session = known.is_none();
++        // MUTANT MQTT-3.1.2-6: Clean Start 0 with no session for the ClientID creates none: refused.
++        if creates_session && !clean_start {
++            draft.emit(|| Effect::SessionRefused {
++                connection,
++                reason: 0x80,
++            })?;
++            return Ok(super::Change::Nothing);
++        }
+         let non_destructive_resume = known.is_some_and(|s| {
+             !clean_start
+                 && s.connection.is_none()

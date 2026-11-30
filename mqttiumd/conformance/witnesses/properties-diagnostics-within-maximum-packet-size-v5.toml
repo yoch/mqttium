@@ -6,13 +6,15 @@
 # One MQTT 5 client announces Maximum Packet Size 24, the smallest that
 # admits this broker's success CONNACK (24 bytes): any property would make
 # the CONNACK, and the SUBACK of 19 filters (24 bytes), overflow. It then
-# receives a one-filter SUBACK, the PUBACK (reason 0x10) of a QoS 1 PUBLISH
+# receives a one-filter SUBACK, a failing SUBACK (0x97, a filter beyond the
+# profile's length), the PUBACK (reason 0x10) of a QoS 1 PUBLISH
 # nobody subscribes to, the PUBREC of a QoS 2 one, and the DISCONNECT (0x81)
 # that refuses a PINGREQ with reserved flags (refused by the framing,
 # `codec::disconnect_reason`). A second client with the same limit has a
 # SUBSCRIBE with reserved option bits refused by the decoder
 # (`codec::refusal`), the other DISCONNECT encoder. A third announces 23:
-# its connection is closed without any packet. The limits are negotiated on
+# its connection is closed without any packet. A fourth, under 24, is
+# refused with CONNACK 0x8C (an unsupported Authentication Method). The limits are negotiated on
 # the wire, none is seeded.
 # Loaded by conformance/wire_witness.py (its docstring is the format).
 
@@ -62,6 +64,15 @@ qos = 2
 packet_id = 8
 mark = "pubrec"
 
+# A failing SUBACK, where a broker would explain itself: a filter longer
+# than the profile's 1,024 bytes is answered 0x97 (Quota exceeded).
+[[step]]
+do = "subscribe"
+conn = "c"
+packet_id = 9
+filters = [["f/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 0]]
+mark = "suback-refused"
+
 [[step]]
 do = "refuse"
 conn = "c"
@@ -82,6 +93,17 @@ conn = "d"
 bytes = "8207000900000174c0"
 mark = "disconnect-decoded"
 
+# A refusing CONNACK, where a broker would explain itself: an
+# Authentication Method this profile does not support is refused with
+# CONNACK 0x8C under the same limit.
+[[step]]
+do = "connect"
+conn = "refused"
+client_id = "w-diagnostics-refused"
+properties = { maximum_packet_size = 24, authentication_method = "none" }
+stimulus = "connect-refused"
+mark = "connack-refused"
+
 [[step]]
 do = "connect"
 conn = "small"
@@ -98,7 +120,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "reason_string"
-packets = [["connack", "CONNACK"]]
+packets = [["connack", "CONNACK"], ["connack-refused", "CONNACK"]]
 
 [[assertion]]
 name = "connack-user-property-within-limit"
@@ -108,7 +130,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "user_property"
-packets = [["connack", "CONNACK"]]
+packets = [["connack", "CONNACK"], ["connack-refused", "CONNACK"]]
 
 [[assertion]]
 name = "puback-reason-string-within-limit"
@@ -158,7 +180,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "reason_string"
-packets = [["suback-one", "SUBACK"], ["suback-nineteen", "SUBACK"]]
+packets = [["suback-one", "SUBACK"], ["suback-nineteen", "SUBACK"], ["suback-refused", "SUBACK"]]
 
 [[assertion]]
 name = "suback-user-property-within-limit"
@@ -168,7 +190,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "user_property"
-packets = [["suback-one", "SUBACK"], ["suback-nineteen", "SUBACK"]]
+packets = [["suback-one", "SUBACK"], ["suback-nineteen", "SUBACK"], ["suback-refused", "SUBACK"]]
 
 [[assertion]]
 name = "disconnect-reason-string-within-limit"

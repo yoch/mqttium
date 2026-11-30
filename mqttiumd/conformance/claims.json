@@ -14,7 +14,16 @@
       "mutant": {
         "runtime": "connack-response-information"
       },
-      "mutant_does": "Every MQTT 5 success CONNACK carries Response Information"
+      "mutant_does": "Every MQTT 5 success CONNACK carries Response Information",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends Response Information in a CONNACK to a client that did not request it would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -28,7 +37,16 @@
       "mutant": {
         "runtime": "publish-alias-one"
       },
-      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 1 with its topic name, whatever the client allowed"
+      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 1 with its topic name, whatever the client allowed",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends a Topic Alias to a client that announced no Topic Alias Maximum would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -42,7 +60,16 @@
       "mutant": {
         "runtime": "publish-alias-zero"
       },
-      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 0 with its topic name"
+      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 0 with its topic name",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends a PUBLISH carrying Topic Alias 0 would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -56,7 +83,16 @@
       "mutant": {
         "runtime": "publish-alias-two"
       },
-      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 2 with its topic name, above a maximum of 1"
+      "mutant_does": "Every outgoing MQTT 5 PUBLISH carries Topic Alias 2 with its topic name, above a maximum of 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends a Topic Alias greater than the client's Topic Alias Maximum would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -73,7 +109,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-9.mutant"
       },
-      "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy"
+      "mutant_does": "After a negative PUBREC the owner keeps the refused exchange, so the next PUBLISH with its identifier is taken for its copy",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13 (the early check of the core's phase table removed; the mutant is graded on the second PUBLISH)",
+        "note": "Was off-target (audit:risk-sample-43 (4a935bef)): The mutant is killed at phase(7) == None, before the second PUBLISH is sent: the successful reuse has no assertion of its own"
+      },
+      "excludes": "A receiver that takes a PUBLISH reusing the identifier of a refused PUBREC for a copy of the refused message instead of admitting it as new, DUP set or not"
     },
     {
       "version": "3.1.1",
@@ -87,7 +129,22 @@
       "mutant": {
         "runtime": "suback-v311-reason-passthrough"
       },
-      "mutant_does": "The 3.1.1 SUBACK encoder writes the core's MQTT 5 failure code"
+      "mutant_does": "The 3.1.1 SUBACK encoder writes the core's MQTT 5 failure code",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses a 3.1.1 subscription with a SUBACK return code other than 0x80 (such as an MQTT 5 Reason Code) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -101,7 +158,13 @@
       "mutant": {
         "runtime": "suback-v311-unstorable-code"
       },
-      "mutant_does": "A 3.1.1 filter longer than the profile is answered 0x97"
+      "mutant_does": "A 3.1.1 filter longer than the profile is answered 0x97",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+      }
     },
     {
       "version": "5.0",
@@ -115,7 +178,8 @@
       "mutant": {
         "runtime": "connack-reason-string"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "excludes": "A broker that adds a Reason String to a success or a refusing (0x8C) CONNACK sent to a client announcing Maximum Packet Size 24 so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -129,7 +193,13 @@
       "mutant": {
         "runtime": "connack-user-property"
       },
-      "mutant_does": "Every CONNACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every CONNACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40 (4a935bef)",
+        "note": "Only the success CONNACK: a refusing CONNACK with diagnostics beyond the limit passes"
+      },
+      "excludes": "A broker that adds a User Property to a success or a refusing (0x8C) CONNACK sent to a client announcing Maximum Packet Size 24 so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -185,7 +255,13 @@
       "mutant": {
         "runtime": "pubrec-user-property"
       },
-      "mutant_does": "Every PUBREC carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every PUBREC carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only a success PUBREC (0x10 case) under the limit; no failure PUBREC; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that adds a User Property to a PUBREC sent to a client announcing Maximum Packet Size 24 so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -199,7 +275,12 @@
       "mutant": {
         "runtime": "suback-reason-string"
       },
-      "mutant_does": "Every SUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every SUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (b)"
+      },
+      "excludes": "A Reason String beyond the client's Maximum Packet Size on a success SUBACK, or on a failing one (0x97)"
     },
     {
       "version": "5.0",
@@ -213,7 +294,13 @@
       "mutant": {
         "runtime": "suback-user-property"
       },
-      "mutant_does": "Every SUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+      "mutant_does": "Every SUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13; pattern (b)",
+        "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only success SUBACKs: diagnostics attached to failure codes beyond the limit pass"
+      },
+      "excludes": "A User Property beyond the client's Maximum Packet Size on a success SUBACK, or on a failing one (0x97 for a filter beyond the profile's length)"
     },
     {
       "version": "5.0",
@@ -255,7 +342,56 @@
       "mutant": {
         "runtime": "sink-size-check-lifted"
       },
-      "mutant_does": "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing"
+      "mutant_does": "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4's success CONNACK is 16 bytes, below the 23-byte cap, so the witness's guard (a CONNACK larger than the cap) does not hold; the 24-byte CONNACK is this broker's layout."
+      }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-25",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_too_large_delivery_is_discarded_as_if_completed",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_too_large_delivery_is_discarded_as_if_completed"
+      },
+      "assertion": "too-large-not-sent",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25-sent.mutant"
+      },
+      "mutant_does": "A PUBLISH above the client's Maximum Packet Size is emitted: the core's size test and the writer's are both lifted",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that sends a client a PUBLISH larger than the Maximum Packet Size it announced would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-25",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_too_large_delivery_is_discarded_as_if_completed",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_too_large_delivery_is_discarded_as_if_completed"
+      },
+      "assertion": "discarded-as-completed",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-25.mutant"
+      },
+      "mutant_does": "A too large delivery is not sent and is not finished: it stays owed, holding its Receive Maximum slot"
     },
     {
       "version": "5.0",
@@ -391,7 +527,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-2.mutant"
       },
-      "mutant_does": "An UNSUBSCRIBE keeps the route of the filter it removes, so later publications still match it"
+      "mutant_does": "An UNSUBSCRIBE keeps the route of the filter it removes, so later publications still match it",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that, after its UNSUBACK, still delivers publications matching the removed filter would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -408,11 +553,20 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-answered.mutant"
       },
-      "mutant_does": "An UNSUBSCRIBE that deleted no subscription gets no UNSUBACK"
+      "mutant_does": "An UNSUBSCRIBE that deleted no subscription gets no UNSUBACK",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that sends no UNSUBACK to an UNSUBSCRIBE whose filters removed no subscription would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
-      "statement": "MQTT-3.10.4-5",
+      "statement": "MQTT-3.10.4-4",
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
@@ -425,7 +579,12 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.10.4-5-identifier.mutant"
       },
-      "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE"
+      "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed: reattributed from MQTT-3.10.4-5 after audit:random-sample-40"
+      },
+      "excludes": "An UNSUBACK whose Packet Identifier is not that of its UNSUBSCRIBE (3.1.1 puts this requirement in MQTT-3.10.4-4)"
     },
     {
       "version": "5.0",
@@ -510,7 +669,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-10.mutant"
       },
-      "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero"
+      "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that holds back a PUBREL while its send quota is zero (the publish window full) would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -527,7 +695,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-10.mutant"
       },
-      "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero"
+      "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that stops sending PUBREL packets, as it stops PUBLISH packets, when its send quota reaches zero would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -544,7 +721,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.2-2.mutant"
       },
-      "mutant_does": "The first send of a QoS 1 PUBLISH has DUP set"
+      "mutant_does": "The first send of a QoS 1 PUBLISH has DUP set",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sets DUP 1 on the first send of a QoS 1 PUBLISH would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -561,7 +747,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-3.mutant"
       },
-      "mutant_does": "A QoS 2 PUBLISH sent and waiting for its PUBREC is discarded, as if acknowledged, when it is to be sent again"
+      "mutant_does": "A QoS 2 PUBLISH sent and waiting for its PUBREC is discarded, as if acknowledged, when it is to be sent again",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that, on a resumed session, drops a QoS 2 PUBLISH still waiting for its PUBREC instead of sending it again would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -578,7 +773,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-6.mutant"
       },
-      "mutant_does": "A PUBREL phase restored from the store sends its PUBLISH again"
+      "mutant_does": "A PUBREL phase restored from the store sends its PUBLISH again",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that, on a resumed session, sends the PUBLISH again for an exchange that already reached its PUBREL phase would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -612,7 +816,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-2.3.1-6.mutant"
       },
-      "mutant_does": "The PUBREL carries another Packet Identifier than the PUBLISH it releases"
+      "mutant_does": "The PUBREL carries another Packet Identifier than the PUBLISH it releases",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker whose PUBREL carries another Packet Identifier than the PUBLISH it releases would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -629,7 +842,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-5.mutant"
       },
-      "mutant_does": "A session without a connection gets no QoS 1 or QoS 2 message"
+      "mutant_does": "A session without a connection gets no QoS 1 or QoS 2 message",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that gives a CleanSession 0 session without a connection no QoS 1 or QoS 2 message, so nothing is delivered on resumption, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -663,7 +885,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-1.mutant"
       },
-      "mutant_does": "A PUBLISH sent again takes a new Packet Identifier"
+      "mutant_does": "A PUBLISH sent again takes a new Packet Identifier",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that sends an unacknowledged PUBLISH or PUBREL again on a resumed session under a new Packet Identifier would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -680,7 +911,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-3.mutant"
       },
-      "mutant_does": "An open that found no stored session reports Session Present 1"
+      "mutant_does": "An open that found no stored session reports Session Present 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that reports Session Present 1 to a CleanSession 0 CONNECT for which it holds no session would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -697,7 +937,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-2.mutant"
       },
-      "mutant_does": "A resumed stored session reports Session Present 0"
+      "mutant_does": "A resumed stored session reports Session Present 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that reports Session Present 0 when a CleanSession 0 CONNECT resumes a stored session would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -714,7 +963,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-1.mutant"
       },
-      "mutant_does": "A clean open that replaced a stored session reports Session Present 1"
+      "mutant_does": "A clean open that replaced a stored session reports Session Present 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that reports Session Present 1 to a CleanSession 1 CONNECT, including one that replaced a stored session, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -731,7 +989,16 @@
       "mutant": {
         "runtime": "legacy-clean-session-resumes"
       },
-      "mutant_does": "A CONNECT with CleanSession 1 resumes the stored session instead of discarding it"
+      "mutant_does": "A CONNECT with CleanSession 1 resumes the stored session instead of discarding it",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that, on a CleanSession 1 CONNECT, resumes the stored session's subscriptions or unacknowledged messages would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -748,7 +1015,16 @@
       "mutant": {
         "runtime": "legacy-clean-session-persists"
       },
-      "mutant_does": "A CleanSession 1 session outlives its connection, so a later session reuses its state"
+      "mutant_does": "A CleanSession 1 session outlives its connection, so a later session reuses its state",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that keeps the state of a CleanSession 1 session after its connection, so that a later CleanSession 0 session sees its subscriptions or unacknowledged messages, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -782,7 +1058,16 @@
       "mutant": {
         "runtime": "legacy-session-not-kept"
       },
-      "mutant_does": "A CleanSession 0 session ends with its connection"
+      "mutant_does": "A CleanSession 0 session ends with its connection",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that ends a CleanSession 0 session with its network connection, losing its subscriptions or unacknowledged messages, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -799,7 +1084,16 @@
       "mutant": {
         "runtime": "legacy-client-id-prefix"
       },
-      "mutant_does": "A session is identified by the first seven bytes of its ClientId"
+      "mutant_does": "A session is identified by the first seven bytes of its ClientId",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that identifies sessions by a prefix of the ClientId, so that two distinct ClientIds share a session, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -816,7 +1110,12 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-13.mutant"
       },
-      "mutant_does": "Under a running message clock, the commit of an inbound release ends the exchange without its PUBCOMP"
+      "mutant_does": "Under a running message clock, the commit of an inbound release ends the exchange without its PUBCOMP",
+      "review": {
+        "verdict": "off-target",
+        "source": "audit:risk-sample-43 (4a935bef)",
+        "note": "Nothing observes an applied expiry; the mutant suppresses PUBCOMP whenever a clock exists, also for unexpired messages"
+      }
     },
     {
       "version": "5.0",
@@ -867,7 +1166,16 @@
       "mutant": {
         "runtime": "unsupported-level-kept-open"
       },
-      "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open"
+      "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses a CONNECT with an unsupported protocol level but leaves the connection open would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -901,7 +1209,22 @@
       "mutant": {
         "runtime": "will-qos2-accepted"
       },
-      "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted"
+      "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a CONNECT whose Will QoS exceeds the QoS it supports, or refuses it without closing the connection, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -986,7 +1309,22 @@
       "mutant": {
         "runtime": "legacy-long-client-id-not-authorized"
       },
-      "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2"
+      "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 accepts a 1025-byte ClientId (CONNACK 0); the statement applies only if the server rejects the ClientId, and this witness's rejection is the profile's 1024-byte bound."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that rejects a 3.1.1 ClientId with a CONNACK return code other than 0x02 (identifier rejected), or does not close afterwards, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -1003,7 +1341,13 @@
       "mutant": {
         "runtime": "legacy-refusal-kept-open"
       },
-      "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open"
+      "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 accepts an empty ClientId with CleanSession 1 (MQTT-3.1.3-6 allows it); the witness's refusal is this profile's choice."
+      }
     },
     {
       "version": "3.1.1",
@@ -1037,7 +1381,16 @@
       "mutant": {
         "runtime": "legacy-client-id-limit-22"
       },
-      "mutant_does": "A 3.1.1 ClientId of more than 22 bytes is refused as too long"
+      "mutant_does": "A 3.1.1 ClientId of more than 22 bytes is refused as too long",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses a 3.1.1 ClientId of 1 to 23 allowed characters (for example one of 23 bytes) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -1088,7 +1441,16 @@
       "mutant": {
         "runtime": "legacy-will-fields-without-flag-accepted"
       },
-      "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted"
+      "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 CONNECT carrying a Will Topic and Will Message with Will Flag 0, instead of closing without CONNACK, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -1122,7 +1484,13 @@
       "mutant": {
         "runtime": "utf8-overlong-accepted"
       },
-      "mutant_does": "A received string holding an overlong two-byte encoding is accepted"
+      "mutant_does": "A received string holding an overlong two-byte encoding is accepted",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The guard (a well-formed User Name refused 0x04, which makes the close the decoder's) is this profile's: Mosquitto 2.1.4 accepts the User Name, so the ill-formed case is not compared."
+      }
     },
     {
       "version": "3.1.1",
@@ -1156,7 +1524,12 @@
       "mutant": {
         "runtime": "topic-name-hash-accepted"
       },
-      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding # is accepted"
+      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding # is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "A Topic Name holding # in any position (t/#, #, t/#/x, t/a#) accepted"
     },
     {
       "version": "5.0",
@@ -1173,7 +1546,13 @@
       "mutant": {
         "runtime": "topic-name-plus-accepted"
       },
-      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding + is accepted"
+      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding + is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only t/+: a Topic Name with # accepted passes"
+      },
+      "excludes": "A Topic Name holding + or # in any position (t/+, +, t/+/x, t/a+, t/#) accepted"
     },
     {
       "version": "5.0",
@@ -1241,7 +1620,12 @@
       "mutant": {
         "runtime": "pubrel-flags-0000-accepted"
       },
-      "mutant_does": "A PUBREL whose fixed-header flags are 0000 is accepted"
+      "mutant_does": "A PUBREL whose fixed-header flags are 0000 is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any PUBREL fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "3.1.1",
@@ -1258,7 +1642,12 @@
       "mutant": {
         "runtime": "pubrel-flags-1010-accepted"
       },
-      "mutant_does": "A PUBREL whose fixed-header flags are 1010 is accepted"
+      "mutant_does": "A PUBREL whose fixed-header flags are 1010 is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any PUBREL fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "3.1.1",
@@ -1275,7 +1664,12 @@
       "mutant": {
         "runtime": "subscribe-flags-0000-accepted"
       },
-      "mutant_does": "A SUBSCRIBE whose fixed-header flags are 0000 is accepted"
+      "mutant_does": "A SUBSCRIBE whose fixed-header flags are 0000 is accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "5.0",
@@ -1292,7 +1686,13 @@
       "mutant": {
         "runtime": "pubrel-header-0x60"
       },
-      "mutant_does": "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010"
+      "mutant_does": "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The witness needs a server DISCONNECT after a PINGREQ with Remaining Length 1; Mosquitto 2.1.4 closes without one (a DISCONNECT is a MAY, MQTT 5.0 4.13), so its flags are not compared. Every other packet type Mosquitto wrote had the required flags before that point."
+      }
     },
     {
       "version": "3.1.1",
@@ -1309,7 +1709,16 @@
       "mutant": {
         "runtime": "legacy-pubrel-header-0x60"
       },
-      "mutant_does": "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010"
+      "mutant_does": "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that writes any 3.1.1 control packet with fixed-header flags other than the required ones (such as PUBREL with 0000) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -1326,7 +1735,16 @@
       "mutant": {
         "runtime": "publish-topic-altered"
       },
-      "mutant_does": "An outgoing MQTT 5 PUBLISH writes its Topic Name with the last byte replaced"
+      "mutant_does": "An outgoing MQTT 5 PUBLISH writes its Topic Name with the last byte replaced",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that forwards a PUBLISH whose Topic Name differs from the published one, so it no longer matches the subscription's filter, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -1360,7 +1778,8 @@
       "mutant": {
         "runtime": "pfi-zero-written-one"
       },
-      "mutant_does": "An outgoing PUBLISH carrying Payload Format Indicator 0 writes it as 1"
+      "mutant_does": "An outgoing PUBLISH carrying Payload Format Indicator 0 writes it as 1",
+      "excludes": "A broker that drops or alters a Payload Format Indicator of 0 for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -1377,7 +1796,13 @@
       "mutant": {
         "runtime": "content-type-altered"
       },
-      "mutant_does": "An outgoing PUBLISH writes its Content Type with the last byte replaced"
+      "mutant_does": "An outgoing PUBLISH writes its Content Type with the last byte replaced",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "One live subscriber only; a retained store or offline queue that loses the Content Type passed; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that drops or alters the Content Type for a live subscriber, in the retained replay to a later subscriber, or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -1462,7 +1887,22 @@
       "mutant": {
         "runtime": "will-qos-reason-unspecific"
       },
-      "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B"
+      "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "unrelated-failure",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that refuses a CONNECT with an unsupported Will QoS with a Reason Code other than 0x9B (QoS not supported) would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -1530,7 +1970,16 @@
       "mutant": {
         "runtime": "pubrec-quota-code"
       },
-      "mutant_does": "A PUBREC refusing for quota writes 0x93 instead of 0x97"
+      "mutant_does": "A PUBREC refusing for quota writes 0x93 instead of 0x97",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that writes a value outside the PUBREC Reason Codes table (such as 0x93 for a quota refusal) into a PUBREC would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -1547,7 +1996,16 @@
       "mutant": {
         "runtime": "pubcomp-not-found-code"
       },
-      "mutant_does": "A PUBCOMP for an unknown identifier writes 0x80 instead of 0x92"
+      "mutant_does": "A PUBCOMP for an unknown identifier writes 0x80 instead of 0x92",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that writes a value outside the PUBCOMP Reason Codes table (such as 0x80 for an unknown identifier) into a PUBCOMP would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -1581,7 +2039,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-11.mutant"
       },
-      "mutant_does": "Retain Handling 2 replays like 0"
+      "mutant_does": "Retain Handling 2 replays like 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that sends retained messages to a new subscription with Retain Handling 2 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -1598,7 +2065,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+      "mutant_does": "An empty retained PUBLISH leaves the retained message",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): No existing subscriber observes the live empty publication"
+      },
+      "excludes": "An empty retained PUBLISH that leaves the retained message for a later subscriber, or that is not forwarded to an existing one"
     },
     {
       "version": "3.1.1",
@@ -1615,7 +2088,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+      "mutant_does": "An empty retained PUBLISH leaves the retained message",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): No existing subscriber observes the live empty publication"
+      },
+      "excludes": "An empty retained PUBLISH that leaves the retained message for a later subscriber, or that is not forwarded to an existing one"
     },
     {
       "version": "3.1.1",
@@ -1632,7 +2111,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-5.mutant"
       },
-      "mutant_does": "The retained message is replayed at QoS 1 at most"
+      "mutant_does": "The retained message is replayed at QoS 1 at most",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "QoS 2 retained under a QoS 2 subscription only; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that replays a retained message at a QoS other than the one it was published with (QoS 2 under a QoS 2 subscription, QoS 1 under a QoS 2 subscription), for example at the granted QoS, would fail this."
     },
     {
       "version": "3.1.1",
@@ -1666,7 +2151,12 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3.mutant"
       },
-      "mutant_does": "An identical filter already held is not replayed again"
+      "mutant_does": "An identical filter already held is not replayed again",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:risk-sample-43 (4a935bef)",
+        "note": "Live traffic only after the SUBACK: a loss during the replacement passes"
+      }
     },
     {
       "version": "5.0",
@@ -1819,7 +2309,16 @@
       "mutant": {
         "runtime": "connect-reserved-flag-accepted"
       },
-      "mutant_does": "The reserved flag of a level-5 CONNECT is ignored"
+      "mutant_does": "The reserved flag of a level-5 CONNECT is ignored",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a CONNECT whose reserved flag is 1 instead of treating it as malformed and closing would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -1836,7 +2335,16 @@
       "mutant": {
         "runtime": "user-name-without-flag-read"
       },
-      "mutant_does": "A string after the last field of a CONNECT without the User Name Flag is read as a User Name"
+      "mutant_does": "A string after the last field of a CONNECT without the User Name Flag is read as a User Name",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that reads a User Name from a CONNECT whose User Name Flag is 0, accepting it, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -1904,7 +2412,22 @@
       "mutant": {
         "runtime": "refused-input-read"
       },
-      "mutant_does": "The input of a refused MQTT 5 connection is still read"
+      "mutant_does": "The input of a refused MQTT 5 connection is still read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that processes packets sent after a refused CONNECT (taking over a live ClientID or answering a PINGREQ) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -1921,7 +2444,13 @@
       "mutant": {
         "runtime": "client-id-refusal-kept-open"
       },
-      "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open"
+      "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 accepts an empty ClientId with Clean Start 1 and assigns one (Assigned Client Identifier), which MQTT 5.0 3.1.3.1 allows; the witness's refusal is this profile's choice."
+      }
     },
     {
       "version": "3.1.1",
@@ -2023,7 +2552,16 @@
       "mutant": {
         "runtime": "legacy-password-without-user-name-accepted"
       },
-      "mutant_does": "A level-4 CONNECT with the Password Flag and no User Name Flag is read"
+      "mutant_does": "A level-4 CONNECT with the Password Flag and no User Name Flag is read",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 CONNECT with the Password Flag set and the User Name Flag clear, instead of closing without CONNACK, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2091,7 +2629,16 @@
       "mutant": {
         "runtime": "legacy-publish-qos3-read-as-1"
       },
-      "mutant_does": "A 3.1.1 PUBLISH with QoS bits 11 is read as QoS 1"
+      "mutant_does": "A 3.1.1 PUBLISH with QoS bits 11 is read as QoS 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 PUBLISH with QoS bits 11 instead of closing the connection would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2108,7 +2655,12 @@
       "mutant": {
         "runtime": "subscribe-flags-0011-accepted"
       },
-      "mutant_does": "A SUBSCRIBE with flags 0011 is read"
+      "mutant_does": "A SUBSCRIBE with flags 0011 is read",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "3.1.1",
@@ -2125,7 +2677,12 @@
       "mutant": {
         "runtime": "subscribe-flags-1010-accepted"
       },
-      "mutant_does": "A SUBSCRIBE with flags 1010 is read"
+      "mutant_does": "A SUBSCRIBE with flags 1010 is read",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "Any SUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone or of the other bits alone lets through"
     },
     {
       "version": "5.0",
@@ -2142,7 +2699,13 @@
       "mutant": {
         "runtime": "unsubscribe-flags-0011-accepted"
       },
-      "mutant_does": "An UNSUBSCRIBE with flags 0011 is read"
+      "mutant_does": "An UNSUBSCRIBE with flags 0011 is read",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13; pattern (a)",
+        "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only flags 0011: a check that forgets bit 1 passes"
+      },
+      "excludes": "Any UNSUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone (0011, 0110, 1010, 1110) or of the other bits alone (0000) lets through"
     },
     {
       "version": "3.1.1",
@@ -2159,7 +2722,13 @@
       "mutant": {
         "runtime": "unsubscribe-flags-0000-accepted"
       },
-      "mutant_does": "An UNSUBSCRIBE with flags 0000 is read"
+      "mutant_does": "An UNSUBSCRIBE with flags 0000 is read",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13; pattern (a)",
+        "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only flags 0000: a check of bit 1 alone passes"
+      },
+      "excludes": "Any UNSUBSCRIBE fixed-header flags but 0010 accepted, among them those a check of bit 1 alone (0011, 0110, 1010, 1110) or of the other bits alone (0000) lets through"
     },
     {
       "version": "5.0",
@@ -2176,7 +2745,18 @@
       "mutant": {
         "runtime": "auth-flags-0001-accepted"
       },
-      "mutant_does": "An AUTH with flags 0001 is read"
+      "mutant_does": "An AUTH with flags 0001 is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers an AUTH with flags 0001 with DISCONNECT 0x82 (Protocol Error), not as malformed (0x81 or a close) as the statement requires; it may check for the missing Authentication Method first."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "An AUTH with any reserved flag bit set (each bit alone, and all four) not treated as malformed"
     },
     {
       "version": "5.0",
@@ -2244,7 +2824,16 @@
       "mutant": {
         "runtime": "legacy-unsubscribe-filter-utf8-unchecked"
       },
-      "mutant_does": "The Topic Filters of a 3.1.1 UNSUBSCRIBE are read without the UTF-8 check"
+      "mutant_does": "The Topic Filters of a 3.1.1 UNSUBSCRIBE are read without the UTF-8 check",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 UNSUBSCRIBE whose Topic Filter is ill-formed UTF-8 instead of closing the connection would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2261,7 +2850,22 @@
       "mutant": {
         "runtime": "empty-subscribe-accepted"
       },
-      "mutant_does": "A SUBSCRIBE without a filter is read"
+      "mutant_does": "A SUBSCRIBE without a filter is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers a SUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.8.3 calls it a Protocol Error (0x82)."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a SUBSCRIBE carrying no Topic Filter, instead of closing or sending DISCONNECT 0x82, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2278,7 +2882,13 @@
       "mutant": {
         "runtime": "empty-unsubscribe-accepted"
       },
-      "mutant_does": "An UNSUBSCRIBE without a filter is read"
+      "mutant_does": "An UNSUBSCRIBE without a filter is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers an UNSUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.10.3 calls it a Protocol Error (0x82)."
+      }
     },
     {
       "version": "3.1.1",
@@ -2295,7 +2905,16 @@
       "mutant": {
         "runtime": "legacy-empty-subscribe-accepted"
       },
-      "mutant_does": "A 3.1.1 SUBSCRIBE without a filter is read"
+      "mutant_does": "A 3.1.1 SUBSCRIBE without a filter is read",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 SUBSCRIBE carrying no Topic Filter instead of closing the connection would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2329,7 +2948,16 @@
       "mutant": {
         "runtime": "shared-no-local-accepted"
       },
-      "mutant_does": "No Local on a $share/ filter is not a Protocol Error"
+      "mutant_does": "No Local on a $share/ filter is not a Protocol Error",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts No Local 1 on a shared subscription filter, instead of closing or sending DISCONNECT 0x82, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2346,7 +2974,13 @@
       "mutant": {
         "runtime": "filter-hash-misplaced-accepted"
       },
-      "mutant_does": "A misplaced # is accepted in a Topic Filter"
+      "mutant_does": "A misplaced # is accepted in a Topic Filter",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 refuses the filter with DISCONNECT 0x81 (Malformed Packet); the witness also pins the reason to 0x82 (Protocol Error) or a bare close. The statement names no reason code; the 0x81/0x82 boundary for a misplaced wildcard is a reading (MQTT 5.0 1.2), which this witness fixes."
+      }
     },
     {
       "version": "5.0",
@@ -2363,7 +2997,13 @@
       "mutant": {
         "runtime": "filter-plus-misplaced-accepted"
       },
-      "mutant_does": "A + not filling its level is accepted in a Topic Filter"
+      "mutant_does": "A + not filling its level is accepted in a Topic Filter",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "As MQTT-4.7.1-1: Mosquitto 2.1.4 refuses with DISCONNECT 0x81; the witness pins 0x82 or a close, a reading the statement leaves open."
+      }
     },
     {
       "version": "3.1.1",
@@ -2380,7 +3020,16 @@
       "mutant": {
         "runtime": "legacy-filter-hash-misplaced-accepted"
       },
-      "mutant_does": "A misplaced # is accepted in a 3.1.1 Topic Filter"
+      "mutant_does": "A misplaced # is accepted in a 3.1.1 Topic Filter",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that grants a 3.1.1 Topic Filter in which # is not the last character or does not follow a separator (a/#/b, a#, a/b#) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2397,11 +3046,20 @@
       "mutant": {
         "runtime": "legacy-filter-plus-misplaced-accepted"
       },
-      "mutant_does": "A + not filling its level is accepted in a 3.1.1 Topic Filter"
+      "mutant_does": "A + not filling its level is accepted in a 3.1.1 Topic Filter",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that grants a 3.1.1 Topic Filter in which + does not fill a whole level (a/b+, +a/b, a/+b/c) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
-      "statement": "MQTT-4.8.2-1",
+      "statement": "MQTT-4.8.2-2",
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
@@ -2414,11 +3072,23 @@
       "mutant": {
         "runtime": "share-name-wildcard-accepted"
       },
-      "mutant_does": "A ShareName may hold + or #"
+      "mutant_does": "A ShareName may hold + or #",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
+      },
+      "review": {
+        "verdict": "different",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Filed under MQTT-4.8.2-1 but tests the wildcard rule of MQTT-4.8.2-2; reattributed with its sibling; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that accepts a ShareName containing + or # ($share/g+/t, $share/#/t) would fail this."
     },
     {
       "version": "5.0",
-      "statement": "MQTT-4.8.2-2",
+      "statement": "MQTT-4.8.2-1",
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
@@ -2431,7 +3101,19 @@
       "mutant": {
         "runtime": "share-name-empty-accepted"
       },
-      "mutant_does": "A ShareName may be empty"
+      "mutant_does": "A ShareName may be empty",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 grants `$share//t` (SUBACK 0x01): an empty ShareName, which the statement forbids."
+      },
+      "review": {
+        "verdict": "different",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Tested the empty ShareName (MQTT-4.8.2-1) under MQTT-4.8.2-2; reattributed with its sibling; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that accepts $share//t, a shared subscription whose ShareName is empty, would fail this."
     },
     {
       "version": "5.0",
@@ -2448,7 +3130,16 @@
       "mutant": {
         "runtime": "user-property-utf8-unchecked"
       },
-      "mutant_does": "Both strings of a User Property are read without the UTF-8 check"
+      "mutant_does": "Both strings of a User Property are read without the UTF-8 check",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a User Property whose name or value is ill-formed UTF-8 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -2550,7 +3241,16 @@
       "mutant": {
         "runtime": "pubrel-reason-invalid"
       },
-      "mutant_does": "The PUBREL is written with Reason Code 0x80"
+      "mutant_does": "The PUBREL is written with Reason Code 0x80",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that writes a value outside the PUBREL Reason Codes table (such as 0x80) into a PUBREL would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2567,7 +3267,16 @@
       "mutant": {
         "runtime": "pubrel-reason-string"
       },
-      "mutant_does": "The PUBREL carries a Reason String beyond the peer limit"
+      "mutant_does": "The PUBREL carries a Reason String beyond the peer limit",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that adds a Reason String to a PUBREL that then exceeds the client's Maximum Packet Size would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2601,7 +3310,13 @@
       "mutant": {
         "runtime": "pubcomp-reason-string"
       },
-      "mutant_does": "The PUBCOMP carries a Reason String beyond the peer limit"
+      "mutant_does": "The PUBCOMP carries a Reason String beyond the peer limit",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13; pattern (b)",
+        "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only a success PUBCOMP: a PUBCOMP 0x92 with a Reason String beyond the limit passes"
+      },
+      "excludes": "A Reason String beyond the client's Maximum Packet Size on a success PUBCOMP, or on a failing one (0x92 for a PUBREL of an unknown identifier)"
     },
     {
       "version": "5.0",
@@ -2618,7 +3333,12 @@
       "mutant": {
         "runtime": "pubcomp-user-property"
       },
-      "mutant_does": "The PUBCOMP carries a User Property beyond the peer limit"
+      "mutant_does": "The PUBCOMP carries a User Property beyond the peer limit",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (b)"
+      },
+      "excludes": "A User Property beyond the client's Maximum Packet Size on a success PUBCOMP, or on a failing one (0x92)"
     },
     {
       "version": "5.0",
@@ -2635,7 +3355,8 @@
       "mutant": {
         "runtime": "unsuback-reason-string"
       },
-      "mutant_does": "The UNSUBACK carries a Reason String beyond the peer limit"
+      "mutant_does": "The UNSUBACK carries a Reason String beyond the peer limit",
+      "excludes": "A broker that adds a Reason String to an UNSUBACK (0x00 or 0x11) sent to a client announcing a small Maximum Packet Size so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -2652,7 +3373,8 @@
       "mutant": {
         "runtime": "unsuback-user-property"
       },
-      "mutant_does": "The UNSUBACK carries a User Property beyond the peer limit"
+      "mutant_does": "The UNSUBACK carries a User Property beyond the peer limit",
+      "excludes": "A broker that adds a User Property to an UNSUBACK (0x00 or 0x11) sent to a client announcing a small Maximum Packet Size so that it exceeds the limit would fail this."
     },
     {
       "version": "5.0",
@@ -2686,7 +3408,16 @@
       "mutant": {
         "runtime": "legacy-will-retain-forced"
       },
-      "mutant_does": "A 3.1.1 Will with Will Retain 0 is stored with Will Retain 1"
+      "mutant_does": "A 3.1.1 Will with Will Retain 0 is stored with Will Retain 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that publishes a 3.1.1 Will with Will Retain 0 as a retained message, so a later subscriber receives it, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2771,7 +3502,16 @@
       "mutant": {
         "runtime": "auth-method-refusal-kept-open"
       },
-      "mutant_does": "A connection refused with CONNACK 0x8C stays open"
+      "mutant_does": "A connection refused with CONNACK 0x8C stays open",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that refuses an unsupported Authentication Method but leaves the connection open would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -2786,9 +3526,15 @@
       },
       "assertion": "legacy-takeover-closed",
       "mutant": {
-        "runtime": "legacy-takeover-disconnect"
+        "runtime": "legacy-takeover-kept-open"
       },
-      "mutant_does": "A taken-over 3.1.1 connection is sent DISCONNECT 0x8E before its close"
+      "mutant_does": "A taken-over MQTT 3.1.1 connection is left open",
+      "review": {
+        "verdict": "off-target",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "The mutant still closed the old connection and was killed by an extra DISCONNECT; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that leaves a taken-over 3.1.1 connection open (it still answers a PINGREQ), or writes any packet to it before the close, would fail this."
     },
     {
       "version": "5.0",
@@ -2805,7 +3551,16 @@
       "mutant": {
         "runtime": "authorization-refusal-kept-open"
       },
-      "mutant_does": "A CONNECT refused with CONNACK 0x87 is not closed by the refusal"
+      "mutant_does": "A CONNECT refused with CONNACK 0x87 is not closed by the refusal",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that refuses a ClientID not granted to the client certificate but leaves the connection open would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2822,7 +3577,16 @@
       "mutant": {
         "runtime": "legacy-unauthorized-publish-dropped"
       },
-      "mutant_does": "An unauthorized 3.1.1 PUBLISH is dropped and the connection kept open"
+      "mutant_does": "An unauthorized 3.1.1 PUBLISH is dropped and the connection kept open",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that silently drops an unauthorized 3.1.1 QoS 1 PUBLISH, neither acknowledging it nor closing the connection, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -2839,7 +3603,19 @@
       "mutant": {
         "runtime": "keep-alive-factor-doubled"
       },
-      "mutant_does": "The silence limit is three Keep Alive instead of one and a half"
+      "mutant_does": "The silence limit is three Keep Alive instead of one and a half",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 enforces the client's Keep Alive of 1 s, but closes the silent client 5 to 6 s after its last packet, outside the witness's 1.5 to 2.5 s window (MQTT-3.1.2-22: within one and a half times the Keep Alive)."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): A fixed Keep Alive of 1 s: a broker using a constant 1 s deadline passes"
+      },
+      "excludes": "A broker that enforces a fixed interval or a factor other than one and a half whatever the client's Keep Alive: the witness checks Keep Alive 1 s and 2 s"
     },
     {
       "version": "5.0",
@@ -2847,16 +3623,62 @@
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
-        "test": "a_sent_publish_is_not_expired_on_resume",
+        "test": "a_sent_qos2_publish_is_not_expired_on_resume",
         "package": "mqttiumd",
         "target": "resume_phases_wire",
-        "path": "a_sent_publish_is_not_expired_on_resume"
+        "path": "a_sent_qos2_publish_is_not_expired_on_resume"
       },
-      "assertion": "sent-publish-not-expired",
+      "assertion": "sent-qos2-publish-not-expired",
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7.mutant"
       },
-      "mutant_does": "A started QoS 1 delivery is subject to Message Expiry"
+      "mutant_does": "A started delivery that does not yet await PUBCOMP is subject to Message Expiry: the unacknowledged QoS 2 PUBLISH is dropped at expiry",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 resumes the session (Session Present 1) but sends nothing before the fresh marker: the unacknowledged QoS 2 PUBLISH whose Message Expiry passed while the subscriber was away is not sent again, contrary to the statement (the sender MUST NOT apply expiry once the PUBLISH has been sent). The same was observed earlier for QoS 1 with the witness this claim replaced."
+      }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "an_unanswered_pubrel_is_sent_again_on_resume",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "an_unanswered_pubrel_is_sent_again_on_resume"
+      },
+      "assertion": "pubrel-unacknowledged-until-pubcomp",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-5.mutant"
+      },
+      "mutant_does": "A PUBREL once written is treated as acknowledged: a delivery awaiting PUBCOMP is never released again on a later connection"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_sent_qos2_publish_is_not_expired_on_resume",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_sent_qos2_publish_is_not_expired_on_resume"
+      },
+      "assertion": "released-qos2-not-expired",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7-released.mutant"
+      },
+      "mutant_does": "A delivery awaiting PUBCOMP is subject to Message Expiry: its PUBREL is not sent again after expiry",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "reference-deviates",
+        "note": "Not graded at this assertion: the witness stops at the earlier `sent-qos2-publish-not-expired`. Its transcript shows no PUBREL of the released message before the marker either: Mosquitto 2.1.4 also drops the PUBREL phase of an expired message on resume."
+      }
     },
     {
       "version": "5.0",
@@ -2873,7 +3695,16 @@
       "mutant": {
         "runtime": "qos1-dup-set"
       },
-      "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1"
+      "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that forwards a QoS 1 PUBLISH received with DUP 1 to a subscriber with DUP 1 on its first send would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -2924,7 +3755,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.1.3-11-both-layers.mutant"
       },
-      "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8"
+      "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a 3.1.1 CONNECT whose Will Topic is ill-formed UTF-8 instead of closing without CONNACK would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2941,7 +3781,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-both-layers.mutant"
       },
-      "mutant_does": "A QoS 0 retained PUBLISH is admitted as a plain QoS 0 one"
+      "mutant_does": "A QoS 0 retained PUBLISH is admitted as a plain QoS 0 one",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that keeps an earlier retained message after a QoS 0 retained PUBLISH to the same topic, and replays it to a new subscriber, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -2958,7 +3807,13 @@
       "mutant": {
         "runtime": "legacy-live-retain-kept"
       },
-      "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left"
+      "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 forwards the live retained publication with RETAIN 1 to a level-4 client on a subscription made at level 5 with Retain As Published; the statement requires RETAIN 0 on a 3.1.1 established subscription."
+      }
     },
     {
       "version": "3.1.1",
@@ -2975,7 +3830,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-9-both-layers.mutant"
       },
-      "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN"
+      "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that delivers a retained publication to an existing 3.1.1 subscriber with RETAIN 1 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3077,7 +3941,16 @@
       "mutant": {
         "runtime": "legacy-qos0-written-qos1"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH has QoS bits 01"
+      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH has QoS bits 01",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that delivers a QoS 0 publication to a QoS 0 3.1.1 subscriber with QoS bits other than 00 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3094,7 +3967,8 @@
       "mutant": {
         "runtime": "response-topic-altered"
       },
-      "mutant_does": "The forwarded Response Topic is altered"
+      "mutant_does": "The forwarded Response Topic is altered",
+      "excludes": "A broker that drops or alters the Response Topic for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3111,7 +3985,8 @@
       "mutant": {
         "runtime": "correlation-data-altered"
       },
-      "mutant_does": "The forwarded Correlation Data is altered"
+      "mutant_does": "The forwarded Correlation Data is altered",
+      "excludes": "A broker that drops or alters the Correlation Data for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3128,7 +4003,8 @@
       "mutant": {
         "runtime": "user-property-value-altered"
       },
-      "mutant_does": "Each forwarded User Property value is altered"
+      "mutant_does": "Each forwarded User Property value is altered",
+      "excludes": "A broker that drops or alters a User Property for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3145,7 +4021,8 @@
       "mutant": {
         "runtime": "user-properties-reversed"
       },
-      "mutant_does": "The forwarded User Properties are reversed"
+      "mutant_does": "The forwarded User Properties are reversed",
+      "excludes": "A broker that reorders the User Properties for a live subscriber, in the retained replay or in a stored session's offline queue would fail this."
     },
     {
       "version": "5.0",
@@ -3162,7 +4039,13 @@
       "mutant": {
         "runtime": "empty-filter-accepted"
       },
-      "mutant_does": "An empty Topic Filter is read"
+      "mutant_does": "An empty Topic Filter is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 refuses the empty filter with DISCONNECT 0x81; the witness pins 0x82 or a close. The statement names no reason code."
+      }
     },
     {
       "version": "3.1.1",
@@ -3196,7 +4079,16 @@
       "mutant": {
         "runtime": "suback-code-dropped"
       },
-      "mutant_does": "A SUBACK of several filters omits the last code"
+      "mutant_does": "A SUBACK of several filters omits the last code",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker whose SUBACK carries fewer or more Reason Codes than the SUBSCRIBE has filters would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3213,7 +4105,16 @@
       "mutant": {
         "runtime": "legacy-suback-codes-reversed"
       },
-      "mutant_does": "The 3.1.1 SUBACK codes are reversed"
+      "mutant_does": "The 3.1.1 SUBACK codes are reversed",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker whose 3.1.1 SUBACK return codes are not in the order of the SUBSCRIBE's filters would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -3247,7 +4148,13 @@
       "mutant": {
         "runtime": "refusal-session-present"
       },
-      "mutant_does": "A refusal CONNACK has Session Present 1"
+      "mutant_does": "A refusal CONNACK has Session Present 1",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "3.1.1",
@@ -3264,7 +4171,13 @@
       "mutant": {
         "runtime": "legacy-refusal-session-present"
       },
-      "mutant_does": "A 3.1.1 refusal CONNACK has Session Present 1"
+      "mutant_does": "A 3.1.1 refusal CONNACK has Session Present 1",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The witness's refused CONNECT (a stimulus this profile refuses) is accepted by Mosquitto 2.1.4 with Session Present 1, so no refusal is read; which CONNECTs are refused is the server's."
+      }
     },
     {
       "version": "5.0",
@@ -3281,7 +4194,18 @@
       "mutant": {
         "runtime": "disconnect-flags-0001-accepted"
       },
-      "mutant_does": "A DISCONNECT with flags 0001 is read as a normal DISCONNECT"
+      "mutant_does": "A DISCONNECT with flags 0001 is read as a normal DISCONNECT",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers a DISCONNECT with reserved flags with DISCONNECT 0x82; the statement requires 0x81 (Malformed Packet). The Will half was not compared."
+      },
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "A DISCONNECT with reserved flag bit 0, 1 or 3 set treated as a normal one (its Will discarded)"
     },
     {
       "version": "3.1.1",
@@ -3298,7 +4222,12 @@
       "mutant": {
         "runtime": "legacy-disconnect-flags-0010-accepted"
       },
-      "mutant_does": "A 3.1.1 DISCONNECT with flags 0010 is read as a normal DISCONNECT"
+      "mutant_does": "A 3.1.1 DISCONNECT with flags 0010 is read as a normal DISCONNECT",
+      "review": {
+        "verdict": "sound",
+        "source": "pattern-checked in the regrade wave of lot 13 (a)"
+      },
+      "excludes": "A DISCONNECT with reserved flag bit 0, 1 or 3 set treated as a normal one (its Will discarded)"
     },
     {
       "version": "5.0",
@@ -3315,7 +4244,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.12.4-1.mutant"
       },
-      "mutant_does": "No PINGRESP is planned for a PINGREQ"
+      "mutant_does": "No PINGRESP is planned for a PINGREQ",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that does not answer a PINGREQ with a PINGRESP before processing the next packet would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3332,7 +4270,12 @@
       "mutant": {
         "runtime": "puback-identifier-shifted"
       },
-      "mutant_does": "A PUBACK carries the PUBLISH identifier plus one"
+      "mutant_does": "A PUBACK carries the PUBLISH identifier plus one",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:risk-sample-43 (4a935bef)",
+        "note": "Passes if the PUBACK precedes the acceptance of ownership: the admission is not stalled"
+      }
     },
     {
       "version": "5.0",
@@ -3349,7 +4292,12 @@
       "mutant": {
         "runtime": "pubrec-identifier-shifted"
       },
-      "mutant_does": "A PUBREC carries the PUBLISH identifier plus one"
+      "mutant_does": "A PUBREC carries the PUBLISH identifier plus one",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:risk-sample-43 (4a935bef)",
+        "note": "Passes if the PUBREC precedes the acceptance of ownership: the admission is not stalled"
+      }
     },
     {
       "version": "5.0",
@@ -3366,7 +4314,16 @@
       "mutant": {
         "runtime": "pubcomp-identifier-shifted"
       },
-      "mutant_does": "A PUBCOMP carries the PUBREL identifier plus one"
+      "mutant_does": "A PUBCOMP carries the PUBREL identifier plus one",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker whose PUBCOMP carries another Packet Identifier than the PUBREL it answers would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -3383,7 +4340,16 @@
       "mutant": {
         "runtime": "pubrel-identifier-shifted"
       },
-      "mutant_does": "A PUBREL carries the PUBREC identifier plus one"
+      "mutant_does": "A PUBREL carries the PUBREC identifier plus one",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker whose PUBREL carries another Packet Identifier than the PUBREC it answers would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -3400,7 +4366,16 @@
       "mutant": {
         "runtime": "pubrec-as-puback"
       },
-      "mutant_does": "A QoS 2 PUBLISH is answered with a PUBACK"
+      "mutant_does": "A QoS 2 PUBLISH is answered with a PUBACK",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that answers a QoS 2 PUBLISH with anything other than a PUBREC (such as a PUBACK) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3417,7 +4392,13 @@
       "mutant": {
         "runtime": "legacy-pubrec-identifier-shifted"
       },
-      "mutant_does": "A 3.1.1 PUBREC carries the PUBLISH identifier plus one"
+      "mutant_does": "A 3.1.1 PUBREC carries the PUBLISH identifier plus one",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only the first PUBREC identifier is checked; duplicate before PUBREL, onward deduplication, PUBCOMP identity and reuse after PUBCOMP are not"
+      },
+      "excludes": "A PUBREC with another identifier; and, asserted without a claim of their own: a copy received before PUBREL not answered by PUBREC or delivered twice onward, a PUBCOMP with another identifier, an identifier reused after PUBCOMP not taken as a new publication"
     },
     {
       "version": "5.0",
@@ -3434,7 +4415,16 @@
       "mutant": {
         "runtime": "ack-identifier-high-byte-cleared"
       },
-      "mutant_does": "Every MQTT 5 PUBACK, PUBREC, PUBREL and PUBCOMP keeps only the low byte of its identifier"
+      "mutant_does": "Every MQTT 5 PUBACK, PUBREC, PUBREL and PUBCOMP keeps only the low byte of its identifier",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker whose PUBACK, PUBREC, PUBREL or PUBCOMP carries another Packet Identifier than the packet it answers (for example losing the high byte) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3451,7 +4441,16 @@
       "mutant": {
         "runtime": "suback-codes-reversed"
       },
-      "mutant_does": "An MQTT 5 SUBACK of several filters lists its codes in reverse order"
+      "mutant_does": "An MQTT 5 SUBACK of several filters lists its codes in reverse order",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker whose SUBACK Reason Codes are not in the order of the SUBSCRIBE's filters would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3604,7 +4603,35 @@
       "mutant": {
         "runtime": "disconnect-before-connack"
       },
-      "mutant_does": "A packet pipelined behind CONNECT is refused by a DISCONNECT before the CONNACK"
+      "mutant_does": "A packet pipelined behind CONNECT is refused by a DISCONNECT before the CONNACK",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13 (complemented by the claim no-disconnect-before-connack)",
+        "note": "Was weaker (audit:random-sample-40 (4a935bef)): Only a valid CONNECT with a malformed packet behind it: DISCONNECT in answer to a refused CONNECT passes"
+      },
+      "excludes": "A DISCONNECT before the CONNACK of a valid CONNECT that has a refused packet pipelined behind it; with the second claim, a DISCONNECT in answer to a refused CONNECT"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.14.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_refused_connect_is_answered_by_no_disconnect",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_refused_connect_is_answered_by_no_disconnect"
+      },
+      "assertion": "no-disconnect-before-connack",
+      "mutant": {
+        "runtime": "refused-connect-disconnect"
+      },
+      "mutant_does": "A refusal written before any CONNACK, a refused CONNECT among them, is a DISCONNECT instead of a CONNACK",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13"
+      },
+      "excludes": "A DISCONNECT in answer to a refused CONNECT (reserved flag, Will QoS 2), before or after a refusing CONNACK"
     },
     {
       "version": "5.0",
@@ -3638,7 +4665,16 @@
       "mutant": {
         "runtime": "session-expiry-dropped"
       },
-      "mutant_does": "The Session Expiry Interval of a CONNECT is read as 0"
+      "mutant_does": "The Session Expiry Interval of a CONNECT is read as 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that discards a session with a non-zero Session Expiry Interval when its connection closes, losing its subscription or the messages queued while offline, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -3655,7 +4691,13 @@
       "mutant": {
         "runtime": "message-expiry-ignored"
       },
-      "mutant_does": "The Message Expiry Interval of a received PUBLISH is not read"
+      "mutant_does": "The Message Expiry Interval of a received PUBLISH is not read",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Reads only the first survivor: suppression without deletion passes"
+      },
+      "excludes": "An expired copy delivered first, or delivered later (suppressed without being deleted): forty markers follow"
     },
     {
       "version": "3.1.1",
@@ -3672,7 +4714,16 @@
       "mutant": {
         "runtime": "legacy-clean-session-0-read-as-1"
       },
-      "mutant_does": "CleanSession 0 is read as 1"
+      "mutant_does": "CleanSession 0 is read as 1",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that does not resume the stored session for a 3.1.1 CleanSession 0 CONNECT, reporting Session Present 0 or losing the message stored while offline, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3689,7 +4740,16 @@
       "mutant": {
         "runtime": "subscribe-reserved-option-bits-accepted"
       },
-      "mutant_does": "The reserved option bits 7-6 of an MQTT 5 SUBSCRIBE are cleared"
+      "mutant_does": "The reserved option bits 7-6 of an MQTT 5 SUBSCRIBE are cleared",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that accepts a SUBSCRIBE whose reserved Subscription Options bit 6 is set, instead of treating it as malformed, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3706,7 +4766,16 @@
       "mutant": {
         "runtime": "legacy-identifier-before-topic"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH writes its identifier before its Topic Name"
+      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH writes its identifier before its Topic Name",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that writes anything other than the Topic Name first in the variable header of a 3.1.1 PUBLISH (such as the Packet Identifier) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -3740,7 +4809,16 @@
       "mutant": {
         "runtime": "disconnect-keeps-will"
       },
-      "mutant_does": "An MQTT 5 DISCONNECT 0x00 publishes the Will"
+      "mutant_does": "An MQTT 5 DISCONNECT 0x00 publishes the Will",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that publishes the Will after a DISCONNECT with Reason Code 0x00 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -3757,7 +4835,12 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3.mutant"
       },
-      "mutant_does": "An identical filter already held is not replayed again"
+      "mutant_does": "An identical filter already held is not replayed again",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:risk-sample-43 (4a935bef)",
+        "note": "Live traffic only after the SUBACK: a loss during the replacement passes"
+      }
     },
     {
       "version": "5.0",
@@ -3775,6 +4858,32 @@
         "runtime": "clean-start-0-read-as-1"
       },
       "mutant_does": "Clean Start 0 is read as 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "clean_start_0_without_a_session_creates_a_new_one",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "clean_start_0_without_a_session_creates_a_new_one"
+      },
+      "assertion": "new-session-created",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-6.mutant"
+      },
+      "mutant_does": "A CONNECT with Clean Start 0 whose ClientID has no session creates none: it is refused with CONNACK 0x80",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that refuses a Clean Start 0 CONNECT for which it holds no session, instead of creating a new one with Session Present 0, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -3821,11 +4930,17 @@
         "target": "pending_wire",
         "path": "a_taken_over_connection_gets_disconnect_0x8e"
       },
-      "assertion": "takeover-disconnect-0x8e",
+      "assertion": "takeover-old-connection-closed",
       "mutant": {
-        "runtime": "takeover-closed-without-disconnect"
+        "runtime": "takeover-kept-open"
       },
-      "mutant_does": "A taken-over MQTT 5 connection is closed without DISCONNECT"
+      "mutant_does": "A taken-over MQTT 5 connection is sent DISCONNECT 0x8E and left open",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only the descriptive DISCONNECT 0x8E was read; a broker that sends it and leaves the old connection open passed; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that sends DISCONNECT 0x8E to the taken-over connection but leaves it open (it still answers a PINGREQ) would fail this."
     },
     {
       "version": "5.0",
@@ -3893,7 +5008,16 @@
       "mutant": {
         "runtime": "retain-handling-1-read-as-0"
       },
-      "mutant_does": "Retain Handling 1 is read as 0"
+      "mutant_does": "Retain Handling 1 is read as 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that replays retained messages for Retain Handling 1 when the subscription already exists would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -3927,7 +5051,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+      "mutant_does": "An empty retained PUBLISH leaves the retained message",
+      "review": {
+        "verdict": "off-target",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "The mutant leaves the old message (the removal clause), not storage of the zero-byte message. Not fixed: a mutant installing the zero-byte message as the retained one makes the store refuse the later SUBSCRIBE (the witness stops at its subscribed guard), so it is no clean deviation; the claim stays off-target"
+      },
+      "excludes": "A broker that stores a zero-byte retained PUBLISH as the retained message (and replays an empty payload to a later subscriber) would fail this."
     },
     {
       "version": "3.1.1",
@@ -3944,7 +5074,8 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+      "mutant_does": "An empty retained PUBLISH leaves the retained message",
+      "excludes": "A broker that stores a zero-byte 3.1.1 retained PUBLISH as the retained message (and replays an empty payload to a later subscriber) would fail this."
     },
     {
       "version": "5.0",
@@ -3965,6 +5096,23 @@
     },
     {
       "version": "5.0",
+      "statement": "MQTT-3.1.2-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_published_will_is_removed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_published_will_is_removed"
+      },
+      "assertion": "will-removed-once-published",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
+      },
+      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again"
+    },
+    {
+      "version": "5.0",
       "statement": "MQTT-1.5.4-3",
       "witness": {
         "kind": "native",
@@ -3978,7 +5126,16 @@
       "mutant": {
         "runtime": "bom-stripped"
       },
-      "mutant_does": "A leading U+FEFF of an MQTT 5 Topic Name is stripped"
+      "mutant_does": "A leading U+FEFF of an MQTT 5 Topic Name is stripped",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that strips a leading U+FEFF from a Topic Name or Topic Filter, so the message matches b/t or is not delivered on the BOM topic, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -3995,7 +5152,16 @@
       "mutant": {
         "runtime": "will-dropped-at-connect"
       },
-      "mutant_does": "The Will of a CONNECT with Will Flag 1 is not stored"
+      "mutant_does": "The Will of a CONNECT with Will Flag 1 is not stored",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that does not store the Will of a CONNECT with Will Flag 1, so nothing is published when the connection is lost, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4012,7 +5178,16 @@
       "mutant": {
         "runtime": "will-retain-cleared"
       },
-      "mutant_does": "A Will with Will Retain 1 is stored with Will Retain 0"
+      "mutant_does": "A Will with Will Retain 1 is stored with Will Retain 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that publishes a Will with Will Retain 1 as a non-retained message, so a later subscriber does not receive it, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -4046,7 +5221,16 @@
       "mutant": {
         "runtime": "will-qos-without-flag-accepted"
       },
-      "mutant_does": "Will QoS bits without the Will Flag are accepted"
+      "mutant_does": "Will QoS bits without the Will Flag are accepted",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a CONNECT with non-zero Will QoS bits and Will Flag 0 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -4097,7 +5281,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.2-13-both-layers.mutant"
       },
-      "mutant_does": "The Response Topic is read without the UTF-8 check, in the codec and in the contract"
+      "mutant_does": "The Response Topic is read without the UTF-8 check, in the codec and in the contract",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a PUBLISH whose Response Topic is ill-formed UTF-8, instead of DISCONNECT 0x80 or more or a close, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -4131,7 +5324,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.2-19-both-layers.mutant"
       },
-      "mutant_does": "The Content Type is read without the UTF-8 check, in the codec and in the contract"
+      "mutant_does": "The Content Type is read without the UTF-8 check, in the codec and in the contract",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that accepts a PUBLISH whose Content Type is ill-formed UTF-8, instead of DISCONNECT 0x80 or more or a close, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -4165,7 +5367,13 @@
       "mutant": {
         "runtime": "protocol-error-disconnect-kept-open"
       },
-      "mutant_does": "The connection stays open after the broker sends DISCONNECT 0x82"
+      "mutant_does": "The connection stays open after the broker sends DISCONNECT 0x82",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "reference-deviates",
+        "note": "The guard's stimulus (Subscription Options with Maximum QoS 3, a Protocol Error by MQTT 5.0 3.8.3.1) is answered 0x81 by Mosquitto 2.1.4 instead of 0x82, so the close that follows is not compared."
+      }
     },
     {
       "version": "5.0",
@@ -4199,7 +5407,16 @@
       "mutant": {
         "runtime": "concatenated-tail-dropped"
       },
-      "mutant_does": "Once, the bytes read after a whole packet in the same read are discarded"
+      "mutant_does": "Once, the bytes read after a whole packet in the same read are discarded",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that loses or reorders packets that arrive together in one TCP write would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "5.0",
@@ -4216,7 +5433,13 @@
       "mutant": {
         "runtime": "client-id-prefix"
       },
-      "mutant_does": "An MQTT 5 ClientID is cut to its first 7 bytes"
+      "mutant_does": "An MQTT 5 ClientID is cut to its first 7 bytes",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only \"a different ClientId has no session\"; the same ClientId resuming was untested; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that resumes the session of another ClientId (for example one sharing a prefix), or that does not resume the session of the same ClientId with Clean Start 0, would fail this."
     },
     {
       "version": "5.0",
@@ -4250,7 +5473,42 @@
       "mutant": {
         "runtime": "receive-maximum-ignored"
       },
-      "mutant_does": "The Receive Maximum of a CONNECT is not read"
+      "mutant_does": "The Receive Maximum of a CONNECT is not read",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that sends more unacknowledged QoS 1 PUBLISH packets than the client's Receive Maximum would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-9",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "an_unfinished_qos2_exchange_stays_within_the_receive_maximum",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "an_unfinished_qos2_exchange_stays_within_the_receive_maximum"
+      },
+      "assertion": "qos2-within-receive-maximum",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-9-qos2.mutant"
+      },
+      "mutant_does": "A positive PUBREC gives the delivery's Receive Maximum slot back before its PUBCOMP",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that frees a delivery's Receive Maximum slot at the PUBREC instead of the PUBCOMP, and so has more unfinished QoS 2 deliveries than the client's Receive Maximum, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -4267,7 +5525,13 @@
       "mutant": {
         "runtime": "receive-maximum-plus-one"
       },
-      "mutant_does": "The Receive Maximum is read one higher"
+      "mutant_does": "The Receive Maximum is read one higher",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13 (the witness no longer requires the quota to equal the maximum)",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Requires exactly two sends; an initial quota of one is legal for a maximum of two"
+      },
+      "excludes": "An initial send quota of zero or above the Receive Maximum (of three messages, one or two may be sent unacknowledged under a maximum of two)"
     },
     {
       "version": "5.0",
@@ -4301,7 +5565,13 @@
       "mutant": {
         "runtime": "will-qos-refusal-kept-open"
       },
-      "mutant_does": "A CONNACK 0x9B refusal is not followed by the close"
+      "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "5.0",
@@ -4369,7 +5639,16 @@
       "mutant": {
         "runtime": "legacy-outgoing-identifier-zero"
       },
-      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0"
+      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)"
+      },
+      "excludes": "A broker that sends a 3.1.1 QoS 1 PUBLISH with Packet Identifier 0 would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 2 (random sample of 40)",
+        "at": "a8eafed7"
+      }
     },
     {
       "version": "3.1.1",
@@ -4403,7 +5682,13 @@
       "mutant": {
         "runtime": "unsubscribe-filter-generalized"
       },
-      "mutant_does": "The last level of an UNSUBSCRIBE filter is read as +"
+      "mutant_does": "The last level of an UNSUBSCRIBE filter is read as +",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "One direction only: a wildcard UNSUBSCRIBE filter against a concrete held filter was untested; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that matches an UNSUBSCRIBE filter against held filters as a wildcard in either direction (uc/t removing uc/+, or uc/+ removing uc/a) would fail this."
     },
     {
       "version": "3.1.1",
@@ -4420,7 +5705,8 @@
       "mutant": {
         "runtime": "legacy-unsubscribe-filter-generalized"
       },
-      "mutant_does": "The last level of a 3.1.1 UNSUBSCRIBE filter is read as +"
+      "mutant_does": "The last level of a 3.1.1 UNSUBSCRIBE filter is read as +",
+      "excludes": "A broker that matches a 3.1.1 UNSUBSCRIBE filter against held filters as a wildcard in either direction (uc/t removing uc/+, or uc/+ removing uc/a) would fail this."
     },
     {
       "version": "5.0",
@@ -4471,7 +5757,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-8.mutant"
       },
-      "mutant_does": "The subscription maximum QoS is ignored"
+      "mutant_does": "The subscription maximum QoS is ignored",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only a publication QoS above the grant: always delivering at the granted QoS passes"
+      },
+      "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation"
     },
     {
       "version": "3.1.1",
@@ -4488,7 +5780,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-8.mutant"
       },
-      "mutant_does": "The subscription maximum QoS is ignored"
+      "mutant_does": "The subscription maximum QoS is ignored",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Only a publication QoS above the grant: always delivering at the granted QoS passes"
+      },
+      "excludes": "A delivery at the publication's QoS above the grant (this claim's mutant); the witness also asserts the other direction, a QoS 0 publication to a QoS 2 grant delivered at QoS 0, without a mutant: one on the minimum survived, the QoS 0 path not taking that computation"
     },
     {
       "version": "5.0",
@@ -4505,7 +5803,14 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
       },
-      "mutant_does": "Overlapping subscriptions give the lowest QoS"
+      "mutant_does": "Overlapping subscriptions give the lowest QoS",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 sends one copy per matching subscription, QoS 0 for q/t first then QoS 1 for q/+, which MQTT 5.0 3.3.4 allows (further copies MAY be sent); the witness reads the first copy only, so it encodes this broker's single delivery at the maximum QoS."
+      },
+      "excludes": "A broker that delivers at the QoS of the first-created, the last-created or the wildcard one of two overlapping subscriptions (QoS 1 and QoS 0, in either order) instead of the maximum would fail this."
     },
     {
       "version": "3.1.1",
@@ -4522,7 +5827,19 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
       },
-      "mutant_does": "Overlapping subscriptions give the lowest QoS"
+      "mutant_does": "Overlapping subscriptions give the lowest QoS",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "As MQTT 5.0 MQTT-3.3.4-2: Mosquitto 2.1.4 sends a QoS 0 copy then a QoS 1 copy (allowed, 3.1.1 section 3.3.5); the witness's first-copy reading encodes this broker's single delivery."
+      },
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "One subscription order only; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that delivers at the QoS of the first-created, the last-created or the wildcard one of two overlapping subscriptions (QoS 1 and QoS 0, in either order) instead of the maximum would fail this."
     },
     {
       "version": "5.0",
@@ -4539,7 +5856,12 @@
       "mutant": {
         "runtime": "suback-granted-understated"
       },
-      "mutant_does": "A SUBACK writes a granted QoS one lower than granted"
+      "mutant_does": "A SUBACK writes a granted QoS one lower than granted",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40 (4a935bef)",
+        "note": "The request is always granted unchanged: a SUBACK carrying the requested QoS while less is granted passes"
+      }
     },
     {
       "version": "5.0",
@@ -4607,7 +5929,16 @@
       "mutant": {
         "runtime": "duplicate-qos2-renumbered"
       },
-      "mutant_does": "A QoS 2 PUBLISH with DUP 1 is read as a new exchange"
+      "mutant_does": "A QoS 2 PUBLISH with DUP 1 is read as a new exchange",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:risk-sample-43 (4a935bef)"
+      },
+      "excludes": "A broker that treats a QoS 2 PUBLISH resent (DUP 1) before its PUBREL as a new message, delivering it onward again, would fail this.",
+      "reviewed": {
+        "by": "independent audit, risk sample of 43 (claims-audit-codex)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "5.0",
@@ -4709,7 +6040,13 @@
       "mutant": {
         "runtime": "legacy-reused-qos1-identifier-dropped"
       },
-      "mutant_does": "A 3.1.1 QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate"
+      "mutant_does": "A 3.1.1 QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "The reused PUBLISH was sent with DUP 0 only; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that drops as a duplicate a QoS 1 PUBLISH, with DUP 0 or DUP 1, whose Packet Identifier it has already acknowledged would fail this."
     },
     {
       "version": "3.1.1",
@@ -4760,7 +6097,13 @@
       "mutant": {
         "runtime": "legacy-topic-name-plus-accepted"
       },
-      "mutant_does": "A 3.1.1 PUBLISH Topic Name with + is accepted"
+      "mutant_does": "A 3.1.1 PUBLISH Topic Name with + is accepted",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "Only + was tested in the Topic Name; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that accepts a 3.1.1 PUBLISH whose Topic Name contains + or # instead of closing the connection would fail this."
     },
     {
       "version": "3.1.1",
@@ -4777,7 +6120,16 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.5.0-1.mutant"
       },
-      "mutant_does": "A session without a connection gets no copy"
+      "mutant_does": "A session without a connection gets no copy",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that does not add a matching QoS 1 publication to a disconnected CleanSession 0 session, so it is missing on resumption, would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
     },
     {
       "version": "3.1.1",
@@ -4794,7 +6146,204 @@
       "mutant": {
         "runtime": "legacy-will-kept-after-disconnect"
       },
-      "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss"
+      "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "CleanSession 1 made removal from the session trivial; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that keeps the Will in a CleanSession 0 session after DISCONNECT, and publishes it when a later Will-less connection of that session is lost, would fail this."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_published_legacy_will_is_removed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_published_legacy_will_is_removed"
+      },
+      "assertion": "legacy-will-removed-once-published",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-published.mutant"
+      },
+      "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again",
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
+        "note": "CleanSession 1 made removal from the session trivial; witness or mutant fixed by its author in the batch-2 fixes, awaiting an independent review"
+      },
+      "excludes": "A broker that keeps a published Will in a CleanSession 0 session and publishes it again on a later Will-less loss of that session, or republishes it at all, would fail this."
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish"
+      },
+      "assertion": "legacy-puback-same-identifier",
+      "mutant": {
+        "runtime": "legacy-puback-identifier-shifted"
+      },
+      "mutant_does": "An MQTT 3.1.1 PUBACK carries the identifier of its PUBLISH plus one"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish"
+      },
+      "assertion": "legacy-pubrec-same-identifier",
+      "mutant": {
+        "runtime": "legacy-pubrec-identifier-swapped"
+      },
+      "mutant_does": "An MQTT 3.1.1 PUBREC carries the identifier of its PUBLISH with its two bytes swapped"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_nul_in_a_topic_name_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_nul_in_a_topic_name_is_closed"
+      },
+      "assertion": "legacy-nul-topic-name-closed",
+      "mutant": {
+        "runtime": "legacy-topic-name-nul-accepted"
+      },
+      "mutant_does": "An MQTT 3.1.1 PUBLISH Topic Name holding U+0000 is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-1.5.5-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_remaining_length_on_more_bytes_than_needed_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_remaining_length_on_more_bytes_than_needed_is_refused"
+      },
+      "assertion": "noncanonical-remaining-length-refused",
+      "mutant": {
+        "runtime": "remaining-length-noncanonical-accepted"
+      },
+      "mutant_does": "A Remaining Length may use more bytes than its value needs"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-1.5.5-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_property_length_on_more_bytes_than_needed_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_property_length_on_more_bytes_than_needed_is_refused"
+      },
+      "assertion": "noncanonical-property-length-refused",
+      "mutant": {
+        "runtime": "variable-integer-noncanonical-accepted"
+      },
+      "mutant_does": "A Variable Byte Integer inside a packet (Property Length) may use more bytes than its value needs"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.3-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "client_ids_of_1_to_23_allowed_characters_are_accepted",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "client_ids_of_1_to_23_allowed_characters_are_accepted"
+      },
+      "assertion": "allowed-id-accepted-v5",
+      "mutant": {
+        "runtime": "client-id-limit-22"
+      },
+      "mutant_does": "An MQTT 5 ClientID of more than 22 bytes is refused as too long",
+      "review": {
+        "verdict": "sound",
+        "source": "audit:random-sample-40 (4a935bef)"
+      },
+      "excludes": "A broker that refuses an MQTT 5 ClientID of 1 to 23 allowed characters (for example one of 23 bytes) would fail this.",
+      "reviewed": {
+        "by": "independent review, batch 1 (random sample of 40)",
+        "at": "4a935bef"
+      }
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_refusing_connack_is_followed_by_the_close",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_refusing_connack_is_followed_by_the_close"
+      },
+      "assertion": "refusing-connack-closed",
+      "mutant": {
+        "runtime": "connect-outside-profile-kept-open"
+      },
+      "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_held_copy_is_delivered_with_its_remaining_message_expiry",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_held_copy_is_delivered_with_its_remaining_message_expiry"
+      },
+      "assertion": "message-expiry-decremented",
+      "mutant": {
+        "runtime": "message-expiry-as-received"
+      },
+      "mutant_does": "The writer gives a held MQTT 5 PUBLISH the Message Expiry Interval as received, not the remaining one",
+      "review": {
+        "verdict": "sound",
+        "source": "fixed in the regrade wave of lot 13",
+        "note": "Was weaker (audit:risk-sample-43 (4a935bef)): Accepts a fixed one-second decrement after 2.2 s"
+      },
+      "excludes": "A Message Expiry Interval sent as received, or decremented by a fixed second, after 2.2 s of waiting: at most 598 of 600"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "an_unacknowledged_qos1_publish_is_sent_again",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "an_unacknowledged_qos1_publish_is_sent_again"
+      },
+      "assertion": "unacknowledged-kept",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.2-3.mutant"
+      },
+      "mutant_does": "A QoS 1 PUBLISH that may have been sent and has no PUBACK is discarded, as if acknowledged, when it is to be sent again"
     }
   ]
 }

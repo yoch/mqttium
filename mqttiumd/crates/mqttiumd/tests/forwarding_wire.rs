@@ -395,6 +395,74 @@ fn forwarded_properties(properties: &[u8]) -> Vec<(u8, Vec<u8>)> {
     read.properties
 }
 
+/// A connection with Clean Start `clean` and Session Expiry 300 s.
+fn session_connected(broker: &Broker, client_id: &[u8], clean: bool) -> (Client, Read1) {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.extend_from_slice(&[V5, if clean { 0x02 } else { 0x00 }]);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    body.extend_from_slice(&[5, 0x11, 0, 0, 1, 0x2c]);
+    bytes_field(client_id, &mut body);
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &body));
+    let connack = client.read();
+    (client, connack)
+}
+
+/// (identifier, value bytes) of each property of a PUBLISH, in order.
+type Properties = Vec<(u8, Vec<u8>)>;
+
+/// The properties each subscriber receives for one retained publication
+/// carrying `properties`, on every path a delivery takes: a live
+/// subscriber, a later subscriber's retained replay, and a stored session's
+/// offline queue read on its resumption.
+fn forwarded_on_every_path(properties: &[u8]) -> Vec<(&'static str, Properties)> {
+    let broker = Broker::start();
+    let mut live = connected(&broker, V5, b"paths-live");
+    subscribe(&mut live, V5, &[(b"p/t", 1)]);
+    let (mut offline, connack) = session_connected(&broker, b"paths-offline", true);
+    assert!(
+        is_success(&connack),
+        "conformance-guard: offline-connected ({connack:02x?})"
+    );
+    subscribe(&mut offline, V5, &[(b"p/t", 1)]);
+    offline.send(&[0xe0, 0]);
+    assert_eq!(
+        offline.read(),
+        Read1::Closed,
+        "conformance-guard: offline-disconnected"
+    );
+    let mut publisher = connected(&broker, V5, b"paths-pub");
+    publish(&mut publisher, V5, 4, b"p/t", true, properties);
+    let mut paths = Vec::new();
+    let read = forwarded(&mut live, V5);
+    assert!(
+        read.topic == b"p/t" && read.first & 1 == 0,
+        "conformance-guard: live-delivery ({read:02x?})"
+    );
+    paths.push(("live", read.properties));
+    let mut late = connected(&broker, V5, b"paths-late");
+    subscribe(&mut late, V5, &[(b"p/t", 1)]);
+    let read = forwarded(&mut late, V5);
+    assert!(
+        read.topic == b"p/t" && read.first & 1 == 1,
+        "conformance-guard: retained-replay ({read:02x?})"
+    );
+    paths.push(("retained", read.properties));
+    let (mut resumed, connack) = session_connected(&broker, b"paths-offline", false);
+    assert!(
+        matches!(&connack, Read1::Packet(0x20, body) if body.len() >= 2 && body[..2] == [1, 0]),
+        "conformance-guard: offline-resumed ({connack:02x?})"
+    );
+    let read = forwarded(&mut resumed, V5);
+    assert!(
+        read.topic == b"p/t",
+        "conformance-guard: queued-delivery ({read:02x?})"
+    );
+    paths.push(("queued", read.properties));
+    paths
+}
+
 #[test]
 fn a_payload_format_indicator_of_zero_is_forwarded_unaltered() {
     let properties = forwarded_properties(&[0x01, 0x00]);
@@ -403,6 +471,13 @@ fn a_payload_format_indicator_of_zero_is_forwarded_unaltered() {
         pfi.len() == 1 && pfi[0].1 == [0],
         "conformance-assert: pfi-zero-forwarded ({properties:02x?})"
     );
+    for (path, properties) in forwarded_on_every_path(&[0x01, 0x00]) {
+        let pfi: Vec<_> = properties.iter().filter(|(id, _)| *id == 0x01).collect();
+        assert!(
+            pfi.len() == 1 && pfi[0].1 == [0],
+            "conformance-assert: pfi-zero-forwarded ({path}: {properties:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -415,6 +490,15 @@ fn a_content_type_is_forwarded_unaltered_to_a_live_subscriber() {
         content.len() == 1 && content[0].1 == sent[1..],
         "conformance-assert: content-type-forwarded ({properties:02x?})"
     );
+    // "To all subscribers receiving the Application Message": the retained
+    // replay and the offline queue keep it too.
+    for (path, properties) in forwarded_on_every_path(&sent) {
+        let content: Vec<_> = properties.iter().filter(|(id, _)| *id == 0x03).collect();
+        assert!(
+            content.len() == 1 && content[0].1 == sent[1..],
+            "conformance-assert: content-type-forwarded ({path}: {properties:02x?})"
+        );
+    }
 }
 
 #[test]

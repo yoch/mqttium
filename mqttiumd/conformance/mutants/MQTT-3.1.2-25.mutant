@@ -1,0 +1,14 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index fadce19f..27184972 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2587,6 +2587,9 @@ impl Owner {
+                         connection,
+                     }));
+                 }
++                // MUTANT MQTT-3.1.2-25: a too large delivery is not sent and stays owed.
++                Emission::TooLarge => {}
++                #[allow(unreachable_patterns)]
+                 Emission::TooLarge => {
+                     // MQTT-3.1.2-25: the PUBLISH is not sent and the delivery
+                     // ends as a completed one. The finish guarded by its

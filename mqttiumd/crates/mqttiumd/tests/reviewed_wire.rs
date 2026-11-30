@@ -396,12 +396,62 @@ fn a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier() {
     );
 }
 
+/// A connection with Clean Start `clean` and Session Expiry 300 s, and
+/// its CONNACK.
+fn session_connected(broker: &Broker, client_id: &[u8], clean: bool) -> (Client, Read1) {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.extend_from_slice(&[V5, if clean { 0x02 } else { 0x00 }]);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    body.extend_from_slice(&[5, 0x11, 0, 0, 1, 0x2c]);
+    bytes_field(client_id, &mut body);
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &body));
+    let connack = client.read();
+    (client, connack)
+}
+
+/// One retained QoS 1 publication of `body` (a PUBLISH body with packet
+/// identifier 5) as each subscriber reads it, on every path a delivery
+/// takes: a live subscriber, a later subscriber's retained replay, and a
+/// stored session's offline queue read on its resumption.
+fn delivered_on_every_path(body: &[u8]) -> Vec<(&'static str, Forwarded)> {
+    let broker = Broker::start();
+    let mut live = connected(&broker, V5, b"props-subscriber");
+    subscribe(&mut live, V5, 1, b"p/t", 1, 1);
+    let (mut offline, connack) = session_connected(&broker, b"props-offline", true);
+    assert!(
+        matches!(&connack, Read1::Packet(0x20, ack) if ack.len() >= 2 && ack[1] == 0),
+        "conformance-guard: offline-connected ({connack:02x?})"
+    );
+    subscribe(&mut offline, V5, 1, b"p/t", 1, 1);
+    offline.send(&[0xe0, 0]);
+    assert_eq!(
+        offline.read(),
+        Read1::Closed,
+        "conformance-guard: offline-disconnected"
+    );
+    let mut publisher = connected(&broker, V5, b"props-publisher");
+    publisher.send(&packet(0x33, body));
+    assert!(
+        matches!(publisher.read(), Read1::Packet(0x40, ack) if ack[..2] == [0, 5]),
+        "conformance-guard: publisher-puback"
+    );
+    let mut paths = vec![("live", forwarded(&mut live, V5))];
+    let mut late = connected(&broker, V5, b"props-late");
+    subscribe(&mut late, V5, 1, b"p/t", 1, 1);
+    paths.push(("retained", forwarded(&mut late, V5)));
+    let (mut resumed, connack) = session_connected(&broker, b"props-offline", false);
+    assert!(
+        matches!(&connack, Read1::Packet(0x20, ack) if ack.len() >= 2 && ack[..2] == [1, 0]),
+        "conformance-guard: offline-resumed ({connack:02x?})"
+    );
+    paths.push(("queued", forwarded(&mut resumed, V5)));
+    paths
+}
+
 #[test]
 fn publish_properties_are_forwarded_unaltered_and_in_order() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V5, b"props-subscriber");
-    subscribe(&mut subscriber, V5, 1, b"p/t", 1, 1);
-    let mut publisher = connected(&broker, V5, b"props-publisher");
     let mut properties = vec![0x08];
     bytes_field(b"resp/topic", &mut properties);
     properties.push(0x09);
@@ -421,58 +471,59 @@ fn publish_properties_are_forwarded_unaltered_and_in_order() {
     varint(properties.len(), &mut body);
     body.extend_from_slice(&properties);
     body.extend_from_slice(b"request");
-    publisher.send(&packet(0x32, &body));
-    assert!(
-        matches!(publisher.read(), Read1::Packet(0x40, ack) if ack[..2] == [0, 5]),
-        "conformance-guard: publisher-puback"
-    );
-    let read = forwarded(&mut subscriber, V5);
-    assert_eq!(read.payload, b"request", "conformance-guard: delivered");
-    let of = |id: u8| -> Vec<Vec<u8>> {
-        read.properties
-            .iter()
-            .filter(|(i, _)| *i == id)
-            .map(|(_, v)| v.clone())
-            .collect()
-    };
-    let mut rt = Vec::new();
-    bytes_field(b"resp/topic", &mut rt);
-    assert_eq!(
-        of(0x08),
-        [rt],
-        "conformance-assert: response-topic-unaltered"
-    );
-    let mut cd = Vec::new();
-    bytes_field(&[1, 2, 3, 4], &mut cd);
-    assert_eq!(
-        of(0x09),
-        [cd],
-        "conformance-assert: correlation-data-unaltered"
-    );
-    let pair = |k: &[u8], v: &[u8]| {
-        let mut out = Vec::new();
-        bytes_field(k, &mut out);
-        bytes_field(v, &mut out);
-        out
-    };
-    let sent = [
-        pair(b"first", b"one"),
-        pair(b"second", b"two"),
-        pair(b"first", b"three"),
-    ];
-    let mut got = of(0x26);
-    let mut sorted_sent = sent.to_vec();
-    sorted_sent.sort();
-    got.sort();
-    assert_eq!(
-        got, sorted_sent,
-        "conformance-assert: user-properties-unaltered ({read:02x?})"
-    );
-    assert_eq!(
-        of(0x26),
-        sent,
-        "conformance-assert: user-properties-in-order ({read:02x?})"
-    );
+    // Every subscriber receiving the message: live, retained replay and
+    // offline queue.
+    for (path, read) in delivered_on_every_path(&body) {
+        assert_eq!(
+            read.payload, b"request",
+            "conformance-guard: delivered ({path})"
+        );
+        let of = |id: u8| -> Vec<Vec<u8>> {
+            read.properties
+                .iter()
+                .filter(|(i, _)| *i == id)
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        let mut rt = Vec::new();
+        bytes_field(b"resp/topic", &mut rt);
+        assert_eq!(
+            of(0x08),
+            [rt],
+            "conformance-assert: response-topic-unaltered ({path})"
+        );
+        let mut cd = Vec::new();
+        bytes_field(&[1, 2, 3, 4], &mut cd);
+        assert_eq!(
+            of(0x09),
+            [cd],
+            "conformance-assert: correlation-data-unaltered ({path})"
+        );
+        let pair = |k: &[u8], v: &[u8]| {
+            let mut out = Vec::new();
+            bytes_field(k, &mut out);
+            bytes_field(v, &mut out);
+            out
+        };
+        let sent = [
+            pair(b"first", b"one"),
+            pair(b"second", b"two"),
+            pair(b"first", b"three"),
+        ];
+        let mut got = of(0x26);
+        let mut sorted_sent = sent.to_vec();
+        sorted_sent.sort();
+        got.sort();
+        assert_eq!(
+            got, sorted_sent,
+            "conformance-assert: user-properties-unaltered ({path}: {read:02x?})"
+        );
+        assert_eq!(
+            of(0x26),
+            sent,
+            "conformance-assert: user-properties-in-order ({path}: {read:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -653,6 +704,80 @@ fn a_legacy_pubrec_carries_the_identifier_of_its_publish() {
         ack_of(&pubrec, 0x50),
         Some([0x0c, 0x0d]),
         "conformance-assert: legacy-pubrec-identifier ({pubrec:02x?})"
+    );
+    // The rest of the 3.1.1 receiver's sequence, on one identifier: a copy
+    // before the PUBREL gets a PUBREC and is not delivered twice; the
+    // PUBREL gets a PUBCOMP with its identifier; after the PUBCOMP the
+    // identifier starts a new publication.
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"seq-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"a/2", 2, 2);
+    let mut publisher = connected(&broker, V311, b"seq-publisher");
+    let publish = |dup: bool, payload: &[u8]| {
+        let mut body = Vec::new();
+        bytes_field(b"a/2", &mut body);
+        body.extend_from_slice(&[0x0c, 0x0d]);
+        body.extend_from_slice(payload);
+        packet(if dup { 0x3c } else { 0x34 }, &body)
+    };
+    let mut answers = Vec::new();
+    publisher.send(&publish(false, b"first"));
+    answers.push(publisher.read());
+    publisher.send(&publish(true, b"first"));
+    answers.push(publisher.read());
+    publisher.send(&[0x62, 2, 0x0c, 0x0d]);
+    answers.push(publisher.read());
+    publisher.send(&publish(false, b"second"));
+    answers.push(publisher.read());
+    publisher.send(&[0x62, 2, 0x0c, 0x0d]);
+    answers.push(publisher.read());
+    let expected = [0x50, 0x50, 0x70, 0x50, 0x70];
+    assert!(
+        answers
+            .iter()
+            .zip(expected)
+            .all(|(read, kind)| ack_of(read, kind) == Some([0x0c, 0x0d])),
+        "the 3.1.1 receiver's sequence on one identifier: {answers:02x?}"
+    );
+    // The subscriber answers each QoS 2 PUBLISH with PUBREC and each PUBREL
+    // with PUBCOMP, in whatever order they come, up to the second message.
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    while !payloads.iter().any(|p| p == b"second") {
+        match subscriber.read() {
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let at = 2 + length;
+                subscriber.send(&packet(0x50, &body[at..at + 2]));
+                payloads.push(body[at + 2..].to_vec());
+            }
+            Read1::Packet(0x62, body) => subscriber.send(&packet(0x70, &body[..2])),
+            other => panic!("a delivery ({other:02x?})"),
+        }
+        assert!(payloads.len() <= 4, "deliveries {payloads:02x?}");
+    }
+    assert_eq!(
+        payloads,
+        [b"first".to_vec(), b"second".to_vec()],
+        "one onward copy of the first publication, and the second as a new one"
+    );
+}
+
+/// MQTT 3.1.1 MQTT-2.3.1-6 for the acknowledgements the server writes to a
+/// publisher: the PUBACK and the PUBREC carry the identifier of the
+/// PUBLISH they answer (the PUBREL half is witnessed in
+/// `resume_phases_wire.rs`).
+#[test]
+fn a_legacy_publisher_acknowledgement_keeps_the_identifier_of_its_publish() {
+    let ([puback, pubrec, _], _, _) = exchanges(V311);
+    assert_eq!(
+        ack_of(&puback, 0x40),
+        Some([0x0a, 0x0b]),
+        "conformance-assert: legacy-puback-same-identifier ({puback:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubrec, 0x50),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: legacy-pubrec-same-identifier ({pubrec:02x?})"
     );
 }
 

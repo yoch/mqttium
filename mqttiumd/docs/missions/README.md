@@ -246,7 +246,7 @@ dominating.
 
 | Lot | Subject | Mission |
 | - | - | - |
-| 13 | Conformance evidence: certify register rows with witnesses that a statement-scoped mutant fails | [L13](L13-conformance-evidence.md), annex [L13-annex-regrade](L13-annex-regrade.md) |
+| 13 | Conformance evidence: certify register rows with witnesses that a statement-scoped mutant fails | [L13](L13-conformance-evidence.md), annex [L13-annex-regrade](L13-annex-regrade.md); report [0052](../reports/0052-lot13-conformance-evidence.md) |
 | 14 | Concurrency guarantees of the modes shipped (K = 0 and K >= 1): shutdown outcomes, schedules, trace checks, targeted Loom | [L14](L14-concurrency-guarantees.md) |
 | 15 | One policy plane: listeners, authentication, ACL, limits and a fenced reload | [L15](L15-policy-plane.md) |
 | 16 | Will parity: QoS 0 and 2, Will properties, delayed publication with its cancellation | No mission document yet |

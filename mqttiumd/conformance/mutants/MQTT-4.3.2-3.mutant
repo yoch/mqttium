@@ -1,0 +1,17 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index fadce19f..ab13d624 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2983,6 +2983,12 @@ impl Owner {
+             session: delivery.target,
+             generation,
+         };
++        // MUTANT MQTT-4.3.2-3: a QoS 1 PUBLISH that may have been sent and
++        // has no PUBACK is taken as acknowledged when it is to be sent
++        // again: it is discarded instead.
++        if delivery.qos == Qos::AtLeastOnce && delivery.may_have_started {
++            return Ok(Emission::TooLarge);
++        }
+         if claim.await_pubcomp {
+             let effect = draft.emit(|| Effect::EmitFrame {
+                 connection,

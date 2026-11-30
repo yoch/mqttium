@@ -300,8 +300,8 @@ mutants! {
         "An MQTT 3.1.1 Will with Will Retain 0 is stored with Will Retain 1 (MQTT 3.1.1 MQTT-3.1.2-16).";
     Qos2FirstDupSet => "qos2-first-dup-set",
         "Every outgoing QoS 2 PUBLISH, its first emission included, has DUP 1 (MQTT-4.3.3-2).";
-    LegacyTakeoverDisconnect => "legacy-takeover-disconnect",
-        "A taken-over MQTT 3.1.1 connection is sent the MQTT 5 DISCONNECT 0x8E before its close (MQTT 3.1.1 MQTT-3.1.4-2).";
+    LegacyTakeoverKeptOpen => "legacy-takeover-kept-open",
+        "A taken-over MQTT 3.1.1 connection is left open (MQTT 3.1.1 MQTT-3.1.4-2).";
     AuthMethodRefusalKeptOpen => "auth-method-refusal-kept-open",
         "An MQTT 5 connection refused with CONNACK 0x8C for its Authentication Method stays open (MQTT-4.12.0-1).";
     AuthorizationRefusalKeptOpen => "authorization-refusal-kept-open",
@@ -404,14 +404,16 @@ mutants! {
         "The Message Expiry Interval of a received MQTT 5 PUBLISH is not read (MQTT-3.3.2-5).";
     DisconnectBeforeConnack => "disconnect-before-connack",
         "A packet pipelined behind an MQTT 5 CONNECT is read before the CONNACK, and its refusal is a DISCONNECT written first (MQTT-3.14.0-1).";
+    RefusedConnectDisconnect => "refused-connect-disconnect",
+        "A refusal written before any CONNACK, a refused MQTT 5 CONNECT among them, is a DISCONNECT instead of a CONNACK (MQTT-3.14.0-1).";
     LegacyIdentifierBeforeTopic => "legacy-identifier-before-topic",
         "An outgoing MQTT 3.1.1 QoS 1 or 2 PUBLISH writes its Packet Identifier before the Topic Name (MQTT 3.1.1 MQTT-3.3.2-1).";
     SplitReadByteLost => "split-read-byte-lost",
         "Once, the byte that follows a packet body split across two socket reads is skipped: the stream is no longer lossless (MQTT 3.1.1 MQTT-7.1.1-1).";
     DisconnectKeepsWill => "disconnect-keeps-will",
         "An MQTT 5 DISCONNECT 0x00 is served as a disconnection with the Will published (MQTT-3.14.4-3).";
-    TakeoverClosedWithoutDisconnect => "takeover-closed-without-disconnect",
-        "A taken-over MQTT 5 connection is closed without the DISCONNECT 0x8E (MQTT-3.1.4-3).";
+    TakeoverKeptOpen => "takeover-kept-open",
+        "A taken-over MQTT 5 connection is sent DISCONNECT 0x8E and left open (MQTT-3.1.4-3).";
     PingreqBeforeConnack => "pingreq-before-connack",
         "A PINGREQ pipelined behind an MQTT 5 CONNECT is answered before the CONNACK (MQTT-3.2.0-1).";
     SubackWrittenAsUnsuback => "suback-written-as-unsuback",
@@ -500,6 +502,22 @@ mutants! {
         "An MQTT 3.1.1 PUBLISH Topic Name with + is accepted (MQTT 3.1.1 MQTT-3.3.2-2).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
+    LegacyTopicNameNulAccepted => "legacy-topic-name-nul-accepted",
+        "An MQTT 3.1.1 PUBLISH Topic Name holding U+0000 is accepted (MQTT 3.1.1 MQTT-4.7.3-2).";
+    ClientIdLimit22 => "client-id-limit-22",
+        "An MQTT 5 ClientID of more than 22 bytes is refused as too long (MQTT-3.1.3-5).";
+    ConnectOutsideProfileKeptOpen => "connect-outside-profile-kept-open",
+        "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open (MQTT-3.2.2-7).";
+    VariableIntegerNoncanonicalAccepted => "variable-integer-noncanonical-accepted",
+        "A Variable Byte Integer inside a packet (such as a Property Length) may use more bytes than its value needs (MQTT-1.5.5-1).";
+    RemainingLengthNoncanonicalAccepted => "remaining-length-noncanonical-accepted",
+        "A Remaining Length may use more bytes than its value needs (MQTT-1.5.5-1).";
+    MessageExpiryAsReceived => "message-expiry-as-received",
+        "The writer gives a held MQTT 5 PUBLISH the Message Expiry Interval as received, not the remaining one (MQTT-3.3.2-6).";
+    LegacyPubackIdentifierShifted => "legacy-puback-identifier-shifted",
+        "An MQTT 3.1.1 PUBACK carries the identifier of its PUBLISH plus one (MQTT 3.1.1 MQTT-2.3.1-6).";
+    LegacyPubrecIdentifierSwapped => "legacy-pubrec-identifier-swapped",
+        "An MQTT 3.1.1 PUBREC carries the identifier of its PUBLISH with its two bytes swapped (MQTT 3.1.1 MQTT-2.3.1-6).";
 }
 
 impl Mutant {
@@ -918,10 +936,14 @@ pub fn inbound_ack_identifier(version: Version, first: u8, id: u16) -> u16 {
     {
         return (id & 0xff).max(1);
     }
+    if version == Version::V311 && first == 0x50 && active(Mutant::LegacyPubrecIdentifierSwapped) {
+        return id.swap_bytes().max(1);
+    }
     let mutant = match (version, first) {
         (Version::V5, 0x40) => Mutant::PubackIdentifierShifted,
         (Version::V5, 0x50) => Mutant::PubrecIdentifierShifted,
         (Version::V311, 0x50) => Mutant::LegacyPubrecIdentifierShifted,
+        (Version::V311, 0x40) => Mutant::LegacyPubackIdentifierShifted,
         (Version::V5, 0x70) => Mutant::PubcompIdentifierShifted,
         (Version::V5, 0x62) => Mutant::PubrelIdentifierShifted,
         _ => return id,
@@ -1062,7 +1084,11 @@ pub fn client_id_reason(version: Version, empty: bool, reason: u8) -> u8 {
 
 /// The ClientId bound of the profile, under the selected mutant.
 pub fn client_id_limit(version: Version, client_id: &[u8], limit: usize) -> usize {
-    if version == Version::V311 && client_id.len() > 22 && active(Mutant::LegacyClientIdLimit22) {
+    let mutant = match version {
+        Version::V5 => Mutant::ClientIdLimit22,
+        Version::V311 => Mutant::LegacyClientIdLimit22,
+    };
+    if client_id.len() > 22 && active(mutant) {
         22
     } else {
         limit
@@ -1080,6 +1106,8 @@ pub fn refusal_kept_open(version: Version, code: &str) -> bool {
         active(Mutant::AuthMethodRefusalKeptOpen)
     } else if code == "WillQosNotSupported" && version == Version::V5 {
         active(Mutant::WillQosRefusalKeptOpen)
+    } else if code == "ConnectOutsideProfile" && version == Version::V5 {
+        active(Mutant::ConnectOutsideProfileKeptOpen)
     } else {
         version == Version::V311 && active(Mutant::LegacyRefusalKeptOpen)
     }
@@ -1116,13 +1144,26 @@ pub fn topic_name_accepted(version: Version, bytes: &[u8]) -> bool {
 /// Whether the selected mutant skips the UTF-8 check of this MQTT 5
 /// PUBLISH Topic Name.
 pub fn topic_name_utf8_skipped(version: Version, bytes: &[u8]) -> bool {
-    if version != Version::V5 {
-        return false;
+    match (version, std::str::from_utf8(bytes)) {
+        (Version::V5, Err(_)) => active(Mutant::TopicNameUtf8Unchecked),
+        (Version::V5, Ok(text)) => text.contains('\0') && active(Mutant::TopicNameNulAccepted),
+        (Version::V311, Ok(text)) => {
+            text.contains('\0') && active(Mutant::LegacyTopicNameNulAccepted)
+        }
+        (Version::V311, Err(_)) => false,
     }
-    match std::str::from_utf8(bytes) {
-        Err(_) => active(Mutant::TopicNameUtf8Unchecked),
-        Ok(text) => text.contains('\0') && active(Mutant::TopicNameNulAccepted),
-    }
+}
+
+/// Whether the selected mutant accepts this Variable Byte Integer that uses
+/// more bytes than its value needs.
+pub fn noncanonical_variable_accepted() -> bool {
+    active(Mutant::VariableIntegerNoncanonicalAccepted)
+}
+
+/// Whether the selected mutant accepts this last Remaining Length byte of a
+/// longer encoding than its value needs.
+pub fn noncanonical_remaining_length_accepted(digit: usize, byte: u8) -> bool {
+    digit > 0 && byte == 0 && active(Mutant::RemainingLengthNoncanonicalAccepted)
 }
 
 /// Whether the selected mutant accepts these reserved fixed-header flags.

@@ -4936,15 +4936,12 @@ impl Runtime<'_> {
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
         // The old transport closes before the new Will/Open can be accepted.
         if let Some(peer) = self.peers.get_mut(&old) {
-            #[cfg(feature = "mutants")]
-            let legacy_close = (peer.version == Some(codec::Version::V311)
-                && !crate::mutant::active(crate::mutant::Mutant::LegacyTakeoverDisconnect))
-                || (peer.version == Some(codec::Version::V5)
-                    && crate::mutant::active(
-                        crate::mutant::Mutant::TakeoverClosedWithoutDisconnect,
-                    ));
-            #[cfg(not(feature = "mutants"))]
             let legacy_close = peer.version == Some(codec::Version::V311);
+            #[cfg(feature = "mutants")]
+            if legacy_close && crate::mutant::active(crate::mutant::Mutant::LegacyTakeoverKeptOpen)
+            {
+                return Ok(());
+            }
             if legacy_close {
                 return self.close(old, "session_taken_over");
             }
@@ -4960,7 +4957,13 @@ impl Runtime<'_> {
                 })
                 .is_ok()
             {
-                peer.set_closing(("session_taken_over", Instant::now()));
+                #[cfg(feature = "mutants")]
+                let kept_open = crate::mutant::active(crate::mutant::Mutant::TakeoverKeptOpen);
+                #[cfg(not(feature = "mutants"))]
+                let kept_open = false;
+                if !kept_open {
+                    peer.set_closing(("session_taken_over", Instant::now()));
+                }
                 self.pending_peers.insert(old);
                 #[cfg(feature = "test-hooks")]
                 if self.hooks.directory.is_some() {

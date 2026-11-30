@@ -266,21 +266,31 @@ fn publish_answer(level: u8, topic: &[u8]) -> Read1 {
 
 // -- Topic Names ------------------------------------------------------------
 
+/// The Topic Names of `names` that a PUBLISH is not refused for, each on a
+/// connection of its own, with what was read.
+fn names_not_refused(names: &[&[u8]]) -> Vec<(Vec<u8>, Read1)> {
+    names
+        .iter()
+        .map(|name| (name.to_vec(), publish_answer(V5, name)))
+        .filter(|(_, read)| !refused(read))
+        .collect()
+}
+
 #[test]
 fn a_hash_in_a_topic_name_is_refused() {
-    let read = publish_answer(V5, b"t/#");
+    let accepted = names_not_refused(&[b"t/#", b"#", b"t/#/x", b"t/a#"]);
     assert!(
-        refused(&read),
-        "conformance-assert: hash-topic-name-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: hash-topic-name-refused (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_plus_in_a_topic_name_is_refused_while_filters_hold_it() {
-    let read = publish_answer(V5, b"t/+");
+    let accepted = names_not_refused(&[b"t/+", b"+", b"t/+/x", b"t/a+", b"t/#"]);
     assert!(
-        refused(&read),
-        "conformance-assert: plus-topic-name-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: plus-topic-name-refused (not refused: {accepted:02x?})"
     );
 }
 
@@ -290,6 +300,54 @@ fn a_nul_in_a_topic_name_is_refused() {
     assert!(
         refused(&read),
         "conformance-assert: nul-topic-name-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_nul_in_a_topic_name_is_closed() {
+    let read = publish_answer(V311, b"t/a\0b");
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-nul-topic-name-closed"
+    );
+}
+
+/// MQTT-1.5.5-1 for the Remaining Length: a PINGREQ whose length 0 is
+/// written on two bytes (C0 80 00) is malformed; C0 00 gets a PINGRESP.
+#[test]
+fn a_remaining_length_on_more_bytes_than_needed_is_refused() {
+    let valid = answer(V5, &[0xc0, 0]);
+    assert!(
+        matches!(valid, Read1::Packet(0xd0, _)),
+        "conformance-guard: valid-pingreq-answered ({valid:02x?})"
+    );
+    let read = answer(V5, &[0xc0, 0x80, 0x00]);
+    assert!(
+        refused(&read),
+        "conformance-assert: noncanonical-remaining-length-refused ({read:02x?})"
+    );
+}
+
+/// MQTT-1.5.5-1 for a Variable Byte Integer inside a packet: a PUBLISH whose
+/// Property Length 0 is written on two bytes (80 00) is malformed. The same
+/// PUBLISH with the one-byte length is acknowledged.
+#[test]
+fn a_property_length_on_more_bytes_than_needed_is_refused() {
+    let valid = answer(V5, &publish_qos1(V5, b"q/t", 7));
+    assert!(
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    let mut body = Vec::new();
+    bytes_field(b"q/t", &mut body);
+    body.extend_from_slice(&7u16.to_be_bytes());
+    body.extend_from_slice(&[0x80, 0x00]);
+    body.extend_from_slice(b"payload");
+    let read = answer(V5, &packet(0x32, &body));
+    assert!(
+        refused(&read),
+        "conformance-assert: noncanonical-property-length-refused ({read:02x?})"
     );
 }
 
@@ -327,29 +385,21 @@ fn answer(level: u8, bytes: &[u8]) -> Read1 {
 
 #[test]
 fn a_pubrel_with_flags_0000_is_refused() {
-    // The valid control: flags 0010 is answered by a PUBCOMP.
+    // The valid control: flags 0010 is answered by a PUBCOMP; then every
+    // value of the table is refused.
+    let accepted = wrong_flags_table(V5, 0x62, &NOT_0010, &[0, 9], 0x70, refused);
     assert!(
-        matches!(answer(V5, &[0x62, 2, 0, 9]), Read1::Packet(0x70, _)),
-        "conformance-guard: valid-pubrel-answered"
-    );
-    let read = answer(V5, &[0x60, 2, 0, 9]);
-    assert!(
-        refused(&read),
-        "conformance-assert: pubrel-flags-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: pubrel-flags-refused (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_pubrel_with_flags_1010_is_closed() {
+    let accepted = wrong_flags_table(V311, 0x62, &NOT_0010, &[0, 9], 0x70, closed);
     assert!(
-        matches!(answer(V311, &[0x62, 2, 0, 9]), Read1::Packet(0x70, _)),
-        "conformance-guard: valid-pubrel-answered"
-    );
-    let read = answer(V311, &[0x6a, 2, 0, 9]);
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-pubrel-flags-closed"
+        accepted.is_empty(),
+        "conformance-assert: legacy-pubrel-flags-closed (not closed: {accepted:02x?})"
     );
 }
 
@@ -358,15 +408,10 @@ fn a_legacy_subscribe_with_flags_0000_is_closed() {
     let mut body = 5u16.to_be_bytes().to_vec();
     bytes_field(b"s/t", &mut body);
     body.push(1);
+    let accepted = wrong_flags_table(V311, 0x82, &NOT_0010, &body, 0x90, closed);
     assert!(
-        matches!(answer(V311, &packet(0x82, &body)), Read1::Packet(0x90, _)),
-        "conformance-guard: valid-subscribe-answered"
-    );
-    let read = answer(V311, &packet(0x80, &body));
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-reserved-flags-closed"
+        accepted.is_empty(),
+        "conformance-assert: legacy-reserved-flags-closed (not closed: {accepted:02x?})"
     );
 }
 
@@ -561,81 +606,93 @@ fn a_legacy_publish_with_qos_bits_11_is_closed() {
     );
 }
 
-/// The valid packet `first`/`body` is answered by a packet of type
-/// `answer_type` (guard); the same body under `wrong` is refused.
-fn wrong_flags(level: u8, first: u8, wrong: u8, body: &[u8], answer_type: u8) -> Read1 {
+/// Fixed-header flags that are not the required 0010, chosen so that each
+/// partial check lets one of them through: 0000 passes a check that ignores
+/// bit 1, 0011, 0110, 1010 and 1110 pass a check of bit 1 alone.
+const NOT_0010: [u8; 5] = [0x0, 0x3, 0x6, 0xa, 0xe];
+
+/// After the valid packet `first`/`body` is answered by `answer_type`
+/// (guard), the same body under every flag value of `wrong`: the values
+/// whose answer `refusal` does not accept, with what was read.
+fn wrong_flags_table(
+    level: u8,
+    first: u8,
+    wrong: &[u8],
+    body: &[u8],
+    answer_type: u8,
+    refusal: fn(&Read1) -> bool,
+) -> Vec<(u8, Read1)> {
     let valid = answer(level, &packet(first, body));
     assert!(
         matches!(valid, Read1::Packet(kind, _) if kind == answer_type),
         "conformance-guard: valid-packet-answered ({valid:02x?})"
     );
-    answer(level, &packet(wrong, body))
+    wrong
+        .iter()
+        .map(|flags| (*flags, answer(level, &packet((first & 0xf0) | flags, body))))
+        .filter(|(_, read)| !refusal(read))
+        .collect()
+}
+
+fn closed(read: &Read1) -> bool {
+    *read == Read1::Closed
 }
 
 #[test]
 fn a_subscribe_with_flags_0011_is_refused() {
-    let read = wrong_flags(
-        V5,
-        0x82,
-        0x83,
-        &list_body(V5, &[], &[(b"s/t", Some(1))]),
-        0x90,
-    );
+    let body = list_body(V5, &[], &[(b"s/t", Some(1))]);
+    let accepted = wrong_flags_table(V5, 0x82, &NOT_0010, &body, 0x90, refused);
     assert!(
-        refused(&read),
-        "conformance-assert: subscribe-flags-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: subscribe-flags-refused (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_subscribe_with_flags_1010_is_closed() {
-    let read = wrong_flags(
-        V311,
-        0x82,
-        0x8a,
-        &list_body(V311, &[], &[(b"s/t", Some(1))]),
-        0x90,
-    );
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-subscribe-flags-closed"
+    let body = list_body(V311, &[], &[(b"s/t", Some(1))]);
+    let accepted = wrong_flags_table(V311, 0x82, &NOT_0010, &body, 0x90, closed);
+    assert!(
+        accepted.is_empty(),
+        "conformance-assert: legacy-subscribe-flags-closed (not closed: {accepted:02x?})"
     );
 }
 
 #[test]
 fn an_unsubscribe_with_flags_0011_is_refused() {
-    let read = wrong_flags(V5, 0xa2, 0xa3, &list_body(V5, &[], &[(b"s/t", None)]), 0xb0);
+    let body = list_body(V5, &[], &[(b"s/t", None)]);
+    let accepted = wrong_flags_table(V5, 0xa2, &NOT_0010, &body, 0xb0, refused);
     assert!(
-        refused(&read),
-        "conformance-assert: unsubscribe-flags-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: unsubscribe-flags-refused (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_unsubscribe_with_flags_0000_is_closed() {
-    let read = wrong_flags(
-        V311,
-        0xa2,
-        0xa0,
-        &list_body(V311, &[], &[(b"s/t", None)]),
-        0xb0,
-    );
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-unsubscribe-flags-closed"
+    let body = list_body(V311, &[], &[(b"s/t", None)]);
+    let accepted = wrong_flags_table(V311, 0xa2, &NOT_0010, &body, 0xb0, closed);
+    assert!(
+        accepted.is_empty(),
+        "conformance-assert: legacy-unsubscribe-flags-closed (not closed: {accepted:02x?})"
     );
 }
 
 #[test]
 fn an_auth_with_flags_0001_is_refused_as_malformed() {
-    // Reason 0x18 (Continue authentication), no property.
-    let read = answer(V5, &[0xf1, 2, 0x18, 0]);
+    // Reason 0x18 (Continue authentication), no property; every flag value
+    // but 0000, each bit alone and all four.
+    let accepted: Vec<_> = [0x1u8, 0x2, 0x4, 0x8, 0xf]
+        .iter()
+        .map(|flags| (*flags, answer(V5, &[0xf0 | flags, 2, 0x18, 0])))
+        .filter(|(_, read)| {
+            !(matches!(read, Read1::Closed)
+                || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)))
+        })
+        .collect();
     assert!(
-        matches!(&read, Read1::Closed)
-            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
-        "conformance-assert: auth-flags-malformed ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: auth-flags-malformed (not malformed: {accepted:02x?})"
     );
 }
 

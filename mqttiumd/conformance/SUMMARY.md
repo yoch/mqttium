@@ -10,19 +10,24 @@ its own precondition, `partial` when they assert part of it or something it
 is inferred from. The others are not reviewed, which is not a third kind.
 A `direct` row is certified only when each of its citations is a claim of
 `claims.json` whose witness passes and whose own mutant fails at its
-assertion (`conformance/run.py --verify-mutants`); the others are pending
-certification.
+assertion (`conformance/run.py --verify-mutants`), and an independent
+reader compared each claim with the statement's text, found it sound and
+recorded it in the claim (`excludes`: the violating behaviour its witness
+rules out; `reviewed`: by whom and at which commit). A row whose mutants
+are killed but one of whose claims lacks such a review is
+`killed-unreviewed`; the others are pending certification.
 
 ## Counts
 
 | Status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
 | `covered` | 190 | 113 |
-| of which `direct` | 169 | 98 |
-| `direct`, certified (witness and killed mutant) | 169 | 98 |
+| of which `direct` | 178 | 101 |
+| `direct`, certified (killed mutant, claims reviewed against the clause) | 46 | 30 |
+| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 132 | 71 |
 | `direct`, pending certification | 0 | 0 |
-| of which `partial` | 14 | 14 |
-| not reviewed | 7 | 1 |
+| of which `partial` | 10 | 11 |
+| not reviewed | 2 | 1 |
 | `implemented-untested` | 0 | 1 |
 | `profile-refused` | 28 | 8 |
 | `open` | 0 | 0 |

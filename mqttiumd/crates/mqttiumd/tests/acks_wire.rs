@@ -380,13 +380,21 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
         matches!(&pubcomp, Read1::Packet(0x70, body) if body[..2] == [0, 9]),
         "conformance-guard: pubcomp ({pubcomp:02x?})"
     );
+    // A failing PUBCOMP too, where a broker would explain itself: a PUBREL
+    // for an identifier that holds no exchange is answered 0x92.
+    publisher.send(&[0x62, 2, 0, 0x77]);
+    let refused = publisher.read();
     assert!(
-        !beyond_with(&pubcomp, 3, 0x1f),
-        "conformance-assert: pubcomp-reason-string-within-limit ({pubcomp:02x?})"
+        matches!(&refused, Read1::Packet(0x70, body) if body[..2] == [0, 0x77] && body.get(2) == Some(&0x92)),
+        "conformance-guard: pubcomp-0x92 ({refused:02x?})"
     );
     assert!(
-        !beyond_with(&pubcomp, 3, 0x26),
-        "conformance-assert: pubcomp-user-property-within-limit ({pubcomp:02x?})"
+        !beyond_with(&pubcomp, 3, 0x1f) && !beyond_with(&refused, 3, 0x1f),
+        "conformance-assert: pubcomp-reason-string-within-limit ({pubcomp:02x?}, {refused:02x?})"
+    );
+    assert!(
+        !beyond_with(&pubcomp, 3, 0x26) && !beyond_with(&refused, 3, 0x26),
+        "conformance-assert: pubcomp-user-property-within-limit ({pubcomp:02x?}, {refused:02x?})"
     );
     // The subscriber's QoS 2 exchange: PUBLISH, PUBREC, PUBREL, PUBCOMP.
     let delivery = subscriber.read();
@@ -426,13 +434,22 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
         matches!(&unsuback, Read1::Packet(0xb0, body) if body[..2] == [0, 2]),
         "conformance-guard: unsuback ({unsuback:02x?})"
     );
+    // An UNSUBACK that is not a plain success, where a broker would explain
+    // itself: no subscription existed (0x11). This broker writes no UNSUBACK
+    // failure code (0x80 or more) that a client can provoke.
+    subscriber.send(&packet(0xa2, &list_body(V5, 3, &[(b"none/x", None)])));
+    let none = subscriber.read();
     assert!(
-        !beyond_with(&unsuback, 2, 0x1f),
-        "conformance-assert: unsuback-reason-string-within-limit ({unsuback:02x?})"
+        matches!(&none, Read1::Packet(0xb0, body) if body[..2] == [0, 3] && body.last() == Some(&0x11)),
+        "conformance-guard: unsuback-0x11 ({none:02x?})"
     );
     assert!(
-        !beyond_with(&unsuback, 2, 0x26),
-        "conformance-assert: unsuback-user-property-within-limit ({unsuback:02x?})"
+        !beyond_with(&unsuback, 2, 0x1f) && !beyond_with(&none, 2, 0x1f),
+        "conformance-assert: unsuback-reason-string-within-limit ({unsuback:02x?}, {none:02x?})"
+    );
+    assert!(
+        !beyond_with(&unsuback, 2, 0x26) && !beyond_with(&none, 2, 0x26),
+        "conformance-assert: unsuback-user-property-within-limit ({unsuback:02x?}, {none:02x?})"
     );
 }
 

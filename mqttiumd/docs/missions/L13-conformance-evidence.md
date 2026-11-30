@@ -4,7 +4,10 @@ Sequencing revised on 29 November 2026: see
 [the missions index](README.md#sequencing-revised-on-29-november-2026).
 
 Status: design, challenged by an independent reviewer on 29 November 2026;
-not started.
+run in slices 1 to 5, a closing wave and two remainder waves (branch
+`lot13/remainder`), reported in
+[0052](../reports/0052-lot13-conformance-evidence.md); not done: what is
+owed is in that report, section 8.
 
 Mission for the lot that turns the server conformance register from a map
 of citations into evidence that a test would fail without the behaviour

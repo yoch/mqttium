@@ -6,7 +6,7 @@ index 83ffea7b..8e45b4ac 100644
      }
  
      pub(super) fn expiry_allows_send(&self, now: Option<MessageTime>) -> bool {
-+        // MUTANT MQTT-4.3.3-7: a started QoS 1 delivery is subject to Message Expiry.
++        // MUTANT MQTT-4.3.3-7: a started delivery not yet awaiting PUBCOMP is subject to Message Expiry.
          self.claim
 -            .is_some_and(|claim| claim.started || claim.await_pubcomp)
 +            .is_some_and(|claim| claim.await_pubcomp)
