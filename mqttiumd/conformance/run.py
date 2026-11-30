@@ -287,7 +287,7 @@ class Builder:
         if features:
             argv += ["--features", ",".join(features)]
         kept = self.out / "bin" / label / "mqttiumd"
-        fresh = (label, str(tree), tuple(argv)) not in self.done
+        fresh = (f"bin-{label}", str(tree), tuple(argv)) not in self.done
         ok, seconds = self.run(f"bin-{label}", tree, argv)
         info = {"build_ok": ok, "build_seconds": seconds, "build": argv}
         if not ok:
