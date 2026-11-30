@@ -33,6 +33,11 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// A broker with `extra` arguments after the usual ones.
+    fn start_with(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-retained-wire-{}-{}",
             std::process::id(),
@@ -48,6 +53,7 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -511,6 +517,7 @@ fn a_legacy_retained_replay_sets_retain_1() {
 /// replay read), then the same filter again at QoS 0 with Retain Handling
 /// 0 and a live publication sent once its SUBACK is read: the PUBLISHes
 /// read up to the fence on `r/f9`, as (first byte, payload).
+#[cfg(feature = "test-hooks")]
 fn identical_subscribe_replays(level: u8) -> Vec<(u8, Vec<u8>)> {
     identical_subscribe_replays_with(level, 1, 0)
 }
@@ -581,6 +588,7 @@ fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8,
     publishes
 }
 
+#[cfg(feature = "test-hooks")]
 /// Facility (c), live traffic during a subscription replacement: a
 /// publisher thread sends `STREAM` numbered QoS 1 publications on `r/n`
 /// back to back (each acknowledged) while the subscriber, holding `r/n` at
@@ -589,40 +597,98 @@ fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8,
 /// order, up to the fence, and whether the replacement was answered by its
 /// SUBACK among them.
 fn stream_during_replacement(level: u8) -> (Vec<u16>, bool) {
-    const STREAM: u16 = 200;
-    let broker = Broker::start();
+    replacement_with_publications_held(level)
+}
+
+/// How many store commands of `point` have reached their test barrier.
+#[cfg(feature = "test-hooks")]
+fn barrier_hits(broker: &Broker, point: &str) -> usize {
+    let wanted = format!("\"point\":\"{point}\"");
+    std::fs::read_to_string(broker.dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("barrier_hit") && line.contains(&wanted))
+        .count()
+}
+
+/// Facility (c), with the overlap established by construction: the
+/// broker's test hook holds the replacement's store command at
+/// `subscription.prepared`; numbered QoS 1 publications 1 to `HELD` are
+/// written while it is held (so they enter during the replacement), the
+/// replacement is released, then publications up to `STREAM` follow. The
+/// numbers the subscriber read up to a fence, and whether the replacement
+/// was answered.
+#[cfg(feature = "test-hooks")]
+fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
+    const HELD: u16 = 5;
+    const STREAM: u16 = 40;
+    const POINT: &str = "subscription.prepared";
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-replacement-control-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("control dir");
+    let control = dir.to_str().unwrap().to_owned();
+    let broker = Broker::start_with(&["--test-control", &control, "--test-pause", POINT]);
+    let release = || std::fs::write(dir.join(format!("release-{POINT}")), b"go").expect("release");
     let mut subscriber = connected(&broker, level, b"stream-subscriber");
+    // The first two SUBSCRIBEs pass their barrier at once.
+    release();
     subscribe(&mut subscriber, level, 1, b"r/n", 1, 1);
+    release();
     subscribe(&mut subscriber, level, 2, b"r/f9", 1, 1);
     let mut publisher = connected(&broker, level, b"stream-publisher");
-    let (twentieth, at_twenty) = std::sync::mpsc::channel();
-    let stream = std::thread::spawn(move || {
-        for number in 1..=STREAM {
-            publish(
-                &mut publisher,
-                level,
-                number,
-                b"r/n",
-                1,
-                false,
-                &number.to_be_bytes(),
-            );
-            if number == 20 {
-                twentieth.send(()).unwrap();
-            }
+    let hits = barrier_hits(&broker, POINT);
+    subscriber.send(&subscribe_request(level, 3, b"r/n", 1));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while barrier_hits(&broker, POINT) == hits {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "conformance-guard: replacement-held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Written while the replacement is held: they enter during it.
+    for number in 1..=HELD {
+        let mut body = Vec::new();
+        bytes_field(b"r/n", &mut body);
+        body.extend_from_slice(&number.to_be_bytes());
+        if level == V5 {
+            body.push(0);
         }
+        body.extend_from_slice(&number.to_be_bytes());
+        publisher.send(&packet(0x32, &body));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    release();
+    for number in 1..=HELD {
+        let read = publisher.read();
+        assert!(
+            matches!(&read, Read1::Packet(0x40, ack) if ack[..2] == number.to_be_bytes()),
+            "conformance-guard: held-publication-acknowledged ({number}: {read:02x?})"
+        );
+    }
+    for number in HELD + 1..=STREAM {
         publish(
             &mut publisher,
             level,
-            STREAM + 1,
-            b"r/f9",
+            number,
+            b"r/n",
             1,
             false,
-            b"fence",
+            &number.to_be_bytes(),
         );
-    });
-    at_twenty.recv().unwrap();
-    subscriber.send(&subscribe_request(level, 3, b"r/n", 1));
+    }
+    publish(
+        &mut publisher,
+        level,
+        STREAM + 1,
+        b"r/f9",
+        1,
+        false,
+        b"fence",
+    );
     let (mut numbers, mut answered) = (Vec::new(), false);
     loop {
         match subscriber.read() {
@@ -647,19 +713,22 @@ fn stream_during_replacement(level: u8) -> (Vec<u16>, bool) {
             other => panic!("conformance-guard: stream-packet ({other:02x?})"),
         }
         assert!(
-            numbers.len() <= usize::from(STREAM) * 2,
+            numbers.len() <= 2 * usize::from(STREAM),
             "conformance-guard: bounded"
         );
     }
-    stream.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
     (numbers, answered)
 }
 
+#[cfg(feature = "test-hooks")]
 /// Every number of the stream once, in order.
 fn uninterrupted(numbers: &[u16]) -> bool {
-    numbers.iter().copied().eq(1..=200)
+    numbers.iter().copied().eq(1..=40)
 }
 
+// Holds the replacement at a test barrier: built with `test-hooks`.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_legacy_identical_subscribe_replaces_and_replays() {
     let replays = identical_subscribe_replays(V311);
@@ -672,6 +741,8 @@ fn a_legacy_identical_subscribe_replaces_and_replays() {
     );
 }
 
+// Holds the replacement at a test barrier: built with `test-hooks`.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() {
     let replays = identical_subscribe_replays(V5);

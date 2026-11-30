@@ -648,7 +648,7 @@ fn rounds_with_topics(
 /// MQTT-3.1.2-10, the "once it has been published" half: a Will is
 /// published when its connection is lost, then forty more marker rounds
 /// read no second copy: the Will was removed with its publication.
-fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, usize, Read1) {
+fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, usize, usize, Read1) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"once-subscriber");
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
@@ -718,15 +718,22 @@ fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, usize, Rea
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    (after, kept, resumption)
+    // Every Will publication read, in the first rounds and after: exactly
+    // one is allowed (a second before the deletion is a second publication).
+    let wills = first
+        .iter()
+        .chain(after.iter())
+        .filter(|payload| *payload == b"gone")
+        .count();
+    (after, kept, wills, resumption)
 }
 
 #[test]
 fn a_published_will_is_removed() {
-    let (after, kept, resumption) = will_published_once(V5, b"once-will");
+    let (after, kept, wills, resumption) = will_published_once(V5, b"once-will");
     assert!(
-        kept == 0 && after.iter().all(|p| p == b"marker"),
-        "conformance-assert: will-removed-once-published ({kept} Will stored after the publication; {} read, {} Will)",
+        wills == 1 && kept == 0 && after.iter().all(|p| p == b"marker"),
+        "conformance-assert: will-removed-once-published ({wills} Will publications in all; {kept} Will stored after the publication; {} read, {} Will)",
         after.len(),
         after.iter().filter(|p| *p == b"gone").count()
     );
@@ -738,10 +745,10 @@ fn a_published_will_is_removed() {
 
 #[test]
 fn a_published_legacy_will_is_removed() {
-    let (after, kept, resumption) = will_published_once(V311, b"once-legacy-will");
+    let (after, kept, wills, resumption) = will_published_once(V311, b"once-legacy-will");
     assert!(
-        kept == 0 && after.iter().all(|p| p == b"marker"),
-        "conformance-assert: legacy-will-removed-once-published ({kept} Will stored after the publication; {} read, {} Will)",
+        wills == 1 && kept == 0 && after.iter().all(|p| p == b"marker"),
+        "conformance-assert: legacy-will-removed-once-published ({wills} Will publications in all; {kept} Will stored after the publication; {} read, {} Will)",
         after.len(),
         after.iter().filter(|p| *p == b"gone").count()
     );
@@ -1162,9 +1169,15 @@ fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
     let held = stored_wills(&broker, b"without-will", 0);
     drop(plain);
     let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    // At the loss itself: a Will is published only from a stored intent,
+    // and none appears for the session, whatever its topic.
+    let at_loss = stored_wills(&broker, b"without-will", 0);
     assert!(
-        held == 0 && payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
-        "conformance-assert: no-will-no-publication ({held} Will stored while connected; {payloads:?})"
+        held == 0
+            && at_loss == 0
+            && payloads.len() == 40
+            && payloads.iter().all(|p| p == b"marker"),
+        "conformance-assert: no-will-no-publication ({held} Will stored while connected, {at_loss} after the loss; {payloads:?})"
     );
 }
 

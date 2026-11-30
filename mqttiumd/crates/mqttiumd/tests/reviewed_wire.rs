@@ -912,12 +912,13 @@ fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
 /// of every delivery the subscriber reads up to `c/m`. Each installed
 /// filter delivers at its grant (the publication's QoS 2 at most).
 fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(Vec<u8>, u8)>) {
-    filters_installed(
+    let (suback, after, delivered, _) = filters_installed(
         level,
         client_id,
         three_filters(level),
         &[b"c/0", b"c/1", b"c/2"],
-    )
+    );
+    (suback, after, delivered)
 }
 
 /// The SUBSCRIBE `request` (identifier 9) with the fence behind it, then
@@ -929,7 +930,7 @@ fn filters_installed(
     client_id: &[u8],
     request: Vec<u8>,
     topics: &[&[u8]],
-) -> (Read1, Read1, Vec<(Vec<u8>, u8)>) {
+) -> (Read1, Read1, Vec<(Vec<u8>, u8)>, Vec<Vec<u8>>) {
     let broker = Broker::start();
     let mut client = connected(&broker, level, client_id);
     let mut bytes = request;
@@ -996,7 +997,13 @@ fn filters_installed(
             other => panic!("conformance-guard: three-filters-delivery ({other:02x?})"),
         }
     }
-    (suback, after, delivered)
+    // The filters the store holds a route for, once the fence was read.
+    let routes = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+        .unwrap_or_else(|e| panic!("conformance-guard: store-inspected ({e:?})"))
+        .routes
+        .into_keys()
+        .collect();
+    (suback, after, delivered, routes)
 }
 
 /// Each of the three filters delivered at its grant, then the fence.
@@ -1033,34 +1040,32 @@ fn a_legacy_subscribe_of_several_filters_gets_one_suback() {
 
 #[test]
 fn a_legacy_suback_has_a_return_code_per_filter() {
-    // Four filters, one this profile refuses at level 4 (a shared
-    // subscription, 0x80) between granted ones; each code is compared with
-    // what the filter then shows: a QoS 2 publication on `c/0`, `c/1`,
-    // `c/2` and on `s`, which only the refused filter would match, is
-    // delivered at the grant of its filter, or not at all.
+    // Four filters, one this profile refuses at level 4 between granted
+    // ones: a filter longer than the profile stores (1,100 bytes, 0x80 at
+    // level 4: it holds no subscription and can hold none). Each code is
+    // compared with what the filter then shows: a QoS 2 publication on
+    // `c/0`, `c/1` and `c/2` is delivered at the grant of its filter, and
+    // the store holds no route for the refused one.
+    let long: Vec<u8> = std::iter::repeat_n(b'l', 1_100).collect();
     let mut body = 9u16.to_be_bytes().to_vec();
-    for (filter, qos) in [
-        (&b"c/0"[..], 0u8),
-        (b"$share/g/s", 1),
-        (b"c/1", 1),
-        (b"c/2", 2),
-    ] {
+    for (filter, qos) in [(&b"c/0"[..], 0u8), (&long[..], 1), (b"c/1", 1), (b"c/2", 2)] {
         bytes_field(filter, &mut body);
         body.push(qos);
     }
-    let (suback, _, delivered) = filters_installed(
+    let (suback, _, delivered, routes) = filters_installed(
         V311,
         b"code-per-filter",
         packet(0x82, &body),
-        &[b"c/0", b"s", b"c/1", b"c/2"],
+        &[b"c/0", b"c/1", b"c/2"],
     );
     let codes = match &suback {
         Read1::Packet(0x90, body) if body.len() == 6 && body[..2] == [0, 9] => body[2..].to_vec(),
         _ => Vec::new(),
     };
+    let refused_installed = routes.contains(&long);
     assert!(
-        codes == [0, 0x80, 1, 2] && delivered == installed_at_grants(),
-        "conformance-assert: legacy-code-per-filter ({suback:02x?}; delivered {delivered:02x?})"
+        codes == [0, 0x80, 1, 2] && delivered == installed_at_grants() && !refused_installed,
+        "conformance-assert: legacy-code-per-filter ({suback:02x?}; delivered {delivered:02x?}; refused filter installed {refused_installed})"
     );
 }
 
