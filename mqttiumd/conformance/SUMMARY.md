@@ -21,8 +21,8 @@ certification.
 | of which `direct` | 34 | 10 |
 | `direct`, certified (witness and killed mutant) | 20 | 4 |
 | `direct`, pending certification | 14 | 6 |
-| of which `partial` | 10 | 15 |
-| not reviewed | 105 | 59 |
+| of which `partial` | 12 | 15 |
+| not reviewed | 103 | 59 |
 | `implemented-untested` | 41 | 30 |
 | `profile-refused` | 28 | 8 |
 | `open` | 0 | 0 |
