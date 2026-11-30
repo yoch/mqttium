@@ -318,7 +318,7 @@ def load_claims(root: Path, errors: list[str]) -> list[dict]:
     data = read_json(path, errors, "claims")
     if data is None:
         return []
-    if not isinstance(data, dict) or data.get("schema") != "mqttiumd-conformance-claims/1":
+    if not isinstance(data, dict) or data.get("schema") != "mqttiumd-conformance-claims/2":
         errors.append(f"claims: {CLAIMS} has an unknown schema")
         return []
     return data.get("claims", [])
@@ -373,10 +373,21 @@ def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
                 errors.append(f"{where}: {witness['file']} never names conformance-assert: {assertion}")
         else:
             errors.append(f"{where}: a witness is wire or native")
-        patch = repo_file(root, mutant, errors, where)
+        try:
+            kind = gate_run.mutant_kind(claim)
+        except ValueError as error:
+            errors.append(f"{where}: {error}")
+            continue
+        if kind == "runtime":
+            if mutant["runtime"] not in gate_run.runtime_mutants(root):
+                errors.append(f"{where}: no runtime mutant {mutant['runtime']!r} in {gate_run.MUTANT_SOURCE}")
+            elif sum(1 for other in claims if other.get("mutant") == mutant) > 1:
+                errors.append(f"{where}: runtime mutant {mutant['runtime']!r} serves more than one claim")
+            continue
+        patch = repo_file(root, mutant["diff"], errors, where)
         if patch is not None:
             for problem in gate_run.check_mutant(patch.read_text(encoding="utf-8")):
-                errors.append(f"{where}: mutant {mutant}: {problem}")
+                errors.append(f"{where}: mutant {mutant['diff']}: {problem}")
     return keyed
 
 

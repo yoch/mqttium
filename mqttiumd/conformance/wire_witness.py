@@ -406,3 +406,12 @@ def evaluate(witness: Witness, assertion: Assertion, transcript) -> Verdict:
     if inconsistent:
         return Verdict(True, False, "consistency", observed + " | " + ", ".join(inconsistent))
     return Verdict(True, True, "ok", observed)
+
+
+def reason(assertion: Assertion) -> str:
+    """The reason a failed `assertion` gives: what a kill must show."""
+    if assertion.check == "connack-omits":
+        return "property-present"
+    if assertion.check == "suback-codes":
+        return "codes"
+    return f"rule:{assertion.fields['rule']}"
