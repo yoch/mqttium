@@ -537,6 +537,9 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             (Context::Publish, 0x01, Property::Byte(n)) => {
                 result.payload_format_indicator = Some(n)
             }
+            #[cfg(feature = "mutants")]
+            (Context::Publish, 0x02, Property::Four(_))
+                if crate::mutant::active(crate::mutant::Mutant::MessageExpiryIgnored) => {}
             (Context::Publish, 0x02, Property::Four(n)) => result.message_expiry = Some(n),
             (Context::Publish, 0x03, Property::Text(s)) => result.content_type = Some(s),
             (Context::Publish, 0x08, Property::Text(s)) => result.response_topic = Some(s),
@@ -1174,6 +1177,15 @@ fn connack_flags(session_present: bool) -> u8 {
     u8::from(session_present)
 }
 
+/// The Reason Code of an MQTT 5 success CONNACK (MQTT-3.1.4-5).
+fn connack_success_reason() -> u8 {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(crate::mutant::Mutant::ConnackSuccessReasonNonzero) {
+        return 0x80;
+    }
+    0
+}
+
 fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
     let code = match reason {
         #[cfg(feature = "mutants")]
@@ -1281,6 +1293,15 @@ fn subscribe(
         let mut subscription_options = SubscriptionOptions::DEFAULT;
         if !unsubscribe {
             let options = input.byte()?;
+            #[cfg(feature = "mutants")]
+            let options = if version == Version::V5
+                && options & 0xc0 != 0
+                && crate::mutant::active(crate::mutant::Mutant::SubscribeReservedOptionBitsAccepted)
+            {
+                options & !0xc0
+            } else {
+                options
+            };
             let reserved = if version == Version::V311 {
                 options & !3
             } else {
@@ -1596,6 +1617,38 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
                     }
                 }
             }
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::SubackCodesReversed)
+            {
+                bytes[5..].reverse();
+            }
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.contains(&1)
+                && crate::mutant::active(crate::mutant::Mutant::SubackUnsubackCode)
+            {
+                for code in &mut bytes[5..] {
+                    if *code == 0x01 {
+                        *code = 0x11;
+                    }
+                }
+            }
+            #[cfg(feature = "mutants")]
+            if !sub && crate::mutant::active(crate::mutant::Mutant::UnsubackWrittenAsSuback) {
+                bytes[0] = 0x90;
+            }
+            #[cfg(feature = "mutants")]
+            if codes.len() > 1
+                && crate::mutant::active(if sub {
+                    crate::mutant::Mutant::SubackSplit
+                } else {
+                    crate::mutant::Mutant::UnsubackSplit
+                })
+            {
+                return Ok(crate::mutant::split_filter_ack(&bytes, 5));
+            }
             Ok(bytes)
         }
         OutboundFrame::Puback { packet_id, reason } => {
@@ -1749,7 +1802,7 @@ pub fn encode_frame_bytes(
                 0x20,
                 22,
                 connack_flags(session_present),
-                0,
+                connack_success_reason(),
                 19,
                 0x21,
                 0,
@@ -1857,6 +1910,22 @@ pub fn encode_frame_bytes(
             for &code in codes.iter() {
                 bytes.push(if code <= 2 { code } else { 0x80 });
             }
+            #[cfg(feature = "mutants")]
+            if codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::LegacySubackCodeDropped)
+            {
+                let mut cut = bytes.as_slice().to_vec();
+                cut.pop();
+                cut[1] -= 1;
+                return Ok(FrameBytes::from(cut));
+            }
+            #[cfg(feature = "mutants")]
+            if codes.len() > 1 && crate::mutant::active(crate::mutant::Mutant::LegacySubackSplit) {
+                return Ok(FrameBytes::from(crate::mutant::split_filter_ack(
+                    bytes.as_slice(),
+                    4,
+                )));
+            }
             Ok(bytes)
         }
         OutboundFrame::Unsuback { packet_id, results }
@@ -1869,6 +1938,15 @@ pub fn encode_frame_bytes(
                 crate::mutant::ack_identifier(version, true, packet_id.get()).to_be_bytes();
             #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
+            #[cfg(feature = "mutants")]
+            if results.as_slice().is_some_and(|codes| codes.len() > 1)
+                && crate::mutant::active(crate::mutant::Mutant::LegacyUnsubackSplit)
+            {
+                return Ok(FrameBytes::from(crate::mutant::split_filter_ack(
+                    &[0xb0, 2, high, low],
+                    4,
+                )));
+            }
             Ok(FrameBytes::from_slice(&[0xb0, 2, high, low]))
         }
         _ => Err(unsupported("AckNotEncodableInMqtt311")),

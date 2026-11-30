@@ -5225,9 +5225,17 @@ impl Runtime<'_> {
                                 .flatten()
                         })
                         .unwrap_or_default();
+                    #[cfg(feature = "mutants")]
+                    let before_connack = !p.connected
+                        && !(p.pending
+                            && crate::mutant::any_of(&[
+                                crate::mutant::Mutant::DisconnectBeforeConnack,
+                            ]));
+                    #[cfg(not(feature = "mutants"))]
+                    let before_connack = !p.connected;
                     if let Some(cap) = cap
                         && let Some(bytes) =
-                            codec::refusal_for(response_version, error, !p.connected)
+                            codec::refusal_for(response_version, error, before_connack)
                         && bytes.len() <= cap as usize
                         && p.io
                             .try_send_outgoing(net::Write {
@@ -5956,6 +5964,11 @@ impl Runtime<'_> {
                                     stopped_early = true;
                                     break;
                                 }
+                                #[cfg(feature = "mutants")]
+                                let peer_pending = peer_pending
+                                    && !crate::mutant::active(
+                                        crate::mutant::Mutant::DisconnectBeforeConnack,
+                                    );
                                 total_drained += 1;
                                 match incoming {
                                     net::Incoming::Authenticated { elapsed } => {
@@ -6197,9 +6210,16 @@ impl Runtime<'_> {
                                     body,
                                     observed,
                                 }) => {
-                                    if first >> 4 != 14
+                                    #[cfg(feature = "mutants")]
+                                    let held = first >> 4 != 14
                                         && self.peers.get(&generation).is_some_and(|p| p.pending)
-                                    {
+                                        && !crate::mutant::active(
+                                            crate::mutant::Mutant::DisconnectBeforeConnack,
+                                        );
+                                    #[cfg(not(feature = "mutants"))]
+                                    let held = first >> 4 != 14
+                                        && self.peers.get(&generation).is_some_and(|p| p.pending);
+                                    if held {
                                         self.peers
                                             .get_mut(&generation)
                                             .expect("checked peer")

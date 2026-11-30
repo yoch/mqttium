@@ -374,6 +374,38 @@ mutants! {
         "The ShareName of a $share/ filter may be empty (MQTT-4.8.2-2).";
     UserPropertyUtf8Unchecked => "user-property-utf8-unchecked",
         "Both strings of a received User Property are read without the UTF-8 check (MQTT-1.5.7-1).";
+    SubscribeReservedOptionBitsAccepted => "subscribe-reserved-option-bits-accepted",
+        "The reserved bits 7-6 of an MQTT 5 subscription options byte are cleared instead of making the SUBSCRIBE malformed (MQTT-3.8.3-5).";
+    SubackCodesReversed => "suback-codes-reversed",
+        "An MQTT 5 SUBACK of several filters lists its Reason Codes in reverse order (MQTT-3.9.3-1).";
+    SubackUnsubackCode => "suback-unsuback-code",
+        "An MQTT 5 SUBACK writes the granted QoS 1 as 0x11, an UNSUBACK code (MQTT-3.9.3-2).";
+    UnsubackWrittenAsSuback => "unsuback-written-as-suback",
+        "An MQTT 5 UNSUBSCRIBE is answered with packet type 9 (SUBACK) instead of an UNSUBACK (MQTT-3.10.4-4).";
+    SubackSplit => "suback-split",
+        "An MQTT 5 SUBSCRIBE of several filters is answered with two SUBACKs, the first for its first filter (MQTT-3.8.4-5).";
+    UnsubackSplit => "unsuback-split",
+        "An MQTT 5 UNSUBSCRIBE of several filters is answered with two UNSUBACKs, the first for its first filter (MQTT-3.10.4-6).";
+    LegacySubackSplit => "legacy-suback-split",
+        "An MQTT 3.1.1 SUBSCRIBE of several filters is answered with two SUBACKs, the first for its first filter (MQTT 3.1.1 MQTT-3.8.4-4).";
+    LegacySubackCodeDropped => "legacy-suback-code-dropped",
+        "An MQTT 3.1.1 SUBACK of several filters omits the return code of its last filter (MQTT 3.1.1 MQTT-3.8.4-5).";
+    LegacyUnsubackSplit => "legacy-unsuback-split",
+        "An MQTT 3.1.1 UNSUBSCRIBE of several filters is answered with two UNSUBACKs (MQTT 3.1.1 MQTT-3.10.4-6).";
+    AckIdentifierHighByteCleared => "ack-identifier-high-byte-cleared",
+        "Every MQTT 5 PUBACK, PUBREC, PUBREL and PUBCOMP the broker writes keeps only the low byte of its Packet Identifier (MQTT-2.2.1-5).";
+    ConnackSuccessReasonNonzero => "connack-success-reason-nonzero",
+        "The MQTT 5 CONNACK of an accepted CONNECT carries the Reason Code 0x80 instead of 0x00 (MQTT-3.1.4-5).";
+    CleanStartReadAs0 => "clean-start-read-as-0",
+        "An MQTT 5 CONNECT with Clean Start 1 is read as Clean Start 0 (MQTT-3.1.2-4).";
+    SessionExpiryDropped => "session-expiry-dropped",
+        "The Session Expiry Interval of an MQTT 5 CONNECT is read as 0 (MQTT-3.1.2-23).";
+    MessageExpiryIgnored => "message-expiry-ignored",
+        "The Message Expiry Interval of a received MQTT 5 PUBLISH is not read (MQTT-3.3.2-5).";
+    DisconnectBeforeConnack => "disconnect-before-connack",
+        "A packet pipelined behind an MQTT 5 CONNECT is read before the CONNACK, and its refusal is a DISCONNECT written first (MQTT-3.14.0-1).";
+    LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
+        "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
 
 impl Mutant {
@@ -599,7 +631,16 @@ pub fn legacy_clean_session(
 ) -> (bool, Option<mqttiumd_contract::session::SessionExpiry>) {
     use mqttiumd_contract::session::SessionExpiry;
     if version != Version::V311 {
+        if clean_start && active(Mutant::CleanStartReadAs0) {
+            return (false, expiry);
+        }
+        if expiry != SessionExpiry::from_wire(0) && active(Mutant::SessionExpiryDropped) {
+            return (clean_start, SessionExpiry::from_wire(0));
+        }
         return (clean_start, expiry);
+    }
+    if !clean_start && active(Mutant::LegacyCleanSession0ReadAs1) {
+        return (true, Some(SessionExpiry::OnDisconnect));
     }
     if clean_start {
         if active(Mutant::LegacyCleanSessionResumes) {
@@ -760,6 +801,13 @@ pub fn empty_filter_accepted(version: Version) -> bool {
 /// The identifier an acknowledgement of first byte `first` writes under
 /// the selected mutant.
 pub fn inbound_ack_identifier(version: Version, first: u8, id: u16) -> u16 {
+    if version == Version::V5
+        && matches!(first, 0x40 | 0x50 | 0x62 | 0x70)
+        && id > 0xff
+        && active(Mutant::AckIdentifierHighByteCleared)
+    {
+        return (id & 0xff).max(1);
+    }
     let mutant = match (version, first) {
         (Version::V5, 0x40) => Mutant::PubackIdentifierShifted,
         (Version::V5, 0x50) => Mutant::PubrecIdentifierShifted,
@@ -1143,4 +1191,27 @@ mod tests {
             );
         }
     }
+}
+
+/// A SUBACK or UNSUBACK of several codes, `bytes`, whose codes start at
+/// `codes` (after the identifier and, at level 5, the property length),
+/// written as two packets: one for the first code, one for the others. An
+/// MQTT 3.1.1 UNSUBACK (no codes) is written twice.
+#[must_use]
+pub fn split_filter_ack(bytes: &[u8], codes: usize) -> Vec<u8> {
+    let header = &bytes[2..codes];
+    let list = &bytes[codes..];
+    let mut out = Vec::new();
+    let parts: [&[u8]; 2] = if list.is_empty() {
+        [&[], &[]]
+    } else {
+        [&list[..1], &list[1..]]
+    };
+    for part in parts {
+        out.push(bytes[0]);
+        out.push(u8::try_from(header.len() + part.len()).expect("a short filter ack"));
+        out.extend_from_slice(header);
+        out.extend_from_slice(part);
+    }
+    out
 }

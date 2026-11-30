@@ -656,6 +656,171 @@ fn a_legacy_pubrec_carries_the_identifier_of_its_publish() {
     );
 }
 
+#[test]
+fn every_acknowledgement_keeps_the_identifier_of_its_publish() {
+    let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);
+    assert!(
+        ack_of(&puback, 0x40) == Some([0x0a, 0x0b])
+            && ack_of(&pubrec, 0x50) == Some([0x0c, 0x0d])
+            && ack_of(&pubcomp, 0x70) == Some([0x0c, 0x0d])
+            && ack_of(&pubrel, 0x62) == Some(sent),
+        "conformance-assert: acks-same-identifier ({puback:02x?} {pubrec:02x?} {pubcomp:02x?} {pubrel:02x?} for {sent:02x?})"
+    );
+}
+
+/// The SUBACK of `three_filters` and the packet read after it: the SUBACK
+/// of a SUBSCRIBE of `c/m` (identifier 10) sent with it. (A PINGREQ is no
+/// fence: its PINGRESP may overtake a SUBACK that waits for its commit.)
+fn three_filters_answered(level: u8, client_id: &[u8]) -> (Read1, Read1) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, client_id);
+    let mut bytes = three_filters(level);
+    bytes.extend_from_slice(&subscribe_request(level, 10, b"c/m", 0));
+    client.send(&bytes);
+    (client.read(), client.read())
+}
+
+/// The SUBACK of the SUBSCRIBE of `c/m` sent behind `three_filters`.
+fn fence_suback(level: u8) -> Read1 {
+    Read1::Packet(
+        0x90,
+        if level == V5 {
+            vec![0, 10, 0, 0]
+        } else {
+            vec![0, 10, 0]
+        },
+    )
+}
+
+#[test]
+fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
+    let (suback, _) = three_filters_answered(V5, b"ordered-filters");
+    let Read1::Packet(0x90, body) = &suback else {
+        panic!("conformance-guard: suback ({suback:02x?})");
+    };
+    let codes = &body[3..];
+    assert!(
+        codes.len() == 3
+            && codes.iter().all(|code| matches!(
+                code,
+                0 | 1 | 2 | 0x80 | 0x83 | 0x87 | 0x8f | 0x91 | 0x97 | 0x9e | 0xa1 | 0xa2
+            )),
+        "conformance-assert: suback-reason-in-set ({codes:02x?})"
+    );
+    assert_eq!(
+        codes,
+        [0, 1, 2],
+        "conformance-assert: suback-order ({codes:02x?})"
+    );
+}
+
+#[test]
+fn a_subscribe_of_several_filters_gets_one_suback() {
+    let (suback, after) = three_filters_answered(V5, b"one-suback");
+    assert!(
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2]) && after == fence_suback(V5),
+        "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_of_several_filters_gets_one_suback() {
+    let (suback, after) = three_filters_answered(V311, b"one-suback");
+    assert!(
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 1, 2]) && after == fence_suback(V311),
+        "conformance-assert: legacy-one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_suback_has_a_return_code_per_filter() {
+    let (suback, _) = three_filters_answered(V311, b"code-per-filter");
+    assert!(
+        matches!(&suback, Read1::Packet(0x90, body) if body.len() == 5
+            && body[..2] == [0, 9]
+            && body[2..].iter().all(|code| matches!(code, 0 | 1 | 2 | 0x80))),
+        "conformance-assert: legacy-code-per-filter ({suback:02x?})"
+    );
+}
+
+/// Subscribes `u/1`, `u/2` and `u/keep`, then sends an UNSUBSCRIBE of
+/// `u/1`, `u/2` and the absent `u/none` with an UNSUBSCRIBE of `u/none`
+/// (identifier 0x0A0C) as a fence: the two packets read after them, then
+/// the first delivery after QoS 0 publications on `u/1`, `u/2` and `u/keep`.
+fn three_unsubscribed(level: u8) -> (Read1, Read1, Forwarded) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, b"unsubscriber");
+    for (id, filter) in [(1, &b"u/1"[..]), (2, b"u/2"), (3, b"u/keep")] {
+        subscribe(&mut client, level, id, filter, 0, 0);
+    }
+    let mut body = 0x0a0bu16.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    for filter in [&b"u/1"[..], b"u/2", b"u/none"] {
+        bytes_field(filter, &mut body);
+    }
+    let mut bytes = packet(0xa2, &body);
+    let mut fence = 0x0a0cu16.to_be_bytes().to_vec();
+    if level == V5 {
+        fence.push(0);
+    }
+    bytes_field(b"u/none", &mut fence);
+    bytes.extend_from_slice(&packet(0xa2, &fence));
+    client.send(&bytes);
+    let (unsuback, after) = (client.read(), client.read());
+    let mut publisher = connected(&broker, level, b"unsubscribe-publisher");
+    for topic in [&b"u/1"[..], b"u/2", b"u/keep"] {
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"x");
+        publisher.send(&packet(0x30, &body));
+    }
+    let first = if matches!(&after, Read1::Packet(0xb0, body) if body[..2] == [0x0a, 0x0c]) {
+        forwarded(&mut client, level)
+    } else {
+        Forwarded {
+            first: 0,
+            topic: Vec::new(),
+            packet_id: None,
+            properties: Vec::new(),
+            payload: Vec::new(),
+        }
+    };
+    (unsuback, after, first)
+}
+
+#[test]
+fn an_unsubscribe_of_several_filters_gets_one_unsuback() {
+    let (unsuback, after, first) = three_unsubscribed(V5);
+    assert!(
+        matches!(&unsuback, Read1::Packet(0xb0, body) if body[..2] == [0x0a, 0x0b]),
+        "conformance-assert: unsuback-sent ({unsuback:02x?})"
+    );
+    assert!(
+        unsuback == Read1::Packet(0xb0, vec![0x0a, 0x0b, 0, 0, 0, 0x11])
+            && after == Read1::Packet(0xb0, vec![0x0a, 0x0c, 0, 0x11])
+            && first.topic == b"u/keep",
+        "conformance-assert: one-unsuback-for-all-filters ({unsuback:02x?} then {after:02x?}, first delivery {:?})",
+        String::from_utf8_lossy(&first.topic)
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_of_several_filters_gets_one_unsuback() {
+    let (unsuback, after, first) = three_unsubscribed(V311);
+    assert!(
+        unsuback == Read1::Packet(0xb0, vec![0x0a, 0x0b])
+            && after == Read1::Packet(0xb0, vec![0x0a, 0x0c])
+            && first.topic == b"u/keep",
+        "conformance-assert: legacy-one-unsuback-for-all-filters ({unsuback:02x?} then {after:02x?}, first delivery {:?})",
+        String::from_utf8_lossy(&first.topic)
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
