@@ -162,6 +162,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "outgoing_identifiers_are_non_zero_and_unused",
+            "assertion": "identifiers-non-zero"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -170,7 +175,9 @@
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "Core level: two outgoing deliveries get identifiers 1 and 2, and an identifier stays unavailable until the finish of its exchange is known."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`identifiers-non-zero`). Runtime mutant `outgoing-identifier-zero`. Previous note: Core level: two outgoing deliveries get identifiers 1 and 2, and an identifier stays unavailable until the finish of its exchange is known."
       },
       {
         "id": "MQTT-2.2.1-5",
@@ -2223,6 +2230,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "overlapping_subscriptions_deliver_at_their_maximum_qos",
+            "assertion": "overlap-maximum-qos"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
@@ -2231,7 +2243,9 @@
             "test": "wildcard_contributions_aggregate_before_the_destination_budget"
           }
         ],
-        "note": "Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::overlapping_subscriptions_deliver_at_their_maximum_qos`): with q/+ at QoS 1 and q/t at QoS 0, a QoS 1 publication on q/t is delivered (once) at QoS 1 (`overlap-maximum-qos`). Core diff mutant `MQTT-3.3.4-2.mutant` (shared with 3.1.1 MQTT-3.3.5-1). Previous note: Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
       },
       {
         "id": "MQTT-3.3.4-3",
@@ -2859,6 +2873,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
+            "assertion": "delivered-qos-minimum"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
@@ -2867,7 +2886,9 @@
             "test": "retained_survives_without_targets_and_producer"
           }
         ],
-        "note": "Core and store level: a live or retained delivery has the minimum of the published and granted QoS."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_delivery_has_the_minimum_of_the_publication_and_subscription_qos`): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 3.1.1 MQTT-3.8.4-6). Previous note: Core and store level: a live or retained delivery has the minimum of the published and granted QoS."
       },
       {
         "id": "MQTT-3.9.2-1",
@@ -3002,6 +3023,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "an_unsubscribe_filter_is_compared_character_by_character",
+            "assertion": "unsubscribe-exact-match"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -3010,7 +3036,9 @@
             "test": "a_deferred_subscription_cannot_be_overtaken_by_its_later_unsubscribe"
           }
         ],
-        "note": "Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#` and answers 0x11; the exact filter removes it."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_unsubscribe_filter_is_compared_character_by_character`): with uc/+ subscribed, an UNSUBSCRIBE of uc/t is answered 0x11 and a publication on uc/t is still delivered, before the marker (`unsubscribe-exact-match`). Runtime mutant `unsubscribe-filter-generalized`. Previous note: Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#` and answers 0x11; the exact filter removes it."
       },
       {
         "id": "MQTT-3.10.4-2",
@@ -3369,11 +3397,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "nothing_follows_a_server_disconnect",
+            "assertion": "nothing-after-disconnect"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "closing_transport_reconciles_late_commit_without_acknowledging_after_disconnect"
           }
         ],
-        "note": "After its DISCONNECT the broker writes nothing more, even when a pending commit completes."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::nothing_follows_a_server_disconnect`): after the DISCONNECT 0x81 of a malformed SUBSCRIBE the next read is the end of the stream (`nothing-after-disconnect`). Runtime mutant `disconnect-followed-by-pingresp`. Previous note: After its DISCONNECT the broker writes nothing more, even when a pending commit completes."
       },
       {
         "id": "MQTT-3.14.4-2",
@@ -3572,6 +3607,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "outgoing_identifiers_are_non_zero_and_unused",
+            "assertion": "identifiers-unused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -3580,7 +3620,9 @@
             "test": "an_unknown_claim_keeps_its_packet_identifier_unavailable"
           }
         ],
-        "note": "Core level: each new delivery draws an identifier that no unfinished claim holds."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): the two unacknowledged QoS 1 deliveries carry distinct identifiers. The other duties of the sender are witnessed by MQTT-4.3.2-2 (QoS 1, DUP 0) and MQTT-3.3.1-1 (resent, DUP 1) (`identifiers-unused`). Runtime mutant `outgoing-identifier-constant`. Previous note: Core level: each new delivery draws an identifier that no unfinished claim holds."
       },
       {
         "id": "MQTT-4.3.2-2",
@@ -4130,6 +4172,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_wildcard_filter_does_not_match_a_dollar_topic",
+            "assertion": "dollar-not-matched"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-contract/src/topic.rs",
             "test": "independent_mqtt_table_and_empty_levels"
           },
@@ -4138,7 +4185,9 @@
             "test": "independent_filter_table_reaches_the_shared_routing_selector"
           }
         ],
-        "note": "`#` and `+/x` do not match `$SYS/x`; `$SYS/#` does."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_wildcard_filter_does_not_match_a_dollar_topic`): a subscriber of # and +/t: a publication on $d/t is not delivered, the marker on m/t is the first delivery (`dollar-not-matched`). Core diff mutant `MQTT-4.7.2-1.mutant` (route index and contract matcher; shared by both versions). Previous note: `#` and `+/x` do not match `$SYS/x`; `$SYS/#` does."
       },
       {
         "id": "MQTT-4.7.3-1",
@@ -4521,6 +4570,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_connack_refusal_closes_the_connection",
+            "assertion": "refusal-connack-closes"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_validated_unsupported_connect_flushes_its_bounded_failure_before_close"
           },
@@ -4529,7 +4583,9 @@
             "test": "a_refusal_never_exceeds_a_validated_connects_tiny_packet_limit"
           }
         ],
-        "note": "The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_connack_refusal_closes_the_connection`): a CONNECT with Will QoS 2 gets CONNACK 0x9B, then the close within 1 s (an unconnected connection left open is closed by the 3 s CONNECT deadline). The DISCONNECT half is witnessed by MQTT-3.14.4-2 and MQTT-4.13.1-1 (`refusal-connack-closes`). Runtime mutant `will-qos-refusal-kept-open`. Previous note: The connection is closed after a refusing CONNACK, and also when that CONNACK is too large to be sent."
       },
       {
         "id": "MQTT-6.0.0-1",
@@ -4733,6 +4789,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "legacy_outgoing_identifiers_are_non_zero_and_unused",
+            "assertion": "legacy-identifiers-non-zero"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -4741,7 +4802,9 @@
             "test": "qos2_keeps_window_and_identifier_until_pubcomp_finish_is_known"
           }
         ],
-        "note": "Core level: an identifier is unused when drawn, kept for the replay and free again after the acknowledgement is committed. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_outgoing_identifiers_are_non_zero_and_unused`, level 4): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`legacy-identifiers-non-zero`). Runtime mutant `legacy-outgoing-identifier-zero`. Previous note: Core level: an identifier is unused when drawn, kept for the replay and free again after the acknowledgement is committed. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-2.3.1-5",
@@ -5985,11 +6048,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "legacy_overlapping_subscriptions_deliver_at_their_maximum_qos",
+            "assertion": "legacy-overlap-maximum-qos"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           }
         ],
-        "note": "Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_overlapping_subscriptions_deliver_at_their_maximum_qos`, level 4): with q/+ at QoS 1 and q/t at QoS 0, a QoS 1 publication on q/t is delivered at QoS 1 (`legacy-overlap-maximum-qos`). Core diff mutant `MQTT-3.3.4-2.mutant` (shared with 5.0 MQTT-3.3.4-2). Previous note: Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
       },
       {
         "id": "MQTT-3.3.5-2",
@@ -6216,6 +6286,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
+            "assertion": "legacy-delivered-qos-minimum"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "eligible_overlap_uses_maximum_qos_before_publish_cap"
           },
@@ -6224,7 +6299,9 @@
             "test": "retained_survives_without_targets_and_producer"
           }
         ],
-        "note": "Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos`, level 4): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`legacy-delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 5.0 MQTT-3.8.4-8). Previous note: Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one."
       },
       {
         "id": "MQTT-3.9.3-1",
@@ -6324,6 +6401,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_unsubscribe_filter_is_compared_character_by_character",
+            "assertion": "legacy-unsubscribe-exact-match"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -6332,7 +6414,9 @@
             "test": "a_deferred_subscription_cannot_be_overtaken_by_its_later_unsubscribe"
           }
         ],
-        "note": "Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#`; the exact filter removes it."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_filter_is_compared_character_by_character`, level 4): with uc/+ subscribed, an UNSUBSCRIBE of uc/t is acknowledged and a publication on uc/t is still delivered, before the marker (`legacy-unsubscribe-exact-match`). Runtime mutant `legacy-unsubscribe-filter-generalized`. Previous note: Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#`; the exact filter removes it."
       },
       {
         "id": "MQTT-3.10.4-2",
@@ -6618,6 +6702,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "legacy_outgoing_identifiers_are_non_zero_and_unused",
+            "assertion": "legacy-identifiers-unused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_reconnect_replays_same_claims_under_smaller_peer_window"
           },
@@ -6626,7 +6715,9 @@
             "test": "twelve_offline_deliveries_drain_without_a_discovery_tick_per_message_or_page"
           }
         ],
-        "note": "Core level: a new delivery draws an unused identifier, is first sent with DUP 0 and stays owed until its PUBACK. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_outgoing_identifiers_are_non_zero_and_unused`, level 4): the two unacknowledged QoS 1 deliveries carry distinct identifiers (`legacy-identifiers-unused`). Runtime mutant `legacy-outgoing-identifier-constant`. Previous note: Core level: a new delivery draws an unused identifier, is first sent with DUP 0 and stays owed until its PUBACK. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
         "id": "MQTT-4.3.2-2",
@@ -6952,6 +7043,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_legacy_wildcard_filter_does_not_match_a_dollar_topic",
+            "assertion": "legacy-dollar-not-matched"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-contract/src/topic.rs",
             "test": "independent_mqtt_table_and_empty_levels"
           },
@@ -6960,7 +7056,9 @@
             "test": "independent_filter_table_reaches_the_shared_routing_selector"
           }
         ],
-        "note": "`#` and `+/x` do not match `$SYS/x`; `$SYS/#` does."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_wildcard_filter_does_not_match_a_dollar_topic`, level 4): a subscriber of # and +/t: a publication on $d/t is not delivered, the marker on m/t is the first delivery (`legacy-dollar-not-matched`). Core diff mutant `MQTT-4.7.2-1.mutant` (shared by both versions). Previous note: `#` and `+/x` do not match `$SYS/x`; `$SYS/#` does."
       },
       {
         "id": "MQTT-4.7.3-1",

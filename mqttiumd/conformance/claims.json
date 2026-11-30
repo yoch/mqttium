@@ -4285,6 +4285,244 @@
         "runtime": "redelivery-dup-cleared"
       },
       "mutant_does": "A QoS 1 PUBLISH sent again on a resumed session has DUP 0"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.13.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_connack_refusal_closes_the_connection",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_connack_refusal_closes_the_connection"
+      },
+      "assertion": "refusal-connack-closes",
+      "mutant": {
+        "runtime": "will-qos-refusal-kept-open"
+      },
+      "mutant_does": "A CONNACK 0x9B refusal is not followed by the close"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.14.4-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "nothing_follows_a_server_disconnect",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "nothing_follows_a_server_disconnect"
+      },
+      "assertion": "nothing-after-disconnect",
+      "mutant": {
+        "runtime": "disconnect-followed-by-pingresp"
+      },
+      "mutant_does": "A PINGRESP follows the broker's DISCONNECT"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-2.2.1-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "outgoing_identifiers_are_non_zero_and_unused",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "outgoing_identifiers_are_non_zero_and_unused"
+      },
+      "assertion": "identifiers-non-zero",
+      "mutant": {
+        "runtime": "outgoing-identifier-zero"
+      },
+      "mutant_does": "An outgoing QoS 1 PUBLISH carries identifier 0"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "outgoing_identifiers_are_non_zero_and_unused",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "outgoing_identifiers_are_non_zero_and_unused"
+      },
+      "assertion": "identifiers-unused",
+      "mutant": {
+        "runtime": "outgoing-identifier-constant"
+      },
+      "mutant_does": "Every outgoing QoS 1 PUBLISH carries identifier 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "legacy_outgoing_identifiers_are_non_zero_and_unused",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "legacy_outgoing_identifiers_are_non_zero_and_unused"
+      },
+      "assertion": "legacy-identifiers-non-zero",
+      "mutant": {
+        "runtime": "legacy-outgoing-identifier-zero"
+      },
+      "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.3.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "legacy_outgoing_identifiers_are_non_zero_and_unused",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "legacy_outgoing_identifiers_are_non_zero_and_unused"
+      },
+      "assertion": "legacy-identifiers-unused",
+      "mutant": {
+        "runtime": "legacy-outgoing-identifier-constant"
+      },
+      "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH carries identifier 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.10.4-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "an_unsubscribe_filter_is_compared_character_by_character",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "an_unsubscribe_filter_is_compared_character_by_character"
+      },
+      "assertion": "unsubscribe-exact-match",
+      "mutant": {
+        "runtime": "unsubscribe-filter-generalized"
+      },
+      "mutant_does": "The last level of an UNSUBSCRIBE filter is read as +"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.10.4-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_unsubscribe_filter_is_compared_character_by_character",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_unsubscribe_filter_is_compared_character_by_character"
+      },
+      "assertion": "legacy-unsubscribe-exact-match",
+      "mutant": {
+        "runtime": "legacy-unsubscribe-filter-generalized"
+      },
+      "mutant_does": "The last level of a 3.1.1 UNSUBSCRIBE filter is read as +"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_wildcard_filter_does_not_match_a_dollar_topic",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_wildcard_filter_does_not_match_a_dollar_topic"
+      },
+      "assertion": "dollar-not-matched",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.7.2-1.mutant"
+      },
+      "mutant_does": "A wildcard filter matches a $ topic, in the route index and in the contract"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_wildcard_filter_does_not_match_a_dollar_topic",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_wildcard_filter_does_not_match_a_dollar_topic"
+      },
+      "assertion": "legacy-dollar-not-matched",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.7.2-1.mutant"
+      },
+      "mutant_does": "A wildcard filter matches a $ topic"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.4-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_delivery_has_the_minimum_of_the_publication_and_subscription_qos"
+      },
+      "assertion": "delivered-qos-minimum",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-8.mutant"
+      },
+      "mutant_does": "The subscription maximum QoS is ignored"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.4-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos"
+      },
+      "assertion": "legacy-delivered-qos-minimum",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-8.mutant"
+      },
+      "mutant_does": "The subscription maximum QoS is ignored"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "overlapping_subscriptions_deliver_at_their_maximum_qos",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "overlapping_subscriptions_deliver_at_their_maximum_qos"
+      },
+      "assertion": "overlap-maximum-qos",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
+      },
+      "mutant_does": "Overlapping subscriptions give the lowest QoS"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.5-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "legacy_overlapping_subscriptions_deliver_at_their_maximum_qos",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "legacy_overlapping_subscriptions_deliver_at_their_maximum_qos"
+      },
+      "assertion": "legacy-overlap-maximum-qos",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
+      },
+      "mutant_does": "Overlapping subscriptions give the lowest QoS"
     }
   ]
 }
