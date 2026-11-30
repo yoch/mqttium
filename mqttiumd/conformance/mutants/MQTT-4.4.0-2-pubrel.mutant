@@ -1,0 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..b7a7fa19 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2044,8 +2044,9 @@ impl Owner {
+     ) -> Result<Change, Stop> {
+         let operation = self.operation(draft)?;
+         let guarded = self.finish_recipe(delivery, operation)?;
+-        // A negative PUBREC terminates the exchange without sending PUBREL.
+-        if reason >= 0x80 {
++        // MUTANT MQTT-4.4.0-2: a negative PUBREC is taken for a positive
++        // one, and PUBREL is prepared.
++        if reason >= 0x80 && reason == 0 {
+             let in_flight =
+                 self.plan_submission(operation, Recipe::FinishDelivery(guarded), None, draft)?;
+             return Ok(Change::Finish { slot, in_flight });

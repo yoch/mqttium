@@ -443,6 +443,57 @@
         "runtime": "unsuback-subscribe-code"
       },
       "mutant_does": "The MQTT 5 UNSUBACK writes 0x01, a SUBACK code, where the core answered 0x11"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.4.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/negative_ack_wire.rs",
+        "test": "a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again",
+        "package": "mqttiumd",
+        "target": "negative_ack_wire",
+        "path": "a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again"
+      },
+      "assertion": "negative-puback-retires",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-puback.mutant"
+      },
+      "mutant_does": "A PUBACK with a Reason Code of 0x80 or more is ignored, so the delivery stays and is retransmitted on resume"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.4.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/negative_ack_wire.rs",
+        "test": "a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again",
+        "package": "mqttiumd",
+        "target": "negative_ack_wire",
+        "path": "a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again"
+      },
+      "assertion": "negative-pubrec-retires",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-pubrec.mutant"
+      },
+      "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is ignored, so the delivery stays and is retransmitted on resume"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.4.0-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/negative_ack_wire.rs",
+        "test": "a_negative_pubrec_is_answered_by_no_pubrel",
+        "package": "mqttiumd",
+        "target": "negative_ack_wire",
+        "path": "a_negative_pubrec_is_answered_by_no_pubrel"
+      },
+      "assertion": "negative-pubrec-no-pubrel",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-pubrel.mutant"
+      },
+      "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is taken for a positive one: PUBREL is prepared and sent"
     }
   ]
 }
