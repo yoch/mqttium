@@ -213,6 +213,17 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(v("running 0 tests\n", 0, "a_test", "x")["result"], "not-exactly-one-test")
         self.assertEqual(v(output("ignored"), 0, "a_test", "x")["result"], "skipped")
 
+    def test_witness_features(self):
+        native = {"witness": {"kind": "native"}}
+        self.assertEqual(run.witness_features(native), [])
+        hooks = {"witness": {"kind": "native", "features": ["test-hooks"]}}
+        self.assertEqual(run.witness_features(hooks), ["test-hooks"])
+        for bad in ({"kind": "native", "features": ["mutants"]},
+                    {"kind": "native", "features": ["test-hooks", "test-hooks"]},
+                    {"kind": "wire", "features": ["test-hooks"]}):
+            with self.assertRaises(ValueError):
+                run.witness_features({"witness": bad})
+
     def test_wire(self):
         ok = {"guard": True, "passed": True, "reason": "ok", "observed": ""}
         killed = {"guard": True, "passed": False, "reason": "rule:none", "observed": ""}

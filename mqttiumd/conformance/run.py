@@ -361,6 +361,21 @@ def play_reference(claim, reference: Path, work: Path) -> dict:
             "incidents": running.incidents()}
 
 
+# The product features a native witness may declare (`witness.features`).
+WITNESS_FEATURES = ("test-hooks",)
+
+
+def witness_features(claim: dict) -> list[str]:
+    """The features the claim's witness declares; refused unless native and known."""
+    features = claim["witness"].get("features", [])
+    if features and claim["witness"].get("kind") != "native":
+        raise ValueError("only a native witness declares features")
+    unknown = [feature for feature in features if feature not in WITNESS_FEATURES]
+    if unknown or len(set(features)) != len(features):
+        raise ValueError(f"a witness declares features among {list(WITNESS_FEATURES)}, once each: {features}")
+    return list(features)
+
+
 def native_argv(witness: dict, features: list[str]) -> list[str]:
     argv = ["cargo", "test", "-p", witness["package"], "--locked"]
     target = witness.get("target", "lib")
@@ -409,6 +424,9 @@ class Gate:
 
     def play(self, claim, tree: Path, build: str, label: str, work: Path, features: list[str],
              mutant: str | None):
+        # A native witness may need a test facility of the product (the
+        # broker's `test-hooks`): every build of its claim then carries it.
+        features = [*features, *witness_features(claim)]
         if claim["witness"]["kind"] == "wire":
             binary, info = self.builder.binary(build, tree, features)
             return play_wire(claim, binary, info, label, work, mutant)

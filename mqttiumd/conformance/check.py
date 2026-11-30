@@ -394,6 +394,10 @@ def check_claims(root: Path, claims: list[dict], errors: list[str]) -> dict:
         path = repo_file(root, witness.get("file"), errors, where)
         if path is None:
             continue
+        try:
+            gate_run.witness_features(claim)
+        except ValueError as error:
+            errors.append(f"{where}: {error}")
         if witness.get("kind") == "wire":
             try:
                 loaded = wire_witness.load(path)
