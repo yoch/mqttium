@@ -158,6 +158,16 @@ mutants! {
         "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010 (MQTT-2.1.3-1).";
     LegacyPubrelHeader60 => "legacy-pubrel-header-0x60",
         "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010 (MQTT 3.1.1 MQTT-2.2.2-1).";
+    PublishTopicAltered => "publish-topic-altered",
+        "An outgoing MQTT 5 PUBLISH writes its Topic Name with the last byte replaced by '_' (MQTT-3.3.2-3).";
+    LegacyPublishTopicAltered => "legacy-publish-topic-altered",
+        "An outgoing MQTT 3.1.1 PUBLISH writes its Topic Name with the last byte replaced by '_' (MQTT 3.1.1 MQTT-3.3.2-3).";
+    PfiZeroWrittenOne => "pfi-zero-written-one",
+        "An outgoing PUBLISH carrying Payload Format Indicator 0 writes it as 1 (MQTT-3.3.2-4).";
+    ContentTypeAltered => "content-type-altered",
+        "An outgoing PUBLISH writes its Content Type with the last byte replaced by '_' (MQTT-3.3.2-20).";
+    LegacyPubrecAsPuback => "legacy-pubrec-as-puback",
+        "The MQTT 3.1.1 PUBREC is written as a PUBACK (MQTT 3.1.1 MQTT-3.3.4-1).";
 }
 
 impl Mutant {
@@ -509,6 +519,26 @@ pub fn reserved_flags_accepted(first: u8) -> bool {
         0x6a => active(Mutant::PubrelFlags1010Accepted),
         0x80 => active(Mutant::SubscribeFlags0000Accepted),
         _ => false,
+    }
+}
+
+/// The last byte of an outgoing Topic Name (`topic`) or Content Type
+/// (`!topic`) under the selected mutant.
+pub fn outgoing_last_byte(version: Version, topic: bool, byte: u8) -> u8 {
+    let mutant = match (topic, version) {
+        (true, Version::V5) => Mutant::PublishTopicAltered,
+        (true, Version::V311) => Mutant::LegacyPublishTopicAltered,
+        (false, _) => Mutant::ContentTypeAltered,
+    };
+    if active(mutant) { b'_' } else { byte }
+}
+
+/// The Payload Format Indicator an outgoing PUBLISH writes.
+pub fn outgoing_pfi(pfi: u8) -> u8 {
+    if pfi == 0 && active(Mutant::PfiZeroWrittenOne) {
+        1
+    } else {
+        pfi
     }
 }
 

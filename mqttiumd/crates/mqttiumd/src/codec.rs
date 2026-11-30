@@ -1587,7 +1587,13 @@ pub fn encode_frame_bytes(
         OutboundFrame::Pubrec {
             packet_id,
             reason: AckReason::Success,
-        } => ack(0x50, packet_id, AckReason::Success),
+        } => {
+            #[cfg(feature = "mutants")]
+            if crate::mutant::active(crate::mutant::Mutant::LegacyPubrecAsPuback) {
+                return ack(0x40, packet_id, AckReason::Success);
+            }
+            ack(0x50, packet_id, AckReason::Success)
+        }
         OutboundFrame::Pubcomp {
             packet_id,
             reason: AckReason::Success | AckReason::PacketIdentifierNotFound,
@@ -1990,6 +1996,11 @@ fn encode_publication_segments(
     push_varint_frame(&mut header, body);
     header.extend_from_slice(&(topic_name.len() as u16).to_be_bytes());
     header.extend_from_slice(topic_name.as_slice());
+    #[cfg(feature = "mutants")]
+    if let Some(last) = topic_name.as_slice().last() {
+        let at = header.len() - 1;
+        header[at] = crate::mutant::outgoing_last_byte(version, true, *last);
+    }
     if let Some((packet_id, _)) = packet {
         header.extend_from_slice(&packet_id.get().to_be_bytes());
     }
@@ -2006,12 +2017,19 @@ fn encode_publication_segments(
         if let Some(p) = props {
             if let Some(pfi) = p.payload_format_indicator {
                 header.push(0x01);
+                #[cfg(feature = "mutants")]
+                let pfi = crate::mutant::outgoing_pfi(pfi);
                 header.push(pfi);
             }
             if let Some(ct) = &p.content_type {
                 header.push(0x03);
                 header.extend_from_slice(&(ct.len() as u16).to_be_bytes());
                 header.extend_from_slice(ct.as_slice());
+                #[cfg(feature = "mutants")]
+                if let Some(last) = ct.as_slice().last() {
+                    let at = header.len() - 1;
+                    header[at] = crate::mutant::outgoing_last_byte(version, false, *last);
+                }
             }
             if let Some(rt) = &p.response_topic {
                 header.push(0x08);
