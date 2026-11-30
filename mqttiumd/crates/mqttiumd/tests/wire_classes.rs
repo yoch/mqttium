@@ -465,7 +465,8 @@ fn no_property_is_sent_to_a_client_that_refused_problem_information() {
         client.write_all(&packet(first, &body)).unwrap();
         assert_eq!(until_close(&mut client), [0xe0, 2, reason, 0], "{name}");
     }
-    // CONNACK of a refused CONNECT (a Will QoS the profile does not store).
+    // CONNACK of a refused CONNECT (a Will QoS the profile does not store:
+    // 0x9B, QoS not supported, since 212e3f75).
     let mut stream = socket(broker.address);
     let mut body = Vec::new();
     text("MQTT", &mut body);
@@ -476,7 +477,7 @@ fn no_property_is_sent_to_a_client_that_refused_problem_information() {
     text("classes/will", &mut body);
     text("gone", &mut body);
     stream.write_all(&packet(0x10, &body)).unwrap();
-    assert_eq!(until_close(&mut stream), [0x20, 3, 0, 0x83, 0]);
+    assert_eq!(until_close(&mut stream), [0x20, 3, 0, 0x9b, 0]);
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
