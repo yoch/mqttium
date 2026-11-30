@@ -474,6 +474,16 @@ mutants! {
         "The last level of an MQTT 5 UNSUBSCRIBE filter is read as + (MQTT-3.10.4-1).";
     LegacyUnsubscribeFilterGeneralized => "legacy-unsubscribe-filter-generalized",
         "The last level of an MQTT 3.1.1 UNSUBSCRIBE filter is read as + (MQTT 3.1.1 MQTT-3.10.4-1).";
+    SubackGrantedUnderstated => "suback-granted-understated",
+        "An MQTT 5 SUBACK writes a granted QoS 1 or 2 one lower than the QoS granted (MQTT-3.8.4-7).";
+    CleanStartInverted => "clean-start-inverted",
+        "The Clean Start of an MQTT 5 CONNECT is read inverted (MQTT-3.1.4-4).";
+    ReusedQos1IdentifierDropped => "reused-qos1-identifier-dropped",
+        "An MQTT 5 QoS 1 PUBLISH that reuses the identifier of the previous one is taken for a duplicate and dropped (MQTT-4.3.2-5).";
+    ReusedQos2IdentifierDropped => "reused-qos2-identifier-dropped",
+        "An MQTT 5 QoS 2 PUBLISH that reuses the identifier of the previous, completed one is taken for a duplicate and dropped (MQTT-4.3.3-12).";
+    DuplicateQos2Renumbered => "duplicate-qos2-renumbered",
+        "An MQTT 5 QoS 2 PUBLISH with DUP 1 is read with its identifier plus 1000, a new exchange (MQTT-4.3.3-10).";
     LegacyCleanSession0ReadAs1 => "legacy-clean-session-0-read-as-1",
         "An MQTT 3.1.1 CONNECT with CleanSession 0 is read as CleanSession 1 (MQTT 3.1.1 MQTT-3.1.2-4).";
 }
@@ -711,6 +721,9 @@ pub fn legacy_clean_session(
         }
         if !clean_start && active(Mutant::CleanStart0ReadAs1) {
             return (true, expiry);
+        }
+        if active(Mutant::CleanStartInverted) {
+            return (!clean_start, expiry);
         }
         if matches!(expiry, Some(SessionExpiry::After(_)))
             && active(Mutant::SessionExpiryReadAsNever)
@@ -1393,4 +1406,22 @@ pub fn unsubscribe_filter(version: Version, filter: &[u8]) -> Option<Vec<u8>> {
     let mut out = filter[..=cut].to_vec();
     out.push(b'+');
     Some(out)
+}
+
+/// Whether the selected mutant drops this received MQTT 5 PUBLISH as a
+/// duplicate because it reuses the identifier of the previous one at its
+/// QoS (1 or 2).
+pub fn reused_identifier_dropped(qos2: bool, id: u16) -> bool {
+    use std::sync::atomic::AtomicU32;
+    static LAST: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let mutant = if qos2 {
+        Mutant::ReusedQos2IdentifierDropped
+    } else {
+        Mutant::ReusedQos1IdentifierDropped
+    };
+    if selected() != Some(mutant) {
+        return false;
+    }
+    let previous = LAST[usize::from(qos2)].swap(u32::from(id), Ordering::Relaxed);
+    previous == u32::from(id) && active(mutant)
 }

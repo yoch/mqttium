@@ -750,10 +750,11 @@ fn a_session_whose_expiry_passed_is_discarded() {
 }
 
 /// A subscriber of Receive Maximum `maximum` subscribed to `rm/t` at QoS 1
-/// and `rm/marker` at QoS 0; `maximum + 1` QoS 1 publications, then a QoS 0
-/// marker. Returns the topics it reads, acknowledging nothing, up to the
-/// marker.
-fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> Vec<Vec<u8>> {
+/// and `rm/marker` at QoS 0; `maximum + 1` QoS 1 publications, then ten
+/// rounds of a QoS 0 marker 50 ms apart (a QoS 1 delivery may follow a
+/// marker sent after it). Returns how many `rm/t` deliveries it read,
+/// acknowledging none.
+fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> usize {
     let broker = Broker::start();
     let mut subscriber = Client::open(&broker);
     let mut properties = vec![0x21];
@@ -769,38 +770,40 @@ fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> Vec<Vec<u8>> {
     for id in 1..=maximum + 1 {
         publish_acknowledged(&mut publisher, V5, id, b"rm/t", &[], b"q");
     }
-    marker(&mut publisher, V5, b"rm/marker");
-    let mut topics = Vec::new();
-    loop {
-        let Read1::Packet(first, body) = subscriber.read() else {
-            panic!("conformance-guard: delivery");
-        };
-        assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
-        let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
-        let topic = body[2..2 + length].to_vec();
-        let done = topic == b"rm/marker";
-        topics.push(topic);
-        if done || topics.len() > usize::from(maximum) + 2 {
-            return topics;
+    let mut count = 0;
+    for _ in 0..10 {
+        marker(&mut publisher, V5, b"rm/marker");
+        loop {
+            let Read1::Packet(first, body) = subscriber.read() else {
+                panic!("conformance-guard: delivery");
+            };
+            assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
+            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+            if body[2..2 + length] == *b"rm/marker" {
+                break;
+            }
+            count += 1;
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
+    count
 }
 
 #[test]
 fn unacknowledged_publishes_stay_within_the_receive_maximum() {
-    let topics = within_receive_maximum(1, b"rm-one");
+    let count = within_receive_maximum(1, b"rm-one");
     assert!(
-        topics == [b"rm/t".to_vec(), b"rm/marker".to_vec()],
-        "conformance-assert: within-receive-maximum ({topics:?})"
+        count == 1,
+        "conformance-assert: within-receive-maximum ({count} of 2 sent unacknowledged, maximum 1)"
     );
 }
 
 #[test]
 fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
-    let topics = within_receive_maximum(2, b"rm-two");
+    let count = within_receive_maximum(2, b"rm-two");
     assert!(
-        topics == [b"rm/t".to_vec(), b"rm/t".to_vec(), b"rm/marker".to_vec()],
-        "conformance-assert: initial-quota-within-receive-maximum ({topics:?})"
+        count == 2,
+        "conformance-assert: initial-quota-within-receive-maximum ({count} of 3 sent unacknowledged, maximum 2)"
     );
 }
 
@@ -1049,6 +1052,189 @@ fn legacy_overlapping_subscriptions_deliver_at_their_maximum_qos() {
     assert!(
         first & 6 == 2,
         "conformance-assert: legacy-overlap-maximum-qos ({first:02x})"
+    );
+}
+
+/// Payloads `subscriber` reads on topics other than `markers` while
+/// `publisher` sends up to 40 QoS 0 markers 50 ms apart, stopping
+/// `extra` rounds after every payload of `wanted` was seen. A QoS 1 or 2
+/// publication waits for its commit and may follow a QoS 0 marker sent
+/// after it on another topic: one marker is no fence.
+fn payloads_within_markers(
+    subscriber: &mut Client,
+    publisher: &mut Client,
+    markers: &[u8],
+    wanted: &[&[u8]],
+    extra: usize,
+) -> Vec<Vec<u8>> {
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    let mut after = None;
+    for _ in 0..40 {
+        marker(publisher, V5, markers);
+        loop {
+            let read = forwarded(subscriber, V5);
+            if read.topic == markers {
+                break;
+            }
+            payloads.push(read.payload);
+        }
+        if after.is_none() && wanted.iter().all(|w| payloads.iter().any(|p| p == w)) {
+            after = Some(0);
+        }
+        if let Some(n) = after.as_mut() {
+            if *n == extra {
+                break;
+            }
+            *n += 1;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    payloads
+}
+
+#[test]
+fn a_suback_code_is_the_qos_granted() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"granted");
+    subscriber.send(&subscribe_request(V5, 1, b"gq/t", 1));
+    let suback = subscriber.read();
+    let Read1::Packet(0x90, body) = &suback else {
+        panic!("conformance-guard: suback ({suback:02x?})");
+    };
+    let code = body[3];
+    let mut publisher = connected(&broker, V5, b"granted-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"gq/t", &[], b"q");
+    let delivered = (forwarded(&mut subscriber, V5).first >> 1) & 3;
+    assert!(
+        code == delivered,
+        "conformance-assert: suback-code-is-granted-qos (code {code:#04x}, a QoS 1 publication delivered at QoS {delivered})"
+    );
+}
+
+#[test]
+fn clean_start_is_processed_both_ways() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"processed");
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let (mut second, resumed) = session(&broker, 0x00, b"processed");
+    second.send(&[0xe0, 0]);
+    assert_eq!(
+        second.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let (_third, replaced) = session(&broker, 0x02, b"processed");
+    assert!(
+        resumed && !replaced,
+        "conformance-assert: clean-start-processed (Clean Start 0: Session Present {resumed}; Clean Start 1: {replaced})"
+    );
+}
+
+/// A publisher at QoS `qos` sends two PUBLISHes of identifier 5 on `ri/t`,
+/// the second after the first exchange completed: the answer to the second,
+/// and the payloads the subscriber reads up to the marker.
+fn identifier_reused(qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, client_id);
+    subscribe(&mut subscriber, V5, 1, b"ri/t", 0, 0);
+    subscribe(&mut subscriber, V5, 2, b"ri/marker", 0, 0);
+    let mut publisher = connected(&broker, V5, b"reuse-publisher");
+    publisher.send(&publish(V5, qos, 5, b"ri/t", &[], b"one"));
+    let first = publisher.read();
+    if qos == 2 {
+        assert_eq!(
+            first,
+            Read1::Packet(0x50, vec![0, 5]),
+            "conformance-guard: pubrec"
+        );
+        publisher.send(&[0x62, 2, 0, 5]);
+        assert_eq!(
+            publisher.read(),
+            Read1::Packet(0x70, vec![0, 5]),
+            "conformance-guard: pubcomp"
+        );
+    } else {
+        assert_eq!(
+            first,
+            Read1::Packet(0x40, vec![0, 5]),
+            "conformance-guard: puback"
+        );
+    }
+    publisher.send(&publish(V5, qos, 5, b"ri/t", &[], b"two"));
+    let answer = publisher.read();
+    if qos == 2 && answer == Read1::Packet(0x50, vec![0, 5]) {
+        publisher.send(&[0x62, 2, 0, 5]);
+        assert_eq!(
+            publisher.read(),
+            Read1::Packet(0x70, vec![0, 5]),
+            "conformance-guard: pubcomp"
+        );
+    }
+    let payloads = payloads_within_markers(
+        &mut subscriber,
+        &mut publisher,
+        b"ri/marker",
+        &[b"one", b"two"],
+        0,
+    );
+    (answer, payloads)
+}
+
+#[test]
+fn a_qos1_identifier_reused_after_its_puback_is_a_new_message() {
+    let (answer, payloads) = identifier_reused(1, b"reuse-1");
+    assert!(
+        answer == Read1::Packet(0x40, vec![0, 5]) && payloads == [b"one".to_vec(), b"two".to_vec()],
+        "conformance-assert: qos1-reuse-is-new ({answer:02x?}, {payloads:?})"
+    );
+}
+
+#[test]
+fn a_qos2_identifier_reused_after_its_pubcomp_is_a_new_message() {
+    let (answer, payloads) = identifier_reused(2, b"reuse-2");
+    assert!(
+        answer == Read1::Packet(0x50, vec![0, 5]) && payloads == [b"one".to_vec(), b"two".to_vec()],
+        "conformance-assert: qos2-reuse-is-new ({answer:02x?}, {payloads:?})"
+    );
+}
+
+#[test]
+fn a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"resent-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"rs/t", 0, 0);
+    subscribe(&mut subscriber, V5, 2, b"rs/marker", 0, 0);
+    let mut publisher = connected(&broker, V5, b"resent-publisher");
+    publisher.send(&publish(V5, 2, 7, b"rs/t", &[], b"once"));
+    assert_eq!(
+        publisher.read(),
+        Read1::Packet(0x50, vec![0, 7]),
+        "conformance-guard: pubrec"
+    );
+    let mut again = publish(V5, 2, 7, b"rs/t", &[], b"once");
+    again[0] |= 0x08;
+    publisher.send(&again);
+    let answer = publisher.read();
+    publisher.send(&[0x62, 2, 0, 7]);
+    let complete = publisher.read();
+    // Up to ten rounds after the delivery: a second one would show there.
+    let payloads = payloads_within_markers(
+        &mut subscriber,
+        &mut publisher,
+        b"rs/marker",
+        &[b"once"],
+        10,
+    );
+    assert!(
+        answer == Read1::Packet(0x50, vec![0, 7])
+            && complete == Read1::Packet(0x70, vec![0, 7])
+            && payloads == [b"once".to_vec()],
+        "conformance-assert: resent-qos2-pubrec-only ({answer:02x?}, {complete:02x?}, {payloads:?})"
     );
 }
 

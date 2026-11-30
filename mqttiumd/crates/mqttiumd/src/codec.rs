@@ -977,6 +977,25 @@ fn publish(
     } else {
         Some(identifier(&mut input)?)
     };
+    #[cfg(feature = "mutants")]
+    if version == Version::V5
+        && let Some(id) = packet_id
+        && crate::mutant::reused_identifier_dropped(qos == Qos::ExactlyOnce, id.get())
+    {
+        return Ok(Packet::Core(InboundPacket::Pingreq));
+    }
+    #[cfg(feature = "mutants")]
+    let packet_id = match packet_id {
+        Some(id)
+            if version == Version::V5
+                && qos == Qos::ExactlyOnce
+                && first & 8 != 0
+                && crate::mutant::active(crate::mutant::Mutant::DuplicateQos2Renumbered) =>
+        {
+            InboundPacketId::new(id.get().wrapping_add(1000).max(1))
+        }
+        other => other,
+    };
     // Fast path for the common case: MQTT 3.1.1 (no properties) or MQTT 5 with
     // zero-length property section (`0x00`).
     let no_properties = if version == Version::V311 {
@@ -1689,6 +1708,17 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
             #[cfg(feature = "mutants")]
             if sub && crate::mutant::active(crate::mutant::Mutant::SubackWrittenAsUnsuback) {
                 bytes[0] = 0xb0;
+            }
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.iter().any(|code| matches!(code, 1 | 2))
+                && crate::mutant::active(crate::mutant::Mutant::SubackGrantedUnderstated)
+            {
+                for code in &mut bytes[5..] {
+                    if matches!(*code, 1 | 2) {
+                        *code -= 1;
+                    }
+                }
             }
             #[cfg(feature = "mutants")]
             if codes.len() > 1
