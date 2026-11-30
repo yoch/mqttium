@@ -94,6 +94,16 @@ mutants! {
         "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing the connection (MQTT-3.1.2-24).";
     UnsubackSubscribeCode => "unsuback-subscribe-code",
         "The MQTT 5 UNSUBACK writes 0x01, a SUBACK code, where the core answered 0x11 (MQTT-3.11.3-2).";
+    LegacyCleanSessionResumes => "legacy-clean-session-resumes",
+        "An MQTT 3.1.1 CONNECT with CleanSession 1 resumes the stored session instead of discarding it (MQTT 3.1.1 MQTT-3.1.2-6).";
+    LegacyCleanSessionPersists => "legacy-clean-session-persists",
+        "An MQTT 3.1.1 CleanSession 1 session outlives its connection (MQTT 3.1.1 MQTT-3.1.2-6, state reused later).";
+    LegacyCleanSessionIgnored => "legacy-clean-session-ignored",
+        "The CleanSession flag of an MQTT 3.1.1 CONNECT is ignored: every session is persistent and resumed (MQTT 3.1.1 MQTT-3.1.4-3).";
+    LegacyClientIdPrefix => "legacy-client-id-prefix",
+        "An MQTT 3.1.1 session is identified by the first seven bytes of its ClientId (MQTT 3.1.1 MQTT-3.1.3-2).";
+    LegacySessionNotKept => "legacy-session-not-kept",
+        "An MQTT 3.1.1 CleanSession 0 session ends with its connection (MQTT 3.1.1 MQTT-4.1.0-1).";
 }
 
 impl Mutant {
@@ -284,6 +294,42 @@ pub fn assembled_suback(version: Version, unsubscribe: bool, mut bytes: Vec<u8>)
 #[must_use]
 pub fn refusal_unbounded() -> bool {
     any_of(&DISCONNECT_DIAGNOSTICS)
+}
+
+/// The ClientId of an MQTT 3.1.1 CONNECT under the selected mutant.
+pub fn legacy_client_id(version: Version, client_id: &[u8]) -> &[u8] {
+    if version == Version::V311 && client_id.len() > 7 && active(Mutant::LegacyClientIdPrefix) {
+        &client_id[..7]
+    } else {
+        client_id
+    }
+}
+
+/// The CleanSession processing of an MQTT 3.1.1 CONNECT under the
+/// selected mutant: the decoded Clean Start and Session Expiry.
+pub fn legacy_clean_session(
+    version: Version,
+    clean_start: bool,
+    expiry: Option<mqttiumd_contract::session::SessionExpiry>,
+) -> (bool, Option<mqttiumd_contract::session::SessionExpiry>) {
+    use mqttiumd_contract::session::SessionExpiry;
+    if version != Version::V311 {
+        return (clean_start, expiry);
+    }
+    if clean_start {
+        if active(Mutant::LegacyCleanSessionResumes) {
+            return (false, expiry);
+        }
+        if active(Mutant::LegacyCleanSessionPersists) {
+            return (true, Some(SessionExpiry::Never));
+        }
+        if active(Mutant::LegacyCleanSessionIgnored) {
+            return (false, Some(SessionExpiry::Never));
+        }
+    } else if active(Mutant::LegacySessionNotKept) {
+        return (false, Some(SessionExpiry::OnDisconnect));
+    }
+    (clean_start, expiry)
 }
 
 /// The Topic Alias the selected mutant puts on every outgoing MQTT 5

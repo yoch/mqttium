@@ -626,6 +626,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     } else {
         SessionExpiry::from_wire(props.expiry.unwrap_or(0))
     };
+    #[cfg(feature = "mutants")]
+    let (clean_start, expiry) = crate::mutant::legacy_clean_session(version, clean_start, expiry);
     if version == Version::V311 && flags & 0xc0 != 0 {
         return Err(Error {
             reason: 0x86,
@@ -674,6 +676,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..oversized("WillPayloadTooLarge")
         });
     }
+    #[cfg(feature = "mutants")]
+    let client_id = crate::mutant::legacy_client_id(version, client_id);
     let client_id = SharedBytes::copy_from(client_id, bounds.max_client_id).map_err(|_| Error {
         peer_maximum,
         reason: if version == Version::V311 { 0x85 } else { 0x95 },

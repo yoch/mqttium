@@ -1,0 +1,91 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
+index 4b98f2d5..e84f57bc 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs
+@@ -764,6 +764,7 @@ impl Owner {
+                 if let SessionChange::Opened {
+                     session,
+                     session_present,
++                    retired,
+                     ..
+                 } = change
+                     && !flight.connection_closed
+@@ -774,7 +775,11 @@ impl Owner {
+                             session,
+                             generation: flight.connection,
+                         },
+-                        OutboundFrame::Connack { session_present },
++                        // MUTANT MQTT-3.2.2-3: an open that found no stored session reports
++                        // Session Present 1.
++                        OutboundFrame::Connack {
++                            session_present: session_present || retired.is_none(),
++                        },
+                     )?;
+                 }
+                 Ok(Some(changed(Change::Applied {
+diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+index ca7ebf20..bbb92b6a 100644
+--- a/mqttiumd/crates/mqttiumd/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+@@ -626,6 +626,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
+     } else {
+         SessionExpiry::from_wire(props.expiry.unwrap_or(0))
+     };
++    #[cfg(feature = "mutants")]
++    let (clean_start, expiry) = crate::mutant::legacy_clean_session(version, clean_start, expiry);
+     if version == Version::V311 && flags & 0xc0 != 0 {
+         return Err(Error {
+             reason: 0x86,
+diff --git a/mqttiumd/crates/mqttiumd/src/mutant.rs b/mqttiumd/crates/mqttiumd/src/mutant.rs
+index d1ab60e3..fe925d41 100644
+--- a/mqttiumd/crates/mqttiumd/src/mutant.rs
++++ b/mqttiumd/crates/mqttiumd/src/mutant.rs
+@@ -94,6 +94,14 @@ mutants! {
+         "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing the connection (MQTT-3.1.2-24).";
+     UnsubackSubscribeCode => "unsuback-subscribe-code",
+         "The MQTT 5 UNSUBACK writes 0x01, a SUBACK code, where the core answered 0x11 (MQTT-3.11.3-2).";
++    LegacyCleanSessionResumes => "legacy-clean-session-resumes",
++        "An MQTT 3.1.1 CONNECT with CleanSession 1 resumes the stored session instead of discarding it (MQTT 3.1.1 MQTT-3.1.2-6).";
++    LegacyCleanSessionPersists => "legacy-clean-session-persists",
++        "An MQTT 3.1.1 CleanSession 1 session outlives its connection (MQTT 3.1.1 MQTT-3.1.2-6, state reused later).";
++    LegacyCleanSessionIgnored => "legacy-clean-session-ignored",
++        "The CleanSession flag of an MQTT 3.1.1 CONNECT is ignored: every session is persistent and resumed (MQTT 3.1.1 MQTT-3.1.4-3).";
++    LegacySessionNotKept => "legacy-session-not-kept",
++        "An MQTT 3.1.1 CleanSession 0 session ends with its connection (MQTT 3.1.1 MQTT-4.1.0-1).";
+ }
+ 
+ impl Mutant {
+@@ -286,6 +294,33 @@ pub fn refusal_unbounded() -> bool {
+     any_of(&DISCONNECT_DIAGNOSTICS)
+ }
+ 
++/// The CleanSession processing of an MQTT 3.1.1 CONNECT under the
++/// selected mutant: the decoded Clean Start and Session Expiry.
++pub fn legacy_clean_session(
++    version: Version,
++    clean_start: bool,
++    expiry: Option<mqttiumd_contract::session::SessionExpiry>,
++) -> (bool, Option<mqttiumd_contract::session::SessionExpiry>) {
++    use mqttiumd_contract::session::SessionExpiry;
++    if version != Version::V311 {
++        return (clean_start, expiry);
++    }
++    if clean_start {
++        if active(Mutant::LegacyCleanSessionResumes) {
++            return (false, expiry);
++        }
++        if active(Mutant::LegacyCleanSessionPersists) {
++            return (true, Some(SessionExpiry::Never));
++        }
++        if active(Mutant::LegacyCleanSessionIgnored) {
++            return (false, Some(SessionExpiry::Never));
++        }
++    } else if active(Mutant::LegacySessionNotKept) {
++        return (false, Some(SessionExpiry::OnDisconnect));
++    }
++    (clean_start, expiry)
++}
++
+ /// The Topic Alias the selected mutant puts on every outgoing MQTT 5
+ /// PUBLISH.
+ pub fn publish_alias() -> Option<u16> {

@@ -664,6 +664,142 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-1.mutant"
       },
       "mutant_does": "A PUBLISH sent again takes a new Packet Identifier"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.2.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "unknown-session-present-0",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-3.mutant"
+      },
+      "mutant_does": "An open that found no stored session reports Session Present 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.2.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "stored-session-present-1",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-2.mutant"
+      },
+      "mutant_does": "A resumed stored session reports Session Present 0"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.2.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "clean-session-present-0",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-1.mutant"
+      },
+      "mutant_does": "A clean open that replaced a stored session reports Session Present 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "previous-session-discarded",
+      "mutant": {
+        "runtime": "legacy-clean-session-resumes"
+      },
+      "mutant_does": "A CONNECT with CleanSession 1 resumes the stored session instead of discarding it"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "clean-state-not-reused",
+      "mutant": {
+        "runtime": "legacy-clean-session-persists"
+      },
+      "mutant_does": "A CleanSession 1 session outlives its connection, so a later session reuses its state"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "previous-session-discarded",
+      "mutant": {
+        "runtime": "legacy-clean-session-ignored"
+      },
+      "mutant_does": "The CleanSession flag is ignored: every session is persistent and resumed"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.1.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "session-state-kept",
+      "mutant": {
+        "runtime": "legacy-session-not-kept"
+      },
+      "mutant_does": "A CleanSession 0 session ends with its connection"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/legacy_session_wire.rs",
+        "test": "legacy_clean_session_replaces_only_the_named_durable_session",
+        "package": "mqttiumd",
+        "target": "legacy_session_wire",
+        "path": "legacy_clean_session_replaces_only_the_named_durable_session"
+      },
+      "assertion": "distinct-client-new-session",
+      "mutant": {
+        "runtime": "legacy-client-id-prefix"
+      },
+      "mutant_does": "A session is identified by the first seven bytes of its ClientId"
     }
   ]
 }
