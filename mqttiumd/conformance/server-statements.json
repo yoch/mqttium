@@ -188,13 +188,17 @@
         "id": "MQTT-2.2.1-6",
         "feature": "packet-identifiers",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet",
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "suback_and_unsuback_carry_the_identifier_of_their_request",
+            "assertion": "unsuback-identifier"
+          }
         ],
-        "note": "The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::suback_and_unsuback_carry_the_identifier_of_their_request`): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half of the same witness is the claim of MQTT-3.8.4-2 (`unsuback-identifier`). Runtime mutant `unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd/src/codec.rs:encode) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
       },
       {
         "id": "MQTT-2.2.2-1",
@@ -2211,34 +2215,49 @@
         "id": "MQTT-3.6.2-1",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "pubrel-reason-code"
+          }
         ],
-        "note": "The broker's PUBREL is always the two-byte form, reason 0x00 implied; its bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): the PUBREL answering a subscriber PUBREC has reason 0x00 (short form) or 0x92 (`pubrel-reason-code`). Runtime mutant `pubrel-reason-invalid`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker's PUBREL is always the two-byte form, reason 0x00 implied; its bytes are not asserted."
       },
       {
         "id": "MQTT-3.6.2-2",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "pubrel-reason-string-within-limit"
+          }
         ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a Reason String (`pubrel-reason-string-within-limit`). Runtime mutant `pubrel-reason-string`. The sharded writer path is not exercised. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
         "id": "MQTT-3.6.2-3",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "pubrel-user-property-within-limit"
+          }
         ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a User Property (`pubrel-user-property-within-limit`). Runtime mutant `pubrel-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
         "id": "MQTT-3.7.2-1",
@@ -2268,23 +2287,33 @@
         "id": "MQTT-3.7.2-2",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "pubcomp-reason-string-within-limit"
+          }
         ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a Reason String (`pubcomp-reason-string-within-limit`). Runtime mutant `pubcomp-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
         "id": "MQTT-3.7.2-3",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "pubcomp-user-property-within-limit"
+          }
         ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a User Property (`pubcomp-user-property-within-limit`). Runtime mutant `pubcomp-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
         "id": "MQTT-3.8.1-1",
@@ -2417,12 +2446,17 @@
         "id": "MQTT-3.8.4-2",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "suback_and_unsuback_carry_the_identifier_of_their_request",
+            "assertion": "suback-identifier"
+          }
         ],
-        "note": "The SUBACK is built from the identifier of the SUBSCRIBE; no test compares the two."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::suback_and_unsuback_carry_the_identifier_of_their_request`): a SUBSCRIBE of identifier 0x1234 is answered by a SUBACK of identifier 0x1234 (`suback-identifier`). Runtime mutant `suback-identifier-shifted`. The SUBACK assembled for a request of several parts (`encode_filter_ack`) is not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet) The SUBACK is built from the identifier of the SUBSCRIBE; no test compares the two."
       },
       {
         "id": "MQTT-3.8.4-3",
@@ -2784,34 +2818,49 @@
         "id": "MQTT-3.11.2-1",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "unsuback-reason-string-within-limit"
+          }
         ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a Reason String (`unsuback-reason-string-within-limit`). Runtime mutant `unsuback-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
         "id": "MQTT-3.11.2-2",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+            "assertion": "unsuback-user-property-within-limit"
+          }
         ],
-        "note": "The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a User Property (`unsuback-user-property-within-limit`). Runtime mutant `unsuback-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
         "id": "MQTT-3.11.3-1",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "unsuback_reason_codes_follow_the_order_of_the_filters",
+            "assertion": "unsuback-order"
+          }
         ],
-        "note": "One code is appended per filter in packet order; no test sends several filters."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::unsuback_reason_codes_follow_the_order_of_the_filters`): after a SUBSCRIBE of o/1, an UNSUBSCRIBE of [o/1, o/2] is answered by exactly [0x00, 0x11] (`unsuback-order`). Runtime mutant `unsuback-codes-reversed`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes) One code is appended per filter in packet order; no test sends several filters."
       },
       {
         "id": "MQTT-3.11.3-2",
@@ -4295,13 +4344,17 @@
         "id": "MQTT-2.3.1-7",
         "feature": "packet-identifiers",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet",
-          "mqttiumd/crates/mqttiumd/src/codec.rs:encode_for"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "legacy_suback_and_unsuback_carry_the_identifier_of_their_request",
+            "assertion": "legacy-unsuback-identifier"
+          }
         ],
-        "note": "The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::legacy_suback_and_unsuback_carry_the_identifier_of_their_request`, level 4): an UNSUBSCRIBE of identifier 0x4321 is answered by an UNSUBACK of identifier 0x4321; the SUBACK half is the claim of MQTT-3.8.4-2 (`legacy-unsuback-identifier`). Runtime mutant `legacy-unsuback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet, mqttiumd/crates/mqttiumd/src/codec.rs:encode_for) The acknowledgement is built from the identifier of the request, but no test compares the identifier of a SUBACK or UNSUBACK with the one sent."
       },
       {
         "id": "MQTT-3.1.0-1",
@@ -5514,12 +5567,17 @@
         "id": "MQTT-3.8.4-2",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "legacy_suback_and_unsuback_carry_the_identifier_of_their_request",
+            "assertion": "legacy-suback-identifier"
+          }
         ],
-        "note": "The SUBACK is built from the identifier of the SUBSCRIBE; no test compares the two."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::legacy_suback_and_unsuback_carry_the_identifier_of_their_request`, level 4): a SUBSCRIBE of identifier 0x1234 is answered by a SUBACK of identifier 0x1234 (`legacy-suback-identifier`). Runtime mutant `legacy-suback-identifier-shifted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_pubsub_packet) The SUBACK is built from the identifier of the SUBSCRIBE; no test compares the two."
       },
       {
         "id": "MQTT-3.8.4-3",

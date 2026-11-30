@@ -2449,6 +2449,210 @@
         "runtime": "user-property-utf8-unchecked"
       },
       "mutant_does": "Both strings of a User Property are read without the UTF-8 check"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "suback_and_unsuback_carry_the_identifier_of_their_request",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "suback_and_unsuback_carry_the_identifier_of_their_request"
+      },
+      "assertion": "suback-identifier",
+      "mutant": {
+        "runtime": "suback-identifier-shifted"
+      },
+      "mutant_does": "The SUBACK carries the SUBSCRIBE identifier plus one"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-2.2.1-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "suback_and_unsuback_carry_the_identifier_of_their_request",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "suback_and_unsuback_carry_the_identifier_of_their_request"
+      },
+      "assertion": "unsuback-identifier",
+      "mutant": {
+        "runtime": "unsuback-identifier-shifted"
+      },
+      "mutant_does": "The UNSUBACK carries the UNSUBSCRIBE identifier plus one"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "legacy_suback_and_unsuback_carry_the_identifier_of_their_request",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "legacy_suback_and_unsuback_carry_the_identifier_of_their_request"
+      },
+      "assertion": "legacy-suback-identifier",
+      "mutant": {
+        "runtime": "legacy-suback-identifier-shifted"
+      },
+      "mutant_does": "The 3.1.1 SUBACK carries the SUBSCRIBE identifier plus one"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "legacy_suback_and_unsuback_carry_the_identifier_of_their_request",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "legacy_suback_and_unsuback_carry_the_identifier_of_their_request"
+      },
+      "assertion": "legacy-unsuback-identifier",
+      "mutant": {
+        "runtime": "legacy-unsuback-identifier-shifted"
+      },
+      "mutant_does": "The 3.1.1 UNSUBACK carries the UNSUBSCRIBE identifier plus one"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.11.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "unsuback_reason_codes_follow_the_order_of_the_filters",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "unsuback_reason_codes_follow_the_order_of_the_filters"
+      },
+      "assertion": "unsuback-order",
+      "mutant": {
+        "runtime": "unsuback-codes-reversed"
+      },
+      "mutant_does": "The UNSUBACK Reason Codes are written in reverse order"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.6.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "pubrel-reason-code",
+      "mutant": {
+        "runtime": "pubrel-reason-invalid"
+      },
+      "mutant_does": "The PUBREL is written with Reason Code 0x80"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.6.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "pubrel-reason-string-within-limit",
+      "mutant": {
+        "runtime": "pubrel-reason-string"
+      },
+      "mutant_does": "The PUBREL carries a Reason String beyond the peer limit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.6.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "pubrel-user-property-within-limit",
+      "mutant": {
+        "runtime": "pubrel-user-property"
+      },
+      "mutant_does": "The PUBREL carries a User Property beyond the peer limit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.7.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "pubcomp-reason-string-within-limit",
+      "mutant": {
+        "runtime": "pubcomp-reason-string"
+      },
+      "mutant_does": "The PUBCOMP carries a Reason String beyond the peer limit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.7.2-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "pubcomp-user-property-within-limit",
+      "mutant": {
+        "runtime": "pubcomp-user-property"
+      },
+      "mutant_does": "The PUBCOMP carries a User Property beyond the peer limit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.11.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "unsuback-reason-string-within-limit",
+      "mutant": {
+        "runtime": "unsuback-reason-string"
+      },
+      "mutant_does": "The UNSUBACK carries a Reason String beyond the peer limit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.11.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size"
+      },
+      "assertion": "unsuback-user-property-within-limit",
+      "mutant": {
+        "runtime": "unsuback-user-property"
+      },
+      "mutant_does": "The UNSUBACK carries a User Property beyond the peer limit"
     }
   ]
 }
