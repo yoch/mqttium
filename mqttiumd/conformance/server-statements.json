@@ -446,7 +446,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_flag_1_stores_the_will`): a CONNECT with Will Flag 1 whose connection is then lost: its Will is published within 40 marker rounds (`will-stored`). Runtime mutant `will-dropped-at-connect`. Previous note: The Will is durable in the store before the CONNECT result is relayed. Only a QoS 1, zero-delay, property-free Will is accepted."
       },
       {
@@ -2447,7 +2447,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
       },
       {
@@ -2551,7 +2551,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_pubrel_with_flags_0000_is_refused`): a valid PUBREL (0x62) for identifier 9 is answered by PUBCOMP (guard); a PUBREL with flags 0000 on a fresh connection is refused by DISCONNECT >= 0x80 or a close (`pubrel-flags-refused`). Runtime mutant `pubrel-flags-0000-accepted` (`codec::flags`): the PUBCOMP comes. Previous note: A PUBREL with flag bits 0000 is malformed; the reader closes the connection on a header error."
       },
       {
@@ -2671,7 +2671,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_with_flags_0011_is_refused`): the SUBSCRIBE answered by a SUBACK with flags 0010 (guard) is refused (DISCONNECT with an error reason or a close) with flags 0011 (`subscribe-flags-refused`). Runtime mutant `subscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for SUBSCRIBE."
       },
       {
@@ -2898,7 +2898,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_subscribe_of_several_filters_gets_one_suback`): a SUBSCRIBE of three filters followed by a PINGREQ is answered with one SUBACK carrying the three codes, then the PINGRESP (`one-suback-for-all-filters`). Runtime mutant `suback-split`. Previous note: Several filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
@@ -3064,7 +3064,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_unsubscribe_with_flags_0011_is_refused`): the UNSUBSCRIBE answered by an UNSUBACK with flags 0010 (guard) is refused with flags 0011 (`unsubscribe-flags-refused`). Runtime mutant `unsubscribe-flags-0011-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Flag bits other than 0010 are `InvalidFixedFlags`: the connection is answered with DISCONNECT 0x81 and closed. Not asserted for UNSUBSCRIBE."
       },
       {
@@ -3563,7 +3563,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_auth_with_flags_0001_is_refused_as_malformed`): an AUTH with flags 0001 gets DISCONNECT 0x81 (Malformed Packet) or a close; the same AUTH with flags 0000 is a Protocol Error (0x82) for this profile, which refuses enhanced authentication (`auth-flags-malformed`). Runtime mutant `auth-flags-0001-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:flags) Non-zero flag bits on AUTH are `InvalidFixedFlags` and the reader closes the connection. Not asserted."
       },
       {
@@ -3777,7 +3777,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Witness re-aimed at 2d4a84ee: `crates/mqttiumd/tests/admission_barrier_wire.rs::a_puback_leaves_only_once_the_broker_owns_the_message` (puback-identifier), mutant {'diff': 'mqttiumd/conformance/mutants/ack-before-ownership-qos1.mutant'}. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH of identifier 0x0A0B is answered by a PUBACK of 0x0A0B (`puback-identifier`). Runtime mutant `puback-identifier-shifted`. Previous note: The PUBACK carries the identifier of the PUBLISH and is emitted only after the durable admission."
       },
       {
@@ -3968,7 +3968,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Witness re-aimed at 2d4a84ee: `crates/mqttiumd/tests/admission_barrier_wire.rs::a_pubrec_leaves_only_once_the_broker_owns_the_message` (pubrec-identifier), mutant {'diff': 'mqttiumd/conformance/mutants/ack-before-ownership-qos2.mutant'}. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`pubrec-identifier`). Runtime mutant `pubrec-identifier-shifted`. Previous note: PUBREC with the identifier of the PUBLISH is emitted after the durable admission."
       },
       {
@@ -6438,7 +6438,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_subscribe_of_several_filters_gets_one_suback`, level 4): a SUBSCRIBE of three filters followed by a PINGREQ is answered with one SUBACK carrying the three return codes, then the PINGRESP (`legacy-one-suback-for-all-filters`). Runtime mutant `legacy-suback-split`. Previous note: Core level: two filters in one SUBSCRIBE are applied in order and answered by one SUBACK. A request with more filters than the core takes in one request is served as its unit requests, in order, and acknowledged once; the packet is the only bound. On real sockets, in both protocol versions: twelve filters are granted and a message on the twelfth is delivered; nine are removed and a message on the ninth is no longer delivered while one on a kept filter is. The compatibility bench holds the same as absolute expectations."
       },
       {
@@ -6991,7 +6991,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Witness re-aimed at 2d4a84ee: `crates/mqttiumd/tests/admission_barrier_wire.rs::a_legacy_pubrec_leaves_only_once_the_broker_owns_the_message` (legacy-pubrec-identifier), mutant {'diff': 'mqttiumd/conformance/mutants/ack-before-ownership-qos2.mutant'}. Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_pubrec_carries_the_identifier_of_its_publish`, level 4): a QoS 2 PUBLISH of identifier 0x0C0D is answered by a PUBREC of 0x0C0D (`legacy-pubrec-identifier`). Runtime mutant `legacy-pubrec-identifier-shifted`. Previous note: Core level: PUBREC after the admission, PUBREC again without a second admission for a repeated PUBLISH, PUBCOMP after the release, and a new exchange for a reused identifier."
       },
       {
