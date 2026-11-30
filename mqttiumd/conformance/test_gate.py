@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -265,6 +266,19 @@ class Verdicts(unittest.TestCase):
             self.assertFalse(ok, (change, why))
             self.assertIn(why, reason)
 
+    def test_every_distinct_claim_has_a_receipt_file_of_its_own(self):
+        claim = {"version": "5.0", "statement": "MQTT-1.0.0-1", "assertion": "a",
+                 "witness": {"kind": "native", "file": "f.rs", "test": "t_v5"}}
+        other_version = dict(claim, version="3.1.1", witness={"kind": "native", "file": "f.rs", "test": "t_v311"})
+        other_witness = dict(claim, witness={"kind": "native", "file": "f.rs", "test": "u_v5"})
+        same_version_names = dict(other_version, version="5.0")
+        slugs = [run.receipt_slug(c) for c in (claim, other_version, other_witness, same_version_names)]
+        self.assertEqual(len(set(slugs)), len(slugs))
+        self.assertEqual(run.receipt_slug(claim), run.receipt_slug(dict(claim)))
+        self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9._-]+", slug) for slug in slugs))
+        keys = [run.claim_key(c) for c in run.load_claims()]
+        self.assertEqual(len({run.receipt_slug(c) for c in run.load_claims()}), len(set(keys)))
+
     def test_a_mutant_touches_product_source_only(self):
         patch = "--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-a\n+b\n"
         self.assertEqual(run.check_mutant(patch.format("mqttiumd/crates/mqttiumd/src/codec.rs")), [])
@@ -323,7 +337,7 @@ class Checker(unittest.TestCase):
                        "certified": True}
             if change:
                 change(receipt)
-            (directory / f"{claim['version']}_{claim['statement']}_{claim['assertion']}.json").write_text(json.dumps(receipt))
+            (directory / (run.receipt_slug(claim) + ".json")).write_text(json.dumps(receipt))
         return directory
 
     def test_the_register_and_its_receipts_are_accepted(self):

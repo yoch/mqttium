@@ -98,6 +98,16 @@ def claim_key(claim: dict) -> str:
     return f"{claim['version']}:{claim['statement']}:{witness_id(claim)}:{claim['assertion']}"
 
 
+def receipt_slug(claim: dict) -> str:
+    """The file name (without `.json`) of a claim's receipt and the name of
+    its work directory: readable, and distinct for every distinct claim key,
+    since two claims may share version, statement and assertion (the same
+    assertion name in two witnesses) or statement and assertion (one claim
+    per protocol version)."""
+    readable = re.sub(r"[^A-Za-z0-9.-]+", "_", f"{claim['version']}_{claim['statement']}_{claim['assertion']}")
+    return f"{readable}_{hashlib.sha256(claim_key(claim).encode()).hexdigest()[:12]}"
+
+
 def mutant_kind(claim: dict) -> str:
     mutant = claim.get("mutant")
     if isinstance(mutant, dict) and set(mutant) == {"runtime"} and isinstance(mutant["runtime"], str):
@@ -427,7 +437,7 @@ class Gate:
                    "head": git("rev-parse", "HEAD"), "dirty": self.dirty, "digests": digests(claim),
                    "rustc": subprocess.run(["rustc", "-Vv"], cwd=MQ, capture_output=True, text=True).stdout,
                    "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        slug = re.sub(r"[^A-Za-z0-9.-]+", "_", f"{claim['version']}_{claim['statement']}_{claim['assertion']}")
+        slug = receipt_slug(claim)
         work = self.out / slug
         work.mkdir(parents=True, exist_ok=True)
         receipt["baseline"] = self.play(claim, REPO, "product", "baseline", work, [], None)
