@@ -386,18 +386,23 @@ mutant. 3.1.1 `3.2.2-6` (implemented-untested): which return codes are
 
 ## 9. Final run
 
-On the Raspberry Pi 5 (4 cores), at `a4e8b915` (the commit of this report
-follows it and changes no source, witness, claim or mutant):
+On the Raspberry Pi 5 (4 cores):
 
-- `run.py --all --verify-mutants`: 298 of 298 claims certified in 892 s
-  (builds 609 s, plays 254 s).
-- `check.py --check --receipts` on that run: accepted; `check.py
-  --selftest`, `test_gate.py` and the compatibility selftests: pass.
-- `cargo test --workspace --locked --no-fail-fast` at `a2e3b505`: 106 test
-  binaries, 1863 passed, 0 failed, 1 ignored.
+- `run.py --all --verify-mutants` at `c460f517`, after the regrade fixes:
+  303 of 305 claims witnessed and killed in 1,018 s (builds 604 s, plays
+  392 s); the two others, the second direction of the QoS minimum, had a
+  surviving mutant and were withdrawn (section 3a). At `b4f2661a` the two
+  claims whose entry changed were played again (`--only`, 33 s); with the
+  receipts of both runs, `check.py --check --receipts` accepts the register.
+- `check.py --selftest`, `test_gate.py` (21) and the compatibility selftests
+  (65): pass.
+- `cargo test --workspace --locked --no-fail-fast` at `a2e3b505` (before
+  the regrade wave): 106 test binaries, 1,863 passed, 0 failed, 1 ignored.
+  The regrade wave changed test files and two mutation points only; the
+  gate ran each changed witness.
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets
   --locked -- -D warnings`, and clippy of `mqttiumd` with `--features
-  mutants`: clean.
+  mutants`, at `b4f2661a`: clean.
 
 ## Annex: proposed decision record "Conformance certification"
 
