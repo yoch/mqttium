@@ -2528,15 +2528,21 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "reserved_subscription_option_bits_make_the_subscribe_malformed",
+            "assertion": "reserved-option-bits-malformed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "valid_subscription_options_reach_the_core_without_loss"
           }
         ],
-        "evidence_kind": "direct",
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
         ],
-        "note": "The independent audit of 8e4303d, 21 November 2026, observed DISCONNECT 0x82 (Protocol Error) for reserved option bits. Since 81acd13 the decoder treats them as a Malformed Packet: the test requires the kind Malformed and the reason 0x81 for the bits 0x40, 0x80 and 0xC0 of a MQTT 5 SUBSCRIBE. That the connection is then closed after DISCONNECT 0x81 is not asserted by a Rust test; the compatibility scenario `subscribe/reserved-option-bits-v5` observes it on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::reserved_subscription_option_bits_make_the_subscribe_malformed`): a SUBSCRIBE whose options byte is 0x41 (bit 6 reserved) is answered with DISCONNECT 0x81 or a close, never a SUBACK (`reserved-option-bits-malformed`). Runtime mutant `subscribe-reserved-option-bits-accepted`. Previous note: The independent audit of 8e4303d, 21 November 2026, observed DISCONNECT 0x82 (Protocol Error) for reserved option bits. Since 81acd13 the decoder treats them as a Malformed Packet: the test requires the kind Malformed and the reason 0x81 for the bits 0x40, 0x80 and 0xC0 of a MQTT 5 SUBSCRIBE. That the connection is then closed after DISCONNECT 0x81 is not asserted by a Rust test; the compatibility scenario `subscribe/reserved-option-bits-v5` observes it on a socket."
       },
       {
         "id": "MQTT-3.8.4-1",
@@ -2603,6 +2609,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "an_identical_subscribe_with_retain_handling_0_resends_the_retained_message",
+            "assertion": "rh0-resubscribe-resends"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-store-sqlite/tests/retained.rs",
             "test": "thirty_two_topics_and_ordered_options"
           },
@@ -2612,7 +2623,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "note": "A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_identical_subscribe_with_retain_handling_0_resends_the_retained_message`): a retained message on r/s is replayed at the first subscription (QoS 1); the same filter again at QoS 0 with Retain Handling 0 replays it again (RETAIN 1, QoS 0) and a live publication sent after the SUBACK follows, nothing lost (`rh0-resubscribe-resends`). Store diff mutant `MQTT-3.8.4-3.mutant` (shared with 3.1.1 MQTT-3.8.4-3): an identical filter already held is not replayed. Previous note: A repeated filter with Retain Handling 0 is replayed (store level), and a delivery already owed survives the replacement (core level)."
       },
       {
         "id": "MQTT-3.8.4-5",
@@ -3227,6 +3239,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_disconnect_0x00_discards_the_will",
+            "assertion": "will-discarded-on-normal-disconnect"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "normal_disconnect_during_real_will_open_result_drain_cancels_exact_intention"
           },
@@ -3239,7 +3256,9 @@
             "test": "normal_disconnect_with_zero_expiry_ends_the_session_and_discards_the_will"
           }
         ],
-        "note": "DISCONNECT 0x00 cancels the stored Will; no publication is admitted for it."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_disconnect_0x00_discards_the_will`): a connection with a Will sends DISCONNECT 0x00; 40 marker rounds on the Will Topic show only markers (`will-discarded-on-normal-disconnect`). Runtime mutant `disconnect-keeps-will`. Previous note: DISCONNECT 0x00 cancels the stored Will; no publication is admitted for it."
       },
       {
         "id": "MQTT-3.15.1-1",
@@ -5664,12 +5683,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_publish_has_its_topic_name_first",
+            "assertion": "legacy-topic-first"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_publish_keeps_binary_payload_and_has_no_properties"
           }
         ],
         "evidence_kind": "direct",
-        "note": "The Topic Name is the first field of the decoded and of the written 3.1.1 PUBLISH."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publish_has_its_topic_name_first`, level 4): the forwarded QoS 1 PUBLISH begins its variable header with the Topic Name (length 8, tn/first), then its identifier, then the payload (`legacy-topic-first`). Runtime mutant `legacy-identifier-before-topic`. Previous note: The Topic Name is the first field of the decoded and of the written 3.1.1 PUBLISH."
       },
       {
         "id": "MQTT-3.3.2-2",
@@ -6910,12 +6935,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_publish_split_across_writes_arrives_whole",
+            "assertion": "legacy-stream-lossless"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/net.rs",
             "test": "fragmented_and_concatenated_packets_keep_their_boundaries"
           }
         ],
         "evidence_kind": "direct",
-        "note": "TCP, and TLS 1.3 over TCP on the secure listener. Framing is independent of segment boundaries."
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publish_split_across_writes_arrives_whole`, level 4): a QoS 0 PUBLISH written in three parts 100 ms apart, its body cut twice, then a PINGREQ: the subscriber reads the PUBLISH byte for byte. Plain TCP; the TLS listener shares the parser (`legacy-stream-lossless`). Runtime mutant `split-read-byte-lost`. Previous note: TCP, and TLS 1.3 over TCP on the secure listener. Framing is independent of segment boundaries."
       },
       {
         "id": "MQTT-7.1.2-1",
