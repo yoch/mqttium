@@ -1377,13 +1377,10 @@
       "mutant_does": "The refusal of an unsupported protocol level is written but the connection stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that, for a level-6 CONNECT in the MQTT 5 or in the 3.1.1 layout, answers otherwise than with nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "legacy 0x01 still passes, and connect_body(6, …, &[0]) appends zero after the ClientId instead of placing Property Length before it => build a valid level-5 frame, change only its level byte, and require silence or a valid 0x84 CONNACK followed by timely EOF.",
+      "needs": "A",
+      "finding": "both level-6 layouts now exercise the agreed close-only scope, but byte_by accepts watchdog EOF if the reader is descheduled after deadline.left() and resumes after 3 s => check the absolute deadline immediately after read, before accepting a byte, EOF, or reset.",
       "severity": "S",
       "reading": "By the coordinator's arbitration: MQTT 5.0 MQTT-3.1.2-2 obliges the close (\"MAY send a CONNACK with 0x84 and then MUST close\"); the answer before it is the broker's. This broker answers a level-6 CONNECT with the 3.1.1 CONNACK of return code 0x01, what MQTT 3.1.1 MQTT-3.1.2-2 requires of a server for an unsupported level, then closes. The claim certifies the closure only: nothing, a complete MQTT 5 CONNACK 0x84 or the complete 3.1.1 CONNACK 0x01 is accepted before raw end of stream under the deadline; the mutant keeps the connection open.",
       "reference": {
@@ -1435,13 +1432,10 @@
       "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that accepts a CONNECT with Will QoS 2, or whose complete refusal and close are not read before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "after a refusal, one extra frame byte before 1.5 s followed by watchdog EOF at 3 s counts as timely closure: read_until restores the 5 s timeout before read_rest, which maps truncation to Closed => after a complete refusal, require raw EOF/reset with no intervening byte and check the clock after the read.",
+      "needs": "A",
+      "finding": "a broker that refuses Will QoS 2 but leaves closure to the watchdog can pass if the final read starts late with a previously computed timeout => reject EOF/reset observed after the deadline.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -1468,13 +1462,10 @@
       "mutant_does": "An MQTT 5 CONNECT with bytes after its last field is accepted",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that accepts a CONNECT with a byte after its last field, or whose answer and close are not read before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "sending only a CONNACK header byte and leaving the malformed CONNECT open until the watchdog passes as an immediate close => carry the deadline through every frame read and distinguish incomplete packets from bare EOF.",
+      "needs": "A",
+      "finding": "ignoring the trailing-byte CONNECT until the watchdog fires can still look like a bare refusal if the reader pauses between computing the timeout and reading => check the clock after the first read as well as before it.",
       "severity": "S"
     },
     {
@@ -1519,13 +1510,10 @@
       "mutant_does": "An unsupported protocol level is refused with return code 3 instead of 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers a CONNECT of level 3 or level 6 with anything but the complete CONNACK of return code 0x01, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "for either tested level, 0x01 followed by a partial frame and watchdog EOF passes => require raw in-budget EOF/reset immediately after the exact CONNACK.",
+      "needs": "A",
+      "finding": "after the correct 0x01 for level 3 or 6, a delayed reader can count watchdog EOF as refusal-driven closure => enforce the absolute deadline when the raw close is observed.",
       "severity": "S"
     },
     {
@@ -1546,13 +1534,10 @@
       "mutant_does": "A 3.1.1 CONNECT with an empty ClientId is refused with return code 5 instead of 2",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers an empty ClientId with CleanSession 0 with anything but the complete CONNACK of return code 0x02, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "0x02 followed by a partial frame and watchdog EOF passes for the empty persistent ClientId => require raw in-budget EOF/reset immediately after 0x02.",
+      "needs": "A",
+      "finding": "after 0x02 for the empty persistent ClientId, late watchdog EOF can satisfy a read whose timeout was computed before the reader paused => check the deadline on return from read.",
       "severity": "S"
     },
     {
@@ -1573,13 +1558,10 @@
       "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers a 1,025-byte ClientId with anything but the complete CONNACK of return code 0x02, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "the 1,025-byte ClientId can receive the correct refusal while a subsequent partial frame hides watchdog closure => require raw in-budget EOF/reset immediately after 0x02.",
+      "needs": "A",
+      "finding": "the 1,025-byte ClientId can receive 0x02 while the watchdog supplies the only close during a reader pause => require the EOF/reset observation itself to precede the cutoff.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -1606,13 +1588,10 @@
       "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that, after the complete refusing CONNACK of return code 0x01 or 0x02, does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails would fail this."
-      },
-      "finding": "after either nonzero return code, starting another frame and waiting for the watchdog passes => use a one-byte EOF/reset probe under the original deadline for both codes.",
+      "needs": "A",
+      "finding": "after either tested nonzero CONNACK, raw_close_by can accept overdue watchdog EOF => apply the post-read clock check to both return codes.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -2307,13 +2286,10 @@
       "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that refuses Will QoS 2 with a reason other than 0x9B (the profile's implementation of the SHOULD), or whose complete 0x9B and close are not read before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "the profile’s recommended 0x9B can be followed by a partial frame and watchdog EOF => keep the exact reason check and require raw in-budget EOF/reset after it.",
+      "needs": "A",
+      "finding": "sending the profile’s 0x9B but leaving the socket open until the watchdog can pass under a delayed final read => check the absolute deadline after receiving EOF/reset.",
       "severity": "S",
       "reference": {
         "mosquitto": "2.1.4",
@@ -2620,13 +2596,10 @@
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "50920eac",
-        "excludes": "A broker that does not replay the retained message on an identical 3.1.1 SUBSCRIBE, delivers the next live message at the old QoS, or loses, repeats or reorders any of 200 numbered publications sent while the replacement is processed, would fail this."
-      },
-      "finding": "A broker can drop publications between removing the old subscription and installing its replacement because the live publish waits for SUBACK => admit",
+      "needs": "A",
+      "finding": "the signal after publication 20 establishes no overlap with replacement: packets 21–200 can all route outside the interval where a broker temporarily removes the subscription => hold replacement pending, establish that a numbered publication enters during that interval, then release and verify delivery.",
       "severity": "S"
     },
     {
@@ -2766,16 +2739,15 @@
       },
       "mutant_does": "A connection closed without DISCONNECT does not publish its Will",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "verdict": "sound",
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that publishes the Will while its connection is alive (within forty marker rounds), or not within forty rounds after the connection is lost, would fail this, in this profile's only Will case: Will Delay Interval 0 (any other is refused with CONNACK 0x83) and Session Expiry 0."
+      "excludes": "Excludes publishing the Will while the connection is alive or omitting it after connection loss in the scoped zero-Will-Delay, zero-Session-Expiry case.",
+      "reviewed": {
+        "by": "independent review, wave 3",
+        "at": "46aed480"
       },
-      "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here.",
-      "finding": "always publishing immediately on loss passes because both Will Delay and Session Expiry are zero => distinguish delay expiry, earlier session end, and cancellation by timely reconnect or normal DISCONNECT, or scope the claim to the supported zero-delay case.",
-      "severity": "S"
+      "reading": "Scoped to the profile's only Will case: a non-zero Will Delay Interval is refused with CONNACK 0x83 (register, 5.0 MQTT-3.1.3-9), so the Will is due on the loss itself; the witness uses Session Expiry 0. Delay expiry, earlier session end and cancellation by a timely reconnect cannot arise here."
     },
     {
       "version": "3.1.1",
@@ -2794,15 +2766,14 @@
       },
       "mutant_does": "A 3.1.1 DISCONNECT publishes the Will",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "verdict": "sound",
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that keeps the Will of a 3.1.1 CleanSession 0 session in its store after a normal DISCONNECT (seen before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
-      },
-      "finding": "retaining a dormant Will until the next CONNECT clears it passes both observation periods => inspect the surviving session after normal DISCONNECT and before reconnect, alongside the no-publication check.",
-      "severity": "S"
+      "excludes": "Excludes leaving the previously observed Will in the persistent session after normal DISCONNECT or publishing it on that disconnect or the subsequent loss of the resumed Will-less connection.",
+      "reviewed": {
+        "by": "independent review, wave 3",
+        "at": "46aed480"
+      }
     },
     {
       "version": "5.0",
@@ -2822,13 +2793,10 @@
       "mutant_does": "A level-5 CONNECT is read whatever its Protocol Name",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers a CONNECT named MQIsdp otherwise than with nothing or a complete CONNACK 0x84, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "a partial CONNACK followed by watchdog EOF passes as a silent refusal of MQIsdp => require bare EOF or a complete valid 0x84 CONNACK followed by raw EOF/ reset, all under the same deadline."
+      "needs": "A",
+      "finding": "ignoring MQIsdp until the watchdog closes the socket can pass as a bare refusal if the reader resumes late => reject any terminal read observed beyond the absolute cutoff."
     },
     {
       "version": "5.0",
@@ -3006,13 +2974,10 @@
       "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker whose complete CONNACK 0x85 for an empty ClientID is not followed by its close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails would fail this."
-      },
-      "finding": "0x85 followed by a partial frame and watchdog EOF passes => require raw in-budget EOF/reset after the complete 0x85 CONNACK.",
+      "needs": "A",
+      "finding": "a complete 0x85 followed only by watchdog closure can pass if the final reader is descheduled => check elapsed time after the raw EOF/reset.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -3038,13 +3003,10 @@
       "mutant_does": "A level-4 CONNECT is read whatever its Protocol Name",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers a 3.1.1 CONNECT named MQIsdp, mqtt or MQTTx with any packet (this profile closes without one), or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "processing an incorrect name under MQTT 3.1.1 and returning an ordinary authentication refusal passes !is_success && closed => for this profile’s disconnect path, require passive EOF without an MQTT response for all three names.",
+      "needs": "A",
+      "finding": "a broker that ignores one of the three incorrect names can receive credit for the watchdog’s bare EOF after a reader pause => verify the deadline after observing EOF/reset.",
       "severity": "L"
     },
     {
@@ -3065,13 +3027,10 @@
       "mutant_does": "The reserved flag of a level-4 CONNECT is ignored",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers a 3.1.1 CONNECT with the reserved flag set with any byte (a partial frame included), or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "sending one CONNACK byte before the cutoff and waiting for watchdog EOF passes first == Closed => distinguish bare EOF from truncation and add that split-frame case to the helper test."
+      "needs": "A",
+      "finding": "ignoring the reserved CONNECT bit until the watchdog closes can still pass if the reader pauses after setting its timeout => add a scripted case that pauses the reader at that point and require the late EOF to count as timeout."
     },
     {
       "version": "3.1.1",
@@ -4210,13 +4169,10 @@
       "mutant_does": "A 3.1.1 CONNECT without the Will Flag gets a Will",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that stores a Will for a 3.1.1 connection without one (on any topic, $ topics included), or publishes anything on any # topic when it is lost, would fail this."
-      },
-      "finding": "publishing a spurious Will on a topic beginning with $ passes because # cannot receive it => observe Will publication attributable to the disconnected session independently of the subscriber’s filter.",
+      "needs": "A",
+      "finding": "a broker that has no stored Will while connected but generates a $-topic Will at loss passes both the pre-loss store check and the # subscription => observe publication attributable to that session at loss, independently of topic matching.",
       "severity": "S"
     },
     {
@@ -4311,13 +4267,10 @@
       "mutant_does": "A connection refused with CONNACK 0x8C stays open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker that answers an unsupported Authentication Method otherwise than with nothing or a complete CONNACK 0x8C or 0x87, or does not close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails, would fail this."
-      },
-      "finding": "a partial CONNACK followed by watchdog EOF passes as a silent rejection of the unsupported method => require bare EOF or a complete 0x8C/0x87 CONNACK followed by raw EOF/reset before the cutoff.",
+      "needs": "A",
+      "finding": "watchdog EOF can masquerade as silent rejection of the unsupported method, or as closure after 0x8C or 0x87, if the reader resumes late => apply the post-read deadline check on both paths.",
       "severity": "S"
     },
     {
@@ -5533,13 +5486,10 @@
       "mutant_does": "An MQTT 3.1.1 SUBACK of several filters omits its last return code",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker whose 3.1.1 SUBACK codes are not, filter by filter, 0x00, 0x80 (a shared subscription this profile refuses), 0x01 and 0x02, as each filter then delivers a QoS 2 publication at its grant or (the refused one) not at all, would fail this."
-      },
-      "finding": "returning a grant code for a refused filter passes because all three filters succeed => include a refused filter alongside a granted one and verify its 0x80 result in position and the absence of its route.",
+      "needs": "A",
+      "finding": "returning 0x80 but installing the literal filter $share/g/s passes because the witness publishes to s; ADR 0049 identifies $share/g/s as an ordinary MQTT 3.1.1 filter => probe the literal topic through the marker or inspect the session’s routes.",
       "severity": "S"
     },
     {
@@ -5891,15 +5841,14 @@
       },
       "mutant_does": "An MQTT 5 DISCONNECT 0x00 publishes the Will",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "verdict": "sound",
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that keeps the Will in its store after DISCONNECT 0x00 (Session Expiry 60 s, seen before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
-      },
-      "finding": "keeping the Will dormant until the Will-less reconnect clears it passes => verify the Will is absent from the surviving session after DISCONNECT 0x00 and before reconnect.",
-      "severity": "S"
+      "excludes": "Excludes retaining the confirmed Will in the surviving session after DISCONNECT 0x00 or publishing it then or when the resumed Will-less connection is lost.",
+      "reviewed": {
+        "by": "independent review, wave 3",
+        "at": "46aed480"
+      }
     },
     {
       "version": "5.0",
@@ -5919,13 +5868,10 @@
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "50920eac",
-        "excludes": "A broker that does not resend the retained message on an identical SUBSCRIBE with Retain Handling 0, or loses, repeats or reorders any of 200 numbered publications sent while the replacement is processed, would fail this."
-      },
-      "finding": "A broker can lose publications during subscription replacement because the witness sends its live publication only after SUBACK => admit a numbered",
+      "needs": "A",
+      "finding": "the mutant kills retained replay, but all 200 publications can route outside the replacement interval and leave a temporary routing gap untested => establish a publication pending during replacement and verify its delivery alongside the RH0 retained replay.",
       "severity": "S"
     },
     {
@@ -6242,13 +6188,10 @@
       "mutant_does": "After DISCONNECT 0x00 the Will is not removed; the close is served as a loss",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that leaves the Will stored in the surviving session after DISCONNECT 0x00 (seen in the store before any reconnect), or publishes it then or after the session resumes without a Will and is lost, would fail this."
-      },
-      "finding": "leaving the stored Will dormant passes, while the mutant fails by converting normal disconnect into loss and publishing immediately => inspect the Will row before reconnect and mutate removal without changing the close reason.",
+      "needs": "A",
+      "finding": "the mutant leaves zero stored Wills in its kill receipt; publication after converting normal disconnect into loss kills the assertion, so omitted removal is never exercised => preserve normal close intent and mutate deletion of the stored Will.",
       "severity": "S"
     },
     {
@@ -6269,13 +6212,10 @@
       "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that keeps a published Will in its store (seen before the session resumes), or publishes it again, would fail this."
-      },
-      "finding": "retaining a published Will in an ineligible state passes because the assertion observes only subsequent deliveries => after observing publication, check the surviving session’s Will row before reconnect and retain the deletion mutant.",
+      "needs": "A",
+      "finding": "retaining the Will through a second publication and then deleting it passes if both publications precede the first marker: the initial batch checks only any(gone) => count distinct Will publications across that batch and the later observation, retaining the pre-resume store check.",
       "severity": "S"
     },
     {
@@ -7544,13 +7484,10 @@
       "mutant_does": "A published Will is not deleted from the store: it stays pending and is published again",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "55694bdd",
-        "excludes": "A broker that keeps a published 3.1.1 Will in its store (seen before the CleanSession 0 session resumes), or publishes it again, would fail this."
-      },
-      "finding": "A broker that republishes a retained Will twice before the first marker and then clears it passes because the first batch checks only"
+      "needs": "A",
+      "finding": "the same helper accepts two initial Will publications followed by deletion before store inspection => require exactly one distinct Will publication across both observation periods and an empty Will row before resume."
     },
     {
       "version": "3.1.1",
@@ -7721,13 +7658,10 @@
       "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open",
       "review": {
         "verdict": "weaker",
-        "source": "audit:wave 2 (616f0aef)"
+        "source": "audit:wave 3 (46aed480)"
       },
-      "fixed": {
-        "at": "fbcb0ad6",
-        "excludes": "A broker whose complete refusing CONNACK (0x83, 0x85, 0x8C, 0x9B; no CONNACK 0x80 is provokable here) is not followed by its close before one deadline 1.5 s after the moment before the TCP connect (half the broker's 3 s CONNECT watchdog), carried through every read: after the complete answer the next read must be raw end of stream or a reset, so a further byte, a partial frame or a late close fails would fail this."
-      },
-      "finding": "any of the four refusals can be followed by a partial packet and watchdog EOF, and none exercises the 0x80 boundary => require raw EOF/reset under the original deadline and exercise 0x80 at the refusal decision if it cannot be provoked on the wire."
+      "needs": "A",
+      "finding": "a delayed final read can credit watchdog closure after any of the four refusals, and the table still omits the named 0x80 boundary => enforce the deadline after the raw read and exercise 0x80 at the refusal decision if it cannot be provoked on the wire."
     },
     {
       "version": "5.0",
