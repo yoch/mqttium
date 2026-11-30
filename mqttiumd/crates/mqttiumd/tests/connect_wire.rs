@@ -1039,6 +1039,78 @@ fn the_client_keep_alive_is_the_one_enforced() {
     );
 }
 
+/// A refused CONNECT of a ClientID whose session is stored (Will QoS 2,
+/// Clean Start 0) gets Session Present 0.
+fn refusal_with_a_stored_session(level: u8) -> Read1 {
+    let broker = Broker::start();
+    let mut stored = Vec::new();
+    bytes_field(b"MQTT", &mut stored);
+    stored.extend_from_slice(&[level, 0x00, 0, 60]);
+    if level == V5 {
+        stored.extend_from_slice(&[5, 0x11, 0, 0, 0x01, 0x2c]);
+    }
+    bytes_field(b"stored", &mut stored);
+    let mut first = Client::open(&broker);
+    first.send(&packet(0x10, &stored));
+    assert!(is_success(&first.read()), "conformance-guard: connected");
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let mut again = Client::open(&broker);
+    again.send(&packet(0x10, &stored));
+    assert!(
+        matches!(again.read(), Read1::Packet(0x20, body) if body[0] == 1),
+        "conformance-guard: session-stored"
+    );
+    drop(again);
+    let mut tail = Vec::new();
+    if level == V5 {
+        tail.push(0);
+    }
+    bytes_field(b"will/t", &mut tail);
+    bytes_field(b"gone", &mut tail);
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.extend_from_slice(&[level, 0x04 | 0x10, 0, 60]);
+    if level == V5 {
+        body.extend_from_slice(&[5, 0x11, 0, 0, 0x01, 0x2c]);
+    }
+    bytes_field(b"stored", &mut body);
+    body.extend_from_slice(&tail);
+    let mut refused = Client::open(&broker);
+    refused.send(&packet(0x10, &body));
+    refused.read()
+}
+
+#[test]
+fn a_refusal_connack_has_session_present_0() {
+    let read = refusal_with_a_stored_session(V5);
+    assert!(
+        matches!(&read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
+        "conformance-guard: refused ({read:02x?})"
+    );
+    assert!(
+        matches!(&read, Read1::Packet(0x20, body) if body[0] == 0),
+        "conformance-assert: refusal-session-present-0 ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_refusal_connack_has_session_present_0() {
+    let read = refusal_with_a_stored_session(V311);
+    assert!(
+        matches!(&read, Read1::Packet(0x20, body) if body.len() == 2 && body[1] != 0),
+        "conformance-guard: refused ({read:02x?})"
+    );
+    assert!(
+        matches!(&read, Read1::Packet(0x20, body) if body[0] == 0),
+        "conformance-assert: legacy-refusal-session-present-0 ({read:02x?})"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

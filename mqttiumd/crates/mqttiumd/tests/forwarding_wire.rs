@@ -503,6 +503,24 @@ fn a_legacy_pingreq_is_answered_by_pingresp() {
     );
 }
 
+#[test]
+fn a_pingreq_is_answered_by_pingresp() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"ping");
+    let mut body = 8u16.to_be_bytes().to_vec();
+    body.push(0);
+    bytes_field(b"ping/t", &mut body);
+    body.push(0);
+    // PINGREQ, then a SUBSCRIBE as the later positive marker.
+    client.send(&[&[0xc0, 0][..], &packet(0x82, &body)].concat());
+    let first = client.read();
+    assert_eq!(
+        first,
+        Read1::Packet(0xd0, vec![]),
+        "conformance-assert: pingresp"
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).

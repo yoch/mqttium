@@ -329,7 +329,11 @@ pub(crate) fn topic(bytes: &[u8]) -> Result<(), Error> {
 /// The `$share/` form belongs to MQTT 5: in 3.1.1 such a filter is an
 /// ordinary one.
 fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
-    if bytes.is_empty() {
+    #[cfg(feature = "mutants")]
+    let empty_accepted = bytes.is_empty() && crate::mutant::empty_filter_accepted(version);
+    #[cfg(not(feature = "mutants"))]
+    let empty_accepted = false;
+    if bytes.is_empty() && !empty_accepted {
         return Err(protocol("EmptyTopicFilter"));
     }
     let shared_form = if version == Version::V5 {
@@ -1180,6 +1184,10 @@ fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
         0x87 => 5, // Not authorized.
         _ => 3,    // Server unavailable.
     };
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(crate::mutant::Mutant::LegacyRefusalSessionPresent) {
+        return vec![0x20, 2, 1, code];
+    }
     vec![0x20, 2, 0, code]
 }
 
@@ -1563,6 +1571,14 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
             ];
             bytes.extend_from_slice(codes);
             #[cfg(feature = "mutants")]
+            if sub
+                && codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::SubackCodeDropped)
+            {
+                bytes.pop();
+                bytes[1] -= 1;
+            }
+            #[cfg(feature = "mutants")]
             if !sub
                 && codes.len() > 1
                 && crate::mutant::active(crate::mutant::Mutant::UnsubackCodesReversed)
@@ -1677,6 +1693,14 @@ pub fn encode_frame_bytes(
             OutboundFrame::Puback { packet_id, reason } => {
                 let [high, low] = packet_id.get().to_be_bytes();
                 let code = reason.to_wire();
+                #[cfg(feature = "mutants")]
+                let code = if code == 0x10
+                    && crate::mutant::active(crate::mutant::Mutant::PubackReasonNotPuback)
+                {
+                    0x92
+                } else {
+                    code
+                };
                 if code == 0 {
                     Ok(FrameBytes::from_slice(&[0x40, 2, high, low]))
                 } else {
@@ -1798,7 +1822,16 @@ pub fn encode_frame_bytes(
                 bytes.extend_from_slice(codes);
                 return Ok(bytes);
             }
-            for &code in codes {
+            #[cfg(feature = "mutants")]
+            let reversed = codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::LegacySubackCodesReversed);
+            #[cfg(feature = "mutants")]
+            let codes: Vec<u8> = if reversed {
+                codes.iter().rev().copied().collect()
+            } else {
+                codes.to_vec()
+            };
+            for &code in codes.iter() {
                 bytes.push(if code <= 2 { code } else { 0x80 });
             }
             Ok(bytes)
@@ -1902,6 +1935,10 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
         let connect_reason =
             connect_reason || crate::mutant::active(crate::mutant::Mutant::ConnackReasonUnfiltered);
         let reason = if connect_reason { reason } else { 0x83 };
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::RefusalSessionPresent) {
+            return vec![0x20, 3, 1, reason, 0];
+        }
         vec![0x20, 3, 0, reason, 0]
     } else {
         // Reasons such as Unsupported Protocol Version belong to CONNACK,
@@ -2158,10 +2195,22 @@ fn encode_publication_segments(
     } else {
         0
     };
+    #[cfg(feature = "mutants")]
+    let qos0_identifier = packet.is_none() && crate::mutant::qos0_identifier_written(version);
+    #[cfg(not(feature = "mutants"))]
+    let qos0_identifier = false;
     let body = topic_name
         .len()
         .checked_add(payload.len())
-        .and_then(|n| n.checked_add(2 + if packet.is_some() { 2 } else { 0 }))
+        .and_then(|n| {
+            n.checked_add(
+                2 + if packet.is_some() || qos0_identifier {
+                    2
+                } else {
+                    0
+                },
+            )
+        })
         .and_then(|n| n.checked_add(prop_section))
         .ok_or_else(|| oversized("PacketTooLarge"))?;
     let length_bytes = varint_len(body);
@@ -2185,6 +2234,11 @@ fn encode_publication_segments(
         (if let Some((_, qos)) = packet {
             0x30 | (qos.to_wire() << 1) | if dup { 8 } else { 0 }
         } else {
+            #[cfg(feature = "mutants")]
+            {
+                0x30 | crate::mutant::qos0_first_bits(version)
+            }
+            #[cfg(not(feature = "mutants"))]
             0x30
         }) | u8::from(retain_bit(version, retain)),
     );
@@ -2198,6 +2252,9 @@ fn encode_publication_segments(
     }
     if let Some((packet_id, _)) = packet {
         header.extend_from_slice(&packet_id.get().to_be_bytes());
+    }
+    if qos0_identifier {
+        header.extend_from_slice(&[0, 1]);
     }
     let expiry_value_offset = if version == Version::V5 {
         push_varint_frame(&mut header, prop_bytes);
@@ -2230,18 +2287,41 @@ fn encode_publication_segments(
                 header.push(0x08);
                 header.extend_from_slice(&(rt.len() as u16).to_be_bytes());
                 header.extend_from_slice(rt.as_slice());
+                #[cfg(feature = "mutants")]
+                crate::mutant::alter_last(&mut header, crate::mutant::Mutant::ResponseTopicAltered);
             }
             if let Some(cd) = &p.correlation_data {
                 header.push(0x09);
                 header.extend_from_slice(&(cd.len() as u16).to_be_bytes());
                 header.extend_from_slice(cd.as_slice());
+                #[cfg(feature = "mutants")]
+                crate::mutant::alter_last(
+                    &mut header,
+                    crate::mutant::Mutant::CorrelationDataAltered,
+                );
             }
-            for (k, v) in p.user_properties.iter() {
+            #[cfg(feature = "mutants")]
+            let reversed = p.user_properties.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::UserPropertiesReversed);
+            #[cfg(feature = "mutants")]
+            let pairs: Vec<_> = if reversed {
+                p.user_properties.iter().rev().collect()
+            } else {
+                p.user_properties.iter().collect()
+            };
+            #[cfg(not(feature = "mutants"))]
+            let pairs = p.user_properties.iter();
+            for (k, v) in pairs {
                 header.push(0x26);
                 header.extend_from_slice(&(k.len() as u16).to_be_bytes());
                 header.extend_from_slice(k.as_slice());
                 header.extend_from_slice(&(v.len() as u16).to_be_bytes());
                 header.extend_from_slice(v.as_slice());
+                #[cfg(feature = "mutants")]
+                crate::mutant::alter_last(
+                    &mut header,
+                    crate::mutant::Mutant::UserPropertyValueAltered,
+                );
             }
         }
         offset

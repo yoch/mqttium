@@ -316,6 +316,44 @@ mutants! {
         "Every outgoing MQTT 3.1.1 QoS 1 PUBLISH, a first emission included, has DUP 1 (MQTT 3.1.1 MQTT-3.3.1-3).";
     LegacyLiveRetainKept => "legacy-live-retain-kept",
         "A live MQTT 3.1.1 delivery keeps the RETAIN flag the core's retain mask left (MQTT 3.1.1 MQTT-3.3.1-9).";
+    Qos0IdentifierWritten => "qos0-identifier-written",
+        "An outgoing MQTT 5 QoS 0 PUBLISH carries a Packet Identifier (MQTT-2.2.1-2).";
+    LegacyQos0IdentifierWritten => "legacy-qos0-identifier-written",
+        "An outgoing MQTT 3.1.1 QoS 0 PUBLISH carries a Packet Identifier (MQTT 3.1.1 MQTT-2.3.1-5).";
+    Qos0DupSet => "qos0-dup-set",
+        "An outgoing MQTT 5 QoS 0 PUBLISH has DUP 1 (MQTT-3.3.1-2).";
+    LegacyQos0DupSet => "legacy-qos0-dup-set",
+        "An outgoing MQTT 3.1.1 QoS 0 PUBLISH has DUP 1 (MQTT 3.1.1 MQTT-3.3.1-2).";
+    Qos0WrittenQos1 => "qos0-written-qos1",
+        "An outgoing MQTT 5 QoS 0 PUBLISH has QoS bits 01 (MQTT-4.3.1-1).";
+    LegacyQos0WrittenQos1 => "legacy-qos0-written-qos1",
+        "An outgoing MQTT 3.1.1 QoS 0 PUBLISH has QoS bits 01 (MQTT 3.1.1 MQTT-4.3.1-1).";
+    ResponseTopicAltered => "response-topic-altered",
+        "An outgoing PUBLISH writes its Response Topic with the last byte replaced by '_' (MQTT-3.3.2-15).";
+    CorrelationDataAltered => "correlation-data-altered",
+        "An outgoing PUBLISH writes its Correlation Data with the last byte replaced by '_' (MQTT-3.3.2-16).";
+    UserPropertyValueAltered => "user-property-value-altered",
+        "An outgoing PUBLISH writes each User Property value with the last byte replaced by '_' (MQTT-3.3.2-17).";
+    UserPropertiesReversed => "user-properties-reversed",
+        "An outgoing PUBLISH writes its User Properties in reverse order (MQTT-3.3.2-18).";
+    EmptyFilterAccepted => "empty-filter-accepted",
+        "An empty MQTT 5 Topic Filter is read (MQTT-4.7.3-1).";
+    LegacyEmptyFilterAccepted => "legacy-empty-filter-accepted",
+        "An empty MQTT 3.1.1 Topic Filter is read (MQTT 3.1.1 MQTT-4.7.3-1).";
+    SubackCodeDropped => "suback-code-dropped",
+        "An MQTT 5 SUBACK of several filters omits the code of the last one (MQTT-3.8.4-6).";
+    LegacySubackCodesReversed => "legacy-suback-codes-reversed",
+        "An MQTT 3.1.1 SUBACK writes its return codes in reverse order (MQTT 3.1.1 MQTT-3.9.3-1).";
+    PubackReasonNotPuback => "puback-reason-not-puback",
+        "The PUBACK of a publication without subscribers carries 0x92, not a PUBACK reason (MQTT-3.4.2-1).";
+    RefusalSessionPresent => "refusal-session-present",
+        "An MQTT 5 refusal CONNACK has Session Present 1 (MQTT-3.2.2-6).";
+    LegacyRefusalSessionPresent => "legacy-refusal-session-present",
+        "An MQTT 3.1.1 refusal CONNACK has Session Present 1 (MQTT 3.1.1 MQTT-3.2.2-4).";
+    DisconnectFlags0001Accepted => "disconnect-flags-0001-accepted",
+        "An MQTT 5 DISCONNECT with flags 0001 (0xE1) is read as a normal DISCONNECT (MQTT-3.14.1-1).";
+    LegacyDisconnectFlags0010Accepted => "legacy-disconnect-flags-0010-accepted",
+        "An MQTT 3.1.1 DISCONNECT with flags 0010 (0xE2) is read as a normal DISCONNECT (MQTT 3.1.1 MQTT-3.14.1-1).";
     LegacyWillWithoutFlag => "legacy-will-without-flag",
         "An MQTT 3.1.1 CONNECT without the Will Flag gets a Will on w/t (MQTT 3.1.1 MQTT-3.1.2-12).";
     ShareNameWildcardAccepted => "share-name-wildcard-accepted",
@@ -666,6 +704,47 @@ pub fn ack_identifier(version: Version, unsubscribe: bool, id: u16) -> u16 {
     }
 }
 
+/// Whether the selected mutant writes a Packet Identifier in an outgoing
+/// QoS 0 PUBLISH.
+pub fn qos0_identifier_written(version: Version) -> bool {
+    active(match version {
+        Version::V5 => Mutant::Qos0IdentifierWritten,
+        Version::V311 => Mutant::LegacyQos0IdentifierWritten,
+    })
+}
+
+/// The DUP and QoS bits the selected mutant gives an outgoing QoS 0
+/// PUBLISH.
+pub fn qos0_first_bits(version: Version) -> u8 {
+    let (dup, qos1) = match version {
+        Version::V5 => (Mutant::Qos0DupSet, Mutant::Qos0WrittenQos1),
+        Version::V311 => (Mutant::LegacyQos0DupSet, Mutant::LegacyQos0WrittenQos1),
+    };
+    if active(dup) {
+        8
+    } else if active(qos1) {
+        2
+    } else {
+        0
+    }
+}
+
+/// Replaces the last byte written with '_' under `mutant`.
+pub fn alter_last(header: &mut crate::net::FrameBytes, mutant: Mutant) {
+    if active(mutant) {
+        let at = header.len() - 1;
+        header[at] = b'_';
+    }
+}
+
+/// Whether the selected mutant reads an empty Topic Filter.
+pub fn empty_filter_accepted(version: Version) -> bool {
+    active(match version {
+        Version::V5 => Mutant::EmptyFilterAccepted,
+        Version::V311 => Mutant::LegacyEmptyFilterAccepted,
+    })
+}
+
 /// The Will Retain of a stored Will under the selected mutant.
 pub fn will_retain(version: Version, retain: bool) -> bool {
     let mutant = match version {
@@ -853,6 +932,8 @@ pub fn reserved_flags_accepted(first: u8) -> bool {
         0xa3 => active(Mutant::UnsubscribeFlags0011Accepted),
         0xa0 => active(Mutant::UnsubscribeFlags0000Accepted),
         0xf1 => active(Mutant::AuthFlags0001Accepted),
+        0xe1 => active(Mutant::DisconnectFlags0001Accepted),
+        0xe2 => active(Mutant::LegacyDisconnectFlags0010Accepted),
         // QoS bits 11: the header lets it through for either version's
         // mutant; `publish_qos3` then reads it at its version.
         0x30..=0x3f if (first >> 1) & 3 == 3 => {

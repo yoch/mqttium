@@ -665,6 +665,49 @@ fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
     );
 }
 
+/// A DISCONNECT with reserved flags set is malformed, not a normal
+/// DISCONNECT: the Will is published.
+fn will_after_malformed_disconnect(level: u8, first: u8) -> Vec<Vec<u8>> {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"will-subscriber");
+    subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
+    let mut publisher = connected(&broker, level, b"will-marker");
+    let mut will = Client::open(&broker);
+    will.send(&will_connect(level, b"will-flags", b"w/t"));
+    assert!(
+        is_success(&will.read()),
+        "conformance-guard: will-connected"
+    );
+    will.send(&[first, 0]);
+    let read = will.read();
+    assert!(
+        read == Read1::Closed
+            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
+        "conformance-guard: closed ({read:02x?})"
+    );
+    rounds(&mut subscriber, &mut publisher, level, b"w/t")
+}
+
+#[test]
+fn a_disconnect_with_reserved_flags_is_malformed() {
+    let payloads = will_after_malformed_disconnect(V5, 0xe1);
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-assert: disconnect-flags-malformed ({} markers, no Will)",
+        payloads.len()
+    );
+}
+
+#[test]
+fn a_legacy_disconnect_with_reserved_flags_is_malformed() {
+    let payloads = will_after_malformed_disconnect(V311, 0xe2);
+    assert!(
+        payloads.iter().any(|p| p == b"gone"),
+        "conformance-assert: legacy-disconnect-flags-malformed ({} markers, no Will)",
+        payloads.len()
+    );
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
