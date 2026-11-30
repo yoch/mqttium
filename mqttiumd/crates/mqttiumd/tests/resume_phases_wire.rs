@@ -645,8 +645,8 @@ fn a_sent_qos2_publish_is_not_expired_on_resume() {
 
 /// MQTT-4.3.3-5: a QoS 2 delivery reaches its PUBREL, which the subscriber
 /// reads and does not answer with PUBCOMP; it goes away and resumes on the
-/// same broker process. The PUBREL is sent again before a fresh marker: it
-/// was still unacknowledged. After the PUBCOMP, nothing of it comes again.
+/// same broker process. The PUBREL is sent again within forty PINGREQ
+/// rounds: it was still unacknowledged. After the PUBCOMP, nothing of it comes again.
 #[test]
 fn an_unanswered_pubrel_is_sent_again_on_resume() {
     let dir = temp_dir("pubrel-kept");
@@ -674,12 +674,16 @@ fn an_unanswered_pubrel_is_sent_again_on_resume() {
     drop(subscriber);
     let (mut subscriber, present) = Client::connect(broker.addr, V5, "pubrel-kept", false);
     assert!(present, "conformance-guard: session-resumed");
-    let before = read_up_to_marker(&mut subscriber, &mut publisher, 52, b"m1");
+    // Forty PINGREQ rounds, each ended by its PINGRESP: a PUBREL held back
+    // would also hold every later delivery, so no marker is awaited here.
+    let again = subscriber.ping_rounds(40, |first, body| {
+        first == 0x62 && body[..2] == r_id.to_be_bytes()
+    });
     assert!(
-        before
+        again
             .iter()
             .any(|(first, body)| *first == 0x62 && body[..2] == r_id.to_be_bytes()),
-        "conformance-assert: pubrel-unacknowledged-until-pubcomp (before the marker: {before:02x?})"
+        "conformance-assert: pubrel-unacknowledged-until-pubcomp (in 40 rounds: {again:02x?})"
     );
     subscriber.ack(0x70, r_id);
     let after = read_up_to_marker(&mut subscriber, &mut publisher, 53, b"m2");

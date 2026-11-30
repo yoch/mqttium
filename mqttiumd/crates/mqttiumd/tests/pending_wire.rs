@@ -1222,6 +1222,29 @@ fn a_suback_code_is_the_qos_granted() {
     );
 }
 
+/// MQTT-3.1.2-6: a CONNECT with Clean Start 0 and a ClientID that no session
+/// has is accepted with Session Present 0, and the session it created is
+/// there for the next connection (Session Present 1).
+#[test]
+fn clean_start_0_without_a_session_creates_a_new_one() {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker);
+    client.send(&connect_v5(0x00, &EXPIRY_300, b"cs0-new"));
+    let read = client.read();
+    assert!(
+        matches!(&read, Read1::Packet(0x20, body) if body.len() >= 2 && body[..2] == [0, 0]),
+        "conformance-assert: new-session-created ({read:02x?})"
+    );
+    client.send(&[0xe0, 0]);
+    assert_eq!(
+        client.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let (_again, present) = session(&broker, 0x00, b"cs0-new");
+    assert!(present, "the session created is resumed");
+}
+
 #[test]
 fn clean_start_is_processed_both_ways() {
     let broker = Broker::start();

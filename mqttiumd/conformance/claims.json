@@ -3956,6 +3956,23 @@
     },
     {
       "version": "5.0",
+      "statement": "MQTT-3.1.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "clean_start_0_without_a_session_creates_a_new_one",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "clean_start_0_without_a_session_creates_a_new_one"
+      },
+      "assertion": "new-session-created",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-6.mutant"
+      },
+      "mutant_does": "A CONNECT with Clean Start 0 whose ClientID has no session creates none: it is refused with CONNACK 0x80"
+    },
+    {
+      "version": "5.0",
       "statement": "MQTT-3.2.2-3",
       "witness": {
         "kind": "native",
