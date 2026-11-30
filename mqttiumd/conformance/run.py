@@ -252,9 +252,17 @@ class Builder:
     log and the seconds of each."""
 
     def __init__(self, out: Path, target: Path):
-        self.out, self.target = out, target
+        self.out, self.base_target = out, target
         self.log: list[dict] = []
         self.done: dict = {}
+
+    def target(self, tree: Path) -> Path:
+        """The checkout and a mutant worktree never share a target directory:
+        cargo names a workspace crate's artifacts without its path, so a
+        build in one tree can leave the other's fingerprint fresh over the
+        other's artifact (seen on 30 November 2026: a core baseline that ran
+        the mutated test binary)."""
+        return self.base_target if tree == REPO else self.base_target.with_name(self.base_target.name + "-mutant")
 
     def run(self, label: str, tree: Path, argv: list[str]) -> tuple[bool, float]:
         key = (label, str(tree), tuple(argv))
@@ -264,7 +272,7 @@ class Builder:
         log.parent.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
         with log.open("w") as handle:
-            done = subprocess.run([*argv, "--target-dir", str(self.target)], cwd=tree / "mqttiumd",
+            done = subprocess.run([*argv, "--target-dir", str(self.target(tree))], cwd=tree / "mqttiumd",
                                   env=clean_env(), stdout=handle, stderr=subprocess.STDOUT)
         seconds = round(time.monotonic() - started, 1)
         ok = done.returncode == 0
@@ -286,7 +294,7 @@ class Builder:
             return None, info
         if fresh:
             kept.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.target / "debug" / "mqttiumd", kept)
+            shutil.copy2(self.target(tree) / "debug" / "mqttiumd", kept)
         info["binary_sha256"] = sha256(kept)
         return kept, info
 
@@ -343,7 +351,7 @@ def play_native(claim, tree: Path, label: str, builder: Builder, work: Path, fea
     if not ok:
         return result
     run = [*base, "--", "--exact", witness["path"], "--nocapture", "--test-threads", "1"]
-    argv = [*base, "--target-dir", str(builder.target), *run[len(base):]]
+    argv = [*base, "--target-dir", str(builder.target(tree)), *run[len(base):]]
     env = clean_env(**({"MQTTIUMD_MUTANT": mutant} if mutant else {}))
     started = time.monotonic()
     try:
