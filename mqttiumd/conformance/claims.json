@@ -2653,6 +2653,108 @@
         "runtime": "unsuback-user-property"
       },
       "mutant_does": "The UNSUBACK carries a User Property beyond the peer limit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-14",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_will_with_will_retain_0_leaves_no_retained_message",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_will_with_will_retain_0_leaves_no_retained_message"
+      },
+      "assertion": "will-not-retained",
+      "mutant": {
+        "runtime": "will-retain-forced"
+      },
+      "mutant_does": "A Will with Will Retain 0 is stored with Will Retain 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-16",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_will_with_will_retain_0_leaves_no_retained_message",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_will_with_will_retain_0_leaves_no_retained_message"
+      },
+      "assertion": "legacy-will-not-retained",
+      "mutant": {
+        "runtime": "legacy-will-retain-forced"
+      },
+      "mutant_does": "A 3.1.1 Will with Will Retain 0 is stored with Will Retain 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.1.2-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_connection_without_a_will_publishes_none_when_lost",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_connection_without_a_will_publishes_none_when_lost"
+      },
+      "assertion": "no-will-no-publication",
+      "mutant": {
+        "runtime": "legacy-will-without-flag"
+      },
+      "mutant_does": "A 3.1.1 CONNECT without the Will Flag gets a Will"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_non_retained_publish_leaves_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_non_retained_publish_leaves_the_retained_message"
+      },
+      "assertion": "non-retained-keeps-retained",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-8-non-retained.mutant"
+      },
+      "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-12",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_non_retained_publish_leaves_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_non_retained_publish_leaves_the_retained_message"
+      },
+      "assertion": "legacy-non-retained-keeps-retained",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-8-non-retained.mutant"
+      },
+      "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_qos0_retained_publish_discards_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_qos0_retained_publish_discards_the_retained_message"
+      },
+      "assertion": "legacy-qos0-retained-discards",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-qos0-retained.mutant"
+      },
+      "mutant_does": "A QoS 0 retained PUBLISH takes the plain QoS 0 path"
     }
   ]
 }

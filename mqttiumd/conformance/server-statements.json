@@ -492,12 +492,17 @@
         "id": "MQTT-3.1.2-14",
         "feature": "will",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_will_with_will_retain_0_leaves_no_retained_message",
+            "assertion": "will-not-retained"
+          }
         ],
-        "note": "The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_will_with_will_retain_0_leaves_no_retained_message`): a Will with Will Retain 0 is published after a lost connection (guard, 40 marker rounds); a later subscriber of its topic reads first a live publication sent after its SUBACK, not a retained Will (`will-not-retained`). Runtime mutant `will-retain-forced`. (`codec::client_connect`, the retain bit of the WillSpec that `plan_will_page` follows). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page) The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
       },
       {
         "id": "MQTT-3.1.2-15",
@@ -1490,12 +1495,17 @@
         "id": "MQTT-3.3.1-8",
         "feature": "retained",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_non_retained_publish_leaves_the_retained_message",
+            "assertion": "non-retained-keeps-retained"
+          }
         ],
-        "note": "Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_non_retained_publish_leaves_the_retained_message`): after a retained \"old\" and a non-retained \"plain\" on the same topic, a later subscriber reads first the retained \"old\" (RETAIN 1), before a live publication sent after its SUBACK (`non-retained-keeps-retained`). Core diff mutant `MQTT-3.3.1-8-non-retained.mutant`. A non-retained QoS 0 PUBLISH (plan_qos0_packet) is not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission) Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
       },
       {
         "id": "MQTT-3.3.1-9",
@@ -4583,12 +4593,17 @@
         "id": "MQTT-3.1.2-12",
         "feature": "will",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:finish_close"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_legacy_connection_without_a_will_publishes_none_when_lost",
+            "assertion": "no-will-no-publication"
+          }
         ],
-        "note": "Without a Will no Will operation is opened for the connection; no test asserts the absence of a publication at its end."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_connection_without_a_will_publishes_none_when_lost`, level 4): a control connection with a Will, lost, shows its Will within 40 marker rounds (guard); a connection without the Will Flag, lost the same way, leaves 40 rounds of markers only (`no-will-no-publication`). Runtime mutant `legacy-will-without-flag`. The absence is bounded by the rounds the control needed, not proven for all time. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:finish_close) Without a Will no Will operation is opened for the connection; no test asserts the absence of a publication at its end."
       },
       {
         "id": "MQTT-3.1.2-13",
@@ -4645,12 +4660,17 @@
         "id": "MQTT-3.1.2-16",
         "feature": "will",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_legacy_will_with_will_retain_0_leaves_no_retained_message",
+            "assertion": "legacy-will-not-retained"
+          }
         ],
-        "note": "The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_will_with_will_retain_0_leaves_no_retained_message`, level 4): as the 5.0 row (`legacy-will-not-retained`). Runtime mutant `legacy-will-retain-forced`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/will.rs:plan_will_page) The retain bit of the stored Will selects the retained admission; no test asserts that a Will with Will Retain 0 leaves no retained message."
       },
       {
         "id": "MQTT-3.1.2-17",
@@ -5266,12 +5286,17 @@
         "id": "MQTT-3.3.1-7",
         "feature": "retained",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_qos0_retained_publish_discards_the_retained_message",
+            "assertion": "legacy-qos0-retained-discards"
+          }
         ],
-        "note": "A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_qos0_retained_publish_discards_the_retained_message`, level 4): after a retained QoS 1 \"old\", a QoS 0 retained \"new\" then a SUBSCRIBE of the topic on the same connection: the first PUBLISH it reads is not \"old\" (`legacy-qos0-retained-discards`). Core diff mutant `MQTT-3.3.1-7-qos0-retained.mutant`. The SHOULD (store the QoS 0 message) is not asserted. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_retained_qos0) A QoS 0 retained publication takes a durable command of its own (`plan_retained_qos0`, asserted by `a_retained_qos0_occurrence_has_a_durable_command_without_an_mqtt_identifier`) that replaces the retained value of its topic. No test replaces an existing retained message with a QoS 0 one that has a payload: `retained_survives_without_targets_and_producer` stores each QoS in an empty store, `retained_replacement_clear_and_replay_freeze` replaces with QoS 2 then QoS 1, and the only QoS 0 publication onto an existing retained value is the zero-length one of `collected_retained_identities_never_execute_again`, after which nothing is retained (independent audit of 8e4303d, 21 November 2026)."
       },
       {
         "id": "MQTT-3.3.1-8",
@@ -5345,12 +5370,17 @@
         "id": "MQTT-3.3.1-12",
         "feature": "retained",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_non_retained_publish_leaves_the_retained_message",
+            "assertion": "legacy-non-retained-keeps-retained"
+          }
         ],
-        "note": "Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_non_retained_publish_leaves_the_retained_message`, level 4): as the 5.0 MQTT-3.3.1-8 row, whose diff mutant it shares (the core decision is the same) (`legacy-non-retained-keeps-retained`). Core diff mutant `MQTT-3.3.1-8-non-retained.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission) Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
       },
       {
         "id": "MQTT-3.3.2-1",
