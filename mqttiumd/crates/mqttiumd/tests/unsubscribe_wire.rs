@@ -255,6 +255,35 @@ impl Client {
         assert_eq!(first, 0xd0, "a PINGRESP");
     }
 
+    /// Rounds of PINGREQ, each read up to its PINGRESP, 50 ms apart: at
+    /// most `rounds`, or until a packet read satisfies `wanted`. Returns the
+    /// packets other than PINGRESP. The broker may answer a PINGREQ before a
+    /// packet that waits for a store commit (a PUBREL), so a single PINGRESP
+    /// is no fence for it; every round ends on a positive marker, never on a
+    /// read that times out.
+    fn ping_rounds(
+        &mut self,
+        rounds: usize,
+        wanted: impl Fn(u8, &[u8]) -> bool,
+    ) -> Vec<(u8, Vec<u8>)> {
+        let mut read = Vec::new();
+        for _ in 0..rounds {
+            self.send(&[0xc0, 0]);
+            loop {
+                let (first, body) = self.read();
+                if first == 0xd0 {
+                    break;
+                }
+                read.push((first, body));
+            }
+            if read.iter().any(|(first, body)| wanted(*first, body)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        read
+    }
+
     fn decode_publish(&self, first: u8, body: &[u8]) -> Publish {
         let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
         let topic = String::from_utf8(body[2..2 + length].to_vec()).expect("a UTF-8 topic");
@@ -327,19 +356,19 @@ fn unsubscribe_lets_a_started_qos2_delivery_reach_pubrel(level: u8) {
     let (mut subscriber, mut publisher) = subscribed(&broker, level, "started-qos2", 2);
     let packet_id = start_then_unsubscribe(&mut subscriber, &mut publisher, 2);
     // The exchange started before the UNSUBSCRIBE goes on: a successful
-    // PUBREC is answered by the PUBREL of the same identifier, read before
-    // the PINGRESP that follows it.
+    // PUBREC is answered by the PUBREL of the same identifier, and by nothing
+    // else, within rounds of PINGREQ.
     subscriber.ack(0x50, packet_id);
-    subscriber.send(&[0xc0, 0]);
-    let (first, body) = subscriber.read();
+    let read = subscriber.ping_rounds(40, |first, _| first == 0x62);
     assert!(
-        first == 0x62 && body[..2] == packet_id.to_be_bytes() && (body.len() == 2 || body[2] == 0),
+        read.len() == 1
+            && read[0].0 == 0x62
+            && read[0].1[..2] == packet_id.to_be_bytes()
+            && (read[0].1.len() == 2 || read[0].1[2] == 0),
         "conformance-assert: started-qos2-completes (expected PUBREL({packet_id}) with success, \
-         got {first:#04x} {body:02x?})"
+         read {read:02x?})"
     );
     subscriber.ack(0x70, packet_id);
-    let (first, _) = subscriber.read();
-    assert_eq!(first, 0xd0, "the PINGRESP after the PUBREL");
     subscriber.ping();
 }
 

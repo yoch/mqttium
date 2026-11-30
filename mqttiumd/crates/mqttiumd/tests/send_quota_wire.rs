@@ -242,6 +242,35 @@ impl Client {
         assert_eq!(first, 0xd0, "a PINGRESP");
     }
 
+    /// Rounds of PINGREQ, each read up to its PINGRESP, 50 ms apart: at
+    /// most `rounds`, or until a packet read satisfies `wanted`. Returns the
+    /// packets other than PINGRESP. The broker may answer a PINGREQ before a
+    /// packet that waits for a store commit (a PUBREL), so a single PINGRESP
+    /// is no fence for it; every round ends on a positive marker, never on a
+    /// read that times out.
+    fn ping_rounds(
+        &mut self,
+        rounds: usize,
+        wanted: impl Fn(u8, &[u8]) -> bool,
+    ) -> Vec<(u8, Vec<u8>)> {
+        let mut read = Vec::new();
+        for _ in 0..rounds {
+            self.send(&[0xc0, 0]);
+            loop {
+                let (first, body) = self.read();
+                if first == 0xd0 {
+                    break;
+                }
+                read.push((first, body));
+            }
+            if read.iter().any(|(first, body)| wanted(*first, body)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        read
+    }
+
     fn decode_publish(&self, first: u8, body: &[u8]) -> Publish {
         let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
         let topic = String::from_utf8(body[2..2 + length].to_vec()).expect("a UTF-8 topic");
@@ -286,16 +315,13 @@ fn a_pubrel_is_not_delayed_by_a_full_publish_window() {
     let broker = Broker::start("zero-quota-pubrel");
     let (mut subscriber, _publisher, packet_id) = full_window(&broker, "quota-pubrel");
     // Window still full (the PUBREL keeps the reservation until PUBCOMP):
-    // the PUBREL answering the PUBREC comes before the PINGRESP that follows.
+    // the PUBREC is answered by its PUBREL within rounds of PINGREQ.
     subscriber.ack(0x50, packet_id);
-    subscriber.send(&[0xc0, 0]);
-    let (first, body) = subscriber.read();
+    let read = subscriber.ping_rounds(40, |first, _| first == 0x62);
     assert!(
-        first == 0x62 && body[..2] == packet_id.to_be_bytes(),
-        "conformance-assert: pubrel-at-zero-quota (expected PUBREL({packet_id}), got {first:#04x} {body:02x?})"
+        read.len() == 1 && read[0].0 == 0x62 && read[0].1[..2] == packet_id.to_be_bytes(),
+        "conformance-assert: pubrel-at-zero-quota (expected PUBREL({packet_id}) alone, read {read:02x?})"
     );
-    let (first, _) = subscriber.read();
-    assert_eq!(first, 0xd0, "the PINGRESP after the PUBREL");
     // PUBCOMP frees the window: the waiting QoS 1 PUBLISH comes next.
     subscriber.ack(0x70, packet_id);
     let (first, body) = subscriber.read();
