@@ -243,6 +243,14 @@ impl FooterKey {
     }
 }
 
+/// Whether two footer tags are equal, in a time that does not depend on
+/// where they differ (an OR of XORs, review 2, B3). Timing matters little
+/// here, an attacker cannot observe a recovery, but it costs nothing.
+fn tags_equal(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
+}
+
 /// Draws the secret of a new log from the operating system.
 fn fresh_footer_key() -> Result<[u8; FOOTER_KEY_LEN], OpenError> {
     let mut key = [0u8; FOOTER_KEY_LEN];
@@ -1370,7 +1378,7 @@ fn has_conflicting_frame_footer(
                             && (computed_start > pos
                                 || (computed_start == pos
                                     && declared_len.is_some_and(|declared| body_len != declared)))
-                            && tag == key.footer_tag(computed_start, body_len)
+                            && tags_equal(tag, &key.footer_tag(computed_start, body_len))
                         {
                             return Ok(true);
                         }
@@ -1487,7 +1495,7 @@ fn replay_wal(
         if actual_crc != expected_crc
             || trailer_len as usize != body_len
             || footer_magic != FRAME_FOOTER_MAGIC
-            || footer_tag != key.footer_tag(pos, body_len as u32)
+            || !tags_equal(footer_tag, &key.footer_tag(pos, body_len as u32))
         {
             if (pos + total_frame == file_len
                 || remaining_is_all_zero(file, pos + total_frame, file_len)?)
@@ -1681,7 +1689,22 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
 
 #[cfg(test)]
 mod tests {
-    use super::{FooterKey, crc32c};
+    use super::{FooterKey, crc32c, tags_equal};
+
+    /// The comparison of two tags: equal only when every byte is, whichever
+    /// byte differs, and never for tags of different lengths.
+    #[test]
+    fn tags_are_equal_only_when_every_byte_is() {
+        let tag = FooterKey::new(&[7; 16]).footer_tag(44, 100);
+        assert!(tags_equal(&tag, &tag));
+        for at in 0..tag.len() {
+            let mut other = tag;
+            other[at] ^= 0x80;
+            assert!(!tags_equal(&tag, &other), "byte {at}");
+        }
+        assert!(!tags_equal(&tag, &tag[..11]));
+        assert!(tags_equal(&[], &[]));
+    }
 
     /// RFC 4231, test cases 1 and 2: the HMAC-SHA-256 built on `sha2`.
     #[test]
