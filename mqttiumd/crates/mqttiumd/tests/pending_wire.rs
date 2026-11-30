@@ -1369,6 +1369,36 @@ fn a_session_with_an_expiry_is_kept_after_its_connection_closes() {
 }
 
 #[test]
+fn a_message_is_added_to_an_offline_matching_session() {
+    let broker = Broker::start();
+    let (mut first, _) = session(&broker, 0x02, b"offline-client");
+    subscribe(&mut first, V5, 1, b"of/t", 1, 1);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let mut publisher = connected(&broker, V5, b"offline-publisher");
+    publish_acknowledged(&mut publisher, V5, 4, b"of/t", &[], b"owed");
+    let (mut second, present) = session(&broker, 0x00, b"offline-client");
+    assert!(present, "conformance-guard: resumed");
+    let delivered = subscribe_resumed(&mut second, V5, b"of/marker", b"of/t", b"owed")
+        || delivered_within_markers(
+            &mut second,
+            &mut publisher,
+            V5,
+            b"of/marker",
+            b"of/t",
+            b"owed",
+        );
+    assert!(
+        delivered,
+        "conformance-assert: offline-session-gets-message"
+    );
+}
+
+#[test]
 fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     let broker = Broker::start();
     let (mut first, _) = session(&broker, 0x02, b"expiry-client");
