@@ -349,6 +349,12 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
 }
 
 fn main() {
+    // A conformance mutant is read once, before anything runs: an unknown
+    // name stops the executable here (src/mutant.rs).
+    #[cfg(feature = "mutants")]
+    if let Some(mutant) = mqttiumd::mutant::selected() {
+        eprintln!("mqttiumd mutant selected: {}", mutant.name());
+    }
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().is_some_and(|arg| arg == "check-config") {
         let paths: Vec<String> = args.skip(1).collect();

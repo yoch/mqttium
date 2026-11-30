@@ -389,7 +389,7 @@ impl Peer {
     fn keep_alive_deadline(&self, started: Instant) -> Option<Instant> {
         (self.keep_alive != 0).then(|| {
             self.last_heard_or_packet(started)
-                + Duration::from_millis(u64::from(self.keep_alive) * 1500)
+                + Duration::from_millis(keep_alive_ms(self.keep_alive))
         })
     }
 
@@ -1876,6 +1876,8 @@ impl Runtime<'_> {
         if bytes.len() > p.max_packet as usize {
             return self.close(generation, "outgoing_packet_limit");
         }
+        #[cfg(feature = "mutants")]
+        let bytes = crate::mutant::assembled_suback(version, requests.unsubscribe, bytes);
         let write = net::Write {
             expiry: None,
             correlation: None,
@@ -2126,11 +2128,32 @@ impl Runtime<'_> {
                 Some(value) => value,
                 None => self.session_now()?,
             };
+            #[cfg(feature = "mutants")]
+            let will_disconnect = if will_disconnect == Some(false)
+                && peer.will_managed
+                && crate::mutant::active(match peer.version {
+                    Some(codec::Version::V311) => {
+                        crate::mutant::Mutant::LegacyWillKeptAfterDisconnect
+                    }
+                    _ => crate::mutant::Mutant::WillKeptAfterNormalDisconnect,
+                }) {
+                None
+            } else {
+                will_disconnect
+            };
             let intent = CloseIntent {
                 expiry: disconnect_expiry.unwrap_or(peer.connect_expiry),
                 observed_at,
                 explicit: disconnect_expiry.is_some(),
-                will: peer.will_managed.then_some(will_disconnect.unwrap_or(true)),
+                will: peer.will_managed.then_some(will_disconnect.unwrap_or({
+                    #[cfg(feature = "mutants")]
+                    let on_loss = !(peer.will_managed
+                        && will_disconnect.is_none()
+                        && crate::mutant::active(crate::mutant::Mutant::WillNotPublishedOnLoss));
+                    #[cfg(not(feature = "mutants"))]
+                    let on_loss = true;
+                    on_loss
+                })),
             };
             for pending in self
                 .session_requests
@@ -4913,7 +4936,16 @@ impl Runtime<'_> {
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
         // The old transport closes before the new Will/Open can be accepted.
         if let Some(peer) = self.peers.get_mut(&old) {
-            if peer.version == Some(codec::Version::V311) {
+            #[cfg(feature = "mutants")]
+            let legacy_close = (peer.version == Some(codec::Version::V311)
+                && !crate::mutant::active(crate::mutant::Mutant::LegacyTakeoverDisconnect))
+                || (peer.version == Some(codec::Version::V5)
+                    && crate::mutant::active(
+                        crate::mutant::Mutant::TakeoverClosedWithoutDisconnect,
+                    ));
+            #[cfg(not(feature = "mutants"))]
+            let legacy_close = peer.version == Some(codec::Version::V311);
+            if legacy_close {
                 return self.close(old, "session_taken_over");
             }
             let bytes = codec::disconnect_reason(0x8e);
@@ -5072,7 +5104,15 @@ impl Runtime<'_> {
                     })
                     .is_ok()
             {
-                peer.set_closing(("not_authorized", Instant::now()));
+                #[cfg(feature = "mutants")]
+                let kept_open = before_connack.is_some()
+                    && version == Version::V5
+                    && crate::mutant::active(crate::mutant::Mutant::AuthorizationRefusalKeptOpen);
+                #[cfg(not(feature = "mutants"))]
+                let kept_open = false;
+                if !kept_open {
+                    peer.set_closing(("not_authorized", Instant::now()));
+                }
                 self.pending_peers.insert(generation);
                 return Ok(());
             }
@@ -5107,7 +5147,14 @@ impl Runtime<'_> {
             && p.closing().is_none()
         {
             let bytes = codec::disconnect_reason(reason);
-            if bytes.len() <= p.max_packet_bytes()
+            let limit = p.max_packet_bytes();
+            #[cfg(feature = "mutants")]
+            let limit = if crate::mutant::refusal_unbounded() {
+                usize::MAX
+            } else {
+                limit
+            };
+            if bytes.len() <= limit
                 && p.io
                     .try_send_outgoing(net::Write {
                         expiry: None,
@@ -5146,7 +5193,32 @@ impl Runtime<'_> {
         if has_wire_progress {
             self.wire_progress(generation)?;
         }
-        if first >> 4 == 1 && version.is_some() {
+        if first >> 4 == 1
+            && let Some(version) = version
+        {
+            #[cfg(feature = "mutants")]
+            if crate::mutant::second_connect_ignored(version) {
+                return Ok(());
+            }
+            #[cfg(feature = "mutants")]
+            if version == codec::Version::V5
+                && crate::mutant::active(crate::mutant::Mutant::SecondConnectAnswered)
+                && let Some(p) = self.peers.get_mut(&generation)
+                && p.io
+                    .try_send_outgoing(net::Write {
+                        expiry: None,
+                        correlation: None,
+                        bytes: net::FrameBytes::from(vec![0x20, 3, 0, 0, 0]),
+                        payload: None,
+                        report: net::WriteReport::Complete,
+                    })
+                    .is_ok()
+            {
+                p.set_closing(("second_connect", Instant::now()));
+                self.pending_peers.insert(generation);
+                return Ok(());
+            }
+            let _ = version;
             return self.close(generation, "second_connect");
         }
         // The Maximum Packet Size of the CONNACK binds every later packet
@@ -5182,6 +5254,20 @@ impl Runtime<'_> {
                     } else {
                         error.peer_maximum()
                     };
+                    #[cfg(feature = "mutants")]
+                    let cap = cap.map(|cap| {
+                        if crate::mutant::refusal_unbounded() {
+                            u32::MAX
+                        } else {
+                            cap
+                        }
+                    });
+                    #[cfg(feature = "mutants")]
+                    let cap = cap.or_else(|| {
+                        (!p.connected)
+                            .then(|| crate::mutant::malformed_legacy_connect_cap(first, &body))
+                            .flatten()
+                    });
                     let response_version = version
                         .or_else(|| {
                             (first >> 4 == 1)
@@ -5189,9 +5275,17 @@ impl Runtime<'_> {
                                 .flatten()
                         })
                         .unwrap_or_default();
+                    #[cfg(feature = "mutants")]
+                    let before_connack = !p.connected
+                        && !(p.pending
+                            && crate::mutant::any_of(&[
+                                crate::mutant::Mutant::DisconnectBeforeConnack,
+                            ]));
+                    #[cfg(not(feature = "mutants"))]
+                    let before_connack = !p.connected;
                     if let Some(cap) = cap
                         && let Some(bytes) =
-                            codec::refusal_for(response_version, error, !p.connected)
+                            codec::refusal_for(response_version, error, before_connack)
                         && bytes.len() <= cap as usize
                         && p.io
                             .try_send_outgoing(net::Write {
@@ -5203,7 +5297,23 @@ impl Runtime<'_> {
                             })
                             .is_ok()
                     {
-                        p.set_closing(("packet_refused", Instant::now()));
+                        #[cfg(feature = "mutants")]
+                        let kept_open = (!p.connected
+                            && crate::mutant::refusal_kept_open(response_version, error.code()))
+                            || (p.connected
+                                && crate::mutant::connected_refusal_kept_open(
+                                    response_version,
+                                    error.reason_code(),
+                                ));
+                        #[cfg(not(feature = "mutants"))]
+                        let kept_open = false;
+                        if !kept_open {
+                            p.set_closing(("packet_refused", Instant::now()));
+                        }
+                        #[cfg(feature = "mutants")]
+                        if !p.connected && first >> 4 == 1 {
+                            crate::mutant::note_refused_connect(response_version);
+                        }
                         self.pending_peers.insert(generation);
                         return Ok(());
                     }
@@ -5267,6 +5377,15 @@ impl Runtime<'_> {
                     _ => {}
                 }
                 if let Some(stage) = refused_stage {
+                    #[cfg(feature = "mutants")]
+                    if stage == "publish"
+                        && version == Some(codec::Version::V311)
+                        && crate::mutant::active(
+                            crate::mutant::Mutant::LegacyUnauthorizedPublishDropped,
+                        )
+                    {
+                        return Ok(());
+                    }
                     return self.authorization_refusal(generation, stage, None);
                 }
                 if filters_denied {
@@ -5880,6 +5999,13 @@ impl Runtime<'_> {
                                             let c = p.cold.as_deref();
                                             (
                                                 c.is_some_and(|c| {
+                                                    #[cfg(feature = "mutants")]
+                                                    if c.closing.is_some()
+                                                        && !p.connected
+                                                        && crate::mutant::refused_input_read()
+                                                    {
+                                                        return c.requests.is_some();
+                                                    }
                                                     c.closing.is_some() || c.requests.is_some()
                                                 }),
                                                 p.pending,
@@ -5893,6 +6019,11 @@ impl Runtime<'_> {
                                     stopped_early = true;
                                     break;
                                 }
+                                #[cfg(feature = "mutants")]
+                                let peer_pending = peer_pending
+                                    && !crate::mutant::active(
+                                        crate::mutant::Mutant::DisconnectBeforeConnack,
+                                    );
                                 total_drained += 1;
                                 match incoming {
                                     net::Incoming::Authenticated { elapsed } => {
@@ -6023,6 +6154,13 @@ impl Runtime<'_> {
                             let incoming = match self.peers.get_mut(&generation) {
                                 Some(p)
                                     if p.cold.as_deref().is_some_and(|c| {
+                                        #[cfg(feature = "mutants")]
+                                        if c.closing.is_some()
+                                            && !p.connected
+                                            && crate::mutant::refused_input_read()
+                                        {
+                                            return c.requests.is_some();
+                                        }
                                         c.closing.is_some() || c.requests.is_some()
                                     }) =>
                                 {
@@ -6127,9 +6265,20 @@ impl Runtime<'_> {
                                     body,
                                     observed,
                                 }) => {
-                                    if first >> 4 != 14
+                                    #[cfg(feature = "mutants")]
+                                    let held = first >> 4 != 14
                                         && self.peers.get(&generation).is_some_and(|p| p.pending)
-                                    {
+                                        && !crate::mutant::active(
+                                            crate::mutant::Mutant::DisconnectBeforeConnack,
+                                        )
+                                        && !(first >> 4 == 12
+                                            && crate::mutant::active(
+                                                crate::mutant::Mutant::PingreqBeforeConnack,
+                                            ));
+                                    #[cfg(not(feature = "mutants"))]
+                                    let held = first >> 4 != 14
+                                        && self.peers.get(&generation).is_some_and(|p| p.pending);
+                                    if held {
                                         self.peers
                                             .get_mut(&generation)
                                             .expect("checked peer")
@@ -6475,7 +6624,7 @@ impl Runtime<'_> {
                 // took a packet stands in only for a transport that
                 // has reported no reception.
                 && now.saturating_duration_since(last_heard_or_pkt)
-                    > Duration::from_millis(u64::from(p.keep_alive) * 1500)
+                    > Duration::from_millis(keep_alive_ms(p.keep_alive))
         {
             Some("keep_alive")
         } else {
@@ -7609,3 +7758,15 @@ pub use start::run;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+/// One and a half Keep Alive, in milliseconds: the silence after which a
+/// connection is closed (MQTT-3.1.2-22, with the client's value per
+/// MQTT-3.2.2-22).
+#[inline]
+fn keep_alive_ms(keep_alive: u16) -> u64 {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(crate::mutant::Mutant::KeepAliveFactorDoubled) {
+        return u64::from(keep_alive) * 3000;
+    }
+    u64::from(keep_alive) * 1500
+}

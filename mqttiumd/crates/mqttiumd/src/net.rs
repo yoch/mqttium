@@ -3206,6 +3206,14 @@ impl Parser {
                         body.extend_from_slice(&avail[header.encoded_len..total]);
                         source.advance_scratch(total);
                         self.consumed = self.consumed.wrapping_add(total);
+                        #[cfg(feature = "mutants")]
+                        {
+                            let rest = source.scratch_slice().len();
+                            if rest > 0 && crate::mutant::drop_concatenated_tail() {
+                                source.advance_scratch(rest);
+                                self.consumed = self.consumed.wrapping_add(rest);
+                            }
+                        }
                         let observed = self.observe(clock, cached_fixed);
                         return Ok(Some(Incoming::Packet {
                             first: header.first,
@@ -3314,6 +3322,13 @@ impl Parser {
         while state.offset < header.remaining {
             let count = source.pull_body(body, state.offset, header.remaining, true)?;
             if count == 0 {
+                #[cfg(feature = "mutants")]
+                if state.offset > 0
+                    && state.offset + 1 < state.body.len()
+                    && crate::mutant::lose_split_byte()
+                {
+                    state.offset += 1;
+                }
                 state.since.get_or_insert_with(Instant::now);
                 return Ok(None);
             }

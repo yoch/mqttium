@@ -1,0 +1,14 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..da28b4cf 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -3046,7 +3046,8 @@ impl Owner {
+             claim: claim.operation,
+             topic: topic.clone(),
+             payload: payload.clone(),
+-            dup: delivery.may_have_started,
++            // MUTANT MQTT-4.3.3-1: the first send of a QoS 2 PUBLISH has DUP set.
++            dup: delivery.may_have_started || delivery.qos == Qos::ExactlyOnce,
+             retain: delivery.retain,
+             expiry: delivery.expiry.clone(),
+             properties: delivery.properties.clone(),

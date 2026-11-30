@@ -1,0 +1,19 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..0d2d87c9 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2155,6 +2155,14 @@ impl Owner {
+         if !self.lifecycle.is_empty() {
+             return Err(blocked());
+         }
++        // MUTANT MQTT-3.3.4-10: a SUBSCRIBE or UNSUBSCRIBE waits, and so
++        // does its answer, while the connection's send quota is zero.
++        if self.pubsub.connection(connection).is_some_and(|i| {
++            self.pubsub.active(connection)
++                >= usize::from(self.pubsub.connections.as_slice()[i].receive_maximum)
++        }) {
++            return Err(blocked());
++        }
+         let (packet_id, subscribing) = match packet {
+             InboundPacket::Subscribe { packet_id, .. } => (*packet_id, true),
+             InboundPacket::Unsubscribe { packet_id, .. } => (*packet_id, false),

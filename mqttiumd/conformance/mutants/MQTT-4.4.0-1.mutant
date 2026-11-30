@@ -1,0 +1,18 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..e4d8d0d4 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -3042,7 +3042,12 @@ impl Owner {
+             delivery: delivery.id,
+             cause: delivery.cause,
+             qos: delivery.qos,
+-            packet_id: claim.packet_id,
++            // MUTANT MQTT-4.4.0-1: a PUBLISH sent again takes a new identifier.
++            packet_id: if delivery.may_have_started {
++                OutboundPacketId::new(claim.packet_id.get() ^ 0x4000).ok_or(IMPOSSIBLE)?
++            } else {
++                claim.packet_id
++            },
+             claim: claim.operation,
+             topic: topic.clone(),
+             payload: payload.clone(),

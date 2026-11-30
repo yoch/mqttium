@@ -2943,8 +2943,10 @@ impl EffectSink for ShardSink<'_> {
                     return SubmitResult::Accepted;
                 };
                 let version = sess.version;
-                let retain =
-                    retain && (version == Version::V5 || *cause == DeliveryCause::RetainedReplay);
+                let retain = retain
+                    && (version == Version::V5
+                        || *cause == DeliveryCause::RetainedReplay
+                        || codec::legacy_live_retain_kept());
                 let expiry_val = expiry.as_deref().copied();
                 let encoded = match codec::encode_delivery_segments(
                     version,
@@ -3234,7 +3236,9 @@ impl EffectSink for ShardSink<'_> {
                         topic,
                         payload,
                         *retain
-                            && (version == Version::V5 || *cause == DeliveryCause::RetainedReplay),
+                            && (version == Version::V5
+                                || *cause == DeliveryCause::RetainedReplay
+                                || codec::legacy_live_retain_kept()),
                         expiry_val.map(|v| v.interval),
                         properties.as_deref(),
                     ) {

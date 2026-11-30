@@ -177,6 +177,8 @@ fn flags(first: u8) -> Result<(), Error> {
     let low = first & 0x0f;
     match first >> 4 {
         0 => Err(malformed("ReservedPacketType")),
+        #[cfg(feature = "mutants")]
+        _ if crate::mutant::reserved_flags_accepted(first) => Ok(()),
         3 if (first >> 1) & 3 == 3 => Err(malformed("InvalidQos")),
         3 if (first >> 1) & 3 == 0 && first & 8 != 0 => Err(malformed("DupAtQosZero")),
         3 => Ok(()),
@@ -296,6 +298,10 @@ pub(crate) fn utf8(bytes: &[u8]) -> Result<(), Error> {
     if bytes.iter().all(|&b| (0x20..0x7f).contains(&b)) {
         return Ok(());
     }
+    #[cfg(feature = "mutants")]
+    if crate::mutant::utf8_accepted(bytes) {
+        return Ok(());
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| malformed("InvalidUtf8"))?;
     // MQTT forbids NUL; the experimental profile also rejects the disallowed
     // controls and noncharacters of MQTT 5 section 1.5.4. BOM is preserved.
@@ -325,7 +331,11 @@ pub(crate) fn topic(bytes: &[u8]) -> Result<(), Error> {
 /// The `$share/` form belongs to MQTT 5: in 3.1.1 such a filter is an
 /// ordinary one.
 fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
-    if bytes.is_empty() {
+    #[cfg(feature = "mutants")]
+    let empty_accepted = bytes.is_empty() && crate::mutant::empty_filter_accepted(version);
+    #[cfg(not(feature = "mutants"))]
+    let empty_accepted = false;
+    if bytes.is_empty() && !empty_accepted {
         return Err(protocol("EmptyTopicFilter"));
     }
     let shared_form = if version == Version::V5 {
@@ -339,6 +349,8 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
             .position(|b| *b == b'/')
             .ok_or_else(|| protocol("InvalidSharedFilter"))?;
         let group = &rest[..slash];
+        #[cfg(feature = "mutants")]
+        let group = crate::mutant::share_name(group);
         if group.is_empty()
             || group.iter().any(|b| matches!(b, b'+' | b'#'))
             || slash + 1 == rest.len()
@@ -351,9 +363,13 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
     };
     for (index, b) in bytes.iter().enumerate() {
         let boundary = index == 0 || bytes[index - 1] == b'/';
-        if (*b == b'#' && (!boundary || index + 1 != bytes.len()))
-            || (*b == b'+' && (!boundary || (index + 1 != bytes.len() && bytes[index + 1] != b'/')))
-        {
+        let hash_misplaced = *b == b'#' && (!boundary || index + 1 != bytes.len());
+        let plus_misplaced =
+            *b == b'+' && (!boundary || (index + 1 != bytes.len() && bytes[index + 1] != b'/'));
+        #[cfg(feature = "mutants")]
+        let (hash_misplaced, plus_misplaced) =
+            crate::mutant::misplaced_wildcards(version, hash_misplaced, plus_misplaced);
+        if hash_misplaced || plus_misplaced {
             return Err(protocol("InvalidTopicFilter"));
         }
     }
@@ -437,6 +453,19 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
         }
         0x03 | 0x08 | 0x12 | 0x15 | 0x1a | 0x1c | 0x1f => Property::Text(input.string()?),
         0x09 | 0x16 => Property::Binary(input.binary()?),
+        #[cfg(feature = "mutants")]
+        0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyUtf8Unchecked) => {
+            Property::Pair(input.binary()?, input.binary()?)
+        }
+        #[cfg(feature = "mutants")]
+        0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyNulAccepted) => {
+            let (name, value) = (input.binary()?, input.binary()?);
+            for text in [name, value] {
+                let without: Vec<u8> = text.iter().copied().filter(|b| *b != 0).collect();
+                utf8(&without)?;
+            }
+            Property::Pair(name, value)
+        }
         0x26 => Property::Pair(input.string()?, input.string()?),
         _ => return Err(malformed("UnknownProperty")),
     };
@@ -493,6 +522,16 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
         match (context, id, value) {
             (Context::Connect, 0x11, Property::Four(n)) => result.expiry = Some(n),
             (Context::Connect, 0x27, Property::Four(n)) => result.max_packet = Some(n),
+            #[cfg(feature = "mutants")]
+            (Context::Connect, 0x21, Property::Two(_))
+                if crate::mutant::active(crate::mutant::Mutant::ReceiveMaximumIgnored) => {}
+            #[cfg(feature = "mutants")]
+            (Context::Connect, 0x21, Property::Two(n))
+                if n < u16::MAX
+                    && crate::mutant::active(crate::mutant::Mutant::ReceiveMaximumPlusOne) =>
+            {
+                result.receive_maximum = Some(n + 1)
+            }
             (Context::Connect, 0x21, Property::Two(n)) => result.receive_maximum = Some(n),
             (Context::Connect, 0x22, Property::Two(n)) => result.alias_maximum = Some(n),
             (Context::Connect, 0x17, Property::Byte(n)) => {
@@ -519,6 +558,9 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
             (Context::Publish, 0x01, Property::Byte(n)) => {
                 result.payload_format_indicator = Some(n)
             }
+            #[cfg(feature = "mutants")]
+            (Context::Publish, 0x02, Property::Four(_))
+                if crate::mutant::active(crate::mutant::Mutant::MessageExpiryIgnored) => {}
             (Context::Publish, 0x02, Property::Four(n)) => result.message_expiry = Some(n),
             (Context::Publish, 0x03, Property::Text(s)) => result.content_type = Some(s),
             (Context::Publish, 0x08, Property::Text(s)) => result.response_topic = Some(s),
@@ -564,7 +606,13 @@ fn properties<'a>(input: &mut Cursor<'a>, context: Context) -> Result<Properties
 fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     let mut input = Cursor::new(body);
     if input.string()? != b"MQTT" {
-        return Err(malformed("InvalidProtocolName"));
+        #[cfg(feature = "mutants")]
+        let accepted = crate::mutant::protocol_name_accepted(input.bytes.get(input.at).copied());
+        #[cfg(not(feature = "mutants"))]
+        let accepted = false;
+        if !accepted {
+            return Err(malformed("InvalidProtocolName"));
+        }
     }
     let version = match input.byte()? {
         4 => Version::V311,
@@ -578,10 +626,22 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         }
     };
     let flags = input.byte()?;
+    #[cfg(feature = "mutants")]
+    let flags = if flags & 1 != 0 && crate::mutant::reserved_connect_flag_accepted(version) {
+        flags & !1
+    } else {
+        flags
+    };
     if flags & 1 != 0 {
         return Err(malformed("ReservedConnectFlag"));
     }
-    if version == Version::V311 && flags & 0xc0 == 0x40 {
+    #[cfg(feature = "mutants")]
+    let password_alone_accepted = version == Version::V311
+        && flags & 0xc0 == 0x40
+        && crate::mutant::active(crate::mutant::Mutant::LegacyPasswordWithoutUserNameAccepted);
+    #[cfg(not(feature = "mutants"))]
+    let password_alone_accepted = false;
+    if version == Version::V311 && flags & 0xc0 == 0x40 && !password_alone_accepted {
         return Err(malformed("PasswordWithoutUsername"));
     }
     let will = flags & 4 != 0;
@@ -590,7 +650,14 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     if (flags >> 3) & 3 == 3 {
         return Err(malformed("ReservedWillQos"));
     }
-    if !will && flags & 0x38 != 0 {
+    let will_bits = flags & 0x38;
+    #[cfg(feature = "mutants")]
+    let will_bits = if will {
+        will_bits
+    } else {
+        crate::mutant::will_bits_without_flag(version, will_bits)
+    };
+    if !will && will_bits != 0 {
         return Err(protocol("InvalidWillFlags"));
     }
     let keep_alive = input.u16()?;
@@ -600,6 +667,13 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
         let will_properties = versioned_properties(version, &mut input, Context::Will)?;
         let will_topic = input.string()?;
         topic(will_topic)?;
+        #[cfg(feature = "mutants")]
+        let will_payload = if input.is_empty() && crate::mutant::will_payload_optional(version) {
+            &[][..]
+        } else {
+            input.binary()?
+        };
+        #[cfg(not(feature = "mutants"))]
         let will_payload = input.binary()?;
         Some((will_topic, will_payload, will_properties))
     } else {
@@ -608,16 +682,41 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     if flags & 0x80 != 0 {
         input.string()?;
     }
+    #[cfg(feature = "mutants")]
+    if flags & 0x80 == 0
+        && !input.is_empty()
+        && crate::mutant::absent_credential_read(version, true)
+    {
+        input.string()?;
+    }
     if flags & 0x40 != 0 {
         input.binary()?;
     }
-    input.end()?;
+    #[cfg(feature = "mutants")]
+    if flags & 0x40 == 0
+        && !input.is_empty()
+        && crate::mutant::absent_credential_read(version, false)
+    {
+        input.binary()?;
+    }
+    #[cfg(feature = "mutants")]
+    let trailing_accepted =
+        !input.is_empty() && crate::mutant::connect_trailing_accepted(version, will);
+    #[cfg(not(feature = "mutants"))]
+    let trailing_accepted = false;
+    if !trailing_accepted {
+        input.end()?;
+    }
     // These response limits are trusted only after every field has been
     // validated. A malformed or truncated CONNECT supplies no such context.
     let peer_maximum = Some(props.max_packet.unwrap_or(u32::MAX));
     if client_id.is_empty() {
+        #[cfg(feature = "mutants")]
+        let reason = crate::mutant::client_id_reason(version, true, 0x85);
+        #[cfg(not(feature = "mutants"))]
+        let reason = 0x85;
         return Err(Error {
-            reason: 0x85,
+            reason,
             peer_maximum,
             ..unsupported("ExplicitClientIdRequired")
         });
@@ -628,6 +727,8 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
     } else {
         SessionExpiry::from_wire(props.expiry.unwrap_or(0))
     };
+    #[cfg(feature = "mutants")]
+    let (clean_start, expiry) = crate::mutant::legacy_clean_session(version, clean_start, expiry);
     if version == Version::V311 && flags & 0xc0 != 0 {
         return Err(Error {
             reason: 0x86,
@@ -635,6 +736,17 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("CredentialsOutsideProfile")
         });
     }
+    // The flags the profile checks below: the mutant takes Will QoS 2 for 1.
+    #[cfg(feature = "mutants")]
+    let flags = if version == Version::V5
+        && will
+        && (flags >> 3) & 3 == 2
+        && crate::mutant::active(crate::mutant::Mutant::WillQos2Accepted)
+    {
+        (flags & !0x18) | 0x08
+    } else {
+        flags
+    };
     let will_outside_profile = will_fields.as_ref().is_some_and(|(_, _, properties)| {
         ((flags >> 3) & 3) != 1
             || properties.will_delay.is_some_and(|delay| delay != 0)
@@ -645,6 +757,24 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             peer_maximum,
             reason: 0x8c,
             ..unsupported("AuthenticationMethodNotSupported")
+        });
+    }
+    // A Will QoS beyond the profile's (QoS 1) is refused with QoS not
+    // supported (MQTT-3.2.2-12); MQTT 3.1.1 has no such return code and
+    // maps it to 3 (Server unavailable).
+    if will_fields.is_some() && (flags >> 3) & 3 == 2 {
+        #[cfg(feature = "mutants")]
+        let reason = if crate::mutant::active(crate::mutant::Mutant::WillQosReasonUnspecific) {
+            0x83
+        } else {
+            0x9b
+        };
+        #[cfg(not(feature = "mutants"))]
+        let reason = 0x9b;
+        return Err(Error {
+            peer_maximum,
+            reason,
+            ..unsupported("WillQosNotSupported")
         });
     }
     if flags & !(2 | 0x0c | 0x20) != 0
@@ -676,15 +806,33 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..oversized("WillPayloadTooLarge")
         });
     }
-    let client_id = SharedBytes::copy_from(client_id, bounds.max_client_id).map_err(|_| Error {
+    #[cfg(feature = "mutants")]
+    let client_id = crate::mutant::legacy_client_id(version, client_id);
+    #[cfg(feature = "mutants")]
+    let max_client_id = crate::mutant::client_id_limit(version, client_id, bounds.max_client_id);
+    #[cfg(not(feature = "mutants"))]
+    let max_client_id = bounds.max_client_id;
+    let client_id = SharedBytes::copy_from(client_id, max_client_id).map_err(|_| Error {
         peer_maximum,
-        reason: if version == Version::V311 { 0x85 } else { 0x95 },
+        reason: if version == Version::V311 {
+            #[cfg(feature = "mutants")]
+            let reason = crate::mutant::client_id_reason(version, false, 0x85);
+            #[cfg(not(feature = "mutants"))]
+            let reason = 0x85;
+            reason
+        } else {
+            0x95
+        },
         ..oversized("ClientIdTooLarge")
     })?;
     let will = will_fields
         .map(|(topic, payload, _)| {
+            #[cfg(feature = "mutants")]
+            let retain = crate::mutant::will_retain(version, flags & 0x20 != 0);
+            #[cfg(not(feature = "mutants"))]
+            let retain = flags & 0x20 != 0;
             Ok(WillSpec {
-                retain: flags & 0x20 != 0,
+                retain,
                 topic: SharedBytes::copy_from(topic, bounds.max_topic.min(MAX_WILL_TOPIC_BYTES))
                     .map_err(|_| Error {
                         peer_maximum,
@@ -701,6 +849,30 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             })
         })
         .transpose()?;
+    #[cfg(feature = "mutants")]
+    let will = if will.is_some()
+        && version == Version::V5
+        && crate::mutant::active(crate::mutant::Mutant::WillDroppedAtConnect)
+    {
+        None
+    } else {
+        will
+    };
+    #[cfg(feature = "mutants")]
+    let will = if will.is_none()
+        && version == Version::V311
+        && crate::mutant::active(crate::mutant::Mutant::LegacyWillWithoutFlag)
+    {
+        Some(WillSpec {
+            retain: false,
+            topic: SharedBytes::copy_from(b"w/t", MAX_WILL_TOPIC_BYTES)
+                .map_err(|_| oversized("WillTopicTooLarge"))?,
+            payload: SharedBytes::copy_from(b"gone", MAX_WILL_PAYLOAD_BYTES)
+                .map_err(|_| oversized("WillPayloadTooLarge"))?,
+        })
+    } else {
+        will
+    };
     Ok(Packet::Connect(Connect {
         version,
         will,
@@ -716,7 +888,14 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
 }
 
 fn identifier(input: &mut Cursor<'_>) -> Result<InboundPacketId, Error> {
-    InboundPacketId::new(input.u16()?).ok_or_else(|| protocol("ZeroPacketIdentifier"))
+    let raw = input.u16()?;
+    #[cfg(feature = "mutants")]
+    let raw = if raw == 0 && crate::mutant::active(crate::mutant::Mutant::PacketIdZeroAccepted) {
+        1
+    } else {
+        raw
+    };
+    InboundPacketId::new(raw).ok_or_else(|| protocol("ZeroPacketIdentifier"))
 }
 
 fn versioned_properties<'a>(
@@ -771,6 +950,16 @@ impl TopicCache {
     }
 }
 
+/// The Topic Name rules of a received PUBLISH.
+fn publish_topic(version: Version, bytes: &[u8]) -> Result<(), Error> {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::topic_name_accepted(version, bytes) {
+        return Ok(());
+    }
+    let _ = version;
+    topic(bytes)
+}
+
 fn valid_publish(
     version: Version,
     first: u8,
@@ -779,12 +968,43 @@ fn valid_publish(
     mut topic_cache: Option<&mut TopicCache>,
 ) -> Result<ValidPublish, Error> {
     let mut input = Cursor::new(body);
-    let topic_bytes = input.string()?;
+    let topic_bytes = input.binary()?;
+    #[cfg(feature = "mutants")]
+    let utf8_skipped = crate::mutant::topic_name_utf8_skipped(version, topic_bytes);
+    #[cfg(not(feature = "mutants"))]
+    let utf8_skipped = false;
+    if !utf8_skipped {
+        utf8(topic_bytes)?;
+    }
+    #[cfg(feature = "mutants")]
+    let rewritten = crate::mutant::rewritten_topic(version, topic_bytes);
+    #[cfg(feature = "mutants")]
+    let topic_bytes = rewritten.as_deref().unwrap_or(topic_bytes);
+    #[cfg(feature = "mutants")]
+    let first = crate::mutant::publish_qos3(version, first);
     let qos = Qos::from_wire((first >> 1) & 3).ok_or_else(|| malformed("InvalidQos"))?;
     let packet_id = if qos == Qos::AtMostOnce {
         None
     } else {
         Some(identifier(&mut input)?)
+    };
+    #[cfg(feature = "mutants")]
+    if let Some(id) = packet_id
+        && crate::mutant::reused_identifier_dropped(version, qos == Qos::ExactlyOnce, id.get())
+    {
+        return Ok(Packet::Core(InboundPacket::Pingreq));
+    }
+    #[cfg(feature = "mutants")]
+    let packet_id = match packet_id {
+        Some(id)
+            if version == Version::V5
+                && qos == Qos::ExactlyOnce
+                && first & 8 != 0
+                && crate::mutant::active(crate::mutant::Mutant::DuplicateQos2Renumbered) =>
+        {
+            InboundPacketId::new(id.get().wrapping_add(1000).max(1))
+        }
+        other => other,
     };
     // Fast path for the common case: MQTT 3.1.1 (no properties) or MQTT 5 with
     // zero-length property section (`0x00`).
@@ -800,7 +1020,7 @@ fn valid_publish(
         if topic_bytes.is_empty() {
             return Err(protocol("EmptyTopicName"));
         }
-        topic(topic_bytes)?;
+        publish_topic(version, topic_bytes)?;
         let payload = &body[input.at..];
         if topic_bytes.len() > bounds.max_topic {
             return Err(oversized("TopicTooLarge"));
@@ -831,7 +1051,7 @@ fn valid_publish(
     if topic_bytes.is_empty() {
         return Err(protocol("EmptyTopicName"));
     }
-    topic(topic_bytes)?;
+    publish_topic(version, topic_bytes)?;
     let payload = input.take(body.len() - input.at)?;
     if props.unsupported {
         return Err(unsupported("PublishPropertiesOutsideProfile"));
@@ -1048,14 +1268,41 @@ pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Erro
     })
 }
 
+/// The Connect Acknowledge Flags of an MQTT 5 success CONNACK: bit 0 is
+/// Session Present, bits 7-1 are reserved (MQTT-3.2.2-1).
+fn connack_flags(session_present: bool) -> u8 {
+    #[cfg(feature = "mutants")]
+    if session_present
+        && crate::mutant::active(crate::mutant::Mutant::ConnackSessionPresentReservedBit)
+    {
+        return 0x03;
+    }
+    u8::from(session_present)
+}
+
+/// The Reason Code of an MQTT 5 success CONNACK (MQTT-3.1.4-5).
+fn connack_success_reason() -> u8 {
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(crate::mutant::Mutant::ConnackSuccessReasonNonzero) {
+        return 0x80;
+    }
+    0
+}
+
 fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
     let code = match reason {
+        #[cfg(feature = "mutants")]
+        0x84 if crate::mutant::active(crate::mutant::Mutant::LegacyUnacceptableLevelCode) => 3,
         0x84 => 1, // Unacceptable protocol version.
         0x85 => 2, // Identifier rejected.
         0x86 => 4, // Bad username or password.
         0x87 => 5, // Not authorized.
         _ => 3,    // Server unavailable.
     };
+    #[cfg(feature = "mutants")]
+    if crate::mutant::active(crate::mutant::Mutant::LegacyRefusalSessionPresent) {
+        return vec![0x20, 2, 1, code];
+    }
     vec![0x20, 2, 0, code]
 }
 
@@ -1089,6 +1336,13 @@ pub const fn wire_size(remaining: usize) -> usize {
 }
 
 pub fn disconnect_reason(reason: u8) -> Vec<u8> {
+    #[cfg(feature = "mutants")]
+    {
+        let mut bytes = vec![0xe0, 2, reason, 0];
+        if crate::mutant::insert_property(&crate::mutant::DISCONNECT_DIAGNOSTICS, &mut bytes, 3) {
+            return bytes;
+        }
+    }
     vec![0xe0, 2, reason, 0]
 }
 
@@ -1109,7 +1363,12 @@ fn subscribe(
             Context::Subscribe
         },
     )?;
-    if input.is_empty() {
+    #[cfg(feature = "mutants")]
+    let empty_accepted =
+        input.is_empty() && crate::mutant::empty_list_accepted(version, unsubscribe);
+    #[cfg(not(feature = "mutants"))]
+    let empty_accepted = false;
+    if input.is_empty() && !empty_accepted {
         return Err(protocol("EmptySubscriptionList"));
     }
     let mut parsed = Vec::with_capacity(MAX_FILTERS);
@@ -1124,12 +1383,28 @@ fn subscribe(
     let mut count = 0usize;
     let mut answers = Vec::with_capacity(MAX_FILTERS);
     while !input.is_empty() {
+        #[cfg(feature = "mutants")]
+        let text = if crate::mutant::filter_utf8_unchecked(version, unsubscribe) {
+            input.binary()?
+        } else {
+            input.string()?
+        };
+        #[cfg(not(feature = "mutants"))]
         let text = input.string()?;
         let shared = filter(version, text)?;
         let mut qos = Qos::AtLeastOnce;
         let mut subscription_options = SubscriptionOptions::DEFAULT;
         if !unsubscribe {
             let options = input.byte()?;
+            #[cfg(feature = "mutants")]
+            let options = if version == Version::V5
+                && options & 0xc0 != 0
+                && crate::mutant::active(crate::mutant::Mutant::SubscribeReservedOptionBitsAccepted)
+            {
+                options & !0xc0
+            } else {
+                options
+            };
             let reserved = if version == Version::V311 {
                 options & !3
             } else {
@@ -1138,7 +1413,24 @@ fn subscribe(
             if reserved != 0 {
                 return Err(malformed("ReservedSubscriptionOptionBits"));
             }
-            if options & 3 == 3 || (options >> 4) & 3 == 3 || (shared && options & 4 != 0) {
+            #[cfg(feature = "mutants")]
+            let options = crate::mutant::retain_handling(version, options);
+            #[cfg(feature = "mutants")]
+            let options = if version == Version::V5
+                && options & 4 != 0
+                && crate::mutant::active(crate::mutant::Mutant::NoLocalIgnored)
+            {
+                options & !4
+            } else {
+                options
+            };
+            #[cfg(feature = "mutants")]
+            let shared_no_local = shared
+                && options & 4 != 0
+                && !crate::mutant::active(crate::mutant::Mutant::SharedNoLocalAccepted);
+            #[cfg(not(feature = "mutants"))]
+            let shared_no_local = shared && options & 4 != 0;
+            if options & 3 == 3 || (options >> 4) & 3 == 3 || shared_no_local {
                 return Err(protocol("InvalidSubscriptionOptions"));
             }
             if shared {
@@ -1153,6 +1445,15 @@ fn subscribe(
                 .ok_or_else(|| protocol("InvalidSubscriptionOptions"))?;
         }
         count += 1;
+        #[cfg(feature = "mutants")]
+        if text.len() > bounds.max_topic
+            && !unsubscribe
+            && version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::SubackV311UnstorableCode)
+        {
+            answers.push(Some(0x97));
+            continue;
+        }
         if text.len() > bounds.max_topic {
             answers.push(Some(unstorable));
         } else {
@@ -1169,6 +1470,10 @@ fn subscribe(
         let part = if unsubscribe {
             let mut filters = Vec::with_capacity(unit.len());
             for (text, _, _) in unit {
+                #[cfg(feature = "mutants")]
+                let generalized = crate::mutant::unsubscribe_filter(version, text);
+                #[cfg(feature = "mutants")]
+                let text = &generalized.as_deref().unwrap_or(text);
                 filters.push(
                     SharedBytes::copy_from(text, bounds.max_topic)
                         .map_err(|_| oversized("FilterTooLarge"))?,
@@ -1198,6 +1503,10 @@ fn subscribe(
         };
         parts.push(part);
     }
+    // Only an empty list read by a mutant has no part: it goes the way of
+    // a request of several parts, answered with no code.
+    #[cfg(feature = "mutants")]
+    let whole = whole && !parts.is_empty();
     if whole {
         // The ordinary case: one request the core takes as it is.
         return Ok(Packet::Core(parts.remove(0)));
@@ -1354,8 +1663,39 @@ pub fn decode_for_with_cache(
         8 => subscribe(version, body, false, bounds),
         10 => subscribe(version, body, true, bounds),
         12 if body.is_empty() => Ok(Packet::Core(InboundPacket::Pingreq)),
+        #[cfg(feature = "mutants")]
+        12 if version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::LegacyPingreqPayloadAccepted) =>
+        {
+            Ok(Packet::Core(InboundPacket::Pingreq))
+        }
         12 => Err(malformed("PingreqPayload")),
         14 if version == Version::V311 && !body.is_empty() => Err(malformed("DisconnectPayload")),
+        #[cfg(feature = "mutants")]
+        14 if version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::LegacyDisconnectKeepsWill) =>
+        {
+            disconnect(body).map(|packet| match packet {
+                Packet::Disconnect { expiry, .. } => Packet::Disconnect {
+                    expiry,
+                    publish_will: true,
+                },
+                other => other,
+            })
+        }
+        #[cfg(feature = "mutants")]
+        14 if version == Version::V5
+            && body.first().is_none_or(|reason| *reason == 0)
+            && crate::mutant::active(crate::mutant::Mutant::DisconnectKeepsWill) =>
+        {
+            disconnect(body).map(|packet| match packet {
+                Packet::Disconnect { expiry, .. } => Packet::Disconnect {
+                    expiry,
+                    publish_will: true,
+                },
+                other => other,
+            })
+        }
         14 => disconnect(body),
         15 if version == Version::V5 => {
             let mut input = Cursor::new(body);
@@ -1413,6 +1753,10 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
             }) {
                 return Err(protocol("InvalidFilterReason"));
             }
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::ack_identifier(Version::V5, !sub, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
             let mut bytes = vec![
                 if sub { 0x90 } else { 0xb0 },
@@ -1422,6 +1766,79 @@ pub fn encode(frame: OutboundFrame) -> Result<Vec<u8>, Error> {
                 0,
             ];
             bytes.extend_from_slice(codes);
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::SubackCodeDropped)
+            {
+                bytes.pop();
+                bytes[1] -= 1;
+            }
+            #[cfg(feature = "mutants")]
+            if !sub
+                && codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::UnsubackCodesReversed)
+            {
+                bytes[5..].reverse();
+            }
+            #[cfg(feature = "mutants")]
+            if !sub
+                && codes.contains(&0x11)
+                && crate::mutant::active(crate::mutant::Mutant::UnsubackSubscribeCode)
+            {
+                for code in &mut bytes[5..] {
+                    if *code == 0x11 {
+                        *code = 0x01;
+                    }
+                }
+            }
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::SubackCodesReversed)
+            {
+                bytes[5..].reverse();
+            }
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.contains(&1)
+                && crate::mutant::active(crate::mutant::Mutant::SubackUnsubackCode)
+            {
+                for code in &mut bytes[5..] {
+                    if *code == 0x01 {
+                        *code = 0x11;
+                    }
+                }
+            }
+            #[cfg(feature = "mutants")]
+            if !sub && crate::mutant::active(crate::mutant::Mutant::UnsubackWrittenAsSuback) {
+                bytes[0] = 0x90;
+            }
+            #[cfg(feature = "mutants")]
+            if sub && crate::mutant::active(crate::mutant::Mutant::SubackWrittenAsUnsuback) {
+                bytes[0] = 0xb0;
+            }
+            #[cfg(feature = "mutants")]
+            if sub
+                && codes.iter().any(|code| matches!(code, 1 | 2))
+                && crate::mutant::active(crate::mutant::Mutant::SubackGrantedUnderstated)
+            {
+                for code in &mut bytes[5..] {
+                    if matches!(*code, 1 | 2) {
+                        *code -= 1;
+                    }
+                }
+            }
+            #[cfg(feature = "mutants")]
+            if codes.len() > 1
+                && crate::mutant::active(if sub {
+                    crate::mutant::Mutant::SubackSplit
+                } else {
+                    crate::mutant::Mutant::UnsubackSplit
+                })
+            {
+                return Ok(crate::mutant::split_filter_ack(&bytes, 5));
+            }
             Ok(bytes)
         }
         OutboundFrame::Puback { packet_id, reason } => {
@@ -1488,18 +1905,62 @@ pub fn encode_frame_bytes(
         if (first == 0x70 && !matches!(reason, 0 | 0x92)) || (first == 0x50 && reason == 0x92) {
             return Err(protocol("InvalidOutboundAckReason"));
         }
+        #[cfg(feature = "mutants")]
+        let reason = if first == 0x50
+            && reason == 0x97
+            && crate::mutant::active(crate::mutant::Mutant::PubrecQuotaCode)
+        {
+            0x93
+        } else if first == 0x70
+            && reason == 0x92
+            && crate::mutant::active(crate::mutant::Mutant::PubcompNotFoundCode)
+        {
+            0x80
+        } else {
+            reason
+        };
+        #[cfg(feature = "mutants")]
+        let id =
+            crate::mutant::inbound_ack_identifier(version, first, packet_id.get()).to_be_bytes();
+        #[cfg(not(feature = "mutants"))]
         let id = packet_id.get().to_be_bytes();
+        #[cfg(feature = "mutants")]
+        let first = if first == 0x50
+            && version == Version::V5
+            && crate::mutant::active(crate::mutant::Mutant::PubrecAsPuback)
+        {
+            0x40
+        } else {
+            first
+        };
         Ok(if reason == 0 {
             FrameBytes::from_slice(&[first, 2, id[0], id[1]])
         } else {
             FrameBytes::from_slice(&[first, 3, id[0], id[1], reason])
         })
     };
+    #[cfg(feature = "mutants")]
+    if let Some(bytes) = crate::mutant::control_frame(version, frame) {
+        return Ok(FrameBytes::from(bytes));
+    }
     if version == Version::V5 {
         return match frame {
             OutboundFrame::Puback { packet_id, reason } => {
+                #[cfg(feature = "mutants")]
+                let [high, low] =
+                    crate::mutant::inbound_ack_identifier(version, 0x40, packet_id.get())
+                        .to_be_bytes();
+                #[cfg(not(feature = "mutants"))]
                 let [high, low] = packet_id.get().to_be_bytes();
                 let code = reason.to_wire();
+                #[cfg(feature = "mutants")]
+                let code = if code == 0x10
+                    && crate::mutant::active(crate::mutant::Mutant::PubackReasonNotPuback)
+                {
+                    0x92
+                } else {
+                    code
+                };
                 if code == 0 {
                     Ok(FrameBytes::from_slice(&[0x40, 2, high, low]))
                 } else {
@@ -1509,15 +1970,28 @@ pub fn encode_frame_bytes(
             OutboundFrame::Pubrec { packet_id, reason } => ack(0x50, packet_id, reason),
             OutboundFrame::Pubcomp { packet_id, reason } => ack(0x70, packet_id, reason),
             OutboundFrame::Pubrel { packet_id } => {
+                #[cfg(feature = "mutants")]
+                let [high, low] =
+                    crate::mutant::inbound_ack_identifier(version, 0x62, packet_id.get())
+                        .to_be_bytes();
+                #[cfg(not(feature = "mutants"))]
                 let [high, low] = packet_id.get().to_be_bytes();
-                Ok(FrameBytes::from_slice(&[0x62, 2, high, low]))
+                #[cfg(feature = "mutants")]
+                let first = crate::mutant::pubrel_header(version);
+                #[cfg(not(feature = "mutants"))]
+                let first = 0x62;
+                #[cfg(feature = "mutants")]
+                if crate::mutant::active(crate::mutant::Mutant::PubrelReasonInvalid) {
+                    return Ok(FrameBytes::from_slice(&[first, 3, high, low, 0x80]));
+                }
+                Ok(FrameBytes::from_slice(&[first, 2, high, low]))
             }
             OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
             OutboundFrame::Connack { session_present } => Ok(FrameBytes::from_slice(&[
                 0x20,
                 22,
-                u8::from(session_present),
-                0,
+                connack_flags(session_present),
+                connack_success_reason(),
                 19,
                 0x21,
                 0,
@@ -1545,6 +2019,17 @@ pub fn encode_frame_bytes(
         };
     }
     match frame {
+        #[cfg(feature = "mutants")]
+        OutboundFrame::Connack { session_present }
+            if crate::mutant::active(crate::mutant::Mutant::LegacyConnackSuccessCode) =>
+        {
+            Ok(FrameBytes::from_slice(&[
+                0x20,
+                2,
+                u8::from(session_present),
+                5,
+            ]))
+        }
         OutboundFrame::Connack { session_present } => Ok(FrameBytes::from_slice(&[
             0x20,
             2,
@@ -1561,7 +2046,13 @@ pub fn encode_frame_bytes(
         OutboundFrame::Pubrec {
             packet_id,
             reason: AckReason::Success,
-        } => ack(0x50, packet_id, AckReason::Success),
+        } => {
+            #[cfg(feature = "mutants")]
+            if crate::mutant::active(crate::mutant::Mutant::LegacyPubrecAsPuback) {
+                return ack(0x40, packet_id, AckReason::Success);
+            }
+            ack(0x50, packet_id, AckReason::Success)
+        }
         OutboundFrame::Pubcomp {
             packet_id,
             reason: AckReason::Success | AckReason::PacketIdentifierNotFound,
@@ -1571,7 +2062,11 @@ pub fn encode_frame_bytes(
         }
         OutboundFrame::Pubrel { packet_id } => {
             let [high, low] = packet_id.get().to_be_bytes();
-            Ok(FrameBytes::from_slice(&[0x62, 2, high, low]))
+            #[cfg(feature = "mutants")]
+            let first = crate::mutant::pubrel_header(version);
+            #[cfg(not(feature = "mutants"))]
+            let first = 0x62;
+            Ok(FrameBytes::from_slice(&[first, 2, high, low]))
         }
         OutboundFrame::Pingresp => Ok(FrameBytes::from_slice(&[0xd0, 0])),
         OutboundFrame::Suback { packet_id, results } => {
@@ -1579,10 +2074,55 @@ pub fn encode_frame_bytes(
                 .as_slice()
                 .filter(|codes| !codes.is_empty())
                 .ok_or_else(|| protocol("InvalidFilterResults"))?;
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::ack_identifier(version, false, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
-            let mut bytes = FrameBytes::from_slice(&[0x90, (2 + codes.len()) as u8, high, low]);
-            for &code in codes {
+            #[cfg(feature = "mutants")]
+            let first =
+                if crate::mutant::active(crate::mutant::Mutant::LegacySubackWrittenAsUnsuback) {
+                    0xb0
+                } else {
+                    0x90
+                };
+            #[cfg(not(feature = "mutants"))]
+            let first = 0x90;
+            let mut bytes = FrameBytes::from_slice(&[first, (2 + codes.len()) as u8, high, low]);
+            #[cfg(feature = "mutants")]
+            if codes.iter().any(|&code| code > 2)
+                && crate::mutant::active(crate::mutant::Mutant::SubackV311ReasonPassthrough)
+            {
+                bytes.extend_from_slice(codes);
+                return Ok(bytes);
+            }
+            #[cfg(feature = "mutants")]
+            let reversed = codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::LegacySubackCodesReversed);
+            #[cfg(feature = "mutants")]
+            let codes: Vec<u8> = if reversed {
+                codes.iter().rev().copied().collect()
+            } else {
+                codes.to_vec()
+            };
+            for &code in codes.iter() {
                 bytes.push(if code <= 2 { code } else { 0x80 });
+            }
+            #[cfg(feature = "mutants")]
+            if codes.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::LegacySubackCodeDropped)
+            {
+                let mut cut = bytes.as_slice().to_vec();
+                cut.pop();
+                cut[1] -= 1;
+                return Ok(FrameBytes::from(cut));
+            }
+            #[cfg(feature = "mutants")]
+            if codes.len() > 1 && crate::mutant::active(crate::mutant::Mutant::LegacySubackSplit) {
+                return Ok(FrameBytes::from(crate::mutant::split_filter_ack(
+                    bytes.as_slice(),
+                    4,
+                )));
             }
             Ok(bytes)
         }
@@ -1591,7 +2131,24 @@ pub fn encode_frame_bytes(
                 !codes.is_empty() && codes.iter().all(|code| matches!(code, 0 | 0x11 | 0x8f))
             }) =>
         {
+            #[cfg(feature = "mutants")]
+            let [high, low] =
+                crate::mutant::ack_identifier(version, true, packet_id.get()).to_be_bytes();
+            #[cfg(not(feature = "mutants"))]
             let [high, low] = packet_id.get().to_be_bytes();
+            #[cfg(feature = "mutants")]
+            if results.as_slice().is_some_and(|codes| codes.len() > 1)
+                && crate::mutant::active(crate::mutant::Mutant::LegacyUnsubackSplit)
+            {
+                return Ok(FrameBytes::from(crate::mutant::split_filter_ack(
+                    &[0xb0, 2, high, low],
+                    4,
+                )));
+            }
+            #[cfg(feature = "mutants")]
+            if crate::mutant::active(crate::mutant::Mutant::LegacyUnsubackWrittenAsSuback) {
+                return Ok(FrameBytes::from_slice(&[0x90, 2, high, low]));
+            }
             Ok(FrameBytes::from_slice(&[0xb0, 2, high, low]))
         }
         _ => Err(unsupported("AckNotEncodableInMqtt311")),
@@ -1607,6 +2164,14 @@ pub fn encode_filter_ack(
     codes: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let properties = usize::from(version == Version::V5);
+    #[cfg(feature = "mutants")]
+    let properties = if properties == 1
+        && crate::mutant::active(crate::mutant::Mutant::FilterAckWithoutPropertyLength)
+    {
+        0
+    } else {
+        properties
+    };
     let codes = if unsubscribe && version == Version::V311 {
         &[][..]
     } else {
@@ -1668,20 +2233,36 @@ pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
     };
     if before_connack {
         // Do not emit a reason reserved to another packet role in CONNACK.
-        let reason = if matches!(reason,0x80..=0x8a|0x8c|0x90|0x95|0x97|0x99..=0x9d|0x9f) {
-            reason
-        } else {
-            0x83
-        };
+        let connect_reason = matches!(reason,0x80..=0x8a|0x8c|0x90|0x95|0x97|0x99..=0x9d|0x9f);
+        #[cfg(feature = "mutants")]
+        let connect_reason =
+            connect_reason || crate::mutant::active(crate::mutant::Mutant::ConnackReasonUnfiltered);
+        let reason = if connect_reason { reason } else { 0x83 };
+        #[cfg(feature = "mutants")]
+        if crate::mutant::active(crate::mutant::Mutant::RefusalSessionPresent) {
+            return vec![0x20, 3, 1, reason, 0];
+        }
         vec![0x20, 3, 0, reason, 0]
     } else {
         // Reasons such as Unsupported Protocol Version belong to CONNACK,
         // and cannot be reused in a server DISCONNECT.
-        let reason = if matches!(reason,0x80..=0x83|0x87|0x89|0x8b|0x8d..=0x90|0x93..=0xa2) {
-            reason
-        } else {
-            0x83
-        };
+        let disconnect_reason = matches!(reason,0x80..=0x83|0x87|0x89|0x8b|0x8d..=0x90|0x93..=0xa2);
+        #[cfg(feature = "mutants")]
+        let disconnect_reason = disconnect_reason
+            || crate::mutant::active(crate::mutant::Mutant::DisconnectReasonUnfiltered);
+        let reason = if disconnect_reason { reason } else { 0x83 };
+        #[cfg(feature = "mutants")]
+        {
+            let mut bytes = vec![0xe0, 2, reason, 0];
+            if crate::mutant::insert_property(&crate::mutant::DISCONNECT_DIAGNOSTICS, &mut bytes, 3)
+            {
+                return bytes;
+            }
+            if crate::mutant::active(crate::mutant::Mutant::DisconnectFollowedByPingresp) {
+                bytes.extend_from_slice(&[0xd0, 0]);
+                return bytes;
+            }
+        }
         vec![0xe0, 2, reason, 0]
     }
 }
@@ -1926,10 +2507,22 @@ fn encode_publication_segments(
     } else {
         0
     };
+    #[cfg(feature = "mutants")]
+    let qos0_identifier = packet.is_none() && crate::mutant::qos0_identifier_written(version);
+    #[cfg(not(feature = "mutants"))]
+    let qos0_identifier = false;
     let body = topic_name
         .len()
         .checked_add(payload.len())
-        .and_then(|n| n.checked_add(2 + if packet.is_some() { 2 } else { 0 }))
+        .and_then(|n| {
+            n.checked_add(
+                2 + if packet.is_some() || qos0_identifier {
+                    2
+                } else {
+                    0
+                },
+            )
+        })
         .and_then(|n| n.checked_add(prop_section))
         .ok_or_else(|| oversized("PacketTooLarge"))?;
     let length_bytes = varint_len(body);
@@ -1940,18 +2533,59 @@ fn encode_publication_segments(
     let header_len = total - payload.len();
     let mut header = crate::net::FrameBytes::try_with_capacity(header_len)
         .map_err(|_| protocol("OutgoingAllocationFailed"))?;
+    #[cfg(feature = "mutants")]
+    let dup = dup
+        && !(matches!(packet, Some((_, Qos::AtLeastOnce)))
+            && crate::mutant::active(match version {
+                Version::V5 => crate::mutant::Mutant::RedeliveryDupCleared,
+                Version::V311 => crate::mutant::Mutant::LegacyRedeliveryDupCleared,
+            }));
+    #[cfg(feature = "mutants")]
+    let dup = dup
+        || (matches!(packet, Some((_, Qos::ExactlyOnce)))
+            && crate::mutant::active(crate::mutant::Mutant::Qos2FirstDupSet))
+        || (matches!(packet, Some((_, Qos::AtLeastOnce)))
+            && crate::mutant::active(match version {
+                Version::V5 => crate::mutant::Mutant::Qos1DupSet,
+                Version::V311 => crate::mutant::Mutant::LegacyQos1DupSet,
+            }));
     header.push(
         (if let Some((_, qos)) = packet {
             0x30 | (qos.to_wire() << 1) | if dup { 8 } else { 0 }
         } else {
+            #[cfg(feature = "mutants")]
+            {
+                0x30 | crate::mutant::qos0_first_bits(version)
+            }
+            #[cfg(not(feature = "mutants"))]
             0x30
-        }) | u8::from(retain),
+        }) | u8::from(retain_bit(version, retain)),
     );
     push_varint_frame(&mut header, body);
     header.extend_from_slice(&(topic_name.len() as u16).to_be_bytes());
     header.extend_from_slice(topic_name.as_slice());
+    #[cfg(feature = "mutants")]
+    if let Some(last) = topic_name.as_slice().last() {
+        let at = header.len() - 1;
+        header[at] = crate::mutant::outgoing_last_byte(version, true, *last);
+    }
     if let Some((packet_id, _)) = packet {
+        #[cfg(feature = "mutants")]
+        header.extend_from_slice(
+            &crate::mutant::outgoing_identifier(version, packet_id.get()).to_be_bytes(),
+        );
+        #[cfg(not(feature = "mutants"))]
         header.extend_from_slice(&packet_id.get().to_be_bytes());
+        #[cfg(feature = "mutants")]
+        if version == Version::V311
+            && crate::mutant::active(crate::mutant::Mutant::LegacyIdentifierBeforeTopic)
+        {
+            let start = header.len() - (4 + topic_name.len());
+            header[start..].rotate_right(2);
+        }
+    }
+    if qos0_identifier {
+        header.extend_from_slice(&[0, 1]);
     }
     let expiry_value_offset = if version == Version::V5 {
         push_varint_frame(&mut header, prop_bytes);
@@ -1966,29 +2600,59 @@ fn encode_publication_segments(
         if let Some(p) = props {
             if let Some(pfi) = p.payload_format_indicator {
                 header.push(0x01);
+                #[cfg(feature = "mutants")]
+                let pfi = crate::mutant::outgoing_pfi(pfi);
                 header.push(pfi);
             }
             if let Some(ct) = &p.content_type {
                 header.push(0x03);
                 header.extend_from_slice(&(ct.len() as u16).to_be_bytes());
                 header.extend_from_slice(ct.as_slice());
+                #[cfg(feature = "mutants")]
+                if let Some(last) = ct.as_slice().last() {
+                    let at = header.len() - 1;
+                    header[at] = crate::mutant::outgoing_last_byte(version, false, *last);
+                }
             }
             if let Some(rt) = &p.response_topic {
                 header.push(0x08);
                 header.extend_from_slice(&(rt.len() as u16).to_be_bytes());
                 header.extend_from_slice(rt.as_slice());
+                #[cfg(feature = "mutants")]
+                crate::mutant::alter_last(&mut header, crate::mutant::Mutant::ResponseTopicAltered);
             }
             if let Some(cd) = &p.correlation_data {
                 header.push(0x09);
                 header.extend_from_slice(&(cd.len() as u16).to_be_bytes());
                 header.extend_from_slice(cd.as_slice());
+                #[cfg(feature = "mutants")]
+                crate::mutant::alter_last(
+                    &mut header,
+                    crate::mutant::Mutant::CorrelationDataAltered,
+                );
             }
-            for (k, v) in p.user_properties.iter() {
+            #[cfg(feature = "mutants")]
+            let reversed = p.user_properties.len() > 1
+                && crate::mutant::active(crate::mutant::Mutant::UserPropertiesReversed);
+            #[cfg(feature = "mutants")]
+            let pairs: Vec<_> = if reversed {
+                p.user_properties.iter().rev().collect()
+            } else {
+                p.user_properties.iter().collect()
+            };
+            #[cfg(not(feature = "mutants"))]
+            let pairs = p.user_properties.iter();
+            for (k, v) in pairs {
                 header.push(0x26);
                 header.extend_from_slice(&(k.len() as u16).to_be_bytes());
                 header.extend_from_slice(k.as_slice());
                 header.extend_from_slice(&(v.len() as u16).to_be_bytes());
                 header.extend_from_slice(v.as_slice());
+                #[cfg(feature = "mutants")]
+                crate::mutant::alter_last(
+                    &mut header,
+                    crate::mutant::Mutant::UserPropertyValueAltered,
+                );
             }
         }
         offset
@@ -1996,12 +2660,55 @@ fn encode_publication_segments(
         None
     };
     debug_assert_eq!(header.len(), header_len);
+    #[cfg(feature = "mutants")]
+    if version == Version::V5
+        && let Some(alias) = crate::mutant::publish_alias()
+    {
+        return Ok(crate::mutant::with_alias(
+            &header,
+            alias,
+            topic_name.len(),
+            packet.is_some(),
+            payload,
+            expiry_value_offset,
+        ));
+    }
     Ok(EncodedSegments {
         header,
         payload: (!payload.is_empty()).then(|| payload.clone()),
         total_len: total,
         expiry_value_offset,
     })
+}
+
+/// Whether a live (not replayed) MQTT 3.1.1 delivery keeps its RETAIN
+/// flag: never in the product (MQTT 3.1.1 MQTT-3.3.1-9); its run-time
+/// mutant keeps it. A level-4 connection can resume a session whose route
+/// was made at level 5 with Retain As Published 1: the core's retain mask
+/// then keeps RETAIN, and only the writer clears it.
+#[inline]
+pub(crate) fn legacy_live_retain_kept() -> bool {
+    #[cfg(feature = "mutants")]
+    {
+        crate::mutant::active(crate::mutant::Mutant::LegacyLiveRetainKept)
+    }
+    #[cfg(not(feature = "mutants"))]
+    {
+        false
+    }
+}
+
+/// The RETAIN bit an outgoing PUBLISH writes.
+fn retain_bit(version: Version, retain: bool) -> bool {
+    #[cfg(feature = "mutants")]
+    if retain
+        && version == Version::V311
+        && crate::mutant::active(crate::mutant::Mutant::LegacyReplayRetainCleared)
+    {
+        return false;
+    }
+    let _ = version;
+    retain
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3484,5 +4191,159 @@ mod tests {
         assert!(shared(100, 401));
         assert!(!shared(100, 399));
         assert!(!shared(100, 100));
+    }
+}
+
+/// Native witnesses of the conformance gate (lot 13, slice 4) for the
+/// reason codes and flags the writer puts in each packet role: every value
+/// a refusal, an acknowledgement or a CONNACK can carry, read as bytes.
+#[cfg(test)]
+mod reason_witnesses {
+    use super::*;
+    use mqttiumd_contract::ids::InboundPacketId;
+    use mqttiumd_contract::packet::AckReason;
+
+    /// The Connect Reason Codes of MQTT 5 section 3.2.2.2 other than success.
+    const CONNECT_REFUSALS: &[u8] = &[
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8c, 0x90, 0x95, 0x97,
+        0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9f,
+    ];
+    /// The Disconnect Reason Codes of MQTT 5 section 3.14.2.1 a server may
+    /// send (0x04 is the client's).
+    const DISCONNECT_REASONS: &[u8] = &[
+        0x00, 0x80, 0x81, 0x82, 0x83, 0x87, 0x89, 0x8b, 0x8d, 0x8e, 0x8f, 0x90, 0x93, 0x94, 0x95,
+        0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2,
+    ];
+
+    fn error(reason: u8) -> Error {
+        Error {
+            reason,
+            ..protocol("Witness")
+        }
+    }
+
+    fn bytes(frame: OutboundFrame) -> Vec<u8> {
+        encode_frame_bytes(Version::V5, frame)
+            .unwrap()
+            .as_slice()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_connack_sets_only_the_session_present_flag() {
+        for present in [false, true] {
+            let frame = bytes(OutboundFrame::Connack {
+                session_present: present,
+            });
+            assert_eq!(
+                frame[2],
+                u8::from(present),
+                "conformance-assert: connack-flags (Session Present {present}: {frame:02x?})"
+            );
+        }
+    }
+
+    #[test]
+    fn every_connack_refusal_carries_a_connect_reason_code() {
+        for reason in 0..=u8::MAX {
+            let frame = refusal(error(reason), true);
+            assert!(
+                frame[..3] == [0x20, 3, 0] && CONNECT_REFUSALS.contains(&frame[3]),
+                "conformance-assert: connack-reason (error reason {reason:#04x}: {frame:02x?})"
+            );
+            if CONNECT_REFUSALS.contains(&reason) {
+                assert_eq!(frame[3], reason, "a Connect Reason Code is kept");
+            }
+        }
+    }
+
+    #[test]
+    fn every_server_disconnect_carries_a_disconnect_reason_code() {
+        for reason in 0..=u8::MAX {
+            let frame = refusal(error(reason), false);
+            assert!(
+                frame[0] == 0xe0 && DISCONNECT_REASONS.contains(&frame[2]),
+                "conformance-assert: disconnect-reason (error reason {reason:#04x}: {frame:02x?})"
+            );
+        }
+    }
+
+    #[test]
+    fn every_pubrec_reason_is_a_pubrec_reason_code() {
+        let packet_id = InboundPacketId::new(7).unwrap();
+        let mut written = Vec::new();
+        for reason in [
+            AckReason::Success,
+            AckReason::QuotaExceeded,
+            AckReason::ImplementationSpecificError,
+        ] {
+            written.push(bytes(OutboundFrame::Pubrec { packet_id, reason }));
+        }
+        assert_eq!(
+            written,
+            [
+                vec![0x50, 2, 0, 7],
+                vec![0x50, 3, 0, 7, 0x97],
+                vec![0x50, 3, 0, 7, 0x83],
+            ],
+            "conformance-assert: pubrec-reasons"
+        );
+        assert!(
+            encode_frame_bytes(
+                Version::V5,
+                OutboundFrame::Pubrec {
+                    packet_id,
+                    reason: AckReason::PacketIdentifierNotFound,
+                }
+            )
+            .is_err(),
+            "0x92 is not a PUBREC reason"
+        );
+    }
+
+    #[test]
+    fn every_pubcomp_reason_is_a_pubcomp_reason_code() {
+        let packet_id = InboundPacketId::new(7).unwrap();
+        let written: Vec<_> = [AckReason::Success, AckReason::PacketIdentifierNotFound]
+            .into_iter()
+            .map(|reason| bytes(OutboundFrame::Pubcomp { packet_id, reason }))
+            .collect();
+        assert_eq!(
+            written,
+            [vec![0x70, 2, 0, 7], vec![0x70, 3, 0, 7, 0x92]],
+            "conformance-assert: pubcomp-reasons"
+        );
+        for reason in [
+            AckReason::QuotaExceeded,
+            AckReason::ImplementationSpecificError,
+        ] {
+            assert!(
+                encode_frame_bytes(Version::V5, OutboundFrame::Pubcomp { packet_id, reason })
+                    .is_err(),
+                "not a PUBCOMP reason"
+            );
+        }
+    }
+
+    #[test]
+    fn a_packet_without_properties_writes_a_zero_property_length() {
+        let packet_id = InboundPacketId::new(0x1234).unwrap();
+        let suback = encode_filter_ack(Version::V5, packet_id, false, &[1, 0x80]).unwrap();
+        let unsuback = encode_filter_ack(Version::V5, packet_id, true, &[0, 0x11]).unwrap();
+        let qos0 = encode_qos0_for(
+            Version::V5,
+            &SharedBytes::copy_from(b"p/t", 16).unwrap(),
+            &SharedBytes::copy_from(b"x", 16).unwrap(),
+            false,
+            None,
+        )
+        .unwrap()
+        .bytes;
+        assert!(
+            suback == [0x90, 5, 0x12, 0x34, 0, 1, 0x80]
+                && unsuback == [0xb0, 5, 0x12, 0x34, 0, 0, 0x11]
+                && qos0 == [0x30, 7, 0, 3, b'p', b'/', b't', 0, b'x'],
+            "conformance-assert: zero-property-length (SUBACK {suback:02x?}, UNSUBACK {unsuback:02x?}, PUBLISH {qos0:02x?})"
+        );
     }
 }

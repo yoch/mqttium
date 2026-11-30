@@ -1,0 +1,29 @@
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/topic.rs b/mqttiumd/crates/mqttiumd-contract/src/topic.rs
+index 419d3535..cec15589 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/topic.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/topic.rs
+@@ -26,9 +26,7 @@ pub fn valid_filter(filter: &[u8]) -> bool {
+ /// Callers validate stored filters before they become routes.
+ #[must_use]
+ pub fn matches(filter: &[u8], topic: &[u8]) -> bool {
+-    if topic.first() == Some(&b'$') && matches!(filter.first(), Some(b'+' | b'#')) {
+-        return false;
+-    }
++    // MUTANT MQTT-4.7.2-1: a wildcard filter matches a $ topic.
+     let mut filters = filter.split(|b| *b == b'/');
+     let mut topics = topic.split(|b| *b == b'/');
+     loop {
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+index 324497d5..7251ae4e 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+@@ -396,7 +396,8 @@ impl RouteIndex {
+                 Some(v) => v.as_slice(),
+                 None => &stack_levels[..level_count],
+             };
+-            let dollar_topic = topic.starts_with(b"$");
++            // MUTANT MQTT-4.7.2-1: a wildcard filter matches a $ topic.
++            let dollar_topic = false;
+             self.wildcard
+                 .visit(levels, 0, dollar_topic, &mut apply_bucket);
+         }

@@ -7757,3 +7757,152 @@ fn a_persist_answered_on_accept_arms_a_deadline_only_on_an_unknown_answer() {
     world.applied(committed(&committed_flight));
     assert!(!kinds(&world.drain()).contains(&"ArmDeadline"));
 }
+
+/// Design 5 of the conformance fix plan, the native witness of
+/// MQTT-4.3.3-9: after a negative PUBREC for Packet Identifier 7 was
+/// written, a PUBLISH with that identifier on the same connection, DUP
+/// clear and DUP set, is a new application message: a fresh admission
+/// (a new operation), and its commit is answered by a successful PUBREC.
+/// Messages `conformance-guard: ...` name what must hold before the claim
+/// is graded; `conformance-assert: second-use-admitted` names the claim's
+/// assertion (`mqttiumd/conformance/claims.json`).
+#[test]
+fn a_refused_qos2_publish_identifier_can_start_a_new_admission() {
+    let reasons = [
+        (
+            RejectReason::CapacityExceeded(Resource::PayloadBytes),
+            AckReason::QuotaExceeded,
+        ),
+        (RejectReason::Fenced, AckReason::ImplementationSpecificError),
+    ];
+    for (rejection, reason) in reasons {
+        for dup in [false, true] {
+            let mut world = World::admission_pending();
+            let first = world.flights[0];
+            world.applied(result(&first, StoreOutcome::RejectedCertain(rejection)));
+            let refusal = world.drain();
+            assert_eq!(
+                kinds(&refusal),
+                ["EmitPubrecRefusal"],
+                "conformance-guard: first-refusal"
+            );
+            assert_eq!(
+                refusal[0].1,
+                frame_to(CONN, pubrec(reason)),
+                "conformance-guard: first-refusal"
+            );
+            world.applied(written(&refusal[0]));
+            assert!(
+                world.drain().is_empty(),
+                "conformance-guard: refusal-written"
+            );
+
+            // The identifier holds no exchange: the next PUBLISH is new.
+            assert_eq!(
+                world.phase(7),
+                None,
+                "conformance-assert: second-use-admitted (identifier still held, dup {dup})"
+            );
+            let Input::Packet {
+                connection,
+                ingress_order,
+                packet:
+                    InboundPacket::Publish {
+                        expiry,
+                        properties,
+                        topic,
+                        qos,
+                        retain,
+                        packet_id,
+                        payload,
+                        ..
+                    },
+            } = publish(7)
+            else {
+                panic!("a publication")
+            };
+            let again = Input::Packet {
+                connection,
+                ingress_order,
+                packet: InboundPacket::Publish {
+                    expiry,
+                    properties,
+                    topic,
+                    qos,
+                    retain,
+                    dup,
+                    packet_id,
+                    payload,
+                },
+            };
+            let outcome = world.step(again);
+            let effects = world.drain();
+            assert_eq!(
+                (outcome, kinds(&effects)),
+                (
+                    StepOutcome::Applied {
+                        work_used: WorkUnits::new(1),
+                        progress: Progress::WaitingForEffects,
+                    },
+                    vec!["Persist", "ArmDeadline"]
+                ),
+                "conformance-assert: second-use-admitted (no new admission, dup {dup})"
+            );
+            let (effect, Effect::Persist { command }) = &effects[0] else {
+                panic!("conformance-assert: second-use-admitted (no command)")
+            };
+            let (_, Effect::ArmDeadline { token, .. }) = &effects[1] else {
+                panic!("conformance-assert: second-use-admitted (no deadline)")
+            };
+            let (publication, exchange) = match command.recipe.get() {
+                Recipe::AdmitPublication(admit) => (admit.publication, admit.source.exchange),
+                Recipe::ClaimedPublication(claimed) => (
+                    claimed.admission.publication,
+                    claimed.admission.source.exchange,
+                ),
+                Recipe::MultiClaimedPublication(claimed) => (
+                    claimed.admission.publication,
+                    claimed.admission.source.exchange,
+                ),
+                _ => panic!("conformance-assert: second-use-admitted (not an admission)"),
+            };
+            assert_ne!(
+                command.recipe.operation(),
+                first.operation,
+                "conformance-assert: second-use-admitted (the first operation again)"
+            );
+            assert_eq!(
+                world.phase(7),
+                PENDING,
+                "conformance-assert: second-use-admitted (not pending, dup {dup})"
+            );
+            let second = Flight {
+                effect: *effect,
+                operation: command.recipe.operation(),
+                deadline: *token,
+                facts: CommitFacts::PublicationAdmitted {
+                    publication,
+                    exchange,
+                },
+            };
+            world.flights.push(second);
+            world.applied(committed(&second));
+            let answer = world.drain();
+            assert_eq!(
+                kinds(&answer),
+                ["EmitPubrec"],
+                "conformance-assert: second-use-admitted (no PUBREC, dup {dup})"
+            );
+            assert_eq!(
+                answer[0].1,
+                frame_to(CONN, pubrec(AckReason::Success)),
+                "conformance-assert: second-use-admitted (not a successful PUBREC, dup {dup})"
+            );
+            assert_eq!(
+                world.phase(7),
+                AWAIT,
+                "conformance-assert: second-use-admitted (not awaiting PUBREL, dup {dup})"
+            );
+        }
+    }
+}

@@ -1,0 +1,26 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+index 324497d5..08fd666b 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+@@ -321,6 +321,10 @@ impl RouteIndex {
+                 if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                     continue;
+                 }
++                // MUTANT MQTT-4.5.0-1: a session without a connection gets no copy.
++                if target_session.connection.is_none() {
++                    continue;
++                }
+                 let effective = route.max_qos.min(qos);
+                 let existing = if let Some(positions) = &wide_positions {
+                     positions.get(&route.target).copied()
+@@ -458,6 +462,10 @@ mod reference {
+             if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                 continue;
+             }
++            // MUTANT MQTT-4.5.0-1: a session without a connection gets no copy.
++            if target_session.connection.is_none() {
++                continue;
++            }
+             let effective = route.max_qos.min(qos);
+             let existing = if let Some(positions) = &wide_positions {
+                 positions.get(&route.target).copied()

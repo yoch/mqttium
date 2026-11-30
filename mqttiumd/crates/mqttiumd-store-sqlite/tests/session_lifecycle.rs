@@ -1525,3 +1525,51 @@ fn continuous_domain_progress_prevents_expired_session_resurrection() {
         "continuous_domain_progress_lost"
     );
 }
+
+/// On a secured data set the session trigger refuses a ClientID the owner
+/// registry does not list. That refusal is certain (the transaction rolled
+/// back and nothing of the operation is durable), so the store answers it
+/// as a certain rejection, which the owner turns into a refused CONNECT,
+/// and never as an unknown outcome, which would leave the connection
+/// waiting for a resolution with no CONNACK.
+#[test]
+fn a_secured_open_of_an_unowned_client_id_is_rejected_with_certainty() {
+    let directory = Directory::new();
+    let mut limits = fixture_limits();
+    limits.max_sessions = 8;
+    let policy = mqttiumd_store_sqlite::StoragePolicy {
+        fingerprint: [7; 32],
+        owners: [(b"owned".to_vec(), "sensor".to_owned())].into(),
+    };
+    let mut store = SqliteStore::create_secured(
+        &directory.database(),
+        StoreIncarnation::new(1),
+        limits,
+        &policy,
+    )
+    .expect("new secured SQLite store");
+    let epoch = open(&mut store);
+    let unowned = opening(
+        operation_id(epoch, 1),
+        b"intruder",
+        None,
+        true,
+        SessionExpiry::OnDisconnect,
+    );
+    rejected(store.apply(&unowned), RejectReason::PreconditionFailed);
+    assert_eq!(
+        store.apply(&unowned).reply,
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        )),
+        "the rejection is durable: a replay gets the same answer"
+    );
+    let (_, present) = expect_open(store.apply(&opening(
+        operation_id(epoch, 2),
+        b"owned",
+        None,
+        true,
+        SessionExpiry::OnDisconnect,
+    )));
+    assert!(!present, "the owned ClientID still opens");
+}

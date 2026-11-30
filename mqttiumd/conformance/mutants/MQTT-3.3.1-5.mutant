@@ -1,0 +1,14 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+index 03519484..2c020231 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+@@ -650,7 +650,8 @@ pub(super) fn subscribe(
+                     reader::copy_blob(row, 3, meta.limits.max_topic_bytes)?,
+                 ))
+             })?;
+-        let qos = code_qos(row.1)?.min(granted);
++        // MUTANT MQTT-3.3.1-5: the retained message is replayed at QoS 1 at most.
++        let qos = code_qos(row.1)?.min(granted).min(Qos::AtLeastOnce);
+         conn.prepare_cached("INSERT INTO \
+                              publications(id,operation,source,qos,retain,payload,retained_version,expiry_domain,expiry_tick,expiry_interval,topic,properties) \
+                              SELECT \

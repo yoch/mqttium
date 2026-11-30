@@ -1,0 +1,15 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..d961fc08 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2975,7 +2975,9 @@ impl Owner {
+             session: delivery.target,
+             generation,
+         };
+-        if claim.await_pubcomp {
++        // MUTANT MQTT-4.3.3-6: a PUBREL phase restored from the store (no
++        // PUBREC seen by this process) sends its PUBLISH again.
++        if claim.await_pubcomp && delivery.pubrec_rank.is_some() {
+             let effect = draft.emit(Effect::EmitFrame {
+                 connection,
+                 frame: OutboundFrame::Pubrel {

@@ -1,0 +1,778 @@
+//! Retained messages read on the wire (slice 4 of lot 13), at level 5 and
+//! at level 4, on the SQLite store: Retain Handling 2, the removal by an
+//! empty retained PUBLISH, the stored QoS, the RETAIN flag of a replay and
+//! the replay that a repeated identical SUBSCRIBE causes.
+//!
+//! A real executable over loopback TCP with a minimal client written here,
+//! whose decoder is independent of the product codec. Native witnesses of
+//! the conformance gate: a message `conformance-guard: <name>` names what
+//! must hold before a claim is graded, `conformance-assert: <name>` the
+//! claim's own observation. An absence is never inferred from a silent
+//! read: a replay that must not come is checked against a later live
+//! publication on the same topic, which follows any replay of the
+//! subscription it was published after.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const V5: u8 = 5;
+const V311: u8 = 4;
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+
+impl Broker {
+    fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-retained-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self { child, addr, dir }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn varint(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    varint(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+/// The body of a CONNECT at `level` with the connect `flags` byte, an empty
+/// property list at level 5, `client_id`, then `tail` as it is (Will
+/// fields, or bytes the format does not allow).
+fn connect_body(level: u8, flags: u8, client_id: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.push(level);
+    body.push(flags);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(client_id, &mut body);
+    body.extend_from_slice(tail);
+    body
+}
+
+/// What a read of one packet gives.
+#[derive(Debug, PartialEq, Eq)]
+enum Read1 {
+    Packet(u8, Vec<u8>),
+    /// EOF or a reset: the broker closed the connection.
+    Closed,
+}
+
+struct Client {
+    stream: TcpStream,
+}
+
+impl Client {
+    fn open(broker: &Broker) -> Self {
+        let stream = TcpStream::connect(broker.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Self { stream }
+    }
+
+    /// Writes `bytes`; a write the closed peer refuses is not an error here.
+    fn send(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        match self.stream.read_exact(buf) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                ) =>
+            {
+                Err(())
+            }
+            Err(e) => {
+                panic!("conformance-guard: read-decided (no packet and no close in 5 s: {e})")
+            }
+        }
+    }
+
+    fn read(&mut self) -> Read1 {
+        let mut first = [0u8; 1];
+        if self.read_exact(&mut first).is_err() {
+            return Read1::Closed;
+        }
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let mut byte = [0u8; 1];
+            if self.read_exact(&mut byte).is_err() {
+                return Read1::Closed;
+            }
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            shift += 7;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        if self.read_exact(&mut body).is_err() {
+            return Read1::Closed;
+        }
+        Read1::Packet(first[0], body)
+    }
+}
+
+/// A success CONNACK at `level`: return code / reason 0.
+fn is_success(read: &Read1) -> bool {
+    matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0)
+}
+
+fn connected(broker: &Broker, level: u8, client_id: &[u8]) -> Client {
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &connect_body(level, 0x02, client_id, &[])));
+    let first = client.read();
+    assert!(
+        is_success(&first),
+        "conformance-guard: connected ({first:02x?})"
+    );
+    client
+}
+
+fn subscribe_request(level: u8, packet_id: u16, filter: &[u8], options: u8) -> Vec<u8> {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(filter, &mut body);
+    body.push(options);
+    packet(0x82, &body)
+}
+
+/// A SUBSCRIBE of one filter, answered by a SUBACK granting `granted`.
+fn subscribe(
+    client: &mut Client,
+    level: u8,
+    packet_id: u16,
+    filter: &[u8],
+    options: u8,
+    granted: u8,
+) {
+    client.send(&subscribe_request(level, packet_id, filter, options));
+    let mut expected = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        expected.push(0);
+    }
+    expected.push(granted);
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x90, expected),
+        "conformance-guard: subscribed"
+    );
+}
+
+/// Publishes and completes the publisher's side (QoS 1 or 2).
+fn publish(
+    client: &mut Client,
+    level: u8,
+    packet_id: u16,
+    topic: &[u8],
+    qos: u8,
+    retain: bool,
+    payload: &[u8],
+) {
+    let mut body = Vec::new();
+    bytes_field(topic, &mut body);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(payload);
+    client.send(&packet(0x30 | (qos << 1) | u8::from(retain), &body));
+    let id = packet_id.to_be_bytes();
+    match (qos, client.read()) {
+        (1, Read1::Packet(0x40, ack)) if ack[..2] == id => {}
+        (2, Read1::Packet(0x50, ack)) if ack[..2] == id => {
+            client.send(&packet(0x62, &id));
+            assert!(
+                matches!(client.read(), Read1::Packet(0x70, ack) if ack[..2] == id),
+                "conformance-guard: publisher-pubcomp"
+            );
+        }
+        (_, other) => panic!("conformance-guard: publisher-ack ({other:02x?})"),
+    }
+}
+
+/// A PUBLISH as the subscriber reads it.
+#[derive(Debug)]
+#[allow(dead_code)]
+struct Forwarded {
+    first: u8,
+    topic: Vec<u8>,
+    packet_id: Option<u16>,
+    /// (identifier, value bytes) of each property, in order.
+    properties: Vec<(u8, Vec<u8>)>,
+    payload: Vec<u8>,
+}
+
+fn read_varint(bytes: &[u8]) -> (usize, usize) {
+    let (mut value, mut shift) = (0usize, 0);
+    for (index, byte) in bytes.iter().enumerate() {
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
+        }
+        shift += 7;
+    }
+    panic!("a truncated variable byte integer");
+}
+
+/// Reads one PUBLISH (completing its QoS 1 or 2 exchange) with an independent
+/// decoder of its variable header and properties.
+fn forwarded(client: &mut Client, level: u8) -> Forwarded {
+    let (first, body) = match client.read() {
+        Read1::Packet(first, body) if first >> 4 == 3 => (first, body),
+        other => panic!("conformance-guard: forwarded-publish ({other:02x?})"),
+    };
+    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let topic = body[2..2 + length].to_vec();
+    let mut at = 2 + length;
+    let packet_id = (first & 0x06 != 0).then(|| {
+        at += 2;
+        u16::from_be_bytes([body[at - 2], body[at - 1]])
+    });
+    let mut properties = Vec::new();
+    if level == V5 {
+        let (total, used) = read_varint(&body[at..]);
+        at += used;
+        let end = at + total;
+        while at < end {
+            let id = body[at];
+            at += 1;
+            let size = match id {
+                0x01 => 1,
+                0x02 => 4,
+                0x23 => 2,
+                0x03 | 0x08 | 0x09 => 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]])),
+                0x26 => {
+                    let k = 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+                    k + 2 + usize::from(u16::from_be_bytes([body[at + k], body[at + k + 1]]))
+                }
+                0x0b => read_varint(&body[at..]).1,
+                _ => panic!("conformance-guard: known-property ({id:#04x})"),
+            };
+            properties.push((id, body[at..at + size].to_vec()));
+            at += size;
+        }
+        assert_eq!(at, end, "conformance-guard: property-length");
+    }
+    let read = Forwarded {
+        first,
+        topic,
+        packet_id,
+        properties,
+        payload: body[at..].to_vec(),
+    };
+    match (read.first >> 1) & 3 {
+        1 => client.send(&packet(0x40, &read.packet_id.unwrap().to_be_bytes())),
+        2 => {
+            let id = read.packet_id.unwrap().to_be_bytes();
+            client.send(&packet(0x50, &id));
+            assert!(
+                matches!(client.read(), Read1::Packet(0x62, rel) if rel[..2] == id),
+                "conformance-guard: subscriber-pubrel"
+            );
+            client.send(&packet(0x70, &id));
+        }
+        _ => {}
+    }
+    read
+}
+
+/// The first PUBLISH a new subscriber of `topic` reads, when a live
+/// non-retained "live" is published right after its SUBACK: a retained
+/// replay, if one was sent, comes first.
+fn first_after_subscribe(broker: &Broker, level: u8, topic: &[u8], options: u8) -> Forwarded {
+    let mut subscriber = connected(broker, level, b"late-subscriber");
+    subscribe(&mut subscriber, level, 1, topic, options, 1);
+    let mut publisher = connected(broker, level, b"live-publisher");
+    publish(&mut publisher, level, 40, topic, 1, false, b"live");
+    forwarded(&mut subscriber, level)
+}
+
+#[test]
+fn retain_handling_2_sends_no_retained_message() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V5, b"rh-publisher");
+    publish(&mut publisher, V5, 1, b"r/h", 1, true, b"kept");
+    // Control: Retain Handling 0 replays it.
+    let mut control = connected(&broker, V5, b"rh-control");
+    subscribe(&mut control, V5, 1, b"r/h", 0x01, 1);
+    let read = forwarded(&mut control, V5);
+    assert!(
+        read.payload == b"kept" && read.first & 1 == 1,
+        "conformance-guard: retained-stored ({read:02x?})"
+    );
+    let read = first_after_subscribe(&broker, V5, b"r/h", 0x21);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: rh2-no-retained ({read:02x?})"
+    );
+}
+
+fn cleared(level: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"clear-publisher");
+    publish(&mut publisher, level, 1, b"r/c", 1, true, b"old");
+    publish(&mut publisher, level, 2, b"r/c", 1, true, b"");
+    first_after_subscribe(&broker, level, b"r/c", 0x01)
+}
+
+#[test]
+fn an_empty_retained_publish_removes_the_retained_message() {
+    let read = cleared(V5);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: cleared-no-retained ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_empty_retained_publish_removes_the_retained_message() {
+    let read = cleared(V311);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: legacy-cleared-no-retained ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_retained_message_keeps_its_qos_2() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V311, b"q2-publisher");
+    publish(&mut publisher, V311, 1, b"r/q", 2, true, b"exactly");
+    let mut subscriber = connected(&broker, V311, b"q2-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"r/q", 2, 2);
+    let read = forwarded(&mut subscriber, V311);
+    assert!(
+        read.payload == b"exactly" && read.first & 1 == 1,
+        "conformance-guard: retained-replay ({read:02x?})"
+    );
+    assert_eq!(
+        (read.first >> 1) & 3,
+        2,
+        "conformance-assert: retained-qos-kept ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_retained_replay_sets_retain_1() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V311, b"rf-publisher");
+    publish(&mut publisher, V311, 1, b"r/f", 1, true, b"kept");
+    let mut subscriber = connected(&broker, V311, b"rf-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"r/f", 1, 1);
+    let read = forwarded(&mut subscriber, V311);
+    assert_eq!(read.payload, b"kept", "conformance-guard: retained-replay");
+    assert_eq!(
+        read.first, 0x33,
+        "conformance-assert: legacy-replay-retain-1 ({read:02x?})"
+    );
+}
+
+/// A retained message on `r/s`, a subscription of `r/s` at QoS 1 (its
+/// replay read), then the same filter again at QoS 0 with Retain Handling
+/// 0 and a live publication sent once its SUBACK is read: the PUBLISHes
+/// read up to the fence on `r/f9`, as (first byte, payload).
+fn identical_subscribe_replays(level: u8) -> Vec<(u8, Vec<u8>)> {
+    identical_subscribe_replays_with(level, 1, 0)
+}
+
+/// As `identical_subscribe_replays`, the two subscriptions of `r/s` with
+/// the options bytes `first` (QoS 1) and `again` (QoS 0).
+fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8, Vec<u8>)> {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"rs-publisher");
+    publish(&mut publisher, level, 1, b"r/s", 1, true, b"kept");
+    let mut subscriber = connected(&broker, level, b"rs-subscriber");
+    subscribe(&mut subscriber, level, 1, b"r/f9", 1, 1);
+    subscribe(&mut subscriber, level, 2, b"r/s", first, 1);
+    let read = forwarded(&mut subscriber, level);
+    assert!(
+        read.payload == b"kept" && read.first == 0x33,
+        "conformance-guard: first-replay ({read:02x?})"
+    );
+    // The same filter again, at QoS 0: replaced, and the replay re-sent.
+    // The live publication is sent once the SUBACK is read, so that it is
+    // routed after the replacement.
+    subscriber.send(&subscribe_request(level, 3, b"r/s", again));
+    let mut seen = Vec::new();
+    let mut publish_after_suback = Some(&mut publisher);
+    loop {
+        match subscriber.read() {
+            Read1::Packet(0x90, body) => {
+                let expected: &[u8] = if level == V5 {
+                    &[0, 3, 0, 0]
+                } else {
+                    &[0, 3, 0]
+                };
+                assert_eq!(body, expected, "conformance-guard: resubscribed-qos0");
+                seen.push((0x90, b"SUBACK".to_vec()));
+                let publisher = publish_after_suback.take().expect("one SUBACK");
+                publish(publisher, level, 2, b"r/s", 1, false, b"live");
+                publish(publisher, level, 3, b"r/f9", 1, false, b"fence");
+            }
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = body[2..2 + length].to_vec();
+                let mut at = 2 + length + if first & 6 != 0 { 2 } else { 0 };
+                if first & 6 != 0 {
+                    subscriber.send(&packet(0x40, &body[2 + length..at]));
+                }
+                if level == V5 {
+                    let (properties, used) = read_varint(&body[at..]);
+                    at += used + properties;
+                }
+                if topic == b"r/f9" {
+                    break;
+                }
+                seen.push((first, body[at..].to_vec()));
+            }
+            other => panic!("conformance-guard: resubscribe-packet ({other:02x?})"),
+        }
+        assert!(seen.len() <= 6, "conformance-guard: bounded ({seen:02x?})");
+    }
+    let publishes: Vec<_> = seen
+        .iter()
+        .filter(|(first, _)| *first != 0x90)
+        .cloned()
+        .collect();
+    assert!(
+        seen.iter().any(|(first, _)| *first == 0x90),
+        "conformance-guard: resubscribe-acknowledged"
+    );
+    publishes
+}
+
+#[test]
+fn a_legacy_identical_subscribe_replaces_and_replays() {
+    assert_eq!(
+        identical_subscribe_replays(V311),
+        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
+        "conformance-assert: resubscribe-replaces"
+    );
+}
+
+#[test]
+fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() {
+    assert_eq!(
+        identical_subscribe_replays(V5),
+        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
+        "conformance-assert: rh0-resubscribe-resends"
+    );
+}
+
+#[test]
+fn retain_handling_1_replays_only_for_a_new_subscription() {
+    assert_eq!(
+        identical_subscribe_replays_with(V5, 0x11, 0x10),
+        [(0x30, b"live".to_vec())],
+        "conformance-assert: rh1-existing-not-replayed"
+    );
+}
+
+/// The first delivery after a subscription of `r/n` with `options`, a
+/// retained message being held on it.
+fn retained_then_subscribe(level: u8, options: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"rn-publisher");
+    publish(&mut publisher, level, 1, b"r/n", 1, true, b"kept");
+    first_after_subscribe(&broker, level, b"r/n", options)
+}
+
+#[test]
+fn retain_handling_0_sends_the_retained_message() {
+    let read = retained_then_subscribe(V5, 0x01);
+    assert_eq!(
+        read.payload, b"kept",
+        "conformance-assert: rh0-retained-sent ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_new_subscription_gets_the_retained_message() {
+    let read = retained_then_subscribe(V311, 0x01);
+    assert_eq!(
+        read.payload, b"kept",
+        "conformance-assert: legacy-new-subscription-replay ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_empty_retained_publish_is_not_stored() {
+    let read = cleared(V5);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: empty-retained-not-stored ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_empty_retained_publish_is_not_stored() {
+    let read = cleared(V311);
+    assert_eq!(
+        read.payload, b"live",
+        "conformance-assert: legacy-empty-retained-not-stored ({read:02x?})"
+    );
+}
+
+// -- Slice 5: a non-retained PUBLISH, a QoS 0 retained PUBLISH ----------
+
+/// A retained "old", then a non-retained "plain" on the same topic: the
+/// first PUBLISH a later subscriber reads (a live one follows its SUBACK).
+fn after_plain(level: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"plain-publisher");
+    publish(&mut publisher, level, 1, b"r/n", 1, true, b"old");
+    publish(&mut publisher, level, 2, b"r/n", 1, false, b"plain");
+    first_after_subscribe(&broker, level, b"r/n", 0x01)
+}
+
+#[test]
+fn a_non_retained_publish_leaves_the_retained_message() {
+    let read = after_plain(V5);
+    assert!(
+        read.payload == b"old" && read.first & 1 == 1,
+        "conformance-assert: non-retained-keeps-retained ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_non_retained_publish_leaves_the_retained_message() {
+    let read = after_plain(V311);
+    assert!(
+        read.payload == b"old" && read.first & 1 == 1,
+        "conformance-assert: legacy-non-retained-keeps-retained ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, V311, b"q0-publisher");
+    publish(&mut publisher, V311, 1, b"r/z", 1, true, b"old");
+    // A QoS 0 retained "new", then, on the same connection, a SUBSCRIBE of
+    // the topic: the replay it gets is read after the SUBACK.
+    let mut body = Vec::new();
+    bytes_field(b"r/z", &mut body);
+    body.extend_from_slice(b"new");
+    publisher.send(&packet(0x31, &body));
+    subscribe(&mut publisher, V311, 2, b"r/z", 1, 1);
+    let mut live = connected(&broker, V311, b"q0-live");
+    publish(&mut live, V311, 40, b"r/z", 1, false, b"live");
+    let read = forwarded(&mut publisher, V311);
+    assert!(
+        read.payload != b"old",
+        "conformance-assert: legacy-qos0-retained-discards ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_first_qos2_delivery_has_dup_0() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"dup-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"d/2", 2, 2);
+    let mut publisher = connected(&broker, V5, b"dup-publisher");
+    publish(&mut publisher, V5, 1, b"d/2", 2, false, b"first");
+    let read = forwarded(&mut subscriber, V5);
+    assert_eq!(read.payload, b"first", "conformance-guard: delivered");
+    assert_eq!(
+        read.first, 0x34,
+        "conformance-assert: qos2-first-dup-0 ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_live_delivery_has_retain_0() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"live-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"r/l", 1, 1);
+    let mut publisher = connected(&broker, V311, b"live-publisher");
+    publish(&mut publisher, V311, 1, b"r/l", 1, true, b"retained-live");
+    let read = forwarded(&mut subscriber, V311);
+    assert_eq!(
+        read.payload, b"retained-live",
+        "conformance-guard: delivered"
+    );
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: legacy-live-retain-0 ({read:02x?})"
+    );
+}
+
+/// A QoS 1 PUBLISH received with DUP 1 is forwarded, a first send, with
+/// DUP 0.
+fn forwarded_after_incoming_dup(level: u8) -> Forwarded {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"dup-subscriber");
+    subscribe(&mut subscriber, level, 1, b"d/1", 1, 1);
+    let mut publisher = connected(&broker, level, b"dup-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"d/1", &mut body);
+    body.extend_from_slice(&7u16.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"again");
+    publisher.send(&packet(0x3a, &body));
+    assert!(
+        matches!(publisher.read(), Read1::Packet(0x40, ack) if ack[..2] == [0, 7]),
+        "conformance-guard: publisher-puback"
+    );
+    let read = forwarded(&mut subscriber, level);
+    assert_eq!(read.payload, b"again", "conformance-guard: delivered");
+    read
+}
+
+#[test]
+fn an_incoming_dup_is_not_propagated() {
+    let read = forwarded_after_incoming_dup(V5);
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: dup-not-propagated ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_incoming_dup_is_not_propagated() {
+    let read = forwarded_after_incoming_dup(V311);
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: legacy-dup-not-propagated ({read:02x?})"
+    );
+}
+
+/// A session made at level 5 with a Retain As Published subscription,
+/// resumed at level 4: a live retained publication reaches it with
+/// RETAIN 0. The core's retain mask keeps RETAIN for this route; the 3.1.1
+/// writer clears it.
+#[test]
+fn a_level_5_rap_route_resumed_at_level_4_gets_retain_0() {
+    let broker = Broker::start();
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    // Level 5, Clean Start 0, Session Expiry 300 s.
+    body.extend_from_slice(&[V5, 0x00, 0, 60, 5, 0x11, 0, 0, 0x01, 0x2c]);
+    bytes_field(b"cross-level", &mut body);
+    let mut first = Client::open(&broker);
+    first.send(&packet(0x10, &body));
+    assert!(is_success(&first.read()), "conformance-guard: connected");
+    // QoS 1, Retain As Published 1.
+    subscribe(&mut first, V5, 1, b"r/x", 0x09, 1);
+    first.send(&[0xe0, 0]);
+    assert_eq!(
+        first.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let mut resumed = Client::open(&broker);
+    resumed.send(&packet(
+        0x10,
+        &connect_body(V311, 0x00, b"cross-level", &[]),
+    ));
+    assert_eq!(
+        resumed.read(),
+        Read1::Packet(0x20, vec![1, 0]),
+        "conformance-guard: resumed-at-level-4"
+    );
+    let mut publisher = connected(&broker, V5, b"cross-publisher");
+    publish(&mut publisher, V5, 1, b"r/x", 1, true, b"retained-live");
+    let read = forwarded(&mut resumed, V311);
+    assert_eq!(
+        read.payload, b"retained-live",
+        "conformance-guard: delivered"
+    );
+    assert_eq!(
+        read.first, 0x32,
+        "conformance-assert: legacy-resumed-rap-retain-0 ({read:02x?})"
+    );
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
+}

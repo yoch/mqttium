@@ -1,0 +1,53 @@
+# Wire witness of MQTT 3.1.1 MQTT-3.9.3-2: a SUBACK carries no return code
+# other than 0x00, 0x01, 0x02 and 0x80.
+#
+# One MQTT 3.1.1 client subscribes twice. The first SUBSCRIBE has one filter
+# the core refuses (`$share/g/t`, an ordinary 3.1.1 filter it holds no
+# subscription for, refused 0x9e in MQTT 5): its SUBACK goes through the
+# 3.1.1 branch of the control-frame encoder, which maps every failure to
+# 0x80. The second has three filters: the same refused one, one longer than
+# the profile stores (1100 bytes, answered by the decoder) and an accepted
+# one; its SUBACK is assembled from the answers of its parts.
+# Loaded by conformance/wire_witness.py (its docstring is the format).
+
+scenario = "subscribe/v311-failure-codes-v4"
+doc = """An MQTT 3.1.1 client subscribes to `$share/g/t`, then to `$share/g/t`, a filter of
+1100 bytes and `w/t`. Both SUBACKs carry 0x80 for every refused filter and the
+granted QoS for the accepted one, never an MQTT 5 reason code."""
+
+[[step]]
+do = "connect"
+conn = "c"
+client_id = "w-v311-codes"
+stimulus = "connect"
+mark = "connack"
+
+[[step]]
+do = "subscribe"
+conn = "c"
+packet_id = 3
+filters = [["$share/g/t", 1]]
+mark = "suback-refused"
+
+[[step]]
+do = "subscribe"
+conn = "c"
+packet_id = 4
+filters = [["$share/g/t", 1], [{ fill = "f", length = 1100 }, 1], ["w/t", 1]]
+mark = "suback-assembled"
+
+[[assertion]]
+name = "v311-refusal-is-0x80"
+statement = "MQTT-3.9.3-2"
+requires = "A 3.1.1 SUBACK answers a filter the core refuses with 0x80, not with the core's MQTT 5 reason"
+check = "suback-codes"
+suback = "suback-refused"
+codes = [0x80]
+
+[[assertion]]
+name = "v311-unstorable-is-0x80"
+statement = "MQTT-3.9.3-2"
+requires = "A 3.1.1 SUBACK assembled from parts answers a refused and an unstorable filter with 0x80 each"
+check = "suback-codes"
+suback = "suback-assembled"
+codes = [0x80, 0x80, 0x01]

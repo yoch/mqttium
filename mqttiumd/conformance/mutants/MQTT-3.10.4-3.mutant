@@ -1,0 +1,40 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..efa679ff 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2008,6 +2008,17 @@ impl Owner {
+         }
+         let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;
+         let delivery = self.pubsub.deliveries.row(slot);
++        // MUTANT MQTT-3.10.4-3: a delivery whose topic no longer matches a
++        // filter of its session (removed by an UNSUBSCRIBE after its first
++        // send) is abandoned: its acknowledgement is ignored.
++        if !delivery.topic.as_ref().is_some_and(|topic| {
++            self.routes.as_slice().iter().any(|r| {
++                r.target == delivery.target
++                    && crate::contract::topic::matches(r.topic.as_slice(), topic.as_slice())
++            })
++        }) {
++            return Ok(super::Change::Nothing);
++        }
+         if kind == Qos2Ack::Pubrec {
+             if delivery.claim.is_some_and(|c| c.await_pubcomp) {
+                 if reason < 0x80 && delivery.frame.is_some_and(|(_, sent)| sent == connection) {
+@@ -2098,6 +2109,17 @@ impl Owner {
+             return Ok(super::Change::Nothing);
+         }
+         let delivery = self.pubsub.deliveries.row(slot);
++        // MUTANT MQTT-3.10.4-3: a delivery whose topic no longer matches a
++        // filter of its session (removed by an UNSUBSCRIBE after its first
++        // send) is abandoned: its acknowledgement is ignored.
++        if !delivery.topic.as_ref().is_some_and(|topic| {
++            self.routes.as_slice().iter().any(|r| {
++                r.target == delivery.target
++                    && crate::contract::topic::matches(r.topic.as_slice(), topic.as_slice())
++            })
++        }) {
++            return Ok(super::Change::Nothing);
++        }
+         if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
+             return Ok(changed(Change::PubackObserved { slot }));
+         }

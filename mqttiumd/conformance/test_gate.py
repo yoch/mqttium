@@ -1,0 +1,437 @@
+"""Selftests of the conformance gate: the loader, the checks, the runner's
+verdicts and the checker refuse what they claim to refuse. No broker, no
+build.
+
+    python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import check  # noqa: E402
+import run  # noqa: E402
+import wire_witness  # noqa: E402
+
+WITNESS = HERE / "witnesses" / "properties-outgoing-information-and-aliases-v5.toml"
+
+GOOD = """
+scenario = "properties/gate-selftest-v5"
+doc = "A selftest witness."
+
+[[step]]
+do = "connect"
+conn = "s"
+client_id = "c"
+properties = { topic_alias_maximum = 1 }
+stimulus = "connect-s"
+mark = "connack-s"
+
+[[step]]
+do = "subscribe"
+conn = "s"
+packet_id = 1
+filters = [["t", 1]]
+
+[[step]]
+do = "connect"
+conn = "p"
+client_id = "p"
+
+[[step]]
+do = "publish"
+conn = "p"
+topic = "t"
+payload = "a"
+qos = 0
+stimulus = "sent-a"
+
+[[step]]
+do = "drain"
+conn = "s"
+count = 1
+mark = "got-s"
+
+[[assertion]]
+name = "within"
+statement = "MQTT-3.3.2-11"
+requires = "One line."
+check = "outbound-aliases"
+rule = "within-maximum"
+sent = ["sent-a"]
+subscribers = [["connect-s", "got-s"]]
+"""
+
+
+def write(directory: Path, text: str) -> Path:
+    path = directory / "w.toml"
+    path.write_text(text)
+    return path
+
+
+class Loader(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def refused(self, text: str, message: str):
+        with self.assertRaises(wire_witness.WitnessError) as caught:
+            wire_witness.load(write(self.dir, text))
+        self.assertIn(message, str(caught.exception))
+
+    def test_the_repository_witness_and_a_minimal_one_load(self):
+        witness = wire_witness.load(WITNESS)
+        self.assertEqual(witness.version, "5.0")
+        self.assertEqual(sorted(witness.assertions), ["alias-never-zero", "alias-within-maximum",
+                                                      "no-alias-without-maximum", "no-response-information"])
+        wire_witness.load(write(self.dir, GOOD))
+
+    def test_refusals(self):
+        cases = [
+            (GOOD.replace('doc = "A selftest witness."', 'doc = "x"\nextra = 1'), "unknown field(s) ['extra']"),
+            (GOOD.replace('do = "drain"', 'do = "sleep"'), "unknown action 'sleep'"),
+            (GOOD.replace("count = 1\n", "count = 1\ntimeout = 3\n"), "unknown field(s) ['timeout'] for drain"),
+            (GOOD.replace('mark = "got-s"', 'mark = "connack-s"'), "mark 'connack-s' is used twice"),
+            (GOOD.replace("topic_alias_maximum = 1", "topic_alias_max = 1"), "unknown property 'topic_alias_max'"),
+            (GOOD.replace("properties-v5", "x").replace("gate-selftest-v5", "gate-selftest-v4"),
+             "properties exist at protocol level 5 only"),
+            (GOOD.replace('scenario = "properties/', 'scenario = "conformance/'), "unknown area"),
+            (GOOD.replace('rule = "within-maximum"', 'rule = "below"'), "rule is one of"),
+            (GOOD.replace('check = "outbound-aliases"', 'check = "anything"'), "unknown check 'anything'"),
+            (GOOD.replace('sent = ["sent-a"]', 'sent = ["sent-b"]'), "reads marks no step sets: ['sent-b']"),
+            (GOOD.replace('filters = [["t", 1]]', 'filters = [["t", 300]]'), "options byte"),
+            (GOOD.replace('conn = "p"\ntopic', 'conn = "q"\ntopic'), "q is used before its connect step"),
+            ("scenario = [", "not readable TOML"),
+        ]
+        for text, message in cases:
+            with self.subTest(message=message):
+                self.refused(text, message)
+
+    def test_an_unknown_statement_is_refused(self):
+        with self.assertRaises(wire_witness.WitnessError):
+            wire_witness.load(write(self.dir, GOOD), {"5.0": ["MQTT-1.0.0-1"]})
+
+
+def transcript(alias_packets, maximum=1, sent=(("t", "a"),), connack=None, end="ok"):
+    props = {} if maximum is None else {"topic_alias_maximum": maximum}
+    records = [
+        {"conn": "s", "op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": props},
+         "mark": "connect-s"},
+        {"conn": "s", "op": "recv", "got": [connack or {"type": "CONNACK", "reason": 0}], "end": "ok",
+         "mark": "connack-s"},
+    ]
+    for index, (topic, payload) in enumerate(sent):
+        records.append({"conn": "p", "op": "send", "packet": {"type": "PUBLISH", "topic": topic,
+                                                             "payload": payload}, "mark": f"sent-{index}"})
+    records.append({"conn": "s", "op": "drain", "got": alias_packets, "end": end, "mark": "got-s"})
+    return records
+
+
+def publish(topic, payload, alias=None):
+    packet = {"type": "PUBLISH", "topic": topic, "payload": payload, "qos": 0}
+    if alias is not None:
+        packet["properties"] = {"topic_alias": alias}
+    return packet
+
+
+class Checks(unittest.TestCase):
+    def witness(self, rule):
+        text = GOOD.replace('rule = "within-maximum"', f'rule = "{rule}"').replace('"sent-a"', '"sent-0"')
+        return wire_witness.load(write(Path(tempfile.mkdtemp()), text))
+
+    def verdict(self, rule, packets, **kw):
+        witness = self.witness(rule)
+        return wire_witness.evaluate(witness, witness.assertions["within"], transcript(packets, **kw))
+
+    def test_aliases(self):
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "a")]).reason, "ok")
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "a", 1)]).reason, "ok")
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "a", 2)]).reason, "rule:within-maximum")
+        self.assertEqual(self.verdict("nonzero", [publish("t", "a", 0)]).reason, "rule:nonzero")
+        self.assertEqual(self.verdict("none", [publish("t", "a", 1)], maximum=None).reason, "rule:none")
+        self.assertEqual(self.verdict("none", [publish("t", "a")], maximum=0).reason, "ok")
+        # An alias without a topic that nothing bound, or a wrong payload.
+        self.assertEqual(self.verdict("within-maximum", [publish("", "a", 1)]).reason, "consistency")
+        self.assertEqual(self.verdict("within-maximum", [publish("t", "b")]).reason, "consistency")
+
+    def test_a_guard_not_reached_grades_nothing(self):
+        for packets, kw in (([], {}), ([publish("t", "a")], {"end": "idle"}),
+                            ([{"type": "UNDECODABLE"}], {})):
+            verdict = self.verdict("within-maximum", packets, **kw)
+            self.assertFalse(verdict.guard)
+            self.assertIsNone(verdict.passed)
+
+    def test_connack_omits(self):
+        witness = wire_witness.load(WITNESS)
+        assertion = witness.assertions["no-response-information"]
+        base = []
+        for name in ("absent", "zero", "one", "two"):
+            base += [{"op": "send", "packet": {"type": "CONNECT", "level": 5}, "mark": f"connect-{name}"},
+                     {"op": "recv", "got": [{"type": "CONNACK", "reason": 0}], "end": "ok",
+                      "mark": f"connack-{name}"}]
+        self.assertEqual(wire_witness.evaluate(witness, assertion, base).reason, "ok")
+        bad = copy.deepcopy(base)
+        bad[3]["got"][0]["properties"] = {"response_information": "r"}
+        self.assertEqual(wire_witness.evaluate(witness, assertion, bad).reason, "property-present")
+        refused = copy.deepcopy(base)
+        refused[1]["got"][0]["reason"] = 0x87
+        self.assertFalse(wire_witness.evaluate(witness, assertion, refused).guard)
+
+
+NATIVE = "owner::tests::a_test"
+
+
+def output(status, panic=""):
+    text = f"running 1 test\ntest {NATIVE} ... {status}\n"
+    if panic:
+        text += f"thread 'x' panicked at src/owner/tests.rs:1:1:\n{panic}\n"
+    return text
+
+
+class Verdicts(unittest.TestCase):
+    def test_native(self):
+        v = run.native_verdict
+        self.assertEqual(v(output("ok"), 0, "a_test", "x")["result"], "passed")
+        self.assertEqual(v(output("FAILED", "conformance-assert: x (dup true)"), 101, "a_test", "x")["result"],
+                         "failed-at-assertion")
+        self.assertEqual(v(output("FAILED", "conformance-guard: first-refusal"), 101, "a_test", "x")["result"],
+                         "guard-not-reached")
+        self.assertEqual(v(output("FAILED", "index out of bounds"), 101, "a_test", "x")["result"],
+                         "unrelated-failure")
+        self.assertEqual(v(output("FAILED", "conformance-assert: y"), 101, "a_test", "x")["result"],
+                         "unrelated-failure")
+        self.assertEqual(v("", None, "a_test", "x", timed_out=True)["result"], "timeout")
+        self.assertEqual(v("", -9, "a_test", "x")["result"], "crash")
+        self.assertEqual(v("running 0 tests\n", 0, "a_test", "x")["result"], "not-exactly-one-test")
+        self.assertEqual(v(output("ignored"), 0, "a_test", "x")["result"], "skipped")
+
+    def test_wire(self):
+        ok = {"guard": True, "passed": True, "reason": "ok", "observed": ""}
+        killed = {"guard": True, "passed": False, "reason": "rule:none", "observed": ""}
+        other = {"guard": True, "passed": False, "reason": "consistency", "observed": ""}
+        unreached = {"guard": False, "passed": None, "reason": "drain idle", "observed": ""}
+        self.assertEqual(run.wire_verdict(ok, [], "rule:none")["result"], "passed")
+        self.assertEqual(run.wire_verdict(killed, [], "rule:none")["result"], "failed-at-assertion")
+        self.assertEqual(run.wire_verdict(other, [], "rule:none")["result"], "unrelated-failure")
+        self.assertEqual(run.wire_verdict(unreached, [], "rule:none")["result"], "guard-not-reached")
+        self.assertEqual(run.wire_verdict(killed, ["panic"], "rule:none")["result"], "crash")
+
+    def test_certified_is_recomputed_from_the_results(self):
+        runtime = {"dirty": False, "baseline": {"build_ok": True, "result": "passed"},
+                   "switched_off": {"build_ok": True, "result": "passed", "reached": False},
+                   "mutant": {"kind": "runtime", "name": "m", "defined": True, "build_ok": True, "reached": True,
+                              "result": "failed-at-assertion"},
+                   "certified": True}
+        diff = {"dirty": False, "baseline": {"build_ok": True, "result": "passed"},
+                "mutant": {"kind": "diff", "applied": True, "scope_errors": [], "build_ok": True,
+                           "result": "failed-at-assertion"},
+                "certified": True}
+        self.assertTrue(run.certified(runtime)[0])
+        self.assertTrue(run.certified(diff)[0])
+        cases = []
+        for good in (runtime, diff):
+            cases += [
+                (good, {"mutant": {**good["mutant"], "result": "passed"}}, "survived"),
+                (good, {"mutant": {**good["mutant"], "result": "timeout"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "crash"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "unrelated-failure"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "guard-not-reached"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "result": "skipped"}}, "not killed"),
+                (good, {"mutant": {**good["mutant"], "build_ok": False}}, "did not build"),
+                (good, {"baseline": {"build_ok": True, "result": "guard-not-reached"}}, "baseline did not pass"),
+                (good, {"dirty": True}, "not clean"),
+                (good, {"dirty": None}, "not clean"),
+                (good, {"mutant": {k: v for k, v in good["mutant"].items() if k != "kind"}}, "no kind"),
+            ]
+        cases += [
+            (runtime, {"mutant": {**runtime["mutant"], "reached": False}}, "not reached"),
+            (runtime, {"mutant": {**runtime["mutant"], "defined": False}}, "not defined"),
+            (runtime, {"switched_off": {**runtime["switched_off"], "result": "unrelated-failure"}}, "no mutant selected"),
+            (runtime, {"switched_off": {**runtime["switched_off"], "reached": True}}, "reached with none"),
+            (runtime, {"switched_off": {}}, "no mutant selected"),
+            (diff, {"mutant": {**diff["mutant"], "scope_errors": ["x"]}}, "product-only"),
+            (diff, {"mutant": {**diff["mutant"], "applied": False}}, "did not apply"),
+        ]
+        for good, change, why in cases:
+            receipt = {key: value for key, value in {**good, **change}.items() if value is not None}
+            ok, reason = run.certified(receipt)  # the recorded flag stays True: it is never read
+            self.assertFalse(ok, (change, why))
+            self.assertIn(why, reason)
+
+    def test_every_distinct_claim_has_a_receipt_file_of_its_own(self):
+        claim = {"version": "5.0", "statement": "MQTT-1.0.0-1", "assertion": "a",
+                 "witness": {"kind": "native", "file": "f.rs", "test": "t_v5"}}
+        other_version = dict(claim, version="3.1.1", witness={"kind": "native", "file": "f.rs", "test": "t_v311"})
+        other_witness = dict(claim, witness={"kind": "native", "file": "f.rs", "test": "u_v5"})
+        same_version_names = dict(other_version, version="5.0")
+        slugs = [run.receipt_slug(c) for c in (claim, other_version, other_witness, same_version_names)]
+        self.assertEqual(len(set(slugs)), len(slugs))
+        self.assertEqual(run.receipt_slug(claim), run.receipt_slug(dict(claim)))
+        self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9._-]+", slug) for slug in slugs))
+        keys = [run.claim_key(c) for c in run.load_claims()]
+        self.assertEqual(len({run.receipt_slug(c) for c in run.load_claims()}), len(set(keys)))
+
+    def test_a_mutant_touches_product_source_only(self):
+        patch = "--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-a\n+b\n"
+        self.assertEqual(run.check_mutant(patch.format("mqttiumd/crates/mqttiumd/src/codec.rs")), [])
+        for path in ("mqttiumd/crates/mqttiumd-core/src/owner/tests.rs", "mqttiumd/crates/mqttiumd/tests/x.rs",
+                     "mqttiumd/conformance/run.py", "mqttiumd/crates/mqttiumd/src/runtime_tests.rs"):
+            self.assertTrue(run.check_mutant(patch.format(path)), path)
+        self.assertTrue(run.check_mutant(""))
+
+
+class Checker(unittest.TestCase):
+    """check.py on a copy of the conformance directory in a scratch git tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        # The maintained tree as it stands (tracked and new files), in a
+        # scratch git repository of its own: digests are computed there.
+        cls.base = Path(tempfile.mkdtemp()) / "repo"
+        cls.base.mkdir()
+        real = HERE.parents[1]
+        files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard", "mqttiumd", "docs/spec"],
+                               cwd=real, check=True, capture_output=True).stdout
+        subprocess.run(f"tar cf - --null -T - | tar xf - -C {cls.base}", shell=True, cwd=real, input=files,
+                       check=True)
+        for args in (["init", "-q"], ["add", "-A"],
+                     ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
+            subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.base.parent, ignore_errors=True)
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()) / "repo"
+        subprocess.run(["cp", "-a", str(self.base), str(self.root)], check=True)
+        self.claims = json.loads((self.root / check.CLAIMS).read_text())["claims"]
+
+    def tearDown(self):
+        shutil.rmtree(self.root.parent, ignore_errors=True)
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True)
+
+    def errors(self, receipts=None):
+        _, errors = check.validate(self.root, receipts)
+        return errors
+
+    def receipt_dir(self, change=None):
+        directory = Path(tempfile.mkdtemp())
+        for claim in self.claims:
+            key = f"{claim['version']}:{claim['statement']}:{check.claim_witness(claim)}:{claim['assertion']}"
+            receipt = {"schema": run.SCHEMA, "claim": key, "digests": run.digests(claim, root=self.root),
+                       "dirty": False, "baseline": {"build_ok": True, "result": "passed"},
+                       "switched_off": {"build_ok": True, "result": "passed", "reached": False},
+                       "mutant": {"kind": run.mutant_kind(claim), "defined": True, "reached": True, "applied": True,
+                                  "scope_errors": [], "build_ok": True, "result": "failed-at-assertion"},
+                       "certified": True}
+            if change:
+                change(receipt)
+            (directory / (run.receipt_slug(claim) + ".json")).write_text(json.dumps(receipt))
+        return directory
+
+    def test_the_register_and_its_receipts_are_accepted(self):
+        self.assertEqual(self.errors(), [])
+        self.assertEqual(self.errors(self.receipt_dir()), [])
+
+    def test_a_receipt_that_does_not_certify_is_refused(self):
+        def survived(receipt):
+            receipt["mutant"]["result"] = "passed"
+        self.assertTrue(any("the mutant survived" in e for e in self.errors(self.receipt_dir(survived))))
+
+        def timeout(receipt):
+            receipt["mutant"]["result"] = "timeout"
+        self.assertTrue(any("not killed" in e for e in self.errors(self.receipt_dir(timeout))))
+
+    def test_a_stale_or_missing_receipt_is_refused(self):
+        directory = self.receipt_dir()
+        codec = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        codec.write_text("fn x() { changed() }\n")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "product changed")
+        self.assertTrue(any("stale (crates_tree" in e for e in self.errors(directory)))
+        empty = Path(tempfile.mkdtemp())
+        self.assertTrue(any("missing from" in e for e in self.errors(empty)))
+
+    def test_a_certified_row_needs_a_claim_per_citation(self):
+        register_path = self.root / check.REGISTER
+        register = json.loads(register_path.read_text())
+        rows = [e for e in register["versions"]["5.0"] if e.get("certification") == "certified"]
+        self.assertTrue(rows, "the register certifies nothing")
+        saved = rows[0]["evidence"]
+        rows[0]["evidence"] = [{key: item[key] for key in ("file", "test")} for item in saved if "file" in item]
+        rows[0]["evidence"] = rows[0]["evidence"] or [{"file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+                                                       "test": "a_refused_qos2_publish_identifier_can_start_a_new_admission"}]
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("cites at least one claim" in e for e in self.errors()))
+        rows[0]["evidence"] = saved
+        rows[0]["evidence"].append({"file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
+                                    "test": "a_refused_qos2_publish_identifier_can_start_a_new_admission",
+                                    "assertion": "unknown"})
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("no claim in" in e for e in self.errors()))
+        rows[0]["evidence"].pop()
+        rows[0]["evidence_kind"] = "partial"
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("only a covered direct statement is certified" in e for e in self.errors()))
+
+    def test_one_native_witness_may_back_a_row_through_two_assertions_but_not_one_twice(self):
+        register_path = self.root / check.REGISTER
+        register = json.loads(register_path.read_text())
+        rows = [e for e in register["versions"]["3.1.1"] if e["id"] == "MQTT-3.1.2-6"]
+        self.assertEqual(len([c for c in rows[0]["evidence"] if "assertion" in c]), 2)
+        self.assertEqual(self.errors(), [])
+        rows[0]["evidence"].append(dict(rows[0]["evidence"][0]))
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("is listed twice" in e for e in self.errors()))
+
+    def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
+        register_path = self.root / check.REGISTER
+        register = json.loads(register_path.read_text())
+        row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
+        del row["certification"]
+        register_path.write_text(json.dumps(register))
+        self.assertTrue(any("neither certified nor a covered partial row" in e for e in self.errors()))
+
+    def test_a_claim_whose_mutant_touches_a_test_is_refused(self):
+        claims_path = self.root / check.CLAIMS
+        data = json.loads(claims_path.read_text())
+        claim = next(c for c in data["claims"] if "diff" in c["mutant"])
+        mutant = self.root / claim["mutant"]["diff"]
+        mutant.write_text(mutant.read_text().replace("mqttiumd/crates/mqttiumd-core/src/owner.rs",
+                                                     "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs"))
+        self.assertTrue(any("is not product source" in e for e in self.errors()))
+
+    def test_a_runtime_mutant_must_exist_and_serve_one_claim(self):
+        claims_path = self.root / check.CLAIMS
+        data = json.loads(claims_path.read_text())
+        runtime = [c for c in data["claims"] if "runtime" in c["mutant"]]
+        runtime[0]["mutant"] = {"runtime": "no-such-mutant"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("no runtime mutant 'no-such-mutant'" in e for e in self.errors()))
+        runtime[0]["mutant"] = dict(runtime[1]["mutant"])
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("serves more than one claim" in e for e in self.errors()))
+        runtime[0]["mutant"] = {"runtime": "x", "diff": "y"}
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("a mutant is" in e for e in self.errors()))
+
+    def test_a_claim_for_an_assertion_the_witness_lacks_is_refused(self):
+        claims_path = self.root / check.CLAIMS
+        data = json.loads(claims_path.read_text())
+        data["claims"][0]["assertion"] = "no-such-assertion"
+        claims_path.write_text(json.dumps(data))
+        self.assertTrue(any("the witness has no assertion no-such-assertion" in e for e in self.errors()))
+
+
+if __name__ == "__main__":
+    unittest.main()

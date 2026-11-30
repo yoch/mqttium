@@ -1,0 +1,852 @@
+//! Packet rules read on the wire (slice 4 of lot 13), at level 5 and at
+//! level 4: the Topic Name of a received PUBLISH, the reserved flags of a
+//! received fixed header, and the fixed-header flags of every control
+//! packet the broker writes.
+//!
+//! A real executable over loopback TCP with a minimal client written here,
+//! whose decoder is independent of the product codec. Native witnesses of
+//! the conformance gate: a message `conformance-guard: <name>` names what
+//! must hold before a claim is graded, `conformance-assert: <name>` the
+//! claim's own observation. A refusal is never inferred from a silent
+//! read: each refused packet is a QoS 1 or 2 exchange (or a SUBSCRIBE)
+//! that an accepting broker answers at once, so the first packet read
+//! after it decides: an acknowledgement, or a DISCONNECT / a close.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const V5: u8 = 5;
+const V311: u8 = 4;
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+
+impl Broker {
+    fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-packet-rules-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self { child, addr, dir }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn varint(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    varint(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+/// The body of a CONNECT at `level` with the connect `flags` byte, an empty
+/// property list at level 5, `client_id`, then `tail` as it is (Will
+/// fields, or bytes the format does not allow).
+fn connect_body(level: u8, flags: u8, client_id: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.push(level);
+    body.push(flags);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(client_id, &mut body);
+    body.extend_from_slice(tail);
+    body
+}
+
+/// What a read of one packet gives.
+#[derive(Debug, PartialEq, Eq)]
+enum Read1 {
+    Packet(u8, Vec<u8>),
+    /// EOF or a reset: the broker closed the connection.
+    Closed,
+}
+
+struct Client {
+    stream: TcpStream,
+}
+
+impl Client {
+    fn open(broker: &Broker) -> Self {
+        let stream = TcpStream::connect(broker.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Self { stream }
+    }
+
+    /// Writes `bytes`; a write the closed peer refuses is not an error here.
+    fn send(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        match self.stream.read_exact(buf) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                ) =>
+            {
+                Err(())
+            }
+            Err(e) => {
+                panic!("conformance-guard: read-decided (no packet and no close in 5 s: {e})")
+            }
+        }
+    }
+
+    fn read(&mut self) -> Read1 {
+        let mut first = [0u8; 1];
+        if self.read_exact(&mut first).is_err() {
+            return Read1::Closed;
+        }
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let mut byte = [0u8; 1];
+            if self.read_exact(&mut byte).is_err() {
+                return Read1::Closed;
+            }
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            shift += 7;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        if self.read_exact(&mut body).is_err() {
+            return Read1::Closed;
+        }
+        Read1::Packet(first[0], body)
+    }
+}
+
+/// A success CONNACK at `level`: return code / reason 0.
+fn is_success(read: &Read1) -> bool {
+    matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0)
+}
+
+fn connected(broker: &Broker, level: u8, client_id: &[u8]) -> Client {
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &connect_body(level, 0x02, client_id, &[])));
+    let first = client.read();
+    assert!(
+        is_success(&first),
+        "conformance-guard: connected ({first:02x?})"
+    );
+    client
+}
+
+/// A SUBSCRIBE of `filters` at QoS 1, answered by a SUBACK granting each.
+fn subscribe(client: &mut Client, level: u8, packet_id: u16, filters: &[&[u8]]) {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    for filter in filters {
+        bytes_field(filter, &mut body);
+        body.push(1);
+    }
+    client.send(&packet(0x82, &body));
+    let mut expected = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        expected.push(0);
+    }
+    expected.extend(std::iter::repeat_n(1, filters.len()));
+    let read = client.read();
+    assert_eq!(
+        read,
+        Read1::Packet(0x90, expected),
+        "conformance-guard: wildcard-filters-granted"
+    );
+}
+
+/// A QoS 1 PUBLISH of `topic` (raw bytes) with identifier `packet_id`.
+fn publish_qos1(level: u8, topic: &[u8], packet_id: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(topic, &mut body);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"payload");
+    packet(0x32, &body)
+}
+
+/// The broker's answer to a packet it must refuse: a DISCONNECT with a
+/// reason of at least 0x80 (MQTT 5), or a close.
+fn refused(read: &Read1) -> bool {
+    match read {
+        Read1::Closed => true,
+        Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
+        Read1::Packet(..) => false,
+    }
+}
+
+/// A connected client (both wildcard filters granted first, so the same
+/// characters are shown valid in a Topic Filter) that sends a QoS 1 PUBLISH
+/// of `topic`; returns the first packet read after it.
+fn publish_answer(level: u8, topic: &[u8]) -> Read1 {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, b"topic-names");
+    subscribe(&mut client, level, 1, &[b"t/+", b"t/#", b"#"]);
+    client.send(&publish_qos1(level, topic, 7));
+    client.read()
+}
+
+// -- Topic Names ------------------------------------------------------------
+
+#[test]
+fn a_hash_in_a_topic_name_is_refused() {
+    let read = publish_answer(V5, b"t/#");
+    assert!(
+        refused(&read),
+        "conformance-assert: hash-topic-name-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_plus_in_a_topic_name_is_refused_while_filters_hold_it() {
+    let read = publish_answer(V5, b"t/+");
+    assert!(
+        refused(&read),
+        "conformance-assert: plus-topic-name-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_nul_in_a_topic_name_is_refused() {
+    let read = publish_answer(V5, b"t/a\0b");
+    assert!(
+        refused(&read),
+        "conformance-assert: nul-topic-name-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_topic_name_is_refused() {
+    let read = publish_answer(V5, b"t/\xff");
+    assert!(
+        refused(&read),
+        "conformance-assert: topic-name-utf8 ({read:02x?})"
+    );
+}
+
+#[test]
+fn legacy_wildcards_in_a_topic_name_are_closed() {
+    for topic in [&b"t/#"[..], &b"t/+"[..]] {
+        let read = publish_answer(V311, topic);
+        assert_eq!(
+            read,
+            Read1::Closed,
+            "conformance-assert: legacy-wildcard-topic-name-closed ({:?})",
+            String::from_utf8_lossy(topic)
+        );
+    }
+}
+
+// -- Reserved flags of a received fixed header ---------------------------
+
+/// A connected client sends `bytes`; returns the first packet read after.
+fn answer(level: u8, bytes: &[u8]) -> Read1 {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, b"reserved-flags");
+    client.send(bytes);
+    client.read()
+}
+
+#[test]
+fn a_pubrel_with_flags_0000_is_refused() {
+    // The valid control: flags 0010 is answered by a PUBCOMP.
+    assert!(
+        matches!(answer(V5, &[0x62, 2, 0, 9]), Read1::Packet(0x70, _)),
+        "conformance-guard: valid-pubrel-answered"
+    );
+    let read = answer(V5, &[0x60, 2, 0, 9]);
+    assert!(
+        refused(&read),
+        "conformance-assert: pubrel-flags-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_pubrel_with_flags_1010_is_closed() {
+    assert!(
+        matches!(answer(V311, &[0x62, 2, 0, 9]), Read1::Packet(0x70, _)),
+        "conformance-guard: valid-pubrel-answered"
+    );
+    let read = answer(V311, &[0x6a, 2, 0, 9]);
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-pubrel-flags-closed"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_with_flags_0000_is_closed() {
+    let mut body = 5u16.to_be_bytes().to_vec();
+    bytes_field(b"s/t", &mut body);
+    body.push(1);
+    assert!(
+        matches!(answer(V311, &packet(0x82, &body)), Read1::Packet(0x90, _)),
+        "conformance-guard: valid-subscribe-answered"
+    );
+    let read = answer(V311, &packet(0x80, &body));
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-reserved-flags-closed"
+    );
+}
+
+// -- Fixed-header flags the broker writes --------------------------------
+
+/// Drives one connection through every control packet a server writes on
+/// it and returns the first byte of each, by packet type.
+fn emitted_first_bytes(level: u8) -> Vec<(u8, u8)> {
+    let broker = Broker::start();
+    let mut client = Client::open(&broker);
+    client.send(&packet(0x10, &connect_body(level, 0x02, b"emitted", &[])));
+    let mut seen = Vec::new();
+    let mut note = |read: &Read1| -> (u8, Vec<u8>) {
+        match read {
+            Read1::Packet(first, body) => {
+                seen.push((first >> 4, *first));
+                (*first, body.clone())
+            }
+            Read1::Closed => panic!("conformance-guard: emitted-session-open"),
+        }
+    };
+    let (first, _) = note(&client.read());
+    assert_eq!(first >> 4, 2, "conformance-guard: emitted-connack");
+    let props = |body: &mut Vec<u8>| {
+        if level == V5 {
+            body.push(0);
+        }
+    };
+    // SUBSCRIBE at QoS 2 -> SUBACK.
+    let mut body = 1u16.to_be_bytes().to_vec();
+    props(&mut body);
+    bytes_field(b"e/t", &mut body);
+    body.push(2);
+    client.send(&packet(0x82, &body));
+    note(&client.read());
+    // QoS 1 PUBLISH -> PUBACK.
+    let mut body = Vec::new();
+    bytes_field(b"x/none", &mut body);
+    body.extend_from_slice(&2u16.to_be_bytes());
+    props(&mut body);
+    client.send(&packet(0x32, &body));
+    note(&client.read());
+    // QoS 2 PUBLISH to its own subscription -> PUBREC; PUBREL -> PUBCOMP,
+    // and the delivery: PUBLISH, then PUBREC -> PUBREL.
+    let mut body = Vec::new();
+    bytes_field(b"e/t", &mut body);
+    body.extend_from_slice(&3u16.to_be_bytes());
+    props(&mut body);
+    body.extend_from_slice(b"qos2");
+    client.send(&packet(0x34, &body));
+    let (first, _) = note(&client.read());
+    assert_eq!(first >> 4, 5, "conformance-guard: emitted-pubrec");
+    client.send(&[0x62, 2, 0, 3]);
+    let mut delivery = None;
+    let mut pubcomp = false;
+    while delivery.is_none() || !pubcomp {
+        let (first, body) = note(&client.read());
+        match first >> 4 {
+            3 => delivery = Some([body[5], body[6]]),
+            7 => pubcomp = true,
+            _ => panic!("conformance-guard: emitted-exchange ({first:#04x})"),
+        }
+    }
+    let id = delivery.unwrap();
+    client.send(&[0x50, 2, id[0], id[1]]);
+    let (first, _) = note(&client.read());
+    assert_eq!(first >> 4, 6, "conformance-guard: emitted-pubrel");
+    client.send(&[0x70, 2, id[0], id[1]]);
+    // UNSUBSCRIBE -> UNSUBACK; PINGREQ -> PINGRESP.
+    let mut body = 4u16.to_be_bytes().to_vec();
+    props(&mut body);
+    bytes_field(b"e/t", &mut body);
+    client.send(&packet(0xa2, &body));
+    note(&client.read());
+    client.send(&[0xc0, 0]);
+    note(&client.read());
+    if level == V5 {
+        // A refused packet -> DISCONNECT.
+        client.send(&[0xc0, 1, 0]);
+        note(&client.read());
+    }
+    seen
+}
+
+/// The fixed-header first byte the statement requires of each control
+/// packet type a server writes (PUBLISH: the received QoS 2 delivery).
+fn required(kind: u8) -> u8 {
+    match kind {
+        3 => 0x34,
+        6 => 0x62,
+        _ => kind << 4,
+    }
+}
+
+#[test]
+fn every_written_control_packet_has_its_required_flags() {
+    let seen = emitted_first_bytes(V5);
+    let kinds: Vec<u8> = seen.iter().map(|(kind, _)| *kind).collect();
+    for kind in [2, 9, 4, 5, 3, 7, 6, 11, 13, 14] {
+        assert!(
+            kinds.contains(&kind),
+            "conformance-guard: emitted-all ({seen:02x?})"
+        );
+    }
+    assert!(
+        seen.iter().all(|&(kind, first)| first == required(kind)),
+        "conformance-assert: written-flags ({seen:02x?})"
+    );
+}
+
+#[test]
+fn every_written_legacy_control_packet_has_its_required_flags() {
+    let seen = emitted_first_bytes(V311);
+    let kinds: Vec<u8> = seen.iter().map(|(kind, _)| *kind).collect();
+    for kind in [2, 9, 4, 5, 3, 7, 6, 11, 13] {
+        assert!(
+            kinds.contains(&kind),
+            "conformance-guard: emitted-all ({seen:02x?})"
+        );
+    }
+    assert!(
+        seen.iter().all(|&(kind, first)| first == required(kind)),
+        "conformance-assert: legacy-written-flags ({seen:02x?})"
+    );
+}
+
+// -- Slice 5: QoS 3, SUBSCRIBE / UNSUBSCRIBE / AUTH rules ----------------
+
+/// The body of a SUBSCRIBE (options given) or an UNSUBSCRIBE (options
+/// `None`) of identifier 5 at `level`, with the MQTT 5 property bytes
+/// `properties`.
+fn list_body(level: u8, properties: &[u8], filters: &[(&[u8], Option<u8>)]) -> Vec<u8> {
+    let mut body = 5u16.to_be_bytes().to_vec();
+    if level == V5 {
+        varint(properties.len(), &mut body);
+        body.extend_from_slice(properties);
+    }
+    for (filter, options) in filters {
+        bytes_field(filter, &mut body);
+        if let Some(options) = options {
+            body.push(*options);
+        }
+    }
+    body
+}
+
+/// A refusal that reports a Protocol Error: a close, or (MQTT 5) a
+/// DISCONNECT 0x82 before it, not another reason.
+fn protocol_error(read: &Read1) -> bool {
+    matches!(read, Read1::Closed)
+        || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82))
+}
+
+/// A misplaced wildcard makes the Topic Filter malformed, not "correctly
+/// formed but not allowed" (SUBACK 0x8F): at level 5 a Protocol Error
+/// (a DISCONNECT 0x82 or a close), at level 4 a protocol violation that
+/// closes the connection (MQTT 3.1.1 MQTT-4.8.0-1), not a SUBACK 0x80.
+fn not_granted(read: &Read1) -> bool {
+    protocol_error(read)
+}
+
+#[test]
+fn a_publish_with_qos_bits_11_is_refused() {
+    let valid = answer(V5, &publish_qos1(V5, b"q/t", 7));
+    assert!(
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    let mut bytes = publish_qos1(V5, b"q/t", 7);
+    bytes[0] = 0x36;
+    let read = answer(V5, &bytes);
+    assert!(
+        refused(&read),
+        "conformance-assert: qos3-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_publish_with_qos_bits_11_is_closed() {
+    let valid = answer(V311, &publish_qos1(V311, b"q/t", 7));
+    assert!(
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    let mut bytes = publish_qos1(V311, b"q/t", 7);
+    bytes[0] = 0x36;
+    let read = answer(V311, &bytes);
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-qos3-closed"
+    );
+}
+
+/// The valid packet `first`/`body` is answered by a packet of type
+/// `answer_type` (guard); the same body under `wrong` is refused.
+fn wrong_flags(level: u8, first: u8, wrong: u8, body: &[u8], answer_type: u8) -> Read1 {
+    let valid = answer(level, &packet(first, body));
+    assert!(
+        matches!(valid, Read1::Packet(kind, _) if kind == answer_type),
+        "conformance-guard: valid-packet-answered ({valid:02x?})"
+    );
+    answer(level, &packet(wrong, body))
+}
+
+#[test]
+fn a_subscribe_with_flags_0011_is_refused() {
+    let read = wrong_flags(
+        V5,
+        0x82,
+        0x83,
+        &list_body(V5, &[], &[(b"s/t", Some(1))]),
+        0x90,
+    );
+    assert!(
+        refused(&read),
+        "conformance-assert: subscribe-flags-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_with_flags_1010_is_closed() {
+    let read = wrong_flags(
+        V311,
+        0x82,
+        0x8a,
+        &list_body(V311, &[], &[(b"s/t", Some(1))]),
+        0x90,
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-subscribe-flags-closed"
+    );
+}
+
+#[test]
+fn an_unsubscribe_with_flags_0011_is_refused() {
+    let read = wrong_flags(V5, 0xa2, 0xa3, &list_body(V5, &[], &[(b"s/t", None)]), 0xb0);
+    assert!(
+        refused(&read),
+        "conformance-assert: unsubscribe-flags-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_with_flags_0000_is_closed() {
+    let read = wrong_flags(
+        V311,
+        0xa2,
+        0xa0,
+        &list_body(V311, &[], &[(b"s/t", None)]),
+        0xb0,
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-unsubscribe-flags-closed"
+    );
+}
+
+#[test]
+fn an_auth_with_flags_0001_is_refused_as_malformed() {
+    // Reason 0x18 (Continue authentication), no property.
+    let read = answer(V5, &[0xf1, 2, 0x18, 0]);
+    assert!(
+        matches!(&read, Read1::Closed)
+            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
+        "conformance-assert: auth-flags-malformed ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_subscribe_filter_is_refused() {
+    let read = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"s/\xff", Some(1))])),
+    );
+    assert!(
+        refused(&read),
+        "conformance-assert: subscribe-filter-utf8 ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_unsubscribe_filter_is_refused() {
+    let read = answer(V5, &packet(0xa2, &list_body(V5, &[], &[(b"s/\xff", None)])));
+    assert!(
+        refused(&read),
+        "conformance-assert: unsubscribe-filter-utf8 ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_ill_formed_utf8_subscribe_filter_is_closed() {
+    let read = answer(
+        V311,
+        &packet(0x82, &list_body(V311, &[], &[(b"s/\xff", Some(1))])),
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-subscribe-filter-utf8"
+    );
+}
+
+#[test]
+fn a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed() {
+    let read = answer(
+        V311,
+        &packet(0xa2, &list_body(V311, &[], &[(b"s/\xff", None)])),
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-unsubscribe-filter-utf8"
+    );
+}
+
+#[test]
+fn a_subscribe_without_a_filter_is_refused() {
+    let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[])));
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: empty-subscribe-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_unsubscribe_without_a_filter_is_refused() {
+    let read = answer(V5, &packet(0xa2, &list_body(V5, &[], &[])));
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: empty-unsubscribe-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_without_a_filter_is_closed() {
+    let read = answer(V311, &packet(0x82, &list_body(V311, &[], &[])));
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-empty-subscribe-closed"
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_without_a_filter_is_closed() {
+    let read = answer(V311, &packet(0xa2, &list_body(V311, &[], &[])));
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-empty-unsubscribe-closed"
+    );
+}
+
+#[test]
+fn no_local_on_a_shared_filter_is_a_protocol_error() {
+    let read = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"$share/g/t", Some(0x05))])),
+    );
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: shared-no-local-protocol-error ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_misplaced_hash_in_a_filter_is_not_granted() {
+    for filter in [&b"a/#/b"[..], &b"a#"[..], &b"a/b#"[..]] {
+        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
+        assert!(
+            not_granted(&read),
+            "conformance-assert: misplaced-hash-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_plus_not_filling_its_level_is_not_granted() {
+    for filter in [&b"a/b+"[..], &b"+a/b"[..], &b"a/+b/c"[..]] {
+        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
+        assert!(
+            not_granted(&read),
+            "conformance-assert: misplaced-plus-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_legacy_misplaced_hash_in_a_filter_is_not_granted() {
+    for filter in [&b"a/#/b"[..], &b"a#"[..], &b"a/b#"[..]] {
+        let read = answer(
+            V311,
+            &packet(0x82, &list_body(V311, &[], &[(filter, Some(1))])),
+        );
+        assert!(
+            not_granted(&read),
+            "conformance-assert: legacy-misplaced-hash-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_legacy_plus_not_filling_its_level_is_not_granted() {
+    for filter in [&b"a/b+"[..], &b"+a/b"[..], &b"a/+b/c"[..]] {
+        let read = answer(
+            V311,
+            &packet(0x82, &list_body(V311, &[], &[(filter, Some(1))])),
+        );
+        assert!(
+            not_granted(&read),
+            "conformance-assert: legacy-misplaced-plus-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_share_name_with_a_wildcard_is_a_protocol_error() {
+    // The well-formed shared filter is refused as unsupported (0x9E).
+    let valid = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"$share/g/t", Some(1))])),
+    );
+    assert!(
+        matches!(&valid, Read1::Packet(0xe0, body) if body.first() == Some(&0x9e)),
+        "conformance-guard: shared-subscriptions-unsupported ({valid:02x?})"
+    );
+    for filter in [&b"$share/g+/t"[..], &b"$share/#/t"[..]] {
+        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
+        assert!(
+            protocol_error(&read),
+            "conformance-assert: share-name-wildcard-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn an_empty_share_name_is_a_protocol_error() {
+    let read = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"$share//t", Some(1))])),
+    );
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: share-name-empty-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_user_property_is_refused() {
+    for (key, value) in [(&b"k"[..], &b"v\xff"[..]), (&b"k\xff"[..], &b"v"[..])] {
+        let mut properties = vec![0x26];
+        bytes_field(key, &mut properties);
+        bytes_field(value, &mut properties);
+        let read = answer(
+            V5,
+            &packet(0x82, &list_body(V5, &properties, &[(b"s/t", Some(1))])),
+        );
+        assert!(
+            refused(&read),
+            "conformance-assert: user-property-utf8 ({key:02x?}, {value:02x?}: {read:02x?})"
+        );
+    }
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
+}

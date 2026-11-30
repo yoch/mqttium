@@ -464,17 +464,31 @@ pub(super) fn stage(
                 let session = meta.next_session;
                 meta.next_session = session.checked_next().map_err(|_| Abort::Refused(failed))?;
                 let revision = Revision::new(1);
-                conn.prepare_cached(
-                    "INSERT INTO sessions(id,revision,state,client_id,expiry,opened_by) \
-                     VALUES(?1,?2,1,?3,?4,?5)",
-                )?
-                .execute(params![
-                    session.to_be_bytes().as_slice(),
-                    revision.to_be_bytes().as_slice(),
-                    client_id.as_slice(),
-                    expiry_code(*expiry),
-                    command.operation.to_be_bytes().as_slice()
-                ])?;
+                let inserted = conn
+                    .prepare_cached(
+                        "INSERT INTO sessions(id,revision,state,client_id,expiry,opened_by) \
+                         VALUES(?1,?2,1,?3,?4,?5)",
+                    )?
+                    .execute(params![
+                        session.to_be_bytes().as_slice(),
+                        revision.to_be_bytes().as_slice(),
+                        client_id.as_slice(),
+                        expiry_code(*expiry),
+                        command.operation.to_be_bytes().as_slice()
+                    ]);
+                match inserted {
+                    Ok(_) => {}
+                    // On a secured data set the only trigger of this insert
+                    // refuses a ClientID its owner registry does not list
+                    // (`security.rs`): the statement and the transaction
+                    // roll back, so the refusal is certain, not unknown.
+                    Err(rusqlite::Error::SqliteFailure(failure, _))
+                        if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER =>
+                    {
+                        return refused(failed);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
                 (session, revision, false)
             };
             SessionChange::Opened {

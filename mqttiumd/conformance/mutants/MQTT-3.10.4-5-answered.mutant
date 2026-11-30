@@ -1,0 +1,19 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..954b1034 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -3442,6 +3442,14 @@ impl Owner {
+                 results,
+             }
+         } else {
++            // MUTANT MQTT-3.10.4-5: an UNSUBSCRIBE that deleted no
++            // subscription is not answered.
++            if results.codes[..usize::from(results.len)]
++                .iter()
++                .all(|&code| code == 0x11)
++            {
++                return Ok(());
++            }
+             OutboundFrame::Unsuback {
+                 packet_id: control.packet_id,
+                 results,

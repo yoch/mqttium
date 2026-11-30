@@ -1,0 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..0c78b2cd 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2009,6 +2009,11 @@ impl Owner {
+         let slot = self.pubsub.delivery(target.delivery).ok_or(IMPOSSIBLE)?;
+         let delivery = self.pubsub.deliveries.row(slot);
+         if kind == Qos2Ack::Pubrec {
++            // MUTANT MQTT-4.4.0-2: a negative PUBREC is ignored, so the
++            // PUBLISH stays unacknowledged.
++            if reason >= 0x80 {
++                return Ok(super::Change::Nothing);
++            }
+             if delivery.claim.is_some_and(|c| c.await_pubcomp) {
+                 if reason < 0x80 && delivery.frame.is_some_and(|(_, sent)| sent == connection) {
+                     draft.frame(connection, OutboundFrame::Pubrel { packet_id })?;

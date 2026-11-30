@@ -1,0 +1,19 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..5648f503 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -4116,7 +4116,13 @@ impl Owner {
+                     let mut idx = 0;
+                     while idx < self.routes.len() {
+                         let r = &self.routes.as_slice()[idx];
+-                        if r.target == control.session && changes.iter().any(|c| c.topic == r.topic)
++                        // MUTANT MQTT-3.10.4-2: an UNSUBSCRIBE leaves the route
++                        // of the filter it removes, so later publications still
++                        // match it.
++                        if r.target == control.session
++                            && changes
++                                .iter()
++                                .any(|c| c.topic == r.topic && c.granted.is_some())
+                         {
+                             self.routes.as_mut_slice()[idx..].rotate_left(1);
+                             let _ = self.routes.pop();

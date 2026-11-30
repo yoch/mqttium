@@ -1,0 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+index 011a7e91..1445afbd 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
+@@ -2097,6 +2097,11 @@ impl Owner {
+         if matched != target {
+             return Ok(super::Change::Nothing);
+         }
++        // MUTANT MQTT-4.4.0-2: a negative PUBACK is ignored, so the PUBLISH
++        // stays unacknowledged.
++        if reason >= 0x80 {
++            return Ok(super::Change::Nothing);
++        }
+         let delivery = self.pubsub.deliveries.row(slot);
+         if delivery.expiry.is_some() && !delivery.claim.is_some_and(|claim| claim.started) {
+             return Ok(changed(Change::PubackObserved { slot }));

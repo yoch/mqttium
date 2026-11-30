@@ -1,0 +1,24 @@
+diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+index 324497d5..dd6f5b85 100644
+--- a/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
++++ b/mqttiumd/crates/mqttiumd-core/src/owner/routing.rs
+@@ -321,7 +321,8 @@ impl RouteIndex {
+                 if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                     continue;
+                 }
+-                let effective = route.max_qos.min(qos);
++                // MUTANT MQTT-3.8.4-8: the subscription's maximum QoS is ignored.
++            let effective = qos;
+                 let existing = if let Some(positions) = &wide_positions {
+                     positions.get(&route.target).copied()
+                 } else {
+@@ -458,7 +459,8 @@ mod reference {
+             if route.options.no_local() && source == Some(target_session.client_id.as_slice()) {
+                 continue;
+             }
+-            let effective = route.max_qos.min(qos);
++            // MUTANT MQTT-3.8.4-8: the subscription's maximum QoS is ignored.
++            let effective = qos;
+             let existing = if let Some(positions) = &wide_positions {
+                 positions.get(&route.target).copied()
+             } else {

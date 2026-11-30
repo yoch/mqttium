@@ -1,0 +1,28 @@
+diff --git a/mqttiumd/crates/mqttiumd-contract/src/properties.rs b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
+index 231c6341..31f94d2b 100644
+--- a/mqttiumd/crates/mqttiumd-contract/src/properties.rs
++++ b/mqttiumd/crates/mqttiumd-contract/src/properties.rs
+@@ -73,7 +73,8 @@ pub fn valid_mqtt_utf8(bytes: &[u8]) -> bool {
+ /// MQTT UTF-8 string containing no wildcard characters (`+`, `#`).
+ #[must_use]
+ pub fn valid_response_topic(bytes: &[u8]) -> bool {
+-    !bytes.is_empty() && valid_mqtt_utf8(bytes) && !bytes.iter().any(|b| matches!(*b, b'+' | b'#'))
++    // MUTANT MQTT-3.3.2-13 (with the codec): no UTF-8 check.
++    !bytes.is_empty() && !bytes.iter().any(|b| matches!(*b, b'+' | b'#'))
+ }
+ 
+ /// Immutable MQTT 5 PUBLISH application properties forwarded end-to-end.
+diff --git a/mqttiumd/crates/mqttiumd/src/codec.rs b/mqttiumd/crates/mqttiumd/src/codec.rs
+index b479b14e..27576401 100644
+--- a/mqttiumd/crates/mqttiumd/src/codec.rs
++++ b/mqttiumd/crates/mqttiumd/src/codec.rs
+@@ -449,6 +449,9 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error>
+             }
+             Property::Other
+         }
++        // MUTANT MQTT-3.3.2-13 (with the contract): the Response Topic is read
++        // without the UTF-8 check.
++        0x08 => Property::Text(input.binary()?),
+         0x03 | 0x08 | 0x12 | 0x15 | 0x1a | 0x1c | 0x1f => Property::Text(input.string()?),
+         0x09 | 0x16 => Property::Binary(input.binary()?),
+         #[cfg(feature = "mutants")]

@@ -265,6 +265,32 @@ jobs:
       - name: The conformance register and its citations are consistent
         working-directory: ${{ github.workspace }}
         run: python3 mqttiumd/conformance/check.py --check
+      # Lot 13 gate: every claim of conformance/claims.json is witnessed on
+      # this tree, on the product, on the mutants build with no mutant
+      # selected and under its own mutant (one product build, one mutants
+      # build, one diff worktree for the pure crates), and every certified
+      # register row must have a current receipt that the checker recomputes.
+      # The receipts and raw transcripts are kept as an artifact.
+      - name: The runtime mutants build is lint-clean
+        run: cargo clippy -p mqttiumd --all-targets --features mutants --locked -- -D warnings
+      - name: The conformance gate certifies every claim
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 -m unittest discover -s mqttiumd/conformance -p "test_*.py"
+          python3 mqttiumd/conformance/run.py --all --verify-mutants --out "$RUNNER_TEMP/conformance" \
+            --target-dir "$GITHUB_WORKSPACE/mqttiumd/target"
+          python3 mqttiumd/conformance/check.py --check --receipts "$RUNNER_TEMP/conformance"
+      - name: Keep the conformance receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-receipts
+          path: |
+            ${{ runner.temp }}/conformance/receipts
+            ${{ runner.temp }}/conformance/*/transcripts
+            ${{ runner.temp }}/conformance/*/tests
+            ${{ runner.temp }}/conformance/cost.json
+          if-no-files-found: error
 
   # Differential scenarios against the pinned Mosquitto (ADR 0044, Runtime
   # tier). The job fails on a difference that tests/compat/divergences.json

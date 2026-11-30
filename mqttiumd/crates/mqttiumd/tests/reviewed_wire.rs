@@ -1,0 +1,907 @@
+//! Rows of the register reviewed against the gate (slice 5 of lot 13), read
+//! on the wire at level 5 and at level 4: what a QoS 0 PUBLISH carries,
+//! the PUBLISH properties forwarded unaltered, empty Topic Filters, the
+//! codes of a SUBACK, the reason of a PUBACK.
+//!
+//! A real executable over loopback TCP with a minimal client written here,
+//! whose decoder is independent of the product codec. Native witnesses of
+//! the conformance gate: a message `conformance-guard: <name>` names what
+//! must hold before a claim is graded, `conformance-assert: <name>` the
+//! claim's own observation. Every packet read is the answer to a request
+//! that the broker answers at once.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const V5: u8 = 5;
+const V311: u8 = 4;
+
+struct Broker {
+    child: Child,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+
+impl Broker {
+    fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-retained-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
+        command.args([
+            "--db",
+            dir.join("store.sqlite").to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--events",
+            dir.join("events.jsonl").to_str().unwrap(),
+        ]);
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mqttiumd");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read readiness");
+        let addr = line
+            .strip_prefix("mqttiumd ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {line:?}"))
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self { child, addr, dir }
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn varint(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (n % 128) as u8;
+        n /= 128;
+        if n > 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn bytes_field(value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+fn packet(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![first];
+    varint(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+/// The body of a CONNECT at `level` with the connect `flags` byte, an empty
+/// property list at level 5, `client_id`, then `tail` as it is (Will
+/// fields, or bytes the format does not allow).
+fn connect_body(level: u8, flags: u8, client_id: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.push(level);
+    body.push(flags);
+    body.extend_from_slice(&60u16.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(client_id, &mut body);
+    body.extend_from_slice(tail);
+    body
+}
+
+/// What a read of one packet gives.
+#[derive(Debug, PartialEq, Eq)]
+enum Read1 {
+    Packet(u8, Vec<u8>),
+    /// EOF or a reset: the broker closed the connection.
+    Closed,
+}
+
+struct Client {
+    stream: TcpStream,
+}
+
+impl Client {
+    fn open(broker: &Broker) -> Self {
+        let stream = TcpStream::connect(broker.addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        Self { stream }
+    }
+
+    /// Writes `bytes`; a write the closed peer refuses is not an error here.
+    fn send(&mut self, bytes: &[u8]) {
+        let _ = self.stream.write_all(bytes);
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        match self.stream.read_exact(buf) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                ) =>
+            {
+                Err(())
+            }
+            Err(e) => {
+                panic!("conformance-guard: read-decided (no packet and no close in 5 s: {e})")
+            }
+        }
+    }
+
+    fn read(&mut self) -> Read1 {
+        let mut first = [0u8; 1];
+        if self.read_exact(&mut first).is_err() {
+            return Read1::Closed;
+        }
+        let (mut length, mut shift) = (0usize, 0);
+        loop {
+            let mut byte = [0u8; 1];
+            if self.read_exact(&mut byte).is_err() {
+                return Read1::Closed;
+            }
+            length |= usize::from(byte[0] & 0x7f) << shift;
+            shift += 7;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; length];
+        if self.read_exact(&mut body).is_err() {
+            return Read1::Closed;
+        }
+        Read1::Packet(first[0], body)
+    }
+}
+
+/// A success CONNACK at `level`: return code / reason 0.
+fn is_success(read: &Read1) -> bool {
+    matches!(read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0)
+}
+
+fn connected(broker: &Broker, level: u8, client_id: &[u8]) -> Client {
+    let mut client = Client::open(broker);
+    client.send(&packet(0x10, &connect_body(level, 0x02, client_id, &[])));
+    let first = client.read();
+    assert!(
+        is_success(&first),
+        "conformance-guard: connected ({first:02x?})"
+    );
+    client
+}
+
+fn subscribe_request(level: u8, packet_id: u16, filter: &[u8], options: u8) -> Vec<u8> {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    bytes_field(filter, &mut body);
+    body.push(options);
+    packet(0x82, &body)
+}
+
+/// A SUBSCRIBE of one filter, answered by a SUBACK granting `granted`.
+fn subscribe(
+    client: &mut Client,
+    level: u8,
+    packet_id: u16,
+    filter: &[u8],
+    options: u8,
+    granted: u8,
+) {
+    client.send(&subscribe_request(level, packet_id, filter, options));
+    let mut expected = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        expected.push(0);
+    }
+    expected.push(granted);
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x90, expected),
+        "conformance-guard: subscribed"
+    );
+}
+
+/// A PUBLISH as the subscriber reads it.
+#[derive(Debug)]
+#[allow(dead_code)]
+struct Forwarded {
+    first: u8,
+    topic: Vec<u8>,
+    packet_id: Option<u16>,
+    /// (identifier, value bytes) of each property, in order.
+    properties: Vec<(u8, Vec<u8>)>,
+    payload: Vec<u8>,
+}
+
+fn read_varint(bytes: &[u8]) -> (usize, usize) {
+    let (mut value, mut shift) = (0usize, 0);
+    for (index, byte) in bytes.iter().enumerate() {
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
+        }
+        shift += 7;
+    }
+    panic!("a truncated variable byte integer");
+}
+
+/// Reads one PUBLISH (completing its QoS 1 or 2 exchange) with an independent
+/// decoder of its variable header and properties.
+fn forwarded(client: &mut Client, level: u8) -> Forwarded {
+    let (first, body) = match client.read() {
+        Read1::Packet(first, body) if first >> 4 == 3 => (first, body),
+        other => panic!("conformance-guard: forwarded-publish ({other:02x?})"),
+    };
+    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let topic = body[2..2 + length].to_vec();
+    let mut at = 2 + length;
+    let packet_id = (first & 0x06 != 0).then(|| {
+        at += 2;
+        u16::from_be_bytes([body[at - 2], body[at - 1]])
+    });
+    let mut properties = Vec::new();
+    if level == V5 {
+        let (total, used) = read_varint(&body[at..]);
+        at += used;
+        let end = at + total;
+        while at < end {
+            let id = body[at];
+            at += 1;
+            let size = match id {
+                0x01 => 1,
+                0x02 => 4,
+                0x23 => 2,
+                0x03 | 0x08 | 0x09 => 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]])),
+                0x26 => {
+                    let k = 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+                    k + 2 + usize::from(u16::from_be_bytes([body[at + k], body[at + k + 1]]))
+                }
+                0x0b => read_varint(&body[at..]).1,
+                _ => panic!("conformance-guard: known-property ({id:#04x})"),
+            };
+            properties.push((id, body[at..at + size].to_vec()));
+            at += size;
+        }
+        assert_eq!(at, end, "conformance-guard: property-length");
+    }
+    let read = Forwarded {
+        first,
+        topic,
+        packet_id,
+        properties,
+        payload: body[at..].to_vec(),
+    };
+    match (read.first >> 1) & 3 {
+        1 => client.send(&packet(0x40, &read.packet_id.unwrap().to_be_bytes())),
+        2 => {
+            let id = read.packet_id.unwrap().to_be_bytes();
+            client.send(&packet(0x50, &id));
+            assert!(
+                matches!(client.read(), Read1::Packet(0x62, rel) if rel[..2] == id),
+                "conformance-guard: subscriber-pubrel"
+            );
+            client.send(&packet(0x70, &id));
+        }
+        _ => {}
+    }
+    read
+}
+
+/// A QoS 0 publication as a QoS 0 subscriber reads it: (first byte, body).
+fn qos0_forwarded(level: u8) -> (u8, Vec<u8>) {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"zero-subscriber");
+    subscribe(&mut subscriber, level, 1, b"q/0", 0, 0);
+    let mut publisher = connected(&broker, level, b"zero-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"q/0", &mut body);
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"zero");
+    publisher.send(&packet(0x30, &body));
+    // The publisher's PINGREQ, answered after its PUBLISH was taken.
+    publisher.send(&[0xc0, 0]);
+    assert_eq!(
+        publisher.read(),
+        Read1::Packet(0xd0, vec![]),
+        "conformance-guard: pingresp"
+    );
+    match subscriber.read() {
+        Read1::Packet(first, body) if first >> 4 == 3 => (first, body),
+        other => panic!("conformance-guard: forwarded-publish ({other:02x?})"),
+    }
+}
+
+/// The exact body of the QoS 0 forward: topic, (properties), payload.
+fn qos0_body(level: u8) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(b"q/0", &mut body);
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"zero");
+    body
+}
+
+#[test]
+fn a_qos0_forward_has_qos_0_dup_0_and_no_identifier() {
+    let (first, body) = qos0_forwarded(V5);
+    assert!(
+        first & 0x06 == 0,
+        "conformance-assert: qos0-qos-0 ({first:02x})"
+    );
+    assert!(
+        first & 0x08 == 0,
+        "conformance-assert: qos0-dup-0 ({first:02x})"
+    );
+    assert_eq!(
+        body,
+        qos0_body(V5),
+        "conformance-assert: qos0-no-identifier"
+    );
+}
+
+#[test]
+fn a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier() {
+    let (first, body) = qos0_forwarded(V311);
+    assert!(
+        first & 0x06 == 0,
+        "conformance-assert: legacy-qos0-qos-0 ({first:02x})"
+    );
+    assert!(
+        first & 0x08 == 0,
+        "conformance-assert: legacy-qos0-dup-0 ({first:02x})"
+    );
+    assert_eq!(
+        body,
+        qos0_body(V311),
+        "conformance-assert: legacy-qos0-no-identifier"
+    );
+}
+
+#[test]
+fn publish_properties_are_forwarded_unaltered_and_in_order() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"props-subscriber");
+    subscribe(&mut subscriber, V5, 1, b"p/t", 1, 1);
+    let mut publisher = connected(&broker, V5, b"props-publisher");
+    let mut properties = vec![0x08];
+    bytes_field(b"resp/topic", &mut properties);
+    properties.push(0x09);
+    bytes_field(&[1, 2, 3, 4], &mut properties);
+    for (k, v) in [
+        (&b"first"[..], &b"one"[..]),
+        (b"second", b"two"),
+        (b"first", b"three"),
+    ] {
+        properties.push(0x26);
+        bytes_field(k, &mut properties);
+        bytes_field(v, &mut properties);
+    }
+    let mut body = Vec::new();
+    bytes_field(b"p/t", &mut body);
+    body.extend_from_slice(&5u16.to_be_bytes());
+    varint(properties.len(), &mut body);
+    body.extend_from_slice(&properties);
+    body.extend_from_slice(b"request");
+    publisher.send(&packet(0x32, &body));
+    assert!(
+        matches!(publisher.read(), Read1::Packet(0x40, ack) if ack[..2] == [0, 5]),
+        "conformance-guard: publisher-puback"
+    );
+    let read = forwarded(&mut subscriber, V5);
+    assert_eq!(read.payload, b"request", "conformance-guard: delivered");
+    let of = |id: u8| -> Vec<Vec<u8>> {
+        read.properties
+            .iter()
+            .filter(|(i, _)| *i == id)
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    let mut rt = Vec::new();
+    bytes_field(b"resp/topic", &mut rt);
+    assert_eq!(
+        of(0x08),
+        [rt],
+        "conformance-assert: response-topic-unaltered"
+    );
+    let mut cd = Vec::new();
+    bytes_field(&[1, 2, 3, 4], &mut cd);
+    assert_eq!(
+        of(0x09),
+        [cd],
+        "conformance-assert: correlation-data-unaltered"
+    );
+    let pair = |k: &[u8], v: &[u8]| {
+        let mut out = Vec::new();
+        bytes_field(k, &mut out);
+        bytes_field(v, &mut out);
+        out
+    };
+    let sent = [
+        pair(b"first", b"one"),
+        pair(b"second", b"two"),
+        pair(b"first", b"three"),
+    ];
+    let mut got = of(0x26);
+    let mut sorted_sent = sent.to_vec();
+    sorted_sent.sort();
+    got.sort();
+    assert_eq!(
+        got, sorted_sent,
+        "conformance-assert: user-properties-unaltered ({read:02x?})"
+    );
+    assert_eq!(
+        of(0x26),
+        sent,
+        "conformance-assert: user-properties-in-order ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_empty_topic_filter_is_refused() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"empty-filter");
+    client.send(&subscribe_request(V5, 3, b"", 1));
+    let read = client.read();
+    assert!(
+        read == Read1::Closed
+            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)),
+        "conformance-assert: empty-filter-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_empty_topic_filter_is_closed() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V311, b"empty-filter");
+    client.send(&subscribe_request(V311, 3, b"", 1));
+    assert_eq!(
+        client.read(),
+        Read1::Closed,
+        "conformance-assert: legacy-empty-filter-closed"
+    );
+}
+
+/// A SUBSCRIBE of three filters at QoS 0, 1 and 2.
+fn three_filters(level: u8) -> Vec<u8> {
+    let mut body = 9u16.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    for (filter, qos) in [(&b"c/0"[..], 0u8), (b"c/1", 1), (b"c/2", 2)] {
+        bytes_field(filter, &mut body);
+        body.push(qos);
+    }
+    packet(0x82, &body)
+}
+
+#[test]
+fn a_suback_has_one_code_per_filter() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"three-filters");
+    client.send(&three_filters(V5));
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2]),
+        "conformance-assert: one-code-per-filter"
+    );
+}
+
+#[test]
+fn a_legacy_suback_follows_the_order_of_the_filters() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V311, b"three-filters");
+    client.send(&three_filters(V311));
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x90, vec![0, 9, 0, 1, 2]),
+        "conformance-assert: legacy-suback-order"
+    );
+}
+
+#[test]
+fn a_puback_carries_a_puback_reason() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"no-subscriber");
+    let mut body = Vec::new();
+    bytes_field(b"nobody/listens", &mut body);
+    body.extend_from_slice(&4u16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(b"x");
+    client.send(&packet(0x32, &body));
+    let read = client.read();
+    let Read1::Packet(0x40, ack) = &read else {
+        panic!("conformance-guard: puback ({read:02x?})");
+    };
+    let reason = ack.get(2).copied().unwrap_or(0);
+    assert!(
+        ack[..2] == [0, 4]
+            && matches!(
+                reason,
+                0x00 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
+            ),
+        "conformance-assert: puback-reason-code ({read:02x?})"
+    );
+}
+
+/// A QoS 1 and a QoS 2 exchange of a publisher, then the QoS 2 delivery
+/// of a subscriber: (PUBACK, PUBREC, PUBCOMP) read by the publisher and the
+/// PUBREL read by the subscriber, with the identifiers sent.
+fn exchanges(level: u8) -> ([Read1; 3], Read1, [u8; 2]) {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"ack-subscriber");
+    subscribe(&mut subscriber, level, 1, b"a/2", 2, 2);
+    let mut publisher = connected(&broker, level, b"ack-publisher");
+    let publish = |qos: u8, id: u16| {
+        let mut body = Vec::new();
+        bytes_field(b"a/2", &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"ack");
+        packet(0x30 | (qos << 1), &body)
+    };
+    publisher.send(&publish(1, 0x0a0b));
+    let puback = publisher.read();
+    publisher.send(&publish(2, 0x0c0d));
+    let pubrec = publisher.read();
+    publisher.send(&[0x62, 2, 0x0c, 0x0d]);
+    let pubcomp = publisher.read();
+    // The subscriber's first delivery (QoS 1, from the QoS 1 publication)
+    // is acknowledged; the second is QoS 2.
+    let mut pubrel = Read1::Closed;
+    let mut sent = [0, 0];
+    for _ in 0..2 {
+        let Read1::Packet(first, body) = subscriber.read() else {
+            panic!("conformance-guard: delivery");
+        };
+        assert!(first >> 4 == 3, "conformance-guard: delivery ({first:02x})");
+        let id = [body[5], body[6]];
+        match (first >> 1) & 3 {
+            1 => subscriber.send(&[0x40, 2, id[0], id[1]]),
+            2 => {
+                subscriber.send(&[0x50, 2, id[0], id[1]]);
+                pubrel = subscriber.read();
+                sent = id;
+                subscriber.send(&[0x70, 2, id[0], id[1]]);
+            }
+            _ => panic!("conformance-guard: qos ({first:02x})"),
+        }
+    }
+    ([puback, pubrec, pubcomp], pubrel, sent)
+}
+
+fn ack_of(read: &Read1, kind: u8) -> Option<[u8; 2]> {
+    match read {
+        Read1::Packet(first, body) if *first == kind && body.len() >= 2 => Some([body[0], body[1]]),
+        _ => None,
+    }
+}
+
+#[test]
+fn acknowledgements_carry_the_identifier_they_answer() {
+    let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);
+    assert!(
+        matches!(pubrec, Read1::Packet(0x50, _)),
+        "conformance-assert: qos2-answered-by-pubrec ({pubrec:02x?})"
+    );
+    assert_eq!(
+        ack_of(&puback, 0x40),
+        Some([0x0a, 0x0b]),
+        "conformance-assert: puback-identifier ({puback:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubrec, 0x50),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: pubrec-identifier ({pubrec:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubcomp, 0x70),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: pubcomp-identifier ({pubcomp:02x?})"
+    );
+    assert_eq!(
+        ack_of(&pubrel, 0x62),
+        Some(sent),
+        "conformance-assert: pubrel-identifier ({pubrel:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_pubrec_carries_the_identifier_of_its_publish() {
+    let ([_, pubrec, _], _, _) = exchanges(V311);
+    assert_eq!(
+        ack_of(&pubrec, 0x50),
+        Some([0x0c, 0x0d]),
+        "conformance-assert: legacy-pubrec-identifier ({pubrec:02x?})"
+    );
+}
+
+#[test]
+fn every_acknowledgement_keeps_the_identifier_of_its_publish() {
+    let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);
+    assert!(
+        ack_of(&puback, 0x40) == Some([0x0a, 0x0b])
+            && ack_of(&pubrec, 0x50) == Some([0x0c, 0x0d])
+            && ack_of(&pubcomp, 0x70) == Some([0x0c, 0x0d])
+            && ack_of(&pubrel, 0x62) == Some(sent),
+        "conformance-assert: acks-same-identifier ({puback:02x?} {pubrec:02x?} {pubcomp:02x?} {pubrel:02x?} for {sent:02x?})"
+    );
+}
+
+/// The SUBACK of `three_filters` and the packet read after it: the SUBACK
+/// of a SUBSCRIBE of `c/m` (identifier 10) sent with it. (A PINGREQ is no
+/// fence: its PINGRESP may overtake a SUBACK that waits for its commit.)
+fn three_filters_answered(level: u8, client_id: &[u8]) -> (Read1, Read1) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, client_id);
+    let mut bytes = three_filters(level);
+    bytes.extend_from_slice(&subscribe_request(level, 10, b"c/m", 0));
+    client.send(&bytes);
+    (client.read(), client.read())
+}
+
+/// The SUBACK of the SUBSCRIBE of `c/m` sent behind `three_filters`.
+fn fence_suback(level: u8) -> Read1 {
+    Read1::Packet(
+        0x90,
+        if level == V5 {
+            vec![0, 10, 0, 0]
+        } else {
+            vec![0, 10, 0]
+        },
+    )
+}
+
+#[test]
+fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
+    let (suback, _) = three_filters_answered(V5, b"ordered-filters");
+    let Read1::Packet(0x90, body) = &suback else {
+        panic!("conformance-guard: suback ({suback:02x?})");
+    };
+    let codes = &body[3..];
+    assert!(
+        codes.len() == 3
+            && codes.iter().all(|code| matches!(
+                code,
+                0 | 1 | 2 | 0x80 | 0x83 | 0x87 | 0x8f | 0x91 | 0x97 | 0x9e | 0xa1 | 0xa2
+            )),
+        "conformance-assert: suback-reason-in-set ({codes:02x?})"
+    );
+    assert_eq!(
+        codes,
+        [0, 1, 2],
+        "conformance-assert: suback-order ({codes:02x?})"
+    );
+}
+
+#[test]
+fn a_subscribe_of_several_filters_gets_one_suback() {
+    let (suback, after) = three_filters_answered(V5, b"one-suback");
+    assert!(
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2]) && after == fence_suback(V5),
+        "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_of_several_filters_gets_one_suback() {
+    let (suback, after) = three_filters_answered(V311, b"one-suback");
+    assert!(
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 1, 2]) && after == fence_suback(V311),
+        "conformance-assert: legacy-one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_suback_has_a_return_code_per_filter() {
+    let (suback, _) = three_filters_answered(V311, b"code-per-filter");
+    assert!(
+        matches!(&suback, Read1::Packet(0x90, body) if body.len() == 5
+            && body[..2] == [0, 9]
+            && body[2..].iter().all(|code| matches!(code, 0 | 1 | 2 | 0x80))),
+        "conformance-assert: legacy-code-per-filter ({suback:02x?})"
+    );
+}
+
+/// Subscribes `u/1`, `u/2` and `u/keep`, then sends an UNSUBSCRIBE of
+/// `u/1`, `u/2` and the absent `u/none` with an UNSUBSCRIBE of `u/none`
+/// (identifier 0x0A0C) as a fence: the two packets read after them, then
+/// the first delivery after QoS 0 publications on `u/1`, `u/2` and `u/keep`.
+fn three_unsubscribed(level: u8) -> (Read1, Read1, Forwarded) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, b"unsubscriber");
+    for (id, filter) in [(1, &b"u/1"[..]), (2, b"u/2"), (3, b"u/keep")] {
+        subscribe(&mut client, level, id, filter, 0, 0);
+    }
+    let mut body = 0x0a0bu16.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    for filter in [&b"u/1"[..], b"u/2", b"u/none"] {
+        bytes_field(filter, &mut body);
+    }
+    let mut bytes = packet(0xa2, &body);
+    let mut fence = 0x0a0cu16.to_be_bytes().to_vec();
+    if level == V5 {
+        fence.push(0);
+    }
+    bytes_field(b"u/none", &mut fence);
+    bytes.extend_from_slice(&packet(0xa2, &fence));
+    client.send(&bytes);
+    let (unsuback, after) = (client.read(), client.read());
+    let mut publisher = connected(&broker, level, b"unsubscribe-publisher");
+    for topic in [&b"u/1"[..], b"u/2", b"u/keep"] {
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"x");
+        publisher.send(&packet(0x30, &body));
+    }
+    let first = if matches!(&after, Read1::Packet(0xb0, body) if body[..2] == [0x0a, 0x0c]) {
+        forwarded(&mut client, level)
+    } else {
+        Forwarded {
+            first: 0,
+            topic: Vec::new(),
+            packet_id: None,
+            properties: Vec::new(),
+            payload: Vec::new(),
+        }
+    };
+    (unsuback, after, first)
+}
+
+#[test]
+fn an_unsubscribe_of_several_filters_gets_one_unsuback() {
+    let (unsuback, after, first) = three_unsubscribed(V5);
+    assert!(
+        matches!(&unsuback, Read1::Packet(0xb0, body) if body[..2] == [0x0a, 0x0b]),
+        "conformance-assert: unsuback-sent ({unsuback:02x?})"
+    );
+    assert!(
+        unsuback == Read1::Packet(0xb0, vec![0x0a, 0x0b, 0, 0, 0, 0x11])
+            && after == Read1::Packet(0xb0, vec![0x0a, 0x0c, 0, 0x11])
+            && first.topic == b"u/keep",
+        "conformance-assert: one-unsuback-for-all-filters ({unsuback:02x?} then {after:02x?}, first delivery {:?})",
+        String::from_utf8_lossy(&first.topic)
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_of_several_filters_gets_one_unsuback() {
+    let (unsuback, after, first) = three_unsubscribed(V311);
+    assert!(
+        unsuback == Read1::Packet(0xb0, vec![0x0a, 0x0b])
+            && after == Read1::Packet(0xb0, vec![0x0a, 0x0c])
+            && first.topic == b"u/keep",
+        "conformance-assert: legacy-one-unsuback-for-all-filters ({unsuback:02x?} then {after:02x?}, first delivery {:?})",
+        String::from_utf8_lossy(&first.topic)
+    );
+}
+
+#[test]
+fn a_legacy_publish_has_its_topic_name_first() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"topic-first-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"tn/first", 1, 1);
+    let mut publisher = connected(&broker, V311, b"topic-first-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"tn/first", &mut body);
+    body.extend_from_slice(&5u16.to_be_bytes());
+    body.extend_from_slice(b"payload");
+    publisher.send(&packet(0x32, &body));
+    let read = subscriber.read();
+    let Read1::Packet(first, body) = &read else {
+        panic!("conformance-guard: forwarded-publish ({read:02x?})");
+    };
+    assert!(
+        *first >> 4 == 3 && (first >> 1) & 3 == 1,
+        "conformance-guard: qos1-forward ({first:02x})"
+    );
+    assert!(
+        body.len() == 2 + 8 + 2 + 7
+            && body[..2] == [0, 8]
+            && &body[2..10] == b"tn/first"
+            && body[10..12] != [0, 0]
+            && &body[12..] == b"payload",
+        "conformance-assert: legacy-topic-first ({body:02x?})"
+    );
+}
+
+#[test]
+fn reserved_subscription_option_bits_make_the_subscribe_malformed() {
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"reserved-options");
+    client.send(&subscribe_request(V5, 1, b"r/t", 0x41));
+    let read = client.read();
+    assert!(
+        read == Read1::Closed
+            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
+        "conformance-assert: reserved-option-bits-malformed ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_publish_split_across_writes_arrives_whole() {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"split-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"sp/t", 0, 0);
+    let mut publisher = connected(&broker, V311, b"split-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"sp/t", &mut body);
+    body.extend_from_slice(b"an ordered lossless stream");
+    let bytes = packet(0x30, &body);
+    // The packet in three writes, its body cut twice, 100 ms apart.
+    for part in [&bytes[..9], &bytes[9..20], &bytes[20..]] {
+        publisher.send(part);
+        publisher.stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // A PINGREQ follows on the stream: a parser that lost a byte completes
+    // the PUBLISH with it instead of waiting.
+    publisher.send(&[0xc0, 0]);
+    let read = subscriber.read();
+    assert_eq!(
+        read,
+        Read1::Packet(0x30, body),
+        "conformance-assert: legacy-stream-lossless"
+    );
+    assert_eq!(
+        publisher.read(),
+        Read1::Packet(0xd0, vec![]),
+        "conformance-guard: pingresp"
+    );
+}
+
+/// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
+/// is put first on its command line, so that the same suite runs in another
+/// configuration, such as the single-owner mode (`--io-threads 0`).
+fn broker_command(binary: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(binary);
+    if let Ok(extra) = std::env::var("MQTTIUMD_TEST_BROKER_ARGS") {
+        command.args(extra.split_whitespace());
+    }
+    command
+}

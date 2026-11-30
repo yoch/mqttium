@@ -1,0 +1,16 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+index 03519484..99647ecf 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+@@ -488,7 +488,10 @@ pub(super) fn prepare_mutation(
+     {
+         return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
+     }
+-    if let Some(old) = inventory.get(topic) {
++    // MUTANT MQTT-3.3.1-10: an empty retained PUBLISH leaves the retained message.
++    if new_length > 0
++        && let Some(old) = inventory.get(topic)
++    {
+         conn.prepare_cached("DELETE FROM retained WHERE topic=?1")?
+             .execute([topic])?;
+         release(conn, meta, old.publication)?;
