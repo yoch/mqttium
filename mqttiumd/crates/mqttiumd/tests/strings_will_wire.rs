@@ -880,7 +880,7 @@ fn the_legacy_will_is_removed_after_disconnect() {
 /// a later subscriber of its topic then reads first a live publication
 /// sent after its SUBACK, which follows any retained replay: the Will left
 /// no retained message.
-fn will_not_retained(level: u8) -> Vec<u8> {
+fn will_not_retained(level: u8) -> Vec<Vec<u8>> {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"will-subscriber");
     subscribe(&mut subscriber, level, 1, b"w/t", 1, 1);
@@ -900,29 +900,45 @@ fn will_not_retained(level: u8) -> Vec<u8> {
     );
     let mut late = connected(&broker, level, b"late-subscriber");
     subscribe(&mut late, level, 1, b"w/t", 1, 1);
+    // Every delivery of the late subscriber up to a marker published after
+    // a live one: a retained Will may come neither before nor after it.
     publish(&mut publisher, level, 500, b"w/t", 1, false, b"live");
-    forwarded(&mut late, level).payload
+    publish(&mut publisher, level, 501, b"w/t", 1, false, b"marker");
+    let mut reads = Vec::new();
+    while reads.len() < 6 {
+        let payload = forwarded(&mut late, level).payload;
+        let last = payload == b"marker";
+        reads.push(payload);
+        if last {
+            break;
+        }
+    }
+    reads
 }
 
 #[test]
 fn a_will_with_will_retain_0_leaves_no_retained_message() {
-    let first = will_not_retained(V5);
-    assert_eq!(
-        first,
-        b"live",
+    let reads = will_not_retained(V5);
+    assert!(
+        reads == [b"live".to_vec(), b"marker".to_vec()],
         "conformance-assert: will-not-retained ({:?})",
-        String::from_utf8_lossy(&first)
+        reads
+            .iter()
+            .map(|payload| String::from_utf8_lossy(payload))
+            .collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn a_legacy_will_with_will_retain_0_leaves_no_retained_message() {
-    let first = will_not_retained(V311);
-    assert_eq!(
-        first,
-        b"live",
+    let reads = will_not_retained(V311);
+    assert!(
+        reads == [b"live".to_vec(), b"marker".to_vec()],
         "conformance-assert: legacy-will-not-retained ({:?})",
-        String::from_utf8_lossy(&first)
+        reads
+            .iter()
+            .map(|payload| String::from_utf8_lossy(payload))
+            .collect::<Vec<_>>()
     );
 }
 
