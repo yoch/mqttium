@@ -323,7 +323,7 @@ class Checker(unittest.TestCase):
                        "certified": True}
             if change:
                 change(receipt)
-            (directory / (claim["statement"] + claim["assertion"] + ".json")).write_text(json.dumps(receipt))
+            (directory / f"{claim['version']}_{claim['statement']}_{claim['assertion']}.json").write_text(json.dumps(receipt))
         return directory
 
     def test_the_register_and_its_receipts_are_accepted(self):
