@@ -74,6 +74,7 @@ const OPS_KINDS: &[&str] = &[
     "session_refused",
     "session_shutdown_completed",
     "shutdown_incomplete",
+    "shutdown_step",
     "sqlite_configuration",
     "starting",
     "startup_or_runtime_refused",
