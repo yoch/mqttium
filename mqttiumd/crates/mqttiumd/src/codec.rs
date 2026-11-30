@@ -692,6 +692,16 @@ fn client_connect(body: &[u8], bounds: Bounds) -> Result<Packet, Error> {
             ..unsupported("AuthenticationMethodNotSupported")
         });
     }
+    // A Will QoS beyond the profile's (QoS 1) is refused with QoS not
+    // supported (MQTT-3.2.2-12); MQTT 3.1.1 has no such return code and
+    // maps it to 3 (Server unavailable).
+    if will_fields.is_some() && (flags >> 3) & 3 == 2 {
+        return Err(Error {
+            peer_maximum,
+            reason: 0x9b,
+            ..unsupported("WillQosNotSupported")
+        });
+    }
     if flags & !(2 | 0x0c | 0x20) != 0
         || expiry.is_none()
         || props.unsupported
