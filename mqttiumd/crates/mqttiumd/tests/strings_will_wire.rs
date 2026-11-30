@@ -617,8 +617,13 @@ fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, Option<Rea
         first.len()
     );
     let resumption = (level == V311).then(|| resume_without_will_then_lose(&broker, client_id));
+    // Forty marker rounds; the first Will read after the publication
+    // decides, so the reading stops there: a broker that keeps a published
+    // Will may publish it again and again, and a subscriber flooded by
+    // those copies would otherwise wait on a marker behind them (the race
+    // that made this witness stop at a read guard under its mutant).
     let mut after = Vec::new();
-    for round in 0..40u16 {
+    'rounds: for round in 0..40u16 {
         publish(
             &mut publisher,
             level,
@@ -631,7 +636,11 @@ fn will_published_once(level: u8, client_id: &[u8]) -> (Vec<Vec<u8>>, Option<Rea
         loop {
             let read = forwarded(&mut subscriber, level);
             let marker = read.payload == b"marker";
+            let will = read.payload == b"gone";
             after.push(read.payload);
+            if will {
+                break 'rounds;
+            }
             if marker {
                 break;
             }
