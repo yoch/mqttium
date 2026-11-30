@@ -2415,22 +2415,39 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_v5",
+            "assertion": "no-delivery-after-unsuback"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_filter_replacement_and_removal_preserve_preexisting_work"
           }
         ],
-        "note": "Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 2, `a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_*`) at level 5: after the UNSUBACK of `old/+`, a QoS 1 publication on `old/a` accepted by the broker (PUBACK to the publisher) and then a marker on `barrier`: the subscriber's first PUBLISH is the marker (`no-delivery-after-unsuback`). Mutant `conformance/mutants/MQTT-3.10.4-2.mutant`: the route of a removed filter is kept. The core test stays as complementary evidence (route removed when the UNSUBACK is produced). Previous note: Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
       },
       {
         "id": "MQTT-3.10.4-3",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "note": "Regrade of 7d334bd8: the former citation `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` was wrong (the item is first claimed after the UNSUBSCRIBE, so no transmission had started) and is withdrawn. The UNSUBSCRIBE changes routes only (`subscription_changes`, applied at `Change::ControlEnd`); an outgoing exchange already started is held by the session's delivery state, which it does not touch. Observed on a socket on 30 November 2026 at level 5 (a probe, not a witness): a QoS 1 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBACK accepted; a QoS 2 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBREC answered by PUBREL. The witness is design 2 of lot 13 slice 3.",
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
-        ]
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsubscribe_lets_a_started_qos2_delivery_reach_pubrel_v5",
+            "assertion": "started-qos2-completes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback_v5",
+            "assertion": "started-qos1-completes"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 5: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: the acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored. Not witnessed: the durable claim between UNSUBACK and ACK (no SQLite inspection) and a resume across a broker restart. Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -2461,11 +2478,23 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsubscribe_that_removes_nothing_is_still_answered_v5",
+            "assertion": "unsuback-answers"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v5",
+            "assertion": "unsuback-same-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           }
         ],
-        "note": "Core level: an UNSUBSCRIBE that removes nothing is answered with 0x11. The identifier of the UNSUBACK is not compared with the request."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire at level 5 (`unsubscribe_wire.rs`): an UNSUBSCRIBE (identifier 0x1235) of two filters the session never subscribed to, followed by PINGREQ, is answered by an UNSUBACK before the PINGRESP (`unsuback-answers`, mutant `MQTT-3.10.4-5-answered.mutant`: no UNSUBACK when nothing was deleted) and that UNSUBACK carries 0x1235 (`unsuback-same-identifier`, mutant `MQTT-3.10.4-5-identifier.mutant`: the next identifier); whole body [0x12,0x35,0,0x11,0x11]. Earlier citations stay as complementary evidence. Previous note: Core level: an UNSUBSCRIBE that removes nothing is answered with 0x11. The identifier of the UNSUBACK is not compared with the request."
       },
       {
         "id": "MQTT-3.10.4-6",
@@ -2532,6 +2561,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_mqtt5_unsuback_answers_each_filter_with_an_unsubscribe_reason_code",
+            "assertion": "unsubscribe-reason-codes"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           },
@@ -2540,7 +2574,9 @@
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           }
         ],
-        "note": "The encoder refuses a code that is not an Unsubscribe Reason Code; 0x00 and 0x11 are asserted at core level."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`an_mqtt5_unsuback_answers_each_filter_with_an_unsubscribe_reason_code`): an UNSUBSCRIBE of a held filter and an absent one is answered with one Unsubscribe Reason Code per filter, [0x00, 0x11] (`unsubscribe-reason-codes`); runtime mutant `unsuback-subscribe-code` writes 0x01, a SUBACK code, for 0x11. The encoder's refusal of a non-Unsubscribe code stays cited. Previous note: The encoder refuses a code that is not an Unsubscribe Reason Code; 0x00 and 0x11 are asserted at core level."
       },
       {
         "id": "MQTT-3.12.4-1",
@@ -5003,22 +5039,39 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_v311",
+            "assertion": "no-delivery-after-unsuback"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/tests.rs",
             "test": "product_pubsub_filter_replacement_and_removal_preserve_preexisting_work"
           }
         ],
-        "note": "Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 2, `a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_*`) at level 4: after the UNSUBACK of `old/+`, a QoS 1 publication on `old/a` accepted by the broker (PUBACK to the publisher) and then a marker on `barrier`: the subscriber's first PUBLISH is the marker (`no-delivery-after-unsuback`). Mutant `conformance/mutants/MQTT-3.10.4-2.mutant`: the route of a removed filter is kept. The core test stays as complementary evidence (route removed when the UNSUBACK is produced). Previous note: Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
       },
       {
         "id": "MQTT-3.10.4-3",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "note": "Regrade of 7d334bd8: the former citation `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` was wrong (the item is first claimed after the UNSUBSCRIBE, so no transmission had started) and is withdrawn. The UNSUBSCRIBE changes routes only (`subscription_changes`, applied at `Change::ControlEnd`); an outgoing exchange already started is held by the session's delivery state, which it does not touch. Observed on a socket on 30 November 2026 at level 4 (a probe, not a witness): a QoS 1 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBACK accepted; a QoS 2 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBREC answered by PUBREL. The witness is design 2 of lot 13 slice 3.",
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
-        ]
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsubscribe_lets_a_started_qos2_delivery_reach_pubrel_v311",
+            "assertion": "started-qos2-completes"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback_v311",
+            "assertion": "started-qos1-completes"
+          }
+        ],
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 4: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: the acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored. Not witnessed: the durable claim between UNSUBACK and ACK (no SQLite inspection) and a resume across a broker restart. Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -5054,6 +5107,16 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsubscribe_that_removes_nothing_is_still_answered_v311",
+            "assertion": "unsuback-answers"
+          },
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v311",
+            "assertion": "unsuback-same-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -5062,7 +5125,9 @@
             "test": "versioned_subscription_acknowledgements_and_disconnect"
           }
         ],
-        "note": "An UNSUBSCRIBE that removes nothing gives the result 0x11, which the 3.1.1 encoder writes as a plain UNSUBACK."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire at level 4 (`unsubscribe_wire.rs`): an UNSUBSCRIBE (identifier 0x1235) of two filters the session never subscribed to, followed by PINGREQ, is answered by an UNSUBACK before the PINGRESP (`unsuback-answers`, mutant `MQTT-3.10.4-5-answered.mutant`: no UNSUBACK when nothing was deleted) and that UNSUBACK carries 0x1235 (`unsuback-same-identifier`, mutant `MQTT-3.10.4-5-identifier.mutant`: the next identifier); whole body [0x12,0x35]. Earlier citations stay as complementary evidence. Previous note: An UNSUBSCRIBE that removes nothing gives the result 0x11, which the 3.1.1 encoder writes as a plain UNSUBACK."
       },
       {
         "id": "MQTT-3.10.4-6",
