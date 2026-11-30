@@ -1140,6 +1140,176 @@
         "runtime": "utf8-nul-accepted"
       },
       "mutant_does": "A received string holding U+0000 is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_hash_in_a_topic_name_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_hash_in_a_topic_name_is_refused"
+      },
+      "assertion": "hash-topic-name-refused",
+      "mutant": {
+        "runtime": "topic-name-hash-accepted"
+      },
+      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding # is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_plus_in_a_topic_name_is_refused_while_filters_hold_it",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_plus_in_a_topic_name_is_refused_while_filters_hold_it"
+      },
+      "assertion": "plus-topic-name-refused",
+      "mutant": {
+        "runtime": "topic-name-plus-accepted"
+      },
+      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding + is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.3-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_nul_in_a_topic_name_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_nul_in_a_topic_name_is_refused"
+      },
+      "assertion": "nul-topic-name-refused",
+      "mutant": {
+        "runtime": "topic-name-nul-accepted"
+      },
+      "mutant_does": "An MQTT 5 PUBLISH Topic Name holding U+0000 is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "an_ill_formed_utf8_topic_name_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "an_ill_formed_utf8_topic_name_is_refused"
+      },
+      "assertion": "topic-name-utf8",
+      "mutant": {
+        "runtime": "topic-name-utf8-unchecked"
+      },
+      "mutant_does": "An MQTT 5 PUBLISH Topic Name is read as binary data, without its UTF-8 check"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "legacy_wildcards_in_a_topic_name_are_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "legacy_wildcards_in_a_topic_name_are_closed"
+      },
+      "assertion": "legacy-wildcard-topic-name-closed",
+      "mutant": {
+        "runtime": "legacy-topic-name-wildcard-accepted"
+      },
+      "mutant_does": "An MQTT 3.1.1 PUBLISH Topic Name holding + or # is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.6.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_pubrel_with_flags_0000_is_refused",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_pubrel_with_flags_0000_is_refused"
+      },
+      "assertion": "pubrel-flags-refused",
+      "mutant": {
+        "runtime": "pubrel-flags-0000-accepted"
+      },
+      "mutant_does": "A PUBREL whose fixed-header flags are 0000 is accepted"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.6.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_pubrel_with_flags_1010_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_pubrel_with_flags_1010_is_closed"
+      },
+      "assertion": "legacy-pubrel-flags-closed",
+      "mutant": {
+        "runtime": "pubrel-flags-1010-accepted"
+      },
+      "mutant_does": "A PUBREL whose fixed-header flags are 1010 is accepted"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.2.2-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "a_legacy_subscribe_with_flags_0000_is_closed",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "a_legacy_subscribe_with_flags_0000_is_closed"
+      },
+      "assertion": "legacy-reserved-flags-closed",
+      "mutant": {
+        "runtime": "subscribe-flags-0000-accepted"
+      },
+      "mutant_does": "A SUBSCRIBE whose fixed-header flags are 0000 is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-2.1.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "every_written_control_packet_has_its_required_flags",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "every_written_control_packet_has_its_required_flags"
+      },
+      "assertion": "written-flags",
+      "mutant": {
+        "runtime": "pubrel-header-0x60"
+      },
+      "mutant_does": "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.2.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+        "test": "every_written_legacy_control_packet_has_its_required_flags",
+        "package": "mqttiumd",
+        "target": "packet_rules_wire",
+        "path": "every_written_legacy_control_packet_has_its_required_flags"
+      },
+      "assertion": "legacy-written-flags",
+      "mutant": {
+        "runtime": "legacy-pubrel-header-0x60"
+      },
+      "mutant_does": "The MQTT 3.1.1 PUBREL is written with fixed-header flags 0000 instead of 0010"
     }
   ]
 }

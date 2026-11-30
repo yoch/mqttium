@@ -98,6 +98,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "every_written_control_packet_has_its_required_flags",
+            "assertion": "written-flags"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           },
@@ -106,7 +111,9 @@
             "test": "outbound_frames_are_mqtt5_and_advertise_only_implemented_features"
           }
         ],
-        "note": "A PUBREL with flag bits 0000 is malformed, and the first byte of the sent CONNACK, PUBREC and PINGRESP is asserted. The other reserved-flag cases of `flags` are not asserted one by one."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::every_written_control_packet_has_its_required_flags`): one MQTT 5 connection drives CONNACK, SUBACK, PUBACK, PUBREC, PUBCOMP, a QoS 2 PUBLISH delivery, PUBREL, UNSUBACK, PINGRESP and DISCONNECT (every packet type the server writes without AUTH); each first byte is the one the statement's table requires (0x20, 0x90, 0x40, 0x50, 0x70, 0x34, 0x62, 0xB0, 0xD0, 0xE0) (`written-flags`). Runtime mutant `pubrel-header-0x60`: PUBREL written with flags 0000. Not exercised: AUTH (no authentication method is supported), the PUBLISH flags of QoS 0/1 and retained deliveries (asserted elsewhere). Previous note: A PUBREL with flag bits 0000 is malformed, and the first byte of the sent CONNACK, PUBREC and PINGRESP is asserted. The other reserved-flag cases of `flags` are not asserted one by one."
       },
       {
         "id": "MQTT-2.2.1-2",
@@ -1497,6 +1504,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "an_ill_formed_utf8_topic_name_is_refused",
+            "assertion": "topic-name-utf8"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           },
@@ -1505,7 +1517,9 @@
             "test": "qos1_publish_preserves_its_qos_identifier_and_dup_into_the_core"
           }
         ],
-        "note": "The Topic Name is the first field decoded and the first field written."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_topic_name_is_refused`): a QoS 1 PUBLISH whose Topic Name is t/<FF> is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`topic-name-utf8`). Runtime mutant `topic-name-utf8-unchecked` reads the first field as binary data. The presence of the field as the first one is asserted by the codec tests cited. Previous note: The Topic Name is the first field decoded and the first field written."
       },
       {
         "id": "MQTT-3.3.2-2",
@@ -1514,11 +1528,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_hash_in_a_topic_name_is_refused",
+            "assertion": "hash-topic-name-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
-        "note": "A PUBLISH to `a/+` is a Protocol Error (reason 0x90)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_hash_in_a_topic_name_is_refused`): a connected MQTT 5 client, whose SUBSCRIBE of t/+, t/# and # was granted, sends a QoS 1 PUBLISH to t/#; the first packet after it is a DISCONNECT >= 0x80 or a close, never the PUBACK an accepted PUBLISH gets (`hash-topic-name-refused`). Runtime mutant `topic-name-hash-accepted` (`codec::publish_topic`). Previous note: A PUBLISH to `a/+` is a Protocol Error (reason 0x90)."
       },
       {
         "id": "MQTT-3.3.2-3",
@@ -2035,11 +2056,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_pubrel_with_flags_0000_is_refused",
+            "assertion": "pubrel-flags-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           }
         ],
-        "note": "A PUBREL with flag bits 0000 is malformed; the reader closes the connection on a header error."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_pubrel_with_flags_0000_is_refused`): a valid PUBREL (0x62) for identifier 9 is answered by PUBCOMP (guard); a PUBREL with flags 0000 on a fresh connection is refused by DISCONNECT >= 0x80 or a close (`pubrel-flags-refused`). Runtime mutant `pubrel-flags-0000-accepted` (`codec::flags`): the PUBCOMP comes. Previous note: A PUBREL with flag bits 0000 is malformed; the reader closes the connection on a header error."
       },
       {
         "id": "MQTT-3.6.2-1",
@@ -3387,11 +3415,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_plus_in_a_topic_name_is_refused_while_filters_hold_it",
+            "assertion": "plus-topic-name-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
-        "note": "A Topic Name containing a wildcard is refused."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_plus_in_a_topic_name_is_refused_while_filters_hold_it`): the same client has the Topic Filters t/+, t/# and # granted (guard), then its QoS 1 PUBLISH to t/+ is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`plus-topic-name-refused`). Runtime mutant `topic-name-plus-accepted`. The # case is the 3.3.2-2 row's witness. Previous note: A Topic Name containing a wildcard is refused."
       },
       {
         "id": "MQTT-4.7.1-1",
@@ -3460,6 +3495,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_nul_in_a_topic_name_is_refused",
+            "assertion": "nul-topic-name-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-contract/src/topic.rs",
             "test": "independent_filter_grammar"
           },
@@ -3468,7 +3508,9 @@
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           }
         ],
-        "note": "U+0000 is refused in every string and in the core's filter grammar."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire for Topic Names (`crates/mqttiumd/tests/packet_rules_wire.rs::a_nul_in_a_topic_name_is_refused`): a QoS 1 PUBLISH to t/a<NUL>b is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`nul-topic-name-refused`). Runtime mutant `topic-name-nul-accepted` (the PUBLISH topic's UTF-8 check skipped for a name holding NUL). Topic Filters: the filter grammar test cited below refuses NUL (no wire claim; the contract checks filters a second time). Previous note: U+0000 is refused in every string and in the core's filter grammar."
       },
       {
         "id": "MQTT-4.7.3-3",
@@ -3880,6 +3922,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "every_written_legacy_control_packet_has_its_required_flags",
+            "assertion": "legacy-written-flags"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           },
@@ -3888,7 +3935,9 @@
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           }
         ],
-        "note": "A PUBREL with other flag bits is refused; the other reserved-flag cases of `flags` are not asserted one by one."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::every_written_legacy_control_packet_has_its_required_flags`): one level-4 connection drives CONNACK, SUBACK, PUBACK, PUBREC, PUBCOMP, a QoS 2 PUBLISH delivery, PUBREL, UNSUBACK and PINGRESP; each first byte is the one the 3.1.1 table requires (`legacy-written-flags`). Runtime mutant `legacy-pubrel-header-0x60`: the legacy PUBREL written with flags 0000. Previous note: A PUBREL with other flag bits is refused; the other reserved-flag cases of `flags` are not asserted one by one."
       },
       {
         "id": "MQTT-2.2.2-2",
@@ -3896,6 +3945,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_subscribe_with_flags_0000_is_closed",
+            "assertion": "legacy-reserved-flags-closed"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
@@ -3905,7 +3959,9 @@
             "test": "noncanonical_header_is_a_malformed_packet_not_clean_eof"
           }
         ],
-        "note": "Invalid flags are a header error and a header error ends the reader; the two halves are asserted separately, not as one invalid-flags packet on a socket."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_with_flags_0000_is_closed`): at level 4 a SUBSCRIBE with flags 0010 is answered by SUBACK (guard); the same SUBSCRIBE with flags 0000 is closed without any packet (`legacy-reserved-flags-closed`). Runtime mutant `subscribe-flags-0000-accepted` (`codec::flags`). The PUBREL case is the 3.6.1-1 row's witness; the other reserved nibbles go through the same `codec::flags` match, not exercised one by one. Previous note: Invalid flags are a header error and a header error ends the reader; the two halves are asserted separately, not as one invalid-flags packet on a socket."
       },
       {
         "id": "MQTT-2.3.1-1",
@@ -5040,11 +5096,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "a_legacy_pubrel_with_flags_1010_is_closed",
+            "assertion": "legacy-pubrel-flags-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_qos2_uses_only_the_packet_identifier_in_acknowledgements"
           }
         ],
-        "note": "A 3.1.1 PUBREL with flag bits 1010 is refused."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_pubrel_with_flags_1010_is_closed`): at level 4 a valid PUBREL (0x62) is answered by PUBCOMP (guard); a PUBREL with flags 1010 is closed without any packet (`legacy-pubrel-flags-closed`). Runtime mutant `pubrel-flags-1010-accepted` (`codec::flags`). Previous note: A 3.1.1 PUBREL with flag bits 1010 is refused."
       },
       {
         "id": "MQTT-3.8.1-1",
@@ -5816,11 +5879,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/packet_rules_wire.rs",
+            "test": "legacy_wildcards_in_a_topic_name_are_closed",
+            "assertion": "legacy-wildcard-topic-name-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "publish_restrictions_do_not_hide_invalid_fields"
           }
         ],
-        "note": "A Topic Name containing a wildcard is refused."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::legacy_wildcards_in_a_topic_name_are_closed`): a level-4 client has the Topic Filters t/+, t/# and # granted (guard), then a QoS 1 PUBLISH to t/# and, on another connection, to t/+ are each closed without any packet, not a PUBACK (`legacy-wildcard-topic-name-closed`). Runtime mutant `legacy-topic-name-wildcard-accepted`. Previous note: A Topic Name containing a wildcard is refused."
       },
       {
         "id": "MQTT-4.7.1-2",
