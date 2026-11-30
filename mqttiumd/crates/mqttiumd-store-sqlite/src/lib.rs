@@ -3343,7 +3343,8 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
 impl SqliteStore {
     /// Bounded attachment barrier, independent of mutable ClientID caches.
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
-        will::has_client(&self.conn, client).map_err(|e| e.read_error())
+        let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
+        will::has_client(&self.conn, &meta, client).map_err(|e| e.read_error())
     }
 }
 

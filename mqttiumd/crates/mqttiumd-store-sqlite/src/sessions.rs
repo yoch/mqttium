@@ -400,7 +400,7 @@ pub(super) fn stage(
             if matches!(expiry, SessionExpiry::After(_)) && clock(conn)?.is_none() {
                 return refused(failed);
             }
-            if will::has_client(conn, client_id.as_slice())? {
+            if will::has_client(conn, meta, client_id.as_slice())? {
                 return refused(failed);
             }
             let current = active_for_client(conn, meta, client_id.as_slice())?;

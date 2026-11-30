@@ -188,8 +188,14 @@ pub(super) fn page(
     Ok(WillPage { items, next })
 }
 
-pub(super) fn has_client(conn: &Connection, client: &[u8]) -> Result<bool, Fault> {
-    let meta = read_meta(conn)?;
+/// Whether `client` still has a Will, every Will being checked on the way.
+///
+/// `meta` is the metadata the rows are judged against: inside a
+/// transaction, the metadata of that transaction. The stored metadata is
+/// older there: a group writes it once, before its commit, so a Will a
+/// member before installed names a session the stored `next_session` does
+/// not count yet.
+pub(super) fn has_client(conn: &Connection, meta: &Meta, client: &[u8]) -> Result<bool, Fault> {
     let mut statement=conn.prepare_cached("SELECT \
                                            w.state,w.client_id,length(w.topic),length(w.payload),w.id,w.session,s.opened_by,s.client_id,s.detached_by,w.retain \
                                            FROM wills w LEFT JOIN sessions s ON s.id=w.session \
@@ -295,7 +301,7 @@ pub(super) fn open(
     else {
         return refused(RejectReason::PreconditionFailed);
     };
-    if has_client(conn, client_id.as_slice())? {
+    if has_client(conn, meta, client_id.as_slice())? {
         return refused(RejectReason::PreconditionFailed);
     }
     if let Some(spec) = will {
