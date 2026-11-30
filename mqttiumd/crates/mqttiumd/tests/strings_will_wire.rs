@@ -933,21 +933,37 @@ fn will_after_malformed_disconnect(level: u8, first: u8) -> Vec<Vec<u8>> {
 
 #[test]
 fn a_disconnect_with_reserved_flags_is_malformed() {
-    let payloads = will_after_malformed_disconnect(V5, 0xe1);
+    // Bit 0 alone, bit 1 alone (a check of one bit misses the other) and
+    // bit 3: each is malformed, so each publishes the Will.
+    let no_will: Vec<u8> = [0x1u8, 0x2, 0x8]
+        .into_iter()
+        .filter(|flags| {
+            !will_after_malformed_disconnect(V5, 0xe0 | flags)
+                .iter()
+                .any(|p| p == b"gone")
+        })
+        .collect();
     assert!(
-        payloads.iter().any(|p| p == b"gone"),
-        "conformance-assert: disconnect-flags-malformed ({} markers, no Will)",
-        payloads.len()
+        no_will.is_empty(),
+        "conformance-assert: disconnect-flags-malformed (no Will after flags {no_will:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_disconnect_with_reserved_flags_is_malformed() {
-    let payloads = will_after_malformed_disconnect(V311, 0xe2);
+    // Bit 0 alone, bit 1 alone (a check of one bit misses the other) and
+    // bit 3: each is malformed, so each publishes the Will.
+    let no_will: Vec<u8> = [0x1u8, 0x2, 0x8]
+        .into_iter()
+        .filter(|flags| {
+            !will_after_malformed_disconnect(V311, 0xe0 | flags)
+                .iter()
+                .any(|p| p == b"gone")
+        })
+        .collect();
     assert!(
-        payloads.iter().any(|p| p == b"gone"),
-        "conformance-assert: legacy-disconnect-flags-malformed ({} markers, no Will)",
-        payloads.len()
+        no_will.is_empty(),
+        "conformance-assert: legacy-disconnect-flags-malformed (no Will after flags {no_will:02x?})"
     );
 }
 

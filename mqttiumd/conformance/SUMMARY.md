@@ -21,8 +21,8 @@ mutants are killed but one of whose claims has no sound review is
 | - | -: | -: |
 | `covered` | 190 | 113 |
 | of which `direct` | 178 | 101 |
-| `direct`, certified (killed mutant, claims reviewed against the clause) | 31 | 22 |
-| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 147 | 79 |
+| `direct`, certified (killed mutant, claims reviewed against the clause) | 50 | 30 |
+| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 128 | 71 |
 | `direct`, pending certification | 0 | 0 |
 | of which `partial` | 10 | 11 |
 | not reviewed | 2 | 1 |

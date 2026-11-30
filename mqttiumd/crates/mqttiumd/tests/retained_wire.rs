@@ -388,29 +388,39 @@ fn retain_handling_2_sends_no_retained_message() {
     );
 }
 
-fn cleared(level: u8) -> Forwarded {
+/// A subscriber of `r/c` already present, then "old" retained and an empty
+/// retained publication: what that subscriber reads (the two payloads, the
+/// empty one processed as a normal publication), and the first delivery of
+/// a later subscriber.
+fn cleared(level: u8) -> (Vec<Vec<u8>>, Forwarded) {
     let broker = Broker::start();
+    let mut existing = connected(&broker, level, b"clear-existing");
+    subscribe(&mut existing, level, 1, b"r/c", 0x01, 1);
     let mut publisher = connected(&broker, level, b"clear-publisher");
     publish(&mut publisher, level, 1, b"r/c", 1, true, b"old");
     publish(&mut publisher, level, 2, b"r/c", 1, true, b"");
-    first_after_subscribe(&broker, level, b"r/c", 0x01)
+    let live = vec![
+        forwarded(&mut existing, level).payload,
+        forwarded(&mut existing, level).payload,
+    ];
+    (live, first_after_subscribe(&broker, level, b"r/c", 0x01))
 }
 
 #[test]
 fn an_empty_retained_publish_removes_the_retained_message() {
-    let read = cleared(V5);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: cleared-no-retained ({read:02x?})"
+    let (live, read) = cleared(V5);
+    assert!(
+        live == [b"old".to_vec(), Vec::new()] && read.payload == b"live",
+        "conformance-assert: cleared-no-retained (existing subscriber {live:02x?}; later one {read:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_empty_retained_publish_removes_the_retained_message() {
-    let read = cleared(V311);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: legacy-cleared-no-retained ({read:02x?})"
+    let (live, read) = cleared(V311);
+    assert!(
+        live == [b"old".to_vec(), Vec::new()] && read.payload == b"live",
+        "conformance-assert: legacy-cleared-no-retained (existing subscriber {live:02x?}; later one {read:02x?})"
     );
 }
 
@@ -578,7 +588,7 @@ fn a_legacy_new_subscription_gets_the_retained_message() {
 
 #[test]
 fn an_empty_retained_publish_is_not_stored() {
-    let read = cleared(V5);
+    let (_, read) = cleared(V5);
     assert_eq!(
         read.payload, b"live",
         "conformance-assert: empty-retained-not-stored ({read:02x?})"
@@ -587,7 +597,7 @@ fn an_empty_retained_publish_is_not_stored() {
 
 #[test]
 fn a_legacy_empty_retained_publish_is_not_stored() {
-    let read = cleared(V311);
+    let (_, read) = cleared(V311);
     assert_eq!(
         read.payload, b"live",
         "conformance-assert: legacy-empty-retained-not-stored ({read:02x?})"

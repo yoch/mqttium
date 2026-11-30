@@ -1052,15 +1052,15 @@ fn a_legacy_taken_over_connection_is_closed_without_a_packet() {
     );
 }
 
-/// Keep Alive 1 s and no Server Keep Alive in the CONNACK: the silent
-/// client is closed one and a half Keep Alive after its last packet, and
-/// soon after (the bounds of the runtime's Keep Alive tests, with margin).
-#[test]
-fn the_client_keep_alive_is_the_one_enforced() {
+/// Keep Alive `keep_alive` s and no Server Keep Alive in the CONNACK: how
+/// long after its last packet the silent client is closed.
+fn silent_client_closed_after(keep_alive: u16) -> Duration {
     let broker = Broker::start();
     let mut body = Vec::new();
     bytes_field(b"MQTT", &mut body);
-    body.extend_from_slice(&[V5, 0x02, 0, 1, 0]);
+    body.extend_from_slice(&[V5, 0x02]);
+    body.extend_from_slice(&keep_alive.to_be_bytes());
+    body.push(0);
     bytes_field(b"keep-alive", &mut body);
     let mut client = Client::open(&broker);
     client.send(&packet(0x10, &body));
@@ -1103,9 +1103,23 @@ fn the_client_keep_alive_is_the_one_enforced() {
         rest.iter().all(|(first, _)| *first == 0xe0),
         "conformance-guard: nothing-but-disconnect ({rest:02x?})"
     );
+    end
+}
+
+/// Keep Alive 1 s, then 2 s: each silent client is closed one and a half
+/// Keep Alive after its last packet, and soon after (the bounds of the
+/// runtime's Keep Alive tests, with margin). The second value refuses a
+/// broker that enforces a fixed interval whatever the client asked.
+#[test]
+fn the_client_keep_alive_is_the_one_enforced() {
+    let one = silent_client_closed_after(1);
+    let two = silent_client_closed_after(2);
     assert!(
-        end >= Duration::from_millis(1500) && end < Duration::from_millis(2500),
-        "conformance-assert: client-keep-alive-used (closed {end:?} after the last packet, Keep Alive 1 s)"
+        one >= Duration::from_millis(1500)
+            && one < Duration::from_millis(2500)
+            && two >= Duration::from_millis(3000)
+            && two < Duration::from_millis(4000),
+        "conformance-assert: client-keep-alive-used (closed {one:?} after the last packet at Keep Alive 1 s, {two:?} at 2 s)"
     );
 }
 

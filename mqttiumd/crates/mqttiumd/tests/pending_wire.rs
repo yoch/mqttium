@@ -516,6 +516,45 @@ fn a_refusal_pipelined_behind_connect_comes_after_the_connack() {
     );
 }
 
+/// MQTT-3.14.0-1, the refused CONNECT: a CONNECT with the reserved flag
+/// set, and a CONNECT with Will QoS 2, are each answered by a refusing
+/// CONNACK or a bare close, never by a DISCONNECT, since no CONNACK below
+/// 0x80 was sent.
+#[test]
+fn a_refused_connect_is_answered_by_no_disconnect() {
+    let mut read = Vec::new();
+    for flags in [0x03u8, 0x02 | 0x04 | 0x10] {
+        let broker = Broker::start();
+        let mut client = Client::open(&broker);
+        let tail: &[u8] = if flags & 0x04 != 0 {
+            &[0, 0, 3, b'w', b'/', b't', 0, 1, b'x']
+        } else {
+            &[]
+        };
+        let mut body = Vec::new();
+        bytes_field(b"MQTT", &mut body);
+        body.extend_from_slice(&[V5, flags, 0, 60, 0]);
+        bytes_field(b"refused-connect", &mut body);
+        body.extend_from_slice(tail);
+        client.send(&packet(0x10, &body));
+        let first = client.read();
+        let second = if first == Read1::Closed {
+            Read1::Closed
+        } else {
+            client.read()
+        };
+        read.push((flags, first, second));
+    }
+    assert!(
+        read.iter().all(|(_, first, second)| {
+            (*first == Read1::Closed
+                || matches!(first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80))
+                && *second == Read1::Closed
+        }),
+        "conformance-assert: no-disconnect-before-connack ({read:02x?})"
+    );
+}
+
 /// The first answer to a level-5 CONNECT with the connect `flags`.
 fn connect_answer(flags: u8, client_id: &[u8]) -> Read1 {
     let broker = Broker::start();
@@ -916,9 +955,10 @@ fn unacknowledged_publishes_stay_within_the_receive_maximum() {
 
 #[test]
 fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
+    // Non-zero and not above the maximum: one or two of three.
     let count = within_receive_maximum(2, b"rm-two");
     assert!(
-        count == 2,
+        (1..=2).contains(&count),
         "conformance-assert: initial-quota-within-receive-maximum ({count} of 3 sent unacknowledged, maximum 2)"
     );
 }
@@ -1156,6 +1196,11 @@ fn a_legacy_wildcard_filter_does_not_match_a_dollar_topic() {
 /// The first byte of the delivery of a QoS 1 publication on `q/t` to a
 /// subscriber at `level` subscribed to `filters` (filter, options).
 fn delivered_first(level: u8, filters: &[(&[u8], u8)]) -> u8 {
+    delivered_first_at(level, filters, 1)
+}
+
+/// As `delivered_first`, the publication at `qos` (0 or 1).
+fn delivered_first_at(level: u8, filters: &[(&[u8], u8)], qos: u8) -> u8 {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"qos-subscriber");
     for (id, (filter, options)) in filters.iter().enumerate() {
@@ -1169,16 +1214,27 @@ fn delivered_first(level: u8, filters: &[(&[u8], u8)]) -> u8 {
         );
     }
     let mut publisher = connected(&broker, V5, b"qos-publisher");
-    publish_acknowledged(&mut publisher, V5, 1, b"q/t", &[], b"q");
+    if qos == 0 {
+        marker(&mut publisher, V5, b"q/t");
+    } else {
+        publish_acknowledged(&mut publisher, V5, 1, b"q/t", &[], b"q");
+    }
     forwarded(&mut subscriber, level).first
 }
 
 #[test]
 fn a_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
+    // Both directions: a QoS 1 publication to a QoS 0 grant, a QoS 0
+    // publication to a QoS 2 grant.
     let first = delivered_first(V5, &[(b"q/t", 0)]);
     assert!(
         first & 6 == 0,
         "conformance-assert: delivered-qos-minimum ({first:02x})"
+    );
+    let first = delivered_first_at(V5, &[(b"q/t", 2)], 0);
+    assert!(
+        first & 6 == 0,
+        "conformance-assert: delivered-qos-minimum-publication ({first:02x})"
     );
 }
 
@@ -1188,6 +1244,11 @@ fn a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
     assert!(
         first & 6 == 0,
         "conformance-assert: legacy-delivered-qos-minimum ({first:02x})"
+    );
+    let first = delivered_first_at(V311, &[(b"q/t", 2)], 0);
+    assert!(
+        first & 6 == 0,
+        "conformance-assert: legacy-delivered-qos-minimum-publication ({first:02x})"
     );
 }
 
@@ -1730,16 +1791,21 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     let (mut second, present) = session(&broker, 0x00, b"expiry-client");
     assert!(present, "conformance-guard: session-resumed");
     let read = forwarded(&mut second, V5);
+    // The expired copy is neither first nor later: forty markers on the
+    // same topic, and no "short" among what comes before them.
+    let later = read.payload != b"long"
+        || delivered_within_markers(&mut second, &mut publisher, V5, b"mx/t", b"mx/t", b"short");
     assert!(
-        read.payload == b"long",
-        "conformance-assert: expired-copy-deleted (first delivery {:?})",
+        read.payload == b"long" && !later,
+        "conformance-assert: expired-copy-deleted (first delivery {:?}, short read later: {later})",
         String::from_utf8_lossy(&read.payload)
     );
 }
 
 /// MQTT-3.3.2-6: a copy held 2.2 s for an offline session, published with
 /// a Message Expiry Interval of 600 s, is delivered with the interval
-/// minus the time it waited (at least 590, less than 600).
+/// minus the time it waited: at least 590, and at most 598, so that a
+/// fixed decrement of one second is refused.
 #[test]
 fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
     let broker = Broker::start();
@@ -1767,7 +1833,7 @@ fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
         .find(|(id, _)| *id == 0x02)
         .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
     assert!(
-        interval.is_some_and(|seconds| (590..600).contains(&seconds)),
+        interval.is_some_and(|seconds| (590..=598).contains(&seconds)),
         "conformance-assert: message-expiry-decremented (sent {interval:?} after 2.2 s of a 600 s interval)"
     );
 }

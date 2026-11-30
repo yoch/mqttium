@@ -380,13 +380,21 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
         matches!(&pubcomp, Read1::Packet(0x70, body) if body[..2] == [0, 9]),
         "conformance-guard: pubcomp ({pubcomp:02x?})"
     );
+    // A failing PUBCOMP too, where a broker would explain itself: a PUBREL
+    // for an identifier that holds no exchange is answered 0x92.
+    publisher.send(&[0x62, 2, 0, 0x77]);
+    let refused = publisher.read();
     assert!(
-        !beyond_with(&pubcomp, 3, 0x1f),
-        "conformance-assert: pubcomp-reason-string-within-limit ({pubcomp:02x?})"
+        matches!(&refused, Read1::Packet(0x70, body) if body[..2] == [0, 0x77] && body.get(2) == Some(&0x92)),
+        "conformance-guard: pubcomp-0x92 ({refused:02x?})"
     );
     assert!(
-        !beyond_with(&pubcomp, 3, 0x26),
-        "conformance-assert: pubcomp-user-property-within-limit ({pubcomp:02x?})"
+        !beyond_with(&pubcomp, 3, 0x1f) && !beyond_with(&refused, 3, 0x1f),
+        "conformance-assert: pubcomp-reason-string-within-limit ({pubcomp:02x?}, {refused:02x?})"
+    );
+    assert!(
+        !beyond_with(&pubcomp, 3, 0x26) && !beyond_with(&refused, 3, 0x26),
+        "conformance-assert: pubcomp-user-property-within-limit ({pubcomp:02x?}, {refused:02x?})"
     );
     // The subscriber's QoS 2 exchange: PUBLISH, PUBREC, PUBREL, PUBCOMP.
     let delivery = subscriber.read();

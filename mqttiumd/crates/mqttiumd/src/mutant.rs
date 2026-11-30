@@ -404,6 +404,8 @@ mutants! {
         "The Message Expiry Interval of a received MQTT 5 PUBLISH is not read (MQTT-3.3.2-5).";
     DisconnectBeforeConnack => "disconnect-before-connack",
         "A packet pipelined behind an MQTT 5 CONNECT is read before the CONNACK, and its refusal is a DISCONNECT written first (MQTT-3.14.0-1).";
+    RefusedConnectDisconnect => "refused-connect-disconnect",
+        "A refusal written before any CONNACK, a refused MQTT 5 CONNECT among them, is a DISCONNECT instead of a CONNACK (MQTT-3.14.0-1).";
     LegacyIdentifierBeforeTopic => "legacy-identifier-before-topic",
         "An outgoing MQTT 3.1.1 QoS 1 or 2 PUBLISH writes its Packet Identifier before the Topic Name (MQTT 3.1.1 MQTT-3.3.2-1).";
     SplitReadByteLost => "split-read-byte-lost",

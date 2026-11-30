@@ -654,6 +654,61 @@ fn a_legacy_pubrec_carries_the_identifier_of_its_publish() {
         Some([0x0c, 0x0d]),
         "conformance-assert: legacy-pubrec-identifier ({pubrec:02x?})"
     );
+    // The rest of the 3.1.1 receiver's sequence, on one identifier: a copy
+    // before the PUBREL gets a PUBREC and is not delivered twice; the
+    // PUBREL gets a PUBCOMP with its identifier; after the PUBCOMP the
+    // identifier starts a new publication.
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V311, b"seq-subscriber");
+    subscribe(&mut subscriber, V311, 1, b"a/2", 2, 2);
+    let mut publisher = connected(&broker, V311, b"seq-publisher");
+    let publish = |dup: bool, payload: &[u8]| {
+        let mut body = Vec::new();
+        bytes_field(b"a/2", &mut body);
+        body.extend_from_slice(&[0x0c, 0x0d]);
+        body.extend_from_slice(payload);
+        packet(if dup { 0x3c } else { 0x34 }, &body)
+    };
+    let mut answers = Vec::new();
+    publisher.send(&publish(false, b"first"));
+    answers.push(publisher.read());
+    publisher.send(&publish(true, b"first"));
+    answers.push(publisher.read());
+    publisher.send(&[0x62, 2, 0x0c, 0x0d]);
+    answers.push(publisher.read());
+    publisher.send(&publish(false, b"second"));
+    answers.push(publisher.read());
+    publisher.send(&[0x62, 2, 0x0c, 0x0d]);
+    answers.push(publisher.read());
+    let expected = [0x50, 0x50, 0x70, 0x50, 0x70];
+    assert!(
+        answers
+            .iter()
+            .zip(expected)
+            .all(|(read, kind)| ack_of(read, kind) == Some([0x0c, 0x0d])),
+        "the 3.1.1 receiver's sequence on one identifier: {answers:02x?}"
+    );
+    // The subscriber answers each QoS 2 PUBLISH with PUBREC and each PUBREL
+    // with PUBCOMP, in whatever order they come, up to the second message.
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    while !payloads.iter().any(|p| p == b"second") {
+        match subscriber.read() {
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let at = 2 + length;
+                subscriber.send(&packet(0x50, &body[at..at + 2]));
+                payloads.push(body[at + 2..].to_vec());
+            }
+            Read1::Packet(0x62, body) => subscriber.send(&packet(0x70, &body[..2])),
+            other => panic!("a delivery ({other:02x?})"),
+        }
+        assert!(payloads.len() <= 4, "deliveries {payloads:02x?}");
+    }
+    assert_eq!(
+        payloads,
+        [b"first".to_vec(), b"second".to_vec()],
+        "one onward copy of the first publication, and the second as a new one"
+    );
 }
 
 /// MQTT 3.1.1 MQTT-2.3.1-6 for the acknowledgements the server writes to a

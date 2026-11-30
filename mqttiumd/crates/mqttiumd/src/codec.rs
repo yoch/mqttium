@@ -2253,6 +2253,9 @@ pub fn refusal_for(version: Version, error: Error, before_connack: bool) -> Opti
 }
 
 pub fn refusal(error: Error, before_connack: bool) -> Vec<u8> {
+    #[cfg(feature = "mutants")]
+    let before_connack =
+        before_connack && !crate::mutant::active(crate::mutant::Mutant::RefusedConnectDisconnect);
     let reason = if error.reason >= 0x80 {
         error.reason
     } else {
