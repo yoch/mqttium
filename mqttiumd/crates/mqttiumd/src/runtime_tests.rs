@@ -5513,6 +5513,94 @@ fn a_failed_shard_does_not_mask_one_left_past_its_shutdown_deadline() {
     );
 }
 
+/// Plays a run with two shards whose second spawn fails at startup, the
+/// first shard held before it registers its receipts until the whole run
+/// has been judged when `hold`; returns the result and the journal.
+fn second_shard_spawn_fails(hold: bool) -> (Result<(), Failure>, Vec<serde_json::Value>) {
+    let directory = Directory::new();
+    let path = directory.0.join("store.sqlite");
+    let event_path = directory.0.join("events.jsonl");
+    let events = Events::open_at(&event_path, crate::events::Level::Audit).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut writer = Writer::spawn_configured_sharded(
+        path,
+        events.clone(),
+        Hooks::default(),
+        cancel.clone(),
+        None,
+        false,
+        crate::writer::StorageMode::Durable,
+        2,
+    )
+    .unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    // Released at once (the sender dropped) unless `hold`.
+    let release = hold.then_some(release);
+    crate::delivery_shard::STARTUP_SEAM.with(|seam| {
+        *seam.borrow_mut() = Some(crate::delivery_shard::StartupSeam {
+            fail_spawn_at: 1,
+            hold_first: Some(held),
+        });
+    });
+    let result = run_inner(
+        &"127.0.0.1:0".parse().unwrap(),
+        Hooks::default(),
+        &events,
+        cancel.clone(),
+        StoreHandle::Threaded(&mut writer),
+        None,
+        None,
+        Limits::BOUNDED,
+        2,
+    );
+    crate::delivery_shard::STARTUP_SEAM.with(|seam| seam.borrow_mut().take());
+    let run = super::start::finish_threaded(&mut writer, &events, &cancel, result);
+    drop(release);
+    let journal = std::fs::read_to_string(&event_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    (run, journal)
+}
+
+/// Review 2, A1: when the spawn of the second shard fails, the first one,
+/// already running, is stopped and joined like any shard at the end of the
+/// run, or reported left running (`shard_deadline`); its join is never
+/// inferred from the code of the startup failure.
+#[test]
+fn a_shard_started_before_a_failed_spawn_is_joined_or_reported_left_running() {
+    let (run, journal) = second_shard_spawn_fails(true);
+    assert!(
+        matches!(&run, Err(failure) if failure.code == "shard_shutdown_deadline"),
+        "the first shard was held past the deadline: {run:?}"
+    );
+    assert!(
+        !shutdown_steps(&journal).contains(&"shards_joined".to_owned()),
+        "a shard left running was journalled as joined: {journal:?}"
+    );
+    assert!(
+        journal.iter().any(|e| e["kind"] == "shutdown_incomplete"
+            && e["details"]["code"] == "shard_deadline"),
+        "the shard left running is not reported: {journal:?}"
+    );
+    assert!(!journal.iter().any(|e| e["kind"] == "stopped"));
+    assert!(
+        journal
+            .iter()
+            .any(|e| e.to_string().contains("\"shard_spawn\"")),
+        "the startup failure is journalled nowhere: {journal:?}"
+    );
+
+    let (run, journal) = second_shard_spawn_fails(false);
+    assert!(
+        matches!(&run, Err(failure) if failure.code == "shard_spawn"),
+        "the first shard was joined; the startup failure is the outcome: {run:?}"
+    );
+    assert!(shutdown_steps(&journal).contains(&"shards_joined".to_owned()));
+    assert!(!journal.iter().any(|e| e["kind"] == "shutdown_incomplete"));
+}
+
 #[test]
 fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_lane() {
     with_runtime(8, |runtime, path| {

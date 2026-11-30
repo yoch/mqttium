@@ -301,6 +301,23 @@ impl ShardTest {
     }
 }
 
+/// What a test does to the start of the shards of a pool spawned on its
+/// thread (`STARTUP_SEAM`).
+#[cfg(test)]
+pub(crate) struct StartupSeam {
+    /// The spawn of the shard of this index fails (`shard_spawn`).
+    pub(crate) fail_spawn_at: usize,
+    /// The first shard waits on it before it registers its receipts.
+    pub(crate) hold_first: Option<mpsc::Receiver<()>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The startup seam of the next `ShardPool::spawn` of this thread.
+    pub(crate) static STARTUP_SEAM: std::cell::RefCell<Option<StartupSeam>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Rare notices sent from a `DeliveryShard` worker back to the Coordinator.
 pub(crate) enum ShardToCoord {
     CloseConnection {
@@ -381,7 +398,20 @@ impl ShardPool {
             remembered_connections: NonZeroU32::new(8).expect("nonzero"),
         };
 
+        #[cfg(test)]
+        let mut seam = STARTUP_SEAM.with(|seam| seam.borrow_mut().take());
+
         for (idx, (outbox, store_handle)) in outboxes.into_iter().zip(store_handles).enumerate() {
+            #[cfg(test)]
+            let hold = if idx == 0 {
+                seam.as_mut().and_then(|seam| seam.hold_first.take())
+            } else {
+                None
+            };
+            #[cfg(test)]
+            let fail_spawn = seam.as_ref().is_some_and(|seam| seam.fail_spawn_at == idx);
+            #[cfg(not(test))]
+            let fail_spawn = false;
             let owner_id = outbox.id().owner();
             let shard_wake = store_handle.wake.clone();
             let (coord_tx, coord_rx) = crate::wake::signalled(COORD_CHANNEL_CAP, &shard_wake);
@@ -399,9 +429,15 @@ impl ShardPool {
             let owner = Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
                 .map_err(|_| Failure::plain("shard_owner_creation"))?;
 
-            let handle = thread::Builder::new()
-                .name(format!("mqtt-deliv-{idx}"))
-                .spawn(move || -> Result<(), Failure> {
+            let builder = thread::Builder::new().name(format!("mqtt-deliv-{idx}"));
+            let spawned = if fail_spawn {
+                Err(std::io::Error::other("a test failed this spawn"))
+            } else {
+                builder.spawn(move || -> Result<(), Failure> {
+                    #[cfg(test)]
+                    if let Some(hold) = hold {
+                        let _ = hold.recv();
+                    }
                     let mut worker = DeliveryShardWorker::new(
                         owner,
                         store_handle,
@@ -435,7 +471,8 @@ impl ShardPool {
                     }
                     res
                 })
-                .map_err(|_| Failure::plain("shard_spawn"))?;
+            };
+            let handle = spawned.map_err(|_| Failure::plain("shard_spawn"))?;
 
             ready_rxs.push(ready_rx);
             shards.push(ShardClient {
