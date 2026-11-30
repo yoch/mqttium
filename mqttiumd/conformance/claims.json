@@ -4608,6 +4608,40 @@
         "runtime": "duplicate-qos2-renumbered"
       },
       "mutant_does": "A QoS 2 PUBLISH with DUP 1 is read as a new exchange"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-1.5.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_nul_in_a_received_string_is_refused",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_nul_in_a_received_string_is_refused"
+      },
+      "assertion": "nul-refused",
+      "mutant": {
+        "runtime": "user-property-nul-accepted"
+      },
+      "mutant_does": "A U+0000 in a received User Property is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "an_identical_subscription_replaces_the_existing_one",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "an_identical_subscription_replaces_the_existing_one"
+      },
+      "assertion": "subscription-replaced",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3-v5-options.mutant"
+      },
+      "mutant_does": "An identical filter keeps the existing subscription QoS and options in the store"
     }
   ]
 }

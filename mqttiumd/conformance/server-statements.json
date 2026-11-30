@@ -35,6 +35,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_nul_in_a_received_string_is_refused",
+            "assertion": "nul-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "utf8_and_client_boundaries_are_checked_before_owned_packets"
           },
@@ -43,7 +48,9 @@
             "test": "independent_filter_grammar"
           }
         ],
-        "note": "A ClientID containing U+0000 is refused as malformed, and a filter containing it is not a valid filter."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_nul_in_a_received_string_is_refused`): a SUBSCRIBE whose User Property value holds 00 is answered with DISCONNECT >= 0x80 or a close, never a SUBACK. The mutant is scoped to the User Property (a field no contract re-checks); the shared decoder rule for other strings is witnessed by 3.1.1 MQTT-1.5.3-2 (`nul-refused`). Runtime mutant `user-property-nul-accepted`. Previous note: A ClientID containing U+0000 is refused as malformed, and a filter containing it is not a valid filter."
       },
       {
         "id": "MQTT-1.5.4-3",
@@ -2766,6 +2773,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "an_identical_subscription_replaces_the_existing_one",
+            "assertion": "subscription-replaced"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -2774,7 +2786,9 @@
             "test": "product_pubsub_filter_replacement_and_removal_preserve_preexisting_work"
           }
         ],
-        "note": "Core level: subscribing again to the same filter leaves one route with the last QoS and options."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_identical_subscription_replaces_the_existing_one`): a subscription of q/t at QoS 1 then the same filter at QoS 0: a QoS 1 publication is delivered at QoS 0 (`subscription-replaced`). Core and store diff mutant `MQTT-3.8.4-3-v5-options.mutant` (the existing route keeps its QoS and options, in the route index and in the store row). The retained replay of the replacement is witnessed by MQTT-3.8.4-4. Previous note: Core level: subscribing again to the same filter leaves one route with the last QoS and options."
       },
       {
         "id": "MQTT-3.8.4-4",
