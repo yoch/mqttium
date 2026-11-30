@@ -581,21 +581,106 @@ fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8,
     publishes
 }
 
+/// Facility (c), live traffic during a subscription replacement: a
+/// publisher thread sends `STREAM` numbered QoS 1 publications on `r/n`
+/// back to back (each acknowledged) while the subscriber, holding `r/n` at
+/// QoS 1, sends the identical SUBSCRIBE once the 20th is acknowledged,
+/// then a fence on `r/f9`. Returns the numbers the subscriber read, in
+/// order, up to the fence, and whether the replacement was answered by its
+/// SUBACK among them.
+fn stream_during_replacement(level: u8) -> (Vec<u16>, bool) {
+    const STREAM: u16 = 200;
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"stream-subscriber");
+    subscribe(&mut subscriber, level, 1, b"r/n", 1, 1);
+    subscribe(&mut subscriber, level, 2, b"r/f9", 1, 1);
+    let mut publisher = connected(&broker, level, b"stream-publisher");
+    let (twentieth, at_twenty) = std::sync::mpsc::channel();
+    let stream = std::thread::spawn(move || {
+        for number in 1..=STREAM {
+            publish(
+                &mut publisher,
+                level,
+                number,
+                b"r/n",
+                1,
+                false,
+                &number.to_be_bytes(),
+            );
+            if number == 20 {
+                twentieth.send(()).unwrap();
+            }
+        }
+        publish(
+            &mut publisher,
+            level,
+            STREAM + 1,
+            b"r/f9",
+            1,
+            false,
+            b"fence",
+        );
+    });
+    at_twenty.recv().unwrap();
+    subscriber.send(&subscribe_request(level, 3, b"r/n", 1));
+    let (mut numbers, mut answered) = (Vec::new(), false);
+    loop {
+        match subscriber.read() {
+            Read1::Packet(0x90, body) if body[..2] == [0, 3] => answered = true,
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = body[2..2 + length].to_vec();
+                let mut at = 2 + length;
+                if first & 6 != 0 {
+                    subscriber.send(&packet(0x40, &body[at..at + 2]));
+                    at += 2;
+                }
+                if level == V5 {
+                    let (properties, used) = read_varint(&body[at..]);
+                    at += used + properties;
+                }
+                if topic == b"r/f9" {
+                    break;
+                }
+                numbers.push(u16::from_be_bytes([body[at], body[at + 1]]));
+            }
+            other => panic!("conformance-guard: stream-packet ({other:02x?})"),
+        }
+        assert!(
+            numbers.len() <= usize::from(STREAM) * 2,
+            "conformance-guard: bounded"
+        );
+    }
+    stream.join().unwrap();
+    (numbers, answered)
+}
+
+/// Every number of the stream once, in order.
+fn uninterrupted(numbers: &[u16]) -> bool {
+    numbers.iter().copied().eq(1..=200)
+}
+
 #[test]
 fn a_legacy_identical_subscribe_replaces_and_replays() {
-    assert_eq!(
-        identical_subscribe_replays(V311),
-        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
-        "conformance-assert: resubscribe-replaces"
+    let replays = identical_subscribe_replays(V311);
+    let (numbers, answered) = stream_during_replacement(V311);
+    assert!(
+        replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
+            && answered
+            && uninterrupted(&numbers),
+        "conformance-assert: resubscribe-replaces (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
     );
 }
 
 #[test]
 fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() {
-    assert_eq!(
-        identical_subscribe_replays(V5),
-        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
-        "conformance-assert: rh0-resubscribe-resends"
+    let replays = identical_subscribe_replays(V5);
+    let (numbers, answered) = stream_during_replacement(V5);
+    assert!(
+        replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
+            && answered
+            && uninterrupted(&numbers),
+        "conformance-assert: rh0-resubscribe-resends (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
     );
 }
 
