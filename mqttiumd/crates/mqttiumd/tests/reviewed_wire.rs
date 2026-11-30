@@ -912,14 +912,32 @@ fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
 /// of every delivery the subscriber reads up to `c/m`. Each installed
 /// filter delivers at its grant (the publication's QoS 2 at most).
 fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(Vec<u8>, u8)>) {
+    filters_installed(
+        level,
+        client_id,
+        three_filters(level),
+        &[b"c/0", b"c/1", b"c/2"],
+    )
+}
+
+/// The SUBSCRIBE `request` (identifier 9) with the fence behind it, then
+/// a QoS 2 publication on each of `topics` and a QoS 0 one on `c/m`: the
+/// SUBACK, the fence's SUBACK, and the (topic, QoS) of every delivery up to
+/// `c/m`.
+fn filters_installed(
+    level: u8,
+    client_id: &[u8],
+    request: Vec<u8>,
+    topics: &[&[u8]],
+) -> (Read1, Read1, Vec<(Vec<u8>, u8)>) {
     let broker = Broker::start();
     let mut client = connected(&broker, level, client_id);
-    let mut bytes = three_filters(level);
+    let mut bytes = request;
     bytes.extend_from_slice(&subscribe_request(level, 10, b"c/m", 0));
     client.send(&bytes);
     let (suback, after) = (client.read(), client.read());
     let mut publisher = connected(&broker, level, b"three-filters-publisher");
-    for (index, topic) in [&b"c/0"[..], b"c/1", b"c/2"].into_iter().enumerate() {
+    for (index, topic) in topics.iter().copied().enumerate() {
         let id = 20 + index as u16;
         let mut body = Vec::new();
         bytes_field(topic, &mut body);
@@ -1015,20 +1033,33 @@ fn a_legacy_subscribe_of_several_filters_gets_one_suback() {
 
 #[test]
 fn a_legacy_suback_has_a_return_code_per_filter() {
-    // Each code is compared with the grant the filter then shows: its
-    // delivery of a QoS 2 publication at that QoS.
-    let (suback, _, delivered) = three_filters_installed(V311, b"code-per-filter");
+    // Four filters, one this profile refuses at level 4 (a shared
+    // subscription, 0x80) between granted ones; each code is compared with
+    // what the filter then shows: a QoS 2 publication on `c/0`, `c/1`,
+    // `c/2` and on `s`, which only the refused filter would match, is
+    // delivered at the grant of its filter, or not at all.
+    let mut body = 9u16.to_be_bytes().to_vec();
+    for (filter, qos) in [
+        (&b"c/0"[..], 0u8),
+        (b"$share/g/s", 1),
+        (b"c/1", 1),
+        (b"c/2", 2),
+    ] {
+        bytes_field(filter, &mut body);
+        body.push(qos);
+    }
+    let (suback, _, delivered) = filters_installed(
+        V311,
+        b"code-per-filter",
+        packet(0x82, &body),
+        &[b"c/0", b"s", b"c/1", b"c/2"],
+    );
     let codes = match &suback {
-        Read1::Packet(0x90, body) if body.len() == 5 && body[..2] == [0, 9] => body[2..].to_vec(),
+        Read1::Packet(0x90, body) if body.len() == 6 && body[..2] == [0, 9] => body[2..].to_vec(),
         _ => Vec::new(),
     };
-    let shown: Vec<u8> = delivered
-        .iter()
-        .filter(|(topic, _)| topic != b"c/m")
-        .map(|(_, qos)| *qos)
-        .collect();
     assert!(
-        codes.len() == 3 && codes == shown && delivered == installed_at_grants(),
+        codes == [0, 0x80, 1, 2] && delivered == installed_at_grants(),
         "conformance-assert: legacy-code-per-filter ({suback:02x?}; delivered {delivered:02x?})"
     );
 }
