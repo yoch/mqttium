@@ -1463,6 +1463,329 @@
         "runtime": "will-qos-reason-unspecific"
       },
       "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+        "test": "a_connack_sets_only_the_session_present_flag",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "codec::reason_witnesses::a_connack_sets_only_the_session_present_flag"
+      },
+      "assertion": "connack-flags",
+      "mutant": {
+        "runtime": "connack-session-present-reserved-bit"
+      },
+      "mutant_does": "An MQTT 5 CONNACK with Session Present 1 also sets a reserved flag bit"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+        "test": "every_connack_refusal_carries_a_connect_reason_code",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "codec::reason_witnesses::every_connack_refusal_carries_a_connect_reason_code"
+      },
+      "assertion": "connack-reason",
+      "mutant": {
+        "runtime": "connack-reason-unfiltered"
+      },
+      "mutant_does": "A CONNACK refusal writes the error's reason even when it is not a Connect Reason Code"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.14.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+        "test": "every_server_disconnect_carries_a_disconnect_reason_code",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "codec::reason_witnesses::every_server_disconnect_carries_a_disconnect_reason_code"
+      },
+      "assertion": "disconnect-reason",
+      "mutant": {
+        "runtime": "disconnect-reason-unfiltered"
+      },
+      "mutant_does": "A server DISCONNECT writes the error's reason even when it is not a Disconnect Reason Code"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.5.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+        "test": "every_pubrec_reason_is_a_pubrec_reason_code",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "codec::reason_witnesses::every_pubrec_reason_is_a_pubrec_reason_code"
+      },
+      "assertion": "pubrec-reasons",
+      "mutant": {
+        "runtime": "pubrec-quota-code"
+      },
+      "mutant_does": "A PUBREC refusing for quota writes 0x93 instead of 0x97"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.7.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+        "test": "every_pubcomp_reason_is_a_pubcomp_reason_code",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "codec::reason_witnesses::every_pubcomp_reason_is_a_pubcomp_reason_code"
+      },
+      "assertion": "pubcomp-reasons",
+      "mutant": {
+        "runtime": "pubcomp-not-found-code"
+      },
+      "mutant_does": "A PUBCOMP for an unknown identifier writes 0x80 instead of 0x92"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-2.2.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
+        "test": "a_packet_without_properties_writes_a_zero_property_length",
+        "package": "mqttiumd",
+        "target": "lib",
+        "path": "codec::reason_witnesses::a_packet_without_properties_writes_a_zero_property_length"
+      },
+      "assertion": "zero-property-length",
+      "mutant": {
+        "runtime": "filter-ack-without-property-length"
+      },
+      "mutant_does": "An MQTT 5 SUBACK or UNSUBACK is written without its zero Property Length"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-11",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "retain_handling_2_sends_no_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "retain_handling_2_sends_no_retained_message"
+      },
+      "assertion": "rh2-no-retained",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-11.mutant"
+      },
+      "mutant_does": "Retain Handling 2 replays like 0"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "an_empty_retained_publish_removes_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "an_empty_retained_publish_removes_the_retained_message"
+      },
+      "assertion": "cleared-no-retained",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+      },
+      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-10",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_empty_retained_publish_removes_the_retained_message",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_empty_retained_publish_removes_the_retained_message"
+      },
+      "assertion": "legacy-cleared-no-retained",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+      },
+      "mutant_does": "An empty retained PUBLISH leaves the retained message"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_retained_message_keeps_its_qos_2",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_retained_message_keeps_its_qos_2"
+      },
+      "assertion": "retained-qos-kept",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-5.mutant"
+      },
+      "mutant_does": "The retained message is replayed at QoS 1 at most"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_retained_replay_sets_retain_1",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_retained_replay_sets_retain_1"
+      },
+      "assertion": "legacy-replay-retain-1",
+      "mutant": {
+        "runtime": "legacy-replay-retain-cleared"
+      },
+      "mutant_does": "Every outgoing MQTT 3.1.1 PUBLISH is written with RETAIN 0"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.8.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_identical_subscribe_replaces_and_replays",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_identical_subscribe_replaces_and_replays"
+      },
+      "assertion": "resubscribe-replaces",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3.mutant"
+      },
+      "mutant_does": "An identical filter already held is not replayed again"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.3-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "matching_does_not_normalize_a_topic_name",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "matching_does_not_normalize_a_topic_name"
+      },
+      "assertion": "no-normalization",
+      "mutant": {
+        "runtime": "topic-nfc"
+      },
+      "mutant_does": "A PUBLISH Topic Name has e + U+0301 rewritten as U+00E9 before matching"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.3-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "legacy_matching_does_not_normalize_a_topic_name",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "legacy_matching_does_not_normalize_a_topic_name"
+      },
+      "assertion": "legacy-no-normalization",
+      "mutant": {
+        "runtime": "legacy-topic-nfc"
+      },
+      "mutant_does": "A 3.1.1 PUBLISH Topic Name has e + U+0301 rewritten as U+00E9 before matching"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-1.5.3-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_leading_bom_is_kept",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_leading_bom_is_kept"
+      },
+      "assertion": "bom-kept",
+      "mutant": {
+        "runtime": "legacy-bom-stripped"
+      },
+      "mutant_does": "A leading U+FEFF is stripped from a 3.1.1 PUBLISH Topic Name"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_packet_identifier_0_is_closed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_packet_identifier_0_is_closed"
+      },
+      "assertion": "packet-id-zero-closed",
+      "mutant": {
+        "runtime": "packet-id-zero-accepted"
+      },
+      "mutant_does": "A received Packet Identifier 0 is read as 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.8.0-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_protocol_violation_closes_the_connection",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_protocol_violation_closes_the_connection"
+      },
+      "assertion": "violation-closed",
+      "mutant": {
+        "runtime": "legacy-pingreq-payload-accepted"
+      },
+      "mutant_does": "A 3.1.1 PINGREQ with a body is accepted"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-8",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_will_is_published_when_the_connection_is_lost",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_will_is_published_when_the_connection_is_lost"
+      },
+      "assertion": "will-published-after-loss",
+      "mutant": {
+        "runtime": "will-not-published-on-loss"
+      },
+      "mutant_does": "A connection closed without DISCONNECT does not publish its Will"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.14.4-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_disconnect_discards_the_will",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_disconnect_discards_the_will"
+      },
+      "assertion": "will-discarded",
+      "mutant": {
+        "runtime": "legacy-disconnect-keeps-will"
+      },
+      "mutant_does": "A 3.1.1 DISCONNECT publishes the Will"
     }
   ]
 }

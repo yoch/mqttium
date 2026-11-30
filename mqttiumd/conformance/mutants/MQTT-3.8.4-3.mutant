@@ -1,0 +1,15 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+index 03519484..c403698c 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+@@ -593,7 +593,9 @@ pub(super) fn subscribe(
+             .rfind(|c| c.topic == change.topic)
+             .map_or(exists, |c| c.granted.is_some());
+         if let Some(granted) = change.granted
+-            && (change.options.retain_handling() == 0
++            // MUTANT MQTT-3.8.4-3: an identical filter already held is not
++            // replayed again.
++            && (change.options.retain_handling() == 0 && !existed
+                 || change.options.retain_handling() == 1 && !existed)
+         {
+             for (topic, value) in &inventory {
