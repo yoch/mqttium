@@ -418,6 +418,35 @@ class Checker(unittest.TestCase):
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("it is certified" in e for e in self.errors()))
 
+    def test_a_claim_that_needs_work_or_was_fixed_does_not_certify(self):
+        """A sound review does not certify a claim the full pass tagged A or B,
+        nor one its author fixed since: the row is killed-unreviewed."""
+        register_path, claims_path = self.root / check.REGISTER, self.root / check.CLAIMS
+        register = json.loads(register_path.read_text())
+        row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
+        cited = {item["assertion"] for item in row["evidence"] if "assertion" in item}
+        data = json.loads(claims_path.read_text())
+        claim = next(c for c in data["claims"]
+                     if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
+        self.assertEqual(check.claim_status(claim), "certified")
+        for extra, status in (({"needs": "B", "finding": "one value only => add a boundary"}, "needs-B"),
+                              ({"fixed": {"at": "a8eafed7", "excludes": "A broker that ... would fail this."}},
+                               "fixed, awaiting review")):
+            for key in ("reviewed", "excludes"):
+                claim.pop(key, None)
+            claim["review"] = {"verdict": "weaker", "source": "audit:test"}
+            claim.update(extra)
+            self.assertEqual(check.claim_status(claim), status)
+            claims_path.write_text(json.dumps(data))
+            self.assertTrue(any("a certified row has only claims a review found sound" in e for e in self.errors()))
+            row["certification"] = "killed-unreviewed"
+            register_path.write_text(json.dumps(register))
+            self.assertEqual([e for e in self.errors() if "SUMMARY" not in e and "summary" not in e], [])
+            row["certification"] = "certified"
+            register_path.write_text(json.dumps(register))
+            for key in extra:
+                del claim[key]
+
     def test_certified_needs_excludes_and_reviewed(self):
         """Review is a condition of the grade: a sound verdict without the
         violating behaviour the witness excludes, or without who reviewed it
