@@ -153,15 +153,29 @@ impl Client {
     /// passively (nothing is sent): end of stream or a reset. A packet, or
     /// silence until `limit`, leaves it open.
     fn closed_within(&mut self, limit: Duration) -> bool {
-        self.stream.set_read_timeout(Some(limit)).unwrap();
+        // An interrupted read is retried until the same deadline; a
+        // timed-out one is never a close.
+        let deadline = std::time::Instant::now() + limit;
         let mut byte = [0u8; 1];
-        let closed = match self.stream.read(&mut byte) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(e) => matches!(
-                e.kind(),
-                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
-            ),
+        let closed = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            self.stream.set_read_timeout(Some(left)).unwrap();
+            match self.stream.read(&mut byte) {
+                Ok(0) => break true,
+                Ok(_) => break false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    break matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    );
+                }
+            }
         };
         self.stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -418,10 +432,13 @@ fn answer_then_closed(level: u8, bytes: &[u8]) -> (Read1, bool) {
     (first, closed)
 }
 
-/// An MQTT 5 refusal of a malformed packet: a DISCONNECT with a reason of
-/// at least 0x80 then the close, or the close at once.
+/// An MQTT 5 refusal of a malformed packet: a DISCONNECT 0x81 (Malformed
+/// Packet; no other reason, such as Not Authorized) then the close, or the
+/// close at once.
 fn refused_then_closed(read: &Read1, closed: bool) -> bool {
-    refused(read) && closed
+    (*read == Read1::Closed
+        || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)))
+        && closed
 }
 
 /// An MQTT 3.1.1 refusal: the close at once, with no packet before it.
@@ -741,17 +758,25 @@ fn a_legacy_unsubscribe_with_flags_0000_is_closed() {
 
 #[test]
 fn an_auth_with_flags_0001_is_refused_as_malformed() {
-    // Reason 0x18 (Continue authentication), no property; each of the 15
-    // flag values but 0000: a DISCONNECT 0x81 then the close, or the close.
+    // Reason 0x18 (Continue authentication), no property. The connection
+    // negotiated no Authentication Method, so even a well-formed AUTH is a
+    // Protocol Error (control: flags 0000, DISCONNECT 0x82). Each of the 15
+    // other flag values makes the fixed header malformed whatever the
+    // authentication state: a DISCONNECT 0x81, not the 0x82 of the
+    // well-formed one and not a silent close, then the close.
+    let (control, control_closed) = answer_then_closed(V5, &[0xf0, 2, 0x18, 0]);
+    assert!(
+        matches!(&control, Read1::Packet(0xe0, body) if body.first() == Some(&0x82))
+            && control_closed,
+        "conformance-guard: well-formed-auth-protocol-error ({control:02x?}, closed {control_closed})"
+    );
     let accepted: Vec<_> = (0x1u8..=0xf)
         .map(|flags| {
             let (read, closed) = answer_then_closed(V5, &[0xf0 | flags, 2, 0x18, 0]);
             (flags, read, closed)
         })
         .filter(|(_, read, closed)| {
-            !(matches!(read, Read1::Closed)
-                || (matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81))
-                    && *closed))
+            !(matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)) && *closed)
         })
         .collect();
     assert!(

@@ -23,7 +23,10 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 const V5: u8 = 5;
 const V311: u8 = 4;
-const POINT: &str = "admission.prepared";
+/// Every row of the admission written, COMMIT not called.
+const PREPARED: &str = "admission.prepared";
+/// COMMIT returned, the store's answer not yet given to the broker.
+const COMMITTED: &str = "admission.committed";
 
 struct Broker {
     child: Child,
@@ -55,7 +58,7 @@ impl Broker {
             "--test-control",
             dir.to_str().unwrap(),
             "--test-pause",
-            POINT,
+            "admission.prepared,admission.committed",
         ]);
         let mut child = command
             .stdout(Stdio::piped())
@@ -77,25 +80,33 @@ impl Broker {
         Self { child, addr, dir }
     }
 
-    /// Whether an admission has reached the barrier within 5 s.
-    fn held(&self) -> bool {
+    /// The operation of the `nth` (from 1) admission held at `point`,
+    /// once it is there (within 5 s).
+    fn held(&self, point: &str, nth: usize) -> Option<String> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let wanted = format!("\"point\":\"{POINT}\"");
+        let wanted = format!("\"point\":\"{point}\"");
         while Instant::now() < deadline {
             let events = std::fs::read_to_string(self.dir.join("events.jsonl")).unwrap_or_default();
-            if events
+            let hit = events
                 .lines()
-                .any(|line| line.contains("barrier_hit") && line.contains(&wanted))
-            {
-                return true;
+                .filter(|line| line.contains("barrier_hit") && line.contains(&wanted))
+                .nth(nth - 1);
+            if let Some(line) = hit {
+                let operation = line
+                    .split("\"operation\":")
+                    .nth(1)
+                    .and_then(|rest| rest.split([',', '}']).next())
+                    .unwrap_or("")
+                    .to_owned();
+                return Some(operation);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        false
+        None
     }
 
-    fn release(&self) {
-        std::fs::write(self.dir.join(format!("release-{POINT}")), b"go").expect("release");
+    fn release(&self, point: &str) {
+        std::fs::write(self.dir.join(format!("release-{point}")), b"go").expect("release");
     }
 }
 
@@ -236,27 +247,60 @@ fn publish(level: u8, qos: u8, topic: &[u8], packet_id: u16, payload: &[u8]) -> 
     packet(0x30 | (qos << 1), &body)
 }
 
-/// What the publisher reads while its admission is held at the barrier,
-/// then after it is released, for one PUBLISH at `qos` (identifier 7); a
+/// What the publisher reads while its admission is held before COMMIT,
+/// then while it is held after COMMIT (the store owns the message, the
+/// broker has not been told), then once released.
+struct AroundOwnership {
+    before_commit: Read1,
+    after_commit: Read1,
+    released: Read1,
+}
+
+/// Holds one admission (the `nth` of the broker) at both barriers while
+/// the publisher reads; the same operation must reach both.
+fn hold_through_commit(broker: &Broker, publisher: &mut Client, nth: usize) -> AroundOwnership {
+    let prepared = broker.held(PREPARED, nth);
+    assert!(
+        prepared.is_some(),
+        "conformance-guard: admission-held (the admission never reached {PREPARED})"
+    );
+    let before_commit = publisher.read(Duration::from_millis(500));
+    broker.release(PREPARED);
+    let committed = broker.held(COMMITTED, nth);
+    assert!(
+        committed.is_some() && committed == prepared,
+        "conformance-guard: admission-committed (prepared {prepared:?}, committed {committed:?})"
+    );
+    let after_commit = publisher.read(Duration::from_millis(300));
+    broker.release(COMMITTED);
+    let released = publisher.read(Duration::from_secs(5));
+    AroundOwnership {
+        before_commit,
+        after_commit,
+        released,
+    }
+}
+
+/// One PUBLISH at `qos` (identifier 7) held through its commit; a
 /// subscriber at `qos` on the same topic reads the message after the
 /// release (the broker then owns it).
-fn acknowledgement_around_ownership(level: u8, qos: u8) -> (Read1, Read1, Read1) {
+fn acknowledgement_around_ownership(level: u8, qos: u8) -> (AroundOwnership, Read1) {
     let broker = Broker::start_paused();
     let mut subscriber = Client::connected(&broker, level, b"owner-subscriber");
     subscriber.subscribe(level, b"own/t", qos);
     let mut publisher = Client::connected(&broker, level, b"owner-publisher");
     publisher.send(&publish(level, qos, b"own/t", 7, b"owned"));
-    assert!(
-        broker.held(),
-        "conformance-guard: admission-held (the admission never reached {POINT})"
-    );
-    // The store holds every row of the admission, uncommitted: the broker
-    // does not own the message yet, and nothing may acknowledge it.
-    let while_held = publisher.read(Duration::from_millis(700));
-    broker.release();
-    let after = publisher.read(Duration::from_secs(5));
+    let around = hold_through_commit(&broker, &mut publisher, 1);
     let delivered = subscriber.read(Duration::from_secs(5));
-    (while_held, after, delivered)
+    (around, delivered)
+}
+
+/// Nothing acknowledged before COMMIT, nor between COMMIT and the store's
+/// answer to the broker, and the acknowledgement once released.
+fn after_ownership(around: &AroundOwnership, kind: u8) -> bool {
+    around.before_commit == Read1::Silent
+        && around.after_commit == Read1::Silent
+        && accepting(&around.released, kind)
 }
 
 /// A PUBLISH at `qos` delivered to the subscriber with payload `owned`.
@@ -276,10 +320,13 @@ fn accepting(read: &Read1, kind: u8) -> bool {
 
 #[test]
 fn a_puback_leaves_only_once_the_broker_owns_the_message() {
-    let (while_held, after, delivery) = acknowledgement_around_ownership(V5, 1);
+    let (around, delivery) = acknowledgement_around_ownership(V5, 1);
     assert!(
-        while_held == Read1::Silent && accepting(&after, 0x40),
-        "conformance-assert: puback-identifier (while the admission is held: {while_held:02x?}; after its release: {after:02x?})"
+        after_ownership(&around, 0x40),
+        "conformance-assert: puback-identifier (before COMMIT: {:02x?}; after COMMIT, before the store's answer: {:02x?}; released: {:02x?})",
+        around.before_commit,
+        around.after_commit,
+        around.released
     );
     assert!(
         delivered(&delivery, 1),
@@ -289,10 +336,13 @@ fn a_puback_leaves_only_once_the_broker_owns_the_message() {
 
 #[test]
 fn a_pubrec_leaves_only_once_the_broker_owns_the_message() {
-    let (while_held, after, delivery) = acknowledgement_around_ownership(V5, 2);
+    let (around, delivery) = acknowledgement_around_ownership(V5, 2);
     assert!(
-        while_held == Read1::Silent && accepting(&after, 0x50),
-        "conformance-assert: pubrec-identifier (while the admission is held: {while_held:02x?}; after its release: {after:02x?})"
+        after_ownership(&around, 0x50),
+        "conformance-assert: pubrec-identifier (before COMMIT: {:02x?}; after COMMIT, before the store's answer: {:02x?}; released: {:02x?})",
+        around.before_commit,
+        around.after_commit,
+        around.released
     );
     assert!(
         delivered(&delivery, 2),
@@ -300,15 +350,78 @@ fn a_pubrec_leaves_only_once_the_broker_owns_the_message() {
     );
 }
 
+/// The identifier of a QoS 1 or 2 PUBLISH read at level 4.
+fn legacy_packet_id(read: &Read1) -> Option<[u8; 2]> {
+    match read {
+        Read1::Packet(first, body) if first >> 4 == 3 && body.len() >= 2 => {
+            let at = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+            body.get(at..at + 2).map(|id| [id[0], id[1]])
+        }
+        _ => None,
+    }
+}
+
+/// The subscriber's side of a QoS 2 delivery: PUBREC, the broker's
+/// PUBREL, PUBCOMP.
+fn complete_qos2(subscriber: &mut Client, delivery: &Read1) {
+    let id = legacy_packet_id(delivery).expect("conformance-guard: subscriber-delivery");
+    subscriber.send(&packet(0x50, &id));
+    let pubrel = subscriber.read(Duration::from_secs(5));
+    assert!(
+        pubrel == Read1::Packet(0x62, id.to_vec()),
+        "conformance-guard: subscriber-pubrel ({pubrel:02x?})"
+    );
+    subscriber.send(&packet(0x70, &id));
+}
+
 #[test]
 fn a_legacy_pubrec_leaves_only_once_the_broker_owns_the_message() {
-    let (while_held, after, delivery) = acknowledgement_around_ownership(V311, 2);
-    assert!(
-        while_held == Read1::Silent && after == Read1::Packet(0x50, 7u16.to_be_bytes().to_vec()),
-        "conformance-assert: legacy-pubrec-identifier (while the admission is held: {while_held:02x?}; after its release: {after:02x?})"
-    );
+    let broker = Broker::start_paused();
+    let mut subscriber = Client::connected(&broker, V311, b"owner-subscriber");
+    subscriber.subscribe(V311, b"own/t", 2);
+    let mut publisher = Client::connected(&broker, V311, b"owner-publisher");
+    publisher.send(&publish(V311, 2, b"own/t", 7, b"owned"));
+    let first = hold_through_commit(&broker, &mut publisher, 1);
+    let pubrec = Read1::Packet(0x50, 7u16.to_be_bytes().to_vec());
+    let delivery = subscriber.read(Duration::from_secs(5));
     assert!(
         delivered(&delivery, 2),
         "conformance-guard: owned-message-delivered ({delivery:02x?})"
+    );
+    complete_qos2(&mut subscriber, &delivery);
+    // The PUBLISH again (DUP 1) before PUBREL: the same exchange, answered
+    // by PUBREC again and delivered onward once only.
+    let mut duplicate = publish(V311, 2, b"own/t", 7, b"owned");
+    duplicate[0] |= 0x08;
+    publisher.send(&duplicate);
+    let again = publisher.read(Duration::from_secs(5));
+    let redelivered = subscriber.read(Duration::from_millis(500));
+    // PUBREL ends the exchange with PUBCOMP of the same identifier.
+    publisher.send(&packet(0x62, &7u16.to_be_bytes()));
+    let pubcomp = publisher.read(Duration::from_secs(5));
+    // Identifier 7 reused for a new message: a new exchange, owned before
+    // its PUBREC as well, and delivered.
+    publisher.send(&publish(V311, 2, b"own/t", 7, b"owned again"));
+    let reused = hold_through_commit(&broker, &mut publisher, 2);
+    let new_delivery = subscriber.read(Duration::from_secs(5));
+    let owned = |around: &AroundOwnership| {
+        around.before_commit == Read1::Silent
+            && around.after_commit == Read1::Silent
+            && around.released == pubrec
+    };
+    assert!(
+        owned(&first)
+            && again == pubrec
+            && redelivered == Read1::Silent
+            && pubcomp == Read1::Packet(0x70, 7u16.to_be_bytes().to_vec())
+            && owned(&reused)
+            && matches!(&new_delivery, Read1::Packet(f, body) if f >> 4 == 3 && body.ends_with(b"owned again")),
+        "conformance-assert: legacy-pubrec-identifier (first: {:02x?} / {:02x?} / {:02x?}; duplicate: {again:02x?}, redelivered {redelivered:02x?}; PUBREL: {pubcomp:02x?}; reused: {:02x?} / {:02x?} / {:02x?}, delivered {new_delivery:02x?})",
+        first.before_commit,
+        first.after_commit,
+        first.released,
+        reused.before_commit,
+        reused.after_commit,
+        reused.released
     );
 }
