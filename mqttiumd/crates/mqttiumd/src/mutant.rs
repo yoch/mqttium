@@ -230,6 +230,52 @@ mutants! {
         "The input of an MQTT 3.1.1 connection whose CONNECT was refused is still read (MQTT 3.1.1 MQTT-3.1.4-5).";
     ClientIdRefusalKeptOpen => "client-id-refusal-kept-open",
         "An MQTT 5 connection whose empty ClientID was refused by CONNACK 0x85 stays open (MQTT-3.1.3-8).";
+    PublishQos3ReadAs1 => "publish-qos3-read-as-1",
+        "A received MQTT 5 PUBLISH with QoS bits 11 is read as QoS 1 (MQTT-3.3.1-4).";
+    LegacyPublishQos3ReadAs1 => "legacy-publish-qos3-read-as-1",
+        "A received MQTT 3.1.1 PUBLISH with QoS bits 11 is read as QoS 1 (MQTT 3.1.1 MQTT-3.3.1-4).";
+    SubscribeFlags0011Accepted => "subscribe-flags-0011-accepted",
+        "A SUBSCRIBE with fixed-header flags 0011 (0x83) is read (MQTT-3.8.1-1).";
+    SubscribeFlags1010Accepted => "subscribe-flags-1010-accepted",
+        "A SUBSCRIBE with fixed-header flags 1010 (0x8A) is read (MQTT 3.1.1 MQTT-3.8.1-1).";
+    UnsubscribeFlags0011Accepted => "unsubscribe-flags-0011-accepted",
+        "An UNSUBSCRIBE with fixed-header flags 0011 (0xA3) is read (MQTT-3.10.1-1).";
+    UnsubscribeFlags0000Accepted => "unsubscribe-flags-0000-accepted",
+        "An UNSUBSCRIBE with fixed-header flags 0000 (0xA0) is read (MQTT 3.1.1 MQTT-3.10.1-1).";
+    AuthFlags0001Accepted => "auth-flags-0001-accepted",
+        "An AUTH with fixed-header flags 0001 (0xF1) is read (MQTT-3.15.1-1).";
+    SubscribeFilterUtf8Unchecked => "subscribe-filter-utf8-unchecked",
+        "The Topic Filters of an MQTT 5 SUBSCRIBE are read without the UTF-8 check (MQTT-3.8.3-1).";
+    UnsubscribeFilterUtf8Unchecked => "unsubscribe-filter-utf8-unchecked",
+        "The Topic Filters of an MQTT 5 UNSUBSCRIBE are read without the UTF-8 check (MQTT-3.10.3-1).";
+    LegacySubscribeFilterUtf8Unchecked => "legacy-subscribe-filter-utf8-unchecked",
+        "The Topic Filters of an MQTT 3.1.1 SUBSCRIBE are read without the UTF-8 check (MQTT 3.1.1 MQTT-3.8.3-1).";
+    LegacyUnsubscribeFilterUtf8Unchecked => "legacy-unsubscribe-filter-utf8-unchecked",
+        "The Topic Filters of an MQTT 3.1.1 UNSUBSCRIBE are read without the UTF-8 check (MQTT 3.1.1 MQTT-3.10.3-1).";
+    EmptySubscribeAccepted => "empty-subscribe-accepted",
+        "An MQTT 5 SUBSCRIBE without any filter is read (MQTT-3.8.3-2).";
+    EmptyUnsubscribeAccepted => "empty-unsubscribe-accepted",
+        "An MQTT 5 UNSUBSCRIBE without any filter is read (MQTT-3.10.3-2).";
+    LegacyEmptySubscribeAccepted => "legacy-empty-subscribe-accepted",
+        "An MQTT 3.1.1 SUBSCRIBE without any filter is read (MQTT 3.1.1 MQTT-3.8.3-3).";
+    LegacyEmptyUnsubscribeAccepted => "legacy-empty-unsubscribe-accepted",
+        "An MQTT 3.1.1 UNSUBSCRIBE without any filter is read (MQTT 3.1.1 MQTT-3.10.3-2).";
+    SharedNoLocalAccepted => "shared-no-local-accepted",
+        "No Local 1 on a $share/ filter is not a Protocol Error (MQTT-3.8.3-4).";
+    FilterHashMisplacedAccepted => "filter-hash-misplaced-accepted",
+        "A '#' not last or not after '/' is accepted in an MQTT 5 Topic Filter (MQTT-4.7.1-1).";
+    FilterPlusMisplacedAccepted => "filter-plus-misplaced-accepted",
+        "A '+' not filling its level is accepted in an MQTT 5 Topic Filter (MQTT-4.7.1-2).";
+    LegacyFilterHashMisplacedAccepted => "legacy-filter-hash-misplaced-accepted",
+        "A '#' not last or not after '/' is accepted in an MQTT 3.1.1 Topic Filter (MQTT 3.1.1 MQTT-4.7.1-2).";
+    LegacyFilterPlusMisplacedAccepted => "legacy-filter-plus-misplaced-accepted",
+        "A '+' not filling its level is accepted in an MQTT 3.1.1 Topic Filter (MQTT 3.1.1 MQTT-4.7.1-3).";
+    ShareNameWildcardAccepted => "share-name-wildcard-accepted",
+        "The ShareName of a $share/ filter may hold '+' or '#' (MQTT-4.8.2-1).";
+    ShareNameEmptyAccepted => "share-name-empty-accepted",
+        "The ShareName of a $share/ filter may be empty (MQTT-4.8.2-2).";
+    UserPropertyUtf8Unchecked => "user-property-utf8-unchecked",
+        "Both strings of a received User Property are read without the UTF-8 check (MQTT-1.5.7-1).";
 }
 
 impl Mutant {
@@ -477,6 +523,70 @@ pub fn utf8_accepted(bytes: &[u8]) -> bool {
         || (nul && active(Mutant::Utf8NulAccepted))
 }
 
+/// The first byte of a received PUBLISH under the selected mutant: QoS
+/// bits 11 read as QoS 1 at the mutant's version.
+pub fn publish_qos3(version: Version, first: u8) -> u8 {
+    let mutant = match version {
+        Version::V5 => Mutant::PublishQos3ReadAs1,
+        Version::V311 => Mutant::LegacyPublishQos3ReadAs1,
+    };
+    if (first >> 1) & 3 == 3 && active(mutant) {
+        first & !4
+    } else {
+        first
+    }
+}
+
+/// Whether the selected mutant reads a SUBSCRIBE or an UNSUBSCRIBE
+/// without any filter.
+pub fn empty_list_accepted(version: Version, unsubscribe: bool) -> bool {
+    active(match (version, unsubscribe) {
+        (Version::V5, false) => Mutant::EmptySubscribeAccepted,
+        (Version::V5, true) => Mutant::EmptyUnsubscribeAccepted,
+        (Version::V311, false) => Mutant::LegacyEmptySubscribeAccepted,
+        (Version::V311, true) => Mutant::LegacyEmptyUnsubscribeAccepted,
+    })
+}
+
+/// Whether the selected mutant reads the Topic Filters of a SUBSCRIBE or
+/// an UNSUBSCRIBE without their UTF-8 check.
+pub fn filter_utf8_unchecked(version: Version, unsubscribe: bool) -> bool {
+    active(match (version, unsubscribe) {
+        (Version::V5, false) => Mutant::SubscribeFilterUtf8Unchecked,
+        (Version::V5, true) => Mutant::UnsubscribeFilterUtf8Unchecked,
+        (Version::V311, false) => Mutant::LegacySubscribeFilterUtf8Unchecked,
+        (Version::V311, true) => Mutant::LegacyUnsubscribeFilterUtf8Unchecked,
+    })
+}
+
+/// The misplaced-wildcard verdicts of one Topic Filter character
+/// (`#`, `+`) under the selected mutant.
+pub fn misplaced_wildcards(version: Version, hash: bool, plus: bool) -> (bool, bool) {
+    let (hash_mutant, plus_mutant) = match version {
+        Version::V5 => (
+            Mutant::FilterHashMisplacedAccepted,
+            Mutant::FilterPlusMisplacedAccepted,
+        ),
+        Version::V311 => (
+            Mutant::LegacyFilterHashMisplacedAccepted,
+            Mutant::LegacyFilterPlusMisplacedAccepted,
+        ),
+    };
+    (hash && !active(hash_mutant), plus && !active(plus_mutant))
+}
+
+/// The ShareName of a `$share/` filter as the selected mutant checks it:
+/// without its wildcards, or a stand-in for an empty one.
+pub fn share_name(group: &[u8]) -> &[u8] {
+    if group.is_empty() && active(Mutant::ShareNameEmptyAccepted) {
+        return b"g";
+    }
+    if group.iter().any(|b| matches!(b, b'+' | b'#')) && active(Mutant::ShareNameWildcardAccepted) {
+        return b"g";
+    }
+    group
+}
+
 /// Whether the selected mutant reads a CONNECT whose Protocol Name is not
 /// "MQTT"; `level` is the byte that follows the name.
 pub fn protocol_name_accepted(level: Option<u8>) -> bool {
@@ -648,6 +758,16 @@ pub fn reserved_flags_accepted(first: u8) -> bool {
         0x60 => active(Mutant::PubrelFlags0000Accepted),
         0x6a => active(Mutant::PubrelFlags1010Accepted),
         0x80 => active(Mutant::SubscribeFlags0000Accepted),
+        0x83 => active(Mutant::SubscribeFlags0011Accepted),
+        0x8a => active(Mutant::SubscribeFlags1010Accepted),
+        0xa3 => active(Mutant::UnsubscribeFlags0011Accepted),
+        0xa0 => active(Mutant::UnsubscribeFlags0000Accepted),
+        0xf1 => active(Mutant::AuthFlags0001Accepted),
+        // QoS bits 11: the header lets it through for either version's
+        // mutant; `publish_qos3` then reads it at its version.
+        0x30..=0x3f if (first >> 1) & 3 == 3 => {
+            any_of(&[Mutant::PublishQos3ReadAs1, Mutant::LegacyPublishQos3ReadAs1])
+        }
         _ => false,
     }
 }

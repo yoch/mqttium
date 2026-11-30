@@ -343,6 +343,8 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
             .position(|b| *b == b'/')
             .ok_or_else(|| protocol("InvalidSharedFilter"))?;
         let group = &rest[..slash];
+        #[cfg(feature = "mutants")]
+        let group = crate::mutant::share_name(group);
         if group.is_empty()
             || group.iter().any(|b| matches!(b, b'+' | b'#'))
             || slash + 1 == rest.len()
@@ -355,9 +357,13 @@ fn filter(version: Version, bytes: &[u8]) -> Result<bool, Error> {
     };
     for (index, b) in bytes.iter().enumerate() {
         let boundary = index == 0 || bytes[index - 1] == b'/';
-        if (*b == b'#' && (!boundary || index + 1 != bytes.len()))
-            || (*b == b'+' && (!boundary || (index + 1 != bytes.len() && bytes[index + 1] != b'/')))
-        {
+        let hash_misplaced = *b == b'#' && (!boundary || index + 1 != bytes.len());
+        let plus_misplaced =
+            *b == b'+' && (!boundary || (index + 1 != bytes.len() && bytes[index + 1] != b'/'));
+        #[cfg(feature = "mutants")]
+        let (hash_misplaced, plus_misplaced) =
+            crate::mutant::misplaced_wildcards(version, hash_misplaced, plus_misplaced);
+        if hash_misplaced || plus_misplaced {
             return Err(protocol("InvalidTopicFilter"));
         }
     }
@@ -441,6 +447,10 @@ fn property<'a>(id: u32, input: &mut Cursor<'a>) -> Result<Property<'a>, Error> 
         }
         0x03 | 0x08 | 0x12 | 0x15 | 0x1a | 0x1c | 0x1f => Property::Text(input.string()?),
         0x09 | 0x16 => Property::Binary(input.binary()?),
+        #[cfg(feature = "mutants")]
+        0x26 if crate::mutant::active(crate::mutant::Mutant::UserPropertyUtf8Unchecked) => {
+            Property::Pair(input.binary()?, input.binary()?)
+        }
         0x26 => Property::Pair(input.string()?, input.string()?),
         _ => return Err(malformed("UnknownProperty")),
     };
@@ -914,6 +924,8 @@ fn publish(
     let rewritten = crate::mutant::rewritten_topic(version, topic_bytes);
     #[cfg(feature = "mutants")]
     let topic_bytes = rewritten.as_deref().unwrap_or(topic_bytes);
+    #[cfg(feature = "mutants")]
+    let first = crate::mutant::publish_qos3(version, first);
     let qos = Qos::from_wire((first >> 1) & 3).ok_or_else(|| malformed("InvalidQos"))?;
     let packet_id = if qos == Qos::AtMostOnce {
         None
@@ -1209,7 +1221,12 @@ fn subscribe(
             Context::Subscribe
         },
     )?;
-    if input.is_empty() {
+    #[cfg(feature = "mutants")]
+    let empty_accepted =
+        input.is_empty() && crate::mutant::empty_list_accepted(version, unsubscribe);
+    #[cfg(not(feature = "mutants"))]
+    let empty_accepted = false;
+    if input.is_empty() && !empty_accepted {
         return Err(protocol("EmptySubscriptionList"));
     }
     let mut parsed = Vec::with_capacity(MAX_FILTERS);
@@ -1224,6 +1241,13 @@ fn subscribe(
     let mut count = 0usize;
     let mut answers = Vec::with_capacity(MAX_FILTERS);
     while !input.is_empty() {
+        #[cfg(feature = "mutants")]
+        let text = if crate::mutant::filter_utf8_unchecked(version, unsubscribe) {
+            input.binary()?
+        } else {
+            input.string()?
+        };
+        #[cfg(not(feature = "mutants"))]
         let text = input.string()?;
         let shared = filter(version, text)?;
         let mut qos = Qos::AtLeastOnce;
@@ -1238,7 +1262,13 @@ fn subscribe(
             if reserved != 0 {
                 return Err(malformed("ReservedSubscriptionOptionBits"));
             }
-            if options & 3 == 3 || (options >> 4) & 3 == 3 || (shared && options & 4 != 0) {
+            #[cfg(feature = "mutants")]
+            let shared_no_local = shared
+                && options & 4 != 0
+                && !crate::mutant::active(crate::mutant::Mutant::SharedNoLocalAccepted);
+            #[cfg(not(feature = "mutants"))]
+            let shared_no_local = shared && options & 4 != 0;
+            if options & 3 == 3 || (options >> 4) & 3 == 3 || shared_no_local {
                 return Err(protocol("InvalidSubscriptionOptions"));
             }
             if shared {
@@ -1307,6 +1337,10 @@ fn subscribe(
         };
         parts.push(part);
     }
+    // Only an empty list read by a mutant has no part: it goes the way of
+    // a request of several parts, answered with no code.
+    #[cfg(feature = "mutants")]
+    let whole = whole && !parts.is_empty();
     if whole {
         // The ordinary case: one request the core takes as it is.
         return Ok(Packet::Core(parts.remove(0)));

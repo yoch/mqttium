@@ -493,6 +493,353 @@ fn every_written_legacy_control_packet_has_its_required_flags() {
     );
 }
 
+// -- Slice 5: QoS 3, SUBSCRIBE / UNSUBSCRIBE / AUTH rules ----------------
+
+/// The body of a SUBSCRIBE (options given) or an UNSUBSCRIBE (options
+/// `None`) of identifier 5 at `level`, with the MQTT 5 property bytes
+/// `properties`.
+fn list_body(level: u8, properties: &[u8], filters: &[(&[u8], Option<u8>)]) -> Vec<u8> {
+    let mut body = 5u16.to_be_bytes().to_vec();
+    if level == V5 {
+        varint(properties.len(), &mut body);
+        body.extend_from_slice(properties);
+    }
+    for (filter, options) in filters {
+        bytes_field(filter, &mut body);
+        if let Some(options) = options {
+            body.push(*options);
+        }
+    }
+    body
+}
+
+/// A refusal that reports a Protocol Error: a close, or (MQTT 5) a
+/// DISCONNECT 0x82 before it, not another reason.
+fn protocol_error(read: &Read1) -> bool {
+    matches!(read, Read1::Closed)
+        || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82))
+}
+
+/// A misplaced wildcard makes the Topic Filter malformed, not "correctly
+/// formed but not allowed" (SUBACK 0x8F): at level 5 a Protocol Error
+/// (a DISCONNECT 0x82 or a close), at level 4 a protocol violation that
+/// closes the connection (MQTT 3.1.1 MQTT-4.8.0-1), not a SUBACK 0x80.
+fn not_granted(read: &Read1) -> bool {
+    protocol_error(read)
+}
+
+#[test]
+fn a_publish_with_qos_bits_11_is_refused() {
+    let valid = answer(V5, &publish_qos1(V5, b"q/t", 7));
+    assert!(
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    let mut bytes = publish_qos1(V5, b"q/t", 7);
+    bytes[0] = 0x36;
+    let read = answer(V5, &bytes);
+    assert!(
+        refused(&read),
+        "conformance-assert: qos3-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_publish_with_qos_bits_11_is_closed() {
+    let valid = answer(V311, &publish_qos1(V311, b"q/t", 7));
+    assert!(
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    let mut bytes = publish_qos1(V311, b"q/t", 7);
+    bytes[0] = 0x36;
+    let read = answer(V311, &bytes);
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-qos3-closed"
+    );
+}
+
+/// The valid packet `first`/`body` is answered by a packet of type
+/// `answer_type` (guard); the same body under `wrong` is refused.
+fn wrong_flags(level: u8, first: u8, wrong: u8, body: &[u8], answer_type: u8) -> Read1 {
+    let valid = answer(level, &packet(first, body));
+    assert!(
+        matches!(valid, Read1::Packet(kind, _) if kind == answer_type),
+        "conformance-guard: valid-packet-answered ({valid:02x?})"
+    );
+    answer(level, &packet(wrong, body))
+}
+
+#[test]
+fn a_subscribe_with_flags_0011_is_refused() {
+    let read = wrong_flags(
+        V5,
+        0x82,
+        0x83,
+        &list_body(V5, &[], &[(b"s/t", Some(1))]),
+        0x90,
+    );
+    assert!(
+        refused(&read),
+        "conformance-assert: subscribe-flags-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_with_flags_1010_is_closed() {
+    let read = wrong_flags(
+        V311,
+        0x82,
+        0x8a,
+        &list_body(V311, &[], &[(b"s/t", Some(1))]),
+        0x90,
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-subscribe-flags-closed"
+    );
+}
+
+#[test]
+fn an_unsubscribe_with_flags_0011_is_refused() {
+    let read = wrong_flags(V5, 0xa2, 0xa3, &list_body(V5, &[], &[(b"s/t", None)]), 0xb0);
+    assert!(
+        refused(&read),
+        "conformance-assert: unsubscribe-flags-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_with_flags_0000_is_closed() {
+    let read = wrong_flags(
+        V311,
+        0xa2,
+        0xa0,
+        &list_body(V311, &[], &[(b"s/t", None)]),
+        0xb0,
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-unsubscribe-flags-closed"
+    );
+}
+
+#[test]
+fn an_auth_with_flags_0001_is_refused_as_malformed() {
+    // Reason 0x18 (Continue authentication), no property.
+    let read = answer(V5, &[0xf1, 2, 0x18, 0]);
+    assert!(
+        matches!(&read, Read1::Closed)
+            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
+        "conformance-assert: auth-flags-malformed ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_subscribe_filter_is_refused() {
+    let read = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"s/\xff", Some(1))])),
+    );
+    assert!(
+        refused(&read),
+        "conformance-assert: subscribe-filter-utf8 ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_unsubscribe_filter_is_refused() {
+    let read = answer(V5, &packet(0xa2, &list_body(V5, &[], &[(b"s/\xff", None)])));
+    assert!(
+        refused(&read),
+        "conformance-assert: unsubscribe-filter-utf8 ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_ill_formed_utf8_subscribe_filter_is_closed() {
+    let read = answer(
+        V311,
+        &packet(0x82, &list_body(V311, &[], &[(b"s/\xff", Some(1))])),
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-subscribe-filter-utf8"
+    );
+}
+
+#[test]
+fn a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed() {
+    let read = answer(
+        V311,
+        &packet(0xa2, &list_body(V311, &[], &[(b"s/\xff", None)])),
+    );
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-unsubscribe-filter-utf8"
+    );
+}
+
+#[test]
+fn a_subscribe_without_a_filter_is_refused() {
+    let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[])));
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: empty-subscribe-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_unsubscribe_without_a_filter_is_refused() {
+    let read = answer(V5, &packet(0xa2, &list_body(V5, &[], &[])));
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: empty-unsubscribe-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_legacy_subscribe_without_a_filter_is_closed() {
+    let read = answer(V311, &packet(0x82, &list_body(V311, &[], &[])));
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-empty-subscribe-closed"
+    );
+}
+
+#[test]
+fn a_legacy_unsubscribe_without_a_filter_is_closed() {
+    let read = answer(V311, &packet(0xa2, &list_body(V311, &[], &[])));
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-empty-unsubscribe-closed"
+    );
+}
+
+#[test]
+fn no_local_on_a_shared_filter_is_a_protocol_error() {
+    let read = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"$share/g/t", Some(0x05))])),
+    );
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: shared-no-local-protocol-error ({read:02x?})"
+    );
+}
+
+#[test]
+fn a_misplaced_hash_in_a_filter_is_not_granted() {
+    for filter in [&b"a/#/b"[..], &b"a#"[..], &b"a/b#"[..]] {
+        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
+        assert!(
+            not_granted(&read),
+            "conformance-assert: misplaced-hash-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_plus_not_filling_its_level_is_not_granted() {
+    for filter in [&b"a/b+"[..], &b"+a/b"[..], &b"a/+b/c"[..]] {
+        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
+        assert!(
+            not_granted(&read),
+            "conformance-assert: misplaced-plus-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_legacy_misplaced_hash_in_a_filter_is_not_granted() {
+    for filter in [&b"a/#/b"[..], &b"a#"[..], &b"a/b#"[..]] {
+        let read = answer(
+            V311,
+            &packet(0x82, &list_body(V311, &[], &[(filter, Some(1))])),
+        );
+        assert!(
+            not_granted(&read),
+            "conformance-assert: legacy-misplaced-hash-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_legacy_plus_not_filling_its_level_is_not_granted() {
+    for filter in [&b"a/b+"[..], &b"+a/b"[..], &b"a/+b/c"[..]] {
+        let read = answer(
+            V311,
+            &packet(0x82, &list_body(V311, &[], &[(filter, Some(1))])),
+        );
+        assert!(
+            not_granted(&read),
+            "conformance-assert: legacy-misplaced-plus-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn a_share_name_with_a_wildcard_is_a_protocol_error() {
+    // The well-formed shared filter is refused as unsupported (0x9E).
+    let valid = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"$share/g/t", Some(1))])),
+    );
+    assert!(
+        matches!(&valid, Read1::Packet(0xe0, body) if body.first() == Some(&0x9e)),
+        "conformance-guard: shared-subscriptions-unsupported ({valid:02x?})"
+    );
+    for filter in [&b"$share/g+/t"[..], &b"$share/#/t"[..]] {
+        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
+        assert!(
+            protocol_error(&read),
+            "conformance-assert: share-name-wildcard-refused ({:?}: {read:02x?})",
+            String::from_utf8_lossy(filter)
+        );
+    }
+}
+
+#[test]
+fn an_empty_share_name_is_a_protocol_error() {
+    let read = answer(
+        V5,
+        &packet(0x82, &list_body(V5, &[], &[(b"$share//t", Some(1))])),
+    );
+    assert!(
+        protocol_error(&read),
+        "conformance-assert: share-name-empty-refused ({read:02x?})"
+    );
+}
+
+#[test]
+fn an_ill_formed_utf8_user_property_is_refused() {
+    for (key, value) in [(&b"k"[..], &b"v\xff"[..]), (&b"k\xff"[..], &b"v"[..])] {
+        let mut properties = vec![0x26];
+        bytes_field(key, &mut properties);
+        bytes_field(value, &mut properties);
+        let read = answer(
+            V5,
+            &packet(0x82, &list_body(V5, &properties, &[(b"s/t", Some(1))])),
+        );
+        assert!(
+            refused(&read),
+            "conformance-assert: user-property-utf8 ({key:02x?}, {value:02x?}: {read:02x?})"
+        );
+    }
+}
+
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
 /// is put first on its command line, so that the same suite runs in another
 /// configuration, such as the single-owner mode (`--io-threads 0`).
