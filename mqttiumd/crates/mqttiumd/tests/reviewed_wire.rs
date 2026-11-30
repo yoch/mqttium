@@ -31,6 +31,11 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// A broker with `extra` arguments after the usual ones.
+    fn start_with(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-retained-wire-{}-{}",
             std::process::id(),
@@ -46,6 +51,7 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -590,7 +596,10 @@ fn a_legacy_suback_follows_the_order_of_the_filters() {
 
 #[test]
 fn a_puback_carries_a_puback_reason() {
-    let broker = Broker::start();
+    // The volatile store: the facility fills the retained inventory with
+    // 4,096 admissions, minutes on the durable store; what a PUBACK carries
+    // does not depend on the store.
+    let broker = Broker::start_with(&["--storage-mode", "volatile"]);
     let mut client = connected(&broker, V5, b"no-subscriber");
     let mut body = Vec::new();
     bytes_field(b"nobody/listens", &mut body);
@@ -602,15 +611,74 @@ fn a_puback_carries_a_puback_reason() {
     let Read1::Packet(0x40, ack) = &read else {
         panic!("conformance-guard: puback ({read:02x?})");
     };
-    let reason = ack.get(2).copied().unwrap_or(0);
+    let puback_reason = |ack: &[u8]| {
+        matches!(
+            ack.get(2).copied().unwrap_or(0),
+            0x00 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
+        )
+    };
+    assert!(
+        ack[..2] == [0, 4] && puback_reason(ack),
+        "conformance-assert: puback-reason-code (no subscriber: {read:02x?})"
+    );
+    // A refusing PUBACK too: a new retained topic beyond the full retained
+    // inventory is refused (facility (d)).
+    let refusal = refused_by_full_retained_inventory(&mut client, 1);
+    let Read1::Packet(0x40, refused) = &refusal else {
+        panic!("conformance-guard: refusing-puback ({refusal:02x?})");
+    };
+    assert!(
+        refused.get(2).is_some_and(|&reason| reason >= 0x80),
+        "conformance-guard: refusing-puback-reason ({refusal:02x?})"
+    );
     assert!(
         ack[..2] == [0, 4]
-            && matches!(
-                reason,
-                0x00 | 0x10 | 0x80 | 0x83 | 0x87 | 0x90 | 0x91 | 0x97 | 0x99
-            ),
-        "conformance-assert: puback-reason-code ({read:02x?})"
+            && puback_reason(ack)
+            && refused[..2] == OVERFLOW_ID.to_be_bytes()
+            && puback_reason(refused),
+        "conformance-assert: puback-reason-code (no subscriber: {read:02x?}; refused: {refusal:02x?})"
     );
+}
+
+/// The identifier of the publication `refused_by_full_retained_inventory`
+/// has refused.
+const OVERFLOW_ID: u16 = 0xfff0;
+
+/// Facility (d), a failure acknowledgement a client can provoke: fills the
+/// broker's retained inventory (`MAX_RETAINED_TOPICS`, 4,096 topics) with
+/// QoS 1 retained publications of `client` (MQTT 5, each acknowledged),
+/// then sends one more retained publication of a new topic at `qos` (1 or
+/// 2, identifier `OVERFLOW_ID`): returns the broker's answer to it, a
+/// refusing PUBACK or PUBREC (Quota exceeded).
+fn refused_by_full_retained_inventory(client: &mut Client, qos: u8) -> Read1 {
+    const TOPICS: u16 = 4_096;
+    // Within the broker's Receive Maximum.
+    const BATCH: u16 = 8;
+    let retained = |id: u16, qos: u8, topic: &[u8]| {
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(b"r");
+        packet(0x31 | (qos << 1), &body)
+    };
+    for batch in (1..=TOPICS).step_by(usize::from(BATCH)) {
+        let mut bytes = Vec::new();
+        for id in batch..batch + BATCH {
+            bytes.extend_from_slice(&retained(id, 1, format!("inventory/{id}").as_bytes()));
+        }
+        client.send(&bytes);
+        for id in batch..batch + BATCH {
+            let read = client.read();
+            assert!(
+                matches!(&read, Read1::Packet(0x40, ack) if ack[..2] == id.to_be_bytes()
+                    && ack.get(2).is_none_or(|&reason| reason < 0x80)),
+                "conformance-guard: retained-inventory-filled ({id}: {read:02x?})"
+            );
+        }
+    }
+    client.send(&retained(OVERFLOW_ID, qos, b"inventory/overflow"));
+    client.read()
 }
 
 /// A QoS 1 and a QoS 2 exchange of a publisher, then the QoS 2 delivery
@@ -839,32 +907,190 @@ fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
     );
 }
 
+/// `three_filters_answered`, then a QoS 2 publication on each of `c/0`,
+/// `c/1` and `c/2` and a QoS 0 one on the fence's `c/m`: the (topic, QoS)
+/// of every delivery the subscriber reads up to `c/m`. Each installed
+/// filter delivers at its grant (the publication's QoS 2 at most).
+fn three_filters_installed(level: u8, client_id: &[u8]) -> (Read1, Read1, Vec<(Vec<u8>, u8)>) {
+    let (suback, after, delivered, _) = filters_installed(
+        level,
+        client_id,
+        three_filters(level),
+        &[b"c/0", b"c/1", b"c/2"],
+    );
+    (suback, after, delivered)
+}
+
+/// The number of filters of the first SUBSCRIBE in `bytes` (each a
+/// two-byte length, the filter, then an options byte).
+fn request_filters(bytes: &[u8], level: u8) -> usize {
+    let (length, used) = read_varint(&bytes[1..]);
+    let body = &bytes[1 + used..1 + used + length];
+    // The identifier, then (MQTT 5) an empty property list.
+    let mut at = if level == V5 { 3 } else { 2 };
+    let mut count = 0;
+    while at + 2 <= body.len() {
+        at += 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]])) + 1;
+        count += 1;
+    }
+    count
+}
+
+/// What `filters_installed` observed: the SUBACK, the fence's SUBACK,
+/// the (topic, QoS) of each delivery, and the filters the store routes.
+type Installed = (Read1, Read1, Vec<(Vec<u8>, u8)>, Vec<Vec<u8>>);
+
+/// The SUBSCRIBE `request` (identifier 9) with the fence behind it, then
+/// a QoS 2 publication on each of `topics` and a QoS 0 one on `c/m`: the
+/// SUBACK, the fence's SUBACK, and the (topic, QoS) of every delivery up to
+/// `c/m`.
+fn filters_installed(level: u8, client_id: &[u8], request: Vec<u8>, topics: &[&[u8]]) -> Installed {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, client_id);
+    let mut bytes = request;
+    bytes.extend_from_slice(&subscribe_request(level, 10, b"c/m", 0));
+    client.send(&bytes);
+    let (suback, after) = (client.read(), client.read());
+    // A SUBACK without one code per filter of the request (its last byte
+    // per filter after the identifier) is judged at once: no delivery
+    // phase on a broker that answered the request wrongly.
+    let filters = request_filters(&bytes, level);
+    let codes = match &suback {
+        Read1::Packet(0x90, body) => body.len() - 2 - usize::from(level == V5),
+        _ => 0,
+    };
+    if codes != filters {
+        return (suback, after, Vec::new(), Vec::new());
+    }
+    let mut publisher = connected(&broker, level, b"three-filters-publisher");
+    for (index, topic) in topics.iter().copied().enumerate() {
+        let id = 20 + index as u16;
+        let mut body = Vec::new();
+        bytes_field(topic, &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(b"x");
+        publisher.send(&packet(0x34, &body));
+        let pubrec = publisher.read();
+        assert!(
+            matches!(&pubrec, Read1::Packet(0x50, b) if b[..2] == id.to_be_bytes()),
+            "conformance-guard: publisher-pubrec ({pubrec:02x?})"
+        );
+        publisher.send(&packet(0x62, &id.to_be_bytes()));
+        let pubcomp = publisher.read();
+        assert!(
+            matches!(&pubcomp, Read1::Packet(0x70, b) if b[..2] == id.to_be_bytes()),
+            "conformance-guard: publisher-pubcomp ({pubcomp:02x?})"
+        );
+    }
+    let mut marker = Vec::new();
+    bytes_field(b"c/m", &mut marker);
+    if level == V5 {
+        marker.push(0);
+    }
+    marker.extend_from_slice(b"m");
+    publisher.send(&packet(0x30, &marker));
+    // Every PUBLISH up to the marker, each acknowledged as it comes (a
+    // PUBREL of a QoS 2 delivery may follow a later PUBLISH).
+    let mut delivered = Vec::new();
+    let mut reads = 0;
+    while reads < 12 {
+        reads += 1;
+        match client.read() {
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = body[2..2 + length].to_vec();
+                let qos = (first >> 1) & 3;
+                let id = &body[2 + length..2 + length + 2.min(usize::from(qos) * 2)];
+                match qos {
+                    1 => client.send(&packet(0x40, id)),
+                    2 => client.send(&packet(0x50, id)),
+                    _ => {}
+                }
+                let last = topic == b"c/m";
+                delivered.push((topic, qos));
+                if last {
+                    break;
+                }
+            }
+            Read1::Packet(0x62, body) => client.send(&packet(0x70, &body[..2])),
+            // A further SUBACK (a broker that splits its answer): recorded,
+            // so the assertion sees it.
+            Read1::Packet(0x90, _) => delivered.push((b"SUBACK".to_vec(), 0)),
+            other => panic!("conformance-guard: three-filters-delivery ({other:02x?})"),
+        }
+    }
+    // The filters the store holds a route for, once the fence was read.
+    let routes = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+        .unwrap_or_else(|e| panic!("conformance-guard: store-inspected ({e:?})"))
+        .routes
+        .into_keys()
+        .collect();
+    (suback, after, delivered, routes)
+}
+
+/// Each of the three filters delivered at its grant, then the fence.
+fn installed_at_grants() -> Vec<(Vec<u8>, u8)> {
+    vec![
+        (b"c/0".to_vec(), 0),
+        (b"c/1".to_vec(), 1),
+        (b"c/2".to_vec(), 2),
+        (b"c/m".to_vec(), 0),
+    ]
+}
+
 #[test]
 fn a_subscribe_of_several_filters_gets_one_suback() {
-    let (suback, after) = three_filters_answered(V5, b"one-suback");
+    let (suback, after, delivered) = three_filters_installed(V5, b"one-suback");
     assert!(
-        suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2]) && after == fence_suback(V5),
-        "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2])
+            && after == fence_suback(V5)
+            && delivered == installed_at_grants(),
+        "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?}; delivered {delivered:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_subscribe_of_several_filters_gets_one_suback() {
-    let (suback, after) = three_filters_answered(V311, b"one-suback");
+    let (suback, after, delivered) = three_filters_installed(V311, b"one-suback");
     assert!(
-        suback == Read1::Packet(0x90, vec![0, 9, 0, 1, 2]) && after == fence_suback(V311),
-        "conformance-assert: legacy-one-suback-for-all-filters ({suback:02x?} then {after:02x?})"
+        suback == Read1::Packet(0x90, vec![0, 9, 0, 1, 2])
+            && after == fence_suback(V311)
+            && delivered == installed_at_grants(),
+        "conformance-assert: legacy-one-suback-for-all-filters ({suback:02x?} then {after:02x?}; delivered {delivered:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_suback_has_a_return_code_per_filter() {
-    let (suback, _) = three_filters_answered(V311, b"code-per-filter");
+    // Four filters, one this profile refuses at level 4 between granted
+    // ones: a filter longer than the profile stores (1,100 bytes, 0x80 at
+    // level 4: it holds no subscription and can hold none). Each code is
+    // compared with what the filter then shows: a QoS 2 publication on
+    // `c/0`, `c/1` and `c/2` is delivered at the grant of its filter, and
+    // the store holds no route for the refused one.
+    let long: Vec<u8> = std::iter::repeat_n(b'l', 1_100).collect();
+    let mut body = 9u16.to_be_bytes().to_vec();
+    for (filter, qos) in [(&b"c/0"[..], 0u8), (&long[..], 1), (b"c/1", 1), (b"c/2", 2)] {
+        bytes_field(filter, &mut body);
+        body.push(qos);
+    }
+    let (suback, _, delivered, routes) = filters_installed(
+        V311,
+        b"code-per-filter",
+        packet(0x82, &body),
+        &[b"c/0", b"c/1", b"c/2"],
+    );
+    let codes = match &suback {
+        Read1::Packet(0x90, body) if body.len() == 6 && body[..2] == [0, 9] => body[2..].to_vec(),
+        _ => Vec::new(),
+    };
+    let refused_installed = routes.contains(&long);
     assert!(
-        matches!(&suback, Read1::Packet(0x90, body) if body.len() == 5
-            && body[..2] == [0, 9]
-            && body[2..].iter().all(|code| matches!(code, 0 | 1 | 2 | 0x80))),
-        "conformance-assert: legacy-code-per-filter ({suback:02x?})"
+        codes == [0, 0x80, 1, 2] && delivered == installed_at_grants() && !refused_installed,
+        "conformance-assert: legacy-code-per-filter ({suback:02x?}; delivered {delivered:02x?}; refused filter installed {refused_installed})"
     );
 }
 

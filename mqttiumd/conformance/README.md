@@ -154,6 +154,41 @@ witness, assertion) was witnessed end to end by `run.py --verify-mutants`:
    another field); for a native witness exactly one test runs and panics
    with `conformance-assert: <assertion>`.
 
+### Certified
+
+A claim is **certified** when an independent reader, comparing its witness
+and mutant with the clause text, finds that it meets this bar:
+
+> (1) the witness sets up the precondition that makes the clause bite;
+> (2) its assertion observes the effect the clause obliges, not a proxy
+> (precision: a second packet from the test that can itself cause the
+> observed closure does not establish that the first packet caused it —
+> use passive EOF/reset); (3) the mutant deviates at the decision the
+> clause is about and is killed on that assertion; (4) a parametric or
+> quantified clause ("any other value", "every", "minimum of", both
+> directions) is exercised at two or more distinct values of the parameter
+> the clause names, including a boundary, and on each path the clause
+> names. NOT required: excluding a broker whose violation depends on a
+> condition the clause does not mention.
+
+This is the text proposed for the owner's decision record. A full pass of
+an independent reader judged the 299 claims of revision `ff3547fe` against
+it; each claim records the outcome:
+
+| Field | Meaning |
+| - | - |
+| `review`, `excludes`, `reviewed` | Certified: the verdict `sound`, the violating behaviour the witness rules out, and who read it at which commit |
+| `needs: "A"`, `finding` | A correction: the witness misses (1), (2) or (3). `finding` is the reviewer's "violating broker => fix" |
+| `needs: "B"`, `finding` | A completion: the claim meets (1) to (3) and misses only (4) |
+| `needs: "review"` | Not judged under the bar (added after the pass); an earlier reading may be kept in `review.note` |
+| `fixed: {"at", "excludes"}` | Replaces `needs` once the author fixed the claim: the fixing commit and the violating behaviour the new witness rules out. It stays killed-unreviewed until an independent reader certifies it |
+| `severity` | The reviewer's rating of the gap: `S` (serious) or `L` (low); absent when the reviewer gave none |
+
+`check.py` refuses a `needs` or `fixed` beside a sound review, a need
+without its finding, and a malformed `fixed`, and `SUMMARY.md` counts the
+claims as certified, needs-A, needs-B, fixed awaiting review, and
+unreviewed.
+
 A killed mutant shows that the witness fails without one behaviour; it does
 not show that the witness tests what the statement requires. Review is
 therefore a condition of the grade. A claim may carry:
@@ -169,7 +204,7 @@ therefore a condition of the grade. A claim may carry:
   reader records it, never the author of the witness.
 
 A row is `certified` only when every claim it cites has a sound verdict,
-`excludes` and `reviewed`; a row whose claims are all killed but one of them
+`excludes` and `reviewed`, and neither `needs` nor `fixed`; a row whose claims are all killed but one of them
 lacks any of these is `killed-unreviewed`, and `check.py` refuses either
 grade where the other holds. A claim fixed by its author therefore stays
 killed-unreviewed until an independent review records it. `SUMMARY.md`

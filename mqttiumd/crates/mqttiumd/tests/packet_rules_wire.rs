@@ -10,7 +10,10 @@
 //! claim's own observation. A refusal is never inferred from a silent
 //! read: each refused packet is a QoS 1 or 2 exchange (or a SUBSCRIBE)
 //! that an accepting broker answers at once, so the first packet read
-//! after it decides: an acknowledgement, or a DISCONNECT / a close.
+//! after it decides: an acknowledgement, or a DISCONNECT / a close. Where
+//! a clause requires the close after a DISCONNECT, it is then observed
+//! passively: nothing more is sent, and end of stream or a reset must come
+//! within 3 s.
 #![cfg(target_os = "linux")]
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -144,6 +147,40 @@ impl Client {
     /// Writes `bytes`; a write the closed peer refuses is not an error here.
     fn send(&mut self, bytes: &[u8]) {
         let _ = self.stream.write_all(bytes);
+    }
+
+    /// Whether the broker closes the connection within `limit`, observed
+    /// passively (nothing is sent): end of stream or a reset. A packet, or
+    /// silence until `limit`, leaves it open.
+    fn closed_within(&mut self, limit: Duration) -> bool {
+        // An interrupted read is retried until the same deadline; a
+        // timed-out one is never a close.
+        let deadline = std::time::Instant::now() + limit;
+        let mut byte = [0u8; 1];
+        let closed = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            self.stream.set_read_timeout(Some(left)).unwrap();
+            match self.stream.read(&mut byte) {
+                Ok(0) => break true,
+                Ok(_) => break false,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    break matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    );
+                }
+            }
+        };
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        closed
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
@@ -383,11 +420,44 @@ fn answer(level: u8, bytes: &[u8]) -> Read1 {
     client.read()
 }
 
+/// A connected client sends `bytes`; returns the first packet read after
+/// and whether the connection is then closed, observed passively within
+/// 3 s (nothing more is sent, so nothing else can cause the close).
+fn answer_then_closed(level: u8, bytes: &[u8]) -> (Read1, bool) {
+    let broker = Broker::start();
+    let mut client = connected(&broker, level, b"reserved-flags");
+    client.send(bytes);
+    let first = client.read();
+    let closed = first == Read1::Closed || client.closed_within(Duration::from_secs(3));
+    (first, closed)
+}
+
+/// An MQTT 5 refusal of a malformed packet: a DISCONNECT 0x81 (Malformed
+/// Packet; no other reason, such as Not Authorized) then the close, or the
+/// close at once.
+fn refused_then_closed(read: &Read1, closed: bool) -> bool {
+    (*read == Read1::Closed
+        || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)))
+        && closed
+}
+
+/// An MQTT 3.1.1 refusal: the close at once, with no packet before it.
+fn closed_at_once(read: &Read1, _closed: bool) -> bool {
+    closed(read)
+}
+
 #[test]
 fn a_pubrel_with_flags_0000_is_refused() {
-    // The valid control: flags 0010 is answered by a PUBCOMP; then every
-    // value of the table is refused.
-    let accepted = wrong_flags_table(V5, 0x62, &NOT_0010, &[0, 9], 0x70, refused);
+    // The valid control: flags 0010 is answered by a PUBCOMP; then each of
+    // the 15 other values is refused and the connection closed.
+    let accepted = wrong_flags_table(
+        V5,
+        0x62,
+        &EVERY_BUT_0010,
+        &[0, 9],
+        0x70,
+        refused_then_closed,
+    );
     assert!(
         accepted.is_empty(),
         "conformance-assert: pubrel-flags-refused (not refused: {accepted:02x?})"
@@ -396,7 +466,7 @@ fn a_pubrel_with_flags_0000_is_refused() {
 
 #[test]
 fn a_legacy_pubrel_with_flags_1010_is_closed() {
-    let accepted = wrong_flags_table(V311, 0x62, &NOT_0010, &[0, 9], 0x70, closed);
+    let accepted = wrong_flags_table(V311, 0x62, &NOT_0010, &[0, 9], 0x70, closed_at_once);
     assert!(
         accepted.is_empty(),
         "conformance-assert: legacy-pubrel-flags-closed (not closed: {accepted:02x?})"
@@ -408,7 +478,7 @@ fn a_legacy_subscribe_with_flags_0000_is_closed() {
     let mut body = 5u16.to_be_bytes().to_vec();
     bytes_field(b"s/t", &mut body);
     body.push(1);
-    let accepted = wrong_flags_table(V311, 0x82, &NOT_0010, &body, 0x90, closed);
+    let accepted = wrong_flags_table(V311, 0x82, &NOT_0010, &body, 0x90, closed_at_once);
     assert!(
         accepted.is_empty(),
         "conformance-assert: legacy-reserved-flags-closed (not closed: {accepted:02x?})"
@@ -611,6 +681,11 @@ fn a_legacy_publish_with_qos_bits_11_is_closed() {
 /// bit 1, 0011, 0110, 1010 and 1110 pass a check of bit 1 alone.
 const NOT_0010: [u8; 5] = [0x0, 0x3, 0x6, 0xa, 0xe];
 
+/// Every fixed-header flag value but the required 0010.
+const EVERY_BUT_0010: [u8; 15] = [
+    0x0, 0x1, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf,
+];
+
 /// After the valid packet `first`/`body` is answered by `answer_type`
 /// (guard), the same body under every flag value of `wrong`: the values
 /// whose answer `refusal` does not accept, with what was read.
@@ -620,8 +695,8 @@ fn wrong_flags_table(
     wrong: &[u8],
     body: &[u8],
     answer_type: u8,
-    refusal: fn(&Read1) -> bool,
-) -> Vec<(u8, Read1)> {
+    refusal: fn(&Read1, bool) -> bool,
+) -> Vec<(u8, Read1, bool)> {
     let valid = answer(level, &packet(first, body));
     assert!(
         matches!(valid, Read1::Packet(kind, _) if kind == answer_type),
@@ -629,8 +704,11 @@ fn wrong_flags_table(
     );
     wrong
         .iter()
-        .map(|flags| (*flags, answer(level, &packet((first & 0xf0) | flags, body))))
-        .filter(|(_, read)| !refusal(read))
+        .map(|flags| {
+            let (read, closed) = answer_then_closed(level, &packet((first & 0xf0) | flags, body));
+            (*flags, read, closed)
+        })
+        .filter(|(_, read, closed)| !refusal(read, *closed))
         .collect()
 }
 
@@ -641,7 +719,7 @@ fn closed(read: &Read1) -> bool {
 #[test]
 fn a_subscribe_with_flags_0011_is_refused() {
     let body = list_body(V5, &[], &[(b"s/t", Some(1))]);
-    let accepted = wrong_flags_table(V5, 0x82, &NOT_0010, &body, 0x90, refused);
+    let accepted = wrong_flags_table(V5, 0x82, &EVERY_BUT_0010, &body, 0x90, refused_then_closed);
     assert!(
         accepted.is_empty(),
         "conformance-assert: subscribe-flags-refused (not refused: {accepted:02x?})"
@@ -651,7 +729,7 @@ fn a_subscribe_with_flags_0011_is_refused() {
 #[test]
 fn a_legacy_subscribe_with_flags_1010_is_closed() {
     let body = list_body(V311, &[], &[(b"s/t", Some(1))]);
-    let accepted = wrong_flags_table(V311, 0x82, &NOT_0010, &body, 0x90, closed);
+    let accepted = wrong_flags_table(V311, 0x82, &NOT_0010, &body, 0x90, closed_at_once);
     assert!(
         accepted.is_empty(),
         "conformance-assert: legacy-subscribe-flags-closed (not closed: {accepted:02x?})"
@@ -661,7 +739,7 @@ fn a_legacy_subscribe_with_flags_1010_is_closed() {
 #[test]
 fn an_unsubscribe_with_flags_0011_is_refused() {
     let body = list_body(V5, &[], &[(b"s/t", None)]);
-    let accepted = wrong_flags_table(V5, 0xa2, &NOT_0010, &body, 0xb0, refused);
+    let accepted = wrong_flags_table(V5, 0xa2, &EVERY_BUT_0010, &body, 0xb0, refused_then_closed);
     assert!(
         accepted.is_empty(),
         "conformance-assert: unsubscribe-flags-refused (not refused: {accepted:02x?})"
@@ -671,7 +749,7 @@ fn an_unsubscribe_with_flags_0011_is_refused() {
 #[test]
 fn a_legacy_unsubscribe_with_flags_0000_is_closed() {
     let body = list_body(V311, &[], &[(b"s/t", None)]);
-    let accepted = wrong_flags_table(V311, 0xa2, &NOT_0010, &body, 0xb0, closed);
+    let accepted = wrong_flags_table(V311, 0xa2, &NOT_0010, &body, 0xb0, closed_at_once);
     assert!(
         accepted.is_empty(),
         "conformance-assert: legacy-unsubscribe-flags-closed (not closed: {accepted:02x?})"
@@ -680,14 +758,25 @@ fn a_legacy_unsubscribe_with_flags_0000_is_closed() {
 
 #[test]
 fn an_auth_with_flags_0001_is_refused_as_malformed() {
-    // Reason 0x18 (Continue authentication), no property; every flag value
-    // but 0000, each bit alone and all four.
-    let accepted: Vec<_> = [0x1u8, 0x2, 0x4, 0x8, 0xf]
-        .iter()
-        .map(|flags| (*flags, answer(V5, &[0xf0 | flags, 2, 0x18, 0])))
-        .filter(|(_, read)| {
-            !(matches!(read, Read1::Closed)
-                || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)))
+    // Reason 0x18 (Continue authentication), no property. The connection
+    // negotiated no Authentication Method, so even a well-formed AUTH is a
+    // Protocol Error (control: flags 0000, DISCONNECT 0x82). Each of the 15
+    // other flag values makes the fixed header malformed whatever the
+    // authentication state: a DISCONNECT 0x81, not the 0x82 of the
+    // well-formed one and not a silent close, then the close.
+    let (control, control_closed) = answer_then_closed(V5, &[0xf0, 2, 0x18, 0]);
+    assert!(
+        matches!(&control, Read1::Packet(0xe0, body) if body.first() == Some(&0x82))
+            && control_closed,
+        "conformance-guard: well-formed-auth-protocol-error ({control:02x?}, closed {control_closed})"
+    );
+    let accepted: Vec<_> = (0x1u8..=0xf)
+        .map(|flags| {
+            let (read, closed) = answer_then_closed(V5, &[0xf0 | flags, 2, 0x18, 0]);
+            (flags, read, closed)
+        })
+        .filter(|(_, read, closed)| {
+            !(matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)) && *closed)
         })
         .collect();
     assert!(

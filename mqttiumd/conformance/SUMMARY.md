@@ -23,8 +23,8 @@ are killed but one of whose claims lacks such a review is
 | - | -: | -: |
 | `covered` | 190 | 113 |
 | of which `direct` | 178 | 101 |
-| `direct`, certified (killed mutant, claims reviewed against the clause) | 46 | 30 |
-| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 132 | 71 |
+| `direct`, certified (killed mutant, claims reviewed against the clause) | 97 | 67 |
+| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 81 | 34 |
 | `direct`, pending certification | 0 | 0 |
 | of which `partial` | 10 | 11 |
 | not reviewed | 2 | 1 |
@@ -34,6 +34,23 @@ are killed but one of whose claims lacks such a review is
 | `not-applicable` | 33 | 17 |
 | statements | 251 | 139 |
 | of which bind a server | 221 | 125 |
+
+## Claims by review status
+
+Each claim of `claims.json`, under the bar of `README.md` (*Certified*):
+certified by an independent reader; needing a correction (A: precondition,
+observed effect or mutant) or a completion (B: a second value or path of a
+parametric clause), with the reviewer's finding in the claim; fixed by its
+author and awaiting an independent review; or not read under the bar.
+
+| Review status | MQTT 5.0 | MQTT 3.1.1 |
+| - | -: | -: |
+| certified | 105 | 74 |
+| needs-A | 26 | 9 |
+| needs-B | 60 | 25 |
+| fixed, awaiting review | 0 | 0 |
+| unreviewed | 2 | 2 |
+| claims | 193 | 110 |
 
 ## Open (0)
 

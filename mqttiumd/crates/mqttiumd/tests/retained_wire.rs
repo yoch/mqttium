@@ -33,6 +33,11 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    /// A broker with `extra` arguments after the usual ones.
+    fn start_with(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-retained-wire-{}-{}",
             std::process::id(),
@@ -48,6 +53,7 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -368,6 +374,37 @@ fn first_after_subscribe(broker: &Broker, level: u8, topic: &[u8], options: u8) 
     forwarded(&mut subscriber, level)
 }
 
+/// Every PUBLISH a new subscriber of `topic` reads when a live
+/// non-retained "live", then a non-retained "marker", are published right
+/// after its SUBACK, up to the marker: a retained replay sent before or
+/// after the live publication is among them.
+fn drained_after_subscribe(
+    broker: &Broker,
+    level: u8,
+    topic: &[u8],
+    options: u8,
+) -> Vec<Forwarded> {
+    let mut subscriber = connected(broker, level, b"late-subscriber");
+    subscribe(&mut subscriber, level, 1, topic, options, 1);
+    let mut publisher = connected(broker, level, b"live-publisher");
+    publish(&mut publisher, level, 40, topic, 1, false, b"live");
+    publish(&mut publisher, level, 41, topic, 1, false, b"marker");
+    let mut reads = Vec::new();
+    while reads.len() < 6 {
+        let read = forwarded(&mut subscriber, level);
+        let last = read.payload == b"marker";
+        reads.push(read);
+        if last {
+            break;
+        }
+    }
+    reads
+}
+
+fn payloads(reads: &[Forwarded]) -> Vec<Vec<u8>> {
+    reads.iter().map(|read| read.payload.clone()).collect()
+}
+
 #[test]
 fn retain_handling_2_sends_no_retained_message() {
     let broker = Broker::start();
@@ -381,46 +418,58 @@ fn retain_handling_2_sends_no_retained_message() {
         read.payload == b"kept" && read.first & 1 == 1,
         "conformance-guard: retained-stored ({read:02x?})"
     );
-    let read = first_after_subscribe(&broker, V5, b"r/h", 0x21);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: rh2-no-retained ({read:02x?})"
+    // Every delivery up to a marker published after the live one: the
+    // retained message may come neither before nor after it.
+    let reads = drained_after_subscribe(&broker, V5, b"r/h", 0x21);
+    assert!(
+        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: rh2-no-retained ({reads:02x?})"
     );
 }
 
-/// A subscriber of `r/c` already present, then "old" retained and an empty
-/// retained publication: what that subscriber reads (the two payloads, the
-/// empty one processed as a normal publication), and the first delivery of
-/// a later subscriber.
-fn cleared(level: u8) -> (Vec<Vec<u8>>, Forwarded) {
+/// A subscriber of `r/c` already present, then "old" retained (shown
+/// stored: a control subscriber gets it replayed with RETAIN 1) and an
+/// empty retained publication: what the first subscriber reads (the two
+/// payloads, the empty one processed as a normal publication), and every
+/// delivery of a later subscriber up to a marker.
+fn cleared(level: u8) -> (Vec<Vec<u8>>, Vec<Forwarded>) {
     let broker = Broker::start();
     let mut existing = connected(&broker, level, b"clear-existing");
     subscribe(&mut existing, level, 1, b"r/c", 0x01, 1);
     let mut publisher = connected(&broker, level, b"clear-publisher");
     publish(&mut publisher, level, 1, b"r/c", 1, true, b"old");
+    let mut control = connected(&broker, level, b"clear-control");
+    subscribe(&mut control, level, 1, b"r/c", 0x01, 1);
+    let stored = forwarded(&mut control, level);
+    assert!(
+        stored.payload == b"old" && stored.first & 1 == 1,
+        "conformance-guard: retained-stored ({stored:02x?})"
+    );
     publish(&mut publisher, level, 2, b"r/c", 1, true, b"");
     let live = vec![
         forwarded(&mut existing, level).payload,
         forwarded(&mut existing, level).payload,
     ];
-    (live, first_after_subscribe(&broker, level, b"r/c", 0x01))
+    (live, drained_after_subscribe(&broker, level, b"r/c", 0x01))
 }
 
 #[test]
 fn an_empty_retained_publish_removes_the_retained_message() {
-    let (live, read) = cleared(V5);
+    let (live, reads) = cleared(V5);
     assert!(
-        live == [b"old".to_vec(), Vec::new()] && read.payload == b"live",
-        "conformance-assert: cleared-no-retained (existing subscriber {live:02x?}; later one {read:02x?})"
+        live == [b"old".to_vec(), Vec::new()]
+            && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: cleared-no-retained (existing subscriber {live:02x?}; later one {reads:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_empty_retained_publish_removes_the_retained_message() {
-    let (live, read) = cleared(V311);
+    let (live, reads) = cleared(V311);
     assert!(
-        live == [b"old".to_vec(), Vec::new()] && read.payload == b"live",
-        "conformance-assert: legacy-cleared-no-retained (existing subscriber {live:02x?}; later one {read:02x?})"
+        live == [b"old".to_vec(), Vec::new()]
+            && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: legacy-cleared-no-retained (existing subscriber {live:02x?}; later one {reads:02x?})"
     );
 }
 
@@ -468,6 +517,7 @@ fn a_legacy_retained_replay_sets_retain_1() {
 /// replay read), then the same filter again at QoS 0 with Retain Handling
 /// 0 and a live publication sent once its SUBACK is read: the PUBLISHes
 /// read up to the fence on `r/f9`, as (first byte, payload).
+#[cfg(feature = "test-hooks")]
 fn identical_subscribe_replays(level: u8) -> Vec<(u8, Vec<u8>)> {
     identical_subscribe_replays_with(level, 1, 0)
 }
@@ -538,21 +588,170 @@ fn identical_subscribe_replays_with(level: u8, first: u8, again: u8) -> Vec<(u8,
     publishes
 }
 
+#[cfg(feature = "test-hooks")]
+/// Facility (c), live traffic during a subscription replacement: a
+/// publisher thread sends `STREAM` numbered QoS 1 publications on `r/n`
+/// back to back (each acknowledged) while the subscriber, holding `r/n` at
+/// QoS 1, sends the identical SUBSCRIBE once the 20th is acknowledged,
+/// then a fence on `r/f9`. Returns the numbers the subscriber read, in
+/// order, up to the fence, and whether the replacement was answered by its
+/// SUBACK among them.
+fn stream_during_replacement(level: u8) -> (Vec<u16>, bool) {
+    replacement_with_publications_held(level)
+}
+
+/// How many store commands of `point` have reached their test barrier.
+#[cfg(feature = "test-hooks")]
+fn barrier_hits(broker: &Broker, point: &str) -> usize {
+    let wanted = format!("\"point\":\"{point}\"");
+    std::fs::read_to_string(broker.dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("barrier_hit") && line.contains(&wanted))
+        .count()
+}
+
+/// Facility (c), with the overlap established by construction: the
+/// broker's test hook holds the replacement's store command at
+/// `subscription.prepared`; numbered QoS 1 publications 1 to `HELD` are
+/// written while it is held (so they enter during the replacement), the
+/// replacement is released, then publications up to `STREAM` follow. The
+/// numbers the subscriber read up to a fence, and whether the replacement
+/// was answered.
+#[cfg(feature = "test-hooks")]
+fn replacement_with_publications_held(level: u8) -> (Vec<u16>, bool) {
+    const HELD: u16 = 5;
+    const STREAM: u16 = 40;
+    const POINT: &str = "subscription.prepared";
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-replacement-control-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("control dir");
+    let control = dir.to_str().unwrap().to_owned();
+    let broker = Broker::start_with(&["--test-control", &control, "--test-pause", POINT]);
+    let release = || std::fs::write(dir.join(format!("release-{POINT}")), b"go").expect("release");
+    let mut subscriber = connected(&broker, level, b"stream-subscriber");
+    // The first two SUBSCRIBEs pass their barrier at once.
+    release();
+    subscribe(&mut subscriber, level, 1, b"r/n", 1, 1);
+    release();
+    subscribe(&mut subscriber, level, 2, b"r/f9", 1, 1);
+    let mut publisher = connected(&broker, level, b"stream-publisher");
+    let hits = barrier_hits(&broker, POINT);
+    subscriber.send(&subscribe_request(level, 3, b"r/n", 1));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while barrier_hits(&broker, POINT) == hits {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "conformance-guard: replacement-held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Written while the replacement is held: they enter during it.
+    for number in 1..=HELD {
+        let mut body = Vec::new();
+        bytes_field(b"r/n", &mut body);
+        body.extend_from_slice(&number.to_be_bytes());
+        if level == V5 {
+            body.push(0);
+        }
+        body.extend_from_slice(&number.to_be_bytes());
+        publisher.send(&packet(0x32, &body));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    release();
+    for number in 1..=HELD {
+        let read = publisher.read();
+        assert!(
+            matches!(&read, Read1::Packet(0x40, ack) if ack[..2] == number.to_be_bytes()),
+            "conformance-guard: held-publication-acknowledged ({number}: {read:02x?})"
+        );
+    }
+    for number in HELD + 1..=STREAM {
+        publish(
+            &mut publisher,
+            level,
+            number,
+            b"r/n",
+            1,
+            false,
+            &number.to_be_bytes(),
+        );
+    }
+    publish(
+        &mut publisher,
+        level,
+        STREAM + 1,
+        b"r/f9",
+        1,
+        false,
+        b"fence",
+    );
+    let (mut numbers, mut answered) = (Vec::new(), false);
+    loop {
+        match subscriber.read() {
+            Read1::Packet(0x90, body) if body[..2] == [0, 3] => answered = true,
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                let topic = body[2..2 + length].to_vec();
+                let mut at = 2 + length;
+                if first & 6 != 0 {
+                    subscriber.send(&packet(0x40, &body[at..at + 2]));
+                    at += 2;
+                }
+                if level == V5 {
+                    let (properties, used) = read_varint(&body[at..]);
+                    at += used + properties;
+                }
+                if topic == b"r/f9" {
+                    break;
+                }
+                numbers.push(u16::from_be_bytes([body[at], body[at + 1]]));
+            }
+            other => panic!("conformance-guard: stream-packet ({other:02x?})"),
+        }
+        assert!(
+            numbers.len() <= 2 * usize::from(STREAM),
+            "conformance-guard: bounded"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    (numbers, answered)
+}
+
+#[cfg(feature = "test-hooks")]
+/// Every number of the stream once, in order.
+fn uninterrupted(numbers: &[u16]) -> bool {
+    numbers.iter().copied().eq(1..=40)
+}
+
+// Holds the replacement at a test barrier: built with `test-hooks`.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn a_legacy_identical_subscribe_replaces_and_replays() {
-    assert_eq!(
-        identical_subscribe_replays(V311),
-        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
-        "conformance-assert: resubscribe-replaces"
+    let replays = identical_subscribe_replays(V311);
+    let (numbers, answered) = stream_during_replacement(V311);
+    assert!(
+        replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
+            && answered
+            && uninterrupted(&numbers),
+        "conformance-assert: resubscribe-replaces (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
     );
 }
 
+// Holds the replacement at a test barrier: built with `test-hooks`.
+#[cfg(feature = "test-hooks")]
 #[test]
 fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() {
-    assert_eq!(
-        identical_subscribe_replays(V5),
-        [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())],
-        "conformance-assert: rh0-resubscribe-resends"
+    let replays = identical_subscribe_replays(V5);
+    let (numbers, answered) = stream_during_replacement(V5);
+    assert!(
+        replays == [(0x31, b"kept".to_vec()), (0x30, b"live".to_vec())]
+            && answered
+            && uninterrupted(&numbers),
+        "conformance-assert: rh0-resubscribe-resends (replays {replays:02x?}; stream during the replacement {numbers:?}, answered {answered})"
     );
 }
 
@@ -594,19 +793,19 @@ fn a_legacy_new_subscription_gets_the_retained_message() {
 
 #[test]
 fn an_empty_retained_publish_is_not_stored() {
-    let (_, read) = cleared(V5);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: empty-retained-not-stored ({read:02x?})"
+    let (_, reads) = cleared(V5);
+    assert!(
+        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: empty-retained-not-stored ({reads:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_empty_retained_publish_is_not_stored() {
-    let (_, read) = cleared(V311);
-    assert_eq!(
-        read.payload, b"live",
-        "conformance-assert: legacy-empty-retained-not-stored ({read:02x?})"
+    let (_, reads) = cleared(V311);
+    assert!(
+        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: legacy-empty-retained-not-stored ({reads:02x?})"
     );
 }
 
@@ -645,6 +844,14 @@ fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
     let broker = Broker::start();
     let mut publisher = connected(&broker, V311, b"q0-publisher");
     publish(&mut publisher, V311, 1, b"r/z", 1, true, b"old");
+    // "old" is stored: a control subscriber gets it replayed with RETAIN 1.
+    let mut control = connected(&broker, V311, b"q0-control");
+    subscribe(&mut control, V311, 1, b"r/z", 1, 1);
+    let stored = forwarded(&mut control, V311);
+    assert!(
+        stored.payload == b"old" && stored.first & 1 == 1,
+        "conformance-guard: retained-stored ({stored:02x?})"
+    );
     // A QoS 0 retained "new", then, on the same connection, a SUBSCRIBE of
     // the topic: the replay it gets is read after the SUBACK.
     let mut body = Vec::new();
@@ -654,10 +861,22 @@ fn a_legacy_qos0_retained_publish_discards_the_retained_message() {
     subscribe(&mut publisher, V311, 2, b"r/z", 1, 1);
     let mut live = connected(&broker, V311, b"q0-live");
     publish(&mut live, V311, 40, b"r/z", 1, false, b"live");
-    let read = forwarded(&mut publisher, V311);
+    publish(&mut live, V311, 41, b"r/z", 1, false, b"marker");
+    // Every delivery up to the marker: "old" may come neither before nor
+    // after the live one.
+    let mut reads = Vec::new();
+    while reads.len() < 6 {
+        let read = forwarded(&mut publisher, V311);
+        let last = read.payload == b"marker";
+        reads.push(read);
+        if last {
+            break;
+        }
+    }
     assert!(
-        read.payload != b"old",
-        "conformance-assert: legacy-qos0-retained-discards ({read:02x?})"
+        reads.last().is_some_and(|read| read.payload == b"marker")
+            && reads.iter().all(|read| read.payload != b"old"),
+        "conformance-assert: legacy-qos0-retained-discards ({reads:02x?})"
     );
 }
 
