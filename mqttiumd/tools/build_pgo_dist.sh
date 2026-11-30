@@ -184,7 +184,7 @@ def fail(message):
     raise SystemExit(f"build_pgo_dist: {message}")
 
 
-def campaign_rows(path):
+def campaign_rows(path, saturation=False):
     if not path.exists():
         fail(f"{path} was not written")
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -196,6 +196,10 @@ def campaign_rows(path):
         if "deliv_fast_mps" in row:  # matrix driver
             bad = {k: row[k] for k in ("disconnects_fast", "acked_refused_fast", "acked_refused_large",
                                        "invalid") if row[k]}
+            # At saturation a host whose generator cannot drain the subscriber (one generator CPU)
+            # gets Quota exceeded (0x97) answers: the broker's overload answer, not a lost message.
+            if saturation and row["acked_refused_fast"] and row.get("refused_0x97") == row["acked_refused_fast"]:
+                del bad["acked_refused_fast"]
             if row["delivered_fast"] == 0:
                 bad["delivered_fast"] = 0
         else:  # pairs driver
@@ -216,10 +220,11 @@ def last_json(text):
     return json.loads(lines[-1])
 
 
-def check(kind, argv, stdout, shape_out):
+def check(kind, argv, stdout, shape_out, saturation=False):
     if kind == "campaign":
-        rows, problems = campaign_rows(Path(argv[argv.index("--out") + 1]))
-        return {"rows": len(rows)}, problems
+        rows, problems = campaign_rows(Path(argv[argv.index("--out") + 1]), saturation)
+        quota = sum(r.get("refused_0x97", 0) for r in rows if "deliv_fast_mps" in r)
+        return {"rows": len(rows), **({"quota_refusals_0x97": quota} if quota else {})}, problems
     if kind == "qos0":
         r = last_json(stdout)
         problems = [f"closed_subscribers={r['closed_subscribers']}"] if r["closed_subscribers"] else []
@@ -304,7 +309,8 @@ for shape in manifest["training"]:
                 f"$ {' '.join(argv)}\n--- stdout\n{proc.stdout}\n--- stderr\n{proc.stderr}")
             if proc.returncode != 0:
                 fail(f"{sid} run {index} exited {proc.returncode}; see {shape_out}/run-{index}.log")
-            summary, problems = check(run["check"], argv, proc.stdout, shape_out)
+            summary, problems = check(run["check"], argv, proc.stdout, shape_out,
+                                      shape["regime"] == "saturation")
             if problems:
                 fail(f"{sid} run {index}: {'; '.join(problems)}")
             runs.append({"argv": argv, "seconds": round(time.monotonic() - started, 1), "summary": summary})
