@@ -102,6 +102,160 @@
         "runtime": "suback-v311-unstorable-code"
       },
       "mutant_does": "A 3.1.1 filter longer than the profile is answered 0x97"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-19",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "connack-reason-string-within-limit",
+      "mutant": {
+        "runtime": "connack-reason-string"
+      },
+      "mutant_does": "Every CONNACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-20",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "connack-user-property-within-limit",
+      "mutant": {
+        "runtime": "connack-user-property"
+      },
+      "mutant_does": "Every CONNACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.4.2-2",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "puback-reason-string-within-limit",
+      "mutant": {
+        "runtime": "puback-reason-string"
+      },
+      "mutant_does": "Every PUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.4.2-3",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "puback-user-property-within-limit",
+      "mutant": {
+        "runtime": "puback-user-property"
+      },
+      "mutant_does": "Every PUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.5.2-2",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "pubrec-reason-string-within-limit",
+      "mutant": {
+        "runtime": "pubrec-reason-string"
+      },
+      "mutant_does": "Every PUBREC carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.5.2-3",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "pubrec-user-property-within-limit",
+      "mutant": {
+        "runtime": "pubrec-user-property"
+      },
+      "mutant_does": "Every PUBREC carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.9.2-1",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "suback-reason-string-within-limit",
+      "mutant": {
+        "runtime": "suback-reason-string"
+      },
+      "mutant_does": "Every SUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.9.2-2",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "suback-user-property-within-limit",
+      "mutant": {
+        "runtime": "suback-user-property"
+      },
+      "mutant_does": "Every SUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.14.2-3",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "disconnect-reason-string-within-limit",
+      "mutant": {
+        "runtime": "disconnect-reason-string"
+      },
+      "mutant_does": "Every DISCONNECT carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.14.2-4",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "disconnect-user-property-within-limit",
+      "mutant": {
+        "runtime": "disconnect-user-property"
+      },
+      "mutant_does": "Every DISCONNECT carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.2-24",
+      "witness": {
+        "kind": "wire",
+        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
+        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+      },
+      "assertion": "closed-without-oversized-connack",
+      "mutant": {
+        "runtime": "sink-size-check-lifted"
+      },
+      "mutant_does": "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing"
     }
   ]
 }

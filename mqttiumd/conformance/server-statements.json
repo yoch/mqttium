@@ -564,6 +564,10 @@
         "status": "covered",
         "evidence": [
           {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "closed-without-oversized-connack"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "a_refusal_never_exceeds_a_validated_connects_tiny_packet_limit"
           },
@@ -580,7 +584,8 @@
             "test": "a_tiny_nonzero_peer_limit_is_retained_for_the_writer"
           }
         ],
-        "note": "A refusal larger than the client's limit is not written, and a PUBLISH above it is never emitted. See MQTT-3.1.2-25 for what happens instead."
+        "note": "A refusal larger than the client's limit is not written, and a PUBLISH above it is never emitted (see MQTT-3.1.2-25 for what happens instead). Witnessed on the wire (`properties/diagnostics-within-maximum-packet-size-v5#closed-without-oversized-connack`, runtime mutant `sink-size-check-lifted`): a client announcing 23 bytes, less than the 24-byte CONNACK, is closed without receiving any packet. Partial (regrade of 7d334bd8, kept): the assembled SUBACK over the limit (`runtime.rs`, `outgoing_packet_limit`, 20 filters at 24 bytes: closed without a SUBACK, observed but not witnessed by a claim), the other server DISCONNECT sites and the sharded writer have no claim of their own.",
+        "evidence_kind": "partial"
       },
       {
         "id": "MQTT-3.1.2-25",
@@ -1189,17 +1194,31 @@
         "id": "MQTT-3.2.2-19",
         "feature": "connack",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features`, `session_refusal_never_invents_a_session_or_a_success_reason` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "connack-reason-string-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `connack-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.2.2-20",
         "feature": "connack",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features`, `session_refusal_never_invents_a_session_or_a_success_reason` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Both CONNACK layouts are compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "connack-user-property-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#connack-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the success CONNACK (24 bytes, an exact fit: any property, even the shortest, would overflow), and no CONNACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `connack-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.2.2-21",
@@ -1885,17 +1904,31 @@
         "id": "MQTT-3.4.2-2",
         "feature": "qos1",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `puback_encodes_only_reasons_valid_for_its_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "puback-reason-string-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#puback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBACK (reason 0x10, 5 bytes) of a QoS 1 PUBLISH nobody subscribes to, and no PUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `puback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.4.2-3",
         "feature": "qos1",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `puback_encodes_only_reasons_valid_for_its_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBACK layouts are compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "puback-user-property-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#puback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBACK (reason 0x10, 5 bytes) of a QoS 1 PUBLISH nobody subscribes to, and no PUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `puback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.5.2-1",
@@ -1918,17 +1951,31 @@
         "id": "MQTT-3.5.2-2",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "pubrec-reason-string-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#pubrec-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBREC (4 bytes) of a QoS 2 PUBLISH, whose exchange then completes, and no PUBREC carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `pubrec-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.5.2-3",
         "feature": "qos2",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `outbound_frames_are_mqtt5_and_advertise_only_implemented_features` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. Only the successful PUBREC layout is compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "pubrec-user-property-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#pubrec-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBREC (4 bytes) of a QoS 2 PUBLISH, whose exchange then completes, and no PUBREC carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `pubrec-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.6.1-1",
@@ -2249,17 +2296,31 @@
         "id": "MQTT-3.9.2-1",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "suback-reason-string-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `suback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.9.2-2",
         "feature": "subscribe",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The SUBACK layout is compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "suback-user-property-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#suback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives a one-filter SUBACK (6 bytes) and the SUBACK of 19 filters assembled from its parts (24 bytes, an exact fit), and no SUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `suback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.9.3-1",
@@ -2364,9 +2425,12 @@
         "id": "MQTT-3.10.4-3",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "open",
+        "status": "implemented-untested",
         "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent."
+        "note": "Regrade of 7d334bd8: the former citation `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` was wrong (the item is first claimed after the UNSUBSCRIBE, so no transmission had started) and is withdrawn. The UNSUBSCRIBE changes routes only (`subscription_changes`, applied at `Change::ControlEnd`); an outgoing exchange already started is held by the session's delivery state, which it does not touch. Observed on a socket on 30 November 2026 at level 5 (a probe, not a witness): a QoS 1 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBACK accepted; a QoS 2 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBREC answered by PUBREL. The witness is design 2 of lot 13 slice 3.",
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        ]
       },
       {
         "id": "MQTT-3.10.4-4",
@@ -2571,17 +2635,31 @@
         "id": "MQTT-3.14.2-3",
         "feature": "disconnect",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `session_refusal_never_invents_a_session_or_a_success_reason`, `a_refusal_never_sends_a_reason_from_the_wrong_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "disconnect-reason-string-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `disconnect-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.14.2-4",
         "feature": "disconnect",
         "applies_to_server": true,
-        "status": "open",
-        "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `session_refusal_never_invents_a_session_or_a_success_reason`, `a_refusal_never_sends_a_reason_from_the_wrong_packet_role` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The DISCONNECT layout is compared whole."
+        "status": "covered",
+        "evidence": [
+          {
+            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "assertion": "disconnect-user-property-within-limit"
+          }
+        ],
+        "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#disconnect-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the DISCONNECT 0x81 (4 bytes) of both server encoders: a PINGREQ with reserved flags refused by the framing (`codec::disconnect_reason`) and a SUBSCRIBE with reserved option bits refused by the decoder (`codec::refusal`), each followed by the close, and no DISCONNECT carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `disconnect-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
+        "evidence_kind": "direct",
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.14.4-1",
@@ -4935,9 +5013,12 @@
         "id": "MQTT-3.10.4-3",
         "feature": "unsubscribe",
         "applies_to_server": true,
-        "status": "open",
+        "status": "implemented-untested",
         "evidence": [],
-        "note": "Evidence withdrawn (regrade of 7d334bd8, lot 13 slice 1): the cited test(s) `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` do not set up the precondition of the statement, so the row has no test until its witness exists; open, not a known defect. Previous note: Core level: a delivery admitted before the UNSUBSCRIBE is still claimed and sent."
+        "note": "Regrade of 7d334bd8: the former citation `product_pubsub_filter_replacement_and_removal_preserve_preexisting_work` was wrong (the item is first claimed after the UNSUBSCRIBE, so no transmission had started) and is withdrawn. The UNSUBSCRIBE changes routes only (`subscription_changes`, applied at `Change::ControlEnd`); an outgoing exchange already started is held by the session's delivery state, which it does not touch. Observed on a socket on 30 November 2026 at level 4 (a probe, not a witness): a QoS 1 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBACK accepted; a QoS 2 PUBLISH sent, then UNSUBSCRIBE and UNSUBACK, then PUBREC answered by PUBREL. The witness is design 2 of lot 13 slice 3.",
+        "code": [
+          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes"
+        ]
       },
       {
         "id": "MQTT-3.10.4-4",

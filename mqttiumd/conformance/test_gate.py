@@ -376,7 +376,7 @@ class Checker(unittest.TestCase):
         row = next(e for e in register["versions"]["5.0"] if e.get("certification") == "certified")
         del row["certification"]
         register_path.write_text(json.dumps(register))
-        self.assertTrue(any("the row is not certified" in e for e in self.errors()))
+        self.assertTrue(any("neither certified nor a covered partial row" in e for e in self.errors()))
 
     def test_a_claim_whose_mutant_touches_a_test_is_refused(self):
         claims_path = self.root / check.CLAIMS

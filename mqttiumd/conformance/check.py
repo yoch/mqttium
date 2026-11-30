@@ -422,9 +422,16 @@ def check_entry(root: Path, version: str, entry, errors: list[str], keyed=None, 
             claims = certified_claims(version, entry, keyed or {}, where, errors)
             if certified is not None:
                 certified.extend(claims)
+        elif cited and entry["status"] == "covered" and entry.get("evidence_kind") == "partial":
+            # A witnessed claim on a partial row: kept to its receipt like a
+            # certified one, and the row stays partial (its note names the
+            # case no claim covers).
+            claims = certified_claims(version, entry, keyed or {}, where, errors)
+            if certified is not None:
+                certified.extend(claims)
         elif cited:
             errors.append(f"{where}: an assertion-keyed citation is certification evidence; "
-                          f"the row is not certified")
+                          f"the row is neither certified nor a covered partial row")
 
 
 def check_receipts(root: Path, claims: list[dict], directory: Path, errors: list[str]) -> None:
