@@ -223,9 +223,9 @@
   {
     "id": "will/abrupt-close-qos2-v5",
     "class": "profile-refused",
-    "difference": "Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with CONNACK 0x83 (the code MQTT-3.2.2-12 recommends is 0x9B).",
+    "difference": "Mosquitto accepts a QoS 2 Will and publishes it on abrupt close; mqttiumd supports QoS 1 Wills only and refuses the CONNECT with CONNACK 0x9B (QoS not supported, the code MQTT-3.2.2-12 recommends).",
     "lot": "Will messages beyond QoS 1 without delay: Will QoS 0 and 2, Will Delay Interval",
-    "fingerprint": "af83dd101364a6f7"
+    "fingerprint": "2232222b27b95c82"
   },
   {
     "id": "will/delay-interval-v5",

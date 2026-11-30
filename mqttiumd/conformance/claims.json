@@ -87,7 +87,13 @@
       "mutant": {
         "runtime": "suback-v311-reason-passthrough"
       },
-      "mutant_does": "The 3.1.1 SUBACK encoder writes the core's MQTT 5 failure code"
+      "mutant_does": "The 3.1.1 SUBACK encoder writes the core's MQTT 5 failure code",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+      }
     },
     {
       "version": "3.1.1",
@@ -101,7 +107,13 @@
       "mutant": {
         "runtime": "suback-v311-unstorable-code"
       },
-      "mutant_does": "A 3.1.1 filter longer than the profile is answered 0x97"
+      "mutant_does": "A 3.1.1 filter longer than the profile is answered 0x97",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 grants `$share/g/t` (shared subscriptions also at level 4) and the 1100-byte filter (0x01 each), so no failure code is produced to compare; which filters fail is the server's, and this witness's failures are the profile's."
+      }
     },
     {
       "version": "5.0",
@@ -255,7 +267,13 @@
       "mutant": {
         "runtime": "sink-size-check-lifted"
       },
-      "mutant_does": "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing"
+      "mutant_does": "The sink writes a control frame larger than the peer's Maximum Packet Size instead of closing",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4's success CONNACK is 16 bytes, below the 23-byte cap, so the witness's guard (a CONNACK larger than the cap) does not hold; the 24-byte CONNACK is this broker's layout."
+      }
     },
     {
       "version": "5.0",
@@ -901,7 +919,13 @@
       "mutant": {
         "runtime": "will-qos2-accepted"
       },
-      "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted"
+      "mutant_does": "An MQTT 5 CONNECT with Will QoS 2, beyond the profile, is accepted",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "5.0",
@@ -986,7 +1010,13 @@
       "mutant": {
         "runtime": "legacy-long-client-id-not-authorized"
       },
-      "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2"
+      "mutant_does": "A 3.1.1 ClientId longer than the profile is refused with return code 5 instead of 2",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 accepts a 1025-byte ClientId (CONNACK 0); the statement applies only if the server rejects the ClientId, and this witness's rejection is the profile's 1024-byte bound."
+      }
     },
     {
       "version": "3.1.1",
@@ -1003,7 +1033,13 @@
       "mutant": {
         "runtime": "legacy-refusal-kept-open"
       },
-      "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open"
+      "mutant_does": "A 3.1.1 CONNACK refusal is written but the connection stays open",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 accepts an empty ClientId with CleanSession 1 (MQTT-3.1.3-6 allows it); the witness's refusal is this profile's choice."
+      }
     },
     {
       "version": "3.1.1",
@@ -1122,7 +1158,13 @@
       "mutant": {
         "runtime": "utf8-overlong-accepted"
       },
-      "mutant_does": "A received string holding an overlong two-byte encoding is accepted"
+      "mutant_does": "A received string holding an overlong two-byte encoding is accepted",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The guard (a well-formed User Name refused 0x04, which makes the close the decoder's) is this profile's: Mosquitto 2.1.4 accepts the User Name, so the ill-formed case is not compared."
+      }
     },
     {
       "version": "3.1.1",
@@ -1292,7 +1334,13 @@
       "mutant": {
         "runtime": "pubrel-header-0x60"
       },
-      "mutant_does": "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010"
+      "mutant_does": "The MQTT 5 PUBREL is written with fixed-header flags 0000 instead of 0010",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The witness needs a server DISCONNECT after a PINGREQ with Remaining Length 1; Mosquitto 2.1.4 closes without one (a DISCONNECT is a MAY, MQTT 5.0 4.13), so its flags are not compared. Every other packet type Mosquitto wrote had the required flags before that point."
+      }
     },
     {
       "version": "3.1.1",
@@ -1462,7 +1510,13 @@
       "mutant": {
         "runtime": "will-qos-reason-unspecific"
       },
-      "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B"
+      "mutant_does": "A CONNECT with Will QoS 2 is refused with 0x83 instead of 0x9B",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "unrelated-failure",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "5.0",
@@ -1904,7 +1958,13 @@
       "mutant": {
         "runtime": "refused-input-read"
       },
-      "mutant_does": "The input of a refused MQTT 5 connection is still read"
+      "mutant_does": "The input of a refused MQTT 5 connection is still read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "5.0",
@@ -1921,7 +1981,13 @@
       "mutant": {
         "runtime": "client-id-refusal-kept-open"
       },
-      "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open"
+      "mutant_does": "A connection whose empty ClientID was refused by CONNACK 0x85 stays open",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 accepts an empty ClientId with Clean Start 1 and assigns one (Assigned Client Identifier), which MQTT 5.0 3.1.3.1 allows; the witness's refusal is this profile's choice."
+      }
     },
     {
       "version": "3.1.1",
@@ -2176,7 +2242,13 @@
       "mutant": {
         "runtime": "auth-flags-0001-accepted"
       },
-      "mutant_does": "An AUTH with flags 0001 is read"
+      "mutant_does": "An AUTH with flags 0001 is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers an AUTH with flags 0001 with DISCONNECT 0x82 (Protocol Error), not as malformed (0x81 or a close) as the statement requires; it may check for the missing Authentication Method first."
+      }
     },
     {
       "version": "5.0",
@@ -2261,7 +2333,13 @@
       "mutant": {
         "runtime": "empty-subscribe-accepted"
       },
-      "mutant_does": "A SUBSCRIBE without a filter is read"
+      "mutant_does": "A SUBSCRIBE without a filter is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers a SUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.8.3 calls it a Protocol Error (0x82)."
+      }
     },
     {
       "version": "5.0",
@@ -2278,7 +2356,13 @@
       "mutant": {
         "runtime": "empty-unsubscribe-accepted"
       },
-      "mutant_does": "An UNSUBSCRIBE without a filter is read"
+      "mutant_does": "An UNSUBSCRIBE without a filter is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers an UNSUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.10.3 calls it a Protocol Error (0x82)."
+      }
     },
     {
       "version": "3.1.1",
@@ -2346,7 +2430,13 @@
       "mutant": {
         "runtime": "filter-hash-misplaced-accepted"
       },
-      "mutant_does": "A misplaced # is accepted in a Topic Filter"
+      "mutant_does": "A misplaced # is accepted in a Topic Filter",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 refuses the filter with DISCONNECT 0x81 (Malformed Packet); the witness also pins the reason to 0x82 (Protocol Error) or a bare close. The statement names no reason code; the 0x81/0x82 boundary for a misplaced wildcard is a reading (MQTT 5.0 1.2), which this witness fixes."
+      }
     },
     {
       "version": "5.0",
@@ -2363,7 +2453,13 @@
       "mutant": {
         "runtime": "filter-plus-misplaced-accepted"
       },
-      "mutant_does": "A + not filling its level is accepted in a Topic Filter"
+      "mutant_does": "A + not filling its level is accepted in a Topic Filter",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "As MQTT-4.7.1-1: Mosquitto 2.1.4 refuses with DISCONNECT 0x81; the witness pins 0x82 or a close, a reading the statement leaves open."
+      }
     },
     {
       "version": "3.1.1",
@@ -2414,7 +2510,13 @@
       "mutant": {
         "runtime": "share-name-wildcard-accepted"
       },
-      "mutant_does": "A ShareName may hold + or #"
+      "mutant_does": "A ShareName may hold + or #",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
+      }
     },
     {
       "version": "5.0",
@@ -2431,7 +2533,13 @@
       "mutant": {
         "runtime": "share-name-empty-accepted"
       },
-      "mutant_does": "A ShareName may be empty"
+      "mutant_does": "A ShareName may be empty",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 grants `$share//t` (SUBACK 0x01): an empty ShareName, which the statement forbids."
+      }
     },
     {
       "version": "5.0",
@@ -2839,7 +2947,13 @@
       "mutant": {
         "runtime": "keep-alive-factor-doubled"
       },
-      "mutant_does": "The silence limit is three Keep Alive instead of one and a half"
+      "mutant_does": "The silence limit is three Keep Alive instead of one and a half",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 enforces the client's Keep Alive of 1 s, but closes the silent client 5 to 6 s after its last packet, outside the witness's 1.5 to 2.5 s window (MQTT-3.1.2-22: within one and a half times the Keep Alive)."
+      }
     },
     {
       "version": "5.0",
@@ -2856,7 +2970,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7.mutant"
       },
-      "mutant_does": "A started QoS 1 delivery is subject to Message Expiry"
+      "mutant_does": "A started QoS 1 delivery is subject to Message Expiry",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 resumes the session (Session Present 1) but does not send the expired, unacknowledged QoS 1 PUBLISH again: it applies Message Expiry to a PUBLISH it has sent, contrary to MQTT-4.4.0-1 (resend unacknowledged PUBLISH packets) for QoS 1."
+      }
     },
     {
       "version": "5.0",
@@ -2958,7 +3078,13 @@
       "mutant": {
         "runtime": "legacy-live-retain-kept"
       },
-      "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left"
+      "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 forwards the live retained publication with RETAIN 1 to a level-4 client on a subscription made at level 5 with Retain As Published; the statement requires RETAIN 0 on a 3.1.1 established subscription."
+      }
     },
     {
       "version": "3.1.1",
@@ -3162,7 +3288,13 @@
       "mutant": {
         "runtime": "empty-filter-accepted"
       },
-      "mutant_does": "An empty Topic Filter is read"
+      "mutant_does": "An empty Topic Filter is read",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 refuses the empty filter with DISCONNECT 0x81; the witness pins 0x82 or a close. The statement names no reason code."
+      }
     },
     {
       "version": "3.1.1",
@@ -3247,7 +3379,13 @@
       "mutant": {
         "runtime": "refusal-session-present"
       },
-      "mutant_does": "A refusal CONNACK has Session Present 1"
+      "mutant_does": "A refusal CONNACK has Session Present 1",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "3.1.1",
@@ -3264,7 +3402,13 @@
       "mutant": {
         "runtime": "legacy-refusal-session-present"
       },
-      "mutant_does": "A 3.1.1 refusal CONNACK has Session Present 1"
+      "mutant_does": "A 3.1.1 refusal CONNACK has Session Present 1",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "The witness's refused CONNECT (a stimulus this profile refuses) is accepted by Mosquitto 2.1.4 with Session Present 1, so no refusal is read; which CONNECTs are refused is the server's."
+      }
     },
     {
       "version": "5.0",
@@ -3281,7 +3425,13 @@
       "mutant": {
         "runtime": "disconnect-flags-0001-accepted"
       },
-      "mutant_does": "A DISCONNECT with flags 0001 is read as a normal DISCONNECT"
+      "mutant_does": "A DISCONNECT with flags 0001 is read as a normal DISCONNECT",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "reference-deviates",
+        "note": "Mosquitto 2.1.4 answers a DISCONNECT with reserved flags with DISCONNECT 0x82; the statement requires 0x81 (Malformed Packet). The Will half was not compared."
+      }
     },
     {
       "version": "3.1.1",
@@ -4165,7 +4315,13 @@
       "mutant": {
         "runtime": "protocol-error-disconnect-kept-open"
       },
-      "mutant_does": "The connection stays open after the broker sends DISCONNECT 0x82"
+      "mutant_does": "The connection stays open after the broker sends DISCONNECT 0x82",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "reference-deviates",
+        "note": "The guard's stimulus (Subscription Options with Maximum QoS 3, a Protocol Error by MQTT 5.0 3.8.3.1) is answered 0x81 by Mosquitto 2.1.4 instead of 0x82, so the close that follows is not compared."
+      }
     },
     {
       "version": "5.0",
@@ -4301,7 +4457,13 @@
       "mutant": {
         "runtime": "will-qos-refusal-kept-open"
       },
-      "mutant_does": "A CONNACK 0x9B refusal is not followed by the close"
+      "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "guard-not-reached",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
+      }
     },
     {
       "version": "5.0",
@@ -4505,7 +4667,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
       },
-      "mutant_does": "Overlapping subscriptions give the lowest QoS"
+      "mutant_does": "Overlapping subscriptions give the lowest QoS",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "Mosquitto 2.1.4 sends one copy per matching subscription, QoS 0 for q/t first then QoS 1 for q/+, which MQTT 5.0 3.3.4 allows (further copies MAY be sent); the witness reads the first copy only, so it encodes this broker's single delivery at the maximum QoS."
+      }
     },
     {
       "version": "3.1.1",
@@ -4522,7 +4690,13 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.4-2.mutant"
       },
-      "mutant_does": "Overlapping subscriptions give the lowest QoS"
+      "mutant_does": "Overlapping subscriptions give the lowest QoS",
+      "reference": {
+        "mosquitto": "2.1.4",
+        "result": "failed-at-assertion",
+        "class": "witness-encodes-broker-choice",
+        "note": "As MQTT 5.0 MQTT-3.3.4-2: Mosquitto 2.1.4 sends a QoS 0 copy then a QoS 1 copy (allowed, 3.1.1 section 3.3.5); the witness's first-copy reading encodes this broker's single delivery."
+      }
     },
     {
       "version": "5.0",
