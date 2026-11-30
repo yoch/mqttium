@@ -503,7 +503,7 @@
     },
     {
       "version": "3.1.1",
-      "statement": "MQTT-3.10.4-5",
+      "statement": "MQTT-3.10.4-4",
       "witness": {
         "kind": "native",
         "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
@@ -518,9 +518,9 @@
       },
       "mutant_does": "An UNSUBACK carries the identifier after the one of its UNSUBSCRIBE",
       "review": {
-        "verdict": "different",
-        "source": "audit:random-sample-40 (4a935bef)",
-        "note": "Asserts the UNSUBACK identifier (MQTT-3.10.4-4), not an answer where nothing is deleted; the mutant shifts every UNSUBACK identifier"
+        "verdict": "sound",
+        "source": "fixed: reattributed from MQTT-3.10.4-5 after audit:random-sample-40",
+        "excludes": "An UNSUBACK whose Packet Identifier is not that of its UNSUBSCRIBE (3.1.1 puts this requirement in MQTT-3.10.4-4)"
       }
     },
     {

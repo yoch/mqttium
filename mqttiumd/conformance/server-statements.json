@@ -6652,6 +6652,11 @@
             "assertion": "legacy-unsuback-sent"
           },
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
+            "test": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v311",
+            "assertion": "unsuback-same-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "an_unsubscribe_of_a_filter_that_cannot_be_subscribed_is_acknowledged_in_3_1_1"
           },
@@ -6671,7 +6676,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_is_answered_with_an_unsuback`, level 4): an UNSUBSCRIBE of identifier 0x0304 is answered with the UNSUBACK [0x03, 0x04]; the identifier half is also MQTT-2.3.1-7 (`legacy-unsuback-sent`). Runtime mutant `legacy-unsuback-written-as-suback`. Previous note: The independent audit of 8e4303d and the reading of this register found three UNSUBSCRIBE requests closed without an UNSUBACK: a `$share/` filter, more than eight filters, a filter longer than 1,024 bytes. All three are now acknowledged: the first by the result 0x8F the 3.1.1 encoder accepts, the second served as unit requests, the third answered as a filter that holds no subscription. Partial: the socket test sends nine and ten filters, among them one that cannot be stored; no Rust test compares the identifier of an ordinary single-filter UNSUBACK with its request (the bench does)."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_is_answered_with_an_unsuback`, level 4): an UNSUBSCRIBE of identifier 0x0304 is answered with the UNSUBACK [0x03, 0x04]; the identifier half is also MQTT-2.3.1-7 (`legacy-unsuback-sent`). Runtime mutant `legacy-unsuback-written-as-suback`. Previous note: The independent audit of 8e4303d and the reading of this register found three UNSUBSCRIBE requests closed without an UNSUBACK: a `$share/` filter, more than eight filters, a filter longer than 1,024 bytes. All three are now acknowledged: the first by the result 0x8F the 3.1.1 encoder accepts, the second served as unit requests, the third answered as a filter that holds no subscription. Partial: the socket test sends nine and ten filters, among them one that cannot be stored; no Rust test compares the identifier of an ordinary single-filter UNSUBACK with its request (the bench does). Also certified on the identifier (`unsubscribe_wire.rs::an_unsuback_carries_the_identifier_of_its_unsubscribe_v311`, `unsuback-same-identifier`, diff mutant `MQTT-3.10.4-5-identifier.mutant`), moved here from MQTT-3.10.4-5 in the last wave of lot 13."
       },
       {
         "id": "MQTT-3.10.4-5",
@@ -6685,11 +6690,6 @@
             "assertion": "unsuback-answers"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/unsubscribe_wire.rs",
-            "test": "an_unsuback_carries_the_identifier_of_its_unsubscribe_v311",
-            "assertion": "unsuback-same-identifier"
-          },
-          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -6699,8 +6699,8 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
-        "note": "Certified on the wire at level 4 (`unsubscribe_wire.rs`): an UNSUBSCRIBE (identifier 0x1235) of two filters the session never subscribed to, followed by PINGREQ, is answered by an UNSUBACK before the PINGRESP (`unsuback-answers`, mutant `MQTT-3.10.4-5-answered.mutant`: no UNSUBACK when nothing was deleted) and that UNSUBACK carries 0x1235 (`unsuback-same-identifier`, mutant `MQTT-3.10.4-5-identifier.mutant`: the next identifier); whole body [0x12,0x35]. Earlier citations stay as complementary evidence. Previous note: An UNSUBSCRIBE that removes nothing gives the result 0x11, which the 3.1.1 encoder writes as a plain UNSUBACK."
+        "certification": "certified",
+        "note": "Certified on the wire at level 4 (`unsubscribe_wire.rs`): an UNSUBSCRIBE (identifier 0x1235) of two filters the session never subscribed to, followed by PINGREQ, is answered by an UNSUBACK before the PINGRESP (`unsuback-answers`, mutant `MQTT-3.10.4-5-answered.mutant`: no UNSUBACK when nothing was deleted) and that UNSUBACK carries 0x1235 (`unsuback-same-identifier`, mutant `MQTT-3.10.4-5-identifier.mutant`: the next identifier); whole body [0x12,0x35]. Earlier citations stay as complementary evidence. Previous note: An UNSUBSCRIBE that removes nothing gives the result 0x11, which the 3.1.1 encoder writes as a plain UNSUBACK. The identifier claim `unsuback-same-identifier` was moved to MQTT-3.10.4-4 in the last wave of lot 13: in 3.1.1 the identifier is that statement's requirement."
       },
       {
         "id": "MQTT-3.10.4-6",
