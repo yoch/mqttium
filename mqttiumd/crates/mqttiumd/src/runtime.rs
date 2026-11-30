@@ -3280,7 +3280,11 @@ impl Runtime<'_> {
                         )
                     };
                     inline_accepted = accepted;
-                    inline_changed = sink.session_change.take();
+                    // A session change is rare: its large value is moved
+                    // out only when there is one.
+                    if sink.session_change.is_some() {
+                        inline_changed = sink.session_change.take();
+                    }
                     inline_error = sink.error.take();
                     let wake_control = sink.wake_control;
                     drop(sink);
