@@ -127,11 +127,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+            "assertion": "qos0-no-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
-        "note": "A received QoS 0 PUBLISH decodes without an identifier and the sent one is compared byte for byte."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_qos0_forward_has_qos_0_dup_0_and_no_identifier`): a QoS 0 publication reaches a QoS 0 subscriber with exactly topic, empty property list and payload: no Packet Identifier (`qos0-no-identifier`). Runtime mutant `qos0-identifier-written`. Previous note: A received QoS 0 PUBLISH decodes without an identifier and the sent one is compared byte for byte."
       },
       {
         "id": "MQTT-2.2.1-3",
@@ -1175,6 +1182,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_refusal_connack_has_session_present_0",
+            "assertion": "refusal-session-present-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "session_refusal_never_invents_a_session_or_a_success_reason"
           },
@@ -1183,7 +1195,9 @@
             "test": "a_refusal_never_sends_a_reason_from_the_wrong_packet_role"
           }
         ],
-        "note": "Every refusing CONNACK has a zero flags byte."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_refusal_connack_has_session_present_0`): a ClientID with a stored session (Session Present 1 on resume, guard) sends a CONNECT refused for Will QoS 2: the CONNACK 0x9B has Session Present 0 (`refusal-session-present-0`). Runtime mutant `refusal-session-present`. Previous note: Every refusing CONNACK has a zero flags byte."
       },
       {
         "id": "MQTT-3.2.2-7",
@@ -1409,6 +1423,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+            "assertion": "qos0-dup-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           },
@@ -1417,7 +1436,9 @@
             "test": "a_refused_header_is_named_before_the_close"
           }
         ],
-        "note": "The sent QoS 0 PUBLISH is compared byte for byte, and a received one with DUP is answered with DISCONNECT 0x81 and closed."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_qos0_forward_has_qos_0_dup_0_and_no_identifier`): the QoS 0 forward has DUP 0 (`qos0-dup-0`). Runtime mutant `qos0-dup-set`. Previous note: The sent QoS 0 PUBLISH is compared byte for byte, and a received one with DUP is answered with DISCONNECT 0x81 and closed."
       },
       {
         "id": "MQTT-3.3.1-3",
@@ -1887,11 +1908,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+            "assertion": "response-topic-unaltered"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/publish_properties.rs",
             "test": "publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311"
           }
         ],
-        "note": "Response Topic (0x08) is forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): a QoS 1 PUBLISH with Response Topic resp/topic, Correlation Data 01 02 03 04 and three User Properties (a name repeated) is forwarded with the Response Topic byte for byte (`response-topic-unaltered`). Runtime mutant `response-topic-altered`. Previous note: Response Topic (0x08) is forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
         "id": "MQTT-3.3.2-16",
@@ -1900,11 +1928,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+            "assertion": "correlation-data-unaltered"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/publish_properties.rs",
             "test": "publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311"
           }
         ],
-        "note": "Correlation Data (0x09) binary bytes are forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the Correlation Data byte for byte (`correlation-data-unaltered`). Runtime mutant `correlation-data-altered`. Previous note: Correlation Data (0x09) binary bytes are forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
         "id": "MQTT-3.3.2-17",
@@ -1912,6 +1947,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+            "assertion": "user-properties-unaltered"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/publish_properties.rs",
             "test": "publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311"
@@ -1921,7 +1961,9 @@
             "test": "retained_publish_properties_survive_volatile_snapshot_and_durable_restart"
           }
         ],
-        "note": "All User Properties (0x26) are forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts, and stripped for MQTT 3.1.1 (ADR 0053)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the three User Properties byte for byte (as a multiset) (`user-properties-unaltered`). Runtime mutant `user-property-value-altered`. Previous note: All User Properties (0x26) are forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts, and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
         "id": "MQTT-3.3.2-18",
@@ -1929,6 +1971,11 @@
         "applies_to_server": true,
         "status": "covered",
         "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+            "assertion": "user-properties-in-order"
+          },
           {
             "file": "mqttiumd/crates/mqttiumd/tests/publish_properties.rs",
             "test": "publish_properties_traverse_qos0_qos1_qos2_and_strip_for_v311"
@@ -1938,7 +1985,9 @@
             "test": "canonical_round_trip_preserves_every_property_and_order"
           }
         ],
-        "note": "User Properties (0x26) preserve exact insertion order, including duplicate keys, across QoS 0/1/2 and retained restarts (ADR 0053)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the User Properties in their received order, a repeated name included (`user-properties-in-order`). Runtime mutant `user-properties-reversed`. Previous note: User Properties (0x26) preserve exact insertion order, including duplicate keys, across QoS 0/1/2 and retained restarts (ADR 0053)."
       },
       {
         "id": "MQTT-3.3.2-19",
@@ -2129,11 +2178,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_puback_carries_a_puback_reason",
+            "assertion": "puback-reason-code"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "puback_encodes_only_reasons_valid_for_its_packet_role"
           }
         ],
-        "note": "PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_puback_carries_a_puback_reason`): a QoS 1 PUBLISH to a topic without subscribers gets a PUBACK of its identifier whose reason is a PUBACK reason (0x10 here) (`puback-reason-code`). Runtime mutant `puback-reason-not-puback`. Error PUBACK reasons are certified under MQTT-3.4.2-2/3 and the reason witnesses of `codec::reason_witnesses`. Previous note: PUBACK is written with 0x00, 0x10 (accepted without a matching subscription, record 0049), 0x97 or 0x83 only; the type cannot hold another reason."
       },
       {
         "id": "MQTT-3.4.2-2",
@@ -2554,6 +2610,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_suback_has_one_code_per_filter",
+            "assertion": "one-code-per-filter"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           },
@@ -2562,7 +2623,9 @@
             "test": "pubsub_reasons_frames_and_filter_counts_have_packet_specific_bounds"
           }
         ],
-        "note": "One reason code per filter, asserted at core level and on the encoder."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_has_one_code_per_filter`): a SUBSCRIBE of three filters at QoS 0, 1, 2 is answered by a SUBACK of exactly [0, 1, 2] (`one-code-per-filter`). Runtime mutant `suback-code-dropped`. Previous note: One reason code per filter, asserted at core level and on the encoder."
       },
       {
         "id": "MQTT-3.8.4-7",
@@ -2921,6 +2984,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+            "test": "a_pingreq_is_answered_by_pingresp",
+            "assertion": "pingresp"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
             "test": "an_untimed_packet_does_not_acquire_a_reader_clock_dependency"
           },
@@ -2933,7 +3001,9 @@
             "test": "ping_and_disconnect_do_not_fabricate_store_packets"
           }
         ],
-        "note": "A PINGREQ written to the socket is answered with PINGRESP."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_pingreq_is_answered_by_pingresp`): a PINGREQ followed by a SUBSCRIBE (the later positive marker) is answered first by a PINGRESP (`pingresp`). Diff mutant `MQTT-3.12.4-1.mutant`. The core diff mutant is shared with the 3.1.1 row (the decision is the same). Previous note: A PINGREQ written to the socket is answered with PINGRESP."
       },
       {
         "id": "MQTT-3.14.0-1",
@@ -2960,6 +3030,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_disconnect_with_reserved_flags_is_malformed",
+            "assertion": "disconnect-flags-malformed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/wire_classes.rs",
             "test": "reserved_fixed_header_flags_are_a_malformed_packet_on_every_packet_type"
           }
@@ -2967,7 +3042,9 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
         ],
-        "note": "Non-zero flag bits are `InvalidFixedFlags`, a Malformed Packet: the client reads DISCONNECT 0x81 and the connection is closed, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_disconnect_with_reserved_flags_is_malformed`): a client with a Will sends DISCONNECT with flags 0001: the connection is closed (DISCONNECT 0x81 or a close, guard) and the Will is published within 40 marker rounds, as after a Malformed Packet, not discarded as after a normal DISCONNECT (`disconnect-flags-malformed`). Runtime mutant `disconnect-flags-0001-accepted`. Previous note: Non-zero flag bits are `InvalidFixedFlags`, a Malformed Packet: the client reads DISCONNECT 0x81 and the connection is closed, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types."
       },
       {
         "id": "MQTT-3.14.2-1",
@@ -3202,11 +3279,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+            "assertion": "qos0-qos-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
-        "note": "The sent QoS 0 PUBLISH is compared byte for byte: QoS 0, DUP 0."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_qos0_forward_has_qos_0_dup_0_and_no_identifier`): the QoS 0 forward has QoS bits 00; its DUP 0 is the claim of MQTT-3.3.1-2 on the same witness (`qos0-qos-0`). Runtime mutant `qos0-written-qos1`. Previous note: The sent QoS 0 PUBLISH is compared byte for byte: QoS 0, DUP 0."
       },
       {
         "id": "MQTT-4.3.2-1",
@@ -3762,6 +3846,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "an_empty_topic_filter_is_refused",
+            "assertion": "empty-filter-refused"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           },
@@ -3774,7 +3863,9 @@
             "test": "independent_filter_grammar"
           }
         ],
-        "note": "An empty Will Topic is refused as Topic Name Invalid (0x90). An empty PUBLISH topic designates nothing without a Topic Alias, and none is accepted: it is a Protocol Error (0x82), asserted on the wire. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_empty_topic_filter_is_refused`): a SUBSCRIBE of an empty Topic Filter gets DISCONNECT 0x82 or a close (`empty-filter-refused`). Runtime mutant `empty-filter-accepted`. The empty Topic Name half is certified elsewhere (`codec.rs::an_empty_publish_topic_without_an_alias_is_a_protocol_error` is not a gate witness; not exercised here). Previous note: An empty Will Topic is refused as Topic Name Invalid (0x90). An empty PUBLISH topic designates nothing without a Topic Alias, and none is accepted: it is a Protocol Error (0x82), asserted on the wire. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
         "id": "MQTT-4.7.3-2",
@@ -4344,6 +4435,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+            "assertion": "legacy-qos0-no-identifier"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_publish_keeps_binary_payload_and_has_no_properties"
           },
@@ -4352,7 +4448,9 @@
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
-        "note": "The 3.1.1 QoS 0 PUBLISH is decoded and written without an identifier."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier`, level 4): as the 5.0 MQTT-2.2.1-2 row at level 4 (`legacy-qos0-no-identifier`). Runtime mutant `legacy-qos0-identifier-written`. Previous note: The 3.1.1 QoS 0 PUBLISH is decoded and written without an identifier."
       },
       {
         "id": "MQTT-2.3.1-6",
@@ -5182,11 +5280,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "a_legacy_refusal_connack_has_session_present_0",
+            "assertion": "legacy-refusal-session-present-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "clean_session_translates_to_fresh_or_persistent_without_properties"
           }
         ],
-        "note": "Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_refusal_connack_has_session_present_0`, level 4): as the 5.0 row at level 4 (return code 3) (`legacy-refusal-session-present-0`). Runtime mutant `legacy-refusal-session-present`. Previous note: Every refusing 3.1.1 CONNACK is 20 02 00 followed by the return code."
       },
       {
         "id": "MQTT-3.2.2-5",
@@ -5245,6 +5350,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+            "assertion": "legacy-qos0-dup-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_publish_keeps_binary_payload_and_has_no_properties"
           },
@@ -5253,7 +5363,9 @@
             "test": "qos0_has_no_mqtt_identifier_ack_or_duplicate_flag"
           }
         ],
-        "note": "The 3.1.1 QoS 0 PUBLISH is written with first byte 0x30."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier`, level 4): the QoS 0 forward has DUP 0 (`legacy-qos0-dup-0`). Runtime mutant `legacy-qos0-dup-set`. Previous note: The 3.1.1 QoS 0 PUBLISH is written with first byte 0x30."
       },
       {
         "id": "MQTT-3.3.1-3",
@@ -5761,11 +5873,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_suback_follows_the_order_of_the_filters",
+            "assertion": "legacy-suback-order"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd-core/src/owner/routing.rs",
             "test": "duplicate_filter_last_options_win_only_after_known_commit_and_before_suback"
           }
         ],
-        "note": "Core level: the results [2, 0] follow the order of the two filters."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_suback_follows_the_order_of_the_filters`, level 4): a SUBSCRIBE of three filters at QoS 0, 1, 2 is answered by a SUBACK of exactly [0, 1, 2] (`legacy-suback-order`). Runtime mutant `legacy-suback-codes-reversed`. Previous note: Core level: the results [2, 0] follow the order of the two filters."
       },
       {
         "id": "MQTT-3.9.3-2",
@@ -6004,6 +6123,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+            "test": "a_legacy_disconnect_with_reserved_flags_is_malformed",
+            "assertion": "legacy-disconnect-flags-malformed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/wire_classes.rs",
             "test": "reserved_fixed_header_flags_are_a_malformed_packet_on_every_packet_type"
           }
@@ -6011,7 +6135,9 @@
         "code": [
           "mqttiumd/crates/mqttiumd/src/codec.rs:flags"
         ],
-        "note": "Non-zero flag bits are `InvalidFixedFlags` and the connection is closed without an answer, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types. A 3.1.1 DISCONNECT with a body is refused (asserted in the codec)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_disconnect_with_reserved_flags_is_malformed`, level 4): as the 5.0 row at level 4 with flags 0010 (`legacy-disconnect-flags-malformed`). Runtime mutant `legacy-disconnect-flags-0010-accepted`. Previous note: Non-zero flag bits are `InvalidFixedFlags` and the connection is closed without an answer, asserted on the executable for a DISCONNECT with reserved bits and eight other packet types. A 3.1.1 DISCONNECT with a body is refused (asserted in the codec)."
       },
       {
         "id": "MQTT-3.14.4-1",
@@ -6106,11 +6232,18 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+            "assertion": "legacy-qos0-qos-0"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/tests/mqtt311_codec.rs",
             "test": "legacy_publish_keeps_binary_payload_and_has_no_properties"
           }
         ],
-        "note": "The 3.1.1 QoS 0 PUBLISH is written with first byte 0x30: QoS 0, DUP 0."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier`, level 4): the QoS 0 forward has QoS bits 00 (DUP 0: MQTT-3.3.1-2) (`legacy-qos0-qos-0`). Runtime mutant `legacy-qos0-written-qos1`. Previous note: The 3.1.1 QoS 0 PUBLISH is written with first byte 0x30: QoS 0, DUP 0."
       },
       {
         "id": "MQTT-4.3.2-1",
@@ -6463,6 +6596,11 @@
         "status": "covered",
         "evidence": [
           {
+            "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+            "test": "a_legacy_empty_topic_filter_is_closed",
+            "assertion": "legacy-empty-filter-closed"
+          },
+          {
             "file": "mqttiumd/crates/mqttiumd/src/codec.rs",
             "test": "will_malformed_and_duplicate_properties_keep_their_protocol_causes"
           },
@@ -6475,7 +6613,9 @@
             "test": "independent_filter_grammar"
           }
         ],
-        "note": "An empty Will Topic and an empty PUBLISH topic are refused; MQTT 3.1.1 has no reason code and the connection is closed. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_empty_topic_filter_is_closed`, level 4): a SUBSCRIBE of an empty Topic Filter is closed without any packet (`legacy-empty-filter-closed`). Runtime mutant `legacy-empty-filter-accepted`. The empty Topic Name half is not exercised. Previous note: An empty Will Topic and an empty PUBLISH topic are refused; MQTT 3.1.1 has no reason code and the connection is closed. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
         "id": "MQTT-4.7.3-2",

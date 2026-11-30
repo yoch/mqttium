@@ -2976,6 +2976,346 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-9-both-layers.mutant"
       },
       "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-2.2.1-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier"
+      },
+      "assertion": "qos0-no-identifier",
+      "mutant": {
+        "runtime": "qos0-identifier-written"
+      },
+      "mutant_does": "An outgoing QoS 0 PUBLISH carries a Packet Identifier"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier"
+      },
+      "assertion": "qos0-dup-0",
+      "mutant": {
+        "runtime": "qos0-dup-set"
+      },
+      "mutant_does": "An outgoing QoS 0 PUBLISH has DUP 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_qos0_forward_has_qos_0_dup_0_and_no_identifier"
+      },
+      "assertion": "qos0-qos-0",
+      "mutant": {
+        "runtime": "qos0-written-qos1"
+      },
+      "mutant_does": "An outgoing QoS 0 PUBLISH has QoS bits 01"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-2.3.1-5",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier"
+      },
+      "assertion": "legacy-qos0-no-identifier",
+      "mutant": {
+        "runtime": "legacy-qos0-identifier-written"
+      },
+      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH carries a Packet Identifier"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier"
+      },
+      "assertion": "legacy-qos0-dup-0",
+      "mutant": {
+        "runtime": "legacy-qos0-dup-set"
+      },
+      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH has DUP 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.3.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_qos0_forward_has_qos_0_dup_0_and_no_identifier"
+      },
+      "assertion": "legacy-qos0-qos-0",
+      "mutant": {
+        "runtime": "legacy-qos0-written-qos1"
+      },
+      "mutant_does": "An outgoing 3.1.1 QoS 0 PUBLISH has QoS bits 01"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-15",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "publish_properties_are_forwarded_unaltered_and_in_order"
+      },
+      "assertion": "response-topic-unaltered",
+      "mutant": {
+        "runtime": "response-topic-altered"
+      },
+      "mutant_does": "The forwarded Response Topic is altered"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-16",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "publish_properties_are_forwarded_unaltered_and_in_order"
+      },
+      "assertion": "correlation-data-unaltered",
+      "mutant": {
+        "runtime": "correlation-data-altered"
+      },
+      "mutant_does": "The forwarded Correlation Data is altered"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-17",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "publish_properties_are_forwarded_unaltered_and_in_order"
+      },
+      "assertion": "user-properties-unaltered",
+      "mutant": {
+        "runtime": "user-property-value-altered"
+      },
+      "mutant_does": "Each forwarded User Property value is altered"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.2-18",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "publish_properties_are_forwarded_unaltered_and_in_order",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "publish_properties_are_forwarded_unaltered_and_in_order"
+      },
+      "assertion": "user-properties-in-order",
+      "mutant": {
+        "runtime": "user-properties-reversed"
+      },
+      "mutant_does": "The forwarded User Properties are reversed"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.7.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "an_empty_topic_filter_is_refused",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "an_empty_topic_filter_is_refused"
+      },
+      "assertion": "empty-filter-refused",
+      "mutant": {
+        "runtime": "empty-filter-accepted"
+      },
+      "mutant_does": "An empty Topic Filter is read"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-4.7.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_empty_topic_filter_is_closed",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_empty_topic_filter_is_closed"
+      },
+      "assertion": "legacy-empty-filter-closed",
+      "mutant": {
+        "runtime": "legacy-empty-filter-accepted"
+      },
+      "mutant_does": "An empty 3.1.1 Topic Filter is read"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.8.4-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_suback_has_one_code_per_filter",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_suback_has_one_code_per_filter"
+      },
+      "assertion": "one-code-per-filter",
+      "mutant": {
+        "runtime": "suback-code-dropped"
+      },
+      "mutant_does": "A SUBACK of several filters omits the last code"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.9.3-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_legacy_suback_follows_the_order_of_the_filters",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_legacy_suback_follows_the_order_of_the_filters"
+      },
+      "assertion": "legacy-suback-order",
+      "mutant": {
+        "runtime": "legacy-suback-codes-reversed"
+      },
+      "mutant_does": "The 3.1.1 SUBACK codes are reversed"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.4.2-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/reviewed_wire.rs",
+        "test": "a_puback_carries_a_puback_reason",
+        "package": "mqttiumd",
+        "target": "reviewed_wire",
+        "path": "a_puback_carries_a_puback_reason"
+      },
+      "assertion": "puback-reason-code",
+      "mutant": {
+        "runtime": "puback-reason-not-puback"
+      },
+      "mutant_does": "The PUBACK of a publication without subscribers carries 0x92"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-6",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_refusal_connack_has_session_present_0",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_refusal_connack_has_session_present_0"
+      },
+      "assertion": "refusal-session-present-0",
+      "mutant": {
+        "runtime": "refusal-session-present"
+      },
+      "mutant_does": "A refusal CONNACK has Session Present 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.2.2-4",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "a_legacy_refusal_connack_has_session_present_0",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "a_legacy_refusal_connack_has_session_present_0"
+      },
+      "assertion": "legacy-refusal-session-present-0",
+      "mutant": {
+        "runtime": "legacy-refusal-session-present"
+      },
+      "mutant_does": "A 3.1.1 refusal CONNACK has Session Present 1"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.14.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_disconnect_with_reserved_flags_is_malformed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_disconnect_with_reserved_flags_is_malformed"
+      },
+      "assertion": "disconnect-flags-malformed",
+      "mutant": {
+        "runtime": "disconnect-flags-0001-accepted"
+      },
+      "mutant_does": "A DISCONNECT with flags 0001 is read as a normal DISCONNECT"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.14.1-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/strings_will_wire.rs",
+        "test": "a_legacy_disconnect_with_reserved_flags_is_malformed",
+        "package": "mqttiumd",
+        "target": "strings_will_wire",
+        "path": "a_legacy_disconnect_with_reserved_flags_is_malformed"
+      },
+      "assertion": "legacy-disconnect-flags-malformed",
+      "mutant": {
+        "runtime": "legacy-disconnect-flags-0010-accepted"
+      },
+      "mutant_does": "A 3.1.1 DISCONNECT with flags 0010 is read as a normal DISCONNECT"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.12.4-1",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/forwarding_wire.rs",
+        "test": "a_pingreq_is_answered_by_pingresp",
+        "package": "mqttiumd",
+        "target": "forwarding_wire",
+        "path": "a_pingreq_is_answered_by_pingresp"
+      },
+      "assertion": "pingresp",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.12.4-1.mutant"
+      },
+      "mutant_does": "No PINGRESP is planned for a PINGREQ"
     }
   ]
 }
