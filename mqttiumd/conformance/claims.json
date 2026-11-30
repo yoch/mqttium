@@ -2789,6 +2789,108 @@
         "runtime": "legacy-takeover-disconnect"
       },
       "mutant_does": "A taken-over 3.1.1 connection is sent DISCONNECT 0x8E before its close"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.1.4-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/mtls_wire.rs",
+        "test": "a_client_id_not_granted_to_the_certificate_is_refused_then_closed",
+        "package": "mqttiumd",
+        "target": "mtls_wire",
+        "path": "a_client_id_not_granted_to_the_certificate_is_refused_then_closed"
+      },
+      "assertion": "unauthorized-client-id-closed",
+      "mutant": {
+        "runtime": "authorization-refusal-kept-open"
+      },
+      "mutant_does": "A CONNECT refused with CONNACK 0x87 is not closed by the refusal"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.5-2",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/mtls_wire.rs",
+        "test": "a_legacy_unauthorized_publish_is_acknowledged_or_closed",
+        "package": "mqttiumd",
+        "target": "mtls_wire",
+        "path": "a_legacy_unauthorized_publish_is_acknowledged_or_closed"
+      },
+      "assertion": "unauthorized-publish-acked-or-closed",
+      "mutant": {
+        "runtime": "legacy-unauthorized-publish-dropped"
+      },
+      "mutant_does": "An unauthorized 3.1.1 PUBLISH is dropped and the connection kept open"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.2.2-22",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+        "test": "the_client_keep_alive_is_the_one_enforced",
+        "package": "mqttiumd",
+        "target": "connect_wire",
+        "path": "the_client_keep_alive_is_the_one_enforced"
+      },
+      "assertion": "client-keep-alive-used",
+      "mutant": {
+        "runtime": "keep-alive-factor-doubled"
+      },
+      "mutant_does": "The silence limit is three Keep Alive instead of one and a half"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-4.3.3-7",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+        "test": "a_sent_publish_is_not_expired_on_resume",
+        "package": "mqttiumd",
+        "target": "resume_phases_wire",
+        "path": "a_sent_publish_is_not_expired_on_resume"
+      },
+      "assertion": "sent-publish-not-expired",
+      "mutant": {
+        "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-7.mutant"
+      },
+      "mutant_does": "A started QoS 1 delivery is subject to Message Expiry"
+    },
+    {
+      "version": "5.0",
+      "statement": "MQTT-3.3.1-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "an_incoming_dup_is_not_propagated",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "an_incoming_dup_is_not_propagated"
+      },
+      "assertion": "dup-not-propagated",
+      "mutant": {
+        "runtime": "qos1-dup-set"
+      },
+      "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1"
+    },
+    {
+      "version": "3.1.1",
+      "statement": "MQTT-3.3.1-3",
+      "witness": {
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+        "test": "a_legacy_incoming_dup_is_not_propagated",
+        "package": "mqttiumd",
+        "target": "retained_wire",
+        "path": "a_legacy_incoming_dup_is_not_propagated"
+      },
+      "assertion": "legacy-dup-not-propagated",
+      "mutant": {
+        "runtime": "legacy-qos1-dup-set"
+      },
+      "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH has DUP 1"
     }
   ]
 }

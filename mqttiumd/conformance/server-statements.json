@@ -964,13 +964,17 @@
         "id": "MQTT-3.1.4-2",
         "feature": "authorization",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal",
-          "mqttiumd/crates/mqttiumd/src/security.rs:allows_client"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/mtls_wire.rs",
+            "test": "a_client_id_not_granted_to_the_certificate_is_refused_then_closed",
+            "assertion": "unauthorized-client-id-closed"
+          }
         ],
-        "note": "On the mTLS listener a ClientID or Will topic not granted to the certificate gets CONNACK 0x87 and the connection is closed. The policy is unit-tested, the refusal path is not; the plaintext listener authenticates nobody."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_client_id_not_granted_to_the_certificate_is_refused_then_closed`): on the mTLS listener (demonstration PKI, openssl s_client), the granted ClientID is accepted (control); a ClientID the certificate is not granted gets CONNACK 0x87 (guard) and the TLS stream ends within 1 s; under the mutant only the 3 s CONNECT deadline closes it (`unauthorized-client-id-closed`). Runtime mutant `authorization-refusal-kept-open`. (`runtime.rs:authorization_refusal`). A mutant that skips the check instead stalls the session open until that deadline (no CONNACK): a crash class, not used. The Will topic refusal and the plaintext listener are not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_client) On the mTLS listener a ClientID or Will topic not granted to the certificate gets CONNACK 0x87 and the connection is closed. The policy is unit-tested, the refusal path is not; the plaintext listener authenticates nobody."
       },
       {
         "id": "MQTT-3.1.4-3",
@@ -1360,13 +1364,17 @@
         "id": "MQTT-3.2.2-22",
         "feature": "keep-alive",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:connect",
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:connections"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/connect_wire.rs",
+            "test": "the_client_keep_alive_is_the_one_enforced",
+            "assertion": "client-keep-alive-used"
+          }
         ],
-        "note": "No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::the_client_keep_alive_is_the_one_enforced`): a CONNECT with Keep Alive 1 s gets a CONNACK without Server Keep Alive (guard); after a last PINGREQ the silent client is closed between 1.5 s and 2.5 s later (the bounds of the runtime Keep Alive tests, with margin) (`client-keep-alive-used`). Runtime mutant `keep-alive-factor-doubled`. (`runtime.rs:keep_alive_ms`, used by both the deadline queue and the deadline check). Exact deadlines are bucketed, per the mission. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:connect, mqttiumd/crates/mqttiumd/src/runtime.rs:connections) No Server Keep Alive is sent and the client's value is the one enforced; the enforcement itself is not tested (MQTT-3.1.2-22)."
       },
       {
         "id": "MQTT-3.3.1-1",
@@ -1410,12 +1418,17 @@
         "id": "MQTT-3.3.1-3",
         "feature": "publish",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "an_incoming_dup_is_not_propagated",
+            "assertion": "dup-not-propagated"
+          }
         ],
-        "note": "The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: not attempted with a mutant: the incoming DUP is not kept by the core, so a deviation that propagates it needs added state (the mission's \"state the core does not keep\")."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_incoming_dup_is_not_propagated`): a QoS 1 PUBLISH received with DUP 1 is forwarded as a first send with first byte 0x32 (DUP 0); the clause constrains the outgoing flag only, whose decision is the delivery's retransmission state, so no incoming state is needed (`dup-not-propagated`). Runtime mutant `qos1-dup-set`. The DUP 1 of a retransmission after resume is certified under MQTT-4.3.3-3 / 4.3.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: not attempted with a mutant: the incoming DUP is not kept by the core, so a deviation that propagates it needs added state (the mission's \"state the core does not keep\")."
       },
       {
         "id": "MQTT-3.3.1-4",
@@ -3386,13 +3399,17 @@
         "id": "MQTT-4.3.3-7",
         "feature": "message-expiry",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:expiry_allows_send",
-          "mqttiumd/crates/mqttiumd/src/net.rs:prepare_expiry"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/resume_phases_wire.rs",
+            "test": "a_sent_publish_is_not_expired_on_resume",
+            "assertion": "sent-publish-not-expired"
+          }
         ],
-        "note": "A delivery whose PUBLISH is known to have started, or that awaits PUBCOMP, is sent again whatever its lifetime (`expiry_allows_send`), and the writer gives a started frame a remaining interval of 0 instead of withholding it (`prepare_expiry`). No test exercises this for an outgoing QoS 2 delivery, the sender the statement is about: `a_known_started_exchange_replays_with_zero_after_expiry_or_clock_uncertainty` writes a QoS 0 frame (`encode_qos0_expiring`) and `message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi` replays a QoS 1 delivery (independent audit of 8e4303d, 21 November 2026); no test with an outgoing QoS 2 delivery that carries an expiry was found."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/resume_phases_wire.rs::a_sent_publish_is_not_expired_on_resume`): a QoS 1 PUBLISH with Message Expiry 1 s is sent to a persistent subscriber, which leaves without PUBACK and resumes after 2.5 s: the delivery is sent again with DUP 1 before a fresh marker (`sent-publish-not-expired`). Core diff mutant `MQTT-4.3.3-7.mutant`. (`owner/deliveries.rs:expiry_allows_send`). QoS 2 awaiting PUBCOMP and the remaining interval the writer gives a started frame are not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:expiry_allows_send, mqttiumd/crates/mqttiumd/src/net.rs:prepare_expiry) A delivery whose PUBLISH is known to have started, or that awaits PUBCOMP, is sent again whatever its lifetime (`expiry_allows_send`), and the writer gives a started frame a remaining interval of 0 instead of withholding it (`prepare_expiry`). No test exercises this for an outgoing QoS 2 delivery, the sender the statement is about: `a_known_started_exchange_replays_with_zero_after_expiry_or_clock_uncertainty` writes a QoS 0 frame (`encode_qos0_expiring`) and `message_expiry_started_claim_replays_past_ttl_and_old_facts_cannot_hit_reused_pi` replays a QoS 1 delivery (independent audit of 8e4303d, 21 November 2026); no test with an outgoing QoS 2 delivery that carries an expiry was found."
       },
       {
         "id": "MQTT-4.3.3-8",
@@ -5191,7 +5208,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:legacy_connack_refusal",
           "mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at"
         ],
-        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted."
+        "note": "A refusal without a specific return code is sent as 0x03 (Server unavailable); only a malformed CONNECT is closed without a CONNACK. Neither choice is asserted. Slice 5 reading: the clause leaves to the Server which return codes are \"deemed applicable\". The broker applies 1 (level), 2 (ClientId), 4 (credentials, which the profile refuses) where they fit; for a valid CONNECT this profile refuses for another reason (Will QoS 2, Will Delay, a field outside the profile) it deems 3 (Server unavailable) applicable, and it closes without a CONNACK only a malformed CONNECT (certified under MQTT-3.1.4-1, `a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`). Whether 3 fits a profile refusal is a judgement the text gives the Server, not a rule a witness can falsify: no mutant can make the broker deviate from \"deemed\". The row stays implemented-untested as a judgement call, not as a missing test."
       },
       {
         "id": "MQTT-3.3.1-1",
@@ -5232,12 +5249,17 @@
         "id": "MQTT-3.3.1-3",
         "feature": "publish",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/retained_wire.rs",
+            "test": "a_legacy_incoming_dup_is_not_propagated",
+            "assertion": "legacy-dup-not-propagated"
+          }
         ],
-        "note": "The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: as the 5.0 row: the incoming DUP is not kept, a propagating mutant needs added state."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_incoming_dup_is_not_propagated`, level 4): as the 5.0 row at level 4 (`legacy-dup-not-propagated`). Runtime mutant `legacy-qos1-dup-set`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: as the 5.0 row: the incoming DUP is not kept, a propagating mutant needs added state."
       },
       {
         "id": "MQTT-3.3.1-4",
@@ -5488,13 +5510,17 @@
         "id": "MQTT-3.3.5-2",
         "feature": "authorization",
         "applies_to_server": true,
-        "status": "implemented-untested",
-        "evidence": [],
-        "code": [
-          "mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal",
-          "mqttiumd/crates/mqttiumd/src/security.rs:allows_packet"
+        "status": "covered",
+        "evidence": [
+          {
+            "file": "mqttiumd/crates/mqttiumd/tests/mtls_wire.rs",
+            "test": "a_legacy_unauthorized_publish_is_acknowledged_or_closed",
+            "assertion": "unauthorized-publish-acked-or-closed"
+          }
         ],
-        "note": "On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
+        "evidence_kind": "direct",
+        "certification": "certified",
+        "note": "Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_legacy_unauthorized_publish_is_acknowledged_or_closed`, level 4): on the mTLS listener at level 4, a granted QoS 1 PUBLISH is acknowledged (guard); a QoS 1 PUBLISH to a topic not granted, written with a PINGREQ, is answered by its PUBACK or a close, never by the PINGRESP first (`unauthorized-publish-acked-or-closed`). Runtime mutant `legacy-unauthorized-publish-dropped`. (the refusal branch of `runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_packet) On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
       },
       {
         "id": "MQTT-3.6.1-1",
