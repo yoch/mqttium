@@ -1995,12 +1995,15 @@
       },
       "mutant_does": "An MQTT 5 PUBLISH Topic Name is read as binary data, without its UTF-8 check",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a broker can reject both malformed inputs yet write the Packet Identifier before the Topic Name in outgoing PUBLISH packets => retain the inbound checks and inspect a forwarded QoS 1 PUBLISH for the length-prefixed UTF-8 topic first, followed by the identifier.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting the malformed UTF-8 or identifier-first QoS 1 PUBLISH and forwarding either tested ASCII or multibyte Topic Name anywhere other than the first length-prefixed field."
     },
     {
       "version": "3.1.1",
@@ -3621,12 +3624,15 @@
       },
       "mutant_does": "The Topic Filters of a 3.1.1 UNSUBSCRIBE are read without the UTF-8 check",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a decoder that skips padding between well-formed filters passes because every two-filter request is packed contiguously => insert a padding byte between the valid filters and require passive closure, keeping the contiguous control.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes acknowledging an UNSUBSCRIBE with malformed UTF-8 in its sole or second filter, or with a padding byte between two valid filters, while accepting the contiguous control."
     },
     {
       "version": "5.0",
@@ -3645,18 +3651,21 @@
       },
       "mutant_does": "A SUBSCRIBE without a filter is read",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "both malformed requests contain zero complete pairs, so a decoder requiring two pairs also passes => send the same filter with its options byte present and require a matching one-result SUBACK at the minimum of one.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
         "class": "reference-deviates",
         "note": "Mosquitto 2.1.4 answers a SUBSCRIBE without a filter with DISCONNECT 0x81; MQTT 5.0 3.8.3 calls it a Protocol Error (0x82)."
-      }
+      },
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting an empty SUBSCRIBE payload or supplying missing Subscription Options, while requiring a matching one-result SUBACK for one complete pair."
     },
     {
       "version": "5.0",
@@ -3707,12 +3716,15 @@
       },
       "mutant_does": "A 3.1.1 SUBSCRIBE without a filter is read",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a decoder that rejects a single complete Filter/QoS pair as too short passes both zero-pair cases => append the missing QoS byte to the lone-filter case and require the corresponding one-result SUBACK.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting an empty SUBSCRIBE payload or a lone filter missing its requested QoS, while accepting the same filter with its QoS byte present."
     },
     {
       "version": "3.1.1",
@@ -3783,17 +3795,20 @@
       },
       "mutant_does": "A misplaced # is accepted in a Topic Filter",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a matcher that requires # to start the final level but lets characters follow it within that level passes every case => require refusal for #x and a/#x beside the existing valid controls.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 refuses the filter with DISCONNECT 0x81 (Malformed Packet); the witness also pins the reason to 0x82 (Protocol Error) or a bare close. The statement names no reason code; the 0x81/0x82 boundary for a misplaced wildcard is a reading (MQTT 5.0 1.2), which this witness fixes."
-      }
+      },
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting # attached to preceding text, followed by text in the same level, or followed by another level, while granting # and a/#."
     },
     {
       "version": "5.0",
@@ -3844,12 +3859,15 @@
       },
       "mutant_does": "A misplaced # is accepted in a 3.1.1 Topic Filter",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a matcher that checks for a later slash but allows a suffix after a level-initial # passes => add #x and a/#x and require passive closure on the level-4 connection.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes returning SUBACK or keeping the connection open for the six misplaced # filters, including #x and a/#x, while granting # and a/#."
     },
     {
       "version": "3.1.1",
@@ -3894,18 +3912,21 @@
       },
       "mutant_does": "A ShareName may hold + or #",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave14 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a parser that treats any nonempty suffix after the separator as a Topic Filter passes, even if it classifies $share/g/a/#/b as well-formed but unsupported => require a protocol-error response or close for that suffix, retaining $share/g/t as the 0x9E control.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
         "note": "The guard reads this profile's refusal of shared subscriptions (0x9E); Mosquitto 2.1.4 supports them and grants `$share/g/t`, so the wildcard share names are not compared."
-      }
+      },
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes classifying a wildcard ShareName, missing separator, empty suffix, or malformed a/#/b suffix as a well-formed shared subscription."
     },
     {
       "version": "5.0",
@@ -3924,18 +3945,21 @@
       },
       "mutant_does": "A ShareName may be empty",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a parser requiring two ShareName characters passes because $share//t is its only exact-prefix case => add $share/g/t and require the profile\u2019s unsupported-shared-subscription response 0x9E, distinct from the empty-name protocol error.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
         "class": "reference-deviates",
         "note": "Mosquitto 2.1.4 grants `$share//t` (SUBACK 0x01): an empty ShareName, which the statement forbids."
-      }
+      },
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting an empty ShareName, treating the one-character g as malformed, or interpreting $Share/ as the shared-subscription prefix."
     },
     {
       "version": "5.0",
@@ -5055,12 +5079,15 @@
       },
       "mutant_does": "The forwarded Correlation Data is altered",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a broker that drops present zero-length Correlation Data passes the four-byte case on all three delivery paths => repeat with a present empty value and require exactly one property 0x09 with encoded length zero on each path.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes dropping, duplicating, or changing either present zero-length Correlation Data or the bytes 41 00 FF 42 on live delivery, retained replay, or offline delivery after resume."
     },
     {
       "version": "5.0",
@@ -5131,18 +5158,21 @@
       },
       "mutant_does": "An empty Topic Filter is read",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a broker requiring two characters passes all three zero-length cases => use the same one-character topic for a successful SUBSCRIBE, an alias-free QoS 1 PUBLISH and delivery, and a successful UNSUBSCRIBE.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 refuses the empty filter with DISCONNECT 0x81; the witness pins 0x82 or a close. The statement names no reason code."
-      }
+      },
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting an empty alias-free PUBLISH Topic Name or an empty SUBSCRIBE or UNSUBSCRIBE filter, while verifying subscription, delivery, and unsubscription on the one-character topic a."
     },
     {
       "version": "3.1.1",
@@ -5161,12 +5191,15 @@
       },
       "mutant_does": "An empty 3.1.1 Topic Filter is read",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a broker rejecting one-character names and filters as too short passes all three closure checks => exercise the one-character minimum through SUBSCRIBE, PUBLISH, and UNSUBSCRIBE on an established connection.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting an empty PUBLISH Topic Name or an empty SUBSCRIBE or UNSUBSCRIBE filter, while verifying subscription, delivery, and unsubscription on a."
     },
     {
       "version": "5.0",
@@ -5494,12 +5527,15 @@
       },
       "mutant_does": "A PUBREL carries the PUBREC identifier plus one",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "both runs receive outgoing PUBLISH identifier 2, so a broker hard-coding PUBREL identifier 2 passes for both successful PUBREC reasons => use two distinct outgoing QoS 2 identifiers and match each PUBREL to its own PUBLISH.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes omitting PUBREL or returning the wrong identifier for either of two distinct outstanding QoS 2 PUBLISH packets, for both implicit PUBREC success and explicit reason 0x10."
     },
     {
       "version": "5.0",
@@ -5518,12 +5554,15 @@
       },
       "mutant_does": "A QoS 2 PUBLISH is answered with a PUBACK",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "A",
-      "finding": "a broker can send PINGRESP before a spurious QoS 0 PUBACK and pass because the witness reads only the first frame => confirm the QoS 0 delivery, let the broker finish the exchange, and check the publisher stream for an acknowledgement after PINGRESP as well.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes answering QoS 1 or QoS 2 with the wrong packet type, or sending a QoS 0 acknowledgement before either expected PINGRESP, with subscriber delivery confirmed before the second PINGREQ."
     },
     {
       "version": "3.1.1",
@@ -6012,12 +6051,15 @@
       },
       "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH writes its identifier before its Topic Name",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave15 (2dc2937d)"
+        "verdict": "sound",
+        "source": "audit:certify-wave16 (f5aeefca)"
       },
-      "needs": "B",
-      "finding": "a decoder can accept identifier-first input while emitting the correct outbound layout and rejecting 0xFF => retain the outbound byte checks and require closure on an identifier-first QoS 1 PUBLISH whose standard-layout interpretation is invalid.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave16",
+        "at": "f5aeefca"
+      },
+      "excludes": "Excludes accepting the malformed UTF-8 or identifier-first QoS 1 PUBLISH and forwarding an ASCII or multibyte Topic Name after the Packet Identifier."
     },
     {
       "version": "3.1.1",

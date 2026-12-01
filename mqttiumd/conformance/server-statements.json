@@ -1880,7 +1880,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_topic_name_is_refused`): a QoS 1 PUBLISH whose Topic Name is t/<FF> is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`topic-name-utf8`). Runtime mutant `topic-name-utf8-unchecked` reads the first field as binary data. The presence of the field as the first one is asserted by the codec tests cited. Previous note: The Topic Name is the first field decoded and the first field written."
       },
       {
@@ -2164,7 +2164,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::publish_properties_are_forwarded_unaltered_and_in_order`): the same forward carries the Correlation Data byte for byte (`correlation-data-unaltered`). Runtime mutant `correlation-data-altered`. Previous note: Correlation Data (0x09) binary bytes are forwarded unaltered on MQTT 5 deliveries and stripped for MQTT 3.1.1 (ADR 0053)."
       },
       {
@@ -2284,7 +2284,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): a QoS 1 PUBLISH is answered by a PUBACK and a QoS 2 PUBLISH by a PUBREC (`qos2-answered-by-pubrec`). Runtime mutant `pubrec-as-puback`. Previous note: QoS 1 is answered with PUBACK and QoS 2 with PUBREC on the socket; QoS 0 produces no acknowledgement."
       },
       {
@@ -2707,7 +2707,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_subscribe_without_a_filter_is_refused`): a SUBSCRIBE without any filter gets DISCONNECT 0x82 or a close; under the mutant a SUBACK without codes (`empty-subscribe-refused`). Runtime mutant `empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList`, a Protocol Error. Not asserted."
       },
       {
@@ -3879,7 +3879,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::acknowledgements_carry_the_identifier_they_answer`): the subscriber's PUBREC of its QoS 2 delivery is answered by a PUBREL of the same identifier (`pubrel-identifier`). Runtime mutant `pubrel-identifier-shifted`. Previous note: Core level: PUBREL with the same identifier follows the committed PUBREC."
       },
       {
@@ -4289,7 +4289,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_misplaced_hash_in_a_filter_is_not_granted`): SUBSCRIBE of a/#/b, a#, a/b# each gets DISCONNECT 0x82 or a close; under the mutant the core answers SUBACK 0x8F, which names a correctly formed filter (`misplaced-hash-refused`). Runtime mutant `filter-hash-misplaced-accepted`. (`codec::filter`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
@@ -4357,7 +4357,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::an_empty_topic_filter_is_refused`): a SUBSCRIBE of an empty Topic Filter gets DISCONNECT 0x82 or a close (`empty-filter-refused`). Runtime mutant `empty-filter-accepted`. The empty Topic Name half is not exercised on the gate (its codec test `an_empty_publish_topic_without_an_alias_is_a_protocol_error` has no mutant). Previous note: An empty Will Topic is refused as Topic Name Invalid (0x90). An empty PUBLISH topic designates nothing without a Topic Alias, and none is accepted: it is a Protocol Error (0x82), asserted on the wire. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
@@ -4435,7 +4435,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_empty_share_name_is_a_protocol_error`): $share//t, an empty ShareName, gets DISCONNECT 0x82 or a close, not the 0x9E of a well-formed shared filter (`share-name-empty-refused`). Runtime mutant `share-name-empty-accepted`. Reattributed from MQTT-4.8.2-2 after the batch-2 review (the claims of 4.8.2-1 and 4.8.2-2 were swapped)."
       },
       {
@@ -4451,7 +4451,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_share_name_with_a_wildcard_is_a_protocol_error`): the well-formed $share/g/t gets DISCONNECT 0x9E (guard: shared subscriptions are refused); $share/g+/t and $share/#/t get DISCONNECT 0x82 or a close (`share-name-wildcard-refused`). Runtime mutant `share-name-wildcard-accepted`. Not exercised: a $share/ filter without a second /. Reattributed from MQTT-4.8.2-1 after the batch-2 review (the claims were swapped)."
       },
       {
@@ -6150,7 +6150,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_publish_has_its_topic_name_first`, level 4): the forwarded QoS 1 PUBLISH begins its variable header with the Topic Name (length 8, tn/first), then its identifier, then the payload (`legacy-topic-first`). Runtime mutant `legacy-identifier-before-topic`. Previous note: The Topic Name is the first field of the decoded and of the written 3.1.1 PUBLISH."
       },
       {
@@ -6334,7 +6334,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_subscribe_without_a_filter_is_closed`, level 4): a SUBSCRIBE without any filter is closed without any packet (`legacy-empty-subscribe-closed`). Runtime mutant `legacy-empty-subscribe-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) A SUBSCRIBE without a filter is `EmptySubscriptionList` and the connection is closed. Not asserted."
       },
       {
@@ -6565,7 +6565,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed`, level 4): an UNSUBSCRIBE of s/FF is closed without any packet (`legacy-unsubscribe-filter-utf8`). Runtime mutant `legacy-unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -7225,7 +7225,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_misplaced_hash_in_a_filter_is_not_granted`, level 4): SUBSCRIBE of a/#/b, a#, a/b# each closes the connection (MQTT-4.8.0-1); under the mutant SUBACK 0x80 (`legacy-misplaced-hash-refused`). Runtime mutant `legacy-filter-hash-misplaced-accepted`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:filter) A client observes `codec::filter`, which refuses a misplaced wildcard as a Protocol Error and has no test of an invalid filter. The core's grammar behind it (`valid_filter`) is tested."
       },
       {
@@ -7293,7 +7293,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_empty_topic_filter_is_closed`, level 4): a SUBSCRIBE of an empty Topic Filter is closed without any packet (`legacy-empty-filter-closed`). Runtime mutant `legacy-empty-filter-accepted`. The empty Topic Name half is not exercised. Previous note: An empty Will Topic and an empty PUBLISH topic are refused; MQTT 3.1.1 has no reason code and the connection is closed. An empty filter is refused by `codec::filter` (not asserted) and by the core's grammar (asserted)."
       },
       {
