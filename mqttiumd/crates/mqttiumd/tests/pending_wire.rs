@@ -12,12 +12,16 @@
 //! marker.
 #![cfg(target_os = "linux")]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+use mqttiumd_contract::ids::SessionId;
+use mqttiumd_store_api::DurableState;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -81,19 +85,33 @@ struct StoreView {
     routes: Vec<Vec<u8>>,
     outbound: Vec<u16>,
     inbound: Vec<u16>,
-    obligations: usize,
+    /// The payload of each copy the session is owed, sorted.
+    owed: Vec<Vec<u8>>,
     payload_bytes: u64,
     references: u64,
 }
 
-fn inspect_session(broker: &Broker, client_id: &[u8]) -> Option<StoreView> {
-    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
-        .expect("inspect the store");
-    let session = state
+fn durable_state(broker: &Broker) -> DurableState {
+    mqttiumd_store_sqlite::SqliteStore::inspect(&broker.dir.join("store.sqlite"))
+        .expect("inspect the store")
+}
+
+fn session_of(state: &DurableState, client_id: &[u8]) -> Option<SessionId> {
+    state
         .sessions
         .iter()
         .find(|(_, record)| record.client_id == client_id)
-        .map(|(id, _)| *id)?;
+        .map(|(id, _)| *id)
+}
+
+fn inspect_session(broker: &Broker, client_id: &[u8]) -> Option<StoreView> {
+    let state = durable_state(broker);
+    session_of(&state, client_id).map(|session| session_view(&state, session))
+}
+
+/// What the store holds for `session`, whether or not the session itself is
+/// still recorded.
+fn session_view(state: &DurableState, session: SessionId) -> StoreView {
     let mut routes: Vec<Vec<u8>> = state
         .routes
         .iter()
@@ -115,34 +133,45 @@ fn inspect_session(broker: &Broker, client_id: &[u8]) -> Option<StoreView> {
         .map(|(_, pid)| pid.get())
         .collect();
     inbound.sort();
-    let obligations = state
+    let mut owed: Vec<Vec<u8>> = state
         .obligations
-        .values()
-        .filter(|r| r.target == session)
-        .count();
-    Some(StoreView {
+        .iter()
+        .filter(|(_, r)| r.target == session)
+        .map(|(delivery, _)| {
+            let payload = state.publications[&delivery.publication].payload;
+            state.payloads[&payload].bytes.clone()
+        })
+        .collect();
+    owed.sort();
+    StoreView {
         routes,
         outbound,
         inbound,
-        obligations,
+        owed,
         payload_bytes: state.accounts.payload_bytes.get(),
         references: state.accounts.references.get(),
-    })
+    }
 }
 
-fn store_until(broker: &Broker, client_id: &[u8], done: impl Fn(&StoreView) -> bool) -> StoreView {
+/// The store once `done` holds of it, or as it is after 5 s.
+fn state_until(broker: &Broker, done: impl Fn(&DurableState) -> bool) -> DurableState {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(view) = inspect_session(broker, client_id)
-            && (done(&view) || Instant::now() >= deadline)
-        {
-            return view;
-        }
-        if Instant::now() >= deadline {
-            return inspect_session(broker, client_id).unwrap_or_default();
+        let state = durable_state(broker);
+        if done(&state) || Instant::now() >= deadline {
+            return state;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn store_until(broker: &Broker, client_id: &[u8], done: impl Fn(&StoreView) -> bool) -> StoreView {
+    let state = state_until(broker, |state| {
+        session_of(state, client_id).is_some_and(|session| done(&session_view(state, session)))
+    });
+    session_of(&state, client_id)
+        .map(|session| session_view(&state, session))
+        .unwrap_or_default()
 }
 
 fn wire_packet_len(body_len: usize) -> usize {
@@ -373,10 +402,32 @@ fn read_varint(bytes: &[u8]) -> (usize, usize) {
 /// Reads one PUBLISH (completing its QoS 1 or 2 exchange) with an independent
 /// decoder of its variable header and properties.
 fn forwarded(client: &mut Client, level: u8) -> Forwarded {
-    let (first, body) = match client.read() {
-        Read1::Packet(first, body) if first >> 4 == 3 => (first, body),
+    let read = unanswered(client, level);
+    match (read.first >> 1) & 3 {
+        1 => client.send(&packet(0x40, &read.packet_id.unwrap().to_be_bytes())),
+        2 => {
+            let id = read.packet_id.unwrap().to_be_bytes();
+            client.send(&packet(0x50, &id));
+            assert!(
+                matches!(client.read(), Read1::Packet(0x62, rel) if rel[..2] == id),
+                "conformance-guard: subscriber-pubrel"
+            );
+            client.send(&packet(0x70, &id));
+        }
+        _ => {}
+    }
+    read
+}
+
+/// Reads one PUBLISH and answers nothing.
+fn unanswered(client: &mut Client, level: u8) -> Forwarded {
+    match client.read() {
+        Read1::Packet(first, body) if first >> 4 == 3 => decode_publish(level, first, &body),
         other => panic!("conformance-guard: forwarded-publish ({other:02x?})"),
-    };
+    }
+}
+
+fn decode_publish(level: u8, first: u8, body: &[u8]) -> Forwarded {
     let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
     let topic = body[2..2 + length].to_vec();
     let mut at = 2 + length;
@@ -409,27 +460,13 @@ fn forwarded(client: &mut Client, level: u8) -> Forwarded {
         }
         assert_eq!(at, end, "conformance-guard: property-length");
     }
-    let read = Forwarded {
+    Forwarded {
         first,
         topic,
         packet_id,
         properties,
         payload: body[at..].to_vec(),
-    };
-    match (read.first >> 1) & 3 {
-        1 => client.send(&packet(0x40, &read.packet_id.unwrap().to_be_bytes())),
-        2 => {
-            let id = read.packet_id.unwrap().to_be_bytes();
-            client.send(&packet(0x50, &id));
-            assert!(
-                matches!(client.read(), Read1::Packet(0x62, rel) if rel[..2] == id),
-                "conformance-guard: subscriber-pubrel"
-            );
-            client.send(&packet(0x70, &id));
-        }
-        _ => {}
     }
-    read
 }
 
 /// A CONNECT at level 5 with the connect `flags`, the property bytes
@@ -515,6 +552,33 @@ fn publish_acknowledged(
     );
 }
 
+/// Publishes a level-5 QoS 2 message from `publisher` and completes its
+/// exchange up to the PUBCOMP.
+fn publish_completed(publisher: &mut Client, id: u16, topic: &[u8], payload: &[u8]) {
+    let id_bytes = id.to_be_bytes();
+    publisher.send(&publish(V5, 2, id, topic, &[], payload));
+    let rec = publisher.read();
+    assert!(
+        matches!(&rec, Read1::Packet(0x50, ack) if ack[..2] == id_bytes),
+        "conformance-guard: pubrec ({rec:02x?})"
+    );
+    publisher.send(&packet(0x62, &id_bytes));
+    let comp = publisher.read();
+    assert!(
+        matches!(&comp, Read1::Packet(0x70, ack) if ack[..2] == id_bytes),
+        "conformance-guard: pubcomp ({comp:02x?})"
+    );
+}
+
+/// Publishes from `publisher` at `qos` 1 or 2 and completes the exchange.
+fn publish_at(publisher: &mut Client, qos: u8, id: u16, topic: &[u8], payload: &[u8]) {
+    if qos == 1 {
+        publish_acknowledged(publisher, V5, id, topic, &[], payload);
+    } else {
+        publish_completed(publisher, id, topic, payload);
+    }
+}
+
 /// Publishes the QoS 0 marker on `topic` and waits for the publisher's
 /// PINGRESP, which follows the publication.
 fn marker(publisher: &mut Client, level: u8, topic: &[u8]) {
@@ -525,6 +589,47 @@ fn marker(publisher: &mut Client, level: u8, topic: &[u8]) {
         Read1::Packet(0xd0, vec![]),
         "conformance-guard: pingresp"
     );
+}
+
+/// Sends a QoS 0 marker on `markers` from `publisher`, then reads what
+/// `subscriber` at `level` receives up to that marker: the deliveries on
+/// other topics. With `complete`, each delivery and each PUBREL is answered
+/// where it comes, carrying every exchange to its end; without, nothing is.
+fn marker_round(
+    subscriber: &mut Client,
+    publisher: &mut Client,
+    level: u8,
+    markers: &[u8],
+    complete: bool,
+) -> Vec<Forwarded> {
+    marker(publisher, V5, markers);
+    let mut deliveries = Vec::new();
+    loop {
+        let Read1::Packet(first, body) = subscriber.read() else {
+            panic!("conformance-guard: delivery");
+        };
+        if first == 0x62 {
+            if complete {
+                subscriber.send(&packet(0x70, &body[..2]));
+            }
+            continue;
+        }
+        assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
+        let read = decode_publish(level, first, &body);
+        if read.topic == markers {
+            return deliveries;
+        }
+        if complete && let Some(id) = read.packet_id {
+            answer_delivery(subscriber, first, id.to_be_bytes());
+        }
+        deliveries.push(read);
+    }
+}
+
+/// A PUBACK to a QoS 1 delivery, a positive PUBREC to a QoS 2 one.
+fn answer_delivery(subscriber: &mut Client, first: u8, id: [u8; 2]) {
+    let kind = if (first >> 1) & 3 == 1 { 0x40 } else { 0x50 };
+    subscriber.send(&packet(kind, &id));
 }
 
 /// Whether `client` receives a delivery of `topic` with `payload` before
@@ -678,11 +783,14 @@ fn refused_or_closed(read: &Read1) -> bool {
 
 #[test]
 fn will_qos_without_the_will_flag_is_refused() {
-    let read = connect_answer(0x02 | 0x08, b"will-qos-bit");
-    assert!(
-        refused_or_closed(&read),
-        "conformance-assert: v5-will-qos-without-flag-refused ({read:02x?})"
-    );
+    // Each nonzero pattern of the two Will QoS bits.
+    for will_qos in [0x08, 0x10, 0x18] {
+        let read = connect_answer(0x02 | will_qos, b"will-qos-bit");
+        assert!(
+            refused_or_closed(&read),
+            "conformance-assert: v5-will-qos-without-flag-refused (Will QoS bits {will_qos:#04x}: {read:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -738,30 +846,76 @@ fn malformed_or_closed(read: &Read1) -> bool {
         || matches!(read, Read1::Packet(0xe0, body) if body.first().is_some_and(|r| *r >= 0x80))
 }
 
+/// The property `id` holding the string `value`.
+fn string_property(id: u8, value: &[u8]) -> Vec<u8> {
+    let mut property = vec![id];
+    bytes_field(value, &mut property);
+    property
+}
+
+/// The answer to a QoS 1 PUBLISH whose string property `id` holds `valid`,
+/// which must be a PUBACK, then the answer when it holds each of `refused`.
+fn string_property_answers(
+    id: u8,
+    valid: &[u8],
+    refused: &[&[u8]],
+    client_id: &[u8],
+) -> Vec<(Vec<u8>, Read1)> {
+    let control = publish_answer(&string_property(id, valid), client_id);
+    assert!(
+        matches!(control, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-property-accepted ({valid:02x?}: {control:02x?})"
+    );
+    refused
+        .iter()
+        .map(|value| {
+            let read = publish_answer(&string_property(id, value), client_id);
+            (value.to_vec(), read)
+        })
+        .collect()
+}
+
 #[test]
 fn a_response_topic_must_be_utf8() {
-    let read = publish_answer(&[0x08, 0, 3, b'r', b'/', 0xff], b"response-utf8");
+    let answers = string_property_answers(
+        0x08,
+        "r/\u{e9}".as_bytes(),
+        // Not UTF-8, U+0000, and the surrogate U+D800 that UTF-8 cannot encode.
+        &[b"r/\xff", b"r/\0", b"r/\xed\xa0\x80"],
+        b"response-utf8",
+    );
     assert!(
-        malformed_or_closed(&read),
-        "conformance-assert: response-topic-utf8 ({read:02x?})"
+        answers.iter().all(|(_, read)| malformed_or_closed(read)),
+        "conformance-assert: response-topic-utf8 ({answers:02x?})"
     );
 }
 
 #[test]
 fn a_response_topic_has_no_wildcard() {
-    let read = publish_answer(&[0x08, 0, 3, b'r', b'/', b'#'], b"response-wildcard");
+    // Each wildcard character as a whole level and inside a level.
+    let answers = string_property_answers(
+        0x08,
+        b"r/a",
+        &[b"r/#", b"r/+", b"r/a#", b"r/a+b"],
+        b"response-wildcard",
+    );
     assert!(
-        malformed_or_closed(&read),
-        "conformance-assert: response-topic-no-wildcard ({read:02x?})"
+        answers.iter().all(|(_, read)| malformed_or_closed(read)),
+        "conformance-assert: response-topic-no-wildcard ({answers:02x?})"
     );
 }
 
 #[test]
 fn a_content_type_must_be_utf8() {
-    let read = publish_answer(&[0x03, 0, 2, b'c', 0xff], b"content-utf8");
+    let answers = string_property_answers(
+        0x03,
+        "c\u{e9}".as_bytes(),
+        &[b"c\xff", b"c\0", b"c\xed\xa0\x80"],
+        b"content-utf8",
+    );
     assert!(
-        malformed_or_closed(&read),
-        "conformance-assert: content-type-utf8 ({read:02x?})"
+        answers.iter().all(|(_, read)| malformed_or_closed(read)),
+        "conformance-assert: content-type-utf8 ({answers:02x?})"
     );
 }
 
@@ -769,6 +923,11 @@ fn a_content_type_must_be_utf8() {
 /// byte is `options`: the DISCONNECT it reads, and the time from it to the
 /// close (a connection left open is closed by Keep Alive, after 1.5 s).
 fn refused_then(options: u8, client_id: &[u8]) -> (Read1, Read1, Duration) {
+    refused_after(&subscribe_request(V5, 1, b"e/t", options), client_id)
+}
+
+/// As `refused_then`, the client sending the packet `refused`.
+fn refused_after(refused: &[u8], client_id: &[u8]) -> (Read1, Read1, Duration) {
     let broker = Broker::start();
     let mut client = Client::open(&broker);
     client.send(&connect_v5_keep_alive(0x02, 1, &[], client_id));
@@ -777,7 +936,7 @@ fn refused_then(options: u8, client_id: &[u8]) -> (Read1, Read1, Duration) {
         is_success(&read),
         "conformance-guard: connected ({read:02x?})"
     );
-    client.send(&subscribe_request(V5, 1, b"e/t", options));
+    client.send(refused);
     let disconnect = client.read();
     let at = std::time::Instant::now();
     let after = client.read();
@@ -786,15 +945,26 @@ fn refused_then(options: u8, client_id: &[u8]) -> (Read1, Read1, Duration) {
 
 #[test]
 fn a_malformed_packet_closes_the_connection() {
-    let (disconnect, after, elapsed) = refused_then(0xc0, b"malformed-closed");
-    assert!(
-        matches!(&disconnect, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
-        "conformance-guard: disconnect-0x81 ({disconnect:02x?})"
-    );
-    assert!(
-        after == Read1::Closed && elapsed < Duration::from_millis(500),
-        "conformance-assert: malformed-closed ({after:02x?} after {elapsed:?})"
-    );
+    // A malformed body, a Protocol Error, and a malformed fixed header (a
+    // SUBSCRIBE whose reserved flags are 0000), refused by the reader of the
+    // header before any body.
+    let mut fixed_header = subscribe_request(V5, 1, b"e/t", 0);
+    fixed_header[0] = 0x80;
+    for (refused, reason) in [
+        (subscribe_request(V5, 1, b"e/t", 0xc0), 0x81),
+        (subscribe_request(V5, 1, b"e/t", 0x03), 0x82),
+        (fixed_header, 0x81),
+    ] {
+        let (disconnect, after, elapsed) = refused_after(&refused, b"malformed-closed");
+        assert!(
+            matches!(&disconnect, Read1::Packet(0xe0, body) if body.first() == Some(&reason)),
+            "conformance-guard: disconnect-reason ({reason:#04x} expected for {refused:02x?}: {disconnect:02x?})"
+        );
+        assert!(
+            after == Read1::Closed && elapsed < Duration::from_millis(500),
+            "conformance-assert: malformed-closed ({refused:02x?}: {after:02x?} after {elapsed:?})"
+        );
+    }
 }
 
 #[test]
@@ -928,40 +1098,51 @@ fn a_session_whose_expiry_passed_is_discarded() {
     let mut publisher = connected(&broker, V5, b"ex-pub");
     publish_acknowledged(&mut publisher, V5, 1, b"ex/t", &[], b"debt");
     let seeded = store_until(&broker, b"short-session", |v| {
-        v.routes.iter().any(|r| r == b"ex/t") && v.obligations == 1
+        v.routes.iter().any(|r| r == b"ex/t") && v.owed.len() == 1
     });
     assert!(
-        seeded.routes.iter().any(|r| r == b"ex/t") && seeded.obligations == 1,
+        seeded.routes.iter().any(|r| r == b"ex/t") && seeded.owed.len() == 1,
         "conformance-guard: session-seeded ({seeded:?})"
     );
-    std::thread::sleep(Duration::from_millis(2500));
+    let original = session_of(&durable_state(&broker), b"short-session").unwrap();
+    // While the client stays offline: once its 1 s have passed, the session,
+    // its route and its debt are gone, and a later publication on its filter
+    // is owed to no session.
+    state_until(&broker, |state| !state.sessions.contains_key(&original));
+    publish_acknowledged(&mut publisher, V5, 2, b"ex/t", &[], b"after-expiry");
+    let offline = durable_state(&broker);
+    let remnant = session_view(&offline, original);
+    assert!(
+        !offline.sessions.contains_key(&original)
+            && session_of(&offline, b"short-session").is_none()
+            && remnant.routes.is_empty()
+            && remnant.owed.is_empty(),
+        "conformance-assert: expired-session-discarded (before the reconnection, session {original:?} recorded {}, its store {remnant:?})",
+        offline.sessions.contains_key(&original)
+    );
     let (mut second, present) = session(&broker, 0x00, b"short-session");
     // Subscribe a fresh marker filter only; neither the old queued debt nor a
     // new publication on `ex/t` may be delivered, and the old route/obligation
     // must be gone from the store.
     subscribe(&mut second, V5, 2, b"ex/marker", 0, 0);
-    publish_acknowledged(&mut publisher, V5, 2, b"ex/t", &[], b"after-expiry");
+    publish_acknowledged(&mut publisher, V5, 3, b"ex/t", &[], b"after-reconnection");
     let leaked = payloads_within_markers(&mut second, &mut publisher, b"ex/marker", &[b"never"], 0);
     let after = store_until(&broker, b"short-session", |v| {
-        !v.routes.iter().any(|r| r == b"ex/t") && v.obligations == 0
+        !v.routes.iter().any(|r| r == b"ex/t") && v.owed.is_empty()
     });
     assert!(
         !present
             && leaked.is_empty()
             && !after.routes.iter().any(|r| r == b"ex/t")
-            && after.obligations == 0,
+            && after.owed.is_empty(),
         "conformance-assert: expired-session-discarded (present {present}, leaked {leaked:?}, store {after:?})"
     );
 }
 
-/// A subscriber of Receive Maximum `maximum` subscribed to `rm/t` at QoS 1
-/// and `rm/marker` at QoS 0; `maximum + 1` QoS 1 publications, then ten
-/// rounds of a QoS 0 marker 50 ms apart (a QoS 1 delivery may follow a
-/// marker sent after it). Returns how many `rm/t` deliveries it read,
-/// acknowledging none.
-fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> usize {
-    let broker = Broker::start();
-    let mut subscriber = Client::open(&broker);
+/// A subscriber of Receive Maximum `maximum`, subscribed to `rm/t` at QoS 2
+/// and `rm/marker` at QoS 0.
+fn receive_maximum_subscriber(broker: &Broker, maximum: u16, client_id: &[u8]) -> Client {
+    let mut subscriber = Client::open(broker);
     let mut properties = vec![0x21];
     properties.extend_from_slice(&maximum.to_be_bytes());
     subscriber.send(&connect_v5(0x02, &properties, client_id));
@@ -969,93 +1150,100 @@ fn within_receive_maximum(maximum: u16, client_id: &[u8]) -> usize {
         is_success(&subscriber.read()),
         "conformance-guard: connected"
     );
-    subscribe(&mut subscriber, V5, 1, b"rm/t", 1, 1);
-    subscribe(&mut subscriber, V5, 2, b"rm/marker", 0, 0);
-    let mut publisher = connected(&broker, V5, b"rm-publisher");
-    for id in 1..=maximum + 1 {
-        publish_acknowledged(&mut publisher, V5, id, b"rm/t", &[], b"q");
-    }
-    let mut count = 0;
-    for _ in 0..10 {
-        marker(&mut publisher, V5, b"rm/marker");
-        loop {
-            let Read1::Packet(first, body) = subscriber.read() else {
-                panic!("conformance-guard: delivery");
-            };
-            assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
-            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
-            if body[2..2 + length] == *b"rm/marker" {
-                break;
-            }
-            count += 1;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    count
-}
-
-/// The QoS 2 half of the Receive Maximum: maximum 1, two QoS 2 deliveries.
-/// The subscriber answers the first PUBLISH with a positive PUBREC and reads
-/// the PUBREL, but sends no PUBCOMP: over ten marker rounds the second
-/// PUBLISH is not sent, the first exchange still counting.
-#[test]
-fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
-    let broker = Broker::start();
-    let mut subscriber = Client::open(&broker);
-    subscriber.send(&connect_v5(0x02, &[0x21, 0, 1], b"rm-qos2"));
-    assert!(
-        is_success(&subscriber.read()),
-        "conformance-guard: connected"
-    );
     subscribe(&mut subscriber, V5, 1, b"rm/t", 2, 2);
     subscribe(&mut subscriber, V5, 2, b"rm/marker", 0, 0);
-    let mut publisher = connected(&broker, V5, b"rm-qos2-publisher");
-    for id in 1..=2u16 {
-        publisher.send(&publish(V5, 2, id, b"rm/t", &[], b"q"));
-        let read = publisher.read();
-        assert!(
-            matches!(&read, Read1::Packet(0x50, ack) if ack[..2] == id.to_be_bytes()),
-            "conformance-guard: pubrec ({read:02x?})"
-        );
-        publisher.send(&packet(0x62, &id.to_be_bytes()));
-        let read = publisher.read();
-        assert!(
-            matches!(&read, Read1::Packet(0x70, ack) if ack[..2] == id.to_be_bytes()),
-            "conformance-guard: pubcomp ({read:02x?})"
-        );
+    subscriber
+}
+
+/// A subscriber of Receive Maximum `maximum` (`receive_maximum_subscriber`),
+/// then one publication on `rm/t` at each QoS of `publications`. Returns how
+/// many deliveries it read over ten rounds of a QoS 0 marker 50 ms apart,
+/// answering none (a QoS 1 or 2 delivery may follow a marker sent after
+/// it). Once it completes those exchanges, every other publication must
+/// follow: the deliveries held were held, not lost.
+fn within_receive_maximum(maximum: u16, publications: &[u8], client_id: &[u8]) -> usize {
+    let broker = Broker::start();
+    let mut subscriber = receive_maximum_subscriber(&broker, maximum, client_id);
+    let mut publisher = connected(&broker, V5, b"rm-publisher");
+    for (id, qos) in (1..).zip(publications) {
+        publish_at(&mut publisher, *qos, id, b"rm/t", b"q");
     }
-    let Read1::Packet(first, body) = subscriber.read() else {
-        panic!("conformance-guard: delivery");
-    };
-    assert_eq!(first, 0x34, "conformance-guard: first-qos2-send");
-    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
-    let id = [body[2 + length], body[3 + length]];
-    subscriber.send(&packet(0x50, &id));
-    let (mut count, mut pubrel) = (0, false);
+    let mut held = Vec::new();
     for _ in 0..10 {
-        marker(&mut publisher, V5, b"rm/marker");
-        loop {
-            let Read1::Packet(first, body) = subscriber.read() else {
-                panic!("conformance-guard: delivery");
-            };
-            if first == 0x62 && body[..2] == id {
-                pubrel = true;
-                continue;
-            }
-            assert!(first >> 4 == 3, "conformance-guard: publish ({first:02x})");
-            let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
-            if body[2..2 + length] == *b"rm/marker" {
-                break;
-            }
-            count += 1;
-        }
+        held.extend(marker_round(
+            &mut subscriber,
+            &mut publisher,
+            V5,
+            b"rm/marker",
+            false,
+        ));
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(pubrel, "conformance-guard: pubrel-read");
-    assert!(
-        count == 0,
-        "conformance-assert: qos2-within-receive-maximum ({count} sent while PUBCOMP is owed, maximum 1)"
+    for read in &held {
+        let id = read.packet_id.expect("conformance-guard: qos-1-or-2");
+        answer_delivery(&mut subscriber, read.first, id.to_be_bytes());
+    }
+    let mut delivered = held.len();
+    for _ in 0..40 {
+        if delivered == publications.len() {
+            break;
+        }
+        delivered += marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", true).len();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        delivered,
+        publications.len(),
+        "conformance-guard: held-deliveries-follow ({} held)",
+        held.len()
     );
+    held.len()
+}
+
+/// The QoS 2 half of the Receive Maximum: each slot of the window is held
+/// by a QoS 2 exchange past its positive PUBREC and its PUBREL, and
+/// `completed` of them are then finished by a PUBCOMP, with two more
+/// publications queued than the window holds. Over ten marker rounds, no
+/// more PUBLISHes replace them than PUBCOMPs were sent.
+#[test]
+fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
+    for (maximum, completed) in [(1u16, 0usize), (2, 1)] {
+        let broker = Broker::start();
+        let mut subscriber = receive_maximum_subscriber(&broker, maximum, b"rm-qos2");
+        let mut publisher = connected(&broker, V5, b"rm-qos2-publisher");
+        for id in 1..=maximum + 2 {
+            publish_completed(&mut publisher, id, b"rm/t", b"q");
+        }
+        let mut ids = Vec::new();
+        for _ in 0..maximum {
+            let read = unanswered(&mut subscriber, V5);
+            assert_eq!(read.first, 0x34, "conformance-guard: first-qos2-send");
+            let id = read.packet_id.unwrap().to_be_bytes();
+            subscriber.send(&packet(0x50, &id));
+            ids.push(id);
+        }
+        // Until every PUBREL is read, any PUBLISH is a replacement.
+        let (mut replacements, mut released) = (0, 0);
+        while released < ids.len() {
+            match subscriber.read() {
+                Read1::Packet(0x62, body) if ids.contains(&[body[0], body[1]]) => released += 1,
+                Read1::Packet(first, _) if first >> 4 == 3 => replacements += 1,
+                other => panic!("conformance-guard: pubrel-read ({other:02x?})"),
+            }
+        }
+        for id in &ids[..completed] {
+            subscriber.send(&packet(0x70, id));
+        }
+        for _ in 0..10 {
+            replacements +=
+                marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            replacements <= completed,
+            "conformance-assert: qos2-within-receive-maximum ({replacements} sent after {completed} PUBCOMP, maximum {maximum})"
+        );
+    }
 }
 
 /// MQTT-3.1.2-25: a subscriber of Maximum Packet Size 128 and Receive
@@ -1139,30 +1327,38 @@ fn a_too_large_delivery_is_discarded_as_if_completed() {
 
 #[test]
 fn unacknowledged_publishes_stay_within_the_receive_maximum() {
-    let count = within_receive_maximum(1, b"rm-one");
-    assert!(
-        count == 1,
-        "conformance-assert: within-receive-maximum ({count} of 2 sent unacknowledged, maximum 1)"
-    );
+    // QoS 1 and QoS 2 share one window, whichever is sent first.
+    for publications in [[1, 2], [2, 1]] {
+        let count = within_receive_maximum(1, &publications, b"rm-one");
+        assert!(
+            count == 1,
+            "conformance-assert: within-receive-maximum ({count} of QoS {publications:?} sent unanswered, maximum 1)"
+        );
+    }
 }
 
 #[test]
 fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
-    // Non-zero and not above the maximum: one or two of three.
-    let count = within_receive_maximum(2, b"rm-two");
-    assert!(
-        (1..=2).contains(&count),
-        "conformance-assert: initial-quota-within-receive-maximum ({count} of 3 sent unacknowledged, maximum 2)"
-    );
+    // Non-zero and not above the maximum, at the maximum of 1 and of 2.
+    for (maximum, publications) in [(1, &[1, 2][..]), (2, &[1, 2, 1])] {
+        let count = within_receive_maximum(maximum, publications, b"rm-quota");
+        assert!(
+            (1..=usize::from(maximum)).contains(&count),
+            "conformance-assert: initial-quota-within-receive-maximum ({count} of QoS {publications:?} sent unanswered, maximum {maximum})"
+        );
+    }
 }
 
 #[test]
 fn a_send_quota_at_zero_sends_no_qos1_publish() {
-    let count = within_receive_maximum(1, b"rm-zero");
-    assert!(
-        count == 1,
-        "conformance-assert: quota-zero-stops ({count} of 2 sent with one unacknowledged, maximum 1)"
-    );
+    // A QoS 1 delivery takes the only slot; the next, at QoS 1 or 2, waits.
+    for publications in [[1, 1], [1, 2]] {
+        let count = within_receive_maximum(1, &publications, b"rm-zero");
+        assert!(
+            count == 1,
+            "conformance-assert: quota-zero-stops ({count} of QoS {publications:?} sent with one unanswered, maximum 1)"
+        );
+    }
 }
 
 #[test]
@@ -1190,88 +1386,54 @@ fn an_unacknowledged_qos1_publish_is_sent_again() {
     // so we can inspect the replayed DUP flag & Packet Identifier and test
     // that only the matching PUBACK retires the exchange.
     second.send(&subscribe_request(V5, 2, b"ua/marker", 0));
-    let mut replayed: Option<(u8, u16, Vec<u8>)> = None;
-    let inspect_pub =
-        |pfirst: u8, pbody: &[u8], slot: &mut Option<(u8, u16, Vec<u8>)>| -> Option<Vec<u8>> {
-            let tlen = usize::from(u16::from_be_bytes([pbody[0], pbody[1]]));
-            let topic = pbody[2..2 + tlen].to_vec();
-            let mut at = 2 + tlen;
-            let pid = (pfirst & 0x06 != 0).then(|| {
-                at += 2;
-                u16::from_be_bytes([pbody[at - 2], pbody[at - 1]])
-            });
-            let (props, used) = read_varint(&pbody[at..]);
-            at += used + props;
-            let payload = pbody[at..].to_vec();
-            if topic == b"ua/t"
-                && payload == b"owed"
-                && let Some(id) = pid
-            {
-                *slot = Some((pfirst, id, payload));
-            }
-            Some(topic)
-        };
+    let owed = |read: &Forwarded| read.topic == b"ua/t" && read.payload == b"owed";
+    let mut replayed: Option<Forwarded> = None;
     for _ in 0..8 {
         match second.read() {
             Read1::Packet(0x90, body) if body[..2] == [0, 2] => break,
-            Read1::Packet(pfirst, pbody) if pfirst >> 4 == 3 => {
-                inspect_pub(pfirst, &pbody, &mut replayed);
+            Read1::Packet(first, body) if first >> 4 == 3 => {
+                let read = decode_publish(V5, first, &body);
+                if owed(&read) {
+                    replayed = Some(read);
+                }
             }
             other => panic!("conformance-guard: subscribed ({other:02x?})"),
         }
     }
-    if replayed.is_none() {
-        for _ in 0..40 {
-            marker(&mut publisher, V5, b"ua/marker");
-            loop {
-                match second.read() {
-                    Read1::Packet(pfirst, pbody) if pfirst >> 4 == 3 => {
-                        if inspect_pub(pfirst, &pbody, &mut replayed).as_deref()
-                            == Some(b"ua/marker")
-                        {
-                            break;
-                        }
-                    }
-                    other => panic!("conformance-guard: marker-read ({other:02x?})"),
-                }
-            }
-            if replayed.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+    for _ in 0..40 {
+        if replayed.is_some() {
+            break;
         }
+        replayed = marker_round(&mut second, &mut publisher, V5, b"ua/marker", false)
+            .into_iter()
+            .find(owed);
+        std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        matches!(replayed, Some((f, id, _)) if f & 0x0e == 0x0a && id == orig_id),
+        replayed
+            .as_ref()
+            .is_some_and(|read| read.first & 0x0e == 0x0a && read.packet_id == Some(orig_id)),
         "conformance-assert: unacknowledged-kept (expected DUP=1 replay of {orig_id}, got {replayed:02x?})"
     );
     // A PUBACK with a different Packet Identifier must NOT retire `orig_id`.
+    // The SUBACK that follows is sent once its subscription is committed,
+    // after any store work the PUBACK before it caused.
     let wrong_id: u16 = if orig_id == 1 { 2 } else { 1 };
     second.send(&packet(0x40, &wrong_id.to_be_bytes()));
-    second.send(&[0xc0, 0]);
-    assert_eq!(
-        second.read(),
-        Read1::Packet(0xd0, vec![]),
-        "conformance-guard: pingresp-after-wrong-puback"
-    );
+    subscribe(&mut second, V5, 3, b"ua/fence-1", 0, 0);
     let after_wrong = inspect_session(&broker, b"unacknowledged").unwrap_or_default();
     assert!(
-        after_wrong.outbound.contains(&orig_id) && after_wrong.obligations == 1,
+        after_wrong.outbound.contains(&orig_id) && after_wrong.owed == [b"owed".to_vec()],
         "conformance-assert: unacknowledged-kept (wrong PUBACK {wrong_id} retired {orig_id}: {after_wrong:?})"
     );
     // Only the matching PUBACK retires `orig_id`.
     second.send(&packet(0x40, &orig_id.to_be_bytes()));
-    second.send(&[0xc0, 0]);
-    assert_eq!(
-        second.read(),
-        Read1::Packet(0xd0, vec![]),
-        "conformance-guard: pingresp-after-matching-puback"
-    );
+    subscribe(&mut second, V5, 4, b"ua/fence-2", 0, 0);
     let after_right = store_until(&broker, b"unacknowledged", |v| {
-        v.outbound.is_empty() && v.obligations == 0
+        v.outbound.is_empty() && v.owed.is_empty()
     });
     assert!(
-        after_right.outbound.is_empty() && after_right.obligations == 0,
+        after_right.outbound.is_empty() && after_right.owed.is_empty(),
         "conformance-assert: unacknowledged-kept (matching PUBACK {orig_id} did not retire delivery: {after_right:?})"
     );
 }
@@ -1306,29 +1468,29 @@ fn a_redelivered_publish_has_dup_1() {
 
 #[test]
 fn a_connack_refusal_closes_the_connection() {
-    let broker = Broker::start();
-    let mut client = Client::open(&broker);
-    // Will Flag 1, Will QoS 2 (beyond the profile): CONNACK 0x9B.
-    let mut bytes = connect_v5(0x02 | 0x04 | 0x10, &[], b"will-qos-2");
-    let mut tail = vec![0];
-    bytes_field(b"w/t", &mut tail);
-    bytes_field(b"gone", &mut tail);
-    let mut body = bytes[2..].to_vec();
-    body.extend_from_slice(&tail);
-    bytes = packet(0x10, &body);
-    client.send(&bytes);
-    let refused = client.read();
-    assert!(
-        matches!(&refused, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x9b),
-        "conformance-guard: connack-0x9b ({refused:02x?})"
-    );
-    let at = std::time::Instant::now();
-    let after = client.read();
-    let elapsed = at.elapsed();
-    assert!(
-        after == Read1::Closed && elapsed < Duration::from_secs(1),
-        "conformance-assert: refusal-connack-closes ({after:02x?} after {elapsed:?})"
-    );
+    // Will Flag 1, Will QoS 2 (beyond the profile): CONNACK 0x9B. Then the
+    // same CONNECT with a Maximum Packet Size of 4, which leaves no room for
+    // the five bytes of that CONNACK: the connection is closed all the same.
+    for (properties, answered) in [(&[][..], true), (&[0x27, 0, 0, 0, 4][..], false)] {
+        let broker = Broker::start();
+        let mut client = Client::open(&broker);
+        let mut body = connect_v5(0x02 | 0x04 | 0x10, properties, b"will-qos-2")[2..].to_vec();
+        body.push(0);
+        bytes_field(b"w/t", &mut body);
+        bytes_field(b"gone", &mut body);
+        client.send(&packet(0x10, &body));
+        if answered {
+            let refused = client.read();
+            assert!(
+                matches!(&refused, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x9b),
+                "conformance-guard: connack-0x9b ({refused:02x?})"
+            );
+        }
+        assert!(
+            client.closed_within(Duration::from_secs(1)),
+            "conformance-assert: refusal-connack-closes (Maximum Packet Size property {properties:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -1345,100 +1507,97 @@ fn nothing_follows_a_server_disconnect() {
     );
 }
 
-/// The Packet Identifiers of two QoS 1 deliveries a subscriber at `level`
-/// reads without acknowledging them.
-fn two_delivery_identifiers(level: u8) -> [[u8; 2]; 2] {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, level, b"identifiers");
-    subscribe(&mut subscriber, level, 1, b"pi/t", 1, 1);
-    let mut publisher = connected(&broker, V5, b"identifiers-publisher");
-    publish_acknowledged(&mut publisher, V5, 1, b"pi/t", &[], b"one");
-    publish_acknowledged(&mut publisher, V5, 2, b"pi/t", &[], b"two");
-    let mut ids = [[0u8; 2]; 2];
-    for id in &mut ids {
-        let read = subscriber.read();
-        let Read1::Packet(first, body) = &read else {
-            panic!("conformance-guard: delivery ({read:02x?})");
-        };
-        assert!(
-            *first >> 4 == 3 && *first & 6 == 2,
-            "conformance-guard: qos1 ({first:02x})"
-        );
-        *id = [body[6], body[7]];
+/// Publications held outstanding together: QoS 1 and QoS 2, each on a topic
+/// the subscriber holds at that QoS.
+const OUTSTANDING: [(&[u8], u8, &[u8]); 4] = [
+    (b"pi/1", 1, b"one"),
+    (b"pi/2", 2, b"two"),
+    (b"pi/1", 1, b"three"),
+    (b"pi/2", 2, b"four"),
+];
+
+/// Subscribes `subscriber` at `level` to `pi/1` at QoS 1 and `pi/2` at
+/// QoS 2, publishes `OUTSTANDING`, and reads its deliveries answering none,
+/// so that every identifier is in use at once: (first byte, identifier,
+/// payload) of each, in the order read.
+fn outstanding_deliveries(
+    broker: &Broker,
+    subscriber: &mut Client,
+    level: u8,
+) -> Vec<(u8, u16, Vec<u8>)> {
+    subscribe(subscriber, level, 1, b"pi/1", 1, 1);
+    subscribe(subscriber, level, 2, b"pi/2", 2, 2);
+    let mut publisher = connected(broker, V5, b"identifiers-publisher");
+    for (id, (topic, qos, payload)) in (1..).zip(OUTSTANDING) {
+        publish_at(&mut publisher, qos, id, topic, payload);
     }
-    ids
+    OUTSTANDING
+        .iter()
+        .map(|_| {
+            let read = unanswered(subscriber, level);
+            let id = read.packet_id.expect("conformance-guard: qos-1-or-2");
+            (read.first, id, read.payload)
+        })
+        .collect()
+}
+
+fn all_distinct(ids: &[u16]) -> bool {
+    ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
 }
 
 #[test]
 fn outgoing_identifiers_are_non_zero_and_unused() {
-    let ids = two_delivery_identifiers(V5);
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"identifiers");
+    let sent = outstanding_deliveries(&broker, &mut subscriber, V5);
+    let ids: Vec<u16> = sent.iter().map(|(_, id, _)| *id).collect();
     assert!(
-        ids.iter().all(|id| *id != [0, 0]),
-        "conformance-assert: identifiers-non-zero ({ids:02x?})"
+        ids.iter().all(|id| *id != 0),
+        "conformance-assert: identifiers-non-zero ({sent:02x?})"
     );
     assert!(
-        ids[0] != ids[1],
-        "conformance-assert: identifiers-unused ({ids:02x?})"
+        all_distinct(&ids),
+        "conformance-assert: identifiers-unused ({sent:02x?})"
     );
 }
 
 #[test]
 fn legacy_outgoing_identifiers_are_non_zero_and_unused() {
     let broker = Broker::start();
-    // Persistent level-4 session (CleanSession 0) so we can verify first-send
-    // flags (QoS 1, DUP 0), distinct non-zero identifiers, and that both
-    // deliveries remain owed when reconnecting before PUBACK.
+    // A persistent level-4 session, so that the deliveries left unanswered
+    // are sent again on resume, each with DUP 1 and its first identifier.
     let (mut subscriber, _) = legacy_session(&broker, b"identifiers-legacy");
-    subscribe(&mut subscriber, V311, 1, b"pi/t", 1, 1);
-    let mut publisher = connected(&broker, V5, b"identifiers-publisher");
-    publish_acknowledged(&mut publisher, V5, 1, b"pi/t", &[], b"one");
-    publish_acknowledged(&mut publisher, V5, 2, b"pi/t", &[], b"two");
-    let mut firsts = [(0u8, [0u8; 2]); 2];
-    for entry in &mut firsts {
-        let read = subscriber.read();
-        let Read1::Packet(first, body) = &read else {
-            panic!("conformance-guard: delivery ({read:02x?})");
-        };
-        assert!(
-            *first >> 4 == 3 && *first & 6 == 2 && body.len() >= 8,
-            "conformance-guard: qos1 ({first:02x})"
-        );
-        *entry = (*first, [body[6], body[7]]);
-    }
-    let ids = [firsts[0].1, firsts[1].1];
+    let sent = outstanding_deliveries(&broker, &mut subscriber, V311);
+    let ids: Vec<u16> = sent.iter().map(|(_, id, _)| *id).collect();
     assert!(
-        ids.iter().all(|id| *id != [0, 0]),
-        "conformance-assert: legacy-identifiers-non-zero ({ids:02x?})"
+        ids.iter().all(|id| *id != 0),
+        "conformance-assert: legacy-identifiers-non-zero ({sent:02x?})"
     );
     assert!(
-        firsts.iter().all(|(f, _)| *f & 0x0e == 0x02) && ids[0] != ids[1],
-        "conformance-assert: legacy-identifiers-unused (first sends {firsts:02x?})"
+        sent.iter().all(|(first, _, _)| first & 0x08 == 0) && all_distinct(&ids),
+        "conformance-assert: legacy-identifiers-unused (first sends {sent:02x?})"
     );
-    // Drop without sending PUBACK for either delivery; both must remain owed
-    // and replay with DUP 1 and their original identifiers on resume.
     drop(subscriber);
     std::thread::sleep(Duration::from_millis(300));
     let (mut resumed, present) = legacy_session(&broker, b"identifiers-legacy");
     assert!(present, "conformance-guard: resumed");
-    let mut replayed = Vec::new();
-    for _ in 0..2 {
-        let read = resumed.read();
-        let Read1::Packet(first, body) = read else {
-            panic!("conformance-assert: legacy-identifiers-unused (missing replay: {read:02x?})");
-        };
-        if first >> 4 != 3 || body.len() < 8 {
-            panic!("conformance-assert: legacy-identifiers-unused (unexpected packet {first:02x})");
-        }
-        replayed.push((first, [body[6], body[7]]));
-    }
-    let all_dup = replayed.iter().all(|(f, _)| *f & 0x0e == 0x0a);
-    let mut replayed_ids: Vec<[u8; 2]> = replayed.iter().map(|(_, id)| *id).collect();
-    replayed_ids.sort();
-    let mut expected_ids = ids.to_vec();
-    expected_ids.sort();
+    // Each message is sent again once, under its own identifier: compared
+    // payload by payload.
+    let replays: BTreeMap<Vec<u8>, (u8, u16)> = OUTSTANDING
+        .iter()
+        .map(|_| {
+            let read = unanswered(&mut resumed, V311);
+            (read.payload, (read.first, read.packet_id.unwrap_or(0)))
+        })
+        .collect();
     assert!(
-        all_dup && replayed_ids == expected_ids,
-        "conformance-assert: legacy-identifiers-unused (expected DUP=1 replays for {expected_ids:02x?}, got {replayed:02x?})"
+        replays.len() == sent.len()
+            && sent.iter().all(|(_, id, payload)| {
+                replays
+                    .get(payload)
+                    .is_some_and(|(first, again)| first & 0x08 != 0 && again == id)
+            }),
+        "conformance-assert: legacy-identifiers-unused (first sends {sent:02x?}, replays {replays:02x?})"
     );
 }
 
@@ -1567,14 +1726,9 @@ fn a_legacy_wildcard_filter_does_not_match_a_dollar_topic() {
     );
 }
 
-/// The first byte of the delivery of a QoS 1 publication on `q/t` to a
+/// The first byte of the delivery of a publication at `qos` on `q/t` to a
 /// subscriber at `level` subscribed to `filters` (filter, options).
-fn delivered_first(level: u8, filters: &[(&[u8], u8)]) -> u8 {
-    delivered_first_at(level, filters, 1)
-}
-
-/// As `delivered_first`, the publication at `qos` (0 or 1).
-fn delivered_first_at(level: u8, filters: &[(&[u8], u8)], qos: u8) -> u8 {
+fn delivered_first(level: u8, filters: &[(&[u8], u8)], qos: u8) -> u8 {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"qos-subscriber");
     for (id, (filter, options)) in filters.iter().enumerate() {
@@ -1591,21 +1745,25 @@ fn delivered_first_at(level: u8, filters: &[(&[u8], u8)], qos: u8) -> u8 {
     if qos == 0 {
         marker(&mut publisher, V5, b"q/t");
     } else {
-        publish_acknowledged(&mut publisher, V5, 1, b"q/t", &[], b"q");
+        publish_at(&mut publisher, qos, 1, b"q/t", b"q");
     }
     forwarded(&mut subscriber, level).first
 }
 
+/// (publication QoS, granted QoS, their minimum): a grant below the
+/// publication at QoS 0 and at QoS 1, then a publication below the grant.
+const MINIMUM_QOS: [(u8, u8, u8); 3] = [(1, 0, 0), (2, 1, 1), (1, 2, 1)];
+
 #[test]
 fn a_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
-    // Both directions: a QoS 1 publication to a QoS 0 grant, a QoS 0
-    // publication to a QoS 2 grant.
-    let first = delivered_first(V5, &[(b"q/t", 0)]);
-    assert!(
-        first & 6 == 0,
-        "conformance-assert: delivered-qos-minimum ({first:02x})"
-    );
-    let first = delivered_first_at(V5, &[(b"q/t", 2)], 0);
+    for (publication, granted, minimum) in MINIMUM_QOS {
+        let first = delivered_first(V5, &[(b"q/t", granted)], publication);
+        assert!(
+            (first >> 1) & 3 == minimum,
+            "conformance-assert: delivered-qos-minimum (QoS {publication} to a grant of {granted}: {first:02x})"
+        );
+    }
+    let first = delivered_first(V5, &[(b"q/t", 2)], 0);
     assert!(
         first & 6 == 0,
         "conformance-assert: delivered-qos-minimum-publication ({first:02x})"
@@ -1614,12 +1772,14 @@ fn a_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
 
 #[test]
 fn a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
-    let first = delivered_first(V311, &[(b"q/t", 0)]);
-    assert!(
-        first & 6 == 0,
-        "conformance-assert: legacy-delivered-qos-minimum ({first:02x})"
-    );
-    let first = delivered_first_at(V311, &[(b"q/t", 2)], 0);
+    for (publication, granted, minimum) in MINIMUM_QOS {
+        let first = delivered_first(V311, &[(b"q/t", granted)], publication);
+        assert!(
+            (first >> 1) & 3 == minimum,
+            "conformance-assert: legacy-delivered-qos-minimum (QoS {publication} to a grant of {granted}: {first:02x})"
+        );
+    }
+    let first = delivered_first(V311, &[(b"q/t", 2)], 0);
     assert!(
         first & 6 == 0,
         "conformance-assert: legacy-delivered-qos-minimum-publication ({first:02x})"
@@ -1628,7 +1788,7 @@ fn a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos() {
 
 /// Subscribes `filters` plus a fence `q/m` (QoS 0), publishes on `q/t` at
 /// `pub_qos` (1 or 2), and drains every copy delivered on `q/t` across
-/// marker rounds (waiting `extra` rounds after the first copy arrives).
+/// marker rounds (waiting six rounds after the first copy arrives).
 /// Returns `(delivered_qos, payload)` for every copy seen on `q/t`.
 fn deliveries_for_filters(level: u8, filters: &[(&[u8], u8)], pub_qos: u8) -> Vec<(u8, Vec<u8>)> {
     let broker = Broker::start();
@@ -1652,49 +1812,19 @@ fn deliveries_for_filters(level: u8, filters: &[(&[u8], u8)], pub_qos: u8) -> Ve
         0,
     );
     let mut publisher = connected(&broker, V5, b"qos-publisher");
-    match pub_qos {
-        1 => publish_acknowledged(&mut publisher, V5, 1, b"q/t", &[], b"q"),
-        2 => {
-            publisher.send(&publish(V5, 2, 1, b"q/t", &[], b"q"));
-            let rec = publisher.read();
-            assert!(
-                matches!(&rec, Read1::Packet(0x50, ack) if ack[..2] == [0, 1]),
-                "conformance-guard: pubrec ({rec:02x?})"
-            );
-            publisher.send(&packet(0x62, &[0, 1]));
-            let comp = publisher.read();
-            assert!(
-                matches!(&comp, Read1::Packet(0x70, ack) if ack[..2] == [0, 1]),
-                "conformance-guard: pubcomp ({comp:02x?})"
-            );
-        }
-        _ => unreachable!(),
-    }
-    let mut copies = Vec::new();
-    let mut after: Option<usize> = None;
-    for _ in 0..40 {
-        marker(&mut publisher, V5, b"q/m");
-        loop {
-            let read = forwarded(&mut subscriber, level);
-            if read.topic == b"q/m" {
-                break;
-            }
-            if read.topic == b"q/t" {
-                copies.push(((read.first >> 1) & 3, read.payload));
-            }
-        }
-        if after.is_none() && !copies.is_empty() {
-            after = Some(0);
-        }
-        if let Some(n) = after.as_mut() {
-            if *n == 6 {
-                break;
-            }
-            *n += 1;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    copies
+    publish_at(&mut publisher, pub_qos, 1, b"q/t", b"q");
+    deliveries_within_markers(
+        &mut subscriber,
+        &mut publisher,
+        level,
+        b"q/m",
+        |read| read.iter().any(|r| r.topic == b"q/t"),
+        6,
+    )
+    .into_iter()
+    .filter(|read| read.topic == b"q/t")
+    .map(|read| ((read.first >> 1) & 3, read.payload))
+    .collect()
 }
 
 #[test]
@@ -1706,37 +1836,36 @@ fn an_identical_subscription_replaces_the_existing_one() {
     );
 }
 
+/// Two overlapping filters, `q/+` and `q/t`, by their granted QoS, and the
+/// maximum of the two: grants 0 and 1, then 0 and 2, in both orders.
+const OVERLAPS: [(u8, u8, u8); 4] = [(1, 0, 1), (0, 1, 1), (2, 0, 2), (0, 2, 2)];
+
 #[test]
 fn overlapping_subscriptions_deliver_at_their_maximum_qos() {
-    // Publish at QoS 2 against grants 0 and 1 in both orders: require at least
-    // one QoS 1 copy (maximum of the matching grants) and no copy above 1.
-    for order in [[(&b"q/+"[..], 1), (b"q/t", 0)], [(b"q/+", 0), (b"q/t", 1)]] {
-        let copies = deliveries_for_filters(V5, &order, 2);
+    // A QoS 2 publication: at least one copy at the maximum, none above.
+    for (wide, exact, maximum) in OVERLAPS {
+        let copies = deliveries_for_filters(V5, &[(b"q/+", wide), (b"q/t", exact)], 2);
         assert!(
-            copies.iter().any(|(q, _)| *q == 1) && copies.iter().all(|(q, _)| *q <= 1),
-            "conformance-assert: overlap-maximum-qos ({order:?}: {copies:?})"
+            copies.iter().any(|(q, _)| *q == maximum) && copies.iter().all(|(q, _)| *q <= maximum),
+            "conformance-assert: overlap-maximum-qos (q/+ at {wide}, q/t at {exact}: {copies:?})"
         );
     }
 }
 
 #[test]
 fn legacy_overlapping_subscriptions_deliver_at_their_maximum_qos() {
-    // Publish at QoS 2 against grants 0 and 1 in both orders: require at least
-    // one QoS 1 copy (maximum of the matching grants) and no copy above 1.
-    for order in [[(&b"q/+"[..], 1), (b"q/t", 0)], [(b"q/+", 0), (b"q/t", 1)]] {
-        let copies = deliveries_for_filters(V311, &order, 2);
+    for (wide, exact, maximum) in OVERLAPS {
+        let copies = deliveries_for_filters(V311, &[(b"q/+", wide), (b"q/t", exact)], 2);
         assert!(
-            copies.iter().any(|(q, _)| *q == 1) && copies.iter().all(|(q, _)| *q <= 1),
-            "conformance-assert: legacy-overlap-maximum-qos ({order:?}: {copies:?})"
+            copies.iter().any(|(q, _)| *q == maximum) && copies.iter().all(|(q, _)| *q <= maximum),
+            "conformance-assert: legacy-overlap-maximum-qos (q/+ at {wide}, q/t at {exact}: {copies:?})"
         );
     }
 }
 
 /// Payloads `subscriber` reads on topics other than `markers` while
 /// `publisher` sends up to 40 QoS 0 markers 50 ms apart, stopping
-/// `extra` rounds after every payload of `wanted` was seen. A QoS 1 or 2
-/// publication waits for its commit and may follow a QoS 0 marker sent
-/// after it on another topic: one marker is no fence.
+/// `extra` rounds after every payload of `wanted` was seen.
 fn payloads_within_markers(
     subscriber: &mut Client,
     publisher: &mut Client,
@@ -1744,18 +1873,37 @@ fn payloads_within_markers(
     wanted: &[&[u8]],
     extra: usize,
 ) -> Vec<Vec<u8>> {
-    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    deliveries_within_markers(
+        subscriber,
+        publisher,
+        V5,
+        markers,
+        |read| wanted.iter().all(|w| read.iter().any(|r| r.payload == *w)),
+        extra,
+    )
+    .into_iter()
+    .map(|read| read.payload)
+    .collect()
+}
+
+/// The deliveries `subscriber` at `level` reads on topics other than
+/// `markers` while `publisher` sends up to 40 QoS 0 markers 50 ms apart,
+/// stopping `extra` rounds after `done` holds of them. A QoS 1 or 2
+/// publication waits for its commit and may follow a QoS 0 marker sent
+/// after it on another topic: one marker is no fence.
+fn deliveries_within_markers(
+    subscriber: &mut Client,
+    publisher: &mut Client,
+    level: u8,
+    markers: &[u8],
+    done: impl Fn(&[Forwarded]) -> bool,
+    extra: usize,
+) -> Vec<Forwarded> {
+    let mut deliveries = Vec::new();
     let mut after = None;
     for _ in 0..40 {
-        marker(publisher, V5, markers);
-        loop {
-            let read = forwarded(subscriber, V5);
-            if read.topic == markers {
-                break;
-            }
-            payloads.push(read.payload);
-        }
-        if after.is_none() && wanted.iter().all(|w| payloads.iter().any(|p| p == w)) {
+        deliveries.extend(marker_round(subscriber, publisher, level, markers, true));
+        if after.is_none() && done(&deliveries) {
             after = Some(0);
         }
         if let Some(n) = after.as_mut() {
@@ -1766,25 +1914,66 @@ fn payloads_within_markers(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    payloads
+    deliveries
 }
 
+/// One SUBSCRIBE requests each QoS, and a filter the broker cannot store:
+/// 513 levels of `+`, 1025 bytes, one over the profile's topic bound, which
+/// the topic of 512 slashes, within the bound, would match. Each SUBACK code
+/// is compared with what a QoS 2 publication on its topic then gives: a
+/// delivery at the QoS granted, or none for a failed subscription.
 #[test]
 fn a_suback_code_is_the_qos_granted() {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V5, b"granted");
-    subscriber.send(&subscribe_request(V5, 1, b"gq/t", 1));
+    let unstorable = vec![&b"+"[..]; 513].join(&b'/');
+    let unstorable_topic = vec![b'/'; 512];
+    let requests: [(&[u8], u8, &[u8]); 4] = [
+        (b"gq/2", 2, b"gq/2"),
+        (b"gq/1", 1, b"gq/1"),
+        (b"gq/0", 0, b"gq/0"),
+        (&unstorable, 1, &unstorable_topic),
+    ];
+    let mut body = vec![0, 1, 0];
+    for (filter, qos, _) in requests {
+        bytes_field(filter, &mut body);
+        body.push(qos);
+    }
+    subscriber.send(&packet(0x82, &body));
     let suback = subscriber.read();
-    let Read1::Packet(0x90, body) = &suback else {
-        panic!("conformance-guard: suback ({suback:02x?})");
+    let codes = match &suback {
+        Read1::Packet(0x90, body) if body.len() == 3 + requests.len() => body[3..].to_vec(),
+        _ => panic!("conformance-guard: suback ({suback:02x?})"),
     };
-    let code = body[3];
+    subscribe(&mut subscriber, V5, 2, b"gq/m", 0, 0);
     let mut publisher = connected(&broker, V5, b"granted-publisher");
-    publish_acknowledged(&mut publisher, V5, 1, b"gq/t", &[], b"q");
-    let delivered = (forwarded(&mut subscriber, V5).first >> 1) & 3;
+    for (id, (_, _, topic)) in (1..).zip(requests) {
+        publish_completed(&mut publisher, id, topic, b"q");
+    }
+    let granted = codes.iter().filter(|code| **code < 0x80).count();
+    let deliveries = deliveries_within_markers(
+        &mut subscriber,
+        &mut publisher,
+        V5,
+        b"gq/m",
+        |read| read.len() >= granted,
+        2,
+    );
+    let delivered: Vec<Option<u8>> = requests
+        .iter()
+        .map(|(_, _, topic)| {
+            deliveries
+                .iter()
+                .find(|read| read.topic == *topic)
+                .map(|read| (read.first >> 1) & 3)
+        })
+        .collect();
     assert!(
-        code == delivered,
-        "conformance-assert: suback-code-is-granted-qos (code {code:#04x}, a QoS 1 publication delivered at QoS {delivered})"
+        codes.iter().zip(&delivered).all(|(code, qos)| match qos {
+            Some(qos) => code == qos,
+            None => *code >= 0x80,
+        }),
+        "conformance-assert: suback-code-is-granted-qos (codes {codes:02x?}, delivered at QoS {delivered:?})"
     );
 }
 
@@ -1861,7 +2050,7 @@ fn clean_start_is_processed_both_ways() {
     publish_acknowledged(&mut publisher, V5, 3, b"cs/t", &[], b"after-clean");
     let leaked = payloads_within_markers(&mut third, &mut publisher, b"cs/m2", &[b"never"], 0);
     let after = store_until(&broker, b"processed", |v| {
-        !v.routes.iter().any(|r| r == b"cs/t") && v.obligations == 0
+        !v.routes.iter().any(|r| r == b"cs/t") && v.owed.is_empty()
     });
     assert!(
         resumed
@@ -1869,7 +2058,7 @@ fn clean_start_is_processed_both_ways() {
             && !replaced
             && leaked.is_empty()
             && !after.routes.iter().any(|r| r == b"cs/t")
-            && after.obligations == 0,
+            && after.owed.is_empty(),
         "conformance-assert: clean-start-processed (CS0 resumed {resumed} got {got_resumed:?}; CS1 present {replaced}, leaked {leaked:?}, store {after:?})"
     );
 }
@@ -1878,15 +2067,11 @@ fn clean_start_is_processed_both_ways() {
 /// the second after the first exchange completed: the answer to the second,
 /// and the payloads the subscriber reads up to the marker.
 fn identifier_reused(qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
-    identifier_reused_at(V5, qos, client_id)
+    identifier_reused_with_dup(V5, qos, client_id, false)
 }
 
-/// As `identifier_reused`, the publisher at `level`.
-fn identifier_reused_at(level: u8, qos: u8, client_id: &[u8]) -> (Read1, Vec<Vec<u8>>) {
-    identifier_reused_with_dup(level, qos, client_id, false)
-}
-
-/// As `identifier_reused_at`, the reused PUBLISH sent with DUP `dup`.
+/// As `identifier_reused`, the publisher at `level` and the reused PUBLISH
+/// sent with DUP `dup`.
 fn identifier_reused_with_dup(
     level: u8,
     qos: u8,
@@ -1945,11 +2130,15 @@ fn identifier_reused_with_dup(
 
 #[test]
 fn a_qos1_identifier_reused_after_its_puback_is_a_new_message() {
-    let (answer, payloads) = identifier_reused(1, b"reuse-1");
-    assert!(
-        answer == Read1::Packet(0x40, vec![0, 5]) && payloads == [b"one".to_vec(), b"two".to_vec()],
-        "conformance-assert: qos1-reuse-is-new ({answer:02x?}, {payloads:?})"
-    );
+    // "Irrespective of the setting of its DUP flag": with DUP 0, then DUP 1.
+    for dup in [false, true] {
+        let (answer, payloads) = identifier_reused_with_dup(V5, 1, b"reuse-1", dup);
+        assert!(
+            answer == Read1::Packet(0x40, vec![0, 5])
+                && payloads == [b"one".to_vec(), b"two".to_vec()],
+            "conformance-assert: qos1-reuse-is-new (DUP {dup}: {answer:02x?}, {payloads:?})"
+        );
+    }
 }
 
 #[test]
@@ -1974,10 +2163,15 @@ fn a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only() {
         Read1::Packet(0x50, vec![0, 7]),
         "conformance-guard: pubrec"
     );
+    // Two repeats before the PUBREL, each to be answered by its own PUBREC.
     let mut again = publish(V5, 2, 7, b"rs/t", &[], b"once");
     again[0] |= 0x08;
-    publisher.send(&again);
-    let answer = publisher.read();
+    let answers: Vec<Read1> = (0..2)
+        .map(|_| {
+            publisher.send(&again);
+            publisher.read()
+        })
+        .collect();
     publisher.send(&[0x62, 2, 0, 7]);
     let complete = publisher.read();
     // Up to ten rounds after the delivery: a second one would show there.
@@ -1989,10 +2183,12 @@ fn a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only() {
         10,
     );
     assert!(
-        answer == Read1::Packet(0x50, vec![0, 7])
+        answers
+            .iter()
+            .all(|answer| *answer == Read1::Packet(0x50, vec![0, 7]))
             && complete == Read1::Packet(0x70, vec![0, 7])
             && payloads == [b"once".to_vec()],
-        "conformance-assert: resent-qos2-pubrec-only ({answer:02x?}, {complete:02x?}, {payloads:?})"
+        "conformance-assert: resent-qos2-pubrec-only ({answers:02x?}, {complete:02x?}, {payloads:?})"
     );
 }
 
@@ -2014,31 +2210,49 @@ fn legacy_session(broker: &Broker, client_id: &[u8]) -> (Client, bool) {
 #[test]
 fn a_message_is_added_to_a_legacy_offline_session() {
     let broker = Broker::start();
-    let (mut first, _) = legacy_session(&broker, b"legacy-offline");
-    subscribe(&mut first, V311, 1, b"lo/t", 1, 1);
-    first.send(&[0xe0, 0]);
-    assert_eq!(
-        first.read(),
-        Read1::Closed,
-        "conformance-guard: disconnected"
-    );
+    let clients: [&[u8]; 2] = [b"legacy-offline-a", b"legacy-offline-b"];
+    for client_id in clients {
+        let (mut first, _) = legacy_session(&broker, client_id);
+        subscribe(&mut first, V311, 1, b"lo/t", 1, 1);
+        first.send(&[0xe0, 0]);
+        assert_eq!(
+            first.read(),
+            Read1::Closed,
+            "conformance-guard: disconnected"
+        );
+    }
     let mut publisher = connected(&broker, V5, b"legacy-offline-publisher");
     publish_acknowledged(&mut publisher, V5, 4, b"lo/t", &[], b"owed");
-    let (mut second, present) = legacy_session(&broker, b"legacy-offline");
-    assert!(present, "conformance-guard: resumed");
-    let delivered = subscribe_resumed(&mut second, V311, b"lo/marker", b"lo/t", b"owed")
-        || delivered_within_markers(
-            &mut second,
-            &mut publisher,
-            V311,
-            b"lo/marker",
-            b"lo/t",
-            b"owed",
-        );
+    // Before either reconnects, each session holds its own copy.
+    let owed_by = |state: &DurableState| {
+        clients.map(|client_id| session_of(state, client_id).map(|s| session_view(state, s).owed))
+    };
+    let expected = Some(vec![b"owed".to_vec()]);
+    let owed = owed_by(&state_until(&broker, |state| {
+        owed_by(state).iter().all(|owed| *owed == expected)
+    }));
     assert!(
-        delivered,
-        "conformance-assert: legacy-offline-session-gets-message"
+        owed.iter().all(|owed| *owed == expected),
+        "conformance-assert: legacy-offline-session-gets-message (copies owed to the offline sessions {owed:?})"
     );
+    for client_id in clients {
+        let (mut second, present) = legacy_session(&broker, client_id);
+        assert!(present, "conformance-guard: resumed");
+        let delivered = subscribe_resumed(&mut second, V311, b"lo/marker", b"lo/t", b"owed")
+            || delivered_within_markers(
+                &mut second,
+                &mut publisher,
+                V311,
+                b"lo/marker",
+                b"lo/t",
+                b"owed",
+            );
+        assert!(
+            delivered,
+            "conformance-assert: legacy-offline-session-gets-message ({:?} resumed without its copy)",
+            String::from_utf8_lossy(client_id)
+        );
+    }
 }
 
 #[test]
@@ -2178,7 +2392,13 @@ fn clean_start_0_resumes_the_stored_session() {
         "conformance-assert: clean-start-0-resumes (first delivery on {:?})",
         String::from_utf8_lossy(&read.topic)
     );
-    assert!(present, "conformance-assert: stored-session-present-1");
+    // Clean Start 0 for a ClientId the broker has never seen: no session to
+    // resume, and a success CONNACK all the same.
+    let (_, unseen_present) = session(&broker, 0x00, b"resume-unseen");
+    assert!(
+        present && !unseen_present,
+        "conformance-assert: stored-session-present-1 (stored session {present}, unseen ClientId {unseen_present})"
+    );
 }
 
 #[test]
@@ -2207,18 +2427,51 @@ fn a_taken_over_connection_gets_disconnect_0x8e() {
     );
 }
 
+/// A CONNECT with the connect `flags` and a PINGREQ in one write: the
+/// client and the first `count` packets it reads.
+fn connect_pipelined(
+    broker: &Broker,
+    flags: u8,
+    client_id: &[u8],
+    count: usize,
+) -> (Client, Vec<Read1>) {
+    let mut client = Client::open(broker);
+    let mut bytes = connect_v5(flags, &EXPIRY_300, client_id);
+    bytes.extend_from_slice(&[0xc0, 0]);
+    client.send(&bytes);
+    let read = (0..count).map(|_| client.read()).collect();
+    (client, read)
+}
+
 #[test]
 fn the_connack_comes_before_any_other_packet() {
     let broker = Broker::start();
-    let mut client = Client::open(&broker);
-    let mut bytes = connect_v5(0x02, &[], b"connack-first");
-    bytes.extend_from_slice(&[0xc0, 0]);
-    client.send(&bytes);
-    let first = client.read();
-    let second = client.read();
+    let (mut client, fresh) = connect_pipelined(&broker, 0x02, b"connack-first", 2);
     assert!(
-        is_success(&first) && second == Read1::Packet(0xd0, vec![]),
-        "conformance-assert: connack-first ({first:02x?} then {second:02x?})"
+        is_success(&fresh[0]) && fresh[1] == Read1::Packet(0xd0, vec![]),
+        "conformance-assert: connack-first (new session: {fresh:02x?})"
+    );
+    // Then the same session resumed with a delivery queued while offline:
+    // neither the PINGRESP nor that PUBLISH, in any order, precedes the
+    // CONNACK.
+    subscribe(&mut client, V5, 1, b"cf/t", 1, 1);
+    client.send(&[0xe0, 0]);
+    assert_eq!(
+        client.read(),
+        Read1::Closed,
+        "conformance-guard: disconnected"
+    );
+    let mut publisher = connected(&broker, V5, b"connack-first-publisher");
+    publish_acknowledged(&mut publisher, V5, 1, b"cf/t", &[], b"queued");
+    let (_, resumed) = connect_pipelined(&broker, 0x00, b"connack-first", 3);
+    assert!(
+        is_success(&resumed[0])
+            && resumed.contains(&Read1::Packet(0xd0, vec![]))
+            && resumed[1..].iter().any(|read| {
+                matches!(read, Read1::Packet(first, body)
+                    if first >> 4 == 3 && decode_publish(V5, *first, body).payload == b"queued")
+            }),
+        "conformance-assert: connack-first (resumed session: {resumed:02x?})"
     );
 }
 
@@ -2316,15 +2569,21 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
         &[0x02, 0, 0, 0x02, 0x58],
         b"long",
     );
-    // Establish in the durable store that both copies were queued and charged.
-    let queued = store_until(&broker, b"expiry-client", |v| {
-        v.obligations == 2 && v.payload_bytes >= 9 && v.references >= 2
-    });
+    let both = [b"long".to_vec(), b"short".to_vec()];
+    let queued = store_until(&broker, b"expiry-client", |v| v.owed == both);
     assert!(
-        queued.obligations == 2 && queued.payload_bytes >= 9 && queued.references >= 2,
+        queued.owed == both,
         "conformance-guard: both-copies-queued ({queued:?})"
     );
-    std::thread::sleep(Duration::from_millis(2500));
+    // While the subscriber stays offline, the short copy and its charge go,
+    // and the long copy stays queued.
+    let swept = store_until(&broker, b"expiry-client", |v| v.owed == [b"long".to_vec()]);
+    assert!(
+        swept.owed == [b"long".to_vec()]
+            && queued.payload_bytes.checked_sub(swept.payload_bytes) == Some(b"short".len() as u64)
+            && queued.references.checked_sub(swept.references) == Some(1),
+        "conformance-assert: expired-copy-deleted (offline, queued {queued:?}, then {swept:?})"
+    );
     let (mut second, present) = session(&broker, 0x00, b"expiry-client");
     assert!(present, "conformance-guard: session-resumed");
     let read = forwarded(&mut second, V5);
@@ -2332,15 +2591,13 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     // same topic, and no "short" among what comes before them.
     let later = read.payload != b"long"
         || delivered_within_markers(&mut second, &mut publisher, V5, b"mx/t", b"mx/t", b"short");
-    // Independently of wire silence, verify the expired copy's obligation and
-    // storage charge were actually deleted from SQLite.
     let after = store_until(&broker, b"expiry-client", |v| {
-        v.obligations == 0 && v.outbound.is_empty() && v.payload_bytes == 0 && v.references == 0
+        v.owed.is_empty() && v.outbound.is_empty() && v.payload_bytes == 0 && v.references == 0
     });
     assert!(
         read.payload == b"long"
             && !later
-            && after.obligations == 0
+            && after.owed.is_empty()
             && after.outbound.is_empty()
             && after.payload_bytes == 0
             && after.references == 0,
@@ -2349,40 +2606,52 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     );
 }
 
-/// MQTT-3.3.2-6: a copy held 2.2 s for an offline session, published with
-/// a Message Expiry Interval of 600 s, is delivered with the interval
-/// minus the time it waited: at least 590, and at most 598, so that a
-/// fixed decrement of one second is refused.
+/// MQTT-3.3.2-6: a copy held for an offline session, published with a
+/// Message Expiry Interval of 600 s, is delivered with the interval minus
+/// the whole seconds it waited, bounded from the client's own clock. Held
+/// about 0.3 s, then about 2.3 s, it is due with 600, then with about 598:
+/// a fixed decrement, or none, misses one of the two.
 #[test]
 fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
-    let broker = Broker::start();
-    let (mut first, _) = session(&broker, 0x02, b"remaining-client");
-    subscribe(&mut first, V5, 1, b"rx/t", 1, 1);
-    drop(first);
-    std::thread::sleep(Duration::from_millis(300));
-    let mut publisher = connected(&broker, V5, b"remaining-publisher");
-    publish_acknowledged(
-        &mut publisher,
-        V5,
-        1,
-        b"rx/t",
-        &[0x02, 0, 0, 0x02, 0x58],
-        b"waited",
-    );
-    std::thread::sleep(Duration::from_millis(2200));
-    let (mut second, present) = session(&broker, 0x00, b"remaining-client");
-    assert!(present, "conformance-guard: session-resumed");
-    let read = forwarded(&mut second, V5);
-    assert!(read.payload == b"waited", "conformance-guard: delivered");
-    let interval = read
-        .properties
-        .iter()
-        .find(|(id, _)| *id == 0x02)
-        .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
-    assert!(
-        interval.is_some_and(|seconds| (590..=598).contains(&seconds)),
-        "conformance-assert: message-expiry-decremented (sent {interval:?} after 2.2 s of a 600 s interval)"
-    );
+    for hold in [Duration::from_millis(300), Duration::from_millis(2300)] {
+        let broker = Broker::start();
+        let (mut first, _) = session(&broker, 0x02, b"remaining-client");
+        subscribe(&mut first, V5, 1, b"rx/t", 1, 1);
+        drop(first);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut publisher = connected(&broker, V5, b"remaining-publisher");
+        let sent = Instant::now();
+        publish_acknowledged(
+            &mut publisher,
+            V5,
+            1,
+            b"rx/t",
+            &[0x02, 0, 0, 0x02, 0x58],
+            b"waited",
+        );
+        let acknowledged = Instant::now();
+        std::thread::sleep(hold);
+        let reconnected = Instant::now();
+        let (mut second, present) = session(&broker, 0x00, b"remaining-client");
+        assert!(present, "conformance-guard: session-resumed");
+        let read = forwarded(&mut second, V5);
+        let received = Instant::now();
+        assert!(read.payload == b"waited", "conformance-guard: delivered");
+        // The broker took the message between `sent` and `acknowledged`, and
+        // wrote the copy between `reconnected` and `received`.
+        let least = (reconnected - acknowledged).as_secs() as u32;
+        let most = (received - sent).as_secs() as u32;
+        let due = 600 - most..=600 - least;
+        let interval = read
+            .properties
+            .iter()
+            .find(|(id, _)| *id == 0x02)
+            .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+        assert!(
+            interval.is_some_and(|seconds| due.contains(&seconds)),
+            "conformance-assert: message-expiry-decremented (sent {interval:?} after a hold of {hold:?}, due {due:?})"
+        );
+    }
 }
 
 #[test]
@@ -2428,9 +2697,10 @@ fn a_legacy_clean_session_0_resumes_the_stored_session() {
 }
 
 /// MQTT-4.3.3-13: a QoS 2 inbound message whose Message Expiry Interval passes
-/// and is actually applied by the store (its queued delivery for an offline
-/// subscriber is deleted) still completes its QoS 2 handshake with PUBCOMP
-/// when PUBREL arrives, alongside an unexpired QoS 2 control exchange.
+/// and is actually applied by the store (its queued delivery for a
+/// subscriber that stays offline is deleted, that of an unexpired message
+/// is not) still completes its QoS 2 handshake with PUBCOMP when PUBREL
+/// arrives, alongside the unexpired control exchange.
 #[test]
 fn a_qos2_pubrel_after_message_expiry_still_gets_pubcomp() {
     let broker = Broker::start();
@@ -2470,32 +2740,17 @@ fn a_qos2_pubrel_after_message_expiry_still_gets_pubcomp() {
         matches!(&rec8, Read1::Packet(0x50, body) if body.len() >= 2 && body[..2] == [0, 8] && (body.len() == 2 || body[2] == 0)),
         "conformance-guard: pubrec-fresh ({rec8:02x?})"
     );
-    let queued = store_until(&broker, b"exp-q2-sub", |v| v.obligations == 2);
+    let both = [b"expired".to_vec(), b"fresh".to_vec()];
+    let queued = store_until(&broker, b"exp-q2-sub", |v| v.owed == both);
     let inbound_both = store_until(&broker, b"exp-q2-pub", |v| v.inbound == [7, 8]);
     assert!(
-        queued.obligations == 2 && inbound_both.inbound == [7, 8],
+        queued.owed == both && inbound_both.inbound == [7, 8],
         "conformance-guard: both-admitted (sub {queued:?}, pub {inbound_both:?})"
     );
-    // Wait past message 7's 1 s expiry, resume the subscriber, and verify that
-    // the broker actually expired and deleted message 7 while delivering 8.
-    std::thread::sleep(Duration::from_millis(2500));
-    let (mut resumed, present) = session(&broker, 0x00, b"exp-q2-sub");
-    assert!(present, "conformance-guard: sub-resumed");
-    let got_fresh = subscribe_resumed(&mut resumed, V5, b"ex2/m", b"ex2/t", b"fresh")
-        || delivered_within_markers(
-            &mut resumed,
-            &mut publisher,
-            V5,
-            b"ex2/m",
-            b"ex2/t",
-            b"fresh",
-        );
-    let sub_after = store_until(&broker, b"exp-q2-sub", |v| {
-        v.obligations == 0 && v.outbound.is_empty()
-    });
+    let swept = store_until(&broker, b"exp-q2-sub", |v| v.owed == [b"fresh".to_vec()]);
     assert!(
-        got_fresh && sub_after.obligations == 0 && sub_after.outbound.is_empty(),
-        "conformance-guard: message-actually-expired (fresh {got_fresh}, sub_after {sub_after:?})"
+        swept.owed == [b"fresh".to_vec()],
+        "conformance-guard: message-actually-expired (the offline subscriber's store {swept:?})"
     );
     // Unexpired control (8): PUBREL -> successful PUBCOMP.
     publisher.send(&packet(0x62, &8u16.to_be_bytes()));
