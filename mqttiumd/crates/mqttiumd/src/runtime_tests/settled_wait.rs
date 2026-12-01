@@ -98,7 +98,7 @@ fn passes_until_wait(runtime: &mut Runtime<'_>) -> usize {
 /// case observes.
 #[track_caller]
 fn quiesce(runtime: &mut Runtime<'_>) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PATIENCE;
     let mut quiet = 0;
     while quiet < 5 || !runtime.retiring.is_empty() {
         assert!(Instant::now() < deadline, "the set-up did not settle");
@@ -165,7 +165,7 @@ fn a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait() {
         }
         client.write_all(&burst).unwrap();
         // Every packet is queued, and announced, before the first pass.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + PATIENCE;
         while runtime.peers[&generation].io.queued_incoming() < BURST {
             assert!(
                 Instant::now() < deadline,

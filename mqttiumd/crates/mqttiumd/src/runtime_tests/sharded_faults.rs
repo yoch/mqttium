@@ -38,11 +38,11 @@ fn a_shard_that_panics_is_reported_to_the_coordinator() {
             .as_mut()
             .unwrap()
             .send_for_test(0, ShardTest::Panic);
-        let failure = reported_failure(runtime, Duration::from_secs(5))
-            .expect("the panic of a shard was never reported");
+        let failure =
+            reported_failure(runtime, PATIENCE).expect("the panic of a shard was never reported");
         assert_eq!(failure.code, "delivery_shard_panicked");
         let shards = runtime.shards.take().unwrap();
-        let stopped = shards.shutdown(Duration::from_secs(3));
+        let stopped = shards.shutdown(PATIENCE);
         assert_eq!(
             stopped.err().map(|failure| failure.code),
             Some("delivery_shard_panicked")
@@ -69,7 +69,7 @@ fn a_shard_whose_lane_is_full_still_stops() {
             thread::sleep(Duration::from_millis(100));
             let _ = release.send(());
         });
-        let stopped = shards.shutdown(Duration::from_secs(3));
+        let stopped = shards.shutdown(PATIENCE);
         releaser.join().unwrap();
         assert!(
             stopped.is_ok(),
@@ -182,14 +182,14 @@ fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
             },
         );
         reached_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(PATIENCE)
             .expect("shard must reach Empty barrier");
 
         shards.send_for_test(0, ShardTest::Mark(Arc::clone(&marker)));
         let shards = runtime.shards.take().unwrap();
-        let shutdown_thread = thread::spawn(move || shards.shutdown(Duration::from_secs(3)));
+        let shutdown_thread = thread::spawn(move || shards.shutdown(PATIENCE));
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + PATIENCE;
         while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
@@ -289,7 +289,7 @@ fn a_cancelled_shard_sheds_every_parked_qos0_beyond_one_drain_budget() {
         }
         shards.cancel_for_test().store(true, Ordering::Relaxed);
         let shards = runtime.shards.take().unwrap();
-        let stopped = shards.shutdown(Duration::from_secs(3));
+        let stopped = shards.shutdown(PATIENCE);
         assert!(
             stopped.is_ok(),
             "a cancelled stop with parked QoS 0 must exit cleanly, got {:?}",
@@ -385,7 +385,7 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
                 (0x90, vec![0, 1, 0, 1])
             );
             let session = runtime.peers[&subscriber].session.unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             while !runtime.shards.as_ref().unwrap().lease_is_eligible(session) {
                 assert!(Instant::now() < deadline, "the lease was never published");
                 pump(runtime);
@@ -404,7 +404,7 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
                 )
                 .unwrap();
             assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 1]));
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             let held = loop {
                 pump(runtime);
                 let (reply, replied) = mpsc::sync_channel(1);
@@ -413,7 +413,7 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
                     .as_mut()
                     .unwrap()
                     .send_for_test(0, ShardTest::PendingInline(reply));
-                let held = replied.recv_timeout(Duration::from_secs(2)).unwrap();
+                let held = replied.recv_timeout(PATIENCE).unwrap();
                 if !held.is_empty() || Instant::now() >= deadline {
                     break held;
                 }
@@ -480,7 +480,7 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
                 );
             }
             // The PUBACK retires the delivery in the store before the stop.
-            until_within(runtime, Duration::from_secs(5), |r| {
+            until_within(runtime, PATIENCE, |r| {
                 r.frames.is_empty() && r.owner.outbox_is_empty() && r.inflight.is_empty()
             });
         },

@@ -44,7 +44,7 @@ fn subscribed_pair(
     );
     let session = runtime.peers[&subscriber].session.unwrap();
     assert!(
-        eligible_within(runtime, session, Duration::from_secs(5)),
+        eligible_within(runtime, session, PATIENCE),
         "the shard never published the lease of the subscriber"
     );
     (session, subscribed, publisher, publishing)
@@ -76,9 +76,7 @@ fn read_acknowledging(
         match subscribed.peek(&mut first) {
             Ok(0) => break,
             Ok(_) => {
-                subscribed
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
+                subscribed.set_read_timeout(Some(PATIENCE)).unwrap();
                 let (kind, body) = read_frame(subscribed);
                 read.push((kind, *body.last().unwrap_or(&0)));
                 if kind & 0xf0 == 0x30 {
@@ -127,16 +125,12 @@ fn a_lease_is_eligible_again_after_a_publication_admitted_without_claim() {
                 .unwrap();
             assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, id]));
         }
-        let read = read_acknowledging(
-            runtime,
-            &mut subscribed,
-            Duration::from_secs(5),
-            pump,
-            |read| read.len() == 17,
-        );
+        let read = read_acknowledging(runtime, &mut subscribed, PATIENCE, pump, |read| {
+            read.len() == 17
+        });
         assert_eq!(payloads(&read), (1..=17).collect::<Vec<_>>());
         assert!(
-            eligible_within(runtime, session, Duration::from_secs(2)),
+            eligible_within(runtime, session, PATIENCE),
             "the lease stays ineligible once a publication was admitted without a claim"
         );
     });
@@ -173,13 +167,9 @@ fn a_stored_publication_committed_by_a_resolution_is_delivered() {
             "delivered before its admission was known: {read:?}"
         );
         std::fs::remove_file(&hold).unwrap();
-        let read = read_acknowledging(
-            runtime,
-            &mut subscribed,
-            Duration::from_secs(25),
-            turn,
-            |read| !read.is_empty(),
-        );
+        let read = read_acknowledging(runtime, &mut subscribed, PATIENCE, turn, |read| {
+            !read.is_empty()
+        });
         assert!(resolved(directory), "the admission was never resolved");
         assert_eq!(
             payloads(&read),
@@ -221,7 +211,7 @@ fn an_inline_claim_does_not_overtake_one_whose_outcome_is_unknown() {
         read.extend(read_acknowledging(
             runtime,
             &mut subscribed,
-            Duration::from_secs(25),
+            PATIENCE,
             turn,
             |later| read.len() + later.len() == 2,
         ));
@@ -261,7 +251,7 @@ fn a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes() {
             |_| false,
         );
         std::fs::remove_file(&hold).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(25);
+        let deadline = Instant::now() + PATIENCE;
         while !resolved(directory) && Instant::now() < deadline {
             read.extend(read_acknowledging(
                 runtime,
@@ -272,6 +262,7 @@ fn a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes() {
             ));
         }
         assert!(resolved(directory), "the admission was never resolved");
+        // A whole window, not a wait: a second copy of a publication must show here.
         read.extend(read_acknowledging(
             runtime,
             &mut subscribed,
@@ -321,7 +312,7 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
                 })
                 .collect::<Vec<_>>()
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while results(runtime).len() < 2 {
             assert!(
                 Instant::now() < deadline,
@@ -332,21 +323,15 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
         }
         let first = results(runtime)[0];
         runtime.force_result_capacity = Some(first);
-        let read = read_acknowledging(
-            runtime,
-            &mut subscribed,
-            Duration::from_secs(5),
-            pump,
-            |read| payloads(read).len() == 2,
-        );
+        let read = read_acknowledging(runtime, &mut subscribed, PATIENCE, pump, |read| {
+            payloads(read).len() == 2
+        });
         assert!(
             runtime.force_result_capacity.is_none(),
             "the result of A was never refused"
         );
         assert_eq!(payloads(&read), b"AB", "the order of admission: {read:x?}");
-        publishing
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        publishing.set_read_timeout(Some(PATIENCE)).unwrap();
         assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 7]));
         assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 8]));
     });

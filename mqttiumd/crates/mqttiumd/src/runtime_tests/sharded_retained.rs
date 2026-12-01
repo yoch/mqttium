@@ -74,7 +74,7 @@ fn a_shard_frame_does_not_overtake_the_suback_of_its_connection() {
                         line.contains("\"store_result\"") && line.contains("\"Subscriptions\"")
                     })
             };
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             while !committed() {
                 assert!(
                     Instant::now() < deadline,
@@ -90,7 +90,7 @@ fn a_shard_frame_does_not_overtake_the_suback_of_its_connection() {
                 .as_mut()
                 .unwrap()
                 .notify_dirty(session, false, 0);
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             loop {
                 let queued = runtime.peers[&reader].io.queued_first_bytes();
                 assert!(
