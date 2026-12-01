@@ -227,20 +227,17 @@ impl Events {
     /// written at most once per [`UNDECIDED_INTERVAL`], their record carrying
     /// how many answers of the pair it suppressed since the previous one,
     /// and each suppressed answer is also counted in the next `counters`
-    /// record as `store_result_undecided_suppressed`. A record `always`
-    /// written, that of a session lifecycle command, is never suppressed.
-    /// `fields` receives the suppressed count.
+    /// record as `store_result_undecided_suppressed`. Session lifecycle
+    /// commands are bounded too: clients that get no CONNACK reconnect in a
+    /// loop. `fields` receives the suppressed count.
     pub fn emit_undecided(
         &self,
         cause: &'static str,
         kind: &'static str,
-        always: bool,
         now: Instant,
         fields: impl FnOnce(u64) -> Value,
     ) -> io::Result<()> {
-        let suppressed = if always {
-            0
-        } else {
+        let suppressed = {
             let mut log = self
                 .log
                 .lock()
@@ -682,17 +679,16 @@ mod tests {
     }
 
     #[test]
-    fn undecided_answers_are_bounded_per_cause_and_kind_but_never_for_a_session() {
+    fn undecided_answers_are_bounded_per_cause_and_kind() {
         let directory = Directory::new();
         let path = directory.0.join("events.jsonl");
         let events = Events::open_at(&path, Level::Ops).unwrap();
         let start = Instant::now();
-        let emit = |cause: &'static str, kind: &'static str, always: bool, ms: u64| {
+        let emit = |cause: &'static str, kind: &'static str, ms: u64| {
             events
                 .emit_undecided(
                     cause,
                     kind,
-                    always,
                     start + Duration::from_millis(ms),
                     |suppressed| {
                         json!({
@@ -706,19 +702,20 @@ mod tests {
         // A flood of one cause and one kind: the first answer at once, the
         // others within the interval counted.
         for ms in 0..100 {
-            emit("failing_medium", "Admission", false, ms);
+            emit("failing_medium", "Admission", ms);
         }
         // Another cause, and another kind, are pairs of their own.
-        emit("commit", "Admission", false, 50);
-        emit("failing_medium", "Release", false, 50);
-        // A session lifecycle answer is never suppressed.
+        emit("commit", "Admission", 50);
+        emit("failing_medium", "Release", 50);
+        // Session opens are bounded as well: a client that gets no answer
+        // reconnects in a loop.
         for ms in 0..3 {
-            emit("failing_medium", "SessionOpen", true, ms);
+            emit("failing_medium", "SessionOpen", ms);
         }
         // Once the interval passed, the next answer of the pair is written
         // with the count it suppressed; the one after is counted again.
-        emit("failing_medium", "Admission", false, 1_000);
-        emit("failing_medium", "Admission", false, 1_001);
+        emit("failing_medium", "Admission", 1_000);
+        emit("failing_medium", "Admission", 1_001);
         events.flush_tallies().unwrap();
         let rows = read(&path);
         let written: Vec<(&str, &str, &str)> = rows
@@ -739,8 +736,6 @@ mod tests {
                 ("Admission", "commit", "0"),
                 ("Release", "failing_medium", "0"),
                 ("SessionOpen", "failing_medium", "0"),
-                ("SessionOpen", "failing_medium", "0"),
-                ("SessionOpen", "failing_medium", "0"),
                 ("Admission", "failing_medium", "99"),
             ]
         );
@@ -749,7 +744,7 @@ mod tests {
         assert_eq!(counters["kind"], "counters");
         assert_eq!(
             counters["details"]["counts"]["store_result_undecided_suppressed"],
-            "100"
+            "102"
         );
     }
 

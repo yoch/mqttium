@@ -2279,8 +2279,8 @@ const WITHHELD: &str = "answer_withheld";
 
 /// The ops-level record of an undecided answer: its operation, the kind of
 /// its command when the recipe is still at hand, and why it is undecided.
-/// The answers of one cause and one kind are bounded together, those of a
-/// session lifecycle command excepted (`Events::emit_undecided`).
+/// The answers of one cause and one kind are bounded together
+/// (`Events::emit_undecided`).
 #[cold]
 #[inline(never)]
 fn record_undecided(
@@ -2293,7 +2293,6 @@ fn record_undecided(
     wrote: bool,
 ) {
     let kind = recipe.map(recipe_kind);
-    let always = matches!(recipe, Some(Recipe::SessionLifecycle(_)));
     let fields = |suppressed: u64| {
         json!({
             "operation": operation(id),
@@ -2307,7 +2306,7 @@ fn record_undecided(
         })
     };
     if events
-        .emit_undecided(cause, kind.unwrap_or(""), always, Instant::now(), fields)
+        .emit_undecided(cause, kind.unwrap_or(""), Instant::now(), fields)
         .is_err()
     {
         cancel.store(true, Ordering::Relaxed);
@@ -4033,8 +4032,9 @@ mod tests {
     }
 
     /// An undecided answer of the durable store is written at the ops level
-    /// with its cause: a session open alone, and every open of a group, each
-    /// with its own record. A committed open writes no such record.
+    /// with its cause and its operation: the first open undecided for a
+    /// failing medium at once, the two of the group that follows within the
+    /// bound counted. A committed open writes no such record.
     #[test]
     fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
         use crate::events::Level;
@@ -4146,27 +4146,35 @@ mod tests {
             }
         ));
         assert!(!cancel.load(Ordering::Relaxed));
+        events.flush_tallies().unwrap();
         assert!(!events.lost_records());
 
         let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
-            .filter(|row: &serde_json::Value| row["kind"] == "store_result_undecided")
             .collect();
+        let undecided: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|row| row["kind"] == "store_result_undecided")
+            .collect();
+        assert_eq!(undecided.len(), 1, "the first answer only: {undecided:?}");
+        let row = undecided[0];
+        assert_eq!(row["operation"], operation(operation_of(1)));
+        assert_eq!(row["command_kind"], "SessionOpen");
+        assert_eq!(row["details"]["cause"], "failing_medium");
+        assert_eq!(row["details"]["group"], false);
+        assert_eq!(row["details"]["wrote"], false);
+        assert_eq!(row["details"]["suppressed"], "0");
+        let counters = rows
+            .iter()
+            .rev()
+            .find(|row| row["kind"] == "counters")
+            .expect("the counts of the interval");
         assert_eq!(
-            rows.len(),
-            3,
-            "one record for each undecided open: {rows:?}"
+            counters["details"]["counts"]["store_result_undecided_suppressed"], "2",
+            "both opens of the group counted"
         );
-        for (row, (n, group)) in rows.iter().zip([(1, false), (2, true), (3, true)]) {
-            assert_eq!(row["operation"], operation(operation_of(n)));
-            assert_eq!(row["command_kind"], "SessionOpen");
-            assert_eq!(row["details"]["cause"], "failing_medium");
-            assert_eq!(row["details"]["group"], group);
-            assert_eq!(row["details"]["wrote"], false);
-            assert_eq!(row["details"]["suppressed"], "0");
-        }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
