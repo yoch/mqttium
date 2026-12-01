@@ -464,6 +464,7 @@ class Checker(unittest.TestCase):
 
     def receipt_dir(self, change=None):
         directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         for claim in self.claims:
             key = f"{claim['version']}:{claim['statement']}:{check.claim_witness(claim)}:{claim['assertion']}"
             receipt = {"schema": run.SCHEMA, "claim": key, "digests": run.digests(claim, root=self.root),
@@ -505,6 +506,7 @@ class Checker(unittest.TestCase):
         self.assertTrue(any("uncommitted changes" in e for e in self.errors(directory)))
         cargo_toml.write_text(saved_toml, encoding="utf-8")
         empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty, ignore_errors=True)
         self.assertTrue(any("missing from" in e for e in self.errors(empty)))
 
     def test_a_certified_row_needs_a_claim_per_citation(self):
@@ -1509,6 +1511,242 @@ class Checker(unittest.TestCase):
             reachable = review_hashes.DigestIndex(scratch).witness_reachable_text(sc)
             self.assertIsNotNone(reachable)
             self.assertNotIn("conformance-assert: ok", reachable)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def test_review_hashes_r6_hardening(self):
+        """Regression tests for AUDIT-C3-R6 findings (function-local mod, DirOwnership,
+        macro-decoy + top-level include!, sibling #[cfg(test)] mod helpers, raw attr
+        identifiers, duplicate wire evaluator checks, if-let struct patterns, scoped use)."""
+        import copy  # noqa: PLC0415
+        import review_hashes  # noqa: PLC0415
+
+        scratch = Path(tempfile.mkdtemp())
+        try:
+            crate_dir = scratch / "mqttiumd/crates/c"
+            src_dir = crate_dir / "src"
+            tdir = crate_dir / "tests"
+            src_dir.mkdir(parents=True)
+            tdir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+
+            # 1. Function-local `#[path="actual.rs"] mod fixture;` inside test fn fails closed.
+            (tdir / "actual.rs").write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
+            (tdir / "local_mod.rs").write_text(
+                "#[test]\nfn proof() {\n"
+                '    #[path = "actual.rs"]\n'
+                "    mod fixture;\n"
+                '    assert!(fixture::ok(), "conformance-assert: ok");\n'
+                "}\n",
+                encoding="utf-8",
+            )
+            lc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "local_mod", "file": "mqttiumd/crates/c/tests/local_mod.rs", "test": "proof", "path": "proof"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(lc))
+
+            # 2. `#[path="alt/renamed.rs"] mod owner;` carries flat DirOwnership: `mod child;`
+            #    resolves to `alt/child.rs`, NOT `alt/renamed/child.rs`.
+            alt_dir = src_dir / "alt"
+            (alt_dir / "renamed").mkdir(parents=True)
+            (src_dir / "lib.rs").write_text('#[path = "alt/renamed.rs"]\nmod owner;\n', encoding="utf-8")
+            (alt_dir / "renamed.rs").write_text(
+                "mod child;\n"
+                '#[test]\nfn from_owner() { assert!(child::ok(), "conformance-assert: ok"); }\n',
+                encoding="utf-8",
+            )
+            (alt_dir / "child.rs").write_text(
+                "pub fn ok() -> bool { true }\n"
+                '#[test]\nfn from_child() { assert!(ok(), "conformance-assert: ok"); }\n',
+                encoding="utf-8",
+            )
+            (alt_dir / "renamed" / "child.rs").write_text(
+                '#[test]\nfn from_child() { assert!(true, "conformance-assert: ok"); }\n',
+                encoding="utf-8",
+            )
+            good_child = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "lib", "file": "mqttiumd/crates/c/src/alt/child.rs", "test": "from_child", "path": "owner::child::from_child"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            bad_child = copy.deepcopy(good_child)
+            bad_child["witness"]["file"] = "mqttiumd/crates/c/src/alt/renamed/child.rs"
+            self.assertIsNotNone(review_hashes.DigestIndex(scratch).witness_digest(good_child))
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(bad_child))
+            owner_c = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "lib", "file": "mqttiumd/crates/c/src/alt/renamed.rs", "test": "from_owner", "path": "owner::from_owner"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            od0 = review_hashes.DigestIndex(scratch).witness_digest(owner_c)
+            self.assertIsNotNone(od0)
+            (alt_dir / "child.rs").write_text(
+                (alt_dir / "child.rs").read_text(encoding="utf-8").replace("true", "false"),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(owner_c), od0)
+
+            # 3. `#[test] fn proof` inside an unused `macro_rules!` `#[cfg(test)] mod inner`
+            #    is ignored (fails closed), and a top-level `include!` outside a real
+            #    `#[cfg(test)] mod` fails closed too.
+            (tdir / "real_inc.rs").write_text(
+                '#[cfg(test)] mod inner { #[test] fn proof() { assert!(true, "conformance-assert: ok"); } }\n',
+                encoding="utf-8",
+            )
+            (tdir / "decoy_test.rs").write_text(
+                'include!("real_inc.rs");\n'
+                'macro_rules! decoy { () => { #[cfg(test)] mod inner { #[test] fn proof() { assert!(true, "conformance-assert: ok"); } } }; }\n',
+                encoding="utf-8",
+            )
+            dc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "decoy_test", "file": "mqttiumd/crates/c/tests/decoy_test.rs", "test": "proof", "path": "inner::proof"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(dc))
+            (tdir / "decoy_test.rs").write_text(
+                'include!("real_inc.rs");\n'
+                '#[cfg(test)] mod tests { #[test] fn proof() { assert!(true, "conformance-assert: ok"); } }\n',
+                encoding="utf-8",
+            )
+            dc2 = copy.deepcopy(dc)
+            dc2["witness"]["path"] = "tests::proof"
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(dc2))
+
+            # 4. Sibling `#[cfg(test)] mod fixtures` (both inline and out-of-line)
+            #    referenced via `super::fixtures::valid()` is bound in digest and markers.
+            (tdir / "ext_fixtures.rs").write_text("pub fn ext_ok() -> bool { true }\n", encoding="utf-8")
+            (tdir / "sib_cfg.rs").write_text(
+                "pub fn prod() -> usize { 1 }\n"
+                "#[cfg(test)]\nmod fixtures {\n"
+                '    pub fn valid() -> bool { assert!(true, "conformance-assert: ok"); true }\n'
+                "}\n"
+                "#[cfg(test)]\nmod ext_fixtures;\n"
+                "#[cfg(test)]\nmod tests {\n"
+                "    #[test]\n    fn proof() { assert!(super::fixtures::valid() && super::ext_fixtures::ext_ok()); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            scfg = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "sib_cfg", "file": "mqttiumd/crates/c/tests/sib_cfg.rs", "test": "proof", "path": "tests::proof"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            sd0 = review_hashes.DigestIndex(scratch).witness_digest(scfg)
+            self.assertIsNotNone(sd0)
+            self.assertIn("conformance-assert: ok", review_hashes.DigestIndex(scratch).witness_reachable_text(scfg) or "")
+            (tdir / "sib_cfg.rs").write_text(
+                (tdir / "sib_cfg.rs").read_text(encoding="utf-8").replace("assert!(true,", "assert!(false,"),
+                encoding="utf-8",
+            )
+            sd1 = review_hashes.DigestIndex(scratch).witness_digest(scfg)
+            self.assertNotEqual(sd1, sd0)
+            (tdir / "ext_fixtures.rs").write_text("pub fn ext_ok() -> bool { false }\n", encoding="utf-8")
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(scfg), sd1)
+
+            # 5. Raw identifier attribute `#[r#path = "actual_h.rs"] mod helper;` redirects module.
+            (src_dir / "lib.rs").write_text('#[r#path = "actual_h.rs"]\nmod helper;\n', encoding="utf-8")
+            (src_dir / "helper.rs").write_text('#[test]\nfn t() { assert!(true, "conformance-assert: ok"); }\n', encoding="utf-8")
+            (src_dir / "actual_h.rs").write_text('#[test]\nfn t() { assert!(true, "conformance-assert: ok"); }\n', encoding="utf-8")
+            raw_bad = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "lib", "file": "mqttiumd/crates/c/src/helper.rs", "test": "t", "path": "helper::t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            raw_good = copy.deepcopy(raw_bad)
+            raw_good["witness"]["file"] = "mqttiumd/crates/c/src/actual_h.rs"
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(raw_bad))
+            self.assertIsNotNone(review_hashes.DigestIndex(scratch).witness_digest(raw_good))
+
+            # 6. Duplicate `assertion.check == "fits-within"` branch in wire.py fails closed.
+            dup_wire = (
+                "def _evaluate(assertion, frames, ctx):\n"
+                '    if assertion.check == "fits-within":\n'
+                "        return True\n"
+                '    if assertion.check == "fits-within":\n'
+                "        return False\n"
+            )
+            self.assertEqual(review_hashes._extract_wire_evaluator_slices(dup_wire), {})
+
+            # 7. `if let Packet::Publish { qos: 1, .. } = packet { ... } else { ... }`
+            #    binds the struct pattern (`qos: 1`) in the controlling condition.
+            msrc = scratch / "mqttiumd/crates/mqttiumd/src"
+            msrc.mkdir(parents=True)
+            (msrc / "mutant.rs").write_text(
+                'pub const VARIABLE: &str = "V";\n'
+                'macro_rules! mutants { ($($v:ident => $n:literal, $d:literal;)*) => { pub enum Mutant { $($v,)* } } }\n'
+                'mutants! { Foo => "foo", "d"; }\n'
+                'pub fn named(_: &str) -> Option<Mutant> { None }\n'
+                'pub fn selected() -> Option<Mutant> { None }\n'
+                'pub fn active(_: Mutant) -> bool { false }\n'
+                'pub fn any_of(_: &[Mutant]) -> bool { false }\n',
+                encoding="utf-8",
+            )
+            (msrc / "site.rs").write_text(
+                "fn f(packet: Packet) {\n"
+                "    if let Packet::Publish { qos: 1, .. } = packet {\n"
+                "        let _ = 0;\n"
+                "    } else {\n"
+                '        #[cfg(feature = "mutants")]\n'
+                "        if crate::mutant::active(crate::mutant::Mutant::Foo) { return; }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            mc = {"version": "5.0", "statement": "MQTT-1.0.0-1", "assertion": "ok", "mutant": {"runtime": "foo"}}
+            md0 = review_hashes.DigestIndex(scratch).mutant_digest(mc)
+            self.assertIsNotNone(md0)
+            (msrc / "site.rs").write_text(
+                (msrc / "site.rs").read_text(encoding="utf-8").replace("qos: 1", "qos: 2"),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).mutant_digest(mc), md0)
+
+            # 8. `use a::check;` inside `nested` resolves to `nested::a::check`, and
+            #    function-local `use` in a sibling fn does not leak into `t`.
+            (tdir / "scoped_use.rs").write_text(
+                'mod a { pub fn check() { assert!(false, "conformance-assert: ok"); } }\n'
+                "mod nested {\n"
+                "    mod a { pub fn check() { assert!(true); } }\n"
+                "    use a::check;\n"
+                "    #[test]\n"
+                "    fn t() { check(); }\n"
+                "}\n"
+                "mod leak {\n"
+                "    fn sibling() { use crate::a::check; check(); }\n"
+                "    #[test]\n"
+                "    fn t() { check(); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            u1 = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "scoped_use", "file": "mqttiumd/crates/c/tests/scoped_use.rs", "test": "t", "path": "nested::t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            u2 = copy.deepcopy(u1)
+            u2["witness"]["path"] = "leak::t"
+            self.assertNotIn("conformance-assert: ok", review_hashes.DigestIndex(scratch).witness_reachable_text(u1) or "")
+            self.assertNotIn("conformance-assert: ok", review_hashes.DigestIndex(scratch).witness_reachable_text(u2) or "")
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
