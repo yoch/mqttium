@@ -433,6 +433,42 @@ fn an_ill_formed_utf8_topic_name_is_refused() {
         matches!(valid, Read1::Packet(0x40, _)),
         "conformance-guard: valid-publish-answered ({valid:02x?})"
     );
+    // Outbound layout check: a forwarded QoS 1 PUBLISH carries its length-prefixed
+    // UTF-8 Topic Name first, followed by its non-zero Packet Identifier,
+    // property length, and payload.
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"topic-utf8-sub");
+    subscriber.send(&packet(0x82, &list_body(V5, &[], &[(b"t/#", Some(1))])));
+    assert_eq!(
+        subscriber.read(),
+        granted_qos1(V5),
+        "conformance-guard: topic-utf8-subscribed"
+    );
+    let mut publisher = connected(&broker, V5, b"topic-utf8-pub");
+    for (id, topic) in [(11u16, &b"t/x"[..]), (12, &b"t/\xc3\xa9"[..])] {
+        publisher.send(&publish_qos1(V5, topic, id));
+        assert!(
+            matches!(publisher.read(), Read1::Packet(0x40, _)),
+            "conformance-guard: topic-utf8-puback ({id})"
+        );
+        let read = subscriber.read();
+        let Read1::Packet(first, body) = &read else {
+            panic!("conformance-guard: topic-utf8-forwarded ({read:02x?})");
+        };
+        let n = topic.len();
+        assert!(
+            *first >> 4 == 3
+                && (*first >> 1) & 3 == 1
+                && body.len() == 2 + n + 2 + 1 + b"payload".len()
+                && body[..2] == (n as u16).to_be_bytes()
+                && &body[2..2 + n] == topic
+                && body[2 + n..4 + n] != [0, 0]
+                && body[4 + n] == 0
+                && &body[5 + n..] == b"payload",
+            "conformance-assert: topic-name-utf8 (forwarded layout for {topic:02x?}: {read:02x?})"
+        );
+        subscriber.send(&packet(0x40, &body[2 + n..4 + n]));
+    }
     // The fields of the valid PUBLISH with the identifier first. Read with
     // the Topic Name first, as the layout requires, its Topic Name is
     // 00 03 74: a NUL and a control character.
@@ -904,7 +940,18 @@ fn a_legacy_ill_formed_utf8_subscribe_filter_is_closed() {
 
 #[test]
 fn a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed() {
-    let open = not_refused(ill_formed_filters_answered(V311, false), closed);
+    let mut answers = ill_formed_filters_answered(V311, false);
+    // Insert a 0x00 padding byte between two valid filters: a decoder that
+    // packs filters contiguously must close the connection rather than skip it.
+    let mut padded = 5u16.to_be_bytes().to_vec();
+    bytes_field(b"s/a", &mut padded);
+    padded.push(0x00);
+    bytes_field(b"s/b", &mut padded);
+    answers.push((
+        "padded between filters",
+        answer(V311, &packet(0xa2, &padded)),
+    ));
+    let open = not_refused(answers, closed);
     assert!(
         open.is_empty(),
         "conformance-assert: legacy-unsubscribe-filter-utf8 (not closed: {open:02x?})"
@@ -927,11 +974,13 @@ fn subscribes_without_a_filter_answered(level: u8) -> [Read1; 2] {
 #[test]
 fn a_subscribe_without_a_filter_is_refused() {
     let [empty, without_options] = subscribes_without_a_filter_answered(V5);
+    let one_filter = subscribe_answer(V5, "s/t");
     // The filter without its options is a Malformed Packet, not a
-    // Protocol Error.
+    // Protocol Error; the same filter with its options byte is accepted at the
+    // minimum of one pair.
     assert!(
-        protocol_error(&empty) && refused(&without_options),
-        "conformance-assert: empty-subscribe-refused (no filter: {empty:02x?}; a filter without its options: {without_options:02x?})"
+        protocol_error(&empty) && refused(&without_options) && one_filter == granted_qos1(V5),
+        "conformance-assert: empty-subscribe-refused (no filter: {empty:02x?}; a filter without its options: {without_options:02x?}; one complete pair: {one_filter:02x?})"
     );
 }
 
@@ -947,9 +996,10 @@ fn an_unsubscribe_without_a_filter_is_refused() {
 #[test]
 fn a_legacy_subscribe_without_a_filter_is_closed() {
     let answers = subscribes_without_a_filter_answered(V311);
+    let one_filter = subscribe_answer(V311, "s/t");
     assert!(
-        answers.iter().all(closed),
-        "conformance-assert: legacy-empty-subscribe-closed (no filter, then a filter without its QoS: {answers:02x?})"
+        answers.iter().all(closed) && one_filter == granted_qos1(V311),
+        "conformance-assert: legacy-empty-subscribe-closed (no filter, then a filter without its QoS: {answers:02x?}; one complete pair: {one_filter:02x?})"
     );
 }
 
@@ -1011,11 +1061,12 @@ fn misplaced_hashes_granted(level: u8) -> Vec<(&'static str, Read1)> {
             "conformance-guard: valid-hash-granted ({filter:?})"
         );
     }
-    let answers = ["a/#/b", "#/b", "a#", "a/b#"]
+    let answers = ["a/#/b", "#/b", "a#", "a/b#", "#x", "a/#x"]
         .into_iter()
         .map(|filter| (filter, subscribe_answer(level, filter)))
         .collect();
-    not_refused(answers, not_granted)
+    let refusal = if level == V5 { not_granted } else { closed };
+    not_refused(answers, refusal)
 }
 
 #[test]
@@ -1072,11 +1123,17 @@ fn a_share_name_with_a_wildcard_is_a_protocol_error() {
         "conformance-guard: shared-subscriptions-unsupported ({valid:02x?})"
     );
     // A ShareName holding a wildcard, a ShareName with no `/` after it,
-    // and a `/` with no Topic Filter after it.
-    let answers = ["$share/g+/t", "$share/#/t", "$share/g", "$share/g/"]
-        .into_iter()
-        .map(|filter| (filter, subscribe_answer(V5, filter)))
-        .collect();
+    // a `/` with no Topic Filter after it, and a malformed Topic Filter suffix.
+    let answers = [
+        "$share/g+/t",
+        "$share/#/t",
+        "$share/g",
+        "$share/g/",
+        "$share/g/a/#/b",
+    ]
+    .into_iter()
+    .map(|filter| (filter, subscribe_answer(V5, filter)))
+    .collect();
     let accepted = not_refused(answers, protocol_error);
     assert!(
         accepted.is_empty(),
@@ -1087,6 +1144,10 @@ fn a_share_name_with_a_wildcard_is_a_protocol_error() {
 #[test]
 fn an_empty_share_name_is_a_protocol_error() {
     let empty = subscribe_answer(V5, "$share//t");
+    // A 1-character ShareName is a well-formed shared filter and must receive
+    // the profile's unsupported-shared-subscription refusal (0x9E), distinct
+    // from the empty-ShareName Protocol Error.
+    let one_char_shared = subscribe_answer(V5, "$share/g/t");
     // The prefix is exactly `$share/`: another case is an ordinary Topic
     // Filter, granted, where a shared one is refused (0x9E) or, with an
     // empty ShareName, a Protocol Error.
@@ -1096,8 +1157,10 @@ fn an_empty_share_name_is_a_protocol_error() {
         .filter(|(_, read)| *read != granted_qos1(V5))
         .collect();
     assert!(
-        protocol_error(&empty) && misread.is_empty(),
-        "conformance-assert: share-name-empty-refused (empty ShareName: {empty:02x?}; ordinary filters not granted: {misread:02x?})"
+        protocol_error(&empty)
+            && matches!(&one_char_shared, Read1::Packet(0xe0, body) if body.first() == Some(&0x9e))
+            && misread.is_empty(),
+        "conformance-assert: share-name-empty-refused (empty ShareName: {empty:02x?}; 1-char ShareName: {one_char_shared:02x?}; ordinary filters not granted: {misread:02x?})"
     );
 }
 

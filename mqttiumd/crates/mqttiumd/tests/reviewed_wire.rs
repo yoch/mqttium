@@ -566,6 +566,62 @@ fn publish_properties_are_forwarded_unaltered_and_in_order() {
             "conformance-assert: user-properties-in-order ({path}: {read:02x?})"
         );
     }
+    // Also verify a present zero-length Correlation Data (0x09 0x00 0x00) is
+    // forwarded unaltered on all three delivery paths.
+    let mut empty_cd_body = Vec::new();
+    bytes_field(b"p/t", &mut empty_cd_body);
+    empty_cd_body.extend_from_slice(&5u16.to_be_bytes());
+    empty_cd_body.extend_from_slice(&[3, 0x09, 0x00, 0x00]);
+    empty_cd_body.extend_from_slice(b"empty-cd");
+    for (path, read) in delivered_on_every_path(&empty_cd_body) {
+        assert_eq!(
+            read.payload, b"empty-cd",
+            "conformance-guard: delivered-empty-cd ({path})"
+        );
+        let got_cd: Vec<Vec<u8>> = read
+            .properties
+            .iter()
+            .filter(|(i, _)| *i == 0x09)
+            .map(|(_, v)| v.clone())
+            .collect();
+        assert_eq!(
+            got_cd,
+            [vec![0x00, 0x00]],
+            "conformance-assert: correlation-data-unaltered (zero-length on {path}: {read:02x?})"
+        );
+    }
+}
+
+/// Exercises the minimum valid 1-character Topic Filter / Topic Name (`"a"`)
+/// across SUBSCRIBE, an alias-free QoS 1 PUBLISH + delivery, and UNSUBSCRIBE.
+fn one_char_topic_works(level: u8) -> bool {
+    let broker = Broker::start();
+    let mut sub = connected(&broker, level, b"min-len-sub");
+    sub.send(&subscribe_request(level, 1, b"a", 1));
+    let suback_ok = match sub.read() {
+        Read1::Packet(0x90, body) if level == V5 => body == [0, 1, 0, 1],
+        Read1::Packet(0x90, body) => body == [0, 1, 1],
+        _ => false,
+    };
+    if !suback_ok {
+        return false;
+    }
+    let mut pub_client = connected(&broker, level, b"min-len-pub");
+    pub_client.send(&publish_qos1(level, b"a", 2, b"ok"));
+    let puback_ok = matches!(pub_client.read(), Read1::Packet(0x40, body) if body.len() >= 2 && body[..2] == [0, 2]);
+    if !puback_ok {
+        return false;
+    }
+    let delivered = forwarded(&mut sub, level);
+    if delivered.topic != b"a" || delivered.payload != b"ok" {
+        return false;
+    }
+    sub.send(&unsubscribe_request(level, 3, &[b"a"]));
+    match sub.read() {
+        Read1::Packet(0xb0, body) if level == V5 => body == [0, 3, 0, 0],
+        Read1::Packet(0xb0, body) => body == [0, 3],
+        _ => false,
+    }
 }
 
 /// An empty Topic Filter in a SUBSCRIBE and in an UNSUBSCRIBE, and an
@@ -597,9 +653,10 @@ fn an_empty_topic_filter_is_refused() {
                 || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)))
         })
         .collect();
+    let one_char_ok = one_char_topic_works(V5);
     assert!(
-        accepted.is_empty(),
-        "conformance-assert: empty-filter-refused (not refused: {accepted:02x?})"
+        accepted.is_empty() && one_char_ok,
+        "conformance-assert: empty-filter-refused (not refused: {accepted:02x?}; 1-char minimum ok={one_char_ok})"
     );
 }
 
@@ -609,9 +666,10 @@ fn a_legacy_empty_topic_filter_is_closed() {
         .into_iter()
         .filter(|(_, read)| *read != Read1::Closed)
         .collect();
+    let one_char_ok = one_char_topic_works(V311);
     assert!(
-        open.is_empty(),
-        "conformance-assert: legacy-empty-filter-closed (not closed: {open:02x?})"
+        open.is_empty() && one_char_ok,
+        "conformance-assert: legacy-empty-filter-closed (not closed: {open:02x?}; 1-char minimum ok={one_char_ok})"
     );
 }
 
@@ -841,10 +899,14 @@ fn ack_of(read: &Read1, kind: u8) -> Option<[u8; 2]> {
     }
 }
 
-/// The first packet a publisher reads after a QoS 0 PUBLISH and a PINGREQ:
-/// the PINGRESP, unless the PUBLISH was acknowledged.
-fn after_qos0_publish(level: u8) -> Read1 {
+/// Sends a QoS 0 PUBLISH followed by PINGREQ, confirms the subscriber receives
+/// the QoS 0 delivery so the broker finishes the exchange, then sends a second
+/// PINGREQ and returns both packets read by the publisher (neither may be a
+/// spurious PUBACK/PUBREC before or after the first PINGRESP).
+fn after_qos0_publish(level: u8) -> [Read1; 2] {
     let broker = Broker::start();
+    let mut subscriber = connected(&broker, level, b"qos0-subscriber");
+    subscribe(&mut subscriber, level, 1, b"a/0", 0, 0);
     let mut publisher = connected(&broker, level, b"qos0-publisher");
     let mut body = Vec::new();
     bytes_field(b"a/0", &mut body);
@@ -855,15 +917,75 @@ fn after_qos0_publish(level: u8) -> Read1 {
     let mut bytes = packet(0x30, &body);
     bytes.extend_from_slice(&[0xc0, 0]);
     publisher.send(&bytes);
-    publisher.read()
+    let first = publisher.read();
+    let delivered = forwarded(&mut subscriber, level);
+    assert!(
+        delivered.topic == b"a/0" && delivered.payload == b"zero",
+        "conformance-guard: qos0-delivered ({delivered:02x?})"
+    );
+    publisher.send(&[0xc0, 0]);
+    let second = publisher.read();
+    [first, second]
+}
+
+/// Holds two outgoing QoS 2 deliveries simultaneously so the broker assigns two
+/// distinct Packet Identifiers, answers each with PUBREC (`pubrec_reason`), and
+/// returns each `(sent_id, pubrel_read)` pair.
+fn two_qos2_pubrels(pubrec_reason: Option<u8>) -> [([u8; 2], Read1); 2] {
+    let broker = Broker::start();
+    let mut subscriber = connected(&broker, V5, b"two-q2-sub");
+    subscribe(&mut subscriber, V5, 1, b"q2/t", 2, 2);
+    let mut publisher = connected(&broker, V5, b"two-q2-pub");
+    for id in [0x0c0du16, 0x0e0f] {
+        let mut body = Vec::new();
+        bytes_field(b"q2/t", &mut body);
+        body.extend_from_slice(&id.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(b"ack");
+        publisher.send(&packet(0x34, &body));
+        assert!(
+            matches!(publisher.read(), Read1::Packet(0x50, b) if b[..2] == id.to_be_bytes()),
+            "conformance-guard: two-q2-pubrec ({id:#06x})"
+        );
+        publisher.send(&packet(0x62, &id.to_be_bytes()));
+        assert!(
+            matches!(publisher.read(), Read1::Packet(0x70, b) if b[..2] == id.to_be_bytes()),
+            "conformance-guard: two-q2-pubcomp ({id:#06x})"
+        );
+    }
+    let mut ids = [[0u8; 2]; 2];
+    for slot in &mut ids {
+        let Read1::Packet(first, body) = subscriber.read() else {
+            panic!("conformance-guard: two-q2-delivery");
+        };
+        assert!(
+            first >> 4 == 3 && (first >> 1) & 3 == 2,
+            "conformance-guard: two-q2-delivery ({first:#04x})"
+        );
+        let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        *slot = [body[2 + len], body[3 + len]];
+    }
+    assert_ne!(
+        ids[0], ids[1],
+        "conformance-guard: two-q2-distinct-ids ({ids:02x?})"
+    );
+    ids.map(|id| {
+        let mut pubrec = id.to_vec();
+        pubrec.extend(pubrec_reason);
+        subscriber.send(&packet(0x50, &pubrec));
+        let pubrel = subscriber.read();
+        subscriber.send(&[0x70, 2, id[0], id[1]]);
+        (id, pubrel)
+    })
 }
 
 #[test]
 fn acknowledgements_carry_the_identifier_they_answer() {
-    let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);
+    let ([puback, pubrec, pubcomp], _pubrel, _sent) = exchanges(V5);
     let after_qos0 = after_qos0_publish(V5);
     assert!(
-        matches!(pubrec, Read1::Packet(0x50, _)) && after_qos0 == Read1::Packet(0xd0, vec![]),
+        matches!(pubrec, Read1::Packet(0x50, _))
+            && after_qos0 == [Read1::Packet(0xd0, vec![]), Read1::Packet(0xd0, vec![])],
         "conformance-assert: qos2-answered-by-pubrec ({pubrec:02x?}; after a QoS 0 PUBLISH: {after_qos0:02x?})"
     );
     assert_eq!(
@@ -881,13 +1003,16 @@ fn acknowledgements_carry_the_identifier_they_answer() {
         Some([0x0c, 0x0d]),
         "conformance-assert: pubcomp-identifier ({pubcomp:02x?})"
     );
-    // A PUBREC with reason 0x10 (No matching subscribers) is still a
-    // success: it too is followed by the PUBREL of its delivery.
-    let (_, pubrel_after_0x10, sent_before_0x10) = exchanges_with(V5, Some(0x10));
+    // Match two distinct outgoing QoS 2 identifiers to their own PUBRELs for
+    // both short PUBREC (0x00) and PUBREC 0x10 (No matching subscribers).
+    let pairs_0x00 = two_qos2_pubrels(None);
+    let pairs_0x10 = two_qos2_pubrels(Some(0x10));
     assert!(
-        ack_of(&pubrel, 0x62) == Some(sent)
-            && ack_of(&pubrel_after_0x10, 0x62) == Some(sent_before_0x10),
-        "conformance-assert: pubrel-identifier ({pubrel:02x?} for {sent:02x?}; after PUBREC 0x10: {pubrel_after_0x10:02x?} for {sent_before_0x10:02x?})"
+        pairs_0x00
+            .iter()
+            .chain(pairs_0x10.iter())
+            .all(|(id, pubrel)| ack_of(pubrel, 0x62) == Some(*id)),
+        "conformance-assert: pubrel-identifier (0x00: {pairs_0x00:02x?}; 0x10: {pairs_0x10:02x?})"
     );
 }
 
@@ -1334,6 +1459,19 @@ fn a_legacy_publish_has_its_topic_name_first() {
         read,
         Read1::Closed,
         "conformance-assert: legacy-topic-first (an ill-formed UTF-8 Topic Name is not closed)"
+    );
+    // An identifier-first QoS 1 PUBLISH whose standard Topic-Name-first reading
+    // begins with a NUL byte (invalid UTF-8 topic) must close the connection.
+    let mut reordered_body = 7u16.to_be_bytes().to_vec();
+    bytes_field(b"tn/a", &mut reordered_body);
+    reordered_body.extend_from_slice(b"payload");
+    let mut reordered = connected(&broker, V311, b"topic-first-reordered");
+    reordered.send(&packet(0x32, &reordered_body));
+    let read_reordered = reordered.read();
+    assert_eq!(
+        read_reordered,
+        Read1::Closed,
+        "conformance-assert: legacy-topic-first (identifier-first QoS 1 PUBLISH was not closed: {read_reordered:02x?})"
     );
 }
 
