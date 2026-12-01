@@ -757,6 +757,18 @@ impl LogStore {
         self.wal_alloc_len = prev_len;
     }
 
+    /// What the store answers to `commands`, in turn, while the medium
+    /// fails: the store applies them as on a failing medium, so a command
+    /// that needs a write writes nothing and is answered `FailingMedium`,
+    /// and one that needs none (no room for its receipt, a failed read) is
+    /// answered for its own cause. No frame is written.
+    fn on_failing_medium(&mut self, commands: &[&Command]) -> Vec<Applied> {
+        self.store.durability = Durability::Failing;
+        let replies = commands.iter().map(|c| self.store.apply(c)).collect();
+        self.store.durability = Durability::Available;
+        replies
+    }
+
     /// Applies up to [`LOG_MAX_GROUP`] commands in one `fdatasync`ed WAL frame.
     ///
     /// Exact parity with `SqliteStore::apply_group`: read-only groups execute
@@ -788,10 +800,8 @@ impl LogStore {
             return Ok(commands.iter().map(|c| self.store.apply(c)).collect());
         }
         if self.durability == Durability::Failing {
-            return Ok(vec![
-                Applied::unknown(UnknownCause::FailingMedium);
-                commands.len()
-            ]);
+            let replies = self.on_failing_medium(commands);
+            return Ok(crate::collapse_on_failing_medium(replies));
         }
         let count = u16::try_from(to_log.len()).expect("LOG_MAX_GROUP fits in u16");
         self.prepare_frame(count, |buf| {
@@ -1010,7 +1020,7 @@ impl DurableStore for LogStore {
             return self.store.apply(command);
         }
         if self.durability == Durability::Failing {
-            return Applied::unknown(UnknownCause::FailingMedium);
+            return self.on_failing_medium(std::slice::from_ref(&command))[0];
         }
         self.prepare_frame(1, |buf| {
             encode_command_record(buf, command);
