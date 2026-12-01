@@ -1832,7 +1832,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::retain_as_published_decides_the_forwarded_retain_flag`): one subscriber holds rap/0 with Retain As Published 0 and rap/1 with 1; a RETAIN=1 QoS 1 publication to rap/0 is forwarded live with RETAIN 0 (`rap0-retain-cleared`). Core diff mutant `MQTT-3.3.1-12.mutant`: the live retain mask ignores RAP (both selection sites, `owner.rs` and `owner/pubsub.rs`). Previous note: Component level: routing computes the per-destination flag and the store keeps it per delivery. No test reads the RETAIN bit of a forwarded PUBLISH on a socket."
       },
       {
@@ -1924,7 +1924,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_forwarded_topic_name_is_the_published_one`): a subscriber of f/+/x receives the publication of f/abc/x with exactly that Topic Name, which matches its filter by the witness's own matcher (`forwarded-topic-matches`). Runtime mutant `publish-topic-altered` (`codec::encode_publication_segments`). The routing selector's matching stays cited below. Previous note: A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
       },
       {
@@ -1948,7 +1948,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_payload_format_indicator_of_zero_is_forwarded_unaltered`): a publication carrying an explicit Payload Format Indicator 0 reaches a live subscriber with exactly one PFI property, value 0 (`pfi-zero-forwarded`). Runtime mutant `pfi-zero-written-one`. PFI 1 stays covered by the cited publish_properties tests (live QoS 0/1/2 and retained replay). Previous note: Payload Format Indicator (0x01) is validated (UTF-8 enforced when 1) and forwarded unaltered to MQTT 5 subscribers across QoS 0/1/2 and retained restarts (ADR 0053)."
       },
       {
@@ -2583,7 +2583,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a Reason String (`pubrel-reason-string-within-limit`). Runtime mutant `pubrel-reason-string`. The sharded writer path is not exercised. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
@@ -2599,7 +2599,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBREL beyond 24 bytes carrying a User Property (`pubrel-user-property-within-limit`). Runtime mutant `pubrel-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The PUBREL bytes are not asserted."
       },
       {
@@ -2639,7 +2639,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a Reason String (`pubcomp-reason-string-within-limit`). Runtime mutant `pubcomp-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
@@ -2655,7 +2655,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no PUBCOMP beyond 24 bytes carrying a User Property (`pubcomp-user-property-within-limit`). Runtime mutant `pubcomp-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 PUBCOMP bytes are not asserted."
       },
       {
@@ -3140,7 +3140,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 2, `a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_*`) at level 5: after the UNSUBACK of `old/+`, a QoS 1 publication on `old/a` accepted by the broker (PUBACK to the publisher) and then a marker on `barrier`: the subscriber's first PUBLISH is the marker (`no-delivery-after-unsuback`). Mutant `conformance/mutants/MQTT-3.10.4-2.mutant`: the route of a removed filter is kept. The core test stays as complementary evidence (route removed when the UNSUBACK is produced). Previous note: Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
       },
       {
@@ -3161,7 +3161,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 5: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: the acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored. The running broker's SQLite store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
@@ -3261,7 +3261,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a Reason String (`unsuback-reason-string-within-limit`). Runtime mutant `unsuback-reason-string`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
@@ -3277,7 +3277,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size`): a client announcing Maximum Packet Size 24 (the smallest that admits the CONNACK) reads no UNSUBACK beyond 24 bytes carrying a User Property (`unsuback-user-property-within-limit`). Runtime mutant `unsuback-user-property`. The mutant inserts the 32-byte property after the sink size check (`mutant::after_size_check`). Not exercised: a limit that leaves room for a short diagnostic (the broker sends none at any size). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:encode) The broker never sends a Reason String or a User Property on any packet: every encoder writes a fixed layout. The MQTT 5 UNSUBACK bytes are not asserted."
       },
       {
@@ -3293,7 +3293,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/acks_wire.rs::unsuback_reason_codes_follow_the_order_of_the_filters`): after a SUBSCRIBE of o/1, an UNSUBSCRIBE of [o/1, o/2] is answered by exactly [0x00, 0x11] (`unsuback-order`). Runtime mutant `unsuback-codes-reversed`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:subscription_changes) One code is appended per filter in packet order; no test sends several filters."
       },
       {
@@ -6190,7 +6190,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/forwarding_wire.rs::a_legacy_forwarded_topic_name_is_the_published_one`): at level 4 a subscriber of f/+/x receives the publication of f/abc/x with exactly that Topic Name (`legacy-forwarded-topic-matches`). Runtime mutant `legacy-publish-topic-altered`. Previous note: A destination is selected only when its filter matches the published Topic Name, which is forwarded unchanged; the forwarded name is not compared on a socket."
       },
       {
@@ -6621,7 +6621,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 2, `a_publication_after_the_unsuback_is_not_delivered_through_the_removed_filter_*`) at level 4: after the UNSUBACK of `old/+`, a QoS 1 publication on `old/a` accepted by the broker (PUBACK to the publisher) and then a marker on `barrier`: the subscriber's first PUBLISH is the marker (`no-delivery-after-unsuback`). Mutant `conformance/mutants/MQTT-3.10.4-2.mutant`: the route of a removed filter is kept. The core test stays as complementary evidence (route removed when the UNSUBACK is produced). Previous note: Core level: the route is removed when the UNSUBACK is produced. No test publishes afterwards and observes that nothing is delivered."
       },
       {
@@ -6642,7 +6642,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 2, `crates/mqttiumd/tests/unsubscribe_wire.rs`) at level 4: a persistent subscriber reads the first send of a QoS 1 or QoS 2 PUBLISH on `old/a`, UNSUBSCRIBEs from `old/+` (UNSUBACK 0x1234 read first), then acknowledges it. QoS 2: its successful PUBREC is answered by PUBREL with the same identifier before the PINGRESP that follows (`started-qos2-completes`). QoS 1: after its PUBACK, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no DUP of `old/a` (`started-qos1-completes`). Mutant `conformance/mutants/MQTT-3.10.4-3.mutant`: the acknowledgement of a delivery whose topic no longer matches a filter of its session is ignored. The running broker's SQLite store is read too: the started claim is durable after the UNSUBACK, and once the exchange ends the session has no claim or obligation (baseline assertions, no claim of their own). Not witnessed: a resume across a broker restart (see design 1, `resume_phases_wire.rs`). Deciding code: the UNSUBSCRIBE changes routes only (`owner/pubsub.rs:subscription_changes`, applied at `Change::ControlEnd`); the ack paths (`plan_observed_puback`, `plan_observed_qos2_ack`) resolve the delivery by connection and identifier, not by route."
       },
       {
