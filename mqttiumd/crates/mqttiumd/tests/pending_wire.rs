@@ -827,12 +827,12 @@ fn a_refusal_pipelined_behind_connect_comes_after_the_connack() {
     body.push(0xc0);
     bytes.extend_from_slice(&packet(0x82, &body));
     client.send(&bytes);
-    let first = client.read();
-    let second = client.read();
+    let first = client.read_within(Duration::from_secs(5));
+    let second = client.read_within(Duration::from_secs(5));
     assert!(
-        matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] < 0x80)
-            && (second == Read1::Closed
-                || matches!(&second, Read1::Packet(0xe0, body) if body.first().is_some_and(|r| *r >= 0x80))),
+        matches!(&first, Some(Read1::Packet(0x20, body)) if body.len() >= 2 && body[1] < 0x80)
+            && (second == Some(Read1::Closed)
+                || matches!(&second, Some(Read1::Packet(0xe0, body)) if body.first().is_some_and(|r| *r >= 0x80))),
         "conformance-assert: connack-before-disconnect ({first:02x?} then {second:02x?})"
     );
 }
@@ -1115,14 +1115,17 @@ fn a_malformed_packet_closes_the_connection() {
 
 #[test]
 fn a_server_disconnect_is_followed_by_the_close() {
-    let (disconnect, after, elapsed) = refused_then(0x03, b"protocol-error-closed");
-    assert!(
-        matches!(&disconnect, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)),
-        "conformance-guard: disconnect-0x82 ({disconnect:02x?})"
+    let (read, closed) = refusal_within(
+        &connect_v5(0x02, &[], b"protocol-error-closed"),
+        Some(&subscribe_request(V5, 1, b"e/t", 0x03)),
     );
     assert!(
-        after == Read1::Closed && elapsed < Duration::from_millis(500),
-        "conformance-assert: disconnect-then-close ({after:02x?} after {elapsed:?})"
+        read.first().and_then(reason_of) == Some((0xe0, 0x82)),
+        "conformance-guard: disconnect-0x82 ({read:02x?})"
+    );
+    assert!(
+        read.len() == 1 && closed,
+        "conformance-assert: disconnect-then-close (read {read:02x?}, closed {closed}, within {REFUSAL_BOUND:?} of the write)"
     );
 }
 
@@ -1808,13 +1811,32 @@ fn outgoing_identifiers_are_non_zero_and_unused() {
     let mut subscriber = connected(&broker, V5, b"identifiers");
     let sent = outstanding_deliveries(&broker, &mut subscriber, V5);
     let ids: Vec<u16> = sent.iter().map(|(_, id, _)| *id).collect();
+    // Two consecutive unacknowledged QoS 1 deliveries with no QoS 2 between
+    // them: catches an allocator that advances QoS 1 only on a QoS 2 send.
+    let mut qos1_subscriber = connected(&broker, V5, b"identifiers-qos1");
+    subscribe(&mut qos1_subscriber, V5, 1, b"pi/q1", 1, 1);
+    let mut qos1_publisher = connected(&broker, V5, b"identifiers-qos1-publisher");
+    publish_at(&mut qos1_publisher, 1, 1, b"pi/q1", b"first");
+    publish_at(&mut qos1_publisher, 1, 2, b"pi/q1", b"second");
+    let qos1 = [
+        unanswered(&mut qos1_subscriber, V5),
+        unanswered(&mut qos1_subscriber, V5),
+    ];
     assert!(
-        ids.iter().all(|id| *id != 0),
-        "conformance-assert: identifiers-non-zero ({sent:02x?})"
+        qos1.iter().all(|d| (d.first >> 1) & 3 == 1) && qos1[0].payload != qos1[1].payload,
+        "conformance-guard: consecutive-qos1-deliveries ({qos1:?})"
+    );
+    let qos1_ids: Vec<u16> = qos1
+        .iter()
+        .map(|d| d.packet_id.expect("conformance-guard: qos1-packet-id"))
+        .collect();
+    assert!(
+        ids.iter().chain(&qos1_ids).all(|id| *id != 0),
+        "conformance-assert: identifiers-non-zero (mixed {sent:02x?}, qos1 {qos1_ids:?})"
     );
     assert!(
-        all_distinct(&ids),
-        "conformance-assert: identifiers-unused ({sent:02x?})"
+        all_distinct(&ids) && all_distinct(&qos1_ids),
+        "conformance-assert: identifiers-unused (mixed {sent:02x?}, qos1 {qos1_ids:?})"
     );
 }
 

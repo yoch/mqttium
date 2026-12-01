@@ -470,7 +470,11 @@ impl OutgoingState {
     fn enqueue(&mut self, frame: Write) {
         // MQTT-3.14.4-1: admit DISCONNECT and seal the FIFO under the same
         // lock for every producer. The socket task still drains the queue.
-        if frame.bytes.first() == Some(&0xe0) {
+        #[cfg(feature = "mutants")]
+        let seal = !crate::mutant::active(crate::mutant::Mutant::DisconnectBeforeConnack);
+        #[cfg(not(feature = "mutants"))]
+        let seal = true;
+        if seal && frame.bytes.first() == Some(&0xe0) {
             self.accepting_frames = false;
         }
         self.queue.push_back(frame);

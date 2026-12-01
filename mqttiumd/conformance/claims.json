@@ -7634,16 +7634,10 @@
       },
       "mutant_does": "An outgoing QoS 1 PUBLISH carries identifier 0",
       "review": {
-        "verdict": "sound",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "weaker",
+        "source": "witness extended for 266; awaiting re-review"
       },
-      "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
-        "witness": "4fda19c72e7b0618b97b5aa4380c123a112c82c24e34fc22ab6cfca4be79b22c",
-        "mutant": "31ef1218aa0f6e42a3d0a00bd84792d6be0d7507a87d7038649eaf599c771e9b"
-      },
-      "excludes": "Excludes sending identifier zero on any of four concurrently outstanding QoS 1 and QoS 2 deliveries."
+      "needs": "review"
     },
     {
       "version": "5.0",

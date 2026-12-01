@@ -5278,13 +5278,6 @@ impl Runtime<'_> {
                                 .flatten()
                         })
                         .unwrap_or_default();
-                    #[cfg(feature = "mutants")]
-                    let before_connack = !p.connected
-                        && !(p.pending
-                            && crate::mutant::any_of(&[
-                                crate::mutant::Mutant::DisconnectBeforeConnack,
-                            ]));
-                    #[cfg(not(feature = "mutants"))]
                     let before_connack = !p.connected;
                     if let Some(cap) = cap
                         && let Some(bytes) =
@@ -6022,11 +6015,6 @@ impl Runtime<'_> {
                                     stopped_early = true;
                                     break;
                                 }
-                                #[cfg(feature = "mutants")]
-                                let peer_pending = peer_pending
-                                    && !crate::mutant::active(
-                                        crate::mutant::Mutant::DisconnectBeforeConnack,
-                                    );
                                 total_drained += 1;
                                 match incoming {
                                     net::Incoming::Authenticated { elapsed } => {
@@ -6288,12 +6276,24 @@ impl Runtime<'_> {
                                         continue;
                                     }
                                     #[cfg(feature = "mutants")]
-                                    let held = first >> 4 != 14
-                                        && self.peers.get(&generation).is_some_and(|p| p.pending)
-                                        && !crate::mutant::active(
+                                    if first >> 4 == 8
+                                        && let Some(p) =
+                                            self.peers.get(&generation).filter(|p| p.pending)
+                                        && crate::mutant::active(
                                             crate::mutant::Mutant::DisconnectBeforeConnack,
-                                        );
-                                    #[cfg(not(feature = "mutants"))]
+                                        )
+                                    {
+                                        // A SUBSCRIBE read while the session opens is refused
+                                        // by DISCONNECT 0x81 at once, ahead of the CONNACK.
+                                        let _ = p.io.try_send_outgoing(net::Write {
+                                            expiry: None,
+                                            correlation: None,
+                                            bytes: net::FrameBytes::from(vec![0xe0, 2, 0x81, 0]),
+                                            payload: None,
+                                            report: net::WriteReport::None,
+                                        });
+                                        continue;
+                                    }
                                     let held = first >> 4 != 14
                                         && self.peers.get(&generation).is_some_and(|p| p.pending);
                                     if held {

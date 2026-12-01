@@ -194,7 +194,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`identifiers-non-zero`). Runtime mutant `outgoing-identifier-zero`. Previous note: Core level: two outgoing deliveries get identifiers 1 and 2, and an identifier stays unavailable until the finish of its exchange is known."
       },
       {

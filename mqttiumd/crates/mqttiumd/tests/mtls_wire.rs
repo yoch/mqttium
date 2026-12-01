@@ -286,21 +286,21 @@ fn a_client_id_not_granted_to_the_certificate_is_refused_then_closed() {
     let broker = Broker::start();
     // Control: the ClientID the policy grants to this certificate.
     drop(connected(&broker, V5, b"capteur-1"));
+    // One deadline from before the unauthorized connection is opened through
+    // both the refusing CONNACK and passive TLS closure; well below the 3 s
+    // CONNECT deadline so a connection left open cannot be credited.
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
     let mut client = Client::open(&broker, "sensor");
     client.send(&connect(V5, b"intruder"));
-    let first = client.read();
+    let first = client.read_within(deadline.saturating_duration_since(std::time::Instant::now()));
     assert!(
         matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
         "conformance-guard: unauthorized-client-id-refused ({first:02x?})"
     );
-    // The refusal closes the connection; an unconnected connection left
-    // open would be closed only by the 3 s CONNECT deadline.
-    let refused = std::time::Instant::now();
-    let after = client.read();
-    let elapsed = refused.elapsed();
+    let after = client.read_within(deadline.saturating_duration_since(std::time::Instant::now()));
     assert!(
-        after == Read1::Closed && elapsed < Duration::from_secs(1),
-        "conformance-assert: unauthorized-client-id-closed (after {first:02x?}: {after:02x?} in {elapsed:?})"
+        after == Read1::Closed && std::time::Instant::now() <= deadline,
+        "conformance-assert: unauthorized-client-id-closed (after {first:02x?}: {after:02x?}, within 1.5 s of open)"
     );
 }
 
