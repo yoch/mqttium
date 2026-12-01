@@ -588,10 +588,33 @@ pub struct EffectOffer<'a> {
 }
 
 /// The adapter took the effect (built only by [`EffectOffer`]).
+///
+/// Code outside this crate cannot build one directly; only the accepting
+/// calls of an offer return one:
+///
+/// ```compile_fail,E0423
+/// use core::marker::PhantomData;
+/// use mqttiumd_contract::effects::OfferAccepted;
+///
+/// let _forged: OfferAccepted<'static> = OfferAccepted(PhantomData);
+/// ```
 pub struct OfferAccepted<'a>(PhantomData<fn(&'a ()) -> &'a ()>);
 
 /// The adapter left the effect in its place (built only by
 /// [`EffectOffer::refuse`]).
+///
+/// Code outside this crate cannot build one directly; only
+/// [`EffectOffer::refuse`] and [`EffectOffer::submit_with`] return one:
+///
+/// ```compile_fail,E0451
+/// use core::marker::PhantomData;
+/// use mqttiumd_contract::effects::{OfferRefused, SubmitBlock};
+///
+/// let _forged: OfferRefused<'static> = OfferRefused {
+///     reason: SubmitBlock::QueueFull,
+///     _place: PhantomData,
+/// };
+/// ```
 pub struct OfferRefused<'a> {
     reason: SubmitBlock,
     _place: PhantomData<fn(&'a ()) -> &'a ()>,
