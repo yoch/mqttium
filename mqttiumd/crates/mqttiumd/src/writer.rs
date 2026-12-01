@@ -1696,7 +1696,6 @@ impl DirectWriter {
                             Some(recipe),
                             WITHHELD,
                             false,
-                            false,
                         );
                     }
                     return reply;
@@ -1743,7 +1742,6 @@ impl DirectWriter {
                     .map(mqttiumd_contract::command::FrozenRecipe::get),
                 cause.code(),
                 false,
-                applied.wrote,
             );
         }
         if let Some(frozen) = recipe_for_post {
@@ -1770,15 +1768,7 @@ impl DirectWriter {
         #[cfg(test)]
         if lose_answer {
             if applied.unknown_cause().is_none() {
-                record_undecided(
-                    &self.events,
-                    &self.cancel,
-                    operation,
-                    None,
-                    WITHHELD,
-                    false,
-                    applied.wrote,
-                );
+                record_undecided(&self.events, &self.cancel, operation, None, WITHHELD, false);
             }
             return StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
         }
@@ -2290,7 +2280,6 @@ fn record_undecided(
     recipe: Option<&Recipe>,
     cause: &'static str,
     group: bool,
-    wrote: bool,
 ) {
     let kind = recipe.map(recipe_kind);
     let fields = |suppressed: u64| {
@@ -2300,7 +2289,6 @@ fn record_undecided(
             "details": {
                 "cause": cause,
                 "group": group,
-                "wrote": wrote,
                 "suppressed": suppressed.to_string(),
             },
         })
@@ -2355,8 +2343,8 @@ fn group_responses_into(
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
-            let (id, code, wrote) = (recipe.operation(), cause.code(), applied.wrote);
-            record_undecided(events, cancel, id, Some(recipe), code, group, wrote);
+            let (id, code) = (recipe.operation(), cause.code());
+            record_undecided(events, cancel, id, Some(recipe), code, group);
         }
         lanes[member.owner_idx].pending.push_back(Response::Store {
             effect: member.effect,
@@ -2400,8 +2388,8 @@ fn lifecycle_group_responses_into(
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
-            let (id, code, wrote) = (recipe.operation(), cause.code(), applied.wrote);
-            record_undecided(events, cancel, id, Some(recipe), code, group, wrote);
+            let (id, code) = (recipe.operation(), cause.code());
+            record_undecided(events, cancel, id, Some(recipe), code, group);
         }
         out.push_back(ControlResponse::Lifecycle {
             effect: *effect,
@@ -2542,8 +2530,7 @@ fn effect_response(
             }
             record_result(recipe, &applied, events, cancel);
             if let Some(cause) = applied.unknown_cause() {
-                let (code, wrote) = (cause.code(), applied.wrote);
-                record_undecided(events, cancel, id, Some(recipe), code, false, wrote);
+                record_undecided(events, cancel, id, Some(recipe), cause.code(), false);
             }
             #[cfg(not(feature = "test-hooks"))]
             let reply = applied.reply;
@@ -2601,8 +2588,7 @@ fn effect_response(
                     StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown)
                 )
             {
-                let wrote = applied.wrote;
-                record_undecided(events, cancel, id, Some(recipe), WITHHELD, false, wrote);
+                record_undecided(events, cancel, id, Some(recipe), WITHHELD, false);
             }
             Response::Store {
                 effect,
@@ -4164,7 +4150,7 @@ mod tests {
         assert_eq!(row["command_kind"], "SessionOpen");
         assert_eq!(row["details"]["cause"], "failing_medium");
         assert_eq!(row["details"]["group"], false);
-        assert_eq!(row["details"]["wrote"], false);
+        assert_eq!(row["details"].get("wrote"), None);
         assert_eq!(row["details"]["suppressed"], "0");
         let counters = rows
             .iter()
