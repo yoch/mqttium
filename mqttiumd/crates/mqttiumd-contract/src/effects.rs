@@ -583,8 +583,47 @@ pub enum SubmitResult {
 /// way to take the effect, so an adapter cannot keep a refused effect, and
 /// the decision it returns can only come from this offer: its lifetime is
 /// the place's, invariant, and only the offer constructs it.
+///
+/// An adapter cannot answer for this offer with the decision of another:
+/// two offers built on different places do not exchange their decisions,
+/// even where one place outlives the other,
+///
+/// ```compile_fail
+/// use mqttiumd_contract::effects::{EffectOffer, SubmitBlock, SubmitDecision};
+///
+/// fn swap<'a, 'b: 'a>(
+///     first: EffectOffer<'a>,
+///     second: EffectOffer<'b>,
+/// ) -> SubmitDecision<'a> {
+///     drop(first);
+///     second.refuse(SubmitBlock::QueueFull)
+/// }
+/// ```
+///
+/// and a sink cannot build an offer on a place of its own to obtain a
+/// decision for the offer it was given:
+///
+/// ```compile_fail,E0624
+/// use mqttiumd_contract::effects::{EffectOffer, EffectSink, OwnedEffect, SubmitDecision};
+///
+/// struct Forger {
+///     spare: Option<&'static mut Option<OwnedEffect>>,
+/// }
+///
+/// impl EffectSink for Forger {
+///     fn offer<'a>(&mut self, offer: EffectOffer<'a>) -> SubmitDecision<'a> {
+///         let spare = self.spare.take().expect("a place of its own");
+///         let forged = EffectOffer::new(spare).expect("not empty");
+///         drop(offer);
+///         forged.accept_mut(|_| {})
+///     }
+/// }
+/// ```
 pub struct EffectOffer<'a> {
     slot: &'a mut Option<OwnedEffect>,
+    /// Invariant: an offer of a longer-lived place is not an offer of a
+    /// shorter one, so its decision cannot answer for another offer.
+    _place: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
 /// The adapter took the effect (built only by [`EffectOffer`]).
@@ -644,11 +683,15 @@ impl<'a> From<OfferAccepted<'a>> for SubmitDecision<'a> {
 }
 
 impl<'a> EffectOffer<'a> {
-    /// Offers the effect in `slot`; `None` when the place is empty.
+    /// Offers the effect in `slot`; `None` when the place is empty. Only
+    /// this crate offers an effect, from the place where it lies.
     #[must_use]
-    pub fn new(slot: &'a mut Option<OwnedEffect>) -> Option<Self> {
+    pub(crate) fn new(slot: &'a mut Option<OwnedEffect>) -> Option<Self> {
         if slot.is_some() {
-            Some(Self { slot })
+            Some(Self {
+                slot,
+                _place: PhantomData,
+            })
         } else {
             None
         }
