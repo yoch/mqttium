@@ -2224,13 +2224,16 @@ fn a_message_is_added_to_a_legacy_offline_session() {
     let mut publisher = connected(&broker, V5, b"legacy-offline-publisher");
     publish_acknowledged(&mut publisher, V5, 4, b"lo/t", &[], b"owed");
     // Before either reconnects, each session holds its own copy.
-    let owed: Vec<StoreView> = clients
-        .iter()
-        .map(|client_id| store_until(&broker, client_id, |v| v.owed == [b"owed".to_vec()]))
-        .collect();
+    let owed_by = |state: &DurableState| {
+        clients.map(|client_id| session_of(state, client_id).map(|s| session_view(state, s).owed))
+    };
+    let expected = Some(vec![b"owed".to_vec()]);
+    let owed = owed_by(&state_until(&broker, |state| {
+        owed_by(state).iter().all(|owed| *owed == expected)
+    }));
     assert!(
-        owed.iter().all(|view| view.owed == [b"owed".to_vec()]),
-        "conformance-assert: legacy-offline-session-gets-message (offline sessions {owed:?})"
+        owed.iter().all(|owed| *owed == expected),
+        "conformance-assert: legacy-offline-session-gets-message (copies owed to the offline sessions {owed:?})"
     );
     for client_id in clients {
         let (mut second, present) = legacy_session(&broker, client_id);
