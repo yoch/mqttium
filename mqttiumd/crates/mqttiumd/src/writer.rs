@@ -1,5 +1,5 @@
 //! Exclusive SQLite worker. A closed socket never cancels an accepted command.
-use crate::events::{Events, operation};
+use crate::events::{Events, UndecidedCause, operation};
 use crate::session_time::{SessionClock, SystemClock};
 use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
 use mqttiumd_contract::command::{Recipe, StartupNonce};
@@ -485,40 +485,92 @@ pub fn limits() -> Limits {
         max_route_targets: 1_024,
     }
 }
-pub fn recipe_kind(recipe: &Recipe) -> &'static str {
-    match recipe {
-        Recipe::AnnotatedPublication(value) => recipe_kind(value.inner.as_ref()),
-        Recipe::WillPublication(_) => "WillAdmission",
-        Recipe::SessionLifecycle(change) => match change.action {
-            SessionAction::Open { .. }
-            | SessionAction::OpenAt { .. }
-            | SessionAction::OpenWillAt { .. } => "SessionOpen",
-            SessionAction::EndWill { .. } => "WillEnd",
-            SessionAction::Detach { .. } => "SessionDetach",
-            SessionAction::Expire { .. } => "SessionExpire",
-            SessionAction::Close { .. } => "SessionClose",
-        },
-        Recipe::ExpiringPublication(value) => match value.admission {
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => "Admission",
-            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => "RetainedQoS0",
-        },
-        Recipe::TimedReplaySubscriptions(_) => "Subscriptions",
-        Recipe::MarkDeliveryStarted(_) => "DeliveryStarted",
-        Recipe::PreparePubrel(_) => "DeliveryPubrelReady",
-        Recipe::ExpireDelivery(_) => "MessageExpire",
-        Recipe::RetainedPublication(_)
-        | Recipe::AdmitPublication(_)
-        | Recipe::ClaimedPublication(_)
-        | Recipe::MultiClaimedPublication(_) => "Admission",
-        Recipe::RetainedQos0(_) => "RetainedQoS0",
-        Recipe::ReplaySubscriptions(_) => "Subscriptions",
-        Recipe::ReleaseInbound(_) => "Release",
-        Recipe::ChangeSubscriptions(_) => "Subscriptions",
-        Recipe::ClaimDelivery(_) => "Claim",
-        Recipe::FinishDelivery(_) => "Finish",
-        Recipe::ConsumeDelivery(_) => "Consume",
-        Recipe::UpdateSubscriptions(_) => "Subscriptions",
+/// The kind of a command, as the event records name it: a finite set.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum CommandKind {
+    WillAdmission,
+    SessionOpen,
+    WillEnd,
+    SessionDetach,
+    SessionExpire,
+    SessionClose,
+    Admission,
+    RetainedQos0,
+    Subscriptions,
+    DeliveryStarted,
+    DeliveryPubrelReady,
+    MessageExpire,
+    Release,
+    Claim,
+    Finish,
+    Consume,
+}
+
+impl CommandKind {
+    /// The kind of `recipe`.
+    #[must_use]
+    pub fn of(recipe: &Recipe) -> Self {
+        match recipe {
+            Recipe::AnnotatedPublication(value) => Self::of(value.inner.as_ref()),
+            Recipe::WillPublication(_) => Self::WillAdmission,
+            Recipe::SessionLifecycle(change) => match change.action {
+                SessionAction::Open { .. }
+                | SessionAction::OpenAt { .. }
+                | SessionAction::OpenWillAt { .. } => Self::SessionOpen,
+                SessionAction::EndWill { .. } => Self::WillEnd,
+                SessionAction::Detach { .. } => Self::SessionDetach,
+                SessionAction::Expire { .. } => Self::SessionExpire,
+                SessionAction::Close { .. } => Self::SessionClose,
+            },
+            Recipe::ExpiringPublication(value) => match value.admission {
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => Self::Admission,
+                mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => Self::RetainedQos0,
+            },
+            Recipe::TimedReplaySubscriptions(_) => Self::Subscriptions,
+            Recipe::MarkDeliveryStarted(_) => Self::DeliveryStarted,
+            Recipe::PreparePubrel(_) => Self::DeliveryPubrelReady,
+            Recipe::ExpireDelivery(_) => Self::MessageExpire,
+            Recipe::RetainedPublication(_)
+            | Recipe::AdmitPublication(_)
+            | Recipe::ClaimedPublication(_)
+            | Recipe::MultiClaimedPublication(_) => Self::Admission,
+            Recipe::RetainedQos0(_) => Self::RetainedQos0,
+            Recipe::ReplaySubscriptions(_) => Self::Subscriptions,
+            Recipe::ReleaseInbound(_) => Self::Release,
+            Recipe::ChangeSubscriptions(_) => Self::Subscriptions,
+            Recipe::ClaimDelivery(_) => Self::Claim,
+            Recipe::FinishDelivery(_) => Self::Finish,
+            Recipe::ConsumeDelivery(_) => Self::Consume,
+            Recipe::UpdateSubscriptions(_) => Self::Subscriptions,
+        }
     }
+
+    /// The name the event records give the kind.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WillAdmission => "WillAdmission",
+            Self::SessionOpen => "SessionOpen",
+            Self::WillEnd => "WillEnd",
+            Self::SessionDetach => "SessionDetach",
+            Self::SessionExpire => "SessionExpire",
+            Self::SessionClose => "SessionClose",
+            Self::Admission => "Admission",
+            Self::RetainedQos0 => "RetainedQoS0",
+            Self::Subscriptions => "Subscriptions",
+            Self::DeliveryStarted => "DeliveryStarted",
+            Self::DeliveryPubrelReady => "DeliveryPubrelReady",
+            Self::MessageExpire => "MessageExpire",
+            Self::Release => "Release",
+            Self::Claim => "Claim",
+            Self::Finish => "Finish",
+            Self::Consume => "Consume",
+        }
+    }
+}
+
+pub fn recipe_kind(recipe: &Recipe) -> &'static str {
+    CommandKind::of(recipe).name()
 }
 #[derive(Clone, Debug)]
 pub struct Failure {
@@ -1740,7 +1792,7 @@ impl DirectWriter {
                 recipe_for_post
                     .as_ref()
                     .map(mqttiumd_contract::command::FrozenRecipe::get),
-                cause.code(),
+                UndecidedCause::Store(cause),
                 false,
             );
         }
@@ -2265,7 +2317,7 @@ fn record_result(
 /// The cause a test hook gives when it withholds the store's answer and
 /// answers `PendingOrUnknown` in its place.
 #[cfg(any(test, feature = "test-hooks"))]
-const WITHHELD: &str = "answer_withheld";
+const WITHHELD: UndecidedCause = UndecidedCause::Withheld;
 
 /// The ops-level record of an undecided answer: its operation, the kind of
 /// its command when the recipe is still at hand, and why it is undecided.
@@ -2278,23 +2330,23 @@ fn record_undecided(
     cancel: &AtomicBool,
     id: OperationId,
     recipe: Option<&Recipe>,
-    cause: &'static str,
+    cause: UndecidedCause,
     group: bool,
 ) {
-    let kind = recipe.map(recipe_kind);
+    let kind = recipe.map(CommandKind::of);
     let fields = |suppressed: u64| {
         json!({
             "operation": operation(id),
-            "command_kind": kind,
+            "command_kind": kind.map(CommandKind::name),
             "details": {
-                "cause": cause,
+                "cause": cause.code(),
                 "group": group,
                 "suppressed": suppressed.to_string(),
             },
         })
     };
     if events
-        .emit_undecided(cause, kind.unwrap_or(""), Instant::now(), fields)
+        .emit_undecided(cause, kind, Instant::now(), fields)
         .is_err()
     {
         cancel.store(true, Ordering::Relaxed);
@@ -2343,7 +2395,7 @@ fn group_responses_into(
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
-            let (id, code) = (recipe.operation(), cause.code());
+            let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
             record_undecided(events, cancel, id, Some(recipe), code, group);
         }
         lanes[member.owner_idx].pending.push_back(Response::Store {
@@ -2388,7 +2440,7 @@ fn lifecycle_group_responses_into(
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
-            let (id, code) = (recipe.operation(), cause.code());
+            let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
             record_undecided(events, cancel, id, Some(recipe), code, group);
         }
         out.push_back(ControlResponse::Lifecycle {
@@ -2530,7 +2582,14 @@ fn effect_response(
             }
             record_result(recipe, &applied, events, cancel);
             if let Some(cause) = applied.unknown_cause() {
-                record_undecided(events, cancel, id, Some(recipe), cause.code(), false);
+                record_undecided(
+                    events,
+                    cancel,
+                    id,
+                    Some(recipe),
+                    UndecidedCause::Store(cause),
+                    false,
+                );
             }
             #[cfg(not(feature = "test-hooks"))]
             let reply = applied.reply();
