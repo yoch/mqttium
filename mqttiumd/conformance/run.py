@@ -284,6 +284,12 @@ class Builder:
         with log.open("w") as handle:
             done = subprocess.run([*argv, "--target-dir", str(self.target(tree))], cwd=tree / "mqttiumd",
                                   env=clean_env(), stdout=handle, stderr=subprocess.STDOUT)
+        # What the build wrote reaches the disk before a witness is played.
+        # While the kernel writes gigabytes of linked artifacts back, an
+        # fsync of a few kilobytes waits for it: up to 25 s measured on the
+        # SSD of the reference machine on 1 December 2026, where a broker
+        # then exceeded its startup deadline and a baseline failed.
+        os.sync()
         seconds = round(time.monotonic() - started, 1)
         ok = done.returncode == 0
         self.log.append({"label": label, "argv": argv, "tree": str(tree), "seconds": seconds, "ok": ok})
