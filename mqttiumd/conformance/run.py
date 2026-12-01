@@ -74,8 +74,9 @@ REACHED = "mqttiumd mutant reached: "
 # never a test module, an integration test, a witness or the gate itself.
 PRODUCT = re.compile(r"mqttiumd/crates/[a-z0-9-]+/src/.+\.rs\Z")
 NOT_PRODUCT = re.compile(r"(^|/)(tests?\.rs|[a-z0-9_]*_tests?\.rs|tests/.*)\Z")
-HELPERS = ("conformance/run.py", "conformance/wire_witness.py", "tests/compat/harness.py",
-           "tests/compat/mqttwire.py", "tests/compat/dsl.py", "tests/compat/expectations.py")
+HELPERS = ("conformance/run.py", "conformance/wire_witness.py", "conformance/review_hashes.py",
+           "tests/compat/harness.py", "tests/compat/mqttwire.py", "tests/compat/dsl.py",
+           "tests/compat/expectations.py")
 NATIVE_TIMEOUT = 600
 
 
@@ -207,21 +208,13 @@ def native_verdict(output: str, returncode: int | None, test: str, assertion: st
     panic_text = own_panics[0]
     first_line = panic_text.splitlines()[0].strip() if panic_text.strip() else "no panic message"
     # Rust `assert!` / `expect` / `panic!` puts the message on line 1;
-    # `assert_eq!` / `assert_ne!` puts `assertion \`left == right\` failed: <msg>`
-    # on line 1 (or puts `<msg>` on the line after `assertion ... failed`).
+    # `assert_eq!` / `assert_ne!` with a custom message puts
+    # `assertion \`left == right\` failed: <msg>` on line 1. Never scan
+    # subsequent Debug-formatted `left:`/`right:` diagnostic lines.
     label = re.match(
         r"^(?:assertion `[^`]+` failed:\s*)?conformance-(assert|guard): ([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])",
         first_line,
     )
-    if label is None and re.match(r"^assertion `[^`]+` failed\s*$", first_line):
-        for line in panic_text.splitlines()[1:]:
-            candidate = re.match(
-                r"^\s*conformance-(assert|guard): ([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])",
-                line,
-            )
-            if candidate is not None:
-                label = candidate
-                break
     if label is not None:
         kind, name = label.group(1), label.group(2)
         if kind == "guard":
@@ -291,6 +284,7 @@ def clean_env(**extra) -> dict:
             "CARGO_TARGET_DIR",
             "CARGO_ENCODED_RUSTFLAGS",
             "RUSTFLAGS",
+            "RUSTUP_TOOLCHAIN",
             "MQTTIUMD_MUTANT",
             "MQTTIUMD_TEST_BROKER_ARGS",
         )

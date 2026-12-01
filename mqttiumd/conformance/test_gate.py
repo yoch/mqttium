@@ -282,21 +282,41 @@ class Verdicts(unittest.TestCase):
             f"thread '{NATIVE}' panicked at src/owner/tests.rs:1:1:\nindex out of bounds\n"
         )
         self.assertEqual(v(spurious, 101, "a_test", "x")["result"], "unrelated-failure")
+        # An unrelated assert_eq! whose multiline Debug value embeds a line
+        # starting with `conformance-assert: x` must NOT count as a kill.
+        multiline_debug = (
+            f"running 1 test\ntest {NATIVE} ... FAILED\n"
+            f"thread '{NATIVE}' panicked at src/owner/tests.rs:1:1:\n"
+            "assertion `left == right` failed\n"
+            "  left: \"mismatch\\n\nconformance-assert: x\"\n"
+            " right: \"ok\"\n"
+        )
+        self.assertEqual(v(multiline_debug, 101, "a_test", "x")["result"], "unrelated-failure")
         self.assertEqual(v("", None, "a_test", "x", timed_out=True)["result"], "timeout")
         self.assertEqual(v("", -9, "a_test", "x")["result"], "crash")
         self.assertEqual(v("running 0 tests\n", 0, "a_test", "x")["result"], "not-exactly-one-test")
         self.assertEqual(v(output("ignored"), 0, "a_test", "x")["result"], "skipped")
-        # clean_env clears ambient MQTTIUMD_TEST_BROKER_ARGS.
+        # clean_env clears ambient MQTTIUMD_TEST_BROKER_ARGS and RUSTUP_TOOLCHAIN,
+        # and receipt HELPERS includes review_hashes.py.
+        self.assertIn("conformance/review_hashes.py", run.HELPERS)
         import os  # noqa: PLC0415
-        old = os.environ.get("MQTTIUMD_TEST_BROKER_ARGS")
+        old_args = os.environ.get("MQTTIUMD_TEST_BROKER_ARGS")
+        old_tc = os.environ.get("RUSTUP_TOOLCHAIN")
         os.environ["MQTTIUMD_TEST_BROKER_ARGS"] = "--io-threads 0"
+        os.environ["RUSTUP_TOOLCHAIN"] = "nightly"
         try:
-            self.assertNotIn("MQTTIUMD_TEST_BROKER_ARGS", run.clean_env())
+            env = run.clean_env()
+            self.assertNotIn("MQTTIUMD_TEST_BROKER_ARGS", env)
+            self.assertNotIn("RUSTUP_TOOLCHAIN", env)
         finally:
-            if old is None:
+            if old_args is None:
                 os.environ.pop("MQTTIUMD_TEST_BROKER_ARGS", None)
             else:
-                os.environ["MQTTIUMD_TEST_BROKER_ARGS"] = old
+                os.environ["MQTTIUMD_TEST_BROKER_ARGS"] = old_args
+            if old_tc is None:
+                os.environ.pop("RUSTUP_TOOLCHAIN", None)
+            else:
+                os.environ["RUSTUP_TOOLCHAIN"] = old_tc
 
     def test_witness_features(self):
         native = {"witness": {"kind": "native"}}
@@ -1131,6 +1151,191 @@ class Checker(unittest.TestCase):
             reachable = review_hashes.DigestIndex(scratch).witness_reachable_text(c)
             self.assertIn("conformance-assert: ok", reachable)
             self.assertNotIn("conformance-assert: bogus", reachable)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def test_review_hashes_r4_hardening(self):
+        """Regression tests for AUDIT-CONSOLIDATION (C3-R4): library mod-chain
+        verification, non-Rust rejection, omitted-target parity, wire `_records`
+        prelude helper binding, `else` arm `if`-condition binding, commented
+        `#[cfg(...)]`, `#[cfg_attr(..., path = ...)]`, namespace-scoped
+        reachability, long `pub(in ...)` visibility, and content-keyed cache."""
+        import os  # noqa: PLC0415
+        import review_hashes  # noqa: PLC0415
+
+        # 1. Redirecting `owner.rs`'s `mod tests;` with `#[path = "fake.rs"]`
+        #    invalidates library witnesses on `owner/tests.rs` (fail closed).
+        owner_claim = next(
+            c for c in self.claims
+            if c["witness"]["kind"] == "native"
+            and c["witness"].get("target") == "lib"
+            and c["witness"]["file"].endswith("owner/tests.rs")
+        )
+        self.assertIsNotNone(review_hashes.DigestIndex(self.root).witness_digest(owner_claim))
+        owner_rs = self.root / "mqttiumd/crates/mqttiumd-core/src/owner.rs"
+        saved_owner = owner_rs.read_text(encoding="utf-8")
+        fake_rs = self.root / "mqttiumd/crates/mqttiumd-core/src/owner/fake.rs"
+        fake_rs.write_text("// redirected\n", encoding="utf-8")
+        owner_rs.write_text(
+            saved_owner.replace("mod tests;", '#[path = "owner/fake.rs"]\nmod tests;', 1),
+            encoding="utf-8",
+        )
+        try:
+            self.assertIsNone(review_hashes.DigestIndex(self.root).witness_digest(owner_claim))
+        finally:
+            owner_rs.write_text(saved_owner, encoding="utf-8")
+            fake_rs.unlink(missing_ok=True)
+
+        # 2. Non-Rust native witness fails closed, and omitted target on tests/*.rs
+        #    resolves as `--lib` (matching run.py) and fails closed.
+        non_rust = copy.deepcopy(owner_claim)
+        non_rust["witness"]["file"] = "mqttiumd/crates/mqttiumd/Cargo.toml"
+        self.assertIsNone(review_hashes.DigestIndex(self.root).witness_digest(non_rust))
+        int_claim = next(
+            c for c in self.claims
+            if c["witness"]["kind"] == "native" and c["witness"].get("target") == "pending_wire"
+        )
+        no_target = copy.deepcopy(int_claim)
+        no_target["witness"].pop("target", None)
+        self.assertIsNone(review_hashes.DigestIndex(self.root).witness_digest(no_target))
+
+        # 3. Editing `_records` in wire_witness.py changes every wire witness digest.
+        wire_claim = next(c for c in self.claims if c["witness"]["kind"] == "wire" and "reviewed" in c)
+        ww_path = self.root / "mqttiumd/conformance/wire_witness.py"
+        saved_ww = ww_path.read_text(encoding="utf-8")
+        wd0 = review_hashes.DigestIndex(self.root).witness_digest(wire_claim)
+        self.assertIsNotNone(wd0)
+        self.assertIn("def _records(transcript) -> dict:", saved_ww)
+        ww_path.write_text(
+            saved_ww.replace(
+                'return {record["mark"]: record for record in transcript if "mark" in record}',
+                'return {record["mark"]: {"got": record.get("got", [])[:1]} for record in transcript if "mark" in record}',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        try:
+            self.assertNotEqual(review_hashes.DigestIndex(self.root).witness_digest(wire_claim), wd0)
+        finally:
+            ww_path.write_text(saved_ww, encoding="utf-8")
+
+        # 4–9. Synthetic crate checks: `else` arm `if`-condition, commented cfg,
+        #      `cfg_attr(..., path = ...)`, namespace-scoped reachability, long
+        #      `pub(in ...)` qualifier, and equal-length same-mtime cache.
+        scratch = Path(tempfile.mkdtemp())
+        try:
+            src_dir = scratch / "mqttiumd/crates/mqttiumd/src"
+            src_dir.mkdir(parents=True)
+            mutant_rs = src_dir / "mutant.rs"
+            mutant_v1 = (
+                'pub const VARIABLE: &str = "V";\n'
+                'macro_rules! mutants { ($($v:ident => $n:literal, $d:literal;)*) => { pub enum Mutant { $($v,)* } } }\n'
+                'mutants! { Foo => "foo-a", "d"; }\n'
+                'pub fn named(_: &str) -> Option<Mutant> { None }\n'
+                'pub fn selected() -> Option<Mutant> { None }\n'
+                'pub fn active(_: Mutant) -> bool { false }\n'
+                'pub fn any_of(_: &[Mutant]) -> bool { false }\n'
+            )
+            mutant_rs.write_text(mutant_v1, encoding="utf-8")
+            site_rs = src_dir / "site.rs"
+            site_rs.write_text(
+                "fn run(mode: u8) {\n"
+                "    if mode == 1 {\n"
+                "        let _ = 0;\n"
+                "    } else {\n"
+                '        #[cfg(feature = "mutants")]\n'
+                "        if crate::mutant::active(crate::mutant::Mutant::Foo) { return; }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            mc = {"version": "5.0", "statement": "MQTT-1.0.0-1", "assertion": "ok", "mutant": {"runtime": "foo-a"}}
+            md0 = review_hashes.DigestIndex(scratch).mutant_digest(mc)
+            self.assertIsNotNone(md0)
+            # 4. Changing `if mode == 1` to `if mode == 2` ahead of `else` changes mutant digest.
+            site_rs.write_text(site_rs.read_text(encoding="utf-8").replace("mode == 1", "mode == 2"), encoding="utf-8")
+            md1 = review_hashes.DigestIndex(scratch).mutant_digest(mc)
+            self.assertNotEqual(md1, md0)
+            # 5. Adding a second site gated with `#[cfg(feature /* explanation */ = "mutants")]` changes digest.
+            site_rs.write_text(
+                site_rs.read_text(encoding="utf-8")
+                + 'fn extra() {\n    #[cfg(feature /* explanation */ = "mutants")]\n'
+                + "    if crate::mutant::active(crate::mutant::Mutant::Foo) { let _ = 1; }\n}\n",
+                encoding="utf-8",
+            )
+            md2 = review_hashes.DigestIndex(scratch).mutant_digest(mc)
+            self.assertNotEqual(md2, md1)
+            # 6. Long `pub(in crate::...)` (> 64 chars) preserves preceding `#[cfg(...)]` attribute stack.
+            long_vis = "pub(in crate::" + "::".join(["very_long_segment"] * 6) + ")"
+            site_rs.write_text(
+                f'#[cfg(target_os = "linux")]\n{long_vis} fn helper() -> bool {{ true }}\n'
+                'fn run2() { #[cfg(feature = "mutants")] if crate::mutant::active(crate::mutant::Mutant::Foo) { let _ = helper(); } }\n',
+                encoding="utf-8",
+            )
+            site_txt = site_rs.read_text(encoding="utf-8")
+            site_masked = review_hashes.mask_rust(site_txt)
+            attrs = review_hashes._extract_attributes(site_txt, site_masked)
+            items = review_hashes._extract_items_with_attrs(site_txt, site_masked, attrs, [])
+            self.assertIn('#[cfg(target_os = "linux")]', items["helper"][0][0])
+
+            # 7. Equal-length same-mtime swap of mutant.rs does not serve stale names.
+            self.assertEqual(review_hashes.runtime_mutant_names(scratch), {"foo-a"})
+            st = mutant_rs.stat()
+            mutant_v2 = mutant_v1.replace("foo-a", "foo-b")
+            self.assertEqual(len(mutant_v1), len(mutant_v2))
+            mutant_rs.write_text(mutant_v2, encoding="utf-8")
+            os.utime(mutant_rs, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(review_hashes.runtime_mutant_names(scratch), {"foo-b"})
+
+            # 8. `#[cfg_attr(target_os = "linux", path = "real.rs")] mod support;` fails closed.
+            tdir = scratch / "mqttiumd/crates/demo/tests"
+            tdir.mkdir(parents=True)
+            (tdir / "support.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+            (tdir / "real.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+            (tdir / "cfgpath.rs").write_text(
+                '#[cfg_attr(target_os = "linux", path = "real.rs")]\nmod support;\n'
+                '#[test]\nfn t() { support::f(); }\n',
+                encoding="utf-8",
+            )
+            cc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "file": "mqttiumd/crates/demo/tests/cfgpath.rs", "test": "t", "target": "cfgpath", "path": "t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(cc))
+
+            # 9. Namespace-scoped reachability: `a::check()` must NOT admit marker in uncalled `b::check()`.
+            (tdir / "a.rs").write_text("pub fn check() { assert!(true); }\n", encoding="utf-8")
+            (tdir / "b.rs").write_text('pub fn check() { assert!(false, "conformance-assert: ok"); }\n', encoding="utf-8")
+            (tdir / "ns.rs").write_text(
+                "mod a;\nmod b;\n#[test]\nfn t() { a::check(); }\n",
+                encoding="utf-8",
+            )
+            nc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "file": "mqttiumd/crates/demo/tests/ns.rs", "test": "t", "target": "ns", "path": "t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            reachable = review_hashes.DigestIndex(scratch).witness_reachable_text(nc)
+            self.assertIsNotNone(reachable)
+            self.assertNotIn("conformance-assert: ok", reachable)
+            # And inline `mod a` / `mod b`:
+            (tdir / "inline_ns.rs").write_text(
+                'mod a { pub fn check() { assert!(true); } }\n'
+                'mod b { pub fn check() { assert!(false, "conformance-assert: ok"); } }\n'
+                '#[test]\nfn t() { a::check(); }\n',
+                encoding="utf-8",
+            )
+            inc = copy.deepcopy(nc)
+            inc["witness"]["file"] = "mqttiumd/crates/demo/tests/inline_ns.rs"
+            inc["witness"]["target"] = "inline_ns"
+            reachable2 = review_hashes.DigestIndex(scratch).witness_reachable_text(inc)
+            self.assertIsNotNone(reachable2)
+            self.assertNotIn("conformance-assert: ok", reachable2)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

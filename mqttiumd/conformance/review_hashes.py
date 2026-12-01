@@ -142,23 +142,67 @@ def mask_rust(text: str) -> str:
     return masked
 
 
-_RUNTIME_MUTANT_NAMES_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+def _strip_rust_comments(text: str) -> str:
+    """Strip Rust `//` and nested `/* ... */` comments while preserving string
+    and character literals intact (for parsing attributes like `#[cfg(...)]`)."""
+    out: list[str] = []
+    length = len(text)
+    pos = 0
+    while pos < length:
+        match = _RUST_LEX.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        if match.start() > pos:
+            out.append(text[pos : match.start()])
+        token = match.group(0)
+        if token == "/*":
+            depth = 1
+            end = match.end()
+            while end < length and depth > 0:
+                if text[end : end + 2] == "/*":
+                    depth += 1
+                    end += 2
+                elif text[end : end + 2] == "*/":
+                    depth -= 1
+                    end += 2
+                else:
+                    end += 1
+            out.append(" ")
+            pos = end
+        elif token.startswith("//"):
+            out.append(" ")
+            pos = match.end()
+        elif match.group(1) is not None:
+            hashes = match.group(1)
+            closing = '"' + "#" * len(hashes)
+            close_pos = text.find(closing, match.end())
+            end = length if close_pos == -1 else close_pos + len(closing)
+            out.append(text[match.start() : end])
+            pos = end
+        else:
+            out.append(token)
+            pos = match.end()
+    return "".join(out)
+
+
+_RUNTIME_MUTANT_NAMES_CACHE: dict[str, frozenset[str]] = {}
 
 
 def runtime_mutant_names(root: Path) -> set[str]:
     """All runtime mutant names declared in `MUTANT_SOURCE` (shared with run.py)."""
     path = root / MUTANT_SOURCE
     try:
-        st = path.stat()
+        raw = path.read_bytes()
     except OSError:
         return set()
-    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cache_key = sha256_bytes(raw)
     cached = _RUNTIME_MUTANT_NAMES_CACHE.get(cache_key)
     if cached is not None:
         return set(cached)
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
         return set()
     masked = mask_rust(text)
     names: set[str] = set()
@@ -229,25 +273,26 @@ def _attr_stack_before(
 
 
 def _is_cfg_attr(attr_text: str) -> bool:
-    return bool(re.match(r"^#\[\s*cfg\s*\(", attr_text))
+    return bool(re.match(r"^#\[\s*cfg\s*\(", _strip_rust_comments(attr_text)))
 
 
 def _is_positive_mutants_cfg(attr_text: str) -> bool:
-    if not _is_cfg_attr(attr_text):
+    clean = _strip_rust_comments(attr_text)
+    if not re.match(r"^#\[\s*cfg\s*\(", clean):
         return False
-    compact = re.sub(r"\s+", "", attr_text)
+    compact = re.sub(r"\s+", "", clean)
     if 'feature="mutants"' not in compact:
         return False
     return compact != '#[cfg(not(feature="mutants"))]'
 
 
 def _is_test_attr(attr_text: str) -> bool:
-    compact = re.sub(r"\s+", "", attr_text)
+    compact = re.sub(r"\s+", "", _strip_rust_comments(attr_text))
     return compact in ("#[test]", "#[core::prelude::v1::test]", "#[std::prelude::v1::test]")
 
 
 def _is_cfg_test_attr(attr_text: str) -> bool:
-    compact = re.sub(r"\s+", "", attr_text)
+    compact = re.sub(r"\s+", "", _strip_rust_comments(attr_text))
     return compact == "#[cfg(test)]"
 
 
@@ -291,9 +336,12 @@ def _extract_enclosing_cfg_scopes(
 
 def _index_brace_headers(text: str, masked: str) -> list[tuple[int, int, str]]:
     """Map every `{ ... }` block to its controlling header (enclosing `fn`,
-    `if`/`else`, `match`, match arm `pat =>`, `while`, `for`, `loop`, `mod`, `impl`)."""
+    `if`/`else` chains with preceding conditions, `match`, match arm `pat =>`,
+    `while`, `for`, `loop`, `mod`, `impl`)."""
     blocks: list[tuple[int, int, str]] = []
     stack: list[int] = []
+    close_to_open: dict[int, int] = {}
+    open_to_header: dict[int, str] = {}
     for ch, pos in _scan_punct(masked):
         if ch == "{":
             stack.append(pos)
@@ -325,6 +373,14 @@ def _index_brace_headers(text: str, masked: str) -> list[tuple[int, int, str]]:
                     break
                 p -= 1
             header = re.sub(r"\s+", " ", text[header_start:open_pos]).strip()
+            # For `else` / `else if ...` arms, bind the preceding `if` / `else if`
+            # controlling condition(s) as well as the selected arm.
+            if re.match(r"^else\b", header) and header_start > 0 and masked[header_start - 1] == "}":
+                prev_open = close_to_open.get(header_start - 1)
+                if prev_open is not None and prev_open in open_to_header:
+                    header = f"{open_to_header[prev_open]} {{ ... }} {header}"
+            close_to_open[pos] = open_pos
+            open_to_header[open_pos] = header
             blocks.append((open_pos, pos + 1, header))
     return blocks
 
@@ -359,9 +415,25 @@ def _item_start_with_qualifiers(masked: str, kw_pos: int, allow_fn_quals: bool =
     if ws < pos:
         end = ws
         if end > 0 and masked[end - 1] == ")":
-            open_p = masked.rfind("(", max(0, end - 64), end - 1)
-            if open_p != -1 and ")" not in masked[open_p + 1 : end - 1]:
+            p = end - 1
+            depth = 0
+            open_p = -1
+            while p >= 0:
+                ch = masked[p]
+                if ch == ")":
+                    depth += 1
+                elif ch == "(":
+                    depth -= 1
+                    if depth == 0:
+                        open_p = p
+                        break
+                elif ch in ";{}":
+                    break
+                p -= 1
+            if open_p != -1:
                 end = open_p
+                while end > 0 and masked[end - 1].isspace():
+                    end -= 1
         p_start = end - 3
         if (
             p_start >= 0
@@ -427,22 +499,22 @@ def _extract_test_spans(
     return spans
 
 
-_RUST_TEST_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_RUST_TEST_CACHE: dict[str, frozenset[str]] = {}
 
 
 def has_rust_test(path: Path, name: str) -> bool:
     """Whether Rust file `path` defines a `#[test]` function named `name`
     (parsed with comment/literal masking, with no fixed attribute-window limit)."""
     try:
-        st = path.stat()
+        raw = path.read_bytes()
     except OSError:
         return False
-    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cache_key = sha256_bytes(raw)
     names = _RUST_TEST_CACHE.get(cache_key)
     if names is None:
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
             return False
         masked = mask_rust(text)
         attrs = _extract_attributes(text, masked)
@@ -775,7 +847,8 @@ def _extract_wire_evaluator_slices(wire_py_text: str) -> dict[str, str]:
             seen_check_if = True
             seg = ast.get_source_segment(wire_py_text, stmt) or ""
             prelude = "\n".join(ast.get_source_segment(wire_py_text, s) or "" for s in prelude_stmts)
-            helpers = "\n---\n".join(_helper_closure(stmt, matched_check))
+            combined_ast = ast.Module(body=[*prelude_stmts, stmt], type_ignores=[])
+            helpers = "\n---\n".join(_helper_closure(combined_ast, matched_check))
             branches[matched_check] = "\n===\n".join([prelude, seg, helpers])
         elif not seen_check_if:
             prelude_stmts.append(stmt)
@@ -784,10 +857,147 @@ def _extract_wire_evaluator_slices(wire_py_text: str) -> dict[str, str]:
     if fallback_stmts:
         prelude = "\n".join(ast.get_source_segment(wire_py_text, s) or "" for s in prelude_stmts)
         fb_src = "\n".join(ast.get_source_segment(wire_py_text, s) or "" for s in fallback_stmts)
-        fake_mod = ast.Module(body=fallback_stmts, type_ignores=[])
+        fake_mod = ast.Module(body=[*prelude_stmts, *fallback_stmts], type_ignores=[])
         helpers = "\n---\n".join(_helper_closure(fake_mod, "outbound-aliases"))
         branches["outbound-aliases"] = "\n===\n".join([prelude, fb_src, helpers])
     return branches
+
+
+def _scan_mod_structure(
+    source: FileSource,
+    rel: str,
+    scan_cache: dict[
+        str,
+        tuple[
+            list[tuple[str, int, int, list[tuple[int, int, str]], tuple[str, ...]]],
+            list[tuple[str, tuple[str, ...], list[tuple[int, int, str]]]],
+        ]
+        | None,
+    ],
+) -> tuple[
+    list[tuple[str, int, int, list[tuple[int, int, str]], tuple[str, ...]]],
+    list[tuple[str, tuple[str, ...], list[tuple[int, int, str]]]],
+] | None:
+    """Cached `(inline_mods, external_mod_decls)` for `rel`, each tagged with its
+    enclosing inline-module path tuple."""
+    if rel in scan_cache:
+        return scan_cache[rel]
+    text = source.read_text(rel)
+    if text is None:
+        scan_cache[rel] = None
+        return None
+    masked = mask_rust(text)
+    attrs = _extract_attributes(text, masked)
+    mods = _extract_mod_blocks(text, masked, attrs)
+    sorted_mods = sorted(mods, key=lambda item: item[1])
+    inline_entries: list[tuple[str, int, int, list[tuple[int, int, str]], tuple[str, ...]]] = []
+    for name, m_start, m_end, m_stack in sorted_mods:
+        parents = tuple(
+            p[0] for p in sorted_mods if p[1] < m_start and m_end < p[2]
+        )
+        inline_entries.append((name, m_start, m_end, m_stack, parents))
+    decl_entries: list[tuple[str, tuple[str, ...], list[tuple[int, int, str]]]] = []
+    if "mod" in masked:
+        for match in _MOD_DECL.finditer(masked):
+            mod_name = match.group(1)
+            decl_pos = _item_start_with_qualifiers(masked, match.start())
+            stack = _attr_stack_before(attrs, decl_pos, masked)
+            parents = tuple(
+                p[0] for p in sorted_mods if p[1] < decl_pos < p[2]
+            )
+            decl_entries.append((mod_name, parents, stack))
+    result = (inline_entries, decl_entries)
+    scan_cache[rel] = result
+    return result
+
+
+def _resolve_lib_module_chain(
+    source: FileSource,
+    lib_root: str,
+    relative: str,
+    qualified_hint: str | None,
+    scan_cache: dict,
+) -> tuple[str | None, list[dict] | None]:
+    """Walk `mod` declarations from Cargo's `[lib]` root (`lib_root`) to
+    `relative`. Returns `(module_prefix, mod_chain)` or `(None, None)` on any
+    redirect, ambiguity, or unsupported/conditional `#[path]` (fail closed)."""
+    if source.read_bytes(lib_root) is None:
+        return None, None
+    if relative == lib_root:
+        return "", []
+
+    if qualified_hint:
+        segments = qualified_hint.split("::")[:-1]
+    else:
+        lib_dir = Path(lib_root).parent
+        try:
+            sub = Path(relative).relative_to(lib_dir).parts
+        except ValueError:
+            return None, None
+        if not sub or not sub[-1].endswith(".rs"):
+            return None, None
+        segments = list(sub[:-1]) + ([] if sub[-1] == "mod.rs" else [sub[-1][:-3]])
+
+    if not segments:
+        return None, None
+
+    cur_file = lib_root
+    cur_inline: list[str] = []
+    walked_prefix: list[str] = []
+    chain: list[dict] = []
+
+    for seg in segments:
+        if cur_file == relative:
+            break
+        scanned = _scan_mod_structure(source, cur_file, scan_cache)
+        if scanned is None:
+            return None, None
+        inline_entries, decl_entries = scanned
+        cur_tuple = tuple(cur_inline)
+        matching_inline = [e for e in inline_entries if e[0] == seg and e[4] == cur_tuple]
+        matching_decl = [e for e in decl_entries if e[0] == seg and e[1] == cur_tuple]
+        if len(matching_inline) + len(matching_decl) != 1:
+            return None, None
+        if matching_inline:
+            _, _, _, m_stack, _ = matching_inline[0]
+            for _, _, a_text in m_stack:
+                is_path, _ = _decode_path_attribute(a_text)
+                if is_path:
+                    # Inline `mod { ... }` with `#[path]` / `#[cfg_attr(..., path)]`: fail closed.
+                    return None, None
+            cur_inline.append(seg)
+            walked_prefix.append(seg)
+            chain.append({
+                "file": cur_file,
+                "mod": seg,
+                "attrs": [a[2] for a in m_stack],
+                "target": "<inline>",
+            })
+        else:
+            _, _, d_stack = matching_decl[0]
+            path_attr = None
+            for _, _, a_text in d_stack:
+                is_path, decoded = _decode_path_attribute(a_text)
+                if is_path:
+                    if decoded is None:
+                        return None, None
+                    path_attr = decoded
+            next_file = _resolve_mod_file(source, cur_file, cur_inline, seg, path_attr)
+            if next_file is None:
+                return None, None
+            chain.append({
+                "file": cur_file,
+                "mod": seg,
+                "attrs": [a[2] for a in d_stack],
+                "target": next_file,
+            })
+            cur_file = next_file
+            cur_inline = []
+            walked_prefix.append(seg)
+
+    if cur_file != relative:
+        return None, None
+    return "::".join(walked_prefix), chain
 
 
 def _verify_cargo_target_binding(
@@ -795,8 +1005,11 @@ def _verify_cargo_target_binding(
     relative: str,
     package: str | None,
     target: str | None,
+    qualified_hint: str | None = None,
+    scan_cache: dict | None = None,
 ) -> tuple[str | None, str | None]:
-    """Verify `relative` against its Cargo package manifest (`Cargo.toml`).
+    """Verify `relative` against its Cargo package manifest (`Cargo.toml`) and,
+    for library targets, walk `mod` declarations from `[lib].path`.
 
     Returns `(module_prefix, manifest_binding_fingerprint)` or `(None, None)`
     when the target is redirected elsewhere or unsupported (fail closed).
@@ -832,54 +1045,52 @@ def _verify_cargo_target_binding(
         return None, None
 
     rel_in_crate = Path(relative).relative_to(crate_dir).as_posix()
-    rel_parts = Path(rel_in_crate).parts
     autotests = pkg_table.get("autotests", True)
     lib_table = manifest.get("lib") if isinstance(manifest.get("lib"), dict) else {}
     test_entries = manifest.get("test") if isinstance(manifest.get("test"), list) else []
 
-    if target == "lib" or (target is None and rel_parts and rel_parts[0] == "src"):
+    # Match `run.py:native_argv`: an omitted `target` always runs `--lib`.
+    effective_target = "lib" if target is None else target
+
+    if effective_target == "lib":
         lib_path = lib_table.get("path", "src/lib.rs")
         if not isinstance(lib_path, str):
             return None, None
-        lib_dir = Path(lib_path).parent.as_posix()
-        if rel_in_crate == lib_path:
-            prefix = ""
-        elif rel_in_crate.startswith(lib_dir + "/") and rel_in_crate.endswith(".rs"):
-            sub = Path(rel_in_crate).relative_to(lib_dir).parts
-            mod_parts = list(sub[:-1]) + ([] if sub[-1] == "mod.rs" else [sub[-1][:-3]])
-            prefix = "::".join(mod_parts)
-        else:
+        lib_root = (crate_dir / Path(lib_path)).as_posix()
+        cache = scan_cache if scan_cache is not None else {}
+        prefix, chain = _resolve_lib_module_chain(source, lib_root, relative, qualified_hint, cache)
+        if prefix is None or chain is None:
             return None, None
-        binding = json.dumps({"package": pkg_name, "target": "lib", "lib": lib_table}, sort_keys=True)
+        binding = json.dumps(
+            {"package": pkg_name, "target": "lib", "lib": lib_table, "chain": chain},
+            sort_keys=True,
+        )
         return prefix, binding
 
-    if target is not None:
-        matching_tests = [t for t in test_entries if isinstance(t, dict) and t.get("name") == target]
-        if len(matching_tests) > 1:
-            return None, None
-        if len(matching_tests) == 1:
-            entry = matching_tests[0]
-            declared_path = entry.get("path")
-            if declared_path is None:
-                # Default Cargo path for named [[test]] without explicit `path`.
-                expected_paths = (f"tests/{target}.rs", f"tests/{target}/main.rs")
-            elif isinstance(declared_path, str):
-                expected_paths = (Path(declared_path).as_posix(),)
-            else:
-                return None, None
-            if rel_in_crate not in expected_paths:
-                return None, None
-            binding = json.dumps({"package": pkg_name, "target": target, "test": entry}, sort_keys=True)
-            return "", binding
-        # No explicit [[test]] entry: Cargo discovers tests/<target>.rs or tests/<target>/main.rs iff autotests != false.
-        if not autotests:
-            return None, None
-        if rel_in_crate in (f"tests/{target}.rs", f"tests/{target}/main.rs"):
-            binding = json.dumps({"package": pkg_name, "target": target, "autotests": autotests}, sort_keys=True)
-            return "", binding
+    matching_tests = [t for t in test_entries if isinstance(t, dict) and t.get("name") == effective_target]
+    if len(matching_tests) > 1:
         return None, None
-
-    return _file_cargo_module_prefix_fallback(relative, target), json.dumps({"package": pkg_name}, sort_keys=True)
+    if len(matching_tests) == 1:
+        entry = matching_tests[0]
+        declared_path = entry.get("path")
+        if declared_path is None:
+            # Default Cargo path for named [[test]] without explicit `path`.
+            expected_paths = (f"tests/{effective_target}.rs", f"tests/{effective_target}/main.rs")
+        elif isinstance(declared_path, str):
+            expected_paths = (Path(declared_path).as_posix(),)
+        else:
+            return None, None
+        if rel_in_crate not in expected_paths:
+            return None, None
+        binding = json.dumps({"package": pkg_name, "target": effective_target, "test": entry}, sort_keys=True)
+        return "", binding
+    # No explicit [[test]] entry: Cargo discovers tests/<target>.rs or tests/<target>/main.rs iff autotests != false.
+    if not autotests:
+        return None, None
+    if rel_in_crate in (f"tests/{effective_target}.rs", f"tests/{effective_target}/main.rs"):
+        binding = json.dumps({"package": pkg_name, "target": effective_target, "autotests": autotests}, sort_keys=True)
+        return "", binding
+    return None, None
 
 
 def _file_cargo_module_prefix_fallback(relative: str, target: str | None) -> str | None:
@@ -934,19 +1145,24 @@ def _resolve_mod_file(
         candidate = (rel_dir / path_attr).as_posix()
         return candidate if source.read_bytes(candidate) is not None else None
 
-    for candidate in (
-        (base_dir / f"{mod_name}.rs").as_posix(),
-        (base_dir / mod_name / "mod.rs").as_posix(),
-    ):
-        if source.read_bytes(candidate) is not None:
-            return candidate
-    return None
+    found = [
+        candidate
+        for candidate in (
+            (base_dir / f"{mod_name}.rs").as_posix(),
+            (base_dir / mod_name / "mod.rs").as_posix(),
+        )
+        if source.read_bytes(candidate) is not None
+    ]
+    return found[0] if len(found) == 1 else None
 
 
 def _decode_path_attribute(attr_text: str) -> tuple[bool, str | None]:
     """Return `(is_path_attr, decoded_path)`. If `is_path_attr` is True and
-    `decoded_path` is None, the attribute is unsupported and caller must fail closed."""
-    stripped = attr_text.strip()
+    `decoded_path` is None, the attribute is unsupported (including conditional
+    `#[cfg_attr(..., path = ...)]`) and caller must fail closed."""
+    stripped = _strip_rust_comments(attr_text).strip()
+    if re.match(r"^#\[\s*cfg_attr\b", stripped) and re.search(r"\bpath\b", stripped):
+        return True, None
     if not _ANY_PATH_ATTR_RE.match(stripped):
         return False, None
     match = _DECODE_PATH_ATTR_RE.match(stripped)
@@ -961,49 +1177,62 @@ def _collect_external_deps(
     text: str,
     masked: str,
     visited_bytes: set[str],
-    visited_rust: set[str],
-    collected: list[tuple[str, bytes, bool]],
+    visited_rust: set[tuple[str, str]],
+    collected: list[tuple[str, bytes, bool, str]],
+    current_ns: str = "",
 ) -> bool:
     """Resolve `mod <name>;` and `include*!` in `masked`. Tracks content
-    collection (`visited_bytes`) and Rust dependency traversal (`visited_rust`)
-    separately so `include_str!("x.rs")` followed by `include!("x.rs")` still
-    traverses `x.rs`. Each collected tuple is `(path, bytes, is_rust_code)`."""
+    collection (`visited_bytes`) and Rust dependency traversal (`visited_rust`,
+    keyed by `(path, namespace)`) separately so `include_str!("x.rs")` followed
+    by `include!("x.rs")` still traverses `x.rs`. Each collected tuple is
+    `(path, bytes, is_rust_code, namespace)`."""
     mod_matches = list(_MOD_DECL.finditer(masked)) if "mod" in masked else []
-    if mod_matches:
+    include_matches = list(_INCLUDE_MACRO.finditer(masked)) if "include" in masked else []
+    attrs: list[tuple[int, int, str]] = []
+    mods: list[tuple[str, int, int, list[tuple[int, int, str]]]] = []
+    if mod_matches or include_matches:
         attrs = _extract_attributes(text, masked)
         mods = _extract_mod_blocks(text, masked, attrs)
-        for match in mod_matches:
-            mod_name = match.group(1)
-            decl_pos = _item_start_with_qualifiers(masked, match.start())
-            stack = _attr_stack_before(attrs, decl_pos, masked)
-            path_attr = None
-            for _, _, a_text in stack:
-                is_path, decoded = _decode_path_attribute(a_text)
-                if is_path:
-                    if decoded is None:
-                        return False
-                    path_attr = decoded
-            inline_mods = [
-                m[0] for m in sorted(mods, key=lambda item: item[1]) if m[1] < decl_pos < m[2]
-            ]
-            target = _resolve_mod_file(source, current_rel, inline_mods, mod_name, path_attr)
-            if target is None:
-                return False
-            raw = source.read_bytes(target)
-            if raw is None:
-                return False
-            if target not in visited_bytes:
-                visited_bytes.add(target)
-                collected.append((target, raw, True))
-            if target not in visited_rust:
-                visited_rust.add(target)
-                dep_text = raw.decode("utf-8")
-                dep_masked = mask_rust(dep_text)
-                if not _collect_external_deps(
-                    source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected
-                ):
+    for match in mod_matches:
+        mod_name = match.group(1)
+        decl_pos = _item_start_with_qualifiers(masked, match.start())
+        stack = _attr_stack_before(attrs, decl_pos, masked)
+        path_attr = None
+        for _, _, a_text in stack:
+            is_path, decoded = _decode_path_attribute(a_text)
+            if is_path:
+                if decoded is None:
                     return False
-    include_matches = list(_INCLUDE_MACRO.finditer(masked)) if "include" in masked else []
+                path_attr = decoded
+        enclosing_inline = [
+            m for m in sorted(mods, key=lambda item: item[1]) if m[1] < decl_pos < m[2]
+        ]
+        for _, _, _, m_stack in enclosing_inline:
+            for _, _, a_text in m_stack:
+                is_path, _ = _decode_path_attribute(a_text)
+                if is_path:
+                    return False
+        inline_mods = [m[0] for m in enclosing_inline]
+        target = _resolve_mod_file(source, current_rel, inline_mods, mod_name, path_attr)
+        if target is None:
+            return False
+        raw = source.read_bytes(target)
+        if raw is None:
+            return False
+        child_ns = "::".join([p for p in (current_ns, *inline_mods, mod_name) if p])
+        if target not in visited_bytes:
+            visited_bytes.add(target)
+            collected.append((target, raw, True, child_ns))
+        elif (target, child_ns) not in visited_rust:
+            collected.append((target, raw, True, child_ns))
+        if (target, child_ns) not in visited_rust:
+            visited_rust.add((target, child_ns))
+            dep_text = raw.decode("utf-8")
+            dep_masked = mask_rust(dep_text)
+            if not _collect_external_deps(
+                source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected, child_ns
+            ):
+                return False
     for match in include_matches:
         macro_name = match.group(1)
         open_ch = match.group(2)
@@ -1023,34 +1252,50 @@ def _collect_external_deps(
         if raw is None:
             return False
         is_rust_include = macro_name == "include"
+        inline_mods = [
+            m[0] for m in sorted(mods, key=lambda item: item[1]) if m[1] < match.start() < m[2]
+        ]
+        child_ns = "::".join([p for p in (current_ns, *inline_mods) if p])
         if target not in visited_bytes:
             visited_bytes.add(target)
-            collected.append((target, raw, is_rust_include))
+            collected.append((target, raw, is_rust_include, child_ns))
         elif is_rust_include:
-            # Upgrade an earlier include_str!/include_bytes! entry to Rust code too.
-            for idx, (p, b, r_flag) in enumerate(collected):
+            # Upgrade an earlier include_str!/include_bytes! entry or attach new namespace.
+            upgraded = False
+            for idx, (p, b, r_flag, ns) in enumerate(collected):
                 if p == target and not r_flag:
-                    collected[idx] = (p, b, True)
+                    collected[idx] = (p, b, True, child_ns)
+                    upgraded = True
                     break
-        if is_rust_include and target not in visited_rust:
-            visited_rust.add(target)
+            if not upgraded and (target, child_ns) not in visited_rust:
+                collected.append((target, raw, True, child_ns))
+        if is_rust_include and (target, child_ns) not in visited_rust:
+            visited_rust.add((target, child_ns))
             dep_text = raw.decode("utf-8")
             dep_masked = mask_rust(dep_text)
             if not _collect_external_deps(
-                source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected
+                source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected, child_ns
             ):
                 return False
     return True
+
+
+_USE_STMT_RE = re.compile(r"(?<![A-Za-z0-9_])use\s+([^;]+);")
+_QUAL_PATH_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)+)\b")
+_BARE_IDENT_RE = re.compile(r"(?<![A-Za-z0-9_:])([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
 def _extract_file_items_indexed(
     text: str,
     masked: str,
     attrs: list[tuple[int, int, str]],
-) -> dict[str, list[tuple[str, set[str], int, int]]]:
-    """Index all `fn`/`const`/`static` items in a Rust file once:
-    `name -> [(raw_text, body_words, start, end)]`."""
-    items: dict[str, list[tuple[str, set[str], int, int]]] = {}
+    mods: list[tuple[str, int, int, list[tuple[int, int, str]]]],
+    base_ns: str = "",
+) -> list[tuple[str, str, str, str, int, int]]:
+    """Index all `fn`/`const`/`static` items in a Rust file with their exact
+    module namespace: `(namespace, name, raw_text, masked_body, start, end)`."""
+    sorted_mods = sorted(mods, key=lambda item: item[1])
+    items: list[tuple[str, str, str, str, int, int]] = []
     for match in _FN_DEF.finditer(masked):
         name = match.group(1)
         fn_pos = match.end() - 1
@@ -1072,7 +1317,9 @@ def _extract_file_items_indexed(
         item_start = _item_start_with_qualifiers(masked, match.start(), allow_fn_quals=True)
         stack = _attr_stack_before(attrs, item_start, masked)
         start = stack[0][0] if stack else item_start
-        items.setdefault(name, []).append((text[start:end], set(_WORD_RE.findall(masked[start:end])), start, end))
+        enclosing = [m[0] for m in sorted_mods if m[1] <= start and end <= m[2]]
+        ns = "::".join([p for p in (base_ns, *enclosing) if p])
+        items.append((ns, name, text[start:end], masked[start:end], start, end))
     for match in _CONST_STATIC_DEF.finditer(masked):
         name = match.group(1)
         pos = match.end()
@@ -1099,52 +1346,191 @@ def _extract_file_items_indexed(
         item_start = _item_start_with_qualifiers(masked, match.start())
         stack = _attr_stack_before(attrs, item_start, masked)
         start = stack[0][0] if stack else item_start
-        items.setdefault(name, []).append((text[start:end], set(_WORD_RE.findall(masked[start:end])), start, end))
+        enclosing = [m[0] for m in sorted_mods if m[1] <= start and end <= m[2]]
+        ns = "::".join([p for p in (base_ns, *enclosing) if p])
+        items.append((ns, name, text[start:end], masked[start:end], start, end))
     return items
+
+
+def _resolve_ns_prefix(cur_ns: str, prefix_parts: list[str], imported_mods: dict[str, str]) -> list[str]:
+    """Candidate target namespaces for `prefix_parts` referenced inside `cur_ns`."""
+    if not prefix_parts:
+        return [cur_ns]
+    head = prefix_parts[0]
+    rest = prefix_parts[1:]
+    if head == "crate":
+        return ["::".join(rest)]
+    if head == "self":
+        base = cur_ns.split("::") if cur_ns else []
+        return ["::".join([*base, *rest])]
+    if head == "super":
+        base = cur_ns.split("::") if cur_ns else []
+        idx = 0
+        while idx < len(prefix_parts) and prefix_parts[idx] == "super":
+            if base:
+                base.pop()
+            idx += 1
+        return ["::".join([*base, *prefix_parts[idx:]])]
+    cands: list[str] = []
+    if head in imported_mods:
+        base_imp = imported_mods[head]
+        cands.append("::".join([p for p in (base_imp, *rest) if p]))
+    if cur_ns:
+        cands.append("::".join([cur_ns, *prefix_parts]))
+    top = "::".join(prefix_parts)
+    if top not in cands:
+        cands.append(top)
+    return cands
+
+
+def _expand_use_tree(tree: str) -> list[tuple[list[str], str | None]]:
+    """Expand a Rust `use` tree into `(path_parts, alias_or_None)` pairs."""
+    tree = tree.strip()
+    if not tree:
+        return []
+    brace = tree.find("{")
+    if brace == -1:
+        parts_as = re.split(r"\s+as\s+", tree, maxsplit=1)
+        path_str = parts_as[0].strip()
+        alias = parts_as[1].strip() if len(parts_as) == 2 else None
+        segs = [s.strip() for s in path_str.split("::") if s.strip()]
+        return [(segs, alias)] if segs else []
+    prefix_str = tree[:brace].strip().rstrip(":").strip()
+    prefix = [s.strip() for s in prefix_str.split("::") if s.strip()] if prefix_str else []
+    close = tree.rfind("}")
+    if close <= brace:
+        return []
+    inner = tree[brace + 1 : close]
+    # Split inner by top-level commas.
+    items: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(inner):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            items.append(inner[start:idx])
+            start = idx + 1
+    items.append(inner[start:])
+    out: list[tuple[list[str], str | None]] = []
+    for sub in items:
+        for sub_segs, alias in _expand_use_tree(sub):
+            if sub_segs == ["self"]:
+                out.append((prefix, alias))
+            else:
+                out.append(([*prefix, *sub_segs], alias))
+    return out
+
+
+def _extract_use_imports(
+    masked: str,
+    mods: list[tuple[str, int, int, list[tuple[int, int, str]]]],
+    base_ns: str = "",
+) -> tuple[dict[str, dict[str, list[tuple[str, str]]]], dict[str, set[str]], dict[str, dict[str, str]]]:
+    """Return `(item_imports, glob_imports, mod_aliases)` keyed by namespace."""
+    sorted_mods = sorted(mods, key=lambda item: item[1])
+    item_imports: dict[str, dict[str, list[tuple[str, str]]]] = {}
+    glob_imports: dict[str, set[str]] = {}
+    mod_aliases: dict[str, dict[str, str]] = {}
+    for match in _USE_STMT_RE.finditer(masked):
+        pos = match.start()
+        enclosing = [m[0] for m in sorted_mods if m[1] < pos < m[2]]
+        ns = "::".join([p for p in (base_ns, *enclosing) if p])
+        for segs, alias in _expand_use_tree(match.group(1)):
+            if not segs:
+                continue
+            if segs[-1] == "*":
+                for target_ns in _resolve_ns_prefix(ns, segs[:-1], mod_aliases.get(ns, {})):
+                    glob_imports.setdefault(ns, set()).add(target_ns)
+            else:
+                leaf = segs[-1]
+                local_name = alias or leaf
+                for target_ns in _resolve_ns_prefix(ns, segs[:-1], mod_aliases.get(ns, {})):
+                    item_imports.setdefault(ns, {}).setdefault(local_name, []).append((target_ns, leaf))
+                    full_mod = "::".join([p for p in (target_ns, leaf) if p])
+                    mod_aliases.setdefault(ns, {})[local_name] = full_mod
+    return item_imports, glob_imports, mod_aliases
 
 
 def _extract_reachable_text(
     target_text: str,
     target_masked: str,
-    file_items: dict[str, list[tuple[str, set[str], int, int]]],
+    target_ns: str,
+    file_items: list[tuple[str, str, str, str, int, int]],
+    main_masked: str,
+    main_mods: list[tuple[str, int, int, list[tuple[int, int, str]]]],
     scope_start: int,
     scope_end: int,
-    external: list[tuple[str, bytes, bool]],
+    external: list[tuple[str, bytes, bool, str]],
 ) -> str:
-    """Text of the selected test plus all helper items transitively referenced by
-    it inside `[scope_start, scope_end]` and external Rust modules (excludes
-    uncalled helpers in both main and external modules and non-Rust fixture data)."""
-    combined: dict[str, list[tuple[str, set[str]]]] = {}
-    for name, entries in file_items.items():
-        scoped = [(raw, words) for raw, words, st, en in entries if st >= scope_start and en <= scope_end]
-        if scoped:
-            combined[name] = scoped
-    for _, raw_dep, is_rust in external:
+    """Text of the selected test plus helpers transitively referenced by it,
+    respecting Rust module namespaces so `a::check()` never admits an uncalled
+    `b::check()`."""
+    by_ns_name: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for ns, name, raw, m_body, st, en in file_items:
+        if st >= scope_start and en <= scope_end:
+            by_ns_name.setdefault((ns, name), []).append((raw, m_body))
+
+    item_imports, glob_imports, mod_aliases = _extract_use_imports(main_masked, main_mods, "")
+
+    for _, raw_dep, is_rust, dep_ns in external:
         if not is_rust:
             continue
         dep_text = raw_dep.decode("utf-8", errors="replace")
         dep_masked = mask_rust(dep_text)
         dep_attrs = _extract_attributes(dep_text, dep_masked)
-        dep_items = _extract_file_items_indexed(dep_text, dep_masked, dep_attrs)
-        for name, entries in dep_items.items():
-            combined.setdefault(name, []).extend((raw, words) for raw, words, _, _ in entries)
+        dep_mods = _extract_mod_blocks(dep_text, dep_masked, dep_attrs)
+        dep_items = _extract_file_items_indexed(dep_text, dep_masked, dep_attrs, dep_mods, dep_ns)
+        for ns, name, raw, m_body, _, _ in dep_items:
+            by_ns_name.setdefault((ns, name), []).append((raw, m_body))
+        d_imp, d_glob, d_mod = _extract_use_imports(dep_masked, dep_mods, dep_ns)
+        for k, v in d_imp.items():
+            for ln, targets in v.items():
+                item_imports.setdefault(k, {}).setdefault(ln, []).extend(targets)
+        for k, v in d_glob.items():
+            glob_imports.setdefault(k, set()).update(v)
+        for k, v in d_mod.items():
+            mod_aliases.setdefault(k, {}).update(v)
 
-    reached_names: set[str] = set()
-    frontier_words = set(_WORD_RE.findall(target_masked))
-    changed = True
-    while changed:
-        changed = False
-        for name, entries in combined.items():
-            if name in reached_names or name not in frontier_words:
+    reached: set[tuple[str, str]] = set()
+    queue: list[tuple[str, str]] = [(target_ns, target_masked)]
+    while queue:
+        cur_ns, m_body = queue.pop()
+        cur_mod_aliases = mod_aliases.get(cur_ns, {})
+        cur_item_imports = item_imports.get(cur_ns, {})
+        cur_globs = glob_imports.get(cur_ns, set())
+
+        # 1. Qualified paths (`a::check`, `super::h`, `self::sub::f`, etc.)
+        for qual in _QUAL_PATH_RE.findall(m_body):
+            segs = [s.strip() for s in qual.split("::") if s.strip()]
+            if len(segs) < 2:
                 continue
-            reached_names.add(name)
-            for _, words in entries:
-                frontier_words.update(words)
-            changed = True
+            leaf = segs[-1]
+            for resolved_ns in _resolve_ns_prefix(cur_ns, segs[:-1], cur_mod_aliases):
+                key = (resolved_ns, leaf)
+                if key in by_ns_name and key not in reached:
+                    reached.add(key)
+                    for _, body_m in by_ns_name[key]:
+                        queue.append((resolved_ns, body_m))
+
+        # 2. Bare identifiers (not preceded by `::`): same namespace + explicit/glob `use` imports.
+        for ident in set(_BARE_IDENT_RE.findall(m_body)):
+            candidates: list[tuple[str, str]] = [(cur_ns, ident)]
+            if ident in cur_item_imports:
+                candidates.extend(cur_item_imports[ident])
+            for g_ns in cur_globs:
+                candidates.append((g_ns, ident))
+            for key in candidates:
+                if key in by_ns_name and key not in reached:
+                    reached.add(key)
+                    for _, body_m in by_ns_name[key]:
+                        queue.append((key[0], body_m))
 
     parts = [target_text]
-    for name in sorted(reached_names):
-        for raw_body, _ in combined[name]:
+    for key in sorted(reached):
+        for raw_body, _ in by_ns_name[key]:
             parts.append(raw_body)
     return "\n".join(parts)
 
@@ -1163,19 +1549,23 @@ class DigestIndex:
                 str,
                 list[tuple[str, int, int, list[tuple[int, int, str]]]],
                 list[tuple[str, str, int, int]],
-                dict[str, list[tuple[str, set[str], int, int]]],
+                list[tuple[str, str, str, str, int, int]],
             ],
         ] = {}
+        self._mod_scan_cache: dict = {}
         self._bound_cache: dict[
             tuple[str, str, str | None, str | None, str | None],
             tuple[
                 str,
                 str,
                 str,
-                dict[str, list[tuple[str, set[str], int, int]]],
+                str,
+                list[tuple[str, str, str, str, int, int]],
+                str,
+                list[tuple[str, int, int, list[tuple[int, int, str]]]],
                 int,
                 int,
-                list[tuple[str, bytes, bool]],
+                list[tuple[str, bytes, bool, str]],
                 str,
             ]
             | None,
@@ -1284,8 +1674,20 @@ class DigestIndex:
 
     def _bound_native_parts(
         self, claim: dict
-    ) -> tuple[str, str, str, dict[str, list[tuple[str, set[str], int, int]]], int, int, list[tuple[str, bytes, bool]], str] | None:
-        """Return `(bound_text, target_text, target_masked, file_items, scope_start, scope_end, external, cargo_binding)` or `None`."""
+    ) -> tuple[
+        str,
+        str,
+        str,
+        str,
+        list[tuple[str, str, str, str, int, int]],
+        str,
+        list[tuple[str, int, int, list[tuple[int, int, str]]]],
+        int,
+        int,
+        list[tuple[str, bytes, bool, str]],
+        str,
+    ] | None:
+        """Return bound native witness components or `None` (fail closed)."""
         witness = claim.get("witness")
         if not isinstance(witness, dict) or not isinstance(witness.get("file"), str):
             return None
@@ -1308,19 +1710,31 @@ class DigestIndex:
 
     def _compute_bound_native_parts(
         self, witness: dict, rel: str, test: str
-    ) -> tuple[str, str, str, dict[str, list[tuple[str, set[str], int, int]]], int, int, list[tuple[str, bytes, bool]], str] | None:
+    ) -> tuple[
+        str,
+        str,
+        str,
+        str,
+        list[tuple[str, str, str, str, int, int]],
+        str,
+        list[tuple[str, int, int, list[tuple[int, int, str]]]],
+        int,
+        int,
+        list[tuple[str, bytes, bool, str]],
+        str,
+    ] | None:
+        # Reject non-Rust native witnesses (fail closed).
         if not rel.endswith(".rs"):
-            raw = self.source.read_bytes(rel)
-            if raw is None:
-                return None
-            decoded = raw.decode("utf-8")
-            return decoded, decoded, decoded, {}, 0, len(decoded), [], ""
+            return None
 
+        qualified_hint = witness.get("path") if isinstance(witness.get("path"), str) else None
         file_prefix, cargo_binding = _verify_cargo_target_binding(
             self.source,
             rel,
             witness.get("package") if isinstance(witness.get("package"), str) else None,
             witness.get("target") if isinstance(witness.get("target"), str) else None,
+            qualified_hint=qualified_hint,
+            scan_cache=self._mod_scan_cache,
         )
         if file_prefix is None or cargo_binding is None:
             return None
@@ -1334,12 +1748,11 @@ class DigestIndex:
             attrs = _extract_attributes(text, masked)
             mods = _extract_mod_blocks(text, masked, attrs)
             spans = _extract_test_spans(text, masked, attrs, mods)
-            file_items = _extract_file_items_indexed(text, masked, attrs)
+            file_items = _extract_file_items_indexed(text, masked, attrs, mods)
             cached = (text, masked, mods, spans, file_items)
             self._native_cache[rel] = cached
         text, masked, mods, spans, file_items = cached
 
-        qualified_hint = witness.get("path") if isinstance(witness.get("path"), str) else None
         matching = [span for span in spans if span[0] == test]
         if qualified_hint is not None:
             exact_matches = []
@@ -1351,7 +1764,8 @@ class DigestIndex:
         if len(matching) != 1:
             return None
         target = matching[0]
-        _, _, target_start, target_end = target
+        _, target_in_file_qual, target_start, target_end = target
+        target_ns = "::".join(target_in_file_qual.split("::")[:-1])
 
         scope_start, scope_end = 0, len(text)
         cfg_test_mods = [
@@ -1405,17 +1819,20 @@ class DigestIndex:
 
         bound_text = "".join(parts)
         bound_masked = "".join(masked_parts)
-        external: list[tuple[str, bytes, bool]] = []
+        external: list[tuple[str, bytes, bool, str]] = []
         if not _collect_external_deps(
-            self.source, rel, bound_text, bound_masked, {rel}, {rel}, external
+            self.source, rel, bound_text, bound_masked, {rel}, {(rel, "")}, external, ""
         ):
             return None
-        external.sort(key=lambda item: item[0])
+        external.sort(key=lambda item: (item[0], item[3]))
         return (
             bound_text,
             text[target_start:target_end],
             masked[target_start:target_end],
+            target_ns,
             file_items,
+            masked,
+            mods,
             scope_start,
             scope_end,
             external,
@@ -1430,9 +1847,29 @@ class DigestIndex:
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        _, target_text, target_masked, file_items, scope_start, scope_end, external, _ = bound
+        (
+            _,
+            target_text,
+            target_masked,
+            target_ns,
+            file_items,
+            main_masked,
+            main_mods,
+            scope_start,
+            scope_end,
+            external,
+            _,
+        ) = bound
         return _extract_reachable_text(
-            target_text, target_masked, file_items, scope_start, scope_end, external
+            target_text,
+            target_masked,
+            target_ns,
+            file_items,
+            main_masked,
+            main_mods,
+            scope_start,
+            scope_end,
+            external,
         )
 
     def witness_digest(self, claim: dict) -> str | None:
@@ -1461,7 +1898,7 @@ class DigestIndex:
             if eval_slice is None:
                 return None
             return sha256_bytes(
-                b"wire-witness-v3\0"
+                b"wire-witness-v4\0"
                 + selector.encode("utf-8")
                 + b"\0"
                 + raw
@@ -1473,15 +1910,19 @@ class DigestIndex:
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        bound_text, _, _, _, _, _, external, cargo_binding = bound
+        bound_text, _, _, _, _, _, _, _, _, external, cargo_binding = bound
         hasher = hashlib.sha256()
-        hasher.update(b"native-witness-v3\0")
+        hasher.update(b"native-witness-v4\0")
         hasher.update(selector.encode("utf-8"))
         hasher.update(b"\0cargo:")
         hasher.update(cargo_binding.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(bound_text.encode("utf-8"))
-        for dep_path, dep_bytes, _ in external:
+        seen_dep_paths: set[str] = set()
+        for dep_path, dep_bytes, _, _ in external:
+            if dep_path in seen_dep_paths:
+                continue
+            seen_dep_paths.add(dep_path)
             hasher.update(b"\0dep:")
             hasher.update(dep_path.encode("utf-8"))
             hasher.update(b"\0")
@@ -1569,7 +2010,7 @@ class DigestIndex:
             for h_rel, h_name in sorted(matched_local_helpers)
         ]
         payload = "\0".join([
-            "runtime-code-v4",
+            "runtime-code-v5",
             name,
             decl,
             self._core_infra_text,
