@@ -410,11 +410,18 @@ fn props_128(id: u8) -> Vec<u8> {
 }
 
 /// Guards that `beyond_with` and `diagnostics` decode multi-byte Property
-/// Lengths (`[0x80, 0x01]` = 128 bytes) on PUBREL, PUBCOMP (0x00 and 0x92),
-/// and UNSUBACK (0x00 and 0x11).
+/// Lengths (`[0x80, 0x01]` = 128 bytes) on PUBACK (0x00, 0x10, 0x97), PUBREC
+/// (0x00, 0x10, 0x97), PUBREL, PUBCOMP (0x00 and 0x92), and UNSUBACK (0x00 and
+/// 0x11).
 fn guard_varint_diagnostics() {
     for (first, reason_before, reason_after, at) in [
-        (0x62u8, Some(0x00u8), None, 3usize),
+        (0x40u8, Some(0x00u8), None, 3usize),
+        (0x40, Some(0x10), None, 3),
+        (0x40, Some(0x97), None, 3),
+        (0x50, Some(0x00), None, 3),
+        (0x50, Some(0x10), None, 3),
+        (0x50, Some(0x97), None, 3),
+        (0x62, Some(0x00), None, 3),
         (0x70, Some(0x00), None, 3),
         (0x70, Some(0x92), None, 3),
         (0xb0, None, Some(0x00u8), 2),
@@ -578,6 +585,106 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
         );
         subscriber.send(&[0xe0, 0]);
         publisher.send(&[0xe0, 0]);
+    }
+}
+
+fn publish_v5(topic: &[u8], qos: u8, retain: bool, packet_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(topic.len() + payload.len() + 6);
+    bytes_field(topic, &mut body);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(payload);
+    packet(0x30 | (qos << 1) | u8::from(retain), &body)
+}
+
+#[test]
+fn puback_and_pubrec_stay_within_the_maximum_packet_size() {
+    guard_varint_diagnostics();
+    let broker = Broker::start();
+    // Fill 64 * 1_048_000 = 67_072_000 bytes of the 64 MiB retained byte budget
+    // so a 40_000-byte retained publication on a new topic is refused 0x97
+    // (Quota exceeded) in 64 writes rather than 4,096.
+    let mut filler = connected(&broker, V5, b"puback-filler", None);
+    let chunk = vec![b'r'; 1_048_000];
+    for i in 0u16..64 {
+        let topic = format!("r/{i:02}");
+        let pid = i + 1;
+        filler.send(&publish_v5(topic.as_bytes(), 1, true, pid, &chunk));
+        let ack = filler.read();
+        assert!(
+            matches!(&ack, Read1::Packet(0x40, body) if body.len() >= 2
+                && body[..2] == pid.to_be_bytes()
+                && (body.len() == 2 || body[2] < 0x80)),
+            "conformance-guard: fill-retained-{i} ({ack:02x?})"
+        );
+    }
+    filler.send(&[0xe0, 0]);
+    let overflow = vec![b'x'; 40_000];
+    // Test at the smallest admitted cap (24) and across the exact size
+    // boundaries of a User Property diagnostic (36 / 37) and a Reason String
+    // diagnostic (38 / 39), on both accepted and refused (0x97) PUBACK/PUBREC.
+    for cap in [CAP, 36, 37, 38, 39] {
+        let cid = format!("ack-cap-{cap}");
+        let mut client = connected(&broker, V5, cid.as_bytes(), Some(cap));
+        let ok1 = format!("ok1/{cap}");
+        client.send(&publish_v5(ok1.as_bytes(), 1, false, 1, b"a"));
+        let puback_ok = client.read();
+        assert!(
+            matches!(&puback_ok, Read1::Packet(0x40, body) if body.len() >= 2
+                && body[..2] == [0, 1]
+                && (body.len() == 2 || matches!(body[2], 0x00 | 0x10))),
+            "conformance-guard: puback-accepted (cap {cap}: {puback_ok:02x?})"
+        );
+        let over1 = format!("over1/{cap}");
+        client.send(&publish_v5(over1.as_bytes(), 1, true, 2, &overflow));
+        let puback_refused = client.read();
+        assert!(
+            matches!(&puback_refused, Read1::Packet(0x40, body) if body.len() >= 3
+                && body[..2] == [0, 2]
+                && body[2] == 0x97),
+            "conformance-guard: puback-refused-0x97 (cap {cap}: {puback_refused:02x?})"
+        );
+        assert!(
+            !beyond_with(&puback_ok, 3, 0x1f, cap) && !beyond_with(&puback_refused, 3, 0x1f, cap),
+            "conformance-assert: puback-reason-string-within-limit (cap {cap}: ok={puback_ok:02x?}, refused={puback_refused:02x?})"
+        );
+        assert!(
+            !beyond_with(&puback_ok, 3, 0x26, cap) && !beyond_with(&puback_refused, 3, 0x26, cap),
+            "conformance-assert: puback-user-property-within-limit (cap {cap}: ok={puback_ok:02x?}, refused={puback_refused:02x?})"
+        );
+        let ok2 = format!("ok2/{cap}");
+        client.send(&publish_v5(ok2.as_bytes(), 2, false, 3, b"b"));
+        let pubrec_ok = client.read();
+        assert!(
+            matches!(&pubrec_ok, Read1::Packet(0x50, body) if body.len() >= 2
+                && body[..2] == [0, 3]
+                && (body.len() == 2 || matches!(body[2], 0x00 | 0x10))),
+            "conformance-guard: pubrec-accepted (cap {cap}: {pubrec_ok:02x?})"
+        );
+        client.send(&[0x62, 2, 0, 3]);
+        let pubcomp = client.read();
+        assert!(
+            matches!(&pubcomp, Read1::Packet(0x70, body) if body.len() >= 2 && body[..2] == [0, 3]),
+            "conformance-guard: pubcomp-accepted (cap {cap}: {pubcomp:02x?})"
+        );
+        let over2 = format!("over2/{cap}");
+        client.send(&publish_v5(over2.as_bytes(), 2, true, 4, &overflow));
+        let pubrec_refused = client.read();
+        assert!(
+            matches!(&pubrec_refused, Read1::Packet(0x50, body) if body.len() >= 3
+                && body[..2] == [0, 4]
+                && body[2] == 0x97),
+            "conformance-guard: pubrec-refused-0x97 (cap {cap}: {pubrec_refused:02x?})"
+        );
+        assert!(
+            !beyond_with(&pubrec_ok, 3, 0x1f, cap) && !beyond_with(&pubrec_refused, 3, 0x1f, cap),
+            "conformance-assert: pubrec-reason-string-within-limit (cap {cap}: ok={pubrec_ok:02x?}, refused={pubrec_refused:02x?})"
+        );
+        assert!(
+            !beyond_with(&pubrec_ok, 3, 0x26, cap) && !beyond_with(&pubrec_refused, 3, 0x26, cap),
+            "conformance-assert: pubrec-user-property-within-limit (cap {cap}: ok={pubrec_ok:02x?}, refused={pubrec_refused:02x?})"
+        );
+        client.send(&[0xe0, 0]);
     }
 }
 

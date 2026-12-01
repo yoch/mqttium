@@ -228,9 +228,12 @@
       "version": "5.0",
       "statement": "MQTT-3.4.2-2",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "puback_and_pubrec_stay_within_the_maximum_packet_size"
       },
       "assertion": "puback-reason-string-within-limit",
       "mutant": {
@@ -249,9 +252,12 @@
       "version": "5.0",
       "statement": "MQTT-3.4.2-3",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "puback_and_pubrec_stay_within_the_maximum_packet_size"
       },
       "assertion": "puback-user-property-within-limit",
       "mutant": {
@@ -270,9 +276,12 @@
       "version": "5.0",
       "statement": "MQTT-3.5.2-2",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "puback_and_pubrec_stay_within_the_maximum_packet_size"
       },
       "assertion": "pubrec-reason-string-within-limit",
       "mutant": {
@@ -291,9 +300,12 @@
       "version": "5.0",
       "statement": "MQTT-3.5.2-3",
       "witness": {
-        "kind": "wire",
-        "scenario": "properties/diagnostics-within-maximum-packet-size-v5",
-        "file": "mqttiumd/conformance/witnesses/properties-diagnostics-within-maximum-packet-size-v5.toml"
+        "kind": "native",
+        "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+        "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
+        "package": "mqttiumd",
+        "target": "acks_wire",
+        "path": "puback_and_pubrec_stay_within_the_maximum_packet_size"
       },
       "assertion": "pubrec-user-property-within-limit",
       "mutant": {

@@ -2457,7 +2457,8 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
             "assertion": "puback-reason-string-within-limit"
           }
         ],
@@ -2472,7 +2473,8 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
             "assertion": "puback-user-property-within-limit"
           }
         ],
@@ -2511,7 +2513,8 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
             "assertion": "pubrec-reason-string-within-limit"
           }
         ],
@@ -2526,7 +2529,8 @@
         "status": "covered",
         "evidence": [
           {
-            "wire": "properties/diagnostics-within-maximum-packet-size-v5",
+            "file": "mqttiumd/crates/mqttiumd/tests/acks_wire.rs",
+            "test": "puback_and_pubrec_stay_within_the_maximum_packet_size",
             "assertion": "pubrec-user-property-within-limit"
           }
         ],
