@@ -116,22 +116,32 @@ impl Drop for Broker {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RetainedRow {
+    Absent,
+    Present(Vec<u8>),
+    StoreRefused(String),
+}
+
 /// Inspects the running (or stopped) broker's SQLite store and returns
 /// whether `topic` currently has a retained row (and, if so, its payload).
-fn retained_row(dir: &Path, topic: &[u8]) -> Option<Vec<u8>> {
-    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
-        .expect("inspect the store");
-    let record = state.retained.get(topic)?;
-    let publication = state
-        .publications
-        .get(&record.publication)
-        .expect("retained publication exists");
+fn retained_row(dir: &Path, topic: &[u8]) -> RetainedRow {
+    let state = match mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")) {
+        Ok(state) => state,
+        Err(error) => return RetainedRow::StoreRefused(format!("{error:?}")),
+    };
+    let Some(record) = state.retained.get(topic) else {
+        return RetainedRow::Absent;
+    };
+    let Some(publication) = state.publications.get(&record.publication) else {
+        return RetainedRow::StoreRefused("missing retained publication".to_owned());
+    };
     let bytes = state
         .payloads
         .get(&publication.payload)
         .map(|p| p.bytes.clone())
         .unwrap_or_default();
-    Some(bytes)
+    RetainedRow::Present(bytes)
 }
 
 fn varint(mut n: usize, out: &mut Vec<u8>) {
@@ -517,7 +527,7 @@ fn an_empty_retained_publish_removes_the_retained_message() {
     assert!(
         stored.payload == b"old"
             && stored.first & 1 == 1
-            && retained_row(&broker.dir, b"r/c") == Some(b"old".to_vec()),
+            && retained_row(&broker.dir, b"r/c") == RetainedRow::Present(b"old".to_vec()),
         "conformance-guard: retained-stored ({stored:02x?})"
     );
     publish(&mut publisher, V5, 2, b"r/c", 1, true, b"");
@@ -538,11 +548,11 @@ fn an_empty_retained_publish_removes_the_retained_message() {
     let reads_after_restart = drained_after_subscribe(&restarted, V5, b"r/c", 0x01);
     assert!(
         live == [b"old".to_vec(), Vec::new()]
-            && after_clear.is_none()
+            && after_clear == RetainedRow::Absent
             && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()]
-            && after_restart.is_none()
+            && after_restart == RetainedRow::Absent
             && payloads(&reads_after_restart) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: cleared-no-retained (existing {live:02x?}; store after clear {after_clear:02x?}, wire {reads:02x?}; store after restart {after_restart:02x?}, wire {reads_after_restart:02x?})"
+        "conformance-assert: cleared-no-retained (existing {live:02x?}; store after clear {after_clear:?}, wire {reads:02x?}; store after restart {after_restart:?}, wire {reads_after_restart:02x?})"
     );
 }
 
@@ -875,9 +885,9 @@ fn a_legacy_new_subscription_gets_the_retained_message() {
 }
 
 struct EmptyRetainedCheck {
-    fresh_row: Option<Vec<u8>>,
+    fresh_row: RetainedRow,
     fresh_reads: Vec<Forwarded>,
-    seeded_row: Option<Vec<u8>>,
+    seeded_row: RetainedRow,
     seeded_reads: Vec<Forwarded>,
 }
 
@@ -889,8 +899,9 @@ fn empty_retained_not_stored(level: u8) -> EmptyRetainedCheck {
     let broker = Broker::start();
     let mut publisher = connected(&broker, level, b"empty-publisher");
     // 1. Fresh topic: never held a retained message.
-    assert!(
-        retained_row(&broker.dir, b"r/fresh").is_none(),
+    assert_eq!(
+        retained_row(&broker.dir, b"r/fresh"),
+        RetainedRow::Absent,
         "conformance-guard: fresh-topic-empty"
     );
     publish(&mut publisher, level, 1, b"r/fresh", 1, true, b"");
@@ -904,7 +915,7 @@ fn empty_retained_not_stored(level: u8) -> EmptyRetainedCheck {
     assert!(
         stored.payload == b"old"
             && stored.first & 1 == 1
-            && retained_row(&broker.dir, b"r/c") == Some(b"old".to_vec()),
+            && retained_row(&broker.dir, b"r/c") == RetainedRow::Present(b"old".to_vec()),
         "conformance-guard: retained-stored ({stored:02x?})"
     );
     publish(&mut publisher, level, 3, b"r/c", 1, true, b"");
@@ -922,11 +933,11 @@ fn empty_retained_not_stored(level: u8) -> EmptyRetainedCheck {
 fn an_empty_retained_publish_is_not_stored() {
     let r = empty_retained_not_stored(V5);
     assert!(
-        r.fresh_row.is_none()
+        r.fresh_row == RetainedRow::Absent
             && payloads(&r.fresh_reads) == [b"live".to_vec(), b"marker".to_vec()]
-            && r.seeded_row.is_none()
+            && r.seeded_row == RetainedRow::Absent
             && payloads(&r.seeded_reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: empty-retained-not-stored (fresh row {:02x?}, wire {:02x?}; seeded row {:02x?}, wire {:02x?})",
+        "conformance-assert: empty-retained-not-stored (fresh row {:?}, wire {:02x?}; seeded row {:?}, wire {:02x?})",
         r.fresh_row,
         r.fresh_reads,
         r.seeded_row,
@@ -938,11 +949,11 @@ fn an_empty_retained_publish_is_not_stored() {
 fn a_legacy_empty_retained_publish_is_not_stored() {
     let r = empty_retained_not_stored(V311);
     assert!(
-        r.fresh_row.is_none()
+        r.fresh_row == RetainedRow::Absent
             && payloads(&r.fresh_reads) == [b"live".to_vec(), b"marker".to_vec()]
-            && r.seeded_row.is_none()
+            && r.seeded_row == RetainedRow::Absent
             && payloads(&r.seeded_reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: legacy-empty-retained-not-stored (fresh row {:02x?}, wire {:02x?}; seeded row {:02x?}, wire {:02x?})",
+        "conformance-assert: legacy-empty-retained-not-stored (fresh row {:?}, wire {:02x?}; seeded row {:?}, wire {:02x?})",
         r.fresh_row,
         r.fresh_reads,
         r.seeded_row,

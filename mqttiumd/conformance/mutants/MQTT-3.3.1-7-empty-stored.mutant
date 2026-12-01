@@ -24,3 +24,19 @@ index 2e94c8a1..8c5a1b20 100644
          retained::install(
              conn,
              admit.topic.as_slice(),
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+index 03519484..51ab9312 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
+@@ -404,8 +404,9 @@ fn snapshot_with_lengths(
+         code_qos(row.get(4)?)?;
+         message_expiry::decode(row, 10)?;
+         let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+-        if length == 0
+-            || length > meta.limits.max_payload_bytes as u64
++        // MUTANT MQTT-3.3.1-7: permit zero-byte retained rows in snapshots
++        // so the stored empty row is observable and replayed.
++        if length > meta.limits.max_payload_bytes as u64
+             || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
+             || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
+         {
