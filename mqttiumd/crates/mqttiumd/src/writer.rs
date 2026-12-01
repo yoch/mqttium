@@ -1671,23 +1671,34 @@ impl DirectWriter {
         ))
     }
 
+    /// Applies the command of `operation` on this thread. `operation` is
+    /// the identity the caller already read from the command, kept for the
+    /// record of an undecided answer once the store took the command.
     #[inline]
     pub(crate) fn apply_persist_inline(
         &mut self,
         command: mqttiumd_contract::command::Command,
+        operation: OperationId,
         out_targets: &mut Vec<SessionId>,
     ) -> StoreReply {
         use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
         #[cfg(test)]
         let lose_answer = {
-            let operation = command.recipe.operation();
-            match self
-                .script
-                .as_mut()
-                .map(|script| script(command.recipe.get()))
-            {
+            let recipe = command.recipe.get();
+            match self.script.as_mut().map(|script| script(recipe)) {
                 Some(ScriptedReply::Answer(reply)) => {
                     self.executions.push((operation, false));
+                    if matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)) {
+                        record_undecided(
+                            &self.events,
+                            &self.cancel,
+                            operation,
+                            Some(recipe),
+                            WITHHELD,
+                            false,
+                            false,
+                        );
+                    }
                     return reply;
                 }
                 Some(ScriptedReply::LoseAnswer) => {
@@ -1722,6 +1733,19 @@ impl DirectWriter {
         self.hooks
             .before_volatile_apply(&command, &self.events, &self.cancel);
         let applied = self.store.apply_owned(command);
+        if let Some(cause) = applied.unknown_cause() {
+            record_undecided(
+                &self.events,
+                &self.cancel,
+                operation,
+                recipe_for_post
+                    .as_ref()
+                    .map(mqttiumd_contract::command::FrozenRecipe::get),
+                cause.code(),
+                false,
+                applied.wrote,
+            );
+        }
         if let Some(frozen) = recipe_for_post {
             let recipe = frozen.get();
             if is_will {
@@ -1745,6 +1769,17 @@ impl DirectWriter {
         }
         #[cfg(test)]
         if lose_answer {
+            if applied.unknown_cause().is_none() {
+                record_undecided(
+                    &self.events,
+                    &self.cancel,
+                    operation,
+                    None,
+                    WITHHELD,
+                    false,
+                    applied.wrote,
+                );
+            }
             return StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
         }
         applied.reply
@@ -1954,11 +1989,12 @@ impl StoreHandle<'_> {
     pub(crate) fn apply_persist_direct(
         &mut self,
         command: mqttiumd_contract::command::Command,
+        operation: OperationId,
         out_targets: &mut Vec<SessionId>,
     ) -> StoreReply {
         match self {
             Self::Threaded(_) => unreachable!("apply_persist_direct requires Direct writer"),
-            Self::Direct(direct) => direct.apply_persist_inline(command, out_targets),
+            Self::Direct(direct) => direct.apply_persist_inline(command, operation, out_targets),
         }
     }
 
@@ -2236,6 +2272,48 @@ fn record_result(
     }
 }
 
+/// The cause a test hook gives when it withholds the store's answer and
+/// answers `PendingOrUnknown` in its place.
+#[cfg(any(test, feature = "test-hooks"))]
+const WITHHELD: &str = "answer_withheld";
+
+/// The ops-level record of an undecided answer: its operation, the kind of
+/// its command when the recipe is still at hand, and why it is undecided.
+/// The answers of one cause and one kind are bounded together, those of a
+/// session lifecycle command excepted (`Events::emit_undecided`).
+#[cold]
+#[inline(never)]
+fn record_undecided(
+    events: &Events,
+    cancel: &AtomicBool,
+    id: OperationId,
+    recipe: Option<&Recipe>,
+    cause: &'static str,
+    group: bool,
+    wrote: bool,
+) {
+    let kind = recipe.map(recipe_kind);
+    let always = matches!(recipe, Some(Recipe::SessionLifecycle(_)));
+    let fields = |suppressed: u64| {
+        json!({
+            "operation": operation(id),
+            "command_kind": kind,
+            "details": {
+                "cause": cause,
+                "group": group,
+                "wrote": wrote,
+                "suppressed": suppressed.to_string(),
+            },
+        })
+    };
+    if events
+        .emit_undecided(cause, kind.unwrap_or(""), always, Instant::now(), fields)
+        .is_err()
+    {
+        cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// One command of a group, the owner lane that submitted it, and the effect
 /// carrying it.
 struct Member {
@@ -2262,17 +2340,25 @@ fn group_responses_into(
     {
         cancel.store(true, Ordering::Relaxed);
     }
-    let applied = store.apply_group(&commands).unwrap_or_else(|_| {
+    let (applied, group) = match store.apply_group(&commands) {
+        Ok(applied) => (applied, count > 1),
         // The caller bounds a group; an oversized one is applied in turn.
-        commands
-            .iter()
-            .map(|command| store.apply(command))
-            .collect()
-    });
+        Err(_) => (
+            commands
+                .iter()
+                .map(|command| store.apply(command))
+                .collect(),
+            false,
+        ),
+    };
     for (member, applied) in members.iter().zip(applied) {
         let recipe = member.command.recipe.get();
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
+        if let Some(cause) = applied.unknown_cause() {
+            let (id, code, wrote) = (recipe.operation(), cause.code(), applied.wrote);
+            record_undecided(events, cancel, id, Some(recipe), code, group, wrote);
+        }
         lanes[member.owner_idx].pending.push_back(Response::Store {
             effect: member.effect,
             operation: recipe.operation(),
@@ -2300,16 +2386,24 @@ fn lifecycle_group_responses_into(
     {
         cancel.store(true, Ordering::Relaxed);
     }
-    let applied = store.apply_group(&commands).unwrap_or_else(|_| {
-        commands
-            .iter()
-            .map(|command| store.apply(command))
-            .collect()
-    });
+    let (applied, group) = match store.apply_group(&commands) {
+        Ok(applied) => (applied, commands.len() > 1),
+        Err(_) => (
+            commands
+                .iter()
+                .map(|command| store.apply(command))
+                .collect(),
+            false,
+        ),
+    };
     for ((effect, command), applied) in batch.iter().zip(applied) {
         let recipe = command.recipe.get();
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
+        if let Some(cause) = applied.unknown_cause() {
+            let (id, code, wrote) = (recipe.operation(), cause.code(), applied.wrote);
+            record_undecided(events, cancel, id, Some(recipe), code, group, wrote);
+        }
         out.push_back(ControlResponse::Lifecycle {
             effect: *effect,
             operation: recipe.operation(),
@@ -2448,6 +2542,10 @@ fn effect_response(
                 }
             }
             record_result(recipe, &applied, events, cancel);
+            if let Some(cause) = applied.unknown_cause() {
+                let (code, wrote) = (cause.code(), applied.wrote);
+                record_undecided(events, cancel, id, Some(recipe), code, false, wrote);
+            }
             #[cfg(not(feature = "test-hooks"))]
             let reply = applied.reply;
             #[cfg(feature = "test-hooks")]
@@ -2497,6 +2595,16 @@ fn effect_response(
             }
             #[cfg(feature = "test-hooks")]
             let reply = hold_business_reply(state, hooks, id, kind, reply, events);
+            #[cfg(feature = "test-hooks")]
+            if applied.unknown_cause().is_none()
+                && matches!(
+                    reply,
+                    StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown)
+                )
+            {
+                let wrote = applied.wrote;
+                record_undecided(events, cancel, id, Some(recipe), WITHHELD, false, wrote);
+            }
             Response::Store {
                 effect,
                 operation: id,

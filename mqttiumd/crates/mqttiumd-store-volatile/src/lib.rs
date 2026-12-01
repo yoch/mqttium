@@ -62,8 +62,8 @@ use mqttiumd_store_api::{
     MAX_RECOVERY_INVENTORY_ROWS, MESSAGE_EXPIRY_SWEEP_DELIVERIES,
     MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep, ObligationPhase, ObligationRecord,
     OutboundRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
-    RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionState, WillPage,
-    WorkPage,
+    RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionState,
+    UnknownCause, WillPage, WorkPage,
 };
 
 pub use log::{LOG_MAX_GROUP, LogStore};
@@ -72,12 +72,6 @@ pub use snapshot::VolatileHandle;
 
 use tables::{OriginOpTable, SessionObligations, SessionTable, VRecipe, VSession};
 use witness::{CachedBounds, IdentityBounds, OriginWitness};
-
-const UNKNOWN: Applied = Applied {
-    reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-    committed_now: false,
-    wrote: false,
-};
 
 #[derive(Clone, Debug)]
 pub(crate) struct VPublication {
@@ -261,7 +255,13 @@ enum Established {
 #[derive(Clone, Copy)]
 enum CommitErr {
     Refused(RejectReason),
-    NotWritten,
+    NotWritten(UnknownCause),
+}
+
+impl From<UnknownCause> for CommitErr {
+    fn from(cause: UnknownCause) -> Self {
+        Self::NotWritten(cause)
+    }
 }
 
 type Step<T> = Result<T, CommitErr>;
@@ -1055,18 +1055,23 @@ impl VolatileStore {
                 .iter()
                 .any(|r| matches!(r.reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)))
             {
-                return Ok(vec![UNKNOWN; commands.len()]);
+                return Ok(vec![
+                    Applied::unknown(UnknownCause::FailingMedium);
+                    commands.len()
+                ]);
             }
             return Ok(replies);
         }
         Ok(commands.iter().map(|c| self.apply(c)).collect())
     }
 
-    fn next_revision(&self) -> Result<u64, CommitErr> {
+    fn next_revision(&self) -> Result<u64, UnknownCause> {
         if self.durability == Durability::Failing {
-            return Err(CommitErr::NotWritten);
+            return Err(UnknownCause::FailingMedium);
         }
-        self.revision.checked_add(1).ok_or(CommitErr::NotWritten)
+        self.revision
+            .checked_add(1)
+            .ok_or(UnknownCause::RevisionExhausted)
     }
 
     fn established_inner(&self, operation: OperationId) -> Established {
@@ -1315,12 +1320,15 @@ impl VolatileStore {
         operation: OperationId,
         stored_recipe: VRecipe,
         reason: RejectReason,
-    ) -> (StoreOutcome, bool) {
-        let Ok(next_rev) = self.next_revision() else {
-            return (StoreOutcome::PendingOrUnknown, false);
-        };
+    ) -> Applied {
+        // Without a receipt slot nothing certain is said, whatever the
+        // medium, as the other stores answer.
         let Ok(next_accounts) = check_charge(self.accounts, self.limits, Accounts::RECEIPT) else {
-            return (StoreOutcome::PendingOrUnknown, false);
+            return Applied::unknown(UnknownCause::NoReceiptRoom);
+        };
+        let next_rev = match self.next_revision() {
+            Ok(next_rev) => next_rev,
+            Err(cause) => return Applied::unknown(cause),
         };
         let witness_bounds = if recipe.replay_subscriptions().is_some() {
             witness::bounds(recipe).ok().flatten()
@@ -1335,7 +1343,7 @@ impl VolatileStore {
             witness_bounds,
         );
         self.revision = next_rev;
-        (StoreOutcome::RejectedCertain(reason), true)
+        Applied::answered(StoreOutcome::RejectedCertain(reason), true)
     }
 
     #[inline]
@@ -3284,16 +3292,7 @@ impl VolatileStore {
         frozen: mqttiumd_contract::command::FrozenRecipe,
         mut payload: Option<SharedBytes>,
     ) -> Applied {
-        let settled = |outcome| Applied {
-            reply: StoreReply::Outcome(outcome),
-            committed_now: false,
-            wrote: false,
-        };
-        let rejected = |(outcome, wrote)| Applied {
-            reply: StoreReply::Outcome(outcome),
-            committed_now: false,
-            wrote,
-        };
+        let settled = |outcome| Applied::answered(outcome, false);
         let operation = frozen.operation();
         // Single-pass recognition without touching canonical bytes on the live path.
         if operation.incarnation() != self.ledger.incarnation() {
@@ -3334,11 +3333,7 @@ impl VolatileStore {
                 _ => true,
             };
             if !record.recipe.matches_frozen(&frozen) || !same_payload {
-                return Applied {
-                    reply: StoreReply::Violation(StoreViolation::RecipeMismatch),
-                    committed_now: false,
-                    wrote: false,
-                };
+                return Applied::violation(StoreViolation::RecipeMismatch);
             }
             return settled(match record.decision {
                 Decision::Committed(facts) => StoreOutcome::Committed(facts),
@@ -3355,19 +3350,21 @@ impl VolatileStore {
             phase => phase,
         };
         if !self.receipt_capacity(operation, Some(ReceiptClass::of(frozen.get()))) {
-            return settled(StoreOutcome::PendingOrUnknown);
+            return Applied::unknown(UnknownCause::NoReceiptRoom);
         }
-        if !matches!(self.will_receipt_capacity(&frozen), Ok(true)) {
-            return settled(StoreOutcome::PendingOrUnknown);
+        match self.will_receipt_capacity(&frozen) {
+            Ok(true) => {}
+            Ok(false) => return Applied::unknown(UnknownCause::NoReceiptRoom),
+            Err(error) => return Applied::unknown(UnknownCause::Read(error)),
         }
         if phase != EpochPhase::Open {
             let recipe_clone = frozen.clone();
-            return rejected(self.commit_rejection(
+            return self.commit_rejection(
                 recipe_clone.get(),
                 operation,
                 VRecipe::Frozen(frozen),
                 RejectReason::PreconditionFailed,
-            ));
+            );
         }
         if !self.inline_live.is_empty() && !Self::handles_inline_rows(frozen.get()) {
             match frozen.get() {
@@ -3379,14 +3376,14 @@ impl VolatileStore {
             Ok(false) => {}
             Ok(true) => {
                 let recipe_clone = frozen.clone();
-                return rejected(self.commit_rejection(
+                return self.commit_rejection(
                     recipe_clone.get(),
                     operation,
                     VRecipe::Frozen(frozen),
                     RejectReason::PreconditionFailed,
-                ));
+                );
             }
-            Err(_) => return settled(StoreOutcome::PendingOrUnknown),
+            Err(error) => return Applied::unknown(UnknownCause::Read(error)),
         }
 
         let (result, witness_bounds) = {
@@ -3616,22 +3613,18 @@ impl VolatileStore {
                     witness_bounds,
                 );
                 self.revision += 1;
-                Applied {
-                    reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
-                    committed_now: true,
-                    wrote: true,
-                }
+                Applied::committed(facts)
             }
             Err(CommitErr::Refused(reason)) => {
                 let recipe_clone = frozen.clone();
-                rejected(self.commit_rejection(
+                self.commit_rejection(
                     recipe_clone.get(),
                     operation,
                     VRecipe::Frozen(frozen),
                     reason,
-                ))
+                )
             }
-            Err(CommitErr::NotWritten) => settled(StoreOutcome::PendingOrUnknown),
+            Err(CommitErr::NotWritten(cause)) => Applied::unknown(cause),
         }
     }
 }

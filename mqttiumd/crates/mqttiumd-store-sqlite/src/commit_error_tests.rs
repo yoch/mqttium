@@ -40,9 +40,12 @@ use mqttiumd_lab::store::conformance::{
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::Limits;
-use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved};
+use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved, UnknownCause};
 
-use crate::{SqliteStore, UNKNOWN};
+use crate::SqliteStore;
+
+/// What a store answers when the call of its commit failed.
+const COMMIT_FAILED: Applied = Applied::unknown(UnknownCause::Commit);
 
 /// A directory no other test uses.
 fn fresh_directory(name: &str) -> PathBuf {
@@ -274,11 +277,7 @@ fn outcome(applied: &Applied) -> StoreOutcome {
 fn recognised(expected: &[Applied]) -> Vec<Applied> {
     expected
         .iter()
-        .map(|applied| Applied {
-            reply: applied.reply,
-            committed_now: false,
-            wrote: false,
-        })
+        .map(|applied| Applied::answered(outcome(applied), false))
         .collect()
 }
 
@@ -380,7 +379,7 @@ fn a_group_whose_durable_commit_returns_an_error_is_reconciled_without_a_second_
     let logged = fail_logged_commits(&mut trio.faulted.store);
     assert_eq!(
         trio.faulted.store.apply_group(&members),
-        Ok(vec![UNKNOWN; 5]),
+        Ok(vec![COMMIT_FAILED; 5]),
         "a commit whose call failed says nothing certain of any member"
     );
     assert_eq!(
@@ -493,7 +492,7 @@ fn a_command_whose_durable_commit_returns_an_error_is_reconciled_without_a_secon
         let before = trio.faulted.store.snapshot().expect("healthy snapshot");
         assert_eq!(
             trio.faulted.store.apply(command),
-            UNKNOWN,
+            COMMIT_FAILED,
             "a commit whose call failed says nothing certain"
         );
         assert_eq!(
@@ -633,7 +632,7 @@ fn a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its
     let logged = fail_logged_commits(&mut trio.faulted.store);
     assert_eq!(
         trio.faulted.store.apply_group(&members),
-        Ok(vec![UNKNOWN; 2]),
+        Ok(vec![COMMIT_FAILED; 2]),
         "the owner is told nothing certain of either member"
     );
     assert_eq!(logged.load(Ordering::SeqCst), 1, "one logged commit");

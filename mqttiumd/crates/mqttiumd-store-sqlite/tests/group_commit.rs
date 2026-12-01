@@ -71,12 +71,13 @@ fn roomy() -> Limits {
     }
 }
 
-/// What `apply` answers when nothing certain can be said.
-const UNKNOWN: Applied = Applied {
-    reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-    committed_now: false,
-    wrote: false,
-};
+/// What `apply` answers when nothing certain can be said: without room
+/// for a receipt, on a failing medium, when the engine dropped the
+/// transaction of a group, and when the commit failed.
+const NO_RECEIPT_ROOM: Applied = Applied::unknown(UnknownCause::NoReceiptRoom);
+const FAILING: Applied = Applied::unknown(UnknownCause::FailingMedium);
+const LOST: Applied = Applied::unknown(UnknownCause::TransactionLost);
+const COMMIT_FAILED: Applied = Applied::unknown(UnknownCause::Commit);
 
 fn rejected(reason: RejectReason) -> StoreReply {
     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason))
@@ -788,7 +789,7 @@ fn a_member_without_a_receipt_slot_is_unknown_inside_a_group_too() {
         [true, true, true, false, false, false, false]
     );
     for unknown in [3, 4, 5] {
-        assert_eq!(replies[unknown], UNKNOWN, "member {unknown}");
+        assert_eq!(replies[unknown], NO_RECEIPT_ROOM, "member {unknown}");
     }
     assert!(matches!(
         replies[6].reply,
@@ -929,7 +930,7 @@ fn a_group_of_one_equals_apply() {
         replies[0].reply,
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
-    assert_eq!(replies[1], UNKNOWN);
+    assert_eq!(replies[1], FAILING);
 }
 
 #[test]
@@ -984,7 +985,7 @@ fn a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain() {
         .apply_group(&members)
         .expect("within the bound");
     assert_eq!(
-        replies, [UNKNOWN; 6],
+        replies, [FAILING; 6],
         "no member of a group that was not committed is answered"
     );
     let sequential: Vec<Applied> = commands
@@ -993,7 +994,7 @@ fn a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain() {
         .collect();
     // A failed `apply` says the same of every member that had to write,
     // on the adapter and on the model.
-    assert_eq!(sequential[..5], [UNKNOWN; 5]);
+    assert_eq!(sequential[..5], [FAILING; 5]);
     let model: Vec<Applied> = commands
         .iter()
         .map(|command| twin.model.store.apply(command))
@@ -1104,7 +1105,7 @@ fn a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group() {
     );
     assert_eq!(
         twin.grouped.store.apply_group(&members),
-        Ok(vec![UNKNOWN; 4]),
+        Ok(vec![LOST; 4]),
         "no member of a dropped transaction is answered"
     );
     assert_eq!(twin.grouped.store.snapshot().expect("healthy"), before);
@@ -1128,7 +1129,7 @@ fn a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group() {
     );
     assert_eq!(
         twin.grouped.store.apply_group(&members),
-        Ok(vec![UNKNOWN; 4]),
+        Ok(vec![COMMIT_FAILED; 4]),
         "no member of a group whose commit failed is answered"
     );
     assert_eq!(twin.grouped.store.snapshot().expect("healthy"), before);

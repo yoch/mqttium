@@ -34,7 +34,7 @@ use mqttiumd_contract::message_expiry::{
     ExpireDelivery, ExpiringAdmission, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::outcome::{
-    CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreReply, StoreViolation,
+    CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{
@@ -180,34 +180,34 @@ impl MemoryStore {
     /// remains an identity witness until its epoch is closed and collected.
     /// Check the whole relevant scope before treating an identity as unused.
     /// Commits a staged copy: it becomes the committed state, one
-    /// revision later, or nothing changes.
-    fn commit(&mut self, mut staged: DurableState) -> bool {
+    /// revision later, or nothing changes, for the cause returned.
+    fn commit(&mut self, mut staged: DurableState) -> Result<(), UnknownCause> {
         if self.durability == Durability::Failing {
-            return false;
+            return Err(UnknownCause::FailingMedium);
         }
-        let Some(revision) = staged.revision.checked_add(1) else {
-            return false;
-        };
-        staged.revision = revision;
+        staged.revision = staged
+            .revision
+            .checked_add(1)
+            .ok_or(UnknownCause::RevisionExhausted)?;
         self.committed = staged;
-        true
+        Ok(())
     }
 
     /// Commits a receipt that records a certain rejection, so that the
     /// operation stays rejected whatever changes later. The receipt holds
-    /// one receipt slot. Returns the outcome and whether it was written.
+    /// one receipt slot.
     fn commit_rejection(
         &mut self,
         operation: OperationId,
         recipe: Vec<u8>,
         reason: RejectReason,
-    ) -> (StoreOutcome, bool) {
+    ) -> Applied {
         let mut staged = self.committed.clone();
         // No slot, no receipt: the rejection could not be recorded, and
         // a later presentation could still execute, so nothing certain
         // is announced. Durable state never grows past its accounts.
         if staged.charge(Accounts::RECEIPT).is_err() {
-            return (StoreOutcome::PendingOrUnknown, false);
+            return Applied::unknown(UnknownCause::NoReceiptRoom);
         }
         staged.operations.insert(
             operation,
@@ -216,10 +216,9 @@ impl MemoryStore {
                 decision: Decision::Rejected(reason),
             },
         );
-        if self.commit(staged) {
-            (StoreOutcome::RejectedCertain(reason), true)
-        } else {
-            (StoreOutcome::PendingOrUnknown, false)
+        match self.commit(staged) {
+            Ok(()) => Applied::answered(StoreOutcome::RejectedCertain(reason), true),
+            Err(cause) => Applied::unknown(cause),
         }
     }
 }
@@ -2119,7 +2118,7 @@ impl DurableStore for MemoryStore {
         if result.removed.is_empty() && result.retained_removed == 0 {
             return Ok(result);
         }
-        if self.commit(staged) {
+        if self.commit(staged).is_ok() {
             Ok(result)
         } else {
             Err(ReadError::Unavailable)
@@ -2138,7 +2137,7 @@ impl DurableStore for MemoryStore {
         let next = SessionClockAnchor::advance(current, reading)?;
         let mut staged = self.committed.clone();
         staged.session_clock = Some(next);
-        if !self.commit(staged) {
+        if self.commit(staged).is_err() {
             return Err(ReadError::Unavailable);
         }
         Ok(next)
@@ -2230,16 +2229,7 @@ impl DurableStore for MemoryStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        let settled = |outcome| Applied {
-            reply: StoreReply::Outcome(outcome),
-            committed_now: false,
-            wrote: false,
-        };
-        let rejected = |(outcome, wrote)| Applied {
-            reply: StoreReply::Outcome(outcome),
-            committed_now: false,
-            wrote,
-        };
+        let settled = |outcome| Applied::answered(outcome, false);
         let recipe = command.recipe.get();
         let operation = recipe.operation();
         if matches!(
@@ -2279,11 +2269,7 @@ impl DurableStore for MemoryStore {
                 _ => true,
             };
             if record.recipe != canonical || !same_payload {
-                return Applied {
-                    reply: StoreReply::Violation(StoreViolation::RecipeMismatch),
-                    committed_now: false,
-                    wrote: false,
-                };
+                return Applied::violation(StoreViolation::RecipeMismatch);
             }
         }
         let phase = match self.committed.established(operation) {
@@ -2291,35 +2277,30 @@ impl DurableStore for MemoryStore {
             Established::Absent(phase) => phase,
         };
         if !self.receipt_capacity(operation, Some(ReceiptClass::of(recipe))) {
-            return settled(StoreOutcome::PendingOrUnknown);
+            return Applied::unknown(UnknownCause::NoReceiptRoom);
         }
-        if !matches!(
-            will_memory::receipt_capacity(&self.committed, &canonical),
-            Ok(true)
-        ) {
-            return settled(StoreOutcome::PendingOrUnknown);
+        match will_memory::receipt_capacity(&self.committed, &canonical) {
+            Ok(true) => {}
+            Ok(false) => return Applied::unknown(UnknownCause::NoReceiptRoom),
+            Err(error) => return Applied::unknown(UnknownCause::Read(error)),
         }
         if phase != EpochPhase::Open {
             // Its epoch is not open yet. It must not become executable
             // when that epoch opens: the rejection is recorded.
-            return rejected(self.commit_rejection(
-                operation,
-                canonical,
-                RejectReason::PreconditionFailed,
-            ));
+            return self.commit_rejection(operation, canonical, RejectReason::PreconditionFailed);
         }
 
         {
             match retained_memory::identity_was_used(&self.committed, recipe) {
                 Ok(false) => {}
                 Ok(true) => {
-                    return rejected(self.commit_rejection(
+                    return self.commit_rejection(
                         operation,
                         canonical,
                         RejectReason::PreconditionFailed,
-                    ));
+                    );
                 }
-                Err(_) => return settled(StoreOutcome::PendingOrUnknown),
+                Err(error) => return Applied::unknown(UnknownCause::Read(error)),
             }
         }
 
@@ -2454,19 +2435,14 @@ impl DurableStore for MemoryStore {
                         decision: Decision::Committed(facts),
                     },
                 );
-                if self.commit(staged) {
-                    Applied {
-                        reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
-                        committed_now: true,
-                        wrote: true,
-                    }
-                } else {
-                    settled(StoreOutcome::PendingOrUnknown)
+                match self.commit(staged) {
+                    Ok(()) => Applied::committed(facts),
+                    Err(cause) => Applied::unknown(cause),
                 }
             }
             // The staged copy, with whatever rows it already held, is
             // dropped here.
-            Err(reason) => rejected(self.commit_rejection(operation, canonical, reason)),
+            Err(reason) => self.commit_rejection(operation, canonical, reason),
         }
     }
 
@@ -2495,7 +2471,7 @@ impl DurableStore for MemoryStore {
                     return settled(StoreOutcome::PendingOrUnknown);
                 }
                 staged.fences.insert(operation);
-                if self.commit(staged) {
+                if self.commit(staged).is_ok() {
                     Resolved {
                         outcome: StoreOutcome::RejectedCertain(RejectReason::Fenced),
                         fenced_now: true,
@@ -2510,7 +2486,7 @@ impl DurableStore for MemoryStore {
     fn admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused> {
         let mut staged = self.committed.clone();
         let done = staged.stage_admin(command)?;
-        if self.commit(staged) {
+        if self.commit(staged).is_ok() {
             Ok(done)
         } else {
             Err(AdminRefused::WriteFailed)

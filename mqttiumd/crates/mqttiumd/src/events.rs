@@ -7,6 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Same Linux monotonic clock as the independent client measurements.
 pub(crate) fn monotonic_ns() -> Option<u64> {
@@ -79,6 +80,7 @@ const OPS_KINDS: &[&str] = &[
     "starting",
     "startup_or_runtime_refused",
     "stopped",
+    "store_result_undecided",
     "tls_authenticated",
     "tls_profile",
     "volatile_snapshot_failed",
@@ -89,6 +91,17 @@ const OPS_KINDS: &[&str] = &[
 
 /// Distinct suppressed kinds a `counters` record can carry.
 const MAX_TALLIES: usize = 96;
+
+/// The shortest time between two `store_result_undecided` records of one
+/// cause and one command kind (see [`Events::emit_undecided`]).
+const UNDECIDED_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The last `store_result_undecided` record of one cause and one command
+/// kind, and the answers counted since without a record.
+struct Coalesced {
+    written: Instant,
+    suppressed: u64,
+}
 
 /// Hot suppressed event kinds counted lock-free in `Level::Ops`.
 const FAST_TALLIES: [&str; 16] = [
@@ -149,6 +162,9 @@ struct Log {
     bytes: usize,
     first_seq: u64,
     tallies: BTreeMap<String, u64>,
+    /// Keyed by cause and command kind, both from fixed sets of names, so
+    /// the map stays as small as those sets.
+    undecided: BTreeMap<(&'static str, &'static str), Coalesced>,
     /// The kind whose next record a test makes fail, once.
     #[cfg(test)]
     fail_next: Option<&'static str>,
@@ -200,15 +216,59 @@ impl Events {
             return;
         }
         if let Ok(mut log) = self.log.lock() {
-            if let Some(count) = log.tallies.get_mut(kind) {
-                *count = count.saturating_add(1);
-            } else if log.tallies.len() < MAX_TALLIES {
-                log.tallies.insert(kind.to_owned(), 1);
-            } else {
-                let other = log.tallies.entry("other".to_owned()).or_insert(0);
-                *other = other.saturating_add(1);
-            }
+            count(&mut log.tallies, kind);
         }
+    }
+
+    /// Writes one `store_result_undecided` record, bounded. On a failing
+    /// medium every command is answered undecided, and a record for each
+    /// would flood a disk that is already failing. The first answer of each
+    /// cause and command kind is written at once; later ones are counted and
+    /// written at most once per [`UNDECIDED_INTERVAL`], their record carrying
+    /// how many answers of the pair it suppressed since the previous one,
+    /// and each suppressed answer is also counted in the next `counters`
+    /// record as `store_result_undecided_suppressed`. A record `always`
+    /// written, that of a session lifecycle command, is never suppressed.
+    /// `fields` receives the suppressed count.
+    pub fn emit_undecided(
+        &self,
+        cause: &'static str,
+        kind: &'static str,
+        always: bool,
+        now: Instant,
+        fields: impl FnOnce(u64) -> Value,
+    ) -> io::Result<()> {
+        let suppressed = if always {
+            0
+        } else {
+            let mut log = self
+                .log
+                .lock()
+                .map_err(|_| io::Error::other("event lock"))?;
+            let log = &mut *log;
+            match log.undecided.get_mut(&(cause, kind)) {
+                Some(last) if now.saturating_duration_since(last.written) < UNDECIDED_INTERVAL => {
+                    last.suppressed = last.suppressed.saturating_add(1);
+                    count(&mut log.tallies, "store_result_undecided_suppressed");
+                    return Ok(());
+                }
+                Some(last) => {
+                    last.written = now;
+                    std::mem::take(&mut last.suppressed)
+                }
+                None => {
+                    log.undecided.insert(
+                        (cause, kind),
+                        Coalesced {
+                            written: now,
+                            suppressed: 0,
+                        },
+                    );
+                    0
+                }
+            }
+        };
+        self.emit("store_result_undecided", fields(suppressed))
     }
 
     /// Writes the counts gathered since the previous call as one `counters`
@@ -296,6 +356,7 @@ impl Events {
                 bytes: 0,
                 first_seq: 1,
                 tallies: BTreeMap::new(),
+                undecided: BTreeMap::new(),
                 #[cfg(test)]
                 fail_next: None,
             })),
@@ -417,6 +478,18 @@ impl Events {
         Ok(())
     }
 }
+/// Counts one observation of `kind` among at most `MAX_TALLIES` kinds.
+fn count(tallies: &mut BTreeMap<String, u64>, kind: &str) {
+    if let Some(count) = tallies.get_mut(kind) {
+        *count = count.saturating_add(1);
+    } else if tallies.len() < MAX_TALLIES {
+        tallies.insert(kind.to_owned(), 1);
+    } else {
+        let other = tallies.entry("other".to_owned()).or_insert(0);
+        *other = other.saturating_add(1);
+    }
+}
+
 fn event_bytes(seq: u64, kind: &str, fields: &Value) -> io::Result<Vec<u8>> {
     let mut event = json!({
         "format": "mqttiumd.product-event",
@@ -606,6 +679,78 @@ mod tests {
         // An interval without a suppressed record writes nothing.
         events.flush_tallies().unwrap();
         assert_eq!(read(&path).len(), 3);
+    }
+
+    #[test]
+    fn undecided_answers_are_bounded_per_cause_and_kind_but_never_for_a_session() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let events = Events::open_at(&path, Level::Ops).unwrap();
+        let start = Instant::now();
+        let emit = |cause: &'static str, kind: &'static str, always: bool, ms: u64| {
+            events
+                .emit_undecided(
+                    cause,
+                    kind,
+                    always,
+                    start + Duration::from_millis(ms),
+                    |suppressed| {
+                        json!({
+                            "command_kind": kind,
+                            "details": {"cause": cause, "suppressed": suppressed.to_string()},
+                        })
+                    },
+                )
+                .unwrap();
+        };
+        // A flood of one cause and one kind: the first answer at once, the
+        // others within the interval counted.
+        for ms in 0..100 {
+            emit("failing_medium", "Admission", false, ms);
+        }
+        // Another cause, and another kind, are pairs of their own.
+        emit("commit", "Admission", false, 50);
+        emit("failing_medium", "Release", false, 50);
+        // A session lifecycle answer is never suppressed.
+        for ms in 0..3 {
+            emit("failing_medium", "SessionOpen", true, ms);
+        }
+        // Once the interval passed, the next answer of the pair is written
+        // with the count it suppressed; the one after is counted again.
+        emit("failing_medium", "Admission", false, 1_000);
+        emit("failing_medium", "Admission", false, 1_001);
+        events.flush_tallies().unwrap();
+        let rows = read(&path);
+        let written: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .filter(|row| row["kind"] == "store_result_undecided")
+            .map(|row| {
+                (
+                    row["command_kind"].as_str().unwrap(),
+                    row["details"]["cause"].as_str().unwrap(),
+                    row["details"]["suppressed"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            written,
+            [
+                ("Admission", "failing_medium", "0"),
+                ("Admission", "commit", "0"),
+                ("Release", "failing_medium", "0"),
+                ("SessionOpen", "failing_medium", "0"),
+                ("SessionOpen", "failing_medium", "0"),
+                ("SessionOpen", "failing_medium", "0"),
+                ("Admission", "failing_medium", "99"),
+            ]
+        );
+        // Every suppressed answer is counted, the last one included.
+        let counters = rows.last().unwrap();
+        assert_eq!(counters["kind"], "counters");
+        assert_eq!(
+            counters["details"]["counts"]["store_result_undecided_suppressed"],
+            "100"
+        );
     }
 
     #[test]

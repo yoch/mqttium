@@ -90,7 +90,7 @@ use mqttiumd_contract::message_expiry::{
     ExpiringAdmission, ExpiryState, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::outcome::{
-    CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreReply, StoreViolation,
+    CommitFacts, Knowledge, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_store_api::{
@@ -99,7 +99,7 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ObligationPhase, ObligationRecord, OperationRecord, OutboundRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
     RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
-    SessionClockReading, SessionRecord, SessionState, WorkPage,
+    SessionClockReading, SessionRecord, SessionState, UnknownCause, WorkPage,
 };
 
 use mqttiumd_contract::receipts::{
@@ -497,8 +497,37 @@ enum Txn<T, E> {
     Refused(E),
     /// A metadata read failed before the transaction could be prepared.
     ReadFailed(ReadError),
-    /// It was not written: rolled back, or its commit failed.
-    NotWritten,
+    /// It was not written: rolled back, or its commit failed, for this
+    /// cause.
+    NotWritten(UnknownCause),
+}
+
+/// Why a transaction ended neither committed nor refused.
+enum Halt {
+    /// Becomes `Txn::ReadFailed`.
+    Read(ReadError),
+    /// Becomes `Txn::NotWritten`.
+    Unwritten(UnknownCause),
+}
+
+impl<T, E> From<Halt> for Txn<T, E> {
+    fn from(halt: Halt) -> Self {
+        match halt {
+            Halt::Read(error) => Self::ReadFailed(error),
+            Halt::Unwritten(cause) => Self::NotWritten(cause),
+        }
+    }
+}
+
+/// How a prepared transaction that is not committed stops: a refusal is
+/// handed back, a read keeps its cause, and a value that does not decode
+/// (`Abort::Fault`) leaves nothing written as a read judged invalid.
+fn halt<E>(abort: Abort<E>) -> Result<E, Halt> {
+    match abort {
+        Abort::Refused(refusal) => Ok(refusal),
+        Abort::Read(error) => Err(Halt::Read(error)),
+        Abort::Fault => Err(Halt::Unwritten(UnknownCause::Read(ReadError::InvalidData))),
+    }
 }
 
 /// The single row of `meta`, decoded.
@@ -1584,28 +1613,21 @@ fn stage_admin(
     }
 }
 
-/// The answer of an application that did not commit the effect of the
-/// operation: a repetition, a rejection, or nothing certain. `wrote` says
-/// whether this application recorded the rejection.
-const fn answered(outcome: StoreOutcome, wrote: bool) -> Applied {
-    Applied {
-        reply: StoreReply::Outcome(outcome),
-        committed_now: false,
-        wrote,
-    }
+/// Nothing certain can be said: a read failed, with the cause it gives.
+fn unread(fault: &Fault) -> Applied {
+    Applied::unknown(UnknownCause::Read(fault.read_error()))
 }
 
-/// The answer of the application that committed the effect.
-const fn committed(facts: CommitFacts) -> Applied {
-    Applied {
-        reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
-        committed_now: true,
-        wrote: true,
+/// The answer of the transaction that recorded the rejection of a command
+/// for `reason`: its refusal says no receipt slot was left.
+const fn rejection_answer<T>(recorded: &Txn<T, ()>, reason: RejectReason) -> Applied {
+    match recorded {
+        Txn::Committed(_) => Applied::answered(StoreOutcome::RejectedCertain(reason), true),
+        Txn::Refused(()) => Applied::unknown(UnknownCause::NoReceiptRoom),
+        Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(*error)),
+        Txn::NotWritten(cause) => Applied::unknown(*cause),
     }
 }
-
-/// Nothing certain can be said, and this application wrote nothing.
-const UNKNOWN: Applied = answered(StoreOutcome::PendingOrUnknown, false);
 
 /// What the reads made before any write establish about a command.
 enum Recognised {
@@ -1627,8 +1649,9 @@ fn recognise(
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Recognised {
-    let Ok(meta) = read_meta(conn) else {
-        return Recognised::Settled(UNKNOWN);
+    let meta = match read_meta(conn) {
+        Ok(meta) => meta,
+        Err(fault) => return Recognised::Settled(unread(&fault)),
     };
     recognise_with_meta(conn, &meta, command, canonical, caches, delta)
 }
@@ -1641,8 +1664,9 @@ fn recognise_with_meta(
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Recognised {
-    let settled = |outcome| Recognised::Settled(answered(outcome, false));
-    let unknown = Recognised::Settled(UNKNOWN);
+    let settled = |outcome| Recognised::Settled(Applied::answered(outcome, false));
+    let unknown = |cause| Recognised::Settled(Applied::unknown(cause));
+    let unreadable = |fault: Fault| Recognised::Settled(unread(&fault));
     let recipe = command.recipe.get();
     let operation = recipe.operation();
 
@@ -1655,15 +1679,17 @@ fn recognise_with_meta(
     if operation.epoch() <= meta.collected_through && operation.epoch().get() != 0 {
         return settled(StoreOutcome::RetiredOutcomeUnavailable);
     }
-    let Ok(frontier) = receipts::frontier(conn, meta, ReceiptOrigin::of(operation)) else {
-        return unknown;
+    let frontier = match receipts::frontier(conn, meta, ReceiptOrigin::of(operation)) {
+        Ok(frontier) => frontier,
+        Err(fault) => return unreadable(fault),
     };
     if frontier.is_some_and(|closure| operation.sequence() <= closure.through) {
         return settled(StoreOutcome::RetiredOutcomeUnavailable);
     }
     // 1. Recognise an operation that was already decided.
-    let Ok(record) = read_operation(conn, operation) else {
-        return unknown;
+    let record = match read_operation(conn, operation) {
+        Ok(record) => record,
+        Err(fault) => return unreadable(fault),
     };
     if let Some(record) = record {
         let same_payload = match (recipe, &command.payload, record.decision) {
@@ -1687,17 +1713,13 @@ fn recognise_with_meta(
                     });
                 match stored {
                     Ok(stored) => stored.is_none_or(|stored| stored == bytes.as_slice()),
-                    Err(_) => return unknown,
+                    Err(error) => return unreadable(Fault::Sql(error)),
                 }
             }
             _ => true,
         };
         if record.recipe != canonical || !same_payload {
-            return Recognised::Settled(Applied {
-                reply: StoreReply::Violation(StoreViolation::RecipeMismatch),
-                committed_now: false,
-                wrote: false,
-            });
+            return Recognised::Settled(Applied::violation(StoreViolation::RecipeMismatch));
         }
         return settled(match record.decision {
             Decision::Committed(facts) => StoreOutcome::Committed(facts),
@@ -1707,7 +1729,7 @@ fn recognise_with_meta(
     match fenced(conn, operation) {
         Ok(true) => return settled(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
         Ok(false) => {}
-        Err(_) => return unknown,
+        Err(fault) => return unreadable(fault),
     }
     let phase = match meta.ledger.phase_of(operation.epoch()) {
         EpochPhase::Closed => {
@@ -1715,23 +1737,18 @@ fn recognise_with_meta(
         }
         phase => phase,
     };
-    if !matches!(
-        receipts::capacity_with_frontier(
-            conn,
-            meta,
-            operation,
-            Some(ReceiptClass::of(recipe)),
-            frontier
-        ),
-        Ok(true)
-    ) {
-        return unknown;
+    // Without room for a receipt, neither a decision nor a rejection can
+    // be recorded.
+    let class = Some(ReceiptClass::of(recipe));
+    match receipts::capacity_with_frontier(conn, meta, operation, class, frontier) {
+        Ok(true) => {}
+        Ok(false) => return unknown(UnknownCause::NoReceiptRoom),
+        Err(fault) => return unreadable(fault),
     }
-    if !matches!(
-        will::receipt_capacity_cached(conn, canonical, caches, delta),
-        Ok(true)
-    ) {
-        return unknown;
+    match will::receipt_capacity_cached(conn, canonical, caches, delta) {
+        Ok(true) => {}
+        Ok(false) => return unknown(UnknownCause::NoReceiptRoom),
+        Err(fault) => return unreadable(fault),
     }
     Recognised::Absent(phase)
 }
@@ -2528,32 +2545,34 @@ impl SqliteStore {
             let tx: Transaction<'_> = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|_| None)?;
-            let mut meta = read_meta(&tx).map_err(|fault| Some(fault.read_error()))?;
+                .map_err(|_| Halt::Unwritten(UnknownCause::Begin))?;
+            let mut meta = read_meta(&tx).map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta) {
                 Ok(value) => value,
                 // Dropping the transaction rolls it back.
-                Err(Abort::Refused(refusal)) => return Ok(Err(refusal)),
-                Err(Abort::Read(error)) => return Err(Some(error)),
-                Err(Abort::Fault) => return Err(None),
+                Err(abort) => return halt(abort).map(Err),
             };
-            meta.revision = meta.revision.checked_add(1).ok_or(None)?;
-            write_meta(&tx, &meta).map_err(|_| None)?;
+            meta.revision = meta
+                .revision
+                .checked_add(1)
+                .ok_or(Halt::Unwritten(UnknownCause::RevisionExhausted))?;
+            write_meta(&tx, &meta)
+                .map_err(|fault| Halt::Unwritten(UnknownCause::Read(fault.read_error())))?;
             // K1 `store.commit.prepared`: every row written, `COMMIT` not
             // called; the transaction is open.
             #[cfg(feature = "kill-points")]
             kill_points::pass(&self.kill_hook, kill_points::KillPoint::CommitPrepared);
             if failing {
-                return Err(None);
+                return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
-            tx.commit().map_err(|_| None)?;
+            tx.commit()
+                .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
             Ok(Ok(value))
         })();
         match result {
             Ok(Ok(value)) => Txn::Committed(value),
             Ok(Err(refusal)) => Txn::Refused(refusal),
-            Err(Some(error)) => Txn::ReadFailed(error),
-            Err(None) => Txn::NotWritten,
+            Err(halt) => halt.into(),
         }
     }
 
@@ -2575,26 +2594,31 @@ impl SqliteStore {
             let tx: Transaction<'_> = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|_| None)?;
-            caches.sync(&tx).map_err(|fault| Some(fault.read_error()))?;
-            let mut meta = read_meta(&tx).map_err(|fault| Some(fault.read_error()))?;
+                .map_err(|_| Halt::Unwritten(UnknownCause::Begin))?;
+            caches
+                .sync(&tx)
+                .map_err(|fault| Halt::Read(fault.read_error()))?;
+            let mut meta = read_meta(&tx).map_err(|fault| Halt::Read(fault.read_error()))?;
             let value = match prepare(&tx, &mut meta, caches, &mut delta) {
                 Ok(value) => value,
                 // Dropping the transaction rolls it back.
-                Err(Abort::Refused(refusal)) => return Ok(Err(refusal)),
-                Err(Abort::Read(error)) => return Err(Some(error)),
-                Err(Abort::Fault) => return Err(None),
+                Err(abort) => return halt(abort).map(Err),
             };
-            meta.revision = meta.revision.checked_add(1).ok_or(None)?;
-            write_meta(&tx, &meta).map_err(|_| None)?;
+            meta.revision = meta
+                .revision
+                .checked_add(1)
+                .ok_or(Halt::Unwritten(UnknownCause::RevisionExhausted))?;
+            write_meta(&tx, &meta)
+                .map_err(|fault| Halt::Unwritten(UnknownCause::Read(fault.read_error())))?;
             // K1 `store.commit.prepared`: every row written, `COMMIT` not
             // called; the transaction is open.
             #[cfg(feature = "kill-points")]
             kill_points::pass(&self.kill_hook, kill_points::KillPoint::CommitPrepared);
             if failing {
-                return Err(None);
+                return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
-            tx.commit().map_err(|_| None)?;
+            tx.commit()
+                .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
             Ok(Ok(value))
         })();
         match result {
@@ -2603,8 +2627,7 @@ impl SqliteStore {
                 Txn::Committed(value)
             }
             Ok(Err(refusal)) => Txn::Refused(refusal),
-            Err(Some(error)) => Txn::ReadFailed(error),
-            Err(None) => Txn::NotWritten,
+            Err(halt) => halt.into(),
         }
     }
 
@@ -2616,16 +2639,11 @@ impl SqliteStore {
         operation: OperationId,
         canonical: &[u8],
         reason: RejectReason,
-    ) -> (StoreOutcome, bool) {
+    ) -> Applied {
         let written = self.transact_cached(|conn, meta, _caches, delta| {
             stage_rejection(conn, meta, recipe, operation, canonical, reason, delta)
         });
-        match written {
-            Txn::Committed(()) => (StoreOutcome::RejectedCertain(reason), true),
-            Txn::Refused(()) | Txn::ReadFailed(_) | Txn::NotWritten => {
-                (StoreOutcome::PendingOrUnknown, false)
-            }
-        }
+        rejection_answer(&written, reason)
     }
 
     fn read_ledger(&self) -> Result<EpochLedger, ReadError> {
@@ -3376,7 +3394,7 @@ impl DurableStore for SqliteStore {
         }) {
             Txn::Committed(result) | Txn::Refused(result) => Ok(result),
             Txn::ReadFailed(error) => Err(error),
-            Txn::NotWritten => Err(ReadError::Unavailable),
+            Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
     }
 
@@ -3407,7 +3425,7 @@ impl DurableStore for SqliteStore {
         }) {
             Txn::Committed(anchor) | Txn::Refused(anchor) => Ok(anchor),
             Txn::ReadFailed(error) => Err(error),
-            Txn::NotWritten => Err(ReadError::Unavailable),
+            Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
     }
 
@@ -3457,9 +3475,9 @@ impl DurableStore for SqliteStore {
         let operation = recipe.operation();
         let canonical_buf = command.recipe.to_canonical_bytes();
         let canonical = canonical_buf.as_slice();
-        if self.caches.get_mut().sync(&self.conn).is_err() {
+        if let Err(fault) = self.caches.get_mut().sync(&self.conn) {
             self.caches.get_mut().clear();
-            return UNKNOWN;
+            return unread(&fault);
         }
         let empty_delta = TxDelta::default();
         let phase = match recognise(
@@ -3473,13 +3491,12 @@ impl DurableStore for SqliteStore {
             Recognised::Absent(phase) => phase,
         };
         if phase != EpochPhase::Open {
-            let (outcome, wrote) = self.commit_rejection(
+            return self.commit_rejection(
                 recipe,
                 operation,
                 canonical,
                 RejectReason::PreconditionFailed,
             );
-            return answered(outcome, wrote);
         }
 
         // 2 to 5. Guards, capacities and every row, in one transaction.
@@ -3487,12 +3504,10 @@ impl DurableStore for SqliteStore {
             stage_command(conn, meta, caches, &empty_delta, delta, command, canonical)
         });
         match written {
-            Txn::Committed(facts) => committed(facts),
-            Txn::Refused(reason) => {
-                let (outcome, wrote) = self.commit_rejection(recipe, operation, canonical, reason);
-                answered(outcome, wrote)
-            }
-            Txn::ReadFailed(_) | Txn::NotWritten => UNKNOWN,
+            Txn::Committed(facts) => Applied::committed(facts),
+            Txn::Refused(reason) => self.commit_rejection(recipe, operation, canonical, reason),
+            Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(error)),
+            Txn::NotWritten(cause) => Applied::unknown(cause),
         }
     }
 
@@ -3532,7 +3547,7 @@ impl DurableStore for SqliteStore {
                 fenced_now: true,
             },
             Txn::Refused(Some(outcome)) => settled(outcome),
-            Txn::Refused(None) | Txn::ReadFailed(_) | Txn::NotWritten => {
+            Txn::Refused(None) | Txn::ReadFailed(_) | Txn::NotWritten(_) => {
                 settled(StoreOutcome::PendingOrUnknown)
             }
         }
@@ -3548,7 +3563,7 @@ impl DurableStore for SqliteStore {
                 Ok(done)
             }
             Txn::Refused(refusal) => Err(refusal),
-            Txn::ReadFailed(_) | Txn::NotWritten => Err(AdminRefused::WriteFailed),
+            Txn::ReadFailed(_) | Txn::NotWritten(_) => Err(AdminRefused::WriteFailed),
         }
     }
 
@@ -3810,11 +3825,7 @@ mod transaction_read_tests {
             );
             assert_eq!(
                 replies[failed],
-                Applied {
-                    reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-                    committed_now: false,
-                    wrote: false,
-                }
+                Applied::unknown(UnknownCause::Read(ReadError::Io))
             );
             let state = world.store.snapshot().expect("healthy snapshot");
             assert_eq!(state.operations.len(), 2);

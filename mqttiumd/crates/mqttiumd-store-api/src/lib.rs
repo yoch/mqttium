@@ -24,7 +24,7 @@ use mqttiumd_contract::ids::{
 pub use mqttiumd_contract::message_expiry::ExpiredDelivery;
 use mqttiumd_contract::message_expiry::{MessageExpiry, MessageTime};
 use mqttiumd_contract::outcome::{
-    CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreReply,
+    CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
 use mqttiumd_contract::packet::Qos;
 use mqttiumd_contract::pubsub::WorkItem;
@@ -520,6 +520,12 @@ impl UnknownCause {
 }
 
 /// What applying a command did.
+///
+/// An undecided answer (`PendingOrUnknown`) names its cause, and only such
+/// an answer does: the cause is private and set by [`Applied::unknown`],
+/// the one way to build an undecided answer. Equality compares the cause
+/// too: two stores that answer the same command undecided for different
+/// reasons do not give the same answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Applied {
     pub reply: StoreReply,
@@ -530,13 +536,67 @@ pub struct Applied {
     /// the receipt of a rejection. The point after a commit is passed
     /// exactly when this is true.
     pub wrote: bool,
+    /// Present exactly when `reply` is `PendingOrUnknown`.
+    unknown: Option<UnknownCause>,
 }
 
 impl Applied {
-    /// Why the reply is `PendingOrUnknown`. Not recorded yet: `None`.
+    /// The application that committed the effect of the operation.
+    #[must_use]
+    pub const fn committed(facts: CommitFacts) -> Self {
+        Self {
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+            committed_now: true,
+            wrote: true,
+            unknown: None,
+        }
+    }
+
+    /// An outcome the store established without committing the effect
+    /// now: a repetition of a decided operation, a retirement, or a
+    /// rejection, which `wrote` says this application recorded. Never
+    /// `PendingOrUnknown`: that answer is built by [`Applied::unknown`],
+    /// with its cause.
+    #[must_use]
+    pub const fn answered(outcome: StoreOutcome, wrote: bool) -> Self {
+        debug_assert!(
+            !matches!(outcome, StoreOutcome::PendingOrUnknown),
+            "an undecided answer names its cause"
+        );
+        Self {
+            reply: StoreReply::Outcome(outcome),
+            committed_now: false,
+            wrote,
+            unknown: None,
+        }
+    }
+
+    /// A command presented under an identity that records another recipe.
+    #[must_use]
+    pub const fn violation(violation: StoreViolation) -> Self {
+        Self {
+            reply: StoreReply::Violation(violation),
+            committed_now: false,
+            wrote: false,
+            unknown: None,
+        }
+    }
+
+    /// Nothing certain can be said, for `cause`, and nothing was written.
+    #[must_use]
+    pub const fn unknown(cause: UnknownCause) -> Self {
+        Self {
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+            committed_now: false,
+            wrote: false,
+            unknown: Some(cause),
+        }
+    }
+
+    /// Why the reply is `PendingOrUnknown`; `None` for any other reply.
     #[must_use]
     pub const fn unknown_cause(&self) -> Option<UnknownCause> {
-        None
+        self.unknown
     }
 }
 
@@ -757,4 +817,64 @@ pub enum Durability {
     Available,
     /// Every commit fails. Reads still work.
     Failing,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_undecided_answer_and_only_it_names_a_cause() {
+        let unknown = Applied::unknown(UnknownCause::Commit);
+        assert_eq!(
+            unknown.reply,
+            StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+        );
+        assert!(!unknown.committed_now && !unknown.wrote);
+        assert_eq!(unknown.unknown_cause(), Some(UnknownCause::Commit));
+        assert_ne!(unknown, Applied::unknown(UnknownCause::FailingMedium));
+        let rejected = StoreOutcome::RejectedCertain(RejectReason::Fenced);
+        for decided in [
+            Applied::answered(rejected, true),
+            Applied::answered(StoreOutcome::RetiredOutcomeUnavailable, false),
+            Applied::violation(StoreViolation::RecipeMismatch),
+        ] {
+            assert_eq!(decided.unknown_cause(), None, "{decided:?}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "an undecided answer names its cause")]
+    fn an_undecided_answer_is_not_built_without_its_cause() {
+        let _ = Applied::answered(StoreOutcome::PendingOrUnknown, false);
+    }
+
+    /// The cause lives in the padding the answer already had.
+    #[test]
+    fn the_cause_adds_no_byte_to_an_answer() {
+        assert_eq!(
+            std::mem::size_of::<Applied>(),
+            std::mem::size_of::<(StoreReply, bool, bool)>()
+        );
+    }
+
+    #[test]
+    fn every_cause_has_a_distinct_code() {
+        let causes = [
+            UnknownCause::FailingMedium,
+            UnknownCause::Begin,
+            UnknownCause::Read(ReadError::InvalidData),
+            UnknownCause::Read(ReadError::LimitExceeded),
+            UnknownCause::Read(ReadError::Unavailable),
+            UnknownCause::Read(ReadError::Io),
+            UnknownCause::Read(ReadError::AllocationFailed),
+            UnknownCause::NoReceiptRoom,
+            UnknownCause::RevisionExhausted,
+            UnknownCause::Commit,
+            UnknownCause::TransactionLost,
+        ];
+        let codes: BTreeSet<&str> = causes.iter().map(|cause| cause.code()).collect();
+        assert_eq!(codes.len(), causes.len());
+    }
 }

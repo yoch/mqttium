@@ -450,9 +450,11 @@ impl EffectSink for Sink<'_, '_> {
                     let (id, Effect::Persist { command }) = effect.into_parts() else {
                         unreachable!("matched Effect::Persist");
                     };
-                    let reply = self
-                        .writer
-                        .apply_persist_direct(command, self.pending_work_targets);
+                    let reply = self.writer.apply_persist_direct(
+                        command,
+                        operation_id,
+                        self.pending_work_targets,
+                    );
                     self.inputs.push_back(Input::StoreResult {
                         effect: id,
                         operation: operation_id,

@@ -50,7 +50,7 @@ use mqttiumd_contract::receipts::{
 use mqttiumd_store_api::{
     AdminCommand, AdminDone, AdminRefused, Applied, Durability, DurableState, DurableStore, Limits,
     MessageExpirySweep, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused,
-    Resolved, SessionClockAnchor, SessionClockReading, WillPage, WorkPage,
+    Resolved, SessionClockAnchor, SessionClockReading, UnknownCause, WillPage, WorkPage,
 };
 use mqttiumd_store_sqlite::{
     GroupRefused, OpenError, Settings, SqliteStore, StoragePolicy, WriterLease,
@@ -59,7 +59,7 @@ use mqttiumd_store_sqlite::{
 
 use sha2::{Digest, Sha256};
 
-use crate::{UNKNOWN, VolatileStore};
+use crate::VolatileStore;
 
 /// Exact I/O boundaries of one prepared journal frame in instrumented builds.
 #[cfg(feature = "log-write-points")]
@@ -788,7 +788,10 @@ impl LogStore {
             return Ok(commands.iter().map(|c| self.store.apply(c)).collect());
         }
         if self.durability == Durability::Failing {
-            return Ok(vec![UNKNOWN; commands.len()]);
+            return Ok(vec![
+                Applied::unknown(UnknownCause::FailingMedium);
+                commands.len()
+            ]);
         }
         let count = u16::try_from(to_log.len()).expect("LOG_MAX_GROUP fits in u16");
         self.prepare_frame(count, |buf| {
@@ -809,7 +812,7 @@ impl LogStore {
             return Ok(replies);
         }
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Ok(vec![UNKNOWN; commands.len()]);
+            return Ok(vec![Applied::unknown(UnknownCause::Commit); commands.len()]);
         };
         let mut any_wrote = false;
         let mut logged = to_log.iter().peekable();
@@ -1007,13 +1010,13 @@ impl DurableStore for LogStore {
             return self.store.apply(command);
         }
         if self.durability == Durability::Failing {
-            return UNKNOWN;
+            return Applied::unknown(UnknownCause::FailingMedium);
         }
         self.prepare_frame(1, |buf| {
             encode_command_record(buf, command);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return UNKNOWN;
+            return Applied::unknown(UnknownCause::Commit);
         };
         let res = self.store.apply(command);
         if !res.wrote {
