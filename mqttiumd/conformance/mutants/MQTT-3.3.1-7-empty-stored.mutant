@@ -24,6 +24,18 @@ index 2e94c8a1..8c5a1b20 100644
          retained::install(
              conn,
              admit.topic.as_slice(),
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
+index 4b1a3d01..7c2049e5 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
+@@ -273,7 +273,6 @@ fn candidate(
+             || refs > meta.limits.references.get()
+             || length > meta.limits.max_payload_bytes as u64
+             || u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Fault::Corrupt)? != length
+-            || (retained_topic.is_some() && length == 0)
+         {
+             return Err(Fault::Corrupt);
+         }
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 index 03519484..51ab9312 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
