@@ -284,11 +284,14 @@ fn legacy_suback_and_unsuback_carry_the_identifier_of_their_request() {
 fn unsuback_reason_codes_follow_the_order_of_the_filters() {
     let broker = Broker::start();
     let mut client = connected(&broker, V5, b"order", None);
-    client.send(&packet(0x82, &list_body(V5, 1, &[(b"o/1", Some(1))])));
+    client.send(&packet(
+        0x82,
+        &list_body(V5, 1, &[(b"o/1", Some(1)), (b"o/3", Some(1))]),
+    ));
     let suback = client.read();
     assert_eq!(
         suback,
-        Read1::Packet(0x90, vec![0, 1, 0, 1]),
+        Read1::Packet(0x90, vec![0, 1, 0, 1, 1]),
         "conformance-guard: subscribed"
     );
     client.send(&packet(
@@ -300,6 +303,16 @@ fn unsuback_reason_codes_follow_the_order_of_the_filters() {
         unsuback,
         Read1::Packet(0xb0, vec![0, 2, 0, 0x00, 0x11]),
         "conformance-assert: unsuback-order (o/1 subscribed, o/2 not)"
+    );
+    client.send(&packet(
+        0xa2,
+        &list_body(V5, 3, &[(b"o/4", None), (b"o/3", None)]),
+    ));
+    let reversed = client.read();
+    assert_eq!(
+        reversed,
+        Read1::Packet(0xb0, vec![0, 3, 0, 0x11, 0x00]),
+        "conformance-assert: unsuback-order (o/4 not subscribed, o/3 subscribed)"
     );
 }
 
@@ -355,14 +368,14 @@ fn diagnostics(body: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
 }
 
 /// Whether `read` (a packet of `body` bytes) is beyond the client's
-/// Maximum Packet Size and carries the diagnostic property `id` (or carries a
-/// malformed property section over the limit).
-fn beyond_with(read: &Read1, at: usize, id: u8) -> bool {
+/// negotiated Maximum Packet Size `cap` and carries the diagnostic property
+/// `id` (or carries a malformed property section over the limit).
+fn beyond_with(read: &Read1, at: usize, id: u8, cap: u32) -> bool {
     match read {
         Read1::Packet(_, body) => {
             let mut size = vec![0u8];
             varint(body.len(), &mut size);
-            if size.len() + body.len() <= CAP as usize {
+            if size.len() + body.len() <= cap as usize {
                 return false;
             }
             match diagnostics(body, at) {
@@ -432,11 +445,11 @@ fn guard_varint_diagnostics() {
             }
             let frame = Read1::Packet(first, body);
             assert!(
-                beyond_with(&frame, at, id),
+                beyond_with(&frame, at, id, CAP),
                 "conformance-guard: varint-beyond-caught ({first:#04x}, {id:#04x})"
             );
             assert!(
-                !beyond_with(&frame, at, other),
+                !beyond_with(&frame, at, other, CAP),
                 "conformance-guard: varint-beyond-distinct ({first:#04x}, {id:#04x})"
             );
         }
@@ -447,108 +460,125 @@ fn guard_varint_diagnostics() {
 fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
     guard_varint_diagnostics();
     let broker = Broker::start();
-    let mut subscriber = connected(&broker, V5, b"small-sub", Some(CAP));
-    let mut publisher = connected(&broker, V5, b"small-pub", Some(CAP));
-    subscriber.send(&packet(0x82, &list_body(V5, 1, &[(b"d/t", Some(2))])));
-    let suback = subscriber.read();
-    assert_eq!(
-        suback,
-        Read1::Packet(0x90, vec![0, 1, 0, 2]),
-        "conformance-guard: subscribed"
-    );
-    // The publisher's QoS 2 exchange: PUBLISH, PUBREC, PUBREL, PUBCOMP.
-    let mut publish = Vec::new();
-    bytes_field(b"d/t", &mut publish);
-    publish.extend_from_slice(&9u16.to_be_bytes());
-    publish.push(0);
-    publish.push(b'x');
-    publisher.send(&packet(0x34, &publish));
-    let pubrec = publisher.read();
-    assert!(
-        matches!(&pubrec, Read1::Packet(0x50, body) if body[..2] == [0, 9]),
-        "conformance-guard: pubrec ({pubrec:02x?})"
-    );
-    publisher.send(&[0x62, 2, 0, 9]);
-    let pubcomp = publisher.read();
-    assert!(
-        matches!(&pubcomp, Read1::Packet(0x70, body) if body[..2] == [0, 9]),
-        "conformance-guard: pubcomp ({pubcomp:02x?})"
-    );
-    // A failing PUBCOMP too, where a broker would explain itself: a PUBREL
-    // for an identifier that holds no exchange is answered 0x92.
-    publisher.send(&[0x62, 2, 0, 0x77]);
-    let refused = publisher.read();
-    assert!(
-        matches!(&refused, Read1::Packet(0x70, body) if body[..2] == [0, 0x77] && body.get(2) == Some(&0x92)),
-        "conformance-guard: pubcomp-0x92 ({refused:02x?})"
-    );
-    assert!(
-        !beyond_with(&pubcomp, 3, 0x1f) && !beyond_with(&refused, 3, 0x1f),
-        "conformance-assert: pubcomp-reason-string-within-limit ({pubcomp:02x?}, {refused:02x?})"
-    );
-    assert!(
-        !beyond_with(&pubcomp, 3, 0x26) && !beyond_with(&refused, 3, 0x26),
-        "conformance-assert: pubcomp-user-property-within-limit ({pubcomp:02x?}, {refused:02x?})"
-    );
-    // The subscriber's QoS 2 exchange: PUBLISH, PUBREC, PUBREL, PUBCOMP.
-    let delivery = subscriber.read();
-    let Read1::Packet(first, body) = &delivery else {
-        panic!("conformance-guard: delivery ({delivery:02x?})");
-    };
-    assert!(
-        first & 0xf6 == 0x34 && body.len() > 7,
-        "conformance-guard: delivery ({delivery:02x?})"
-    );
-    let id = [body[5], body[6]];
-    subscriber.send(&[0x50, 2, id[0], id[1]]);
-    let pubrel = subscriber.read();
-    assert!(
-        matches!(&pubrel, Read1::Packet(0x62, body) if body[..2] == id),
-        "conformance-guard: pubrel ({pubrel:02x?})"
-    );
-    let Read1::Packet(_, pubrel_body) = &pubrel else {
-        unreachable!()
-    };
-    assert!(
-        pubrel_body.len() == 2 || matches!(pubrel_body[2], 0x00 | 0x92),
-        "conformance-assert: pubrel-reason-code ({pubrel:02x?})"
-    );
-    assert!(
-        !beyond_with(&pubrel, 3, 0x1f),
-        "conformance-assert: pubrel-reason-string-within-limit ({pubrel:02x?})"
-    );
-    assert!(
-        !beyond_with(&pubrel, 3, 0x26),
-        "conformance-assert: pubrel-user-property-within-limit ({pubrel:02x?})"
-    );
-    subscriber.send(&[0x70, 2, id[0], id[1]]);
-    subscriber.send(&packet(0xa2, &list_body(V5, 2, &[(b"d/t", None)])));
-    let unsuback = subscriber.read();
-    assert!(
-        matches!(&unsuback, Read1::Packet(0xb0, body) if body.len() >= 2
-            && body[..2] == [0, 2]
-            && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == [0x00])),
-        "conformance-guard: unsuback ({unsuback:02x?})"
-    );
-    // An UNSUBACK that is not a plain success, where a broker would explain
-    // itself: no subscription existed (0x11). This broker writes no UNSUBACK
-    // failure code (0x80 or more) that a client can provoke.
-    subscriber.send(&packet(0xa2, &list_body(V5, 3, &[(b"none/x", None)])));
-    let none = subscriber.read();
-    assert!(
-        matches!(&none, Read1::Packet(0xb0, body) if body.len() >= 2
-            && body[..2] == [0, 3]
-            && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == [0x11])),
-        "conformance-guard: unsuback-0x11 ({none:02x?})"
-    );
-    assert!(
-        !beyond_with(&unsuback, 2, 0x1f) && !beyond_with(&none, 2, 0x1f),
-        "conformance-assert: unsuback-reason-string-within-limit ({unsuback:02x?}, {none:02x?})"
-    );
-    assert!(
-        !beyond_with(&unsuback, 2, 0x26) && !beyond_with(&none, 2, 0x26),
-        "conformance-assert: unsuback-user-property-within-limit ({unsuback:02x?}, {none:02x?})"
-    );
+    // Test at the smallest admitted cap (24) and across the exact size
+    // boundaries of a User Property diagnostic (36 / 37) and a Reason String
+    // diagnostic (38 / 39).
+    for cap in [CAP, 36, 37, 38, 39] {
+        let sub_id = format!("small-sub-{cap}");
+        let pub_id = format!("small-pub-{cap}");
+        let topic = format!("d/{cap}");
+        let mut subscriber = connected(&broker, V5, sub_id.as_bytes(), Some(cap));
+        let mut publisher = connected(&broker, V5, pub_id.as_bytes(), Some(cap));
+        subscriber.send(&packet(
+            0x82,
+            &list_body(V5, 1, &[(topic.as_bytes(), Some(2))]),
+        ));
+        let suback = subscriber.read();
+        assert_eq!(
+            suback,
+            Read1::Packet(0x90, vec![0, 1, 0, 2]),
+            "conformance-guard: subscribed (cap {cap})"
+        );
+        // The publisher's QoS 2 exchange: PUBLISH, PUBREC, PUBREL, PUBCOMP.
+        let mut publish = Vec::new();
+        bytes_field(topic.as_bytes(), &mut publish);
+        publish.extend_from_slice(&9u16.to_be_bytes());
+        publish.push(0);
+        publish.push(b'x');
+        publisher.send(&packet(0x34, &publish));
+        let pubrec = publisher.read();
+        assert!(
+            matches!(&pubrec, Read1::Packet(0x50, body) if body[..2] == [0, 9]),
+            "conformance-guard: pubrec (cap {cap}: {pubrec:02x?})"
+        );
+        publisher.send(&[0x62, 2, 0, 9]);
+        let pubcomp = publisher.read();
+        assert!(
+            matches!(&pubcomp, Read1::Packet(0x70, body) if body[..2] == [0, 9]),
+            "conformance-guard: pubcomp (cap {cap}: {pubcomp:02x?})"
+        );
+        // A failing PUBCOMP too, where a broker would explain itself: a PUBREL
+        // for an identifier that holds no exchange is answered 0x92.
+        publisher.send(&[0x62, 2, 0, 0x77]);
+        let refused = publisher.read();
+        assert!(
+            matches!(&refused, Read1::Packet(0x70, body) if body[..2] == [0, 0x77] && body.get(2) == Some(&0x92)),
+            "conformance-guard: pubcomp-0x92 (cap {cap}: {refused:02x?})"
+        );
+        assert!(
+            !beyond_with(&pubcomp, 3, 0x1f, cap) && !beyond_with(&refused, 3, 0x1f, cap),
+            "conformance-assert: pubcomp-reason-string-within-limit (cap {cap}: {pubcomp:02x?}, {refused:02x?})"
+        );
+        assert!(
+            !beyond_with(&pubcomp, 3, 0x26, cap) && !beyond_with(&refused, 3, 0x26, cap),
+            "conformance-assert: pubcomp-user-property-within-limit (cap {cap}: {pubcomp:02x?}, {refused:02x?})"
+        );
+        // The subscriber's QoS 2 exchange: PUBLISH, PUBREC, PUBREL, PUBCOMP.
+        let delivery = subscriber.read();
+        let Read1::Packet(first, body) = &delivery else {
+            panic!("conformance-guard: delivery (cap {cap}: {delivery:02x?})");
+        };
+        let topic_len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+        assert!(
+            first & 0xf6 == 0x34 && body.len() > 4 + topic_len,
+            "conformance-guard: delivery (cap {cap}: {delivery:02x?})"
+        );
+        let id = [body[2 + topic_len], body[3 + topic_len]];
+        subscriber.send(&[0x50, 2, id[0], id[1]]);
+        let pubrel = subscriber.read();
+        assert!(
+            matches!(&pubrel, Read1::Packet(0x62, body) if body[..2] == id),
+            "conformance-guard: pubrel (cap {cap}: {pubrel:02x?})"
+        );
+        let Read1::Packet(_, pubrel_body) = &pubrel else {
+            unreachable!()
+        };
+        assert!(
+            pubrel_body.len() == 2 || matches!(pubrel_body[2], 0x00 | 0x92),
+            "conformance-assert: pubrel-reason-code (cap {cap}: {pubrel:02x?})"
+        );
+        assert!(
+            !beyond_with(&pubrel, 3, 0x1f, cap),
+            "conformance-assert: pubrel-reason-string-within-limit (cap {cap}: {pubrel:02x?})"
+        );
+        assert!(
+            !beyond_with(&pubrel, 3, 0x26, cap),
+            "conformance-assert: pubrel-user-property-within-limit (cap {cap}: {pubrel:02x?})"
+        );
+        subscriber.send(&[0x70, 2, id[0], id[1]]);
+        subscriber.send(&packet(
+            0xa2,
+            &list_body(V5, 2, &[(topic.as_bytes(), None)]),
+        ));
+        let unsuback = subscriber.read();
+        assert!(
+            matches!(&unsuback, Read1::Packet(0xb0, body) if body.len() >= 2
+                && body[..2] == [0, 2]
+                && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == [0x00])),
+            "conformance-guard: unsuback (cap {cap}: {unsuback:02x?})"
+        );
+        // An UNSUBACK that is not a plain success, where a broker would explain
+        // itself: no subscription existed (0x11). This broker writes no UNSUBACK
+        // failure code (0x80 or more) that a client can provoke.
+        subscriber.send(&packet(0xa2, &list_body(V5, 3, &[(b"none/x", None)])));
+        let none = subscriber.read();
+        assert!(
+            matches!(&none, Read1::Packet(0xb0, body) if body.len() >= 2
+                && body[..2] == [0, 3]
+                && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == [0x11])),
+            "conformance-guard: unsuback-0x11 (cap {cap}: {none:02x?})"
+        );
+        assert!(
+            !beyond_with(&unsuback, 2, 0x1f, cap) && !beyond_with(&none, 2, 0x1f, cap),
+            "conformance-assert: unsuback-reason-string-within-limit (cap {cap}: {unsuback:02x?}, {none:02x?})"
+        );
+        assert!(
+            !beyond_with(&unsuback, 2, 0x26, cap) && !beyond_with(&none, 2, 0x26, cap),
+            "conformance-assert: unsuback-user-property-within-limit (cap {cap}: {unsuback:02x?}, {none:02x?})"
+        );
+        subscriber.send(&[0xe0, 0]);
+        publisher.send(&[0xe0, 0]);
+    }
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)

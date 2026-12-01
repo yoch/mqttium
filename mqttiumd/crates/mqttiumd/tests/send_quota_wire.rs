@@ -242,35 +242,6 @@ impl Client {
         assert_eq!(first, 0xd0, "a PINGRESP");
     }
 
-    /// Rounds of PINGREQ, each read up to its PINGRESP, 50 ms apart: at
-    /// most `rounds`, or until a packet read satisfies `wanted`. Returns the
-    /// packets other than PINGRESP. The broker may answer a PINGREQ before a
-    /// packet that waits for a store commit (a PUBREL), so a single PINGRESP
-    /// is no fence for it; every round ends on a positive marker, never on a
-    /// read that times out.
-    fn ping_rounds(
-        &mut self,
-        rounds: usize,
-        wanted: impl Fn(u8, &[u8]) -> bool,
-    ) -> Vec<(u8, Vec<u8>)> {
-        let mut read = Vec::new();
-        for _ in 0..rounds {
-            self.send(&[0xc0, 0]);
-            loop {
-                let (first, body) = self.read();
-                if first == 0xd0 {
-                    break;
-                }
-                read.push((first, body));
-            }
-            if read.iter().any(|(first, body)| wanted(*first, body)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        read
-    }
-
     fn decode_publish(&self, first: u8, body: &[u8]) -> Publish {
         let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
         let topic = String::from_utf8(body[2..2 + length].to_vec()).expect("a UTF-8 topic");
@@ -359,14 +330,33 @@ fn full_window(broker: &Broker, name: &str) -> (Client, Client, u16) {
 #[test]
 fn a_pubrel_is_not_delayed_by_a_full_publish_window() {
     let broker = Broker::start("zero-quota-pubrel");
-    let (mut subscriber, _publisher, packet_id) = full_window(&broker, "quota-pubrel");
+    let (mut subscriber, mut publisher, packet_id) = full_window(&broker, "quota-pubrel");
     // Window still full (the PUBREL keeps the reservation until PUBCOMP):
-    // the PUBREC is answered by its PUBREL within rounds of PINGREQ.
+    // send PUBREC and then NO further subscriber input; QoS 0 markers from the
+    // publisher on win/zero bound the wait while requiring PUBREL alone and
+    // win/b still blocked.
     subscriber.ack(0x50, packet_id);
-    let read = subscriber.ping_rounds(40, |first, _| first == 0x62);
+    let (answered, read) =
+        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, _| {
+            first == 0x62
+        });
     assert!(
-        read.len() == 1 && read[0].0 == 0x62 && read[0].1[..2] == packet_id.to_be_bytes(),
-        "conformance-assert: pubrel-at-zero-quota (expected PUBREL({packet_id}) alone, read {read:02x?})"
+        answered
+            && read.len() == 1
+            && read[0].0 == 0x62
+            && read[0].1[..2] == packet_id.to_be_bytes()
+            && (read[0].1.len() == 2 || read[0].1[2] == 0),
+        "conformance-assert: pubrel-at-zero-quota (expected PUBREL({packet_id}) alone with no further subscriber input and win/b blocked, answered={answered}, read {read:02x?})"
+    );
+    // One more QoS 0 marker before PUBCOMP confirms win/b stays blocked while
+    // the QoS 2 slot is still occupied by PUBREL.
+    let (leaked, extra) =
+        answered_before_markers(&mut subscriber, &mut publisher, 1, |first, _| {
+            first & 0xf0 == 0x30
+        });
+    assert!(
+        !leaked && extra.is_empty(),
+        "conformance-assert: pubrel-at-zero-quota (second PUBLISH leaked before PUBCOMP: {extra:02x?})"
     );
     // PUBCOMP frees the window: the waiting QoS 1 PUBLISH comes next.
     subscriber.ack(0x70, packet_id);
@@ -374,7 +364,7 @@ fn a_pubrel_is_not_delayed_by_a_full_publish_window() {
     let read = subscriber.decode_publish(first, &body);
     assert!(
         first & 0xf0 == 0x30 && read.topic == "win/b" && read.payload == b"second",
-        "the waiting PUBLISH after PUBCOMP, got {first:#04x} {read:?}"
+        "conformance-guard: waiting-publish-after-pubcomp (got {first:#04x} {read:?})"
     );
 }
 
@@ -436,26 +426,6 @@ fn a_full_publish_window_still_answers_every_other_control_packet() {
     );
 }
 
-/// A subscriber with Receive Maximum 1 holding the first send of a QoS 2
-/// PUBLISH on `win/a` unacknowledged: its quota is zero, nothing waits.
-fn zero_quota(broker: &Broker, name: &str) -> (Client, Client, u16) {
-    let (mut subscriber, _) = Client::connect(broker.addr, V5, name, false);
-    subscriber.subscribe(1, "win/+", 2);
-    let (mut publisher, _) = Client::connect(broker.addr, V5, &format!("{name}-pub"), true);
-    publisher.publish(10, "win/a", b"first", 2);
-    let (first, body) = subscriber.read();
-    let read = subscriber.decode_publish(first, &body);
-    assert!(
-        first & 0xf0 == 0x30 && (first >> 1) & 3 == 2 && read.topic == "win/a",
-        "conformance-guard: window-full (the QoS 2 PUBLISH on win/a, got {first:#04x} {read:?})"
-    );
-    (
-        subscriber,
-        publisher,
-        read.packet_id.expect("conformance-guard: window-full"),
-    )
-}
-
 /// Rounds, 50 ms apart, of a QoS 0 marker the publisher sends on `win/zero`
 /// (a QoS 0 PUBLISH needs no send quota), each read on the subscriber up to
 /// that marker: at most `rounds`, or until a packet read satisfies `wanted`.
@@ -489,7 +459,7 @@ fn answered_before_markers(
 #[test]
 fn a_full_publish_window_does_not_delay_a_suback() {
     let broker = Broker::start("zero-quota-suback");
-    let (mut subscriber, mut publisher, packet_id) = zero_quota(&broker, "quota-suback");
+    let (mut subscriber, mut publisher, packet_id) = full_window(&broker, "quota-suback");
     let mut body = 7u16.to_be_bytes().to_vec();
     body.push(0);
     text("other", &mut body);
@@ -500,14 +470,23 @@ fn a_full_publish_window_does_not_delay_a_suback() {
             first == 0x90 && body[..2] == [0, 7]
         });
     assert!(
-        answered,
-        "conformance-assert: suback-at-zero-quota (no SUBACK(7) within 40 QoS 0 markers; read {read:02x?})"
+        answered && read.iter().all(|(first, _)| first & 0xf0 != 0x30),
+        "conformance-assert: suback-at-zero-quota (expected SUBACK(7) while win/a unacked and win/b waiting, answered={answered}, read {read:02x?})"
     );
-    assert!(
-        read.iter().all(|(first, _)| first & 0xf0 != 0x30),
-        "no PUBLISH at zero quota: {read:02x?}"
-    );
+    // Complete win/a and verify the waiting win/b delivery arrives only now.
     subscriber.ack(0x50, packet_id);
+    let (got_pubrel, _) =
+        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
+            first == 0x62 && body[..2] == packet_id.to_be_bytes()
+        });
+    assert!(got_pubrel, "conformance-guard: release-pubrel");
+    subscriber.ack(0x70, packet_id);
+    let (first, body) = subscriber.read();
+    let waiting = subscriber.decode_publish(first, &body);
+    assert!(
+        first & 0xf0 == 0x30 && waiting.topic == "win/b" && waiting.payload == b"second",
+        "conformance-guard: waiting-publish-after-suback ({first:#04x} {waiting:?})"
+    );
 }
 
 #[test]
@@ -515,7 +494,7 @@ fn a_full_publish_window_still_answers_an_inbound_publish() {
     let broker = Broker::start("zero-quota-puback");
     let (mut observer, _) = Client::connect(broker.addr, V5, "quota-observer", true);
     observer.subscribe(1, "unrelated", 1);
-    let (mut subscriber, mut publisher, packet_id) = zero_quota(&broker, "quota-puback");
+    let (mut subscriber, mut publisher, packet_id) = full_window(&broker, "quota-puback");
     let mut body = Vec::new();
     text("unrelated", &mut body);
     body.extend_from_slice(&9u16.to_be_bytes());
@@ -530,12 +509,8 @@ fn a_full_publish_window_still_answers_an_inbound_publish() {
                 && (body.len() == 2 || body[2] == 0x00)
         });
     assert!(
-        answered,
-        "conformance-assert: puback-at-zero-quota (no successful PUBACK(9) within 40 QoS 0 markers; read {read:02x?})"
-    );
-    assert!(
-        read.iter().all(|(first, _)| first & 0xf0 != 0x30),
-        "no PUBLISH at zero quota: {read:02x?}"
+        answered && read.iter().all(|(first, _)| first & 0xf0 != 0x30),
+        "conformance-assert: puback-at-zero-quota (no successful PUBACK(9) within 40 QoS 0 markers, or PUBLISH leaked; answered={answered}, read {read:02x?})"
     );
     // Before releasing `subscriber`'s send quota, verify the broker actually
     // processed and routed the inbound publication to `observer`.
@@ -546,6 +521,17 @@ fn a_full_publish_window_still_answers_an_inbound_publish() {
         "conformance-assert: puback-at-zero-quota (observer did not receive original payload while quota was zero: {obs_first:#04x} {forwarded:?})"
     );
     observer.ack(0x40, forwarded.packet_id.expect("QoS 1 delivery"));
+    // Still at zero quota (win/a unacknowledged, win/b waiting): PINGREQ on the
+    // quota-exhausted connection must also be answered with PINGRESP.
+    subscriber.send(&[0xc0, 0]);
+    let (ping_answered, ping_read) =
+        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, _| {
+            first == 0xd0
+        });
+    assert!(
+        ping_answered && ping_read.iter().all(|(first, _)| first & 0xf0 != 0x30),
+        "conformance-assert: puback-at-zero-quota (no PINGRESP at zero quota or PUBLISH leaked; answered={ping_answered}, read {ping_read:02x?})"
+    );
     subscriber.ack(0x50, packet_id);
 }
 

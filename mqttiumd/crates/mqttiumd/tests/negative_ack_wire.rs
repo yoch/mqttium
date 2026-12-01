@@ -382,82 +382,176 @@ fn resume_reads_the_marker_first(
     )
 }
 
+/// A persistent MQTT 5 subscriber of `neg/+` at `qos` and of `barrier` at
+/// QoS 1, and a publisher. Two messages on `neg/a` ("refused") and `neg/b`
+/// ("kept") are read as first sends; returns their distinct identifiers.
+fn two_first_sends(broker: &Broker, name: &str, qos: u8) -> (Client, Client, u16, u16) {
+    let (mut subscriber, _) = Client::connect(broker.addr, V5, name, false);
+    subscriber.subscribe(1, "neg/+", qos);
+    subscriber.subscribe(2, "barrier", 1);
+    let (mut publisher, _) = Client::connect(broker.addr, V5, &format!("{name}-pub"), true);
+    publisher.publish(10, "neg/a", b"refused", qos);
+    publisher.publish(11, "neg/b", b"kept", qos);
+    let mut refused_id = None;
+    let mut kept_id = None;
+    for _ in 0..2 {
+        let (first, body) = subscriber.read();
+        let read = subscriber.decode_publish(first, &body);
+        assert!(
+            first & 0xf0 == 0x30 && first & 0x08 == 0 && (first >> 1) & 3 == qos,
+            "conformance-guard: first-send (a first QoS {qos} PUBLISH, got {first:#04x})"
+        );
+        let id = read.packet_id.expect("conformance-guard: first-send");
+        match (read.topic.as_str(), read.payload.as_slice()) {
+            ("neg/a", b"refused") => refused_id = Some(id),
+            ("neg/b", b"kept") => kept_id = Some(id),
+            other => panic!("conformance-guard: first-send (unexpected {other:?})"),
+        }
+    }
+    let refused_id = refused_id.expect("conformance-guard: first-send (neg/a)");
+    let kept_id = kept_id.expect("conformance-guard: first-send (neg/b)");
+    assert_ne!(
+        refused_id, kept_id,
+        "conformance-guard: distinct-identifiers"
+    );
+    (subscriber, publisher, refused_id, kept_id)
+}
+
 #[test]
 fn a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again() {
-    let broker = Broker::start("negative-puback");
-    let (mut subscriber, mut publisher, packet_id) = first_send(&broker, "neg-puback", 1);
-    let [high, low] = packet_id.to_be_bytes();
-    subscriber.send(&[0x40, 3, high, low, 0x80]);
-    subscriber.ping();
-    let (marker, seen) =
-        resume_reads_the_marker_first(&broker, subscriber, &mut publisher, "neg-puback");
-    assert!(
-        marker,
-        "conformance-assert: negative-puback-retires ({seen})"
-    );
-    let work = store_until(&broker, "neg-puback", |claims, obligations| {
-        claims.is_empty() && obligations == 0
-    });
-    assert_eq!(
-        work,
-        (vec![], 0),
-        "the refused delivery retired from the store"
-    );
+    for (label, reason) in [("r80", 0x80u8), ("r97", 0x97u8)] {
+        let broker = Broker::start(&format!("negative-puback-{label}"));
+        let name = format!("neg-puback-{label}");
+        let (mut subscriber, mut publisher, refused_id, kept_id) =
+            two_first_sends(&broker, &name, 1);
+        let [high, low] = refused_id.to_be_bytes();
+        subscriber.send(&[0x40, 3, high, low, reason]);
+        subscriber.ping();
+        subscriber.disconnect();
+        let (mut resumed, present) = Client::connect(broker.addr, V5, &name, false);
+        assert!(present, "conformance-guard: session-resumed ({label})");
+        publisher.publish(12, "barrier", b"marker", 1);
+        let mut before_barrier = Vec::new();
+        let marker_id = loop {
+            let (first, body) = resumed.read();
+            let read = resumed.decode_publish(first, &body);
+            if first & 0xf0 == 0x30 && read.topic == "barrier" && read.payload == b"marker" {
+                break read.packet_id.expect("a QoS 1 marker");
+            }
+            before_barrier.push((first, read));
+        };
+        assert!(
+            before_barrier.len() == 1
+                && before_barrier[0].0 & 0xf0 == 0x30
+                && before_barrier[0].0 & 0x08 == 0x08
+                && (before_barrier[0].0 >> 1) & 3 == 1
+                && before_barrier[0].1.topic == "neg/b"
+                && before_barrier[0].1.payload == b"kept"
+                && before_barrier[0].1.packet_id == Some(kept_id),
+            "conformance-assert: negative-puback-retires (reason {reason:#04x}, refused {refused_id}, expected only kept {kept_id} replayed before barrier, saw {before_barrier:?})"
+        );
+        resumed.ack(0x40, kept_id);
+        resumed.ack(0x40, marker_id);
+        resumed.ping();
+        let work = store_until(&broker, &name, |claims, obligations| {
+            claims.is_empty() && obligations == 0
+        });
+        assert_eq!(
+            work,
+            (vec![], 0),
+            "conformance-assert: negative-puback-retires (reason {reason:#04x}: refused delivery remained in store: {work:?})"
+        );
+    }
 }
 
 #[test]
 fn a_negative_pubrec_is_answered_by_no_pubrel() {
-    let broker = Broker::start("negative-pubrec-pubrel");
-    let (mut subscriber, mut publisher, packet_id) = first_send(&broker, "neg-pubrel", 2);
-    let [high, low] = packet_id.to_be_bytes();
-    subscriber.send(&[0x50, 3, high, low, 0x80]);
-    // Rounds of PINGREQ over about a second: neither a retransmitted PUBLISH
-    // (for `packet_id` or any other) nor a PUBREL may be sent.
-    let read = subscriber.ping_rounds(20, |first, _| first == 0x62 || first & 0xf0 == 0x30);
-    let retransmit = read.iter().find_map(|(first, body)| {
-        (*first & 0xf0 == 0x30).then(|| subscriber.decode_publish(*first, body))
-    });
-    assert!(
-        retransmit.is_none() && read.iter().all(|(first, _)| *first != 0x62),
-        "conformance-assert: negative-pubrec-no-pubrel (refused packet_id {packet_id}; retransmit {retransmit:?}; read {read:02x?})"
-    );
-    let (marker, seen) =
-        resume_reads_the_marker_first(&broker, subscriber, &mut publisher, "neg-pubrel");
-    assert!(
-        marker,
-        "conformance-assert: negative-pubrec-no-pubrel (after resume for refused packet_id {packet_id}: {seen})"
-    );
-    let work = store_until(&broker, "neg-pubrel", |claims, obligations| {
-        claims.is_empty() && obligations == 0
-    });
-    assert_eq!(
-        work,
-        (vec![], 0),
-        "conformance-assert: negative-pubrec-no-pubrel (refused delivery remained in store: {work:?})"
-    );
+    for (label, reason) in [("r80", 0x80u8), ("r97", 0x97u8)] {
+        let broker = Broker::start(&format!("negative-pubrec-pubrel-{label}"));
+        let name = format!("neg-pubrel-{label}");
+        let (mut subscriber, mut publisher, packet_id) = first_send(&broker, &name, 2);
+        let [high, low] = packet_id.to_be_bytes();
+        subscriber.send(&[0x50, 3, high, low, reason]);
+        // Rounds of PINGREQ over about a second: neither a retransmitted PUBLISH
+        // (for `packet_id` or any other) nor a PUBREL may be sent.
+        let read = subscriber.ping_rounds(20, |first, _| first == 0x62 || first & 0xf0 == 0x30);
+        let retransmit = read.iter().find_map(|(first, body)| {
+            (*first & 0xf0 == 0x30).then(|| subscriber.decode_publish(*first, body))
+        });
+        assert!(
+            retransmit.is_none() && read.iter().all(|(first, _)| *first != 0x62),
+            "conformance-assert: negative-pubrec-no-pubrel (reason {reason:#04x}, refused packet_id {packet_id}; retransmit {retransmit:?}; read {read:02x?})"
+        );
+        let (marker, seen) =
+            resume_reads_the_marker_first(&broker, subscriber, &mut publisher, &name);
+        assert!(
+            marker,
+            "conformance-assert: negative-pubrec-no-pubrel (reason {reason:#04x}, after resume for refused packet_id {packet_id}: {seen})"
+        );
+        let work = store_until(&broker, &name, |claims, obligations| {
+            claims.is_empty() && obligations == 0
+        });
+        assert_eq!(
+            work,
+            (vec![], 0),
+            "conformance-assert: negative-pubrec-no-pubrel (reason {reason:#04x}, refused delivery remained in store: {work:?})"
+        );
+    }
 }
 
 #[test]
 fn a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again() {
-    let broker = Broker::start("negative-pubrec");
-    let (mut subscriber, mut publisher, packet_id) = first_send(&broker, "neg-pubrec", 2);
-    let [high, low] = packet_id.to_be_bytes();
-    subscriber.send(&[0x50, 3, high, low, 0x80]);
-    subscriber.ping();
-    let (marker, seen) =
-        resume_reads_the_marker_first(&broker, subscriber, &mut publisher, "neg-pubrec");
-    assert!(
-        marker,
-        "conformance-assert: negative-pubrec-retires ({seen})"
-    );
-    let work = store_until(&broker, "neg-pubrec", |claims, obligations| {
-        claims.is_empty() && obligations == 0
-    });
-    assert_eq!(
-        work,
-        (vec![], 0),
-        "the refused delivery retired from the store"
-    );
+    for (label, reason) in [("r80", 0x80u8), ("r97", 0x97u8)] {
+        let broker = Broker::start(&format!("negative-pubrec-{label}"));
+        let name = format!("neg-pubrec-{label}");
+        let (mut subscriber, mut publisher, refused_id, kept_id) =
+            two_first_sends(&broker, &name, 2);
+        let [high, low] = refused_id.to_be_bytes();
+        subscriber.send(&[0x50, 3, high, low, reason]);
+        subscriber.ping();
+        subscriber.disconnect();
+        let (mut resumed, present) = Client::connect(broker.addr, V5, &name, false);
+        assert!(present, "conformance-guard: session-resumed ({label})");
+        publisher.publish(12, "barrier", b"marker", 1);
+        let mut before_barrier = Vec::new();
+        let marker_id = loop {
+            let (first, body) = resumed.read();
+            let read = resumed.decode_publish(first, &body);
+            if first & 0xf0 == 0x30 && read.topic == "barrier" && read.payload == b"marker" {
+                break read.packet_id.expect("a QoS 1 marker");
+            }
+            before_barrier.push((first, read));
+        };
+        assert!(
+            before_barrier.len() == 1
+                && before_barrier[0].0 & 0xf0 == 0x30
+                && before_barrier[0].0 & 0x08 == 0x08
+                && (before_barrier[0].0 >> 1) & 3 == 2
+                && before_barrier[0].1.topic == "neg/b"
+                && before_barrier[0].1.payload == b"kept"
+                && before_barrier[0].1.packet_id == Some(kept_id),
+            "conformance-assert: negative-pubrec-retires (reason {reason:#04x}, refused {refused_id}, expected only kept {kept_id} replayed before barrier, saw {before_barrier:?})"
+        );
+        resumed.ack(0x40, marker_id);
+        resumed.ack(0x50, kept_id);
+        let pubrel = resumed.ping_rounds(40, |first, _| first == 0x62);
+        assert!(
+            pubrel
+                .iter()
+                .any(|(first, body)| *first == 0x62 && body[..2] == kept_id.to_be_bytes()),
+            "conformance-guard: kept-pubrel ({pubrel:02x?})"
+        );
+        resumed.ack(0x70, kept_id);
+        resumed.ping();
+        let work = store_until(&broker, &name, |claims, obligations| {
+            claims.is_empty() && obligations == 0
+        });
+        assert_eq!(
+            work,
+            (vec![], 0),
+            "conformance-assert: negative-pubrec-retires (reason {reason:#04x}: refused delivery remained in store: {work:?})"
+        );
+    }
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)

@@ -344,38 +344,59 @@ fn matches_filter(filter: &[u8], topic: &[u8]) -> bool {
     }
 }
 
-fn topic_unchanged(level: u8) -> (Vec<u8>, bool) {
+fn topic_unchanged(level: u8) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, bool) {
     let broker = Broker::start();
-    let mut subscriber = connected(&broker, level, b"topic-sub");
-    subscribe(&mut subscriber, level, &[(b"f/+/x", 1)]);
+    let mut sub_f = connected(&broker, level, b"topic-sub-f");
+    subscribe(&mut sub_f, level, &[(b"f/+/x", 1)]);
+    let mut sub_g = connected(&broker, level, b"topic-sub-g");
+    subscribe(&mut sub_g, level, &[(b"g/+/x", 1)]);
     let mut publisher = connected(&broker, level, b"topic-pub");
-    publish(&mut publisher, level, 3, b"f/abc/x", false, &[]);
-    let read = forwarded(&mut subscriber, level);
-    assert_eq!(
-        read.payload, b"payload",
-        "conformance-guard: forwarded-payload"
-    );
-    let matched = matches_filter(b"f/+/x", &read.topic);
-    (read.topic, matched)
+    // Interleave non-matching publications with publications matching each
+    // disjoint filter, ending with matching markers for both subscribers.
+    publish(&mut publisher, level, 1, b"h/miss/x", false, &[]);
+    publish(&mut publisher, level, 2, b"f/abc/x", false, &[]);
+    publish(&mut publisher, level, 3, b"g/def/x", false, &[]);
+    publish(&mut publisher, level, 4, b"h/other/x", false, &[]);
+    publish(&mut publisher, level, 5, b"f/end/x", false, &[]);
+    publish(&mut publisher, level, 6, b"g/end/x", false, &[]);
+    let read_two = |sub: &mut Client| -> Vec<Vec<u8>> {
+        (0..2)
+            .map(|_| {
+                let read = forwarded(sub, level);
+                assert_eq!(
+                    read.payload, b"payload",
+                    "conformance-guard: forwarded-payload"
+                );
+                read.topic
+            })
+            .collect()
+    };
+    let f_topics = read_two(&mut sub_f);
+    let g_topics = read_two(&mut sub_g);
+    let all_matched = f_topics.iter().all(|t| matches_filter(b"f/+/x", t))
+        && g_topics.iter().all(|t| matches_filter(b"g/+/x", t));
+    (f_topics, g_topics, all_matched)
 }
 
 #[test]
 fn a_forwarded_topic_name_is_the_published_one() {
-    let (topic, matched) = topic_unchanged(V5);
+    let (f_topics, g_topics, matched) = topic_unchanged(V5);
     assert!(
-        topic == b"f/abc/x" && matched,
-        "conformance-assert: forwarded-topic-matches ({:?})",
-        String::from_utf8_lossy(&topic)
+        f_topics == [b"f/abc/x".to_vec(), b"f/end/x".to_vec()]
+            && g_topics == [b"g/def/x".to_vec(), b"g/end/x".to_vec()]
+            && matched,
+        "conformance-assert: forwarded-topic-matches (f={f_topics:?}, g={g_topics:?})"
     );
 }
 
 #[test]
 fn a_legacy_forwarded_topic_name_is_the_published_one() {
-    let (topic, matched) = topic_unchanged(V311);
+    let (f_topics, g_topics, matched) = topic_unchanged(V311);
     assert!(
-        topic == b"f/abc/x" && matched,
-        "conformance-assert: legacy-forwarded-topic-matches ({:?})",
-        String::from_utf8_lossy(&topic)
+        f_topics == [b"f/abc/x".to_vec(), b"f/end/x".to_vec()]
+            && g_topics == [b"g/def/x".to_vec(), b"g/end/x".to_vec()]
+            && matched,
+        "conformance-assert: legacy-forwarded-topic-matches (f={f_topics:?}, g={g_topics:?})"
     );
 }
 
@@ -465,18 +486,21 @@ fn forwarded_on_every_path(properties: &[u8]) -> Vec<(&'static str, Properties)>
 
 #[test]
 fn a_payload_format_indicator_of_zero_is_forwarded_unaltered() {
-    let properties = forwarded_properties(&[0x01, 0x00]);
-    let pfi: Vec<_> = properties.iter().filter(|(id, _)| *id == 0x01).collect();
-    assert!(
-        pfi.len() == 1 && pfi[0].1 == [0],
-        "conformance-assert: pfi-zero-forwarded ({properties:02x?})"
-    );
-    for (path, properties) in forwarded_on_every_path(&[0x01, 0x00]) {
+    for expected in [0u8, 1u8] {
+        let prop = [0x01, expected];
+        let properties = forwarded_properties(&prop);
         let pfi: Vec<_> = properties.iter().filter(|(id, _)| *id == 0x01).collect();
         assert!(
-            pfi.len() == 1 && pfi[0].1 == [0],
-            "conformance-assert: pfi-zero-forwarded ({path}: {properties:02x?})"
+            pfi.len() == 1 && pfi[0].1 == [expected],
+            "conformance-assert: pfi-zero-forwarded (expected {expected}: {properties:02x?})"
         );
+        for (path, properties) in forwarded_on_every_path(&prop) {
+            let pfi: Vec<_> = properties.iter().filter(|(id, _)| *id == 0x01).collect();
+            assert!(
+                pfi.len() == 1 && pfi[0].1 == [expected],
+                "conformance-assert: pfi-zero-forwarded (expected {expected}, {path}: {properties:02x?})"
+            );
+        }
     }
 }
 
@@ -509,9 +533,10 @@ fn retain_as_published_decides_the_forwarded_retain_flag() {
     subscribe(&mut subscriber, V5, &[(b"rap/0", 0x01), (b"rap/1", 0x09)]);
     let mut publisher = connected(&broker, V5, b"rap-pub");
     publish(&mut publisher, V5, 5, b"rap/0", true, &[]);
-    publish(&mut publisher, V5, 6, b"rap/1", true, &[]);
-    publish(&mut publisher, V5, 7, b"rap/1", false, &[]);
-    let reads: Vec<_> = (0..3).map(|_| forwarded(&mut subscriber, V5)).collect();
+    publish(&mut publisher, V5, 6, b"rap/0", false, &[]);
+    publish(&mut publisher, V5, 7, b"rap/1", true, &[]);
+    publish(&mut publisher, V5, 8, b"rap/1", false, &[]);
+    let reads: Vec<_> = (0..4).map(|_| forwarded(&mut subscriber, V5)).collect();
     let retain = |topic: &[u8]| -> Vec<bool> {
         reads
             .iter()
@@ -521,7 +546,7 @@ fn retain_as_published_decides_the_forwarded_retain_flag() {
     };
     assert_eq!(
         retain(b"rap/0"),
-        [false],
+        [false, false],
         "conformance-assert: rap0-retain-cleared ({reads:02x?})"
     );
     assert_eq!(

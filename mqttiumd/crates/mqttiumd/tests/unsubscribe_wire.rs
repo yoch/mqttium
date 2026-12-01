@@ -412,15 +412,29 @@ fn unsubscribe_lets_a_started_qos2_delivery_reach_pubrel(level: u8) {
         "conformance-assert: started-qos2-completes (expected PUBREL({packet_id}) with success, \
          read {read:02x?})"
     );
-    subscriber.ack(0x70, packet_id);
-    subscriber.ping();
+    // Disconnect BEFORE PUBCOMP and resume with Clean Start / Clean Session 0:
+    // the broker must still hold the unsubscribed exchange and replay the
+    // same-ID PUBREL until PUBCOMP retires it.
+    subscriber.disconnect();
+    let (mut resumed, present) = Client::connect(broker.addr, level, "started-qos2", false);
+    assert!(present, "conformance-guard: session-resumed");
+    let replayed = resumed.ping_rounds(40, |first, _| first == 0x62);
+    assert!(
+        replayed.len() == 1
+            && replayed[0].0 == 0x62
+            && replayed[0].1[..2] == packet_id.to_be_bytes()
+            && (replayed[0].1.len() == 2 || replayed[0].1[2] == 0),
+        "conformance-assert: started-qos2-completes (after disconnect before PUBCOMP, expected same-ID PUBREL({packet_id}) replay, read {replayed:02x?})"
+    );
+    resumed.ack(0x70, packet_id);
+    resumed.ping();
     let work = store_until(&broker, "started-qos2", |claims, obligations| {
         claims.is_empty() && obligations == 0
     });
     assert_eq!(
         work,
         (vec![], 0),
-        "the completed delivery left no claim or obligation"
+        "conformance-assert: started-qos2-completes (completed delivery left durable work: {work:?})"
     );
 }
 
@@ -436,12 +450,18 @@ fn unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback(level: u8) {
         claims.contains(&packet_id),
         "the started claim is durable after the UNSUBACK: {claims:?}"
     );
-    // The PUBACK after the UNSUBACK completes the delivery started before
-    // it: the resumed session holds nothing of it, so the first PUBLISH the
-    // subscriber reads after resuming is a fresh marker, not a DUP of
-    // `old/a`.
+    // The PUBACK after the UNSUBACK retires the started delivery WHILE STILL
+    // CONNECTED (not only on disconnect), and resuming yields the fresh marker.
     subscriber.ack(0x40, packet_id);
     subscriber.ping();
+    let retired_connected = store_until(&broker, "started-qos1", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        retired_connected,
+        (vec![], 0),
+        "conformance-assert: started-qos1-completes (claim was not retired while connected after PUBACK: {retired_connected:?})"
+    );
     subscriber.disconnect();
     let (mut subscriber, present) = Client::connect(broker.addr, level, "started-qos1", false);
     assert!(present, "conformance-guard: session-resumed");
@@ -462,6 +482,46 @@ fn unsubscribe_lets_a_started_qos1_delivery_finish_with_its_puback(level: u8) {
         (vec![], 0),
         "the completed delivery left no claim or obligation"
     );
+    // Control run: a second persistent subscriber that omits PUBACK after
+    // UNSUBACK and disconnects must still receive a same-ID DUP replay on
+    // resume (proving disconnect does not discard unmatched unacked claims).
+    let (mut unacked, _) = Client::connect(broker.addr, level, "started-qos1-unacked", false);
+    unacked.subscribe(1, "old/+", 1);
+    unacked.subscribe(2, "barrier", 1);
+    let unacked_id = start_then_unsubscribe(&mut unacked, &mut publisher, 1);
+    unacked.disconnect();
+    let (mut resumed_unacked, present) =
+        Client::connect(broker.addr, level, "started-qos1-unacked", false);
+    assert!(present, "conformance-guard: control-session-resumed");
+    publisher.publish(12, "barrier", b"ctrl-marker", 1);
+    let (first, body) = resumed_unacked.read();
+    let replayed = resumed_unacked.decode_publish(first, &body);
+    assert!(
+        first & 0xf0 == 0x30
+            && first & 0x08 == 0x08
+            && (first >> 1) & 3 == 1
+            && replayed.topic == "old/a"
+            && replayed.payload == b"started"
+            && replayed.packet_id == Some(unacked_id),
+        "conformance-assert: started-qos1-completes (without PUBACK, expected same-ID DUP replay of old/a({unacked_id}), got {first:#04x} {replayed:?})"
+    );
+    resumed_unacked.ack(0x40, unacked_id);
+    let (m_first, m_body) = resumed_unacked.read();
+    let marker = resumed_unacked.decode_publish(m_first, &m_body);
+    assert!(
+        m_first & 0xf0 == 0x30 && marker.topic == "barrier" && marker.payload == b"ctrl-marker",
+        "conformance-guard: control-marker ({m_first:#04x} {marker:?})"
+    );
+    resumed_unacked.ack(0x40, marker.packet_id.expect("a QoS 1 marker"));
+    resumed_unacked.ping();
+    let ctrl_work = store_until(&broker, "started-qos1-unacked", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        ctrl_work,
+        (vec![], 0),
+        "conformance-assert: started-qos1-completes (control delivery left durable work: {ctrl_work:?})"
+    );
 }
 
 fn a_publication_after_the_unsuback_is_not_delivered(level: u8) {
@@ -473,10 +533,12 @@ fn a_publication_after_the_unsuback_is_not_delivered(level: u8) {
         first == 0xb0 && unsuback[..2] == [0x12, 0x34],
         "conformance-guard: unsuback ({first:#04x} {unsuback:02x?})"
     );
-    // Accepted by the broker after the UNSUBACK, then a marker on the
-    // filter the subscriber kept: the marker is the first PUBLISH it reads.
-    publisher.publish(10, "old/a", b"late", 1);
-    publisher.publish(11, "barrier", b"marker", 1);
+    // Two distinct matching publications accepted by the broker after the
+    // UNSUBACK, then a marker on the filter the subscriber kept: the marker is
+    // the first PUBLISH it reads.
+    publisher.publish(10, "old/", b"late-1", 1);
+    publisher.publish(11, "old/a", b"late-2", 1);
+    publisher.publish(12, "barrier", b"marker", 1);
     let (first, body) = subscriber.read();
     let read = subscriber.decode_publish(first, &body);
     assert!(
@@ -485,7 +547,7 @@ fn a_publication_after_the_unsuback_is_not_delivered(level: u8) {
     );
     subscriber.ack(0x40, read.packet_id.expect("a QoS 1 marker"));
     subscriber.ping();
-    // No obligation for `old/a` was queued behind the marker for later replay.
+    // No obligation for `old/` or `old/a` was queued behind the marker for later replay.
     let work = store_until(&broker, "late", |claims, obligations| {
         claims.is_empty() && obligations == 0
     });
@@ -499,7 +561,7 @@ fn a_publication_after_the_unsuback_is_not_delivered(level: u8) {
     subscriber.disconnect();
     let (mut resumed, present) = Client::connect(broker.addr, level, "late", false);
     assert!(present, "conformance-guard: session-resumed");
-    publisher.publish(12, "barrier", b"marker-2", 1);
+    publisher.publish(13, "barrier", b"marker-2", 1);
     let (first, body) = resumed.read();
     let read = resumed.decode_publish(first, &body);
     assert!(

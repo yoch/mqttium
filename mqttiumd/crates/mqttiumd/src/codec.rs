@@ -4275,6 +4275,19 @@ mod reason_witnesses {
 
     #[test]
     fn every_connack_refusal_carries_a_connect_reason_code() {
+        for present in [false, true] {
+            let frame = bytes(OutboundFrame::Connack {
+                session_present: present,
+            });
+            assert!(
+                frame.len() >= 4
+                    && frame[0] == 0x20
+                    && frame[1] < 0x80
+                    && frame[2] == u8::from(present)
+                    && frame[3] == 0x00,
+                "conformance-assert: connack-reason (success Session Present {present}: {frame:02x?})"
+            );
+        }
         for reason in 0..=u8::MAX {
             let frame = refusal(error(reason), true);
             assert!(

@@ -138,6 +138,8 @@ enum Read1 {
     Packet(u8, Vec<u8>),
     /// The end of the TLS stream: the broker closed the connection.
     Closed,
+    /// Neither a packet nor a close arrived within the bounded window.
+    Silent,
 }
 
 /// A TLS client: `openssl s_client` with the certificate `name`, its
@@ -194,31 +196,38 @@ impl Client {
         }
     }
 
-    /// Waits until `n` bytes are buffered; false at the end of the stream.
-    fn fill(&mut self, n: usize) -> bool {
+    /// Waits until `n` bytes are buffered before `deadline`; `Ok(false)` at EOF,
+    /// `Err(())` if the deadline elapses first.
+    fn fill_until(&mut self, n: usize, deadline: std::time::Instant) -> Result<bool, ()> {
         while self.buffer.len() < n {
             if self.ended {
-                return false;
+                return Ok(false);
             }
-            match self.bytes.recv_timeout(Duration::from_secs(5)) {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(());
+            };
+            match self.bytes.recv_timeout(left) {
                 Ok(chunk) => self.buffer.extend_from_slice(&chunk),
                 Err(RecvTimeoutError::Disconnected) => self.ended = true,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("conformance-guard: read-decided (no packet and no close in 5 s)")
-                }
+                Err(RecvTimeoutError::Timeout) => return Err(()),
             }
         }
-        true
+        Ok(true)
     }
 
-    fn read(&mut self) -> Read1 {
-        if !self.fill(2) {
-            return Read1::Closed;
+    fn read_within(&mut self, limit: Duration) -> Read1 {
+        let deadline = std::time::Instant::now() + limit;
+        match self.fill_until(2, deadline) {
+            Ok(true) => {}
+            Ok(false) => return Read1::Closed,
+            Err(()) => return Read1::Silent,
         }
         let (mut length, mut shift, mut at) = (0usize, 0, 1);
         loop {
-            if !self.fill(at + 1) {
-                return Read1::Closed;
+            match self.fill_until(at + 1, deadline) {
+                Ok(true) => {}
+                Ok(false) => return Read1::Closed,
+                Err(()) => return Read1::Silent,
             }
             let byte = self.buffer[at];
             length |= usize::from(byte & 0x7f) << shift;
@@ -228,13 +237,24 @@ impl Client {
                 break;
             }
         }
-        if !self.fill(at + length) {
-            return Read1::Closed;
+        match self.fill_until(at + length, deadline) {
+            Ok(true) => {}
+            Ok(false) => return Read1::Closed,
+            Err(()) => return Read1::Silent,
         }
         let first = self.buffer[0];
         let body = self.buffer[at..at + length].to_vec();
         self.buffer.drain(..at + length);
         Read1::Packet(first, body)
+    }
+
+    fn read(&mut self) -> Read1 {
+        match self.read_within(Duration::from_secs(5)) {
+            Read1::Silent => {
+                panic!("conformance-guard: read-decided (no packet and no close in 5 s)")
+            }
+            other => other,
+        }
     }
 }
 
@@ -284,33 +304,67 @@ fn a_client_id_not_granted_to_the_certificate_is_refused_then_closed() {
     );
 }
 
-/// A QoS 1 PUBLISH of `topic` with identifier `packet_id`, level 4.
-fn legacy_publish(topic: &[u8], packet_id: u16) -> Vec<u8> {
+/// A QoS 1 or QoS 2 PUBLISH of `topic` with identifier `packet_id`, level 4.
+fn legacy_publish(topic: &[u8], qos: u8, packet_id: u16) -> Vec<u8> {
     let mut body = Vec::new();
     bytes_field(topic, &mut body);
     body.extend_from_slice(&packet_id.to_be_bytes());
     body.extend_from_slice(b"reading");
-    packet(0x32, &body)
+    packet(0x30 | (qos << 1), &body)
 }
 
 #[test]
 fn a_legacy_unauthorized_publish_is_acknowledged_or_closed() {
     let broker = Broker::start();
     let mut client = connected(&broker, V311, b"capteur-1");
-    client.send(&legacy_publish(b"atelier/capteur-1", 1));
+    // Controls: granted QoS 1 and QoS 2 publications complete their normal
+    // acknowledgement sequences.
+    client.send(&legacy_publish(b"atelier/capteur-1", 1, 1));
     assert_eq!(
         client.read(),
         Read1::Packet(0x40, vec![0, 1]),
         "conformance-guard: granted-publish-acknowledged"
     );
-    let mut bytes = legacy_publish(b"atelier/other", 2);
-    bytes.extend_from_slice(&[0xc0, 0]);
-    client.send(&bytes);
-    let read = client.read();
-    assert!(
-        read == Read1::Closed || read == Read1::Packet(0x40, vec![0, 2]),
-        "conformance-assert: unauthorized-publish-acked-or-closed ({read:02x?})"
+    client.send(&legacy_publish(b"atelier/capteur-1", 2, 2));
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x50, vec![0, 2]),
+        "conformance-guard: granted-qos2-pubrec"
     );
+    client.send(&[0x62, 2, 0, 2]);
+    assert_eq!(
+        client.read(),
+        Read1::Packet(0x70, vec![0, 2]),
+        "conformance-guard: granted-qos2-pubcomp"
+    );
+    // Unauthorized QoS 1 PUBLISH sent alone (no PINGREQ): must either close or
+    // answer with PUBACK(3) on its own.
+    client.send(&legacy_publish(b"atelier/other", 1, 3));
+    let q1 = client.read_within(Duration::from_secs(1));
+    assert!(
+        q1 == Read1::Closed || q1 == Read1::Packet(0x40, vec![0, 3]),
+        "conformance-assert: unauthorized-publish-acked-or-closed (QoS 1 alone: {q1:02x?})"
+    );
+    // Unauthorized QoS 2 PUBLISH sent alone on a fresh connection: must either
+    // close or complete the normal QoS 2 PUBREC -> PUBREL -> PUBCOMP sequence.
+    let mut client2 = connected(&broker, V311, b"capteur-1");
+    client2.send(&legacy_publish(b"atelier/other", 2, 4));
+    let q2 = client2.read_within(Duration::from_secs(1));
+    match q2 {
+        Read1::Closed => {}
+        Read1::Packet(0x50, body) if body == [0, 4] => {
+            client2.send(&[0x62, 2, 0, 4]);
+            let comp = client2.read_within(Duration::from_secs(1));
+            assert_eq!(
+                comp,
+                Read1::Packet(0x70, vec![0, 4]),
+                "conformance-assert: unauthorized-publish-acked-or-closed (QoS 2 PUBCOMP after PUBREC: {comp:02x?})"
+            );
+        }
+        other => panic!(
+            "conformance-assert: unauthorized-publish-acked-or-closed (QoS 2 alone: {other:02x?})"
+        ),
+    }
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
