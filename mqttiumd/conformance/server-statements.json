@@ -975,7 +975,7 @@
         ],
         "evidence_kind": "direct",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::client_ids_of_1_to_23_allowed_characters_are_accepted`): level-5 CONNECTs with ClientIDs of 23 bytes (digits, lower and upper case, three chunks of the 62 allowed characters) and of 1 byte (q, 7, Z) each get a success CONNACK (`allowed-id-accepted-v5`). Runtime mutant `client-id-limit-22`. On the mTLS listener the ClientID must also be granted to the certificate. Previous note: The decoder accepts the identifiers `plain` and `small`, and the runtime opens a session for `first` and for `second` and serves a QoS 2 exchange on them. That is four identifiers of five or six lower-case letters: lengths 1 and 23, digits and upper-case letters are not exercised, and no test sends such a CONNECT on a socket and reads CONNACK 0 (the runtime test checks the type of the CONNACK, not its reason). The tests cited before used identifiers outside the domain of the statement, a hyphen or 1,024 bytes (independent audit of 8e4303d, 21 November 2026). On the mTLS listener the ClientID must also be granted to the certificate.",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.1.3-6",

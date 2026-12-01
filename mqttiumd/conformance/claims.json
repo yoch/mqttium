@@ -6900,12 +6900,11 @@
       },
       "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0",
       "review": {
-        "verdict": "sound",
-        "source": "audit:random-sample-40-batch-2 (a8eafed7)",
-        "note": "earlier reading by independent review, batch 2 (random sample of 40) at a8eafed7, before the written bar; not judged by the full pass at ff3547fe"
+        "verdict": "weaker",
+        "source": "audit:certify-wave7 (4f2324ce)"
       },
-      "excludes": "A broker that sends a 3.1.1 QoS 1 PUBLISH with Packet Identifier 0 would fail this.",
-      "needs": "review"
+      "needs": "B",
+      "finding": "a broker that assigns nonzero identifiers at QoS 1 but emits identifier 0 at QoS 2 passes => repeat the outbound identifier check at QoS 2 and verify each replay keeps its message's original identifier."
     },
     {
       "version": "3.1.1",
@@ -7253,12 +7252,11 @@
       },
       "mutant_does": "A QoS 2 PUBLISH with DUP 1 is read as a new exchange",
       "review": {
-        "verdict": "sound",
-        "source": "audit:risk-sample-43 (4a935bef)",
-        "note": "earlier reading by independent audit, risk sample of 43 (claims-audit-codex) at 4a935bef, before the written bar; not judged by the full pass at ff3547fe"
+        "verdict": "weaker",
+        "source": "audit:certify-wave7 (4f2324ce)"
       },
-      "excludes": "A broker that treats a QoS 2 PUBLISH resent (DUP 1) before its PUBREL as a new message, delivering it onward again, would fail this.",
-      "needs": "review"
+      "needs": "B",
+      "finding": "a broker that acknowledges only the first repeat before PUBREL passes => send two repeats with the same identifier before PUBREL, require a matching PUBREC for each, and require exactly one onward delivery in total."
     },
     {
       "version": "5.0",
@@ -7511,12 +7509,11 @@
       },
       "mutant_does": "A session without a connection gets no copy",
       "review": {
-        "verdict": "sound",
-        "source": "audit:random-sample-40 (4a935bef)",
-        "note": "earlier reading by independent review, batch 1 (random sample of 40) at 4a935bef, before the written bar; not judged by the full pass at ff3547fe"
+        "verdict": "weaker",
+        "source": "audit:certify-wave7 (4f2324ce)"
       },
-      "excludes": "A broker that does not add a matching QoS 1 publication to a disconnected CleanSession 0 session, so it is missing on resumption, would fail this.",
-      "needs": "review"
+      "needs": "A",
+      "finding": "a broker that keeps only the latest publication per topic and sends it on reconnect can pass without adding the message to each matching session at ownership => establish two matching offline sessions, require successful acceptance, and inspect both sessions' obligations for that publication before either reconnects."
     },
     {
       "version": "3.1.1",
@@ -7715,11 +7712,13 @@
       "mutant_does": "An MQTT 5 ClientID of more than 22 bytes is refused as too long",
       "review": {
         "verdict": "sound",
-        "source": "audit:random-sample-40 (4a935bef)",
-        "note": "earlier reading by independent review, batch 1 (random sample of 40) at 4a935bef, before the written bar; not judged by the full pass at ff3547fe"
+        "source": "audit:certify-wave7 (4f2324ce)"
       },
-      "excludes": "A broker that refuses an MQTT 5 ClientID of 1 to 23 allowed characters (for example one of 23 bytes) would fail this.",
-      "needs": "review"
+      "excludes": "Excludes refusing the tested MQTT 5 ClientIDs at the 1-byte and 23-byte boundaries or on account of any character in the required alphanumeric alphabet.",
+      "reviewed": {
+        "by": "independent review, wave5",
+        "at": "4f2324ce"
+      }
     },
     {
       "version": "5.0",
