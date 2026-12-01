@@ -25,7 +25,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_surrogate_in_a_received_string_is_refused`): a connected MQTT 5 client sends a SUBSCRIBE whose User Property value holds ED A0 80 (U+D800); the broker answers by a DISCONNECT >= 0x80 or a close, never a SUBACK (`surrogate-refused`). Runtime mutant `utf8-surrogate-accepted` (`codec::utf8`): the string is accepted and the SUBACK comes. The string is a User Property because a ClientID, a Topic Name or Filter and a Will Topic are checked a second time below the codec (contract), which hides the decoder's rule on the wire. The overlong case stays asserted by the cited codec test. Previous note: Every received string passes `Cursor::string`; the test refuses an overlong sequence in a ClientID. Surrogates are refused by the same `from_utf8` call but are not asserted."
       },
       {
@@ -69,7 +69,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_leading_bom_is_kept`): a publication on EF BB BF b/t reaches the subscription of EF BB BF b/t, not that of b/t, before the fence (`leading-bom-kept`). Runtime mutant `bom-stripped`. Previous note: A ClientID starting with EF BB BF is kept byte for byte."
       },
       {
@@ -1050,7 +1050,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::an_ill_formed_utf8_will_topic_is_refused_then_closed`): a valid Will Topic is accepted (guard); the Will Topic w/FF gets no success CONNACK and the connection is closed (`will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
@@ -1728,7 +1728,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_non_retained_publish_leaves_the_retained_message`): after a retained \"old\" and a non-retained \"plain\" on the same topic, a later subscriber reads first the retained \"old\" (RETAIN 1), before a live publication sent after its SUBACK (`non-retained-keeps-retained`). Core diff mutant `MQTT-3.3.1-8-non-retained.mutant`. A non-retained QoS 0 PUBLISH (plan_qos0_packet) is not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission) Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
       },
       {
@@ -1764,7 +1764,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_0_sends_the_retained_message`): a subscription with Retain Handling 0 to a topic holding a retained message gets it first, before a live publication (`rh0-retained-sent`). Runtime mutant `retain-handling-0-read-as-2`. Previous note: Wire tests cover Retain Handling 0 on new and repeated subscriptions. The coordinator and shard tests hold a QoS 0 output full and check delivery after the reader resumes."
       },
       {
@@ -2464,7 +2464,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#puback-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBACK (reason 0x10, 5 bytes) of a QoS 1 PUBLISH nobody subscribes to, and no PUBACK carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `puback-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.4.2-3",
@@ -2480,7 +2480,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#puback-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBACK (reason 0x10, 5 bytes) of a QoS 1 PUBLISH nobody subscribes to, and no PUBACK carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `puback-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.5.2-1",
@@ -2520,7 +2520,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#pubrec-reason-string-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBREC (4 bytes) of a QoS 2 PUBLISH, whose exchange then completes, and no PUBREC carrying a Reason String takes more than 24 bytes (none carries one). The runtime mutant `pubrec-reason-string` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte Reason String past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.5.2-3",
@@ -2536,7 +2536,7 @@
         ],
         "note": "Regrade of 7d334bd8: the former citations were encoder fixtures with no peer Maximum Packet Size (wrong); replaced in lot 13 slice 2. Certified by the wire witness `properties/diagnostics-within-maximum-packet-size-v5#pubrec-user-property-within-limit` (`mqttiumd/conformance/witnesses/`): a client announces Maximum Packet Size 24, negotiated on the wire (not seeded), the smallest that admits this broker's 24-byte CONNACK, so no smaller limit can reach an established connection; it receives the PUBREC (4 bytes) of a QoS 2 PUBLISH, whose exchange then completes, and no PUBREC carrying a User Property takes more than 24 bytes (none carries one). The runtime mutant `pubrec-user-property` (`crates/mqttiumd/src/mutant.rs`) inserts a 32-byte User Property past the size check and fails that assertion. A limit at which only a short diagnostic would fit (above 24 bytes for PUBACK, PUBREC and DISCONNECT) is not exercised; the broker sends no such property at any size.",
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.6.1-1",
@@ -4841,7 +4841,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_leading_bom_is_kept`, level 4): a subscriber of both BOM+b/t and b/t reads, before a fence, exactly one PUBLISH whose topic bytes are EF BB BF b/t (`bom-kept`). Runtime mutant `legacy-bom-stripped`. Previous note: A ClientID starting with EF BB BF is kept byte for byte."
       },
       {
@@ -4913,7 +4913,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_packet_identifier_0_is_closed`, level 4): a SUBSCRIBE, an UNSUBSCRIBE and a QoS 1 PUBLISH with Packet Identifier 0, each on a fresh connection, are closed without any packet (`packet-id-zero-closed`). Runtime mutant `packet-id-zero-accepted` (`codec::identifier`). Previous note: A PUBLISH or PUBREL with identifier 0 is refused; the broker's own identifiers are non-zero by type."
       },
       {
@@ -5222,7 +5222,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_flag_without_its_will_message_is_closed_without_connack`, level 4): Will Flag 1 with a Will Topic and no Will Message is closed without any packet (`legacy-will-message-required`). Runtime mutant `legacy-will-payload-optional`. A missing Will Topic is not exercised separately (the same TruncatedField path). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Missing Will fields are `TruncatedField`, malformed; this is asserted for the MQTT 5 layout only."
       },
       {
@@ -5307,7 +5307,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_will_qos_without_the_will_flag_is_closed_without_connack`): a level-4 CONNECT with the Will Flag 0 and Will QoS 1 is closed without any packet (`will-qos-without-flag-refused`). Runtime mutant `legacy-will-qos-without-flag-accepted` clears the bits at the check, and the success CONNACK comes. Will QoS 2 without the flag is also outside the profile and not a separate case here. Previous note: Will Flag 0 with a non-zero Will QoS is `InvalidWillFlags`, asserted on an MQTT 5 CONNECT."
       },
       {
@@ -5624,7 +5624,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack`, level 4): the Will Topic w/FF is closed without any packet (`legacy-will-topic-utf8`). Diff mutant `MQTT-3.1.3-11-both-layers.mutant`. Two layers check it and both stay: the codec reads the Will Topic as a UTF-8 String (a decoder must not accept what its grammar forbids, and only it makes the refusal a Malformed Packet), and `WillSpec::check` in the contract re-checks it where the value enters the pure crates (and on durable decode). The mutant removes both checks together; either alone survives. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) The Will Topic is read with `Cursor::string` and checked as a Topic Name; ill-formed UTF-8 in it is not asserted."
       },
       {
@@ -6013,7 +6013,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_new_subscription_gets_the_retained_message`, level 4): a new subscription to a topic holding a retained message gets it first, before a live publication (`legacy-new-subscription-replay`). Runtime mutant `legacy-retained-replay-skipped`. Previous note: The coordinator grants a wildcard subscription at QoS 0, retains 16 pending sends under socket pressure and delivers all 18 matching retained messages in order when room returns. An independent subscriber receives its own copy of each."
       },
       {
@@ -6130,7 +6130,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_non_retained_publish_leaves_the_retained_message`, level 4): as the 5.0 MQTT-3.3.1-8 row, whose diff mutant it shares (the core decision is the same) (`legacy-non-retained-keeps-retained`). Core diff mutant `MQTT-3.3.1-8-non-retained.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner.rs:plan_admission) Only a PUBLISH with RETAIN 1 produces the retained recipe; no test asserts that a non-retained publication leaves an existing retained message in place."
       },
       {

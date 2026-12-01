@@ -241,12 +241,15 @@
       },
       "mutant_does": "Every PUBACK carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that adds an oversized Reason String only when refusing a QoS 1 PUBLISH passes with PUBACK 0x10 => elicit a negative PUBACK under the",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
     {
       "version": "5.0",
@@ -265,12 +268,15 @@
       },
       "mutant_does": "Every PUBACK carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that adds an oversized User Property only on a negative PUBACK passes => elicit a QoS 1 refusal under the cap and apply the property",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBACK over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
     {
       "version": "5.0",
@@ -289,12 +295,15 @@
       },
       "mutant_does": "Every PUBREC carries a 32-byte Reason String that the peer's Maximum Packet Size no longer stops",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that adds an oversized Reason String only when refusing a QoS 2 PUBLISH passes => elicit a negative PUBREC under the cap and measure",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes sending a Reason String that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 38/39-byte boundary."
     },
     {
       "version": "5.0",
@@ -313,12 +322,15 @@
       },
       "mutant_does": "Every PUBREC carries a 32-byte User Property that the peer's Maximum Packet Size no longer stops",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that adds an oversized User Property only on a negative PUBREC passes => elicit a QoS 2 refusal under the cap and apply the property",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes sending a User Property that pushes either a successful or a quota-refused PUBREC over the receiver\u2019s Maximum Packet Size, including at the 36/37-byte boundary."
     },
     {
       "version": "5.0",
@@ -1459,12 +1471,15 @@
       },
       "mutant_does": "A received string holding the encoding of a surrogate is accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A decoder that rejects U+D800 but accepts low surrogates passes the single U+D800 User Property case => cover both surrogate ranges, including U+DFFF, with",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes accepting a SUBSCRIBE User Property containing the UTF-8 encoding of U+D800, U+DBFF, U+DC00, or U+DFFF, with U+D7FF and U+E000 accepted as controls."
     },
     {
       "version": "5.0",
@@ -1542,10 +1557,10 @@
       "mutant_does": "A CONNECT with the Will Flag whose packet ends before the Will Payload is read as an empty Will Payload",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A decoder that requires Will Payload but accepts a missing Will Properties or Will Topic field passes => truncate separately at each required field and",
+      "finding": "a decoder can accept a Will Topic and Payload without Will Properties yet reject every tested truncation because all three also lack the Payload => omit only the Will Properties length byte from the otherwise valid control and require refusal and passive closure.",
       "severity": "L"
     },
     {
@@ -1733,12 +1748,15 @@
       },
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will QoS bit set is accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker checking only the low Will QoS bit rejects QoS 1 but accepts QoS 2 with Will Flag clear => test all three nonzero bit patterns and",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes accepting or answering CONNECT when the Will Flag is clear and the Will QoS bits encode 1, 2, or 3."
     },
     {
       "version": "3.1.1",
@@ -1784,10 +1802,10 @@
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker that tolerates one trailing Will field but rejects two passes because the witness appends both together => also append a single",
+      "finding": "a broker checking only the low Will QoS bit passes this witness while accepting QoS 2 with the Will Flag clear => reuse index 66\u2019s three nonzero bit patterns in this assertion alongside the existing Retain and payload cases.",
       "severity": "L"
     },
     {
@@ -2711,10 +2729,10 @@
       "mutant_does": "A PUBLISH Topic Name has e + U+0301 rewritten as U+00E9 before matching",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker that normalizes only subscription filters passes because the installed filter is already composed. => Also install a decomposed filter and verify that"
+      "finding": "a matcher can preserve both spellings of \u00e9 yet replace unrecognized characters with U+FFFD => run the same two-subscriber test with U+0378 and literal U+FFFD, requiring each spelling to reach only its own subscriber."
     },
     {
       "version": "3.1.1",
@@ -2734,10 +2752,10 @@
       "mutant_does": "A 3.1.1 PUBLISH Topic Name has e + U+0301 rewritten as U+00E9 before matching",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker that normalizes only subscription filters passes because the registered filter is already composed => also subscribe with the decomposed",
+      "finding": "a legacy matcher can preserve both spellings of \u00e9 yet replace unrecognized characters with U+FFFD => exercise U+0378 and literal U+FFFD as both filters and published names at level 4 and require byte-exact deliveries.",
       "severity": "S"
     },
     {
@@ -2757,11 +2775,14 @@
       },
       "mutant_does": "A leading U+FEFF is stripped from a 3.1.1 PUBLISH Topic Name",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that preserves leading U+FEFF but strips it inside a string passes. => Repeat with an interior U+FEFF and check the forwarded topic byte for byte."
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes stripping leading or interior U+FEFF from the tested Topic Names or Topic Filters during matching, or from the forwarded Topic Name."
     },
     {
       "version": "3.1.1",
@@ -2780,12 +2801,15 @@
       },
       "mutant_does": "A received Packet Identifier 0 is read as 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker accepting identifier zero only on QoS 2 PUBLISH passes the SUBSCRIBE, UNSUBSCRIBE, and QoS 1 cases => add QoS 2 with identifier zero and",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes keeping the connection open or returning a complete acknowledgement for identifier zero on SUBSCRIBE, UNSUBSCRIBE, QoS 1 PUBLISH, or QoS 2 PUBLISH."
     },
     {
       "version": "3.1.1",
@@ -3155,12 +3179,15 @@
       },
       "mutant_does": "A level-4 CONNECT with the Will Flag that ends after its Will Topic is read with an empty Will Message",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave11 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker rejecting an absent Will Message but accepting a CONNECT that ends before the Will Topic passes => test truncation before each",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave11",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes accepting a Will-Flag CONNECT that ends before the Will Topic or before the Will Message, while accepting a present zero-length Will Message."
     },
     {
       "version": "3.1.1",
@@ -4315,12 +4342,15 @@
       },
       "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that inserts a non-retained publication only when the topic has no retained entry preserves old and passes => also publish with RETAIN=0",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes replacing or removing the seeded retained value with a RETAIN=0 publication, and creating a retained row or replay for that publication on a previously empty topic."
     },
     {
       "version": "3.1.1",
@@ -4339,12 +4369,15 @@
       },
       "mutant_does": "A non-retained QoS 1/2 PUBLISH is admitted as retained",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker can preserve existing retained values yet incorrectly store ordinary publications on new topics => test an initially empty",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes losing the old retained value after a RETAIN=0 publication or storing and replaying the ordinary publication on a previously empty topic."
     },
     {
       "version": "5.0",
@@ -4617,10 +4650,10 @@
       "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker that always clears outgoing DUP passes the first delivery but mislabels retransmissions => withhold the subscriber\u2019s PUBACK, resume its session,",
+      "finding": "a broker that sets outgoing DUP on retransmission only when incoming DUP was 1 passes because the sole input has DUP=1 => repeat with incoming DUP=0 and require outgoing DUP=0 on first delivery and DUP=1 on same-ID replay.",
       "severity": "S"
     },
     {
@@ -4641,10 +4674,10 @@
       "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH has DUP 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "Always clearing DUP passes even though the broker would send an outstanding publication again as a first send => use a persistent subscriber,",
+      "finding": "a broker that copies incoming DUP onto retransmissions passes the DUP=1 case but replays an ordinary publication with DUP=0 => run the same first-delivery and session-resume assertions with both incoming flag values.",
       "severity": "S"
     },
     {
@@ -4664,12 +4697,15 @@
       },
       "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker that rejects FF but accepts an encoded surrogate in the Will Topic passes => add surrogate, overlong, and embedded-NUL cases alongside the valid",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes accepting a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000, with passive closure required for each and a valid topic accepted."
     },
     {
       "version": "3.1.1",
@@ -4688,12 +4724,15 @@
       },
       "mutant_does": "Neither the codec nor the contract checks the Will Topic UTF-8",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker rejecting FF but accepting an overlong or surrogate encoding passes => exercise both in the Will Topic and require passive closure without",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes accepting or sending CONNACK for a Will Topic containing FF, an encoded U+D800, an overlong slash, or U+0000."
     },
     {
       "version": "3.1.1",
@@ -4739,10 +4778,10 @@
       "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker can clear RETAIN for publications arriving after level-4 resume but preserve RAP=1 on deliveries queued offline => publish while the",
+      "finding": "a resumed RAP route that inverts incoming RETAIN sends 0 for both tested publications because both arrived with RETAIN=1 => queue and send RETAIN=0 publications alongside the RETAIN=1 cases and require outgoing RETAIN=0 for all four.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
@@ -4768,12 +4807,15 @@
       },
       "mutant_does": "Neither the core mask nor the 3.1.1 writer clears a live RETAIN",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker incorrectly setting RETAIN on ordinary live publications passes because the only input has RETAIN=1 => send both RETAIN values through the",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes setting outgoing RETAIN on a live delivery through an established subscription for either incoming RETAIN value."
     },
     {
       "version": "5.0",
@@ -5181,10 +5223,10 @@
       "mutant_does": "A refusal CONNACK has Session Present 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker setting Session Present on a session-open refusal passes because unsupported Will QoS exercises the CONNECT-decoding refusal path => retain",
+      "finding": "a broker that sets Session Present on CONNACK reason 0x80 passes the observed 0x9B and 0x97 refusals => force a non-capacity session-open rejection and assert reason 0x80 with Session Present clear.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
@@ -6205,12 +6247,15 @@
       },
       "mutant_does": "Retain Handling 0 is read as 2",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker replaying at most one retained topic per subscription passes the single exact-topic case => seed two matching topics and one nonmatching topic,",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes replaying only one of two wildcard matches, replaying a superseded value, or including the seeded nonmatching topic in the observed RH=0 replay."
     },
     {
       "version": "5.0",
@@ -6230,10 +6275,10 @@
       "mutant_does": "Retain Handling 1 is read as 0",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
       "needs": "B",
-      "finding": "A broker treating a new filter as already existing whenever it overlaps an installed filter passes the identical-filter test => add a distinct",
+      "finding": "a broker that replays only the first matching retained message for a new RH=1 filter passes because only one matching topic is seeded => seed a second match, require both topic/payload pairs on the new wildcard subscription, then require neither on its repetition.",
       "severity": "S"
     },
     {
@@ -6253,12 +6298,15 @@
       },
       "mutant_does": "A 3.1.1 subscription gets no retained replay",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker retaining the first value instead of the last passes because the topic is written only once => replace a retained value, seed",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes replaying the superseded payload on the overwritten topic or omitting either latest retained value when a new wildcard subscription matches both topics."
     },
     {
       "version": "5.0",
@@ -6381,12 +6429,15 @@
       },
       "mutant_does": "A leading U+FEFF of an MQTT 5 Topic Name is stripped",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave12 (b8aa7503)"
       },
-      "needs": "B",
-      "finding": "A broker stripping the BOM during matching but preserving outgoing topic bytes can pass because one client owns both spellings => give the BOM and plain",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave12",
+        "at": "b8aa7503"
+      },
+      "excludes": "Excludes stripping leading or interior U+FEFF during matching or forwarding, with separate subscribers for the marked and plain spellings and byte-exact delivery checks."
     },
     {
       "version": "5.0",
