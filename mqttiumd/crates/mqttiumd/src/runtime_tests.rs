@@ -398,7 +398,7 @@ fn with_runtime_at(
         peer.io.close();
         runtime.retiring.push(peer.io);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PATIENCE;
     for mut connection in runtime.retiring {
         while !connection.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
@@ -410,7 +410,7 @@ fn with_runtime_at(
     }
     cancel.store(true, Ordering::Relaxed);
     if let Some(shards) = runtime.shards.take() {
-        shards.shutdown(Duration::from_secs(3)).unwrap();
+        shards.shutdown(PATIENCE).unwrap();
     }
     writer.sender.send(Request::Stop).unwrap();
     while !writer.is_finished() && Instant::now() < deadline {
@@ -426,9 +426,7 @@ fn with_runtime_at(
 fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     let (socket, _) = listener.accept().unwrap();
     runtime.generation = runtime.generation.checked_next().unwrap();
     let generation = runtime.generation;
@@ -481,7 +479,7 @@ fn connect_packet(client: &[u8]) -> codec::Connect {
 // Service this preflight without fabricating, consuming or weakening the
 // authentic lifecycle result that each boundary regression retains.
 fn next_control_reply(runtime: &mut Runtime<'_>) -> ControlResponse {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -547,7 +545,7 @@ fn until_within(
 /// four-slot output lane is refilled by dispatches, and a wait for output
 /// must not depend on how the transport's thread was scheduled.
 fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u8>) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     let mut first = [0u8; 1];
     client
         .set_read_timeout(Some(Duration::from_millis(2)))
@@ -556,9 +554,7 @@ fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u
         assert!(Instant::now() < deadline, "no frame arrived");
         pump(runtime);
     }
-    client
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     read_frame(client)
 }
 
@@ -676,7 +672,7 @@ fn closing_after_an_uncollected_qos0_completion_reports_it_written_not_refused()
             .expect("actual adapter accepted QoS0 attempt")
             .0;
         assert_eq!(read_frame(&mut client).0, 0x30, "the frame was written");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.has_pending_written() {
             assert!(Instant::now() < deadline, "no completion was published");
             thread::sleep(Duration::from_millis(1));
@@ -768,7 +764,7 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
 
         // Each frame the test takes is reported written; the next ones follow.
         let mut delivered = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + PATIENCE;
         while delivered.len() < usize::from(MESSAGES) && Instant::now() < deadline {
             let frames: Vec<net::Write> = held.try_iter().collect();
             assert!(
@@ -902,7 +898,7 @@ fn check_retained_qos0_replay(version: codec::Version) {
         // Retained QoS 0 consumes pipeline within QOS0_CONSUMED_WINDOW so the
         // writer batches them into a handful of group commits instead of one
         // serial fsync per retained message.
-        until_within(runtime, Duration::from_secs(10), |r| {
+        until_within(runtime, PATIENCE, |r| {
             r.retained_output.pending(slow) == QOS0_CONSUMED_WINDOW && r.owner.outbox_is_empty()
         });
         runtime.packet(fast, 0x82, subscribe).unwrap();
@@ -1045,7 +1041,7 @@ fn burst_of_distinct_session_opens_batches_into_fewer_log_commits() {
             }
             // Collect all 12 WillBarrier replies so all 12 OpenSessionWillAt
             // inputs enter the core together and coalesce into Writer::apply_group.
-            let barrier_deadline = Instant::now() + Duration::from_secs(2);
+            let barrier_deadline = Instant::now() + PATIENCE;
             while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
                 runtime.writer_results().unwrap();
                 thread::sleep(Duration::from_millis(1));
@@ -1207,13 +1203,13 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
                     clients.push((generation, socket));
                     filled += 1;
                 }
-                until_within(runtime, Duration::from_secs(10), settled);
+                until_within(runtime, PATIENCE, settled);
                 for (generation, socket) in &mut clients {
                     let (first, body) = served_frame(runtime, socket);
                     assert_eq!((first, &body[..2]), (0x20, &[0, 0][..]));
                     runtime.packet(*generation, 0xe0, vec![]).unwrap();
                 }
-                until_within(runtime, Duration::from_secs(10), |r| {
+                until_within(runtime, PATIENCE, |r| {
                     settled(r) && clients.iter().all(|(g, _)| !r.peers.contains_key(g))
                 });
             }
@@ -1229,7 +1225,7 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
             runtime
                 .connect(resumed, connect_packet(b"r7-resume"))
                 .unwrap();
-            let barrier_deadline = Instant::now() + Duration::from_secs(2);
+            let barrier_deadline = Instant::now() + PATIENCE;
             while !runtime.will_connects.is_empty() && Instant::now() < barrier_deadline {
                 runtime.writer_results().unwrap();
                 thread::sleep(Duration::from_millis(1));
@@ -1315,7 +1311,7 @@ fn event_turn_without_scan(runtime: &mut Runtime<'_>) {
 }
 
 fn until_without_scan(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     while !condition(runtime) && Instant::now() < deadline {
         event_turn_without_scan(runtime);
         thread::sleep(Duration::from_millis(1));
@@ -1840,7 +1836,7 @@ fn a_deferred_subscription_cannot_be_overtaken_by_its_later_unsubscribe() {
         runtime
             .packet(generation, 0x82, vec![0, 2, 0, 0, 1, b'u', 1])
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime
             .inputs
             .iter()
@@ -2037,7 +2033,7 @@ fn a_3_1_1_burst_beyond_the_receive_window_is_acknowledged_not_refused() {
             let [high, low] = id.to_be_bytes();
             // The transport hands packets over one at a time; a waiting
             // publication keeps the later ones in their lane.
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             while runtime.peers[&generation].deferred_publish().is_some() {
                 assert!(
                     runtime.peers[&generation].closing().is_none(),
@@ -2067,7 +2063,7 @@ fn a_3_1_1_burst_beyond_the_receive_window_is_acknowledged_not_refused() {
             .set_read_timeout(Some(Duration::from_millis(5)))
             .unwrap();
         let mut acknowledged = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         let mut first = [0u8; 1];
         while acknowledged.len() < usize::from(BURST) {
             assert!(
@@ -2076,9 +2072,7 @@ fn a_3_1_1_burst_beyond_the_receive_window_is_acknowledged_not_refused() {
             );
             pump(runtime);
             if client.peek(&mut first).is_ok() {
-                client
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
+                client.set_read_timeout(Some(PATIENCE)).unwrap();
                 let (kind, body) = read_frame(&mut client);
                 assert_eq!(kind, 0x40, "PUBACK expected");
                 acknowledged.push(u16::from_be_bytes([body[0], body[1]]));
@@ -2126,7 +2120,7 @@ fn business_packets(lane: &VecDeque<Input>, generation: ConnectionGeneration) ->
 /// Reads the transports until `condition` holds, without giving the core
 /// any input: what the reading itself decides stays visible.
 fn read_until(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while !condition(runtime) {
         assert!(
             Instant::now() < deadline,
@@ -2382,7 +2376,7 @@ fn late_first_result(version: codec::Version, qos: u8) {
                 // seconds, with whole turns and not only the passes of
                 // `pump`.
                 std::fs::remove_file(&hold).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(20);
+                let deadline = Instant::now() + PATIENCE;
                 let mut acknowledged = Vec::new();
                 while acknowledged.len() < 2 {
                     while publishing.peek(&mut first).is_err() {
@@ -2392,9 +2386,7 @@ fn late_first_result(version: codec::Version, qos: u8) {
                         );
                         runtime.turn_at(Instant::now()).unwrap();
                     }
-                    publishing
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
+                    publishing.set_read_timeout(Some(PATIENCE)).unwrap();
                     let (kind, body) = read_frame(&mut publishing);
                     assert_eq!(kind, acknowledgement, "{case}");
                     acknowledged.push(body[1]);
@@ -2493,7 +2485,7 @@ fn pubrels_keep_the_order_of_the_pubrecs_when_an_earlier_store_result_is_late() 
                 // seconds, with whole turns and not only the passes of
                 // `pump`.
                 std::fs::remove_file(&hold).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(20);
+                let deadline = Instant::now() + PATIENCE;
                 let mut released = Vec::new();
                 while released.len() < delivered.len() {
                     while subscribed.peek(&mut first).is_err() {
@@ -2503,9 +2495,7 @@ fn pubrels_keep_the_order_of_the_pubrecs_when_an_earlier_store_result_is_late() 
                         );
                         runtime.turn_at(Instant::now()).unwrap();
                     }
-                    subscribed
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .unwrap();
+                    subscribed.set_read_timeout(Some(PATIENCE)).unwrap();
                     let (kind, body) = read_frame(&mut subscribed);
                     assert_eq!(kind, 0x62, "{case}: PUBREL expected");
                     released.push(body[..2].to_vec());
@@ -2691,9 +2681,7 @@ fn a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit() {
                 );
                 pump(runtime);
             }
-            client
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
             let (kind, body) = read_frame(&mut client);
             assert_eq!((kind, &body[..2]), (0x40, &[0, id][..]));
             quiet(runtime);
@@ -2703,7 +2691,7 @@ fn a_write_confirmation_alone_takes_up_a_publication_that_waits_for_a_credit() {
                 "publication {id} still holds the credit until its PUBACK is confirmed"
             );
             // The receipt alone: no answer of the store follows it.
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + PATIENCE;
             while forward(&held) == 0 {
                 assert!(
                     Instant::now() < deadline,
@@ -2883,6 +2871,7 @@ fn capacity_blocked_publish_does_not_starve_another_clients_release_or_result() 
         runtime.packet(second, 0x34, publish_body(8)).unwrap();
         runtime.packet(first, 0x62, vec![0, 7]).unwrap();
         runtime.drain_inputs().unwrap();
+        // Kept under CAPACITY_WAIT: a close of the blocked peer must not free the PUBREL.
         let deadline = Instant::now() + Duration::from_secs(1);
         while runtime.owner.exchange(first_session, packet_id).is_some()
             && Instant::now() < deadline
@@ -2911,7 +2900,7 @@ fn concatenated_fresh_connect_and_publish_wait_for_confirmed_session_creation() 
         ];
         bytes.extend_from_slice(&publish_body(7));
         client.write_all(&bytes).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while runtime.session_requests.is_empty() && Instant::now() < deadline {
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
@@ -2990,7 +2979,7 @@ fn closing_transport_reconciles_late_commit_without_acknowledging_after_disconne
 
         // Reconcile the actual commit without collecting the refusal's socket
         // receipt: this establishes the precise closing-but-not-removed phase.
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.inflight.is_empty() && Instant::now() < deadline {
             runtime.writer_results().unwrap();
             thread::sleep(Duration::from_millis(1));
@@ -3284,7 +3273,7 @@ fn a_received_puback_can_precede_publication_of_its_network_progress() {
             r.frames.values().any(|p| p.kind == FrameKind::Puback)
         });
         assert_eq!(read_frame(&mut client), (0x40, unmatched(8)));
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.wire_progress_is_waiting() && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(1));
@@ -3377,7 +3366,7 @@ fn a_new_identifier_progresses_while_the_old_core_ack_receipt_is_held() {
         let mut bytes = vec![0x32, 7];
         bytes.extend_from_slice(&publish_body(9));
         client.write_all(&bytes).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline
             && runtime
                 .peers
@@ -3439,7 +3428,7 @@ fn a_peer_reuses_qos1_identifier_before_the_old_internal_written_receipt() {
             "a new internal operation was submitted"
         );
         let new_operation = *runtime.inflight.values().next().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while runtime.frames.contains_key(&old) && Instant::now() < deadline {
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
@@ -4133,7 +4122,7 @@ fn a_saturated_four_slot_output_retains_the_committed_puback_until_terminal_fail
             &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
             blocked.into(),
         );
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.inflight.is_empty() && Instant::now() < deadline {
             runtime.writer_results().unwrap();
             thread::sleep(Duration::from_millis(1));
@@ -4223,7 +4212,7 @@ fn concatenated_subscription_waits_for_connack(known: bool) {
         client
             .write_all(&connect_then_subscribe(client_id))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.inputs.iter().any(|input| matches!(input, Input::OpenSessionWillAt { connection, .. } | Input::OpenSession { connection, .. } | Input::OpenSessionAt {connection,..} if *connection == generation))
             && Instant::now() < deadline
         {
@@ -4262,9 +4251,7 @@ fn concatenated_subscription_waits_for_connack(known: bool) {
         }
         runtime.drain_inputs().unwrap();
         until(runtime, |r| !r.peers.contains_key(&generation));
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
+        client.set_read_timeout(Some(PATIENCE)).unwrap();
         let (kind, body) = read_frame(&mut client);
         assert_eq!(kind, 0x20, "CONNACK must be the first server packet");
         assert_eq!(body[0], u8::from(known), "accurate Session Present");
@@ -4288,7 +4275,7 @@ fn a_framed_publish_waiting_for_connack_keeps_its_reader_expiry_origin() {
         frames.truncate(2 + usize::from(frames[1]));
         frames.extend_from_slice(&[0x31, 10, 0, 1, b't', 5, 2, 0, 0, 0, 1, b'v']);
         client.write_all(&frames).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while runtime.peers[&generation].held_packet().is_none() {
             runtime.connections().unwrap();
             assert!(
@@ -4380,7 +4367,7 @@ fn the_largest_client_topic_fits_the_journal_record_budget() {
                         .any(|line| line.contains(kind) && line.contains("\u{1D11E}\u{1D11E}"))
                 })
         };
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + PATIENCE;
         while !both(&path) && Instant::now() < deadline {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
@@ -4421,7 +4408,7 @@ fn a_regressed_reader_sample_is_not_reclassified_as_message_expiration() {
         let mut connect = connect_then_subscribe(b"expiry-reader-regression");
         connect.truncate(2 + usize::from(connect[1]));
         client.write_all(&connect).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].pending {
             runtime.connections().unwrap();
             assert!(Instant::now() < deadline, "reader did not frame CONNECT");
@@ -4604,7 +4591,7 @@ fn collection_reply_keeps_reserved_owner_input_capacity_under_business_pressure(
                 session: SessionId::new(999),
             });
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         let mut result = Ok(());
         while !runtime.owner.collection_ready() && Instant::now() < deadline {
             result = runtime.writer_results();
@@ -4627,7 +4614,7 @@ fn collection_reply_keeps_reserved_owner_input_capacity_under_business_pressure(
 }
 
 fn finish_startup_writer(writer: &mut Writer) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PATIENCE;
     if !writer.is_finished() {
         let _ = writer.sender.send(Request::Stop);
     }
@@ -4839,7 +4826,7 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
         Writer::spawn(path.clone(), events.clone(), hooks.clone(), cancel.clone()).unwrap();
     let (result, cancelled_at) = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(3);
+            let deadline = Instant::now() + PATIENCE;
             let mut hit = false;
             while Instant::now() < deadline {
                 if std::fs::read_to_string(&event_path)
@@ -4926,7 +4913,7 @@ fn a_qos0_drop_counted_while_the_shards_stop_reaches_the_last_counters_record() 
     .unwrap();
     let result = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + PATIENCE;
             while Instant::now() < deadline
                 && !std::fs::read_to_string(&event_path)
                     .unwrap()
@@ -5019,7 +5006,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
     .unwrap();
     let (result, client) = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + PATIENCE;
             let address = loop {
                 assert!(Instant::now() < deadline, "the run never became ready");
                 let ready = std::fs::read_to_string(&event_path)
@@ -5037,9 +5024,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
                 thread::sleep(Duration::from_millis(2));
             };
             let mut client = TcpStream::connect(address).unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
             // MQTT 3.1.1, Clean Session: the session ends with its binding.
             let id = b"b4-zero";
             let mut body = vec![
@@ -5079,7 +5064,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
                     // One connection ends the blocking accept; the acceptor
                     // reads the stop and closes its lane without sending.
                     let _ = TcpStream::connect_timeout(&address, Duration::from_millis(200));
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let deadline = Instant::now() + PATIENCE;
                     while !acceptor.handle.is_finished() && Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -5124,7 +5109,7 @@ fn a_stop_seen_by_the_acceptor_first_still_finishes_zero_expiry_sessions() {
 
 /// The address a run under test announced in its `ready` record.
 fn ready_address(event_path: &Path) -> SocketAddr {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         assert!(Instant::now() < deadline, "the run never became ready");
         let ready = std::fs::read_to_string(event_path)
@@ -5196,7 +5181,7 @@ fn a_lost_store_result_record_fails_the_run_and_journals_no_clean_stop() {
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             client.write_all(&connect_v311(b"b5-kept", false)).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + PATIENCE;
             while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -5382,9 +5367,7 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
         let watcher = scope.spawn(|| {
             let address = ready_address(&event_path);
             let mut client = TcpStream::connect(address).unwrap();
-            client
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
             client.write_all(&connect_v311(b"l14-kept", false)).unwrap();
             let mut connack = [0; 4];
             client.read_exact(&mut connack).unwrap();
@@ -5421,7 +5404,7 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
                     .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
                     .any(|e| e["kind"] == "shutdown_step" && e["details"]["step"] == step)
             };
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = Instant::now() + PATIENCE;
             while !(controls.join("held-ordinary").exists() && journal_has("writer_stop_accepted"))
                 && Instant::now() < deadline
             {
@@ -5432,7 +5415,7 @@ fn a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop(
                 "the writer was not held after Stop was accepted"
             );
             drop(release);
-            let submitted = probed.recv_timeout(Duration::from_secs(2));
+            let submitted = probed.recv_timeout(PATIENCE);
             std::fs::remove_file(controls.join("hold-ordinary")).unwrap();
             submitted
         });
@@ -5724,7 +5707,7 @@ fn a_writer_that_answers_stop_at_its_deadline_has_its_answer_counted() {
                 "the writer was not held on Stop at its deadline"
             );
             std::fs::remove_file(released.join("hold-ordinary")).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             while !writer.is_finished() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -5783,7 +5766,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
             });
         }
         runtime.packet(generation, 0x32, publish_body(1)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime
             .owner
             .receipt_status()
@@ -5849,7 +5832,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
                 session: SessionId::new(999),
             });
         }
-        let committed_by = Instant::now() + Duration::from_secs(2);
+        let committed_by = Instant::now() + PATIENCE;
         while !mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
             .unwrap()
             .receipt_frontiers
@@ -5867,7 +5850,7 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
                 .any(|f| f.through.get() == 64),
             "the precise closure must really commit before the input-pressure check"
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         let mut result = Ok(());
         while !runtime
             .control_inputs
@@ -5922,7 +5905,7 @@ fn a_full_maintenance_input_lane_leaves_the_real_reply_in_reserved_transport() {
         for _ in 0..crate::writer::CONTROL_QUEUE {
             runtime.queue(Input::MaintainReceipts).unwrap();
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while mqttiumd_store_sqlite::SqliteStore::inspect(&path.join("store.sqlite"))
             .unwrap()
             .receipt_frontiers
@@ -5958,7 +5941,7 @@ fn a_full_maintenance_input_lane_leaves_the_real_reply_in_reserved_transport() {
                     .writer
                     .threaded_mut()
                     .receiver
-                    .recv_timeout(Duration::from_secs(2)),
+                    .recv_timeout(PATIENCE),
                 Ok(Response::Recovery(Ok(_)))
             ));
         }
@@ -5985,7 +5968,7 @@ fn dequeue_puback(
 ) -> Input {
     let [high, low] = packet_id.to_be_bytes();
     client.write_all(&[0x40, 2, high, low]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         runtime.connections().unwrap();
         if let Some(index) = runtime.ack_inputs.iter().position(|input| {
@@ -6031,7 +6014,7 @@ fn until_publish_was_accepted(
     path: &Path,
     generation: ConnectionGeneration,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         pump(runtime);
         let events = std::fs::read_to_string(path.join("events.jsonl")).unwrap();
@@ -6130,7 +6113,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
         phase: &str,
         condition: impl Fn(&Runtime<'_>) -> bool,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !condition(runtime) && Instant::now() < deadline {
             pump(runtime);
             thread::sleep(Duration::from_millis(1));
@@ -6230,7 +6213,7 @@ fn stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connectio
         // keep a copy of the already correlated fact for a later replay.
         let observed_before = runtime.puback_observation;
         old.write_all(&[0x40, 2, 0, 1]).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while runtime.puback_observation == observed_before && Instant::now() < deadline {
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
@@ -6418,7 +6401,7 @@ fn until_without_socket_receipts(
     runtime: &mut Runtime<'_>,
     condition: impl Fn(&Runtime<'_>) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     while !condition(runtime) && Instant::now() < deadline {
         turn_without_socket_receipts(runtime);
         thread::sleep(Duration::from_millis(1));
@@ -6474,7 +6457,7 @@ fn observed_puback_copy_and_actual_old_callbacks_cannot_finish_a_reused_identifi
         runtime.queue(original).unwrap();
         runtime.drain_inputs().unwrap();
         let mut old_finish = None;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             runtime.writer_results().unwrap();
             for input in &runtime.inputs {
@@ -7364,7 +7347,7 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
             runtime.close(*generation, "test_closing_backlog").unwrap();
         }
         assert_eq!(runtime.closing_inputs.len(), 14);
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.retiring.is_empty() && Instant::now() < deadline {
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
@@ -7457,7 +7440,7 @@ fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
                 retained = true;
                 break;
             }
-            let deadline = Instant::now() + Duration::from_secs(1);
+            let deadline = Instant::now() + PATIENCE;
             while !runtime.frames.is_empty() && Instant::now() < deadline {
                 runtime.connections().unwrap();
                 thread::sleep(Duration::from_millis(1));
@@ -7518,7 +7501,7 @@ fn graceful_shutdown_finishes_zero_sessions_and_preserves_persistent_state() {
         until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
         assert_eq!(read_frame(&mut kept).0, 0x90);
         let persistent_sid = runtime.peers[&persistent].session.unwrap();
-        runtime.shutdown_sessions(Duration::from_secs(2)).unwrap();
+        runtime.shutdown_sessions(PATIENCE).unwrap();
         let durable =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(
@@ -7815,7 +7798,7 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
         clock.set(sample(1_000_000_000));
         let (sub2, mut sub2_client) = peer(runtime);
         runtime.connect(sub2, sub_connect).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.owner.session_status().lifecycle_pending && Instant::now() < deadline {
             if let Ok(response) = runtime
                 .writer
@@ -8586,9 +8569,7 @@ fn stays_silent(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> bool {
         pump(runtime);
         silent = !client.peek(&mut first).is_ok_and(|read| read > 0);
     }
-    client
-        .set_read_timeout(Some(Duration::from_secs(1)))
-        .unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
     silent
 }
 
@@ -8952,9 +8933,7 @@ fn tls_test_peer(
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
     let (server, _) = listener.accept().unwrap();
     let (generation, previous_client) = peer(runtime);
     drop(previous_client);
@@ -9023,7 +9002,7 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
         client.write_all(&[0x40, 2, 0, 1]).unwrap();
         client.flush().unwrap();
         let mut first_ack = VecDeque::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while first_ack.is_empty() && Instant::now() < deadline {
             inbox.drain_into(&mut first_ack, 4);
             thread::sleep(Duration::from_millis(1));
@@ -9037,7 +9016,7 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
         // With 0 ACK credit left, a PINGREQ must still be read and reach the coordinator.
         client.write_all(&[0xc0, 0]).unwrap();
         client.flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while !incoming
             .iter()
             .any(|p| matches!(p, net::Incoming::Packet { first: 0xc0, .. }))
@@ -9074,7 +9053,7 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
         // Release the credit held by the first PUBACK -> second PUBACK reaches the shard
         // and DISCONNECT reaches the coordinator.
         first_ack.clear();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while (more_acks.is_empty() || incoming.is_empty()) && Instant::now() < deadline {
             inbox.drain_into(&mut more_acks, 4);
             runtime.peers[&generation]
@@ -9109,7 +9088,7 @@ fn a_tls_burst_that_fits_one_read_costs_one_read_and_one_eagain() {
         let (generation, mut client) = tls_test_peer(runtime, directory);
         let mut incoming = VecDeque::new();
         let until = |runtime: &mut Runtime<'_>, incoming: &mut VecDeque<net::Incoming>, n| {
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + PATIENCE;
             while incoming
                 .iter()
                 .filter(|p| matches!(p, net::Incoming::Packet { first: 0xc0, .. }))
@@ -9174,7 +9153,7 @@ fn a_tls_read_interrupted_after_a_short_read_is_asked_again() {
             .script_reads(&[net::ScriptedRead::AtMost(5), net::ScriptedRead::Interrupted]);
         client.write_all(&[0xc0, 0]).unwrap();
         client.flush().unwrap();
-        let deadline = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + PATIENCE;
         while incoming.is_empty() && Instant::now() < deadline {
             runtime.peers[&generation]
                 .io
@@ -9228,7 +9207,7 @@ fn tls_terminal_writer_cannot_discard_an_already_decoded_normal_disconnect() {
             Some(net::Incoming::Packet { first: 0xe0, .. })
         ));
         client.sock.shutdown(std::net::Shutdown::Both).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
@@ -10007,12 +9986,12 @@ fn direct_volatile_store_commits_inline_and_saves_snapshot() {
     assert!(body.ends_with(b"ok"));
 
     // Cleanly close peers and persist atomic SQLite snapshot on finish().
-    runtime.shutdown_sessions(Duration::from_secs(2)).unwrap();
+    runtime.shutdown_sessions(PATIENCE).unwrap();
     for (_, p) in std::mem::take(&mut runtime.peers) {
         p.io.close();
         runtime.retiring.push(p.io);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + PATIENCE;
     for mut p in std::mem::take(&mut runtime.retiring) {
         while !p.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
