@@ -302,6 +302,44 @@ impl Client {
         closed
     }
 
+    /// The next packet, or the close, if either starts within `limit`;
+    /// `None` when the broker stays silent until then. Nothing is sent.
+    fn read_within(&mut self, limit: Duration) -> Option<Read1> {
+        let deadline = Instant::now() + limit;
+        let started = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            self.stream.set_read_timeout(Some(left)).unwrap();
+            match self.stream.peek(&mut [0u8; 1]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break false;
+                }
+                // A byte, the end of stream or a reset: `read` decides which.
+                _ => break true,
+            }
+        };
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        started.then(|| self.read())
+    }
+
+    /// The packets read until the broker closes the connection or
+    /// `deadline` passes, and whether it closed it by then.
+    fn until_closed(&mut self, deadline: Instant) -> (Vec<Read1>, bool) {
+        let mut read = Vec::new();
+        loop {
+            match self.read_within(deadline.saturating_duration_since(Instant::now())) {
+                Some(Read1::Closed) => return (read, true),
+                Some(packet) => read.push(packet),
+                None => return (read, false),
+            }
+        }
+    }
+
     fn read(&mut self) -> Read1 {
         let mut first = [0u8; 1];
         if self.read_exact(&mut first).is_err() {
@@ -943,6 +981,43 @@ fn refused_after(refused: &[u8], client_id: &[u8]) -> (Read1, Read1, Duration) {
     (disconnect, after, at.elapsed())
 }
 
+/// The time a refusal has to be read and the connection closed.
+const REFUSAL_BOUND: Duration = Duration::from_secs(1);
+
+/// Opens a level-5 connection with `connect` (Keep Alive 60 s) and, once a
+/// success CONNACK answers it, writes `refused`; without `refused`, the
+/// CONNECT is the refused packet. Returns the packets read and whether the
+/// broker closed the connection, both by one deadline taken before the
+/// refused bytes are written, `REFUSAL_BOUND` later (for a refused CONNECT,
+/// before the connection is opened). No other clock of the broker can close
+/// the connection by then: neither the CONNECT deadline, 3 s from the
+/// accept, nor Keep Alive, 90 s after the last packet.
+fn refusal_within(connect: &[u8], refused: Option<&[u8]>) -> (Vec<Read1>, bool) {
+    let broker = Broker::start();
+    let mut deadline = Instant::now() + REFUSAL_BOUND;
+    let mut client = Client::open(&broker);
+    client.send(connect);
+    if let Some(refused) = refused {
+        let read = client.read();
+        assert!(
+            is_success(&read),
+            "conformance-guard: connected ({read:02x?})"
+        );
+        deadline = Instant::now() + REFUSAL_BOUND;
+        client.send(refused);
+    }
+    client.until_closed(deadline)
+}
+
+/// The packet type and reason code of a CONNACK or a DISCONNECT.
+fn reason_of(read: &Read1) -> Option<(u8, u8)> {
+    match read {
+        Read1::Packet(0x20, body) => body.get(1).map(|reason| (0x20, *reason)),
+        Read1::Packet(0xe0, body) => body.first().map(|reason| (0xe0, *reason)),
+        _ => None,
+    }
+}
+
 #[test]
 fn a_malformed_packet_closes_the_connection() {
     // A malformed body, a Protocol Error, and a malformed fixed header (a
@@ -955,14 +1030,15 @@ fn a_malformed_packet_closes_the_connection() {
         (subscribe_request(V5, 1, b"e/t", 0x03), 0x82),
         (fixed_header, 0x81),
     ] {
-        let (disconnect, after, elapsed) = refused_after(&refused, b"malformed-closed");
+        let (read, closed) =
+            refusal_within(&connect_v5(0x02, &[], b"malformed-closed"), Some(&refused));
         assert!(
-            matches!(&disconnect, Read1::Packet(0xe0, body) if body.first() == Some(&reason)),
-            "conformance-guard: disconnect-reason ({reason:#04x} expected for {refused:02x?}: {disconnect:02x?})"
+            read.iter().all(|r| reason_of(r) == Some((0xe0, reason))),
+            "conformance-guard: disconnect-reason ({reason:#04x} expected for {refused:02x?}: {read:02x?})"
         );
         assert!(
-            after == Read1::Closed && elapsed < Duration::from_millis(500),
-            "conformance-assert: malformed-closed ({refused:02x?}: {after:02x?} after {elapsed:?})"
+            read.len() == 1 && closed,
+            "conformance-assert: malformed-closed ({refused:02x?}: read {read:02x?}, closed {closed}, within {REFUSAL_BOUND:?} of the write)"
         );
     }
 }
@@ -1106,9 +1182,22 @@ fn a_session_whose_expiry_passed_is_discarded() {
     );
     let original = session_of(&durable_state(&broker), b"short-session").unwrap();
     // While the client stays offline: once its 1 s have passed, the session,
-    // its route and its debt are gone, and a later publication on its filter
-    // is owed to no session.
-    state_until(&broker, |state| !state.sessions.contains_key(&original));
+    // its route and its debt are gone before anything else is published, and
+    // a later publication on its filter is owed to no session.
+    let discarded = |state: &DurableState| {
+        let remnant = session_view(state, original);
+        !state.sessions.contains_key(&original)
+            && session_of(state, b"short-session").is_none()
+            && remnant.routes.is_empty()
+            && remnant.owed.is_empty()
+    };
+    let expired = state_until(&broker, discarded);
+    assert!(
+        discarded(&expired),
+        "conformance-assert: expired-session-discarded (before the next publication, session {original:?} recorded {}, its store {:?})",
+        expired.sessions.contains_key(&original),
+        session_view(&expired, original)
+    );
     publish_acknowledged(&mut publisher, V5, 2, b"ex/t", &[], b"after-expiry");
     let offline = durable_state(&broker);
     let remnant = session_view(&offline, original);
@@ -1203,8 +1292,9 @@ fn within_receive_maximum(maximum: u16, publications: &[u8], client_id: &[u8]) -
 /// The QoS 2 half of the Receive Maximum: each slot of the window is held
 /// by a QoS 2 exchange past its positive PUBREC and its PUBREL, and
 /// `completed` of them are then finished by a PUBCOMP, with two more
-/// publications queued than the window holds. Over ten marker rounds, no
-/// more PUBLISHes replace them than PUBCOMPs were sent.
+/// publications queued than the window holds. No PUBLISH replaces them
+/// before a PUBCOMP, and over ten marker rounds after, no more than
+/// PUBCOMPs were sent.
 #[test]
 fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
     for (maximum, completed) in [(1u16, 0usize), (2, 1)] {
@@ -1222,26 +1312,38 @@ fn an_unfinished_qos2_exchange_stays_within_the_receive_maximum() {
             subscriber.send(&packet(0x50, &id));
             ids.push(id);
         }
-        // Until every PUBREL is read, any PUBLISH is a replacement.
-        let (mut replacements, mut released) = (0, 0);
+        // Before any PUBCOMP, through the PUBRELs and ten marker rounds after
+        // them, any PUBLISH is a replacement, and none may come.
+        let (mut early, mut released) = (0, 0);
         while released < ids.len() {
             match subscriber.read() {
                 Read1::Packet(0x62, body) if ids.contains(&[body[0], body[1]]) => released += 1,
-                Read1::Packet(first, _) if first >> 4 == 3 => replacements += 1,
+                Read1::Packet(first, _) if first >> 4 == 3 => early += 1,
                 other => panic!("conformance-guard: pubrel-read ({other:02x?})"),
             }
         }
+        let rounds = |subscriber: &mut Client, publisher: &mut Client| {
+            (0..10)
+                .map(|_| {
+                    let sent = marker_round(subscriber, publisher, V5, b"rm/marker", false).len();
+                    std::thread::sleep(Duration::from_millis(50));
+                    sent
+                })
+                .sum::<usize>()
+        };
+        early += rounds(&mut subscriber, &mut publisher);
+        // Then one replacement at most for each PUBCOMP.
         for id in &ids[..completed] {
             subscriber.send(&packet(0x70, id));
         }
-        for _ in 0..10 {
-            replacements +=
-                marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let late = if completed > 0 {
+            rounds(&mut subscriber, &mut publisher)
+        } else {
+            0
+        };
         assert!(
-            replacements <= completed,
-            "conformance-assert: qos2-within-receive-maximum ({replacements} sent after {completed} PUBCOMP, maximum {maximum})"
+            early == 0 && late <= completed,
+            "conformance-assert: qos2-within-receive-maximum ({early} sent before any PUBCOMP, {late} after {completed} PUBCOMP, maximum {maximum})"
         );
     }
 }
@@ -1335,6 +1437,43 @@ fn unacknowledged_publishes_stay_within_the_receive_maximum() {
             "conformance-assert: within-receive-maximum ({count} of QoS {publications:?} sent unanswered, maximum 1)"
         );
     }
+    // At the maximum of 2, one delivery of each QoS fills the window. A
+    // PUBREC 0x80 ends the QoS 2 exchange alone: while the QoS 1 delivery
+    // stays unanswered, one of the two publications queued may follow, not
+    // both.
+    let broker = Broker::start();
+    let mut subscriber = receive_maximum_subscriber(&broker, 2, b"rm-negative");
+    let mut publisher = connected(&broker, V5, b"rm-publisher");
+    for (id, qos) in (1..).zip([1, 2, 1, 2]) {
+        publish_at(&mut publisher, qos, id, b"rm/t", b"q");
+    }
+    let window = [
+        unanswered(&mut subscriber, V5),
+        unanswered(&mut subscriber, V5),
+    ];
+    let qos = window.each_ref().map(|read| (read.first >> 1) & 3);
+    assert!(
+        qos.contains(&1) && qos.contains(&2),
+        "conformance-guard: window-of-each-qos ({qos:?})"
+    );
+    let ended = window
+        .iter()
+        .find(|read| (read.first >> 1) & 3 == 2)
+        .and_then(|read| read.packet_id)
+        .expect("conformance-guard: qos-2-identifier");
+    let mut pubrec = ended.to_be_bytes().to_vec();
+    pubrec.push(0x80);
+    subscriber.send(&packet(0x50, &pubrec));
+    let mut replacements = 0;
+    for _ in 0..10 {
+        replacements +=
+            marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        replacements <= 1,
+        "conformance-assert: within-receive-maximum ({replacements} sent after a PUBREC 0x80 with the QoS 1 delivery unanswered, maximum 2)"
+    );
 }
 
 #[test]
@@ -1351,9 +1490,10 @@ fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
 
 #[test]
 fn a_send_quota_at_zero_sends_no_qos1_publish() {
-    // A QoS 1 delivery takes the only slot; the next, at QoS 1 or 2, waits.
-    for publications in [[1, 1], [1, 2]] {
-        let count = within_receive_maximum(1, &publications, b"rm-zero");
+    // A QoS 1 delivery takes the only slot and the next, at QoS 1 or 2,
+    // waits; then a QoS 2 delivery takes it, and one at each QoS waits.
+    for publications in [&[1, 1][..], &[1, 2], &[2, 1, 2]] {
+        let count = within_receive_maximum(1, publications, b"rm-zero");
         assert!(
             count == 1,
             "conformance-assert: quota-zero-stops ({count} of QoS {publications:?} sent with one unanswered, maximum 1)"
@@ -1466,29 +1606,48 @@ fn a_redelivered_publish_has_dup_1() {
     );
 }
 
+/// A CONNECT with Will Flag 1 and Will QoS 2 (beyond the profile), with the
+/// property bytes `properties`.
+fn will_qos_2_connect(properties: &[u8]) -> Vec<u8> {
+    let mut body = connect_v5(0x02 | 0x04 | 0x10, properties, b"will-qos-2")[2..].to_vec();
+    body.push(0);
+    bytes_field(b"w/t", &mut body);
+    bytes_field(b"gone", &mut body);
+    packet(0x10, &body)
+}
+
+/// MQTT-4.13.2-1, each refusal by a reason of 0x80 or more that a client can
+/// cause: a CONNACK 0x9B, the same refusal with no room for its five bytes
+/// (Maximum Packet Size 4), and a DISCONNECT 0x81 and 0x82 to a connected
+/// client. Every server DISCONNECT has four bytes, fewer than a success
+/// CONNACK, so no Maximum Packet Size suppresses one on a connection that
+/// got its CONNACK.
 #[test]
 fn a_connack_refusal_closes_the_connection() {
-    // Will Flag 1, Will QoS 2 (beyond the profile): CONNACK 0x9B. Then the
-    // same CONNECT with a Maximum Packet Size of 4, which leaves no room for
-    // the five bytes of that CONNACK: the connection is closed all the same.
-    for (properties, answered) in [(&[][..], true), (&[0x27, 0, 0, 0, 4][..], false)] {
-        let broker = Broker::start();
-        let mut client = Client::open(&broker);
-        let mut body = connect_v5(0x02 | 0x04 | 0x10, properties, b"will-qos-2")[2..].to_vec();
-        body.push(0);
-        bytes_field(b"w/t", &mut body);
-        bytes_field(b"gone", &mut body);
-        client.send(&packet(0x10, &body));
-        if answered {
-            let refused = client.read();
-            assert!(
-                matches!(&refused, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x9b),
-                "conformance-guard: connack-0x9b ({refused:02x?})"
-            );
-        }
+    let connect = connect_v5(0x02, &[], b"refused-after-connack");
+    for (stimulus, refused, expected) in [
+        (will_qos_2_connect(&[]), None, Some((0x20, 0x9b))),
+        (will_qos_2_connect(&[0x27, 0, 0, 0, 4]), None, None),
+        (
+            connect.clone(),
+            Some(subscribe_request(V5, 1, b"e/t", 0xc0)),
+            Some((0xe0, 0x81)),
+        ),
+        (
+            connect,
+            Some(subscribe_request(V5, 1, b"e/t", 0x03)),
+            Some((0xe0, 0x82)),
+        ),
+    ] {
+        let (read, closed) = refusal_within(&stimulus, refused.as_deref());
         assert!(
-            client.closed_within(Duration::from_secs(1)),
-            "conformance-assert: refusal-connack-closes (Maximum Packet Size property {properties:02x?})"
+            read.iter()
+                .all(|r| expected.is_some_and(|e| reason_of(r) == Some(e))),
+            "conformance-guard: refusal-reason ({expected:02x?} expected: {read:02x?})"
+        );
+        assert!(
+            read.len() == usize::from(expected.is_some()) && closed,
+            "conformance-assert: refusal-connack-closes (refusal {expected:02x?}: read {read:02x?}, closed {closed}, within {REFUSAL_BOUND:?} of the refused packet)"
         );
     }
 }
@@ -1573,8 +1732,16 @@ fn legacy_outgoing_identifiers_are_non_zero_and_unused() {
         ids.iter().all(|id| *id != 0),
         "conformance-assert: legacy-identifiers-non-zero ({sent:02x?})"
     );
+    // Each header carries the QoS its message was published and granted at.
+    let at_its_qos = |first: u8, payload: &[u8]| {
+        OUTSTANDING
+            .iter()
+            .any(|(_, qos, sent)| *sent == payload && (first >> 1) & 3 == *qos)
+    };
     assert!(
-        sent.iter().all(|(first, _, _)| first & 0x08 == 0) && all_distinct(&ids),
+        sent.iter()
+            .all(|(first, _, payload)| first & 0x08 == 0 && at_its_qos(*first, payload))
+            && all_distinct(&ids),
         "conformance-assert: legacy-identifiers-unused (first sends {sent:02x?})"
     );
     drop(subscriber);
@@ -1593,9 +1760,9 @@ fn legacy_outgoing_identifiers_are_non_zero_and_unused() {
     assert!(
         replays.len() == sent.len()
             && sent.iter().all(|(_, id, payload)| {
-                replays
-                    .get(payload)
-                    .is_some_and(|(first, again)| first & 0x08 != 0 && again == id)
+                replays.get(payload).is_some_and(|(first, again)| {
+                    first & 0x08 != 0 && at_its_qos(*first, payload) && again == id
+                })
             }),
         "conformance-assert: legacy-identifiers-unused (first sends {sent:02x?}, replays {replays:02x?})"
     );
@@ -2221,8 +2388,11 @@ fn a_message_is_added_to_a_legacy_offline_session() {
             "conformance-guard: disconnected"
         );
     }
+    // Published and acknowledged over level 4; the level-5 publisher only
+    // sends the markers after the reconnections.
+    let mut legacy_publisher = connected(&broker, V311, b"legacy-offline-legacy-publisher");
+    publish_acknowledged(&mut legacy_publisher, V311, 4, b"lo/t", &[], b"owed");
     let mut publisher = connected(&broker, V5, b"legacy-offline-publisher");
-    publish_acknowledged(&mut publisher, V5, 4, b"lo/t", &[], b"owed");
     // Before either reconnects, each session holds its own copy.
     let owed_by = |state: &DurableState| {
         clients.map(|client_id| session_of(state, client_id).map(|s| session_view(state, s).owed))
@@ -2606,13 +2776,15 @@ fn a_copy_whose_message_expiry_passed_offline_is_not_delivered() {
     );
 }
 
-/// MQTT-3.3.2-6: a copy held for an offline session, published with a
-/// Message Expiry Interval of 600 s, is delivered with the interval minus
-/// the whole seconds it waited, bounded from the client's own clock. Held
-/// about 0.3 s, then about 2.3 s, it is due with 600, then with about 598:
-/// a fixed decrement, or none, misses one of the two.
+/// MQTT-3.3.2-6: copies held for an offline session, published with a
+/// Message Expiry Interval of 600 s and of 10 s, are each delivered with
+/// their own interval minus the whole seconds they waited, bounded from the
+/// client's own clock. Held about 0.3 s, then about 2.3 s, they are due with
+/// 600 and 10, then with about 598 and 8: a fixed decrement, none, or one
+/// taken from 600 whatever the interval received, misses one of them.
 #[test]
 fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
+    const HELD: [(u32, &[u8]); 2] = [(600, b"long"), (10, b"short")];
     for hold in [Duration::from_millis(300), Duration::from_millis(2300)] {
         let broker = Broker::start();
         let (mut first, _) = session(&broker, 0x02, b"remaining-client");
@@ -2621,36 +2793,37 @@ fn a_held_copy_is_delivered_with_its_remaining_message_expiry() {
         std::thread::sleep(Duration::from_millis(300));
         let mut publisher = connected(&broker, V5, b"remaining-publisher");
         let sent = Instant::now();
-        publish_acknowledged(
-            &mut publisher,
-            V5,
-            1,
-            b"rx/t",
-            &[0x02, 0, 0, 0x02, 0x58],
-            b"waited",
-        );
+        for (id, (interval, payload)) in (1..).zip(HELD) {
+            let mut expiry = vec![0x02];
+            expiry.extend_from_slice(&interval.to_be_bytes());
+            publish_acknowledged(&mut publisher, V5, id, b"rx/t", &expiry, payload);
+        }
         let acknowledged = Instant::now();
         std::thread::sleep(hold);
         let reconnected = Instant::now();
         let (mut second, present) = session(&broker, 0x00, b"remaining-client");
         assert!(present, "conformance-guard: session-resumed");
-        let read = forwarded(&mut second, V5);
+        let reads: Vec<Forwarded> = HELD.iter().map(|_| forwarded(&mut second, V5)).collect();
         let received = Instant::now();
-        assert!(read.payload == b"waited", "conformance-guard: delivered");
-        // The broker took the message between `sent` and `acknowledged`, and
-        // wrote the copy between `reconnected` and `received`.
+        // The broker took each message between `sent` and `acknowledged`,
+        // and wrote each copy between `reconnected` and `received`.
         let least = (reconnected - acknowledged).as_secs() as u32;
         let most = (received - sent).as_secs() as u32;
-        let due = 600 - most..=600 - least;
-        let interval = read
-            .properties
-            .iter()
-            .find(|(id, _)| *id == 0x02)
-            .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
-        assert!(
-            interval.is_some_and(|seconds| due.contains(&seconds)),
-            "conformance-assert: message-expiry-decremented (sent {interval:?} after a hold of {hold:?}, due {due:?})"
-        );
+        for (interval, payload) in HELD {
+            let Some(read) = reads.iter().find(|read| read.payload == payload) else {
+                panic!("conformance-guard: delivered ({reads:02x?})");
+            };
+            let due = interval.saturating_sub(most)..=interval - least;
+            let remaining = read
+                .properties
+                .iter()
+                .find(|(id, _)| *id == 0x02)
+                .map(|(_, value)| u32::from_be_bytes([value[0], value[1], value[2], value[3]]));
+            assert!(
+                remaining.is_some_and(|seconds| due.contains(&seconds)),
+                "conformance-assert: message-expiry-decremented (published with {interval}, sent with {remaining:?} after a hold of {hold:?}, due {due:?})"
+            );
+        }
     }
 }
 
@@ -2759,27 +2932,10 @@ fn a_qos2_pubrel_after_message_expiry_still_gets_pubcomp() {
         matches!(&comp8, Read1::Packet(0x70, body) if body.len() >= 2 && body[..2] == [0, 8] && (body.len() == 2 || body[2] == 0)),
         "conformance-guard: unexpired-pubcomp ({comp8:02x?})"
     );
-    // Expired exchange (7): send PUBREL(7) and poll with PINGREQ rounds so a
-    // suppressed PUBCOMP fails cleanly on the assertion instead of timing out.
+    // Expired exchange (7): PUBREL(7), and the publisher sends nothing more;
+    // its PUBCOMP must come unprompted, as the first packet within 2 s.
     publisher.send(&packet(0x62, &7u16.to_be_bytes()));
-    let mut comp7: Option<Read1> = None;
-    for _ in 0..20 {
-        publisher.send(&[0xc0, 0]);
-        loop {
-            let read = publisher.read();
-            if read == Read1::Packet(0xd0, vec![]) {
-                break;
-            }
-            if matches!(&read, Read1::Packet(0x70, body) if body.len() >= 2 && body[..2] == [0, 7])
-            {
-                comp7 = Some(read);
-            }
-        }
-        if comp7.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let comp7 = publisher.read_within(Duration::from_secs(2));
     let pub_after = store_until(&broker, b"exp-q2-pub", |v| v.inbound.is_empty());
     assert!(
         matches!(&comp7, Some(Read1::Packet(0x70, body)) if body.len() >= 2 && body[..2] == [0, 7] && (body.len() == 2 || body[2] == 0))
