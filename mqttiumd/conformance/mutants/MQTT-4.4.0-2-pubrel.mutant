@@ -1,16 +1,38 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-index 011a7e91..b7a7fa19 100644
+index 011a7e91..77b3d1e4 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs
-@@ -2044,8 +2044,9 @@ impl Owner {
-     ) -> Result<Change, Stop> {
-         let operation = self.operation(draft)?;
+@@ -2054,6 +2054,33 @@ impl Owner {
          let guarded = self.finish_recipe(delivery, operation)?;
--        // A negative PUBREC terminates the exchange without sending PUBREL.
--        if reason >= 0x80 {
-+        // MUTANT MQTT-4.4.0-2: a negative PUBREC is taken for a positive
-+        // one, and PUBREL is prepared.
-+        if reason >= 0x80 && reason == 0 {
+         // A negative PUBREC terminates the exchange without sending PUBREL.
+         if reason >= 0x80 {
++            // MUTANT MQTT-4.4.0-2: a negative PUBREC retransmits the refused
++            // PUBLISH with its original identifier before finishing it.
++            if let (Some(generation), Some(claim), Some(topic), Some(payload)) = (
++                self.connection_of(delivery.target),
++                delivery.claim,
++                &delivery.topic,
++                &delivery.payload,
++            ) {
++                draft.emit(|| Effect::EmitPublish {
++                    connection: ConnectionKey {
++                        session: delivery.target,
++                        generation,
++                    },
++                    delivery: delivery.id,
++                    cause: delivery.cause,
++                    qos: delivery.qos,
++                    packet_id: claim.packet_id,
++                    claim: claim.operation,
++                    topic: topic.clone(),
++                    payload: payload.clone(),
++                    dup: true,
++                    retain: delivery.retain,
++                    expiry: delivery.expiry.clone(),
++                    properties: delivery.properties.clone(),
++                    started: claim.started,
++                })?;
++            }
              let in_flight =
                  self.plan_submission(operation, Recipe::FinishDelivery(guarded), None, draft)?;
              return Ok(Change::Finish { slot, in_flight });

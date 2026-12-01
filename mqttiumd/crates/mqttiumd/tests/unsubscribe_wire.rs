@@ -485,6 +485,37 @@ fn a_publication_after_the_unsuback_is_not_delivered(level: u8) {
     );
     subscriber.ack(0x40, read.packet_id.expect("a QoS 1 marker"));
     subscriber.ping();
+    // No obligation for `old/a` was queued behind the marker for later replay.
+    let work = store_until(&broker, "late", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        work,
+        (vec![], 0),
+        "conformance-assert: no-delivery-after-unsuback (durable claims/obligations left after marker: {work:?})"
+    );
+    // Reconnect with Clean Start / Clean Session 0 and require a fresh marker
+    // to be the first PUBLISH on the resumed session too.
+    subscriber.disconnect();
+    let (mut resumed, present) = Client::connect(broker.addr, level, "late", false);
+    assert!(present, "conformance-guard: session-resumed");
+    publisher.publish(12, "barrier", b"marker-2", 1);
+    let (first, body) = resumed.read();
+    let read = resumed.decode_publish(first, &body);
+    assert!(
+        first & 0xf0 == 0x30 && read.topic == "barrier" && read.payload == b"marker-2",
+        "conformance-assert: no-delivery-after-unsuback (on resume, first PUBLISH is {read:?})"
+    );
+    resumed.ack(0x40, read.packet_id.expect("a QoS 1 marker"));
+    resumed.ping();
+    let after_resume = store_until(&broker, "late", |claims, obligations| {
+        claims.is_empty() && obligations == 0
+    });
+    assert_eq!(
+        after_resume,
+        (vec![], 0),
+        "conformance-assert: no-delivery-after-unsuback (durable claims/obligations after resume: {after_resume:?})"
+    );
 }
 
 fn an_unsubscribe_that_removes_nothing_is_answered(level: u8, assertion: &str) {

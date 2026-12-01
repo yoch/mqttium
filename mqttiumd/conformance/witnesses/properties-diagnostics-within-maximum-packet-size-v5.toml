@@ -112,6 +112,24 @@ properties = { maximum_packet_size = 23 }
 stimulus = "connect-23"
 mark = "closed-23"
 
+# An established connection announcing Maximum Packet Size 24 receives a 24-byte
+# CONNACK, then sends a 20-filter SUBSCRIBE (`o/00`..`o/19`, QoS 0, packet_id 10)
+# whose 25-byte SUBACK would exceed 24 bytes: the server must not send any
+# packet larger than 24 bytes.
+[[step]]
+do = "connect"
+conn = "over"
+client_id = "w-diagnostics-over"
+properties = { maximum_packet_size = 24 }
+stimulus = "connect-over"
+mark = "connack-over"
+
+[[step]]
+do = "refuse"
+conn = "over"
+bytes = "828f01000a0000046f2f30300000046f2f30310000046f2f30320000046f2f30330000046f2f30340000046f2f30350000046f2f30360000046f2f30370000046f2f30380000046f2f30390000046f2f31300000046f2f31310000046f2f31320000046f2f31330000046f2f31340000046f2f31350000046f2f31360000046f2f31370000046f2f31380000046f2f313900"
+mark = "suback-over"
+
 [[assertion]]
 name = "connack-reason-string-within-limit"
 statement = "MQTT-3.2.2-19"
@@ -215,8 +233,20 @@ packets = [["disconnect", "DISCONNECT"], ["disconnect-decoded", "DISCONNECT"]]
 [[assertion]]
 name = "closed-without-oversized-connack"
 statement = "MQTT-3.1.2-24"
-requires = "A client announcing 23 bytes, less than the CONNACK, is closed without receiving a packet larger than 23 bytes"
-check = "closes-silently"
-connect = "connect-23"
-limit = 23
-record = "closed-23"
+requires = "No packet sent to a client announcing a Maximum Packet Size exceeds it, whether at CONNECT or on an established connection"
+check = "within-maximum-packet-size"
+cases = [
+    ["connect-23", 23, "closed-23", "may-close"],
+    ["connect", 24, "connack", "packet"],
+    ["connect", 24, "suback-one", "packet"],
+    ["connect", 24, "suback-nineteen", "packet"],
+    ["connect", 24, "puback", "packet"],
+    ["connect", 24, "pubrec", "packet"],
+    ["connect", 24, "suback-refused", "packet"],
+    ["connect", 24, "disconnect", "packet"],
+    ["connect-decoded", 24, "connack-decoded", "packet"],
+    ["connect-decoded", 24, "disconnect-decoded", "packet"],
+    ["connect-refused", 24, "connack-refused", "packet"],
+    ["connect-over", 24, "connack-over", "packet"],
+    ["connect-over", 24, "suback-over", "may-close"],
+]

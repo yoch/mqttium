@@ -814,7 +814,7 @@
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.4.0-2-pubrel.mutant"
       },
-      "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is taken for a positive one: PUBREL is prepared and sent",
+      "mutant_does": "A PUBREC with a Reason Code of 0x80 or more retransmits the refused PUBLISH with its original identifier before finishing the delivery",
       "review": {
         "verdict": "different",
         "source": "audit:full-pass (ff3547fe)"
@@ -7501,9 +7501,9 @@
       },
       "assertion": "legacy-will-removed-after-disconnect",
       "mutant": {
-        "runtime": "legacy-will-kept-after-disconnect"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.1.2-10-normal-kept.mutant"
       },
-      "mutant_does": "After a 3.1.1 DISCONNECT the Will is not removed; the close is served as a loss",
+      "mutant_does": "After a 3.1.1 DISCONNECT the Will is neither published nor deleted from the stored Session State",
       "review": {
         "verdict": "off-target",
         "source": "audit:full-pass (ff3547fe)"

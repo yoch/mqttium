@@ -408,14 +408,24 @@ fn a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again() {
 #[test]
 fn a_negative_pubrec_is_answered_by_no_pubrel() {
     let broker = Broker::start("negative-pubrec-pubrel");
-    let (mut subscriber, _publisher, packet_id) = first_send(&broker, "neg-pubrel", 2);
+    let (mut subscriber, mut publisher, packet_id) = first_send(&broker, "neg-pubrel", 2);
     let [high, low] = packet_id.to_be_bytes();
     subscriber.send(&[0x50, 3, high, low, 0x80]);
-    // Rounds of PINGREQ over about a second: no PUBREL among the answers.
-    let read = subscriber.ping_rounds(20, |first, _| first == 0x62);
+    // Rounds of PINGREQ over about a second: neither a retransmitted PUBLISH
+    // (for `packet_id` or any other) nor a PUBREL may be sent.
+    let read = subscriber.ping_rounds(20, |first, _| first == 0x62 || first & 0xf0 == 0x30);
+    let retransmit = read.iter().find_map(|(first, body)| {
+        (*first & 0xf0 == 0x30).then(|| subscriber.decode_publish(*first, body))
+    });
     assert!(
-        read.iter().all(|(first, _)| *first != 0x62),
-        "conformance-assert: negative-pubrec-no-pubrel (read {read:02x?})"
+        retransmit.is_none() && read.iter().all(|(first, _)| *first != 0x62),
+        "conformance-assert: negative-pubrec-no-pubrel (refused packet_id {packet_id}; retransmit {retransmit:?}; read {read:02x?})"
+    );
+    let (marker, seen) =
+        resume_reads_the_marker_first(&broker, subscriber, &mut publisher, "neg-pubrel");
+    assert!(
+        marker,
+        "conformance-assert: negative-pubrec-no-pubrel (after resume for refused packet_id {packet_id}: {seen})"
     );
     let work = store_until(&broker, "neg-pubrel", |claims, obligations| {
         claims.is_empty() && obligations == 0
@@ -423,7 +433,7 @@ fn a_negative_pubrec_is_answered_by_no_pubrel() {
     assert_eq!(
         work,
         (vec![], 0),
-        "the refused delivery retired from the store"
+        "conformance-assert: negative-pubrec-no-pubrel (refused delivery remained in store: {work:?})"
     );
 }
 

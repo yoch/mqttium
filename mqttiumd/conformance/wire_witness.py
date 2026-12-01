@@ -56,13 +56,14 @@ declared) and, when the guard holds, a verdict with a reason:
   no packet both carries the property and takes more than `limit` bytes on
   the wire (reason `property-beyond-limit`), and none takes more than
   `limit` bytes at all (reason `oversize`).
-- `closes-silently`: `connect` (the stimulus mark of a CONNECT whose
-  Maximum Packet Size is `limit`), `limit`, `record` (the mark of a read on
-  that connection). A packet over `limit` bytes read there fails the check
-  (reason `packet-beyond-limit`), closed or not. Otherwise the guard is
-  that the read ended with the connection closed by the broker (end of
-  stream or reset, never a timeout), and the check that nothing was read
-  before the close (reason `answered` when packets within `limit` were).
+- `within-maximum-packet-size`: `cases` as `[connect mark, limit, record mark,
+  mode]` entries, where `connect mark` is the stimulus of a CONNECT whose
+  Maximum Packet Size is `limit`, `record mark` is a read on that connection,
+  and `mode` is `"packet"` (one or more decoded packets must be received) or
+  `"may-close"` (the broker may close without answering, close after a fitting
+  packet, or answer with fitting packet(s) within `limit`). Any packet over
+  `limit` bytes fails the check (reason `packet-beyond-limit`), whether or not
+  the connection closed afterwards.
 - `suback-codes`: `suback` (the mark of a subscribe step), `codes` (the
   exact list expected). Guard: the record is one decoded SUBACK at the
   connection's level, with the Packet Identifier of that step and one code
@@ -102,7 +103,7 @@ CHECK_FIELDS = {
     "outbound-aliases": {"rule", "sent", "subscribers"},
     "suback-codes": {"suback", "codes"},
     "fits-within": {"connect", "limit", "property", "packets"},
-    "closes-silently": {"connect", "limit", "record"},
+    "within-maximum-packet-size": {"cases"},
 }
 ASSERTION_FIELDS = {"name", "statement", "requires", "check"}
 RULES = ("none", "nonzero", "within-maximum")
@@ -123,8 +124,8 @@ class Assertion:
             return [mark for pair in self.fields["connections"] for mark in pair]
         if self.check == "suback-codes":
             return [self.fields["suback"]]
-        if self.check == "closes-silently":
-            return [self.fields["connect"], self.fields["record"]]
+        if self.check == "within-maximum-packet-size":
+            return [m for case in self.fields["cases"] for m in (case[0], case[2])]
         if self.check == "fits-within":
             return [self.fields["connect"]] + [pair[0] for pair in self.fields["packets"]]
         return list(self.fields["sent"]) + [mark for pair in self.fields["subscribers"] for mark in pair]
@@ -310,9 +311,18 @@ def load(path: Path, known_statements=None) -> Witness:
                 isinstance(p, list) and len(p) == 2 and p[1] in wire.TYPE_NAMES.values() for p in packets),
                 f"{where}: packets is a list of [mark, packet type]")
             pairs = [[fields["connect"], fields["connect"]]]
-        elif check == "closes-silently":
-            _int(fields["limit"], f"{where}: limit", 1, 268_435_460)
-            pairs = [[fields["connect"], fields["record"]]]
+        elif check == "within-maximum-packet-size":
+            cases = fields["cases"]
+            _expect(isinstance(cases, list) and cases, f"{where}: cases is a non-empty list")
+            for case in cases:
+                _expect(isinstance(case, list) and len(case) == 4,
+                        f"{where}: each case is [connect mark, limit, record mark, mode]")
+                _text(case[0], f"{where}: connect mark")
+                _int(case[1], f"{where}: limit", 1, 268_435_460)
+                _text(case[2], f"{where}: record mark")
+                _expect(case[3] in ("packet", "may-close"),
+                        f"{where}: mode is 'packet' or 'may-close'")
+            pairs = [[case[0], case[2]] for case in cases]
         elif check == "suback-codes":
             _expect(fields["suback"] in subscriptions, f"{where}: suback is the mark of a subscribe step")
             codes = fields["codes"]
@@ -374,24 +384,35 @@ def _connect_stimulus(records, mark):
 
 def evaluate(witness: Witness, assertion: Assertion, transcript) -> Verdict:
     records = _records(transcript)
-    if assertion.check == "closes-silently":
-        limit, mark = assertion.fields["limit"], assertion.fields["record"]
-        stimulus = _connect_stimulus(records, assertion.fields["connect"])
-        if stimulus is None or stimulus.get("level") != witness.level \
-                or stimulus.get("properties", {}).get("maximum_packet_size") != limit:
-            return _guard_failed(f"{assertion.fields['connect']}: no CONNECT announcing {limit} bytes")
-        record = records.get(mark)
-        got = record.get("got", []) if record else []
-        observed = (f"{mark}: {record.get('end') if record else 'no record'} after "
-                    f"{[(p.get('type'), p.get('wire_bytes')) for p in got]} (limit {limit})")
-        if any(p.get("wire_bytes", 0) > limit for p in got):
-            # Seen whether or not the connection was closed afterwards.
+    if assertion.check == "within-maximum-packet-size":
+        lines, beyond = [], []
+        for connect_mark, limit, mark, mode in assertion.fields["cases"]:
+            stimulus = _connect_stimulus(records, connect_mark)
+            if stimulus is None or stimulus.get("level") != witness.level \
+                    or stimulus.get("properties", {}).get("maximum_packet_size") != limit:
+                return _guard_failed(f"{connect_mark}: no CONNECT announcing {limit} bytes")
+            record = records.get(mark)
+            got = record.get("got", []) if record else []
+            summary = (f"{mark}: {record.get('end') if record else 'no record'} "
+                       f"{[(p.get('type'), p.get('wire_bytes')) for p in got]} (limit {limit})")
+            lines.append(summary)
+            if any(p.get("wire_bytes", 0) > limit for p in got):
+                # Seen whether or not the connection was closed afterwards.
+                beyond.append(summary)
+                continue
+            if any(p.get("type") == "UNDECODABLE" for p in got):
+                return _guard_failed(f"{mark}: undecodable packet")
+            end = record.get("end") if record else None
+            closed = end in ("eof", "reset")
+            if mode == "packet":
+                if not record or not (end == "ok" or (record.get("op") == "until_close" and closed)) or not got:
+                    return _guard_failed(f"{mark}: no decoded packet ({end if record else 'no record'})")
+            else:
+                if not record or not (closed or (end == "ok" and got)):
+                    return _guard_failed(f"{mark}: neither closed nor answered ({end if record else 'no record'})")
+        observed = "; ".join(lines)
+        if beyond:
             return Verdict(True, False, "packet-beyond-limit", observed)
-        if not record or record.get("end") not in ("eof", "reset"):
-            return _guard_failed(f"{mark}: the broker did not close the connection "
-                                 f"({record.get('end') if record else 'no record'})")
-        if got:
-            return Verdict(True, False, "answered", observed)
         return Verdict(True, True, "ok", observed)
     if assertion.check == "fits-within":
         limit, name = assertion.fields["limit"], assertion.fields["property"]
@@ -515,6 +536,6 @@ def reason(assertion: Assertion) -> str:
         return "codes"
     if assertion.check == "fits-within":
         return "property-beyond-limit"
-    if assertion.check == "closes-silently":
+    if assertion.check == "within-maximum-packet-size":
         return "packet-beyond-limit"
     return f"rule:{assertion.fields['rule']}"

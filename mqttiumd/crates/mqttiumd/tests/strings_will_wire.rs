@@ -32,6 +32,10 @@ struct Broker {
 
 impl Broker {
     fn start() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-strings-will-wire-{}-{}",
             std::process::id(),
@@ -47,6 +51,7 @@ impl Broker {
             "--events",
             dir.join("events.jsonl").to_str().unwrap(),
         ]);
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1066,11 +1071,16 @@ fn the_legacy_will_is_removed_after_disconnect() {
     let mut publisher = connected(&broker, V311, b"will-marker");
     let mut will = Client::open(&broker);
     // CleanSession 0: the session outlives the DISCONNECT, so a Will left
-    // in it would be published by the loss of a later Will-less connection.
+    // dormant in it would stay stored after DISCONNECT and be published by
+    // the loss of a later Will-less connection.
     will.send(&will_connect_flags(V311, 0x00, b"will-removed", b"w/t"));
     assert!(
         is_success(&will.read()),
         "conformance-guard: will-connected"
+    );
+    assert!(
+        stored_wills(&broker, b"will-removed", 1) == 1,
+        "conformance-guard: will-stored-while-connected"
     );
     will.send(&[0xe0, 0]);
     assert_eq!(
@@ -1078,11 +1088,24 @@ fn the_legacy_will_is_removed_after_disconnect() {
         Read1::Closed,
         "conformance-guard: disconnected"
     );
-    let resumption = resume_without_will_then_lose(&broker, b"will-removed");
-    let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    // Inspect the persistent session's Will row immediately after DISCONNECT
+    // and before any traffic or reconnect.
+    let dormant = stored_wills(&broker, b"will-removed", 0);
     assert!(
-        payloads.len() == 40 && payloads.iter().all(|p| p == b"marker"),
-        "conformance-assert: legacy-will-removed-after-disconnect ({payloads:?})"
+        dormant == 0,
+        "conformance-assert: legacy-will-removed-after-disconnect ({} after the DISCONNECT)",
+        wills_found(dormant)
+    );
+    let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    let resumption = resume_without_will_then_lose(&broker, b"will-removed");
+    let later = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
+    assert!(
+        dormant == 0
+            && payloads.len() == 40
+            && payloads.iter().all(|p| p == b"marker")
+            && later.len() == 40
+            && later.iter().all(|p| p == b"marker"),
+        "conformance-assert: legacy-will-removed-after-disconnect ({dormant} Will stored after DISCONNECT; after DISCONNECT {payloads:?}; after resumed loss {later:?})"
     );
     resumed(&resumption);
 }
@@ -1155,15 +1178,73 @@ fn a_legacy_will_with_will_retain_0_leaves_no_retained_message() {
     );
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct WillEventCounts {
+    will_installed: usize,
+    will_publish_decided: usize,
+    will_admitted: usize,
+    will_commit_observed: usize,
+    regular_admissions: usize,
+    connections_closed: usize,
+}
+
+fn will_event_counts(broker: &Broker) -> WillEventCounts {
+    let text = std::fs::read_to_string(broker.dir.join("events.jsonl")).unwrap_or_default();
+    let mut counts = WillEventCounts::default();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        match value.get("kind").and_then(|v| v.as_str()) {
+            Some("will_installed") => counts.will_installed += 1,
+            Some("will_decided")
+                if value.pointer("/details/publish").and_then(|v| v.as_bool()) == Some(true) =>
+            {
+                counts.will_publish_decided += 1;
+            }
+            Some("will_admitted") => counts.will_admitted += 1,
+            Some("will_commit_observed") => counts.will_commit_observed += 1,
+            Some("store_result")
+                if value
+                    .pointer("/details/committed_now")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                    && matches!(
+                        value.get("command_kind").and_then(|v| v.as_str()),
+                        Some("Admission" | "RetainedQoS0")
+                    ) =>
+            {
+                counts.regular_admissions += 1;
+            }
+            Some("connection_closed") => counts.connections_closed += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn wait_for_events(broker: &Broker, pred: impl Fn(&WillEventCounts) -> bool) -> WillEventCounts {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let counts = will_event_counts(broker);
+        if pred(&counts) || std::time::Instant::now() >= deadline {
+            return counts;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
-    let broker = Broker::start();
+    let broker = Broker::start_with(&["--event-level", "audit"]);
     let mut subscriber = connected(&broker, V311, b"will-subscriber");
-    // Every topic: a Will published by a connection that has none would be
-    // seen whatever its topic.
+    // Every non-$ topic on the wire; the audit event log below observes Will
+    // and publication commits regardless of topic (including `$` topics and
+    // topics with no subscribers).
     subscribe(&mut subscriber, V311, 1, b"#", 1, 1);
     let mut publisher = connected(&broker, V311, b"will-marker");
-    // Control: the same loss with a Will shows it within the rounds.
+    // Control: the same loss with a Will shows it on the wire and in the
+    // topic-independent event log.
     let mut control = Client::open(&broker);
     control.send(&will_connect(V311, b"with-will", b"w/t"));
     assert!(
@@ -1177,6 +1258,20 @@ fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
         "conformance-guard: control-will-published ({} markers)",
         payloads.len()
     );
+    let before = wait_for_events(&broker, |c| {
+        c.will_installed >= 1
+            && c.will_publish_decided >= 1
+            && c.will_admitted >= 1
+            && c.will_commit_observed >= 1
+            && c.connections_closed >= 1
+    });
+    assert!(
+        before.will_installed >= 1
+            && before.will_publish_decided >= 1
+            && before.will_admitted >= 1
+            && before.will_commit_observed >= 1,
+        "conformance-guard: control-will-events ({before:?})"
+    );
     let mut plain = connected(&broker, V311, b"without-will");
     plain.send(&[0xc0, 0]);
     assert_eq!(
@@ -1184,20 +1279,33 @@ fn a_legacy_connection_without_a_will_publishes_none_when_lost() {
         Read1::Packet(0xd0, vec![]),
         "conformance-guard: plain-connected"
     );
-    // No Will is held for the connection, whatever its topic would be (a
-    // Will on a `$` topic would escape `#`): none stored while connected.
+    // No Will is held for the connection while open.
     let held = stored_wills(&broker, b"without-will", 0);
     drop(plain);
+    let closed = wait_for_events(&broker, |c| {
+        c.connections_closed > before.connections_closed
+    });
+    assert!(
+        closed.connections_closed > before.connections_closed,
+        "conformance-guard: plain-closed (before {before:?}, after {closed:?})"
+    );
     let payloads = rounds(&mut subscriber, &mut publisher, V311, b"w/t");
-    // At the loss itself: a Will is published only from a stored intent,
-    // and none appears for the session, whatever its topic.
+    // Check both durable Will rows and topic-independent Will/publication
+    // commits across teardown: zero Wills installed, decided, or admitted, and
+    // only the 40 marker publications admitted.
     let at_loss = stored_wills(&broker, b"without-will", 0);
+    let after = will_event_counts(&broker);
     assert!(
         held == 0
             && at_loss == 0
+            && after.will_installed == before.will_installed
+            && after.will_publish_decided == before.will_publish_decided
+            && after.will_admitted == before.will_admitted
+            && after.will_commit_observed == before.will_commit_observed
+            && after.regular_admissions == before.regular_admissions + 40
             && payloads.len() == 40
             && payloads.iter().all(|p| p == b"marker"),
-        "conformance-assert: no-will-no-publication ({held} Will stored while connected, {at_loss} after the loss; {payloads:?})"
+        "conformance-assert: no-will-no-publication (held {held}, at_loss {at_loss}, before {before:?}, after {after:?}, wire {payloads:?})"
     );
 }
 

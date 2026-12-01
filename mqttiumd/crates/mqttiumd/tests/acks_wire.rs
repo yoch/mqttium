@@ -303,55 +303,149 @@ fn unsuback_reason_codes_follow_the_order_of_the_filters() {
     );
 }
 
-/// The properties of a received MQTT 5 acknowledgement, from `at` in its
-/// body: a Property Length then properties. Only the two diagnostic kinds
-/// are told apart; an unknown property ends the scan.
-fn diagnostics(body: &[u8], at: usize) -> Vec<u8> {
+/// Decodes an MQTT Variable Byte Integer (1..=4 bytes) from the start of
+/// `bytes`, returning `(value, bytes_consumed)`.
+fn read_varint(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut value = 0usize;
+    let mut shift = 0u32;
+    for (index, &byte) in bytes.iter().take(4).enumerate() {
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+/// The diagnostic properties of a received MQTT 5 acknowledgement, starting at
+/// `at` in its body: a full Variable Byte Integer Property Length followed by
+/// properties. Returns `(property_ids, end_offset)`, or `None` if the property
+/// length or a string inside it is truncated or malformed.
+fn diagnostics(body: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
     let mut found = Vec::new();
-    let Some(&length) = body.get(at) else {
-        return found;
-    };
-    let end = (at + 1 + usize::from(length & 0x7f)).min(body.len());
-    let mut i = at + 1;
-    let string = |i: usize| -> Option<usize> {
-        let n = usize::from(u16::from_be_bytes([*body.get(i)?, *body.get(i + 1)?]));
-        Some(i + 2 + n)
+    if at >= body.len() {
+        return Some((found, body.len()));
+    }
+    let (length, used) = read_varint(&body[at..])?;
+    let mut i = at.checked_add(used)?;
+    let end = i.checked_add(length)?;
+    if end > body.len() {
+        return None;
+    }
+    let string = |pos: usize| -> Option<usize> {
+        let len = usize::from(u16::from_be_bytes([*body.get(pos)?, *body.get(pos + 1)?]));
+        let next = pos.checked_add(2)?.checked_add(len)?;
+        (next <= end).then_some(next)
     };
     while i < end {
         match body[i] {
             0x1f => {
                 found.push(0x1f);
-                let Some(next) = string(i + 1) else { break };
-                i = next;
+                i = string(i + 1)?;
             }
             0x26 => {
                 found.push(0x26);
-                let Some(next) = string(i + 1).and_then(string) else {
-                    break;
-                };
-                i = next;
+                i = string(i + 1).and_then(string)?;
             }
-            _ => break,
+            _ => return None,
         }
     }
-    found
+    Some((found, end))
 }
 
 /// Whether `read` (a packet of `body` bytes) is beyond the client's
-/// Maximum Packet Size and carries the diagnostic property `id`.
+/// Maximum Packet Size and carries the diagnostic property `id` (or carries a
+/// malformed property section over the limit).
 fn beyond_with(read: &Read1, at: usize, id: u8) -> bool {
     match read {
         Read1::Packet(_, body) => {
             let mut size = vec![0u8];
             varint(body.len(), &mut size);
-            size.len() + body.len() > CAP as usize && diagnostics(body, at).contains(&id)
+            if size.len() + body.len() <= CAP as usize {
+                return false;
+            }
+            match diagnostics(body, at) {
+                Some((found, _)) => found.contains(&id),
+                None => true,
+            }
         }
         Read1::Closed => false,
     }
 }
 
+/// Builds a well-formed 128-byte property list (two-byte Variable Byte Integer
+/// Property Length `[0x80, 0x01]`) holding either a Reason String (`0x1f`) or a
+/// User Property (`0x26`).
+fn props_128(id: u8) -> Vec<u8> {
+    let mut props = Vec::new();
+    varint(128, &mut props);
+    assert_eq!(props, [0x80, 0x01]);
+    props.push(id);
+    match id {
+        0x1f => {
+            bytes_field(&[b'r'; 125], &mut props);
+        }
+        0x26 => {
+            bytes_field(b"k", &mut props);
+            bytes_field(&[b'v'; 122], &mut props);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(props.len(), 2 + 128);
+    props
+}
+
+/// Guards that `beyond_with` and `diagnostics` decode multi-byte Property
+/// Lengths (`[0x80, 0x01]` = 128 bytes) on PUBREL, PUBCOMP (0x00 and 0x92),
+/// and UNSUBACK (0x00 and 0x11).
+fn guard_varint_diagnostics() {
+    for (first, reason_before, reason_after, at) in [
+        (0x62u8, Some(0x00u8), None, 3usize),
+        (0x70, Some(0x00), None, 3),
+        (0x70, Some(0x92), None, 3),
+        (0xb0, None, Some(0x00u8), 2),
+        (0xb0, None, Some(0x11), 2),
+    ] {
+        for (id, other) in [(0x1fu8, 0x26u8), (0x26, 0x1f)] {
+            let mut body = vec![0x00, 0x05];
+            if let Some(code) = reason_before {
+                body.push(code);
+            }
+            body.extend_from_slice(&props_128(id));
+            let expected_end = body.len();
+            if let Some(code) = reason_after {
+                body.push(code);
+            }
+            let parsed = diagnostics(&body, at);
+            assert_eq!(
+                parsed,
+                Some((vec![id], expected_end)),
+                "conformance-guard: varint-diagnostics-parse ({first:#04x}, {id:#04x})"
+            );
+            if let Some(code) = reason_after {
+                assert_eq!(
+                    &body[expected_end..],
+                    &[code],
+                    "conformance-guard: varint-unsuback-reason ({code:#04x})"
+                );
+            }
+            let frame = Read1::Packet(first, body);
+            assert!(
+                beyond_with(&frame, at, id),
+                "conformance-guard: varint-beyond-caught ({first:#04x}, {id:#04x})"
+            );
+            assert!(
+                !beyond_with(&frame, at, other),
+                "conformance-guard: varint-beyond-distinct ({first:#04x}, {id:#04x})"
+            );
+        }
+    }
+}
+
 #[test]
 fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
+    guard_varint_diagnostics();
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V5, b"small-sub", Some(CAP));
     let mut publisher = connected(&broker, V5, b"small-pub", Some(CAP));
@@ -431,7 +525,9 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
     subscriber.send(&packet(0xa2, &list_body(V5, 2, &[(b"d/t", None)])));
     let unsuback = subscriber.read();
     assert!(
-        matches!(&unsuback, Read1::Packet(0xb0, body) if body[..2] == [0, 2]),
+        matches!(&unsuback, Read1::Packet(0xb0, body) if body.len() >= 2
+            && body[..2] == [0, 2]
+            && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == [0x00])),
         "conformance-guard: unsuback ({unsuback:02x?})"
     );
     // An UNSUBACK that is not a plain success, where a broker would explain
@@ -440,7 +536,9 @@ fn pubrel_pubcomp_and_unsuback_stay_within_the_maximum_packet_size() {
     subscriber.send(&packet(0xa2, &list_body(V5, 3, &[(b"none/x", None)])));
     let none = subscriber.read();
     assert!(
-        matches!(&none, Read1::Packet(0xb0, body) if body[..2] == [0, 3] && body.last() == Some(&0x11)),
+        matches!(&none, Read1::Packet(0xb0, body) if body.len() >= 2
+            && body[..2] == [0, 3]
+            && diagnostics(body, 2).is_some_and(|(_, end)| body[end..] == [0x11])),
         "conformance-guard: unsuback-0x11 ({none:02x?})"
     );
     assert!(

@@ -185,6 +185,58 @@ class Checks(unittest.TestCase):
         refused[1]["got"][0]["reason"] = 0x87
         self.assertFalse(wire_witness.evaluate(witness, assertion, refused).guard)
 
+    def test_within_maximum_packet_size(self):
+        witness = wire_witness.load(HERE / "witnesses" / "properties-diagnostics-within-maximum-packet-size-v5.toml")
+        assertion = witness.assertions["closed-without-oversized-connack"]
+        self.assertEqual(wire_witness.reason(assertion), "packet-beyond-limit")
+        base = [
+            {"op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": {"maximum_packet_size": 23}},
+             "mark": "connect-23"},
+            {"op": "recv", "got": [], "end": "eof", "mark": "closed-23"},
+            {"op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": {"maximum_packet_size": 24}},
+             "mark": "connect"},
+            {"op": "recv", "got": [{"type": "CONNACK", "wire_bytes": 24}], "end": "ok", "mark": "connack"},
+            {"op": "recv", "got": [{"type": "SUBACK", "wire_bytes": 6}], "end": "ok", "mark": "suback-one"},
+            {"op": "recv", "got": [{"type": "SUBACK", "wire_bytes": 24}], "end": "ok", "mark": "suback-nineteen"},
+            {"op": "recv", "got": [{"type": "PUBACK", "wire_bytes": 5}], "end": "ok", "mark": "puback"},
+            {"op": "recv", "got": [{"type": "PUBREC", "wire_bytes": 5}], "end": "ok", "mark": "pubrec"},
+            {"op": "recv", "got": [{"type": "SUBACK", "wire_bytes": 6}], "end": "ok", "mark": "suback-refused"},
+            {"op": "until_close", "got": [{"type": "DISCONNECT", "wire_bytes": 4}], "end": "eof", "mark": "disconnect"},
+            {"op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": {"maximum_packet_size": 24}},
+             "mark": "connect-decoded"},
+            {"op": "recv", "got": [{"type": "CONNACK", "wire_bytes": 24}], "end": "ok", "mark": "connack-decoded"},
+            {"op": "until_close", "got": [{"type": "DISCONNECT", "wire_bytes": 4}], "end": "eof",
+             "mark": "disconnect-decoded"},
+            {"op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": {"maximum_packet_size": 24}},
+             "mark": "connect-refused"},
+            {"op": "recv", "got": [{"type": "CONNACK", "wire_bytes": 5}], "end": "ok", "mark": "connack-refused"},
+            {"op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": {"maximum_packet_size": 24}},
+             "mark": "connect-over"},
+            {"op": "recv", "got": [{"type": "CONNACK", "wire_bytes": 24}], "end": "ok", "mark": "connack-over"},
+            {"op": "until_close", "got": [], "end": "eof", "mark": "suback-over"},
+        ]
+        # Silent close on 23-byte CONNECT and 25-byte SUBACK both pass.
+        self.assertEqual(wire_witness.evaluate(witness, assertion, base).reason, "ok")
+        # A legal shorter CONNACK (e.g., 16 bytes) within the 23-byte cap passes too.
+        short_connack = copy.deepcopy(base)
+        short_connack[1] = {"op": "recv", "got": [{"type": "CONNACK", "wire_bytes": 16}], "end": "ok",
+                            "mark": "closed-23"}
+        self.assertEqual(wire_witness.evaluate(witness, assertion, short_connack).reason, "ok")
+        # An oversized CONNACK (24 bytes > 23) fails with packet-beyond-limit.
+        over_connack = copy.deepcopy(base)
+        over_connack[1] = {"op": "recv", "got": [{"type": "CONNACK", "wire_bytes": 24}], "end": "ok",
+                           "mark": "closed-23"}
+        self.assertEqual(wire_witness.evaluate(witness, assertion, over_connack).reason, "packet-beyond-limit")
+        # Respecting CONNECT but emitting an oversized SUBACK on an established connection also fails.
+        over_suback = copy.deepcopy(base)
+        over_suback[-1] = {"op": "until_close", "got": [{"type": "SUBACK", "wire_bytes": 25}], "end": "still-open",
+                           "mark": "suback-over"}
+        self.assertEqual(wire_witness.evaluate(witness, assertion, over_suback).reason, "packet-beyond-limit")
+        # Timing out without closing or answering is guard-not-reached, not a pass.
+        timeout = copy.deepcopy(base)
+        timeout[-1] = {"op": "until_close", "got": [], "end": "still-open", "mark": "suback-over"}
+        self.assertFalse(wire_witness.evaluate(witness, assertion, timeout).guard)
+
 
 NATIVE = "owner::tests::a_test"
 

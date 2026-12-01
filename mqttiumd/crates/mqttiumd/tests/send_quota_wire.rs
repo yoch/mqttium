@@ -513,6 +513,8 @@ fn a_full_publish_window_does_not_delay_a_suback() {
 #[test]
 fn a_full_publish_window_still_answers_an_inbound_publish() {
     let broker = Broker::start("zero-quota-puback");
+    let (mut observer, _) = Client::connect(broker.addr, V5, "quota-observer", true);
+    observer.subscribe(1, "unrelated", 1);
     let (mut subscriber, mut publisher, packet_id) = zero_quota(&broker, "quota-puback");
     let mut body = Vec::new();
     text("unrelated", &mut body);
@@ -522,16 +524,28 @@ fn a_full_publish_window_still_answers_an_inbound_publish() {
     subscriber.send(&packet(0x32, &body));
     let (answered, read) =
         answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
-            first == 0x40 && body[..2] == [0, 9]
+            first == 0x40
+                && body.len() >= 2
+                && body[..2] == [0, 9]
+                && (body.len() == 2 || body[2] == 0x00)
         });
     assert!(
         answered,
-        "conformance-assert: puback-at-zero-quota (no PUBACK(9) within 40 QoS 0 markers; read {read:02x?})"
+        "conformance-assert: puback-at-zero-quota (no successful PUBACK(9) within 40 QoS 0 markers; read {read:02x?})"
     );
     assert!(
         read.iter().all(|(first, _)| first & 0xf0 != 0x30),
         "no PUBLISH at zero quota: {read:02x?}"
     );
+    // Before releasing `subscriber`'s send quota, verify the broker actually
+    // processed and routed the inbound publication to `observer`.
+    let (obs_first, obs_body) = observer.read();
+    let forwarded = observer.decode_publish(obs_first, &obs_body);
+    assert!(
+        obs_first & 0xf0 == 0x30 && forwarded.topic == "unrelated" && forwarded.payload == b"q1",
+        "conformance-assert: puback-at-zero-quota (observer did not receive original payload while quota was zero: {obs_first:#04x} {forwarded:?})"
+    );
+    observer.ack(0x40, forwarded.packet_id.expect("QoS 1 delivery"));
     subscriber.ack(0x50, packet_id);
 }
 

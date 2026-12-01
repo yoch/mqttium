@@ -813,15 +813,37 @@ fn legacy_will_fields_without_the_will_flag_are_closed_without_connack() {
 #[test]
 fn a_legacy_connect_with_the_reserved_flag_is_closed_without_connack() {
     let broker = Broker::start();
-    let first = legacy_malformed(
-        &broker,
-        &packet(0x10, &connect_body(V311, 0x02 | 0x01, b"reserved-bit", &[])),
-    );
-    assert_eq!(
-        first,
-        Read1::Closed,
-        "conformance-assert: malformed-connect-no-connack"
-    );
+    // Three distinct malformed MQTT 3.1.1 CONNECT frames: reserved flag bit 0
+    // set, a truncated payload field (User Name flag set with only one length
+    // byte), and trailing bytes after the ClientId with no flags set.
+    let cases: [(&str, Vec<u8>); 3] = [
+        (
+            "reserved-flag-bit",
+            packet(0x10, &connect_body(V311, 0x02 | 0x01, b"reserved-bit", &[])),
+        ),
+        (
+            "truncated-user-name",
+            packet(
+                0x10,
+                &connect_body(V311, 0x02 | 0x80, b"trunc-user", &[0x00]),
+            ),
+        ),
+        (
+            "trailing-payload-bytes",
+            packet(
+                0x10,
+                &connect_body(V311, 0x02, b"trailing-bytes", b"\x00\x01x"),
+            ),
+        ),
+    ];
+    for (label, frame) in cases {
+        let first = legacy_malformed(&broker, &frame);
+        assert_eq!(
+            first,
+            Read1::Closed,
+            "conformance-assert: malformed-connect-no-connack ({label})"
+        );
+    }
 }
 
 /// A level-4 CONNECT whose User Name is `user`. The profile refuses every
@@ -970,12 +992,30 @@ fn a_user_name_without_its_flag_is_refused_then_closed() {
     let broker = Broker::start();
     let mut tail = Vec::new();
     bytes_field(b"user", &mut tail);
+    // Control: a flagged User Name is well-formed and reaches credential/profile
+    // refusal (not 0x81 Malformed Packet, and not success).
+    let (flagged, flagged_closed) = refused_and_closed(
+        &broker,
+        &packet(
+            0x10,
+            &connect_body(V5, 0x02 | 0x80, b"with-user-flag", &tail),
+        ),
+    );
+    assert!(
+        matches!(&flagged, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80 && body[1] != 0x81)
+            && flagged_closed,
+        "conformance-guard: flagged-user-name-refused ({flagged:02x?}, closed {flagged_closed})"
+    );
+    // Without the User Name Flag, the trailing User Name must be rejected as
+    // malformed (CONNACK 0x81 or immediate close) before credential handling.
     let (first, closed) = refused_and_closed(
         &broker,
         &packet(0x10, &connect_body(V5, 0x02, b"no-user-flag", &tail)),
     );
+    let malformed = first == Read1::Closed
+        || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x81);
     assert!(
-        !is_success(&first) && closed,
+        malformed && closed,
         "conformance-assert: user-name-absent (a User Name without its flag: {first:02x?}, closed {closed})"
     );
 }
@@ -983,17 +1023,42 @@ fn a_user_name_without_its_flag_is_refused_then_closed() {
 #[test]
 fn a_password_without_its_flag_is_refused_then_closed() {
     let broker = Broker::start();
-    // Not UTF-8: these bytes can only be read as binary data.
-    let mut tail = Vec::new();
-    bytes_field(b"\xff\xfe", &mut tail);
-    let (first, closed) = refused_and_closed(
+    // Control: a flagged Password is well-formed in MQTT 5.0 and reaches
+    // credential/profile refusal (not 0x81 Malformed Packet, and not success).
+    let mut text_tail = Vec::new();
+    bytes_field(b"secret", &mut text_tail);
+    let (flagged, flagged_closed) = refused_and_closed(
         &broker,
-        &packet(0x10, &connect_body(V5, 0x02, b"no-pass-flag", &tail)),
+        &packet(
+            0x10,
+            &connect_body(V5, 0x02 | 0x40, b"with-pass-flag", &text_tail),
+        ),
     );
     assert!(
-        !is_success(&first) && closed,
-        "conformance-assert: password-absent (a Password without its flag: {first:02x?}, closed {closed})"
+        matches!(&flagged, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80 && body[1] != 0x81)
+            && flagged_closed,
+        "conformance-guard: flagged-password-refused ({flagged:02x?}, closed {flagged_closed})"
     );
+    // Both ordinary UTF-8 text and non-UTF-8 binary data with the Password Flag
+    // clear must be rejected as malformed (0x81 or immediate close) before
+    // authentication handling.
+    let mut binary_tail = Vec::new();
+    bytes_field(b"\xff\xfe", &mut binary_tail);
+    for (label, client_id, tail) in [
+        ("text", &b"no-pass-text"[..], &text_tail),
+        ("binary", &b"no-pass-bin"[..], &binary_tail),
+    ] {
+        let (first, closed) = refused_and_closed(
+            &broker,
+            &packet(0x10, &connect_body(V5, 0x02, client_id, tail)),
+        );
+        let malformed = first == Read1::Closed
+            || matches!(&first, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x81);
+        assert!(
+            malformed && closed,
+            "conformance-assert: password-absent ({label} Password without its flag: {first:02x?}, closed {closed})"
+        );
+    }
 }
 
 #[test]

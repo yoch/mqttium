@@ -632,12 +632,52 @@ fn a_sent_qos2_publish_is_not_expired_on_resume() {
         resent,
         "conformance-assert: sent-qos2-publish-not-expired (before the marker: {before:02x?})"
     );
-    let released = before
-        .iter()
-        .any(|(first, body)| *first == 0x62 && body[..2] == y_id.to_be_bytes());
+    let released = before.iter().any(|(first, body)| {
+        *first == 0x62
+            && body.len() >= 2
+            && body[..2] == y_id.to_be_bytes()
+            && (body.len() == 2 || body[2] == 0x00)
+    });
     assert!(
         released,
-        "conformance-assert: released-qos2-not-expired (before the marker: {before:02x?})"
+        "conformance-assert: released-qos2-not-expired (expected PUBREL({y_id}) with implicit or explicit success 0x00; before the marker: {before:02x?})"
+    );
+    // The released QoS 2 claim must still survive in the durable store until
+    // the matching PUBCOMP is sent and processed.
+    let claims_of = |dir: &Path| -> Vec<u16> {
+        let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+            .expect("inspect the store");
+        let session = state
+            .sessions
+            .iter()
+            .find(|(_, record)| record.client_id == b"sent-expiry-2")
+            .map(|(id, _)| *id)
+            .expect("the session is stored");
+        state
+            .outbound
+            .values()
+            .filter(|r| r.target == session)
+            .map(|r| r.packet_id.get())
+            .collect()
+    };
+    let before_pubcomp = claims_of(&dir);
+    assert!(
+        before_pubcomp.contains(&y_id),
+        "conformance-assert: released-qos2-not-expired (claim {y_id} disappeared before PUBCOMP: {before_pubcomp:?})"
+    );
+    subscriber.ack(0x70, y_id);
+    subscriber.ping();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after_pubcomp = loop {
+        let claims = claims_of(&dir);
+        if !claims.contains(&y_id) || Instant::now() >= deadline {
+            break claims;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !after_pubcomp.contains(&y_id),
+        "conformance-assert: released-qos2-not-expired (claim {y_id} remained after PUBCOMP: {after_pubcomp:?})"
     );
     broker.stop();
     let _ = std::fs::remove_dir_all(&dir);
