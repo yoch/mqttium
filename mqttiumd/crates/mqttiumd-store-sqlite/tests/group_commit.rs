@@ -42,7 +42,9 @@ use mqttiumd_lab::store::conformance::{
     publication_id,
 };
 use mqttiumd_lab::store::durable::MemoryStore;
-use mqttiumd_store_api::{Applied, Decision, Durability, DurableStore, Limits, Resolved};
+use mqttiumd_store_api::{
+    Applied, Decision, Durability, DurableStore, Limits, ReadError, Resolved, UnknownCause,
+};
 use mqttiumd_store_sqlite::{GroupRefused, MAX_GROUP, SqliteStore};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -69,12 +71,13 @@ fn roomy() -> Limits {
     }
 }
 
-/// What `apply` answers when nothing certain can be said.
-const UNKNOWN: Applied = Applied {
-    reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-    committed_now: false,
-    wrote: false,
-};
+/// What `apply` answers when nothing certain can be said: without room
+/// for a receipt, on a failing medium, when the engine dropped the
+/// transaction of a group, and when the commit failed.
+const NO_RECEIPT_ROOM: Applied = Applied::unknown(UnknownCause::NoReceiptRoom);
+const FAILING: Applied = Applied::unknown(UnknownCause::FailingMedium);
+const LOST: Applied = Applied::unknown(UnknownCause::TransactionLost);
+const COMMIT_FAILED: Applied = Applied::unknown(UnknownCause::Commit);
 
 fn rejected(reason: RejectReason) -> StoreReply {
     StoreReply::Outcome(StoreOutcome::RejectedCertain(reason))
@@ -786,7 +789,7 @@ fn a_member_without_a_receipt_slot_is_unknown_inside_a_group_too() {
         [true, true, true, false, false, false, false]
     );
     for unknown in [3, 4, 5] {
-        assert_eq!(replies[unknown], UNKNOWN, "member {unknown}");
+        assert_eq!(replies[unknown], NO_RECEIPT_ROOM, "member {unknown}");
     }
     assert!(matches!(
         replies[6].reply,
@@ -927,7 +930,7 @@ fn a_group_of_one_equals_apply() {
         replies[0].reply,
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
-    assert_eq!(replies[1], UNKNOWN);
+    assert_eq!(replies[1], FAILING);
 }
 
 #[test]
@@ -982,7 +985,7 @@ fn a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain() {
         .apply_group(&members)
         .expect("within the bound");
     assert_eq!(
-        replies, [UNKNOWN; 6],
+        replies, [FAILING; 6],
         "no member of a group that was not committed is answered"
     );
     let sequential: Vec<Applied> = commands
@@ -991,7 +994,7 @@ fn a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain() {
         .collect();
     // A failed `apply` says the same of every member that had to write,
     // on the adapter and on the model.
-    assert_eq!(sequential[..5], [UNKNOWN; 5]);
+    assert_eq!(sequential[..5], [FAILING; 5]);
     let model: Vec<Applied> = commands
         .iter()
         .map(|command| twin.model.store.apply(command))
@@ -1102,7 +1105,7 @@ fn a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group() {
     );
     assert_eq!(
         twin.grouped.store.apply_group(&members),
-        Ok(vec![UNKNOWN; 4]),
+        Ok(vec![LOST; 4]),
         "no member of a dropped transaction is answered"
     );
     assert_eq!(twin.grouped.store.snapshot().expect("healthy"), before);
@@ -1126,7 +1129,7 @@ fn a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group() {
     );
     assert_eq!(
         twin.grouped.store.apply_group(&members),
-        Ok(vec![UNKNOWN; 4]),
+        Ok(vec![COMMIT_FAILED; 4]),
         "no member of a group whose commit failed is answered"
     );
     assert_eq!(twin.grouped.store.snapshot().expect("healthy"), before);
@@ -1141,6 +1144,158 @@ fn a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group() {
 
     let replies = twin.compare(&commands);
     assert_eq!(committed_now(&replies), [true; 4]);
+}
+
+/// The cause each reply names: present exactly for an undecided answer.
+fn causes(replies: &[Applied]) -> Vec<Option<UnknownCause>> {
+    replies.iter().map(Applied::unknown_cause).collect()
+}
+
+/// The commands of the four tests below: after one committed pair, two
+/// more pairs, the second admission of which is the third publication.
+fn cause_twin(name: &str) -> (Twin, Vec<Command>) {
+    let mut twin = Twin::new(name, roomy());
+    let prefix = pairs(&twin.sequential, 1..=1);
+    twin.both(&prefix);
+    let commands = pairs(&twin.sequential, 2..=3);
+    (twin, commands)
+}
+
+/// One statement on the files of both SQLite stores of a twin.
+fn on_both_files(twin: &Twin, statement: &str) {
+    on_file(&twin.grouped_path, statement);
+    on_file(&twin.sequential_path, statement);
+}
+
+/// An undecided answer names why it is undecided. Here the medium fails:
+/// `apply` and every member of a group name it, and so does the model.
+#[test]
+fn an_undecided_answer_names_a_failing_medium() {
+    let (mut twin, commands) = cause_twin("cause-failing");
+    let members: Vec<&Command> = commands.iter().collect();
+    twin.durability(Durability::Failing);
+    let failing = Some(UnknownCause::FailingMedium);
+    let grouped = twin
+        .grouped
+        .store
+        .apply_group(&members)
+        .expect("within the bound");
+    assert_eq!(causes(&grouped), [failing; 4], "the group");
+    let sequential: Vec<Applied> = commands
+        .iter()
+        .map(|command| twin.sequential.store.apply(command))
+        .collect();
+    assert_eq!(causes(&sequential), [failing; 4], "one at a time");
+    let model: Vec<Applied> = commands
+        .iter()
+        .map(|command| twin.model.store.apply(command))
+        .collect();
+    assert_eq!(model, sequential, "the model names the same causes");
+    // Once the medium is back, nothing is undecided and nothing is named.
+    twin.durability(Durability::Available);
+    assert_eq!(causes(&twin.compare(&commands)), [None; 4]);
+}
+
+/// A read the store judges invalid is named with its code: here the
+/// stored metadata no longer decodes, so no command can be recognised.
+#[test]
+fn an_undecided_answer_names_a_read_the_store_judged_invalid() {
+    let (mut twin, commands) = cause_twin("cause-invalid");
+    let members: Vec<&Command> = commands.iter().collect();
+    on_both_files(
+        &twin,
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE meta SET next_session = x'00';",
+    );
+    let invalid = Some(UnknownCause::Read(ReadError::InvalidData));
+    let grouped = twin
+        .grouped
+        .store
+        .apply_group(&members)
+        .expect("within the bound");
+    assert_eq!(causes(&grouped), [invalid; 4], "the group");
+    for command in &commands {
+        assert_eq!(
+            twin.sequential.store.apply(command).unknown_cause(),
+            invalid,
+            "one at a time"
+        );
+    }
+}
+
+/// The engine drops the transaction of a group under its third member: the
+/// group names its transaction lost. Applied one at a time, the same member
+/// names the statement that failed, a constraint the engine raised.
+#[test]
+fn an_undecided_answer_names_a_transaction_the_engine_dropped() {
+    let (mut twin, commands) = cause_twin("cause-dropped");
+    let members: Vec<&Command> = commands.iter().collect();
+    on_both_files(
+        &twin,
+        "CREATE TRIGGER drops_the_group BEFORE INSERT ON publications
+         WHEN (SELECT count(*) FROM publications) = 2
+         BEGIN SELECT RAISE(ROLLBACK, 'the transaction is dropped'); END;",
+    );
+    let grouped = twin
+        .grouped
+        .store
+        .apply_group(&members)
+        .expect("within the bound");
+    assert_eq!(
+        causes(&grouped),
+        [Some(UnknownCause::TransactionLost); 4],
+        "the group"
+    );
+    let sequential: Vec<Applied> = commands
+        .iter()
+        .map(|command| twin.sequential.store.apply(command))
+        .collect();
+    assert_eq!(
+        causes(&sequential),
+        [
+            None,
+            None,
+            Some(UnknownCause::Read(ReadError::InvalidData)),
+            None
+        ],
+        "one at a time"
+    );
+}
+
+/// The `COMMIT` fails on a deferred constraint a trigger violates under the
+/// third member: the group and `apply` of that member name the commit.
+#[test]
+fn an_undecided_answer_names_a_commit_that_failed() {
+    let (mut twin, commands) = cause_twin("cause-commit");
+    let members: Vec<&Command> = commands.iter().collect();
+    on_both_files(
+        &twin,
+        "CREATE TABLE fault_parent (k INTEGER PRIMARY KEY);
+         CREATE TABLE fault_child
+           (f INTEGER REFERENCES fault_parent (k) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fails_the_commit BEFORE INSERT ON publications
+         WHEN (SELECT count(*) FROM publications) = 2
+         BEGIN INSERT INTO fault_child VALUES (99); END;",
+    );
+    let grouped = twin
+        .grouped
+        .store
+        .apply_group(&members)
+        .expect("within the bound");
+    assert_eq!(
+        causes(&grouped),
+        [Some(UnknownCause::Commit); 4],
+        "the group"
+    );
+    let sequential: Vec<Applied> = commands
+        .iter()
+        .map(|command| twin.sequential.store.apply(command))
+        .collect();
+    assert_eq!(
+        causes(&sequential),
+        [None, None, Some(UnknownCause::Commit), None],
+        "one at a time"
+    );
 }
 
 /// The answers of a committed group can be lost on their way: the caller

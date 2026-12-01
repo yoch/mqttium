@@ -25,12 +25,12 @@
 use rusqlite::{Connection, TransactionBehavior};
 
 use mqttiumd_contract::command::{Command, EpochPhase};
-use mqttiumd_contract::outcome::{RejectReason, StoreOutcome};
-use mqttiumd_store_api::{Applied, Durability, DurableStore};
+use mqttiumd_contract::outcome::RejectReason;
+use mqttiumd_store_api::{Applied, Durability, DurableStore, UnknownCause};
 
 use crate::{
-    Abort, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, UNKNOWN, answered, committed,
-    read_meta, recognise_with_meta, stage_command, stage_rejection, write_meta,
+    Abort, Halt, Meta, Recognised, SqliteStore, StoreCaches, TxDelta, Txn, halt, read_meta,
+    recognise_with_meta, rejection_answer, stage_command, stage_rejection, unread, write_meta,
 };
 
 /// The largest number of commands one group holds (ARC-020: batches are
@@ -85,19 +85,20 @@ impl SqliteStore {
             [only] => return Ok(vec![self.apply(only)]),
             _ => {}
         }
+        // Every member is answered undecided, for the cause of the group.
         // Bounded by `MAX_GROUP`, checked above.
-        let unknown = || vec![UNKNOWN; commands.len()];
+        let unknown = |cause| vec![Applied::unknown(cause); commands.len()];
         let failing = self.durability == Durability::Failing;
         let Ok(tx) = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
         else {
-            return Ok(unknown());
+            return Ok(unknown(UnknownCause::Begin));
         };
         let caches = self.caches.get_mut();
-        if caches.sync(&tx).is_err() {
+        if let Err(fault) = caches.sync(&tx) {
             caches.clear();
-            return Ok(unknown());
+            return Ok(unknown(UnknownCause::Read(fault.read_error())));
         }
         let mut cached_meta: Option<Meta> = None;
         let mut group_delta = TxDelta::default();
@@ -114,7 +115,7 @@ impl SqliteStore {
                 // Dropping the transaction rolls back what is left of it.
                 Ok(_) | Err(Lost) => {
                     caches.clear_receipt_caches();
-                    return Ok(unknown());
+                    return Ok(unknown(UnknownCause::TransactionLost));
                 }
             }
         }
@@ -124,13 +125,14 @@ impl SqliteStore {
             // commit. Dropping the transaction ends it.
             return Ok(replies);
         }
+        // A member writes only after it read the metadata: never taken.
         let Some(meta) = cached_meta.as_ref() else {
             caches.clear_receipt_caches();
-            return Ok(unknown());
+            return Ok(unknown(UnknownCause::TransactionLost));
         };
-        if write_meta(&tx, meta).is_err() {
+        if let Err(fault) = write_meta(&tx, meta) {
             caches.clear_receipt_caches();
-            return Ok(unknown());
+            return Ok(unknown(UnknownCause::Read(fault.read_error())));
         }
         // K1 `store.commit.prepared`: every row of every member written,
         // `COMMIT` not called; the transaction is open.
@@ -139,9 +141,14 @@ impl SqliteStore {
             &self.kill_hook,
             crate::kill_points::KillPoint::CommitPrepared,
         );
-        if failing || tx.commit().is_err() {
+        let committed = if failing {
+            Err(UnknownCause::FailingMedium)
+        } else {
+            tx.commit().map_err(|_| UnknownCause::Commit)
+        };
+        if let Err(cause) = committed {
             caches.clear_receipt_caches();
-            return Ok(unknown());
+            return Ok(unknown(cause));
         }
         group_delta.commit_into(caches);
         Ok(replies)
@@ -160,14 +167,14 @@ fn member(
     let meta = match cached_meta {
         Some(meta) => {
             #[cfg(test)]
-            if crate::transaction_read_tests::take_if_transaction(conn).is_some() {
-                return Ok(UNKNOWN);
+            if let Some(error) = crate::transaction_read_tests::take_if_transaction(conn) {
+                return Ok(Applied::unknown(UnknownCause::Read(error)));
             }
             meta
         }
         None => match read_meta(conn) {
             Ok(loaded) => cached_meta.insert(loaded),
-            Err(_) => return Ok(UNKNOWN),
+            Err(fault) => return Ok(unread(&fault)),
         },
     };
     let recipe = command.recipe.get();
@@ -195,10 +202,11 @@ fn member(
         match staged {
             Txn::Committed((facts, member_delta)) => {
                 group_delta.extend_from(member_delta);
-                return Ok(committed(facts));
+                return Ok(Applied::committed(facts));
             }
             Txn::Refused(reason) => reason,
-            Txn::ReadFailed(_) | Txn::NotWritten => return Ok(UNKNOWN),
+            Txn::ReadFailed(error) => return Ok(Applied::unknown(UnknownCause::Read(error))),
+            Txn::NotWritten(cause) => return Ok(Applied::unknown(cause)),
         }
     } else {
         RejectReason::PreconditionFailed
@@ -218,13 +226,11 @@ fn member(
         )?;
         Ok(member_delta)
     })?;
-    Ok(match recorded {
-        Txn::Committed(member_delta) => {
-            group_delta.extend_from(member_delta);
-            answered(StoreOutcome::RejectedCertain(reason), true)
-        }
-        Txn::Refused(()) | Txn::ReadFailed(_) | Txn::NotWritten => UNKNOWN,
-    })
+    let answer = rejection_answer(&recorded, reason);
+    if let Txn::Committed(member_delta) = recorded {
+        group_delta.extend_from(member_delta);
+    }
+    Ok(answer)
 }
 
 /// Runs `prepare` in a savepoint of the open transaction, as `transact`
@@ -245,15 +251,16 @@ fn savepoint<T, E>(
     let staged = (|| {
         #[cfg(test)]
         if let Some(error) = crate::transaction_read_tests::take_if_transaction(conn) {
-            return Err(Some(error));
+            return Err(Halt::Read(error));
         }
         let value = match prepare(conn, &mut member_meta) {
             Ok(value) => value,
-            Err(Abort::Refused(refusal)) => return Ok(Err(refusal)),
-            Err(Abort::Read(error)) => return Err(Some(error)),
-            Err(Abort::Fault) => return Err(None),
+            Err(abort) => return halt(abort).map(Err),
         };
-        member_meta.revision = member_meta.revision.checked_add(1).ok_or(None)?;
+        member_meta.revision = member_meta
+            .revision
+            .checked_add(1)
+            .ok_or(Halt::Unwritten(UnknownCause::RevisionExhausted))?;
         Ok(Ok(value))
     })();
     let undone = match staged {
@@ -263,8 +270,7 @@ fn savepoint<T, E>(
             return Ok(Txn::Committed(value));
         }
         Ok(Err(refusal)) => Txn::Refused(refusal),
-        Err(Some(error)) => Txn::ReadFailed(error),
-        Err(None) => Txn::NotWritten,
+        Err(halt) => halt.into(),
     };
     // Fails when the engine already dropped the transaction: the group is
     // lost, and no statement may follow outside it.
