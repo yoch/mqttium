@@ -304,11 +304,13 @@ fn a_client_id_not_granted_to_the_certificate_is_refused_then_closed() {
     );
 }
 
-/// A QoS 1 or QoS 2 PUBLISH of `topic` with identifier `packet_id`, level 4.
-fn legacy_publish(topic: &[u8], qos: u8, packet_id: u16) -> Vec<u8> {
+/// A QoS 0, 1, or 2 PUBLISH of `topic` at level 4.
+fn legacy_publish(topic: &[u8], qos: u8, packet_id: Option<u16>) -> Vec<u8> {
     let mut body = Vec::new();
     bytes_field(topic, &mut body);
-    body.extend_from_slice(&packet_id.to_be_bytes());
+    if qos > 0 {
+        body.extend_from_slice(&packet_id.expect("QoS > 0 packet id").to_be_bytes());
+    }
     body.extend_from_slice(b"reading");
     packet(0x30 | (qos << 1), &body)
 }
@@ -319,13 +321,13 @@ fn a_legacy_unauthorized_publish_is_acknowledged_or_closed() {
     let mut client = connected(&broker, V311, b"capteur-1");
     // Controls: granted QoS 1 and QoS 2 publications complete their normal
     // acknowledgement sequences.
-    client.send(&legacy_publish(b"atelier/capteur-1", 1, 1));
+    client.send(&legacy_publish(b"atelier/capteur-1", 1, Some(1)));
     assert_eq!(
         client.read(),
         Read1::Packet(0x40, vec![0, 1]),
         "conformance-guard: granted-publish-acknowledged"
     );
-    client.send(&legacy_publish(b"atelier/capteur-1", 2, 2));
+    client.send(&legacy_publish(b"atelier/capteur-1", 2, Some(2)));
     assert_eq!(
         client.read(),
         Read1::Packet(0x50, vec![0, 2]),
@@ -339,7 +341,7 @@ fn a_legacy_unauthorized_publish_is_acknowledged_or_closed() {
     );
     // Unauthorized QoS 1 PUBLISH sent alone (no PINGREQ): must either close or
     // answer with PUBACK(3) on its own.
-    client.send(&legacy_publish(b"atelier/other", 1, 3));
+    client.send(&legacy_publish(b"atelier/other", 1, Some(3)));
     let q1 = client.read_within(Duration::from_secs(1));
     assert!(
         q1 == Read1::Closed || q1 == Read1::Packet(0x40, vec![0, 3]),
@@ -348,7 +350,7 @@ fn a_legacy_unauthorized_publish_is_acknowledged_or_closed() {
     // Unauthorized QoS 2 PUBLISH sent alone on a fresh connection: must either
     // close or complete the normal QoS 2 PUBREC -> PUBREL -> PUBCOMP sequence.
     let mut client2 = connected(&broker, V311, b"capteur-1");
-    client2.send(&legacy_publish(b"atelier/other", 2, 4));
+    client2.send(&legacy_publish(b"atelier/other", 2, Some(4)));
     let q2 = client2.read_within(Duration::from_secs(1));
     match q2 {
         Read1::Closed => {}
@@ -363,6 +365,24 @@ fn a_legacy_unauthorized_publish_is_acknowledged_or_closed() {
         }
         other => panic!(
             "conformance-assert: unauthorized-publish-acked-or-closed (QoS 2 alone: {other:02x?})"
+        ),
+    }
+    // Unauthorized QoS 0 PUBLISH sent alone without a Packet Identifier: must
+    // either close passively or take the normal QoS 0 outcome (no ack).
+    let mut client0 = connected(&broker, V311, b"capteur-1");
+    client0.send(&legacy_publish(b"atelier/other", 0, None));
+    match client0.read_within(Duration::from_millis(500)) {
+        Read1::Closed => {}
+        Read1::Silent => {
+            client0.send(&[0xc0, 0]);
+            let after = client0.read_within(Duration::from_secs(1));
+            assert!(
+                after == Read1::Closed || after == Read1::Packet(0xd0, vec![]),
+                "conformance-assert: unauthorized-publish-acked-or-closed (QoS 0 unexpected response before PINGRESP: {after:02x?})"
+            );
+        }
+        other => panic!(
+            "conformance-assert: unauthorized-publish-acked-or-closed (QoS 0 alone got unexpected packet: {other:02x?})"
         ),
     }
 }

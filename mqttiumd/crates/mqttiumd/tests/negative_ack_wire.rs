@@ -427,6 +427,14 @@ fn a_negative_puback_finishes_the_delivery_so_it_is_not_sent_again() {
         let [high, low] = refused_id.to_be_bytes();
         subscriber.send(&[0x40, 3, high, low, reason]);
         subscriber.ping();
+        let live_work = store_until(&broker, &name, |claims, obligations| {
+            claims == [kept_id] && obligations == 1
+        });
+        assert_eq!(
+            live_work,
+            (vec![kept_id], 1),
+            "conformance-assert: negative-puback-retires (reason {reason:#04x}: before disconnect, expected only kept {kept_id} and 1 obligation, got {live_work:?})"
+        );
         subscriber.disconnect();
         let (mut resumed, present) = Client::connect(broker.addr, V5, &name, false);
         assert!(present, "conformance-guard: session-resumed ({label})");
@@ -509,6 +517,14 @@ fn a_negative_pubrec_finishes_the_delivery_so_it_is_not_sent_again() {
         let [high, low] = refused_id.to_be_bytes();
         subscriber.send(&[0x50, 3, high, low, reason]);
         subscriber.ping();
+        let live_work = store_until(&broker, &name, |claims, obligations| {
+            claims == [kept_id] && obligations == 1
+        });
+        assert_eq!(
+            live_work,
+            (vec![kept_id], 1),
+            "conformance-assert: negative-pubrec-retires (reason {reason:#04x}: before disconnect, expected only kept {kept_id} and 1 obligation, got {live_work:?})"
+        );
         subscriber.disconnect();
         let (mut resumed, present) = Client::connect(broker.addr, V5, &name, false);
         assert!(present, "conformance-guard: session-resumed ({label})");

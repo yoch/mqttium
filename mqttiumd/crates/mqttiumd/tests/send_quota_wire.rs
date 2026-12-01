@@ -182,6 +182,50 @@ impl Client {
         (first[0], body)
     }
 
+    /// Passively reads one packet within `limit` with no outbound or inbound
+    /// trigger traffic. Returns `None` if nothing arrives before `limit`.
+    fn read_within(&mut self, limit: Duration) -> Option<(u8, Vec<u8>)> {
+        let deadline = Instant::now() + limit;
+        let result = (|| {
+            let mut read_exact_bounded = |buf: &mut [u8]| -> Option<()> {
+                let left = deadline.checked_duration_since(Instant::now())?;
+                self.stream.set_read_timeout(Some(left)).unwrap();
+                match self.stream.read_exact(buf) {
+                    Ok(()) => Some(()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(e) => panic!("conformance-guard: passive-read ({e})"),
+                }
+            };
+            let mut first = [0u8; 1];
+            read_exact_bounded(&mut first)?;
+            let mut length = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                read_exact_bounded(&mut byte)?;
+                length.push(byte[0]);
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; read_varint(&length).0];
+            if !body.is_empty() {
+                read_exact_bounded(&mut body)?;
+            }
+            Some((first[0], body))
+        })();
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        result
+    }
+
     fn send(&mut self, bytes: &[u8]) {
         self.stream.write_all(bytes).unwrap();
     }
@@ -332,24 +376,22 @@ fn a_pubrel_is_not_delayed_by_a_full_publish_window() {
     let broker = Broker::start("zero-quota-pubrel");
     let (mut subscriber, mut publisher, packet_id) = full_window(&broker, "quota-pubrel");
     // Window still full (the PUBREL keeps the reservation until PUBCOMP):
-    // send PUBREC and then NO further subscriber input; QoS 0 markers from the
-    // publisher on win/zero bound the wait while requiring PUBREL alone and
-    // win/b still blocked.
+    // send PUBREC and then keep BOTH subscriber and publisher completely idle;
+    // require same-ID PUBREL on a bounded passive read before any marker.
     subscriber.ack(0x50, packet_id);
-    let (answered, read) =
-        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, _| {
-            first == 0x62
-        });
+    let got = subscriber.read_within(Duration::from_secs(1));
     assert!(
-        answered
-            && read.len() == 1
-            && read[0].0 == 0x62
-            && read[0].1[..2] == packet_id.to_be_bytes()
-            && (read[0].1.len() == 2 || read[0].1[2] == 0),
-        "conformance-assert: pubrel-at-zero-quota (expected PUBREL({packet_id}) alone with no further subscriber input and win/b blocked, answered={answered}, read {read:02x?})"
+        matches!(
+            &got,
+            Some((0x62, body))
+                if body.len() >= 2
+                    && body[..2] == packet_id.to_be_bytes()
+                    && (body.len() == 2 || body[2] == 0)
+        ),
+        "conformance-assert: pubrel-at-zero-quota (expected passive PUBREL({packet_id}) with no subscriber or publisher traffic and win/b blocked, got {got:02x?})"
     );
-    // One more QoS 0 marker before PUBCOMP confirms win/b stays blocked while
-    // the QoS 2 slot is still occupied by PUBREL.
+    // One QoS 0 marker after observing PUBREL confirms win/b stays blocked
+    // while the QoS 2 slot is still occupied by PUBREL.
     let (leaked, extra) =
         answered_before_markers(&mut subscriber, &mut publisher, 1, |first, _| {
             first & 0xf0 == 0x30
@@ -465,21 +507,28 @@ fn a_full_publish_window_does_not_delay_a_suback() {
     text("other", &mut body);
     body.push(1);
     subscriber.send(&packet(0x82, &body));
-    let (answered, read) =
-        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
-            first == 0x90 && body[..2] == [0, 7]
+    // Require SUBACK(7) on a bounded passive read with win/b still waiting and
+    // zero marker traffic that might otherwise flush a stalled write buffer.
+    let got = subscriber.read_within(Duration::from_secs(1));
+    assert!(
+        matches!(&got, Some((0x90, body)) if body.len() >= 2 && body[..2] == [0, 7]),
+        "conformance-assert: suback-at-zero-quota (expected passive SUBACK(7) while win/a unacked and win/b waiting, got {got:02x?})"
+    );
+    let (leaked, extra) =
+        answered_before_markers(&mut subscriber, &mut publisher, 1, |first, _| {
+            first & 0xf0 == 0x30
         });
     assert!(
-        answered && read.iter().all(|(first, _)| first & 0xf0 != 0x30),
-        "conformance-assert: suback-at-zero-quota (expected SUBACK(7) while win/a unacked and win/b waiting, answered={answered}, read {read:02x?})"
+        !leaked && extra.is_empty(),
+        "conformance-assert: suback-at-zero-quota (waiting PUBLISH leaked before win/a released: {extra:02x?})"
     );
     // Complete win/a and verify the waiting win/b delivery arrives only now.
     subscriber.ack(0x50, packet_id);
-    let (got_pubrel, _) =
-        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
-            first == 0x62 && body[..2] == packet_id.to_be_bytes()
-        });
-    assert!(got_pubrel, "conformance-guard: release-pubrel");
+    let got_pubrel = subscriber.read_within(Duration::from_secs(1));
+    assert!(
+        matches!(&got_pubrel, Some((0x62, body)) if body.len() >= 2 && body[..2] == packet_id.to_be_bytes()),
+        "conformance-guard: release-pubrel ({got_pubrel:02x?})"
+    );
     subscriber.ack(0x70, packet_id);
     let (first, body) = subscriber.read();
     let waiting = subscriber.decode_publish(first, &body);
@@ -494,23 +543,25 @@ fn a_full_publish_window_still_answers_an_inbound_publish() {
     let broker = Broker::start("zero-quota-puback");
     let (mut observer, _) = Client::connect(broker.addr, V5, "quota-observer", true);
     observer.subscribe(1, "unrelated", 1);
-    let (mut subscriber, mut publisher, packet_id) = full_window(&broker, "quota-puback");
+    let (mut subscriber, _publisher, packet_id) = full_window(&broker, "quota-puback");
     let mut body = Vec::new();
     text("unrelated", &mut body);
     body.extend_from_slice(&9u16.to_be_bytes());
     body.push(0);
     body.extend_from_slice(b"q1");
     subscriber.send(&packet(0x32, &body));
-    let (answered, read) =
-        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, body| {
-            first == 0x40
-                && body.len() >= 2
-                && body[..2] == [0, 9]
-                && (body.len() == 2 || body[2] == 0x00)
-        });
+    // Passively read PUBACK(9) with zero marker traffic on the quiet full-window
+    // connection.
+    let got = subscriber.read_within(Duration::from_secs(1));
     assert!(
-        answered && read.iter().all(|(first, _)| first & 0xf0 != 0x30),
-        "conformance-assert: puback-at-zero-quota (no successful PUBACK(9) within 40 QoS 0 markers, or PUBLISH leaked; answered={answered}, read {read:02x?})"
+        matches!(
+            &got,
+            Some((0x40, body))
+                if body.len() >= 2
+                    && body[..2] == [0, 9]
+                    && (body.len() == 2 || body[2] == 0x00)
+        ),
+        "conformance-assert: puback-at-zero-quota (expected passive successful PUBACK(9) with no marker traffic, got {got:02x?})"
     );
     // Before releasing `subscriber`'s send quota, verify the broker actually
     // processed and routed the inbound publication to `observer`.
@@ -521,18 +572,29 @@ fn a_full_publish_window_still_answers_an_inbound_publish() {
         "conformance-assert: puback-at-zero-quota (observer did not receive original payload while quota was zero: {obs_first:#04x} {forwarded:?})"
     );
     observer.ack(0x40, forwarded.packet_id.expect("QoS 1 delivery"));
-    // Still at zero quota (win/a unacknowledged, win/b waiting): PINGREQ on the
-    // quota-exhausted connection must also be answered with PINGRESP.
+    // Still at zero quota (win/a unacknowledged, win/b waiting): send PINGREQ
+    // and passively read PINGRESP without marker traffic.
     subscriber.send(&[0xc0, 0]);
-    let (ping_answered, ping_read) =
-        answered_before_markers(&mut subscriber, &mut publisher, 40, |first, _| {
-            first == 0xd0
-        });
-    assert!(
-        ping_answered && ping_read.iter().all(|(first, _)| first & 0xf0 != 0x30),
-        "conformance-assert: puback-at-zero-quota (no PINGRESP at zero quota or PUBLISH leaked; answered={ping_answered}, read {ping_read:02x?})"
+    let pong = subscriber.read_within(Duration::from_secs(1));
+    assert_eq!(
+        pong,
+        Some((0xd0, vec![])),
+        "conformance-assert: puback-at-zero-quota (expected passive PINGRESP at zero quota with no marker traffic, got {pong:02x?})"
     );
+    // Releasing win/a frees the window and delivers the waiting win/b.
     subscriber.ack(0x50, packet_id);
+    let got_pubrel = subscriber.read_within(Duration::from_secs(1));
+    assert!(
+        matches!(&got_pubrel, Some((0x62, body)) if body.len() >= 2 && body[..2] == packet_id.to_be_bytes()),
+        "conformance-guard: release-pubrel ({got_pubrel:02x?})"
+    );
+    subscriber.ack(0x70, packet_id);
+    let (first, body) = subscriber.read();
+    let waiting = subscriber.decode_publish(first, &body);
+    assert!(
+        first & 0xf0 == 0x30 && waiting.topic == "win/b" && waiting.payload == b"second",
+        "conformance-guard: waiting-publish-after-puback ({first:#04x} {waiting:?})"
+    );
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)

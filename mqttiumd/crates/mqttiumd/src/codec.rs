@@ -4298,6 +4298,22 @@ mod reason_witnesses {
                 assert_eq!(frame[3], reason, "a Connect Reason Code is kept");
             }
         }
+        let mut session_refusals = 0usize;
+        for reason in 0..=u8::MAX {
+            if let Ok(frame) = session_refusal_for(Version::V5, reason) {
+                session_refusals += 1;
+                assert!(
+                    frame.len() >= 4
+                        && frame[..3] == [0x20, 3, 0]
+                        && CONNECT_REFUSALS.contains(&frame[3]),
+                    "conformance-assert: connack-reason (session refusal {reason:#04x}: {frame:02x?})"
+                );
+            }
+        }
+        assert!(
+            session_refusals > 0,
+            "conformance-guard: session-refusal-path-exercised"
+        );
     }
 
     #[test]
