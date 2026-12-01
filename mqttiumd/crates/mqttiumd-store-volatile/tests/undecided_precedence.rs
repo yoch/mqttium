@@ -26,14 +26,28 @@ use mqttiumd_store_volatile::log::LogStore;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-fn fresh_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "mqttiumd-undecided-precedence-{name}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("isolated directory");
-    dir.join("store.sqlite")
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-undecided-precedence-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("isolated directory");
+        Self(dir)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.join("store.sqlite")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The same commands, given in one group and one at a time, on every store.
@@ -45,6 +59,8 @@ struct Stores {
     log_group: LogStore,
     log: LogStore,
     model: MemoryStore,
+    // Dropped last so every store closes its files before the directories go.
+    _dirs: Vec<TempDir>,
 }
 
 fn sqlite_at(path: &Path, incarnation: StoreIncarnation, limits: Limits) -> SqliteStore {
@@ -68,51 +84,71 @@ impl Stores {
     /// sessions and its epoch.
     fn new(limits: Limits) -> (Self, World<MemoryStore>) {
         let model = World::with_limits(&MemoryStore::create, limits);
-        let sqlite_world = |name: &str| {
-            let path = fresh_path(name);
+        let mut dirs = Vec::new();
+        let sqlite_world = |dirs: &mut Vec<TempDir>, name: &str| {
+            let dir = TempDir::new(name);
+            let path = dir.path();
+            dirs.push(dir);
             World::with_limits(&|i, l| sqlite_at(&path, i, l), limits).store
         };
-        let log_world = |name: &str| {
-            let path = fresh_path(name);
+        let log_world = |dirs: &mut Vec<TempDir>, name: &str| {
+            let dir = TempDir::new(name);
+            let path = dir.path();
+            dirs.push(dir);
             World::with_limits(&|i, l| log_at(&path, i, l), limits).store
         };
+        let sqlite_group = sqlite_world(&mut dirs, "sqlite-group");
+        let sqlite = sqlite_world(&mut dirs, "sqlite");
+        let log_group = log_world(&mut dirs, "log-group");
+        let log = log_world(&mut dirs, "log");
         let stores = Self {
-            sqlite_group: sqlite_world("sqlite-group"),
-            sqlite: sqlite_world("sqlite"),
+            sqlite_group,
+            sqlite,
             volatile_group: World::with_limits(&VolatileStore::create, limits).store,
             volatile: World::with_limits(&VolatileStore::create, limits).store,
-            log_group: log_world("log-group"),
-            log: log_world("log"),
+            log_group,
+            log,
             model: MemoryStore::reopen(model.store.snapshot().expect("healthy")),
+            _dirs: dirs,
         };
         (stores, model)
     }
 
     /// Every store reopened on `state`.
     fn reopened(state: &DurableState) -> Self {
-        let sqlite = |name: &str| {
-            let path = fresh_path(name);
+        let mut dirs = Vec::new();
+        let sqlite = |dirs: &mut Vec<TempDir>, name: &str| {
+            let dir = TempDir::new(name);
+            let path = dir.path();
+            dirs.push(dir);
             let lease = acquire_writer_lock(&path).expect("a lease");
             save_state_atomic(&path, state, None, &lease).expect("saved");
             drop(lease);
             SqliteStore::open(&path).expect("reopened")
         };
-        let log = |name: &str| {
-            let path = fresh_path(name);
+        let log = |dirs: &mut Vec<TempDir>, name: &str| {
+            let dir = TempDir::new(name);
+            let path = dir.path();
+            dirs.push(dir);
             let lease = acquire_writer_lock(&path).expect("a lease");
             save_state_atomic(&path, state, None, &lease).expect("saved");
             drop(lease);
             let incarnation = state.ledger.incarnation();
             log_at(&path, incarnation, state.limits)
         };
+        let sqlite_group = sqlite(&mut dirs, "sqlite-group");
+        let sqlite = sqlite(&mut dirs, "sqlite");
+        let log_group = log(&mut dirs, "log-group");
+        let log = log(&mut dirs, "log");
         Self {
-            sqlite_group: sqlite("sqlite-group"),
-            sqlite: sqlite("sqlite"),
+            sqlite_group,
+            sqlite,
             volatile_group: VolatileStore::reopen(state.clone()),
             volatile: VolatileStore::reopen(state.clone()),
-            log_group: log("log-group"),
-            log: log("log"),
+            log_group,
+            log,
             model: MemoryStore::reopen(state.clone()),
+            _dirs: dirs,
         }
     }
 

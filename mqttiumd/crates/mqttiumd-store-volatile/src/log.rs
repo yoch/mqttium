@@ -792,7 +792,7 @@ impl LogStore {
         }
         let mut to_log: Vec<&Command> = Vec::new();
         for &cmd in commands {
-            if !self.store.is_command_already_settled(cmd) {
+            if !self.store.command_needs_no_write(cmd) {
                 to_log.push(cmd);
             }
         }
@@ -822,7 +822,13 @@ impl LogStore {
             return Ok(replies);
         }
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Ok(vec![Applied::unknown(UnknownCause::Commit); commands.len()]);
+            let probe = self.on_failing_medium(commands);
+            let failing = Applied::unknown(UnknownCause::FailingMedium);
+            return Ok(if probe.contains(&failing) {
+                vec![Applied::unknown(UnknownCause::Commit); commands.len()]
+            } else {
+                probe
+            });
         };
         let mut any_wrote = false;
         let mut logged = to_log.iter().peekable();
@@ -1016,7 +1022,7 @@ impl DurableStore for LogStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        if self.store.is_command_already_settled(command) {
+        if self.store.command_needs_no_write(command) {
             return self.store.apply(command);
         }
         if self.durability == Durability::Failing {
@@ -1026,7 +1032,12 @@ impl DurableStore for LogStore {
             encode_command_record(buf, command);
         });
         let Ok(prev_len) = self.flush_prepared_frame() else {
-            return Applied::unknown(UnknownCause::Commit);
+            let probe = self.on_failing_medium(std::slice::from_ref(&command))[0];
+            return if probe == Applied::unknown(UnknownCause::FailingMedium) {
+                Applied::unknown(UnknownCause::Commit)
+            } else {
+                probe
+            };
         };
         let res = self.store.apply(command);
         if !res.wrote() {
@@ -1757,5 +1768,111 @@ mod tests {
     fn crc32c_matches_iscsi_standard_check_value() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         assert_eq!(crc32c(b""), 0x0000_0000);
+    }
+
+    /// On an injected WAL frame failure (a read-only WAL handle), a command
+    /// or group that needs no write — such as a committed retry paired with a
+    /// fresh admission at revision `u64::MAX` — is detected before flushing
+    /// and keeps its real answers instead of being masked by `Commit`.
+    /// When a member actually needs a write on the same broken WAL, both
+    /// `apply` and `apply_group` still report `Commit`.
+    #[test]
+    fn frame_failure_does_not_mask_no_write_answers_at_max_revision() {
+        use std::fs::File;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use mqttiumd_lab::store::conformance::{World, fixture_limits};
+        use mqttiumd_store_api::{Applied, DurableStore, UnknownCause};
+        use mqttiumd_store_sqlite::{SqliteStore, acquire_writer_lock, save_state_atomic};
+
+        use super::LogStore;
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new(name: &str) -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "mqttiumd-log-frame-fail-{name}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir_all(&dir).expect("temp dir");
+                Self(dir)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let log_dir = TempDir::new("log");
+        let log_path = log_dir.0.join("store.sqlite");
+        let limits = fixture_limits();
+        let mut world = World::with_limits(
+            &|incarnation, lim| {
+                LogStore::open_or_create(&log_path, incarnation, lim, None, false)
+                    .expect("open log store")
+            },
+            limits,
+        );
+
+        let committed = world.admission(1, 7, b"payload", &[world.b]);
+        let first = world.store.apply(&committed);
+        assert!(first.committed_now(), "{first:?}");
+
+        // Snapshot at u64::MAX and compare against SQLite on the same state.
+        let mut state = world.store.snapshot().expect("snapshot");
+        let saved_revision = state.revision;
+        state.revision = u64::MAX;
+        let sql_dir = TempDir::new("sqlite");
+        let sql_path = sql_dir.0.join("store.sqlite");
+        let lease = acquire_writer_lock(&sql_path).expect("lease");
+        save_state_atomic(&sql_path, &state, None, &lease).expect("save");
+        drop(lease);
+        let mut sql = SqliteStore::open(&sql_path).expect("open sqlite");
+
+        let fresh = world.admission(2, 8, b"payload", &[world.c]);
+        let expected_group = sql
+            .apply_group(&[&committed, &fresh])
+            .expect("sqlite group");
+        let expected_single = sql.apply(&fresh);
+        assert!(!expected_group[0].wrote() && !expected_group[0].committed_now());
+        assert_eq!(
+            expected_group[1],
+            Applied::unknown(UnknownCause::RevisionExhausted)
+        );
+        assert_eq!(expected_single, expected_group[1]);
+
+        // Inject a deterministic WAL frame write failure (read-only fd) at u64::MAX.
+        world.store.store.revision = u64::MAX;
+        world.store.wal = File::open(&world.store.wal_path).expect("read-only wal");
+        let wal_len_before = world.store.wal_len;
+
+        let got_group = world
+            .store
+            .apply_group(&[&committed, &fresh])
+            .expect("log group");
+        assert_eq!(got_group, expected_group);
+        assert_eq!(world.store.wal_len, wal_len_before);
+
+        let got_single = world.store.apply(&fresh);
+        assert_eq!(got_single, expected_single);
+        assert_eq!(world.store.wal_len, wal_len_before);
+
+        // With revision room restored, the same broken WAL fails writes with Commit.
+        world.store.store.revision = saved_revision;
+        assert_eq!(
+            world.store.apply(&fresh),
+            Applied::unknown(UnknownCause::Commit)
+        );
+        assert_eq!(
+            world
+                .store
+                .apply_group(&[&committed, &fresh])
+                .expect("log group"),
+            vec![Applied::unknown(UnknownCause::Commit); 2]
+        );
     }
 }

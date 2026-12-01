@@ -642,7 +642,9 @@ impl Applied {
         }
     }
 
-    /// Nothing certain can be said, for `cause`, and nothing was written.
+    /// Nothing certain can be said, for `cause`; this call did not confirm
+    /// a write (a commit may still have reached durable storage before
+    /// confirmation was lost).
     #[must_use]
     pub const fn unknown(cause: UnknownCause) -> Self {
         Self {
@@ -668,9 +670,11 @@ impl Applied {
         self.committed_now
     }
 
-    /// Whether this application made anything durable: the effect, or the
-    /// receipt of a rejection. The point after a commit is passed exactly
-    /// when this is true.
+    /// Whether this call confirmed a new durable write: the effect, or the
+    /// receipt of a rejection. False for a repetition, a violation, or an
+    /// undecided answer (even when a commit actually reached durable
+    /// storage before confirmation was lost). The point after a confirmed
+    /// commit is passed exactly when this is true.
     #[inline]
     #[must_use]
     pub const fn wrote(&self) -> bool {

@@ -1112,7 +1112,7 @@ impl VolatileStore {
         }
     }
 
-    pub(crate) fn is_command_already_settled(&self, command: &Command) -> bool {
+    pub(crate) fn command_needs_no_write(&self, command: &Command) -> bool {
         let recipe = command.recipe.get();
         let operation = recipe.operation();
         match self.established_inner(operation) {
@@ -1120,6 +1120,8 @@ impl VolatileStore {
             Established::Absent => {
                 !self.receipt_capacity(operation, Some(ReceiptClass::of(recipe)))
                     || !matches!(self.will_receipt_capacity(&command.recipe), Ok(true))
+                    || check_charge(self.accounts, self.limits, Accounts::RECEIPT).is_err()
+                    || self.revision.checked_add(1).is_none()
             }
         }
     }
