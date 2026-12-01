@@ -6269,15 +6269,30 @@ impl Runtime<'_> {
                                     observed,
                                 }) => {
                                     #[cfg(feature = "mutants")]
+                                    if first >> 4 == 12
+                                        && let Some(p) =
+                                            self.peers.get(&generation).filter(|p| p.pending)
+                                        && crate::mutant::active(
+                                            crate::mutant::Mutant::PingreqBeforeConnack,
+                                        )
+                                    {
+                                        // A PINGREQ read while the session opens is
+                                        // answered at once, ahead of the CONNACK.
+                                        let _ = p.io.try_send_outgoing(net::Write {
+                                            expiry: None,
+                                            correlation: None,
+                                            bytes: net::FrameBytes::from(vec![0xd0, 0]),
+                                            payload: None,
+                                            report: net::WriteReport::None,
+                                        });
+                                        continue;
+                                    }
+                                    #[cfg(feature = "mutants")]
                                     let held = first >> 4 != 14
                                         && self.peers.get(&generation).is_some_and(|p| p.pending)
                                         && !crate::mutant::active(
                                             crate::mutant::Mutant::DisconnectBeforeConnack,
-                                        )
-                                        && !(first >> 4 == 12
-                                            && crate::mutant::active(
-                                                crate::mutant::Mutant::PingreqBeforeConnack,
-                                            ));
+                                        );
                                     #[cfg(not(feature = "mutants"))]
                                     let held = first >> 4 != 14
                                         && self.peers.get(&generation).is_some_and(|p| p.pending);
