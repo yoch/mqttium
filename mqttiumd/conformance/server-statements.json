@@ -118,7 +118,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_user_property_is_refused`): a SUBSCRIBE whose User Property has FF in its value, then in its name, is refused (DISCONNECT with an error reason or a close), not answered by a SUBACK (`user-property-utf8`). Runtime mutant `user-property-utf8-unchecked`. (`codec::property`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:property) Both strings of a User Property are read with `Cursor::string`; no test sends an invalid one."
       },
       {
@@ -1900,7 +1900,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_hash_in_a_topic_name_is_refused`): a connected MQTT 5 client, whose SUBSCRIBE of t/+, t/# and # was granted, sends a QoS 1 PUBLISH to t/#; the first packet after it is a DISCONNECT >= 0x80 or a close, never the PUBACK an accepted PUBLISH gets (`hash-topic-name-refused`). Runtime mutant `topic-name-hash-accepted` (`codec::publish_topic`). Previous note: A PUBLISH to `a/+` is a Protocol Error (reason 0x90)."
       },
       {
@@ -2691,7 +2691,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_subscribe_filter_is_refused`): a SUBSCRIBE of s/FF is refused (DISCONNECT with an error reason or a close); under the mutant the filter reaches the contract layer, which answers SUBACK 0x8F, not the Malformed Packet close of MQTT-1.5.4-1 (`subscribe-filter-utf8`). Runtime mutant `subscribe-filter-utf8-unchecked`. (`codec::subscribe`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -2774,7 +2774,7 @@
           "mqttiumd/crates/mqttiumd/src/codec.rs:subscribe"
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::reserved_subscription_option_bits_make_the_subscribe_malformed`): a SUBSCRIBE whose options byte is 0x41 (bit 6 reserved) is answered with DISCONNECT 0x81 or a close, never a SUBACK (`reserved-option-bits-malformed`). Runtime mutant `subscribe-reserved-option-bits-accepted`. Previous note: The independent audit of 8e4303d, 21 November 2026, observed DISCONNECT 0x82 (Protocol Error) for reserved option bits. Since 81acd13 the decoder treats them as a Malformed Packet: the test requires the kind Malformed and the reason 0x81 for the bits 0x40, 0x80 and 0xC0 of a MQTT 5 SUBSCRIBE. That the connection is then closed after DISCONNECT 0x81 is not asserted by a Rust test; the compatibility scenario `subscribe/reserved-option-bits-v5` observes it on a socket."
       },
       {
@@ -3024,7 +3024,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters`): a SUBSCRIBE of c/0, c/1, c/2 at QoS 0, 1, 2 is answered with the codes [0, 1, 2] in that order (`suback-order`). Runtime mutant `suback-codes-reversed`. Previous note: Core level: the results [2, 0] follow the order of the two filters."
       },
       {
@@ -3084,7 +3084,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::an_ill_formed_utf8_unsubscribe_filter_is_refused`): an UNSUBSCRIBE of s/FF is refused; under the mutant it gets UNSUBACK 0x8F (`unsubscribe-filter-utf8`). Runtime mutant `unsubscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -4381,7 +4381,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire for Topic Names (`crates/mqttiumd/tests/packet_rules_wire.rs::a_nul_in_a_topic_name_is_refused`): a QoS 1 PUBLISH to t/a<NUL>b is refused by DISCONNECT >= 0x80 or a close, not a PUBACK (`nul-topic-name-refused`). Runtime mutant `topic-name-nul-accepted` (the PUBLISH topic's UTF-8 check skipped for a name holding NUL). Topic Filters: the filter grammar test cited below refuses NUL (no wire claim; the contract checks filters a second time). Previous note: U+0000 is refused in every string and in the core's filter grammar."
       },
       {
@@ -6310,7 +6310,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_ill_formed_utf8_subscribe_filter_is_closed`, level 4): a SUBSCRIBE of s/FF is closed without any packet; under the mutant it gets SUBACK 0x80 (`legacy-subscribe-filter-utf8`). Runtime mutant `legacy-subscribe-filter-utf8-unchecked`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:subscribe) Each filter is read with `Cursor::string`; ill-formed UTF-8 in a filter is not asserted."
       },
       {
@@ -6510,7 +6510,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/reviewed_wire.rs::a_legacy_suback_follows_the_order_of_the_filters`, level 4): a SUBSCRIBE of three filters at QoS 0, 1, 2 is answered by a SUBACK of exactly [0, 1, 2] (`legacy-suback-order`). Runtime mutant `legacy-suback-codes-reversed`. Previous note: Core level: the results [2, 0] follow the order of the two filters."
       },
       {
@@ -7318,7 +7318,7 @@
         ],
         "evidence_kind": "direct",
         "note": "Certified on the wire at level 4 for Topic Names (`crates/mqttiumd/tests/packet_rules_wire.rs::a_legacy_nul_in_a_topic_name_is_closed`): a level-4 QoS 1 PUBLISH to t/a<NUL>b closes the connection, no PUBACK (`legacy-nul-topic-name-closed`). Runtime mutant `legacy-topic-name-nul-accepted` (the level-4 Topic Name's UTF-8 check skipped for a name holding NUL). Topic Filters: the filter grammar test cited below refuses NUL (no wire claim, as the MQTT 5.0 row). Previous note: U+0000 is refused in every string and in the core's filter grammar.",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-4.7.3-3",

@@ -1915,12 +1915,15 @@
       },
       "mutant_does": "An MQTT 5 PUBLISH Topic Name holding # is accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker rejecting every tested # name but accepting + in a PUBLISH Topic Name passes => run the same name-position cases for both wildcard characters.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave14",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes accepting either # or + in a QoS 1 PUBLISH Topic Name when it stands alone, forms a final or interior level, or appears within a level."
     },
     {
       "version": "5.0",
@@ -1965,12 +1968,15 @@
       },
       "mutant_does": "An MQTT 5 PUBLISH Topic Name holding U+0000 is accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker that rejects U+0000 in PUBLISH Topic Names but accepts it in Topic Filters passes => add SUBSCRIBE and UNSUBSCRIBE filters containing an",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave14",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes accepting an embedded U+0000 in a PUBLISH Topic Name, a SUBSCRIBE Topic Filter, or an UNSUBSCRIBE Topic Filter."
     },
     {
       "version": "5.0",
@@ -1990,10 +1996,10 @@
       "mutant_does": "An MQTT 5 PUBLISH Topic Name is read as binary data, without its UTF-8 check",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker that rejects the invalid UTF-8 sample but also accepts a QoS 1 PUBLISH with the identifier before the Topic Name passes => add a reordered packet",
+      "finding": "a broker can reject both malformed inputs yet write the Packet Identifier before the Topic Name in outgoing PUBLISH packets => retain the inbound checks and inspect a forwarded QoS 1 PUBLISH for the length-prefixed UTF-8 topic first, followed by the identifier.",
       "severity": "L"
     },
     {
@@ -3536,11 +3542,14 @@
       },
       "mutant_does": "The Topic Filters of a SUBSCRIBE are read without the UTF-8 check",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker that validates UTF-8 only in the first filter passes the single-filter request. => Send a valid first filter followed by an ill-formed second"
+      "reviewed": {
+        "by": "independent review, wave14",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes answering SUBSCRIBE with SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
     },
     {
       "version": "5.0",
@@ -3559,12 +3568,15 @@
       },
       "mutant_does": "The Topic Filters of an UNSUBSCRIBE are read without the UTF-8 check",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker validating only the first UNSUBSCRIBE filter passes the single malformed-filter case => send a valid first filter and malformed UTF-8 in the",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave14",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes answering UNSUBSCRIBE with UNSUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
     },
     {
       "version": "3.1.1",
@@ -3583,11 +3595,14 @@
       },
       "mutant_does": "The Topic Filters of a 3.1.1 SUBSCRIBE are read without the UTF-8 check",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A level-4 broker that validates only the first filter and accepts an ill-formed later filter passes. => Put the invalid UTF-8 in the second filter"
+      "reviewed": {
+        "by": "independent review, wave14",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes keeping the connection open or returning a complete SUBACK when the filter containing 0xFF is the sole filter or follows a valid first filter."
     },
     {
       "version": "3.1.1",
@@ -3607,10 +3622,10 @@
       "mutant_does": "The Topic Filters of a 3.1.1 UNSUBSCRIBE are read without the UTF-8 check",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker accepting malformed UTF-8 after the first filter passes => send two contiguous filters with the malformed string second and verify",
+      "finding": "a decoder that skips padding between well-formed filters passes because every two-filter request is packed contiguously => insert a padding byte between the valid filters and require passive closure, keeping the contiguous control.",
       "severity": "L"
     },
     {
@@ -3631,10 +3646,10 @@
       "mutant_does": "A SUBSCRIBE without a filter is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker that rejects an empty payload but supplies default options when a filter lacks its options byte passes => send one complete filter string",
+      "finding": "both malformed requests contain zero complete pairs, so a decoder requiring two pairs also passes => send the same filter with its options byte present and require a matching one-result SUBACK at the minimum of one.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
@@ -3693,10 +3708,10 @@
       "mutant_does": "A 3.1.1 SUBSCRIBE without a filter is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker that rejects zero payload bytes but accepts a lone filter without its requested QoS passes => send that incomplete pair and require",
+      "finding": "a decoder that rejects a single complete Filter/QoS pair as too short passes both zero-pair cases => append the missing QoS byte to the lone-filter case and require the corresponding one-result SUBACK.",
       "severity": "L"
     },
     {
@@ -3769,10 +3784,10 @@
       "mutant_does": "A misplaced # is accepted in a Topic Filter",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker that treats every filter beginning with # as a valid catch-all passes because every invalid example starts with a. => Add #/b as an invalid root",
+      "finding": "a matcher that requires # to start the final level but lets characters follow it within that level passes every case => require refusal for #x and a/#x beside the existing valid controls.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
@@ -3830,10 +3845,10 @@
       "mutant_does": "A misplaced # is accepted in a 3.1.1 Topic Filter",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker that accepts any filter beginning with # passes because every invalid example starts with a => test #/b alongside valid # and a/#.",
+      "finding": "a matcher that checks for a later slash but allows a suffix after a level-initial # passes => add #x and a/#x and require passive closure on the level-4 connection.",
       "severity": "L"
     },
     {
@@ -3880,10 +3895,10 @@
       "mutant_does": "A ShareName may hold + or #",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave14 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker can reject both wildcard ShareNames but classify $share/g or $share/g/ as well-formed shared subscriptions => test the missing separator",
+      "finding": "a parser that treats any nonempty suffix after the separator as a Topic Filter passes, even if it classifies $share/g/a/#/b as well-formed but unsupported => require a protocol-error response or close for that suffix, retaining $share/g/t as the 0x9E control.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
@@ -3910,10 +3925,10 @@
       "mutant_does": "A ShareName may be empty",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A case-insensitive prefix parser rejects $share//t correctly but misclassifies $Share/g/t as shared => verify the exact $share/ prefix and classify",
+      "finding": "a parser requiring two ShareName characters passes because $share//t is its only exact-prefix case => add $share/g/t and require the profile\u2019s unsupported-shared-subscription response 0x9E, distinct from the empty-name protocol error.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
@@ -3939,12 +3954,15 @@
       },
       "mutant_does": "Both strings of a User Property are read without the UTF-8 check",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker using only a generic UTF-8 decoder rejects FF in either string but accepts MQTT-prohibited U+0000 in both => test an embedded NUL independently in",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave15",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes accepting a SUBSCRIBE User Property containing either 0xFF or embedded U+0000 in its name or value, with the other string valid."
     },
     {
       "version": "5.0",
@@ -5038,10 +5056,10 @@
       "mutant_does": "The forwarded Correlation Data is altered",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker treating Correlation Data as text preserves 01 02 03 04 but can truncate at NUL or corrupt non-UTF-8 bytes => send 41 00 FF 42 and",
+      "finding": "a broker that drops present zero-length Correlation Data passes the four-byte case on all three delivery paths => repeat with a present empty value and require exactly one property 0x09 with encoded length zero on each path.",
       "severity": "S"
     },
     {
@@ -5114,10 +5132,10 @@
       "mutant_does": "An empty Topic Filter is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker rejecting an empty SUBSCRIBE filter but accepting an empty PUBLISH Topic Name without an alias passes => test empty names without a usable alias",
+      "finding": "a broker requiring two characters passes all three zero-length cases => use the same one-character topic for a successful SUBSCRIBE, an alias-free QoS 1 PUBLISH and delivery, and a successful UNSUBSCRIBE.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
@@ -5144,10 +5162,10 @@
       "mutant_does": "An empty 3.1.1 Topic Filter is read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker rejecting an empty SUBSCRIBE filter but accepting an empty PUBLISH Topic Name or UNSUBSCRIBE filter passes => send each on a fresh",
+      "finding": "a broker rejecting one-character names and filters as too short passes all three closure checks => exercise the one-character minimum through SUBSCRIBE, PUBLISH, and UNSUBSCRIBE on an established connection.",
       "severity": "L"
     },
     {
@@ -5193,12 +5211,15 @@
       },
       "mutant_does": "The 3.1.1 SUBACK codes are reversed",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker sorting return codes numerically passes because the requested grants already occur in ascending order => request QoS 2, 0, and 1 in that order",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave15",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes sorting or reversing SUBACK return codes, or moving the 0x80 refusal away from its filter\u2019s position among successful grants."
     },
     {
       "version": "5.0",
@@ -5474,10 +5495,10 @@
       "mutant_does": "A PUBREL carries the PUBREC identifier plus one",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker answering only reason 0x00 passes because the subscriber sends a short-form PUBREC => send PUBREC 0x10 and require a PUBREL carrying the original",
+      "finding": "both runs receive outgoing PUBLISH identifier 2, so a broker hard-coding PUBREL identifier 2 passes for both successful PUBREC reasons => use two distinct outgoing QoS 2 identifiers and match each PUBREL to its own PUBLISH.",
       "severity": "S"
     },
     {
@@ -5498,10 +5519,10 @@
       "mutant_does": "A QoS 2 PUBLISH is answered with a PUBACK",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker that also acknowledges QoS 0 passes because the witness sends only QoS 1 and QoS 2 => add a QoS 0 PUBLISH and verify no publish",
+      "needs": "A",
+      "finding": "a broker can send PINGRESP before a spurious QoS 0 PUBACK and pass because the witness reads only the first frame => confirm the QoS 0 delivery, let the broker finish the exchange, and check the publisher stream for an acknowledgement after PINGRESP as well.",
       "severity": "L"
     },
     {
@@ -5576,12 +5597,15 @@
       },
       "mutant_does": "An MQTT 5 SUBACK of several filters lists its codes in reverse order",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "Sorting SUBACK reasons by value produces the expected [0, 1, 2] by coincidence => permute the requested grants and include a refusal between successful entries.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave15",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes sorting or reversing SUBACK reasons, or moving the 0x97 refusal away from its filter\u2019s position among successful grants."
     },
     {
       "version": "5.0",
@@ -5961,12 +5985,15 @@
       },
       "mutant_does": "The reserved option bits 7-6 of an MQTT 5 SUBSCRIBE are cleared",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker checking only reserved bit 6 rejects the tested 0x41 but accepts bit 7 => exercise 0x40, 0x80, and 0xC0 independently, including on a",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave15",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes accepting reserved-bit masks 0x40, 0x80, or 0xC0 on a sole or second filter, or classifying one with a DISCONNECT reason other than Malformed Packet."
     },
     {
       "version": "3.1.1",
@@ -5986,10 +6013,10 @@
       "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH writes its identifier before its Topic Name",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
       "needs": "B",
-      "finding": "A broker can put the topic first but accept and forward invalid UTF-8 unchanged because the only topic is ASCII => retain the exact layout check, add a",
+      "finding": "a decoder can accept identifier-first input while emitting the correct outbound layout and rejecting 0xFF => retain the outbound byte checks and require closure on an identifier-first QoS 1 PUBLISH whose standard-layout interpretation is invalid.",
       "severity": "L"
     },
     {
@@ -7801,11 +7828,14 @@
       },
       "mutant_does": "An MQTT 3.1.1 PUBLISH Topic Name holding U+0000 is accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave15 (2dc2937d)"
       },
-      "needs": "B",
-      "finding": "A broker that rejects NUL in PUBLISH Topic Names but accepts NUL in subscription filters passes. => Send otherwise valid SUBSCRIBE and UNSUBSCRIBE"
+      "reviewed": {
+        "by": "independent review, wave15",
+        "at": "2dc2937d"
+      },
+      "excludes": "Excludes keeping the connection open or returning a complete acknowledgement for an embedded U+0000 in a PUBLISH Topic Name or a SUBSCRIBE or UNSUBSCRIBE Topic Filter."
     },
     {
       "version": "5.0",

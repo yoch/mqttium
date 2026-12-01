@@ -23,8 +23,8 @@ are killed but one of whose claims lacks such a review is
 | - | -: | -: |
 | `covered` | 190 | 113 |
 | of which `direct` | 178 | 101 |
-| `direct`, certified (killed mutant, claims reviewed against the clause) | 138 | 88 |
-| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 40 | 13 |
+| `direct`, certified (killed mutant, claims reviewed against the clause) | 145 | 91 |
+| `direct`, killed-unreviewed (killed mutant, a claim not reviewed against the clause) | 33 | 10 |
 | `direct`, pending certification | 0 | 0 |
 | of which `partial` | 10 | 11 |
 | not reviewed | 2 | 1 |
@@ -45,9 +45,9 @@ author and awaiting an independent review; or not read under the bar.
 
 | Review status | MQTT 5.0 | MQTT 3.1.1 |
 | - | -: | -: |
-| certified | 152 | 97 |
-| needs-A | 4 | 2 |
-| needs-B | 37 | 11 |
+| certified | 159 | 100 |
+| needs-A | 5 | 2 |
+| needs-B | 29 | 8 |
 | fixed, awaiting review | 0 | 0 |
 | unreviewed | 0 | 0 |
 | claims | 193 | 110 |
