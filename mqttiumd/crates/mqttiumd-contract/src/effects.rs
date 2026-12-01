@@ -736,6 +736,19 @@ impl<'a> EffectOffer<'a> {
     /// Hands the effect by value to `submit`, the by-value form of an
     /// adapter: an effect it hands back is put back in its place, and the
     /// offer is refused.
+    ///
+    /// The effect handed back must be the one offered. This is checked at
+    /// run time by identity, when the adapter refuses: the effect handed
+    /// back must carry the `EffectId` of the one offered. It is not a
+    /// type-level proof. It catches an adapter that hands back another
+    /// effect, a different queued one for instance, but not one that
+    /// rebuilds an effect under the same identity with `OwnedEffect::new`.
+    ///
+    /// # Panics
+    ///
+    /// When the adapter refuses with an effect of another identity: a
+    /// violation of the contract of [`EffectSink`], after which the place
+    /// would hold an effect the owner never offered.
     pub fn submit_with(
         self,
         submit: impl FnOnce(OwnedEffect) -> SubmitResult,
@@ -743,9 +756,13 @@ impl<'a> EffectOffer<'a> {
         let Some(effect) = self.slot.take() else {
             panic!("an offer holds its effect until it ends");
         };
+        let offered = effect.id();
         match submit(effect) {
             SubmitResult::Accepted => SubmitDecision::Accepted(OfferAccepted(PhantomData)),
             SubmitResult::NotSubmitted { effect, reason } => {
+                if effect.id() != offered {
+                    panic!("an adapter refused an offer with another effect");
+                }
                 *self.slot = Some(effect);
                 SubmitDecision::Refused(OfferRefused {
                     reason,
@@ -1910,6 +1927,40 @@ mod tests {
                 after: None,
             },
         )
+    }
+
+    /// An adapter that refuses an offer with an effect of another identity
+    /// breaks the contract of `EffectSink`: the place would then hold an
+    /// effect the owner never offered. `submit_with` refuses to put it back.
+    #[test]
+    fn a_refusal_that_hands_back_another_effect_is_a_contract_violation() {
+        let mut slot = Some(effect(1));
+        let offer = EffectOffer::new(&mut slot).expect("an effect");
+        let swapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            offer.submit_with(|offered| {
+                drop(offered);
+                SubmitResult::NotSubmitted {
+                    effect: effect(2),
+                    reason: SubmitBlock::QueueFull,
+                }
+            })
+        }));
+        assert!(swapped.is_err(), "another effect was put in the place");
+        assert_ne!(
+            slot.as_ref().map(OwnedEffect::id),
+            Some(effect(2).id()),
+            "the place never holds the other effect"
+        );
+
+        // The offered effect handed back is put back in its place.
+        let mut slot = Some(effect(3));
+        let offer = EffectOffer::new(&mut slot).expect("an effect");
+        let decision = offer.submit_with(|offered| SubmitResult::NotSubmitted {
+            effect: offered,
+            reason: SubmitBlock::QueueFull,
+        });
+        assert!(matches!(decision, SubmitDecision::Refused(_)));
+        assert_eq!(slot, Some(effect(3)));
     }
 
     pub(super) fn slots(count: usize) -> NonZeroUsize {
