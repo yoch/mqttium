@@ -24,7 +24,9 @@ use mqttiumd_contract::command::{
     ChangeSubscriptions, ClaimDelivery, Command, FinishDelivery, FrozenRecipe, Recipe,
     UpdateSubscriptions,
 };
-use mqttiumd_contract::ids::{DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch};
+use mqttiumd_contract::ids::{
+    DeliveryId, OperationId, OutboundPacketId, Revision, RunEpoch, SessionId,
+};
 use mqttiumd_contract::outcome::{
     CommitFacts, RejectReason, StoreOutcome, StoreReply, StoreViolation,
 };
@@ -818,11 +820,116 @@ impl Sequence {
     }
 }
 
+/// A session the varied generator saw opened: its client, the guard that
+/// names it, and whether it was opened with a Will.
+struct Attached {
+    client: SharedBytes,
+    guard: SessionGuard,
+    will: bool,
+}
+
+/// An Open of `client` numbered `sequence` that carries the time of the
+/// session clock: a first one, or one that replaces the session `expected`
+/// names; with a Will or without one.
+fn open_with<S>(
+    world: &World<S>,
+    sequence: u64,
+    client: &SharedBytes,
+    expected: Option<SessionGuard>,
+    will: bool,
+) -> Command {
+    let bytes = |value: &[u8]| SharedBytes::copy_from(value, 1024).expect("fits");
+    command(Recipe::SessionLifecycle(SessionLifecycle {
+        operation: operation_id(world.epoch, sequence),
+        action: SessionAction::OpenWillAt {
+            client_id: client.clone(),
+            expected,
+            clean_start: true,
+            expiry: SessionExpiry::OnDisconnect,
+            now: 0,
+            will: will.then(|| WillSpec {
+                retain: false,
+                topic: bytes(b"varied/will"),
+                payload: bytes(b"gone"),
+            }),
+        },
+    }))
+}
+
+/// A session lifecycle command of the varied generator, numbered
+/// `sequence`: the first open of a new client, with a Will or without one;
+/// the reopening of a session seen opened, which replaces it, with a Will or
+/// without one (a client that still has a Will is refused); or the close of
+/// such a session, through its Will when it has one. A session it reopens or
+/// closes leaves `attached`; what was opened comes back after the group.
+fn varied_lifecycle<S>(
+    world: &World<S>,
+    choice: &mut Sequence,
+    sequence: u64,
+    attached: &mut Vec<Attached>,
+) -> Command {
+    let will = choice.next(3) != 0;
+    if attached.is_empty() || choice.next(5) < 3 {
+        let client =
+            SharedBytes::copy_from(format!("varied-{sequence}").as_bytes(), 1024).expect("fits");
+        return open_with(world, sequence, &client, None, will);
+    }
+    let session = attached.remove(choice.next(attached.len() as u64) as usize);
+    if choice.next(2) == 0 {
+        return open_with(world, sequence, &session.client, Some(session.guard), will);
+    }
+    let action = if session.will {
+        SessionAction::EndWill {
+            guard: session.guard,
+            expiry: SessionExpiry::OnDisconnect,
+            observed_at: 1,
+            publish: choice.next(2) == 0,
+        }
+    } else {
+        SessionAction::Close {
+            guard: session.guard,
+            reason: SessionEndReason::Disconnect,
+        }
+    };
+    command(Recipe::SessionLifecycle(SessionLifecycle {
+        operation: operation_id(world.epoch, sequence),
+        action,
+    }))
+}
+
+/// The Open a command carries: its client and whether it brings a Will.
+fn opening(command: &Command) -> Option<(&SharedBytes, bool)> {
+    match command.recipe.get() {
+        Recipe::SessionLifecycle(SessionLifecycle {
+            action: SessionAction::OpenWillAt {
+                client_id, will, ..
+            },
+            ..
+        }) => Some((client_id, will.is_some())),
+        _ => None,
+    }
+}
+
+/// The session this reply says was opened by its own application.
+fn opened_now(reply: &Applied) -> Option<SessionId> {
+    match reply.reply {
+        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+            SessionChange::Opened { session, .. },
+        ))) if reply.committed_now => Some(session),
+        _ => None,
+    }
+}
+
 #[test]
 fn varied_groups_equal_their_sequential_application() {
+    // Groups in which a member installed a Will and a later member opened
+    // another session: the members that read every Will after an install
+    // the stored metadata does not count yet.
+    let mut opens_after_a_will = 0;
     for seed in 1..=6u64 {
         let limits = Limits {
             receipt_slots: ReceiptSlots::new(40),
+            max_sessions: 64,
             ..roomy()
         };
         let mut twin = Twin::new(&format!("varied-{seed}"), limits);
@@ -830,13 +937,19 @@ fn varied_groups_equal_their_sequential_application() {
         let mut history: Vec<Command> = Vec::new();
         let mut next = 1u64;
         let mut open: Vec<(u64, u16)> = Vec::new();
+        let mut attached: Vec<Attached> = Vec::new();
         for _ in 0..8 {
             let size = 2 + sequence.next(9) as usize;
             let mut group = Vec::with_capacity(size);
             for _ in 0..size {
                 let world = &twin.sequential;
                 let packet = u16::try_from(1 + next % 60).expect("fits");
-                let command = match sequence.next(8) {
+                let command = match sequence.next(10) {
+                    // An open, a replacement or a close, with Wills.
+                    8 | 9 => {
+                        next += 1;
+                        varied_lifecycle(world, &mut sequence, next, &mut attached)
+                    }
                     // An earlier command again, whatever it was.
                     0 | 1 if !history.is_empty() => {
                         history[sequence.next(history.len() as u64) as usize].clone()
@@ -873,7 +986,28 @@ fn varied_groups_equal_their_sequential_application() {
                 history.push(command.clone());
                 group.push(command);
             }
-            twin.compare(&group);
+            let replies = twin.compare(&group);
+            let mut will_installed = false;
+            let mut open_after_a_will = false;
+            for (command, reply) in group.iter().zip(&replies) {
+                let Some((client, will)) = opening(command) else {
+                    continue;
+                };
+                let Some(session) = opened_now(reply) else {
+                    continue;
+                };
+                open_after_a_will |= will_installed;
+                will_installed |= will;
+                attached.push(Attached {
+                    client: client.clone(),
+                    guard: SessionGuard {
+                        session,
+                        opened_by: Some(operation(command)),
+                    },
+                    will,
+                });
+            }
+            opens_after_a_will += usize::from(open_after_a_will);
         }
         let state = twin.grouped.store.snapshot().expect("healthy");
         assert!(
@@ -888,6 +1022,11 @@ fn varied_groups_equal_their_sequential_application() {
             "seed {seed} committed something"
         );
     }
+    println!("groups with an open committed after a Will install: {opens_after_a_will}");
+    assert!(
+        opens_after_a_will > 0,
+        "no group committed an open after a member that installed a Will"
+    );
 }
 
 #[test]
