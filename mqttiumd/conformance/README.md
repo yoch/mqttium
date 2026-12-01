@@ -199,9 +199,15 @@ therefore a condition of the grade. A claim may carry:
 - `excludes`: one sentence naming the violating behaviour the witness rules
   out, in the reviews' form ("a broker that ... would fail this"); required
   with a sound verdict; the witness's author may write it;
-- `reviewed`: `{"by": ..., "at": "<commit>"}`, who compared the witness and
-  mutant with the clause text and at which revision. Only an independent
-  reader records it, never the author of the witness.
+- `reviewed`: `{"by": ..., "at": "<commit>", "witness": "<sha256>", "mutant": "<sha256>"}`,
+  who compared the witness and mutant with the clause text, at which revision,
+  and the content digests of that witness (its wire file, or its native `#[test]`
+  function together with all shared non-test helpers in the enclosing test file
+  or `#[cfg(test)]` module) and mutant (its diff patch, or its runtime mutant
+  declaration, transitive helpers in `mutant.rs` and `#[cfg(feature = "mutants")]`
+  sites). Editing either the witness or the mutant invalidates `reviewed` and
+  demotes the claim until an independent reader reviews it again. Only an
+  independent reader records it, never the author of the witness.
 
 A row is `certified` only when every claim it cites has a sound verdict,
 `excludes` and `reviewed`, and neither `needs` nor `fixed`; a row whose claims are all killed but one of them

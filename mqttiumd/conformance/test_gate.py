@@ -477,7 +477,13 @@ class Checker(unittest.TestCase):
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("states the violating behaviour it excludes" in e for e in self.errors()))
         claim["excludes"] = "A broker that does otherwise would fail this."
-        claim["reviewed"] = {"by": "an independent reader", "at": "a8eafed7"}
+        w_sha, m_sha = check.review_digests(self.root, claim)
+        claim["reviewed"] = {
+            "by": "an independent reader",
+            "at": "a8eafed7",
+            "witness": w_sha,
+            "mutant": m_sha,
+        }
         claims_path.write_text(json.dumps(data))
         self.assertTrue(any("it is certified" in e for e in self.errors()))
 
@@ -546,7 +552,15 @@ class Checker(unittest.TestCase):
         claim.clear()
         claim.update(saved)
         # A malformed `reviewed` is refused whatever the grade.
-        for bad in ({"by": "someone"}, {"by": "", "at": "a8eafed7"}, {"by": "someone", "at": "HEAD"}):
+        good_sha = "a" * 64
+        for bad in (
+            {"by": "someone"},
+            {"by": "someone", "at": "a8eafed7"},
+            {"by": "", "at": "a8eafed7", "witness": good_sha, "mutant": good_sha},
+            {"by": "someone", "at": "HEAD", "witness": good_sha, "mutant": good_sha},
+            {"by": "someone", "at": "a8eafed7", "witness": "short", "mutant": good_sha},
+            {"by": "someone", "at": "a8eafed7", "witness": good_sha, "mutant": "A" * 64},
+        ):
             claim["reviewed"] = bad
             claims_path.write_text(json.dumps(data))
             self.assertTrue(any("reviewed is {by:" in e for e in self.errors()), bad)
@@ -559,6 +573,88 @@ class Checker(unittest.TestCase):
         claim.clear()
         claim.update(saved)
         claims_path.write_text(json.dumps(data))
+        self.assertEqual(self.errors(), [])
+
+    def test_editing_witness_or_mutant_demotes_reviewed_claim(self):
+        """Binding `reviewed` to witness and mutant SHA-256 digests demotes
+        stale reviews on edits without false demotions on unrelated code."""
+        # 1. Editing a wire witness demotes its certified claims.
+        wire_claim = next(c for c in self.claims if c["witness"]["kind"] == "wire" and "reviewed" in c)
+        wire_path = self.root / wire_claim["witness"]["file"]
+        saved_wire = wire_path.read_text(encoding="utf-8")
+        wire_path.write_text(saved_wire + "\n# edited\n", encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(any("reviewed is stale (witness changed" in e for e in errors), errors)
+        self.assertTrue(any("a certified row has only claims a review found sound" in e for e in errors), errors)
+        wire_path.write_text(saved_wire, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 2. Editing one native #[test] demotes ONLY claims on that test, not another test in the same file.
+        pending = [c for c in self.claims if c["witness"]["file"].endswith("pending_wire.rs") and "reviewed" in c]
+        target = pending[0]
+        sibling = next(c for c in pending if c["witness"]["test"] != target["witness"]["test"])
+        pw_path = self.root / target["witness"]["file"]
+        saved_pw = pw_path.read_text(encoding="utf-8")
+        sig = f"fn {target['witness']['test']}()"
+        self.assertIn(sig, saved_pw)
+        pw_path.write_text(saved_pw.replace(sig, sig + " /* edited */", 1), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any(target["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
+            errors,
+        )
+        self.assertFalse(
+            any(sibling["assertion"] in e and "reviewed is stale" in e for e in errors),
+            errors,
+        )
+
+        # 3. Editing a shared helper in a native witness file demotes claims in that file.
+        pw_path.write_text("// shared helper comment\n" + saved_pw, encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any(sibling["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
+            errors,
+        )
+        pw_path.write_text(saved_pw, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 4. Editing production code outside #[cfg(test)] mod tests in codec.rs does NOT demote codec claims.
+        codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        saved_codec = codec_path.read_text(encoding="utf-8")
+        codec_path.write_text("// production comment\n" + saved_codec, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+        codec_path.write_text(saved_codec, encoding="utf-8")
+
+        # 5. Editing a diff mutant demotes its reviewed claim.
+        diff_claim = next(c for c in self.claims if "diff" in c["mutant"] and "reviewed" in c)
+        diff_path = self.root / diff_claim["mutant"]["diff"]
+        saved_diff = diff_path.read_text(encoding="utf-8")
+        diff_path.write_text(saved_diff + "\n", encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any(diff_claim["assertion"] in e and "reviewed is stale (mutant changed" in e for e in errors),
+            errors,
+        )
+        diff_path.write_text(saved_diff, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 6. Editing normal product code in runtime.rs outside #[cfg(feature = "mutants")] demotes nothing;
+        #    editing a mutant's #[cfg(feature = "mutants")] block demotes ONLY that claim.
+        rt_path = self.root / "mqttiumd/crates/mqttiumd/src/runtime.rs"
+        saved_rt = rt_path.read_text(encoding="utf-8")
+        rt_path.write_text("// unrelated product edit\n" + saved_rt, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+        marker = "Mutant::PingreqBeforeConnack"
+        self.assertIn(marker, saved_rt)
+        rt_path.write_text(saved_rt.replace(marker, marker + " /* edited */", 1), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any("connack-first" in e and "reviewed is stale (mutant changed" in e for e in errors),
+            errors,
+        )
+        stale_claims = [e for e in errors if "reviewed is stale (mutant changed" in e]
+        self.assertEqual(len(stale_claims), 1, stale_claims)
+        rt_path.write_text(saved_rt, encoding="utf-8")
         self.assertEqual(self.errors(), [])
 
     def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
