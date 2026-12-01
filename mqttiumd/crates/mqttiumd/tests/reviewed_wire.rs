@@ -1,7 +1,7 @@
 //! Rows of the register reviewed against the gate (slice 5 of lot 13), read
 //! on the wire at level 5 and at level 4: what a QoS 0 PUBLISH carries,
-//! the PUBLISH properties forwarded unaltered, empty Topic Filters, the
-//! codes of a SUBACK, the reason of a PUBACK.
+//! the PUBLISH properties forwarded unaltered, empty Topic Names and
+//! Filters, the codes of a SUBACK, the reason of a PUBACK.
 //!
 //! A real executable over loopback TCP with a minimal client written here,
 //! whose decoder is independent of the product codec. Native witnesses of
@@ -211,14 +211,46 @@ fn connected(broker: &Broker, level: u8, client_id: &[u8]) -> Client {
     client
 }
 
-fn subscribe_request(level: u8, packet_id: u16, filter: &[u8], options: u8) -> Vec<u8> {
+/// A SUBSCRIBE of `filters`, each with its options byte.
+fn filters_request(level: u8, packet_id: u16, filters: &[(&[u8], u8)]) -> Vec<u8> {
     let mut body = packet_id.to_be_bytes().to_vec();
     if level == V5 {
         body.push(0);
     }
-    bytes_field(filter, &mut body);
-    body.push(options);
+    for (filter, options) in filters {
+        bytes_field(filter, &mut body);
+        body.push(*options);
+    }
     packet(0x82, &body)
+}
+
+fn subscribe_request(level: u8, packet_id: u16, filter: &[u8], options: u8) -> Vec<u8> {
+    filters_request(level, packet_id, &[(filter, options)])
+}
+
+/// An UNSUBSCRIBE of `filters`.
+fn unsubscribe_request(level: u8, packet_id: u16, filters: &[&[u8]]) -> Vec<u8> {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    if level == V5 {
+        body.push(0);
+    }
+    for filter in filters {
+        bytes_field(filter, &mut body);
+    }
+    packet(0xa2, &body)
+}
+
+/// A QoS 1 PUBLISH of `topic` (raw bytes) with identifier `packet_id` and
+/// no property.
+fn publish_qos1(level: u8, topic: &[u8], packet_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(topic, &mut body);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(payload);
+    packet(0x32, &body)
 }
 
 /// A SUBSCRIBE of one filter, answered by a SUBACK granting `granted`.
@@ -456,12 +488,16 @@ fn delivered_on_every_path(body: &[u8]) -> Vec<(&'static str, Forwarded)> {
     paths
 }
 
+/// Correlation Data is binary: a NUL and a byte no UTF-8 text holds, which
+/// a reader of text would cut or replace.
+const CORRELATION_DATA: [u8; 4] = [0x41, 0x00, 0xff, 0x42];
+
 #[test]
 fn publish_properties_are_forwarded_unaltered_and_in_order() {
     let mut properties = vec![0x08];
     bytes_field(b"resp/topic", &mut properties);
     properties.push(0x09);
-    bytes_field(&[1, 2, 3, 4], &mut properties);
+    bytes_field(&CORRELATION_DATA, &mut properties);
     for (k, v) in [
         (&b"first"[..], &b"one"[..]),
         (b"second", b"two"),
@@ -499,7 +535,7 @@ fn publish_properties_are_forwarded_unaltered_and_in_order() {
             "conformance-assert: response-topic-unaltered ({path})"
         );
         let mut cd = Vec::new();
-        bytes_field(&[1, 2, 3, 4], &mut cd);
+        bytes_field(&CORRELATION_DATA, &mut cd);
         assert_eq!(
             of(0x09),
             [cd],
@@ -532,42 +568,104 @@ fn publish_properties_are_forwarded_unaltered_and_in_order() {
     }
 }
 
+/// An empty Topic Filter in a SUBSCRIBE and in an UNSUBSCRIBE, and an
+/// empty Topic Name in a QoS 1 PUBLISH without properties (so without a
+/// Topic Alias, which the broker's CONNACK does not allow anyway), each
+/// sent on a connection of its own: the first packet read after each.
+fn empty_names_answered(level: u8) -> Vec<(&'static str, Read1)> {
+    let broker = Broker::start();
+    [
+        ("SUBSCRIBE", subscribe_request(level, 3, b"", 1)),
+        ("UNSUBSCRIBE", unsubscribe_request(level, 3, &[b""])),
+        ("PUBLISH", publish_qos1(level, b"", 3, b"x")),
+    ]
+    .into_iter()
+    .map(|(case, bytes)| {
+        let mut client = connected(&broker, level, b"empty-filter");
+        client.send(&bytes);
+        (case, client.read())
+    })
+    .collect()
+}
+
 #[test]
 fn an_empty_topic_filter_is_refused() {
-    let broker = Broker::start();
-    let mut client = connected(&broker, V5, b"empty-filter");
-    client.send(&subscribe_request(V5, 3, b"", 1));
-    let read = client.read();
+    let accepted: Vec<_> = empty_names_answered(V5)
+        .into_iter()
+        .filter(|(_, read)| {
+            !(*read == Read1::Closed
+                || matches!(read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)))
+        })
+        .collect();
     assert!(
-        read == Read1::Closed
-            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x82)),
-        "conformance-assert: empty-filter-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: empty-filter-refused (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_empty_topic_filter_is_closed() {
-    let broker = Broker::start();
-    let mut client = connected(&broker, V311, b"empty-filter");
-    client.send(&subscribe_request(V311, 3, b"", 1));
-    assert_eq!(
-        client.read(),
-        Read1::Closed,
-        "conformance-assert: legacy-empty-filter-closed"
+    let open: Vec<_> = empty_names_answered(V311)
+        .into_iter()
+        .filter(|(_, read)| *read != Read1::Closed)
+        .collect();
+    assert!(
+        open.is_empty(),
+        "conformance-assert: legacy-empty-filter-closed (not closed: {open:02x?})"
     );
 }
 
 /// A SUBSCRIBE of three filters at QoS 0, 1 and 2.
 fn three_filters(level: u8) -> Vec<u8> {
-    let mut body = 9u16.to_be_bytes().to_vec();
-    if level == V5 {
-        body.push(0);
-    }
-    for (filter, qos) in [(&b"c/0"[..], 0u8), (b"c/1", 1), (b"c/2", 2)] {
-        bytes_field(filter, &mut body);
-        body.push(qos);
-    }
-    packet(0x82, &body)
+    filters_request(level, 9, &[(b"c/0", 0), (b"c/1", 1), (b"c/2", 2)])
+}
+
+/// SUBSCRIBE requests (identifier 9) whose codes, in the order of their
+/// filters, are not in ascending order of value, with those codes: the
+/// grants of `three_filters` permuted, and a refused filter (longer than
+/// the profile stores) between granted ones.
+fn unsorted_requests(level: u8) -> [(Vec<u8>, Vec<u8>); 2] {
+    let long = vec![b'l'; 1_100];
+    let refused = if level == V5 { 0x97 } else { 0x80 };
+    [
+        (
+            filters_request(level, 9, &[(b"c/2", 2), (b"c/0", 0), (b"c/1", 1)]),
+            vec![2, 0, 1],
+        ),
+        (
+            filters_request(
+                level,
+                9,
+                &[(b"c/1", 1), (&long[..], 0), (b"c/2", 2), (b"c/0", 0)],
+            ),
+            vec![1, refused, 2, 0],
+        ),
+    ]
+}
+
+/// Each (request, codes) of `cases` on a connection of its own: the codes
+/// and what was read, for each request not answered by a SUBACK of exactly
+/// those codes.
+fn suback_order_mismatches(
+    level: u8,
+    client_id: &[u8],
+    cases: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<(Vec<u8>, Read1)> {
+    let broker = Broker::start();
+    cases
+        .iter()
+        .filter_map(|(request, codes)| {
+            let mut client = connected(&broker, level, client_id);
+            client.send(request);
+            let mut expected = 9u16.to_be_bytes().to_vec();
+            if level == V5 {
+                expected.push(0);
+            }
+            expected.extend_from_slice(codes);
+            let read = client.read();
+            (read != Read1::Packet(0x90, expected)).then(|| (codes.clone(), read))
+        })
+        .collect()
 }
 
 #[test]
@@ -584,13 +682,12 @@ fn a_suback_has_one_code_per_filter() {
 
 #[test]
 fn a_legacy_suback_follows_the_order_of_the_filters() {
-    let broker = Broker::start();
-    let mut client = connected(&broker, V311, b"three-filters");
-    client.send(&three_filters(V311));
-    assert_eq!(
-        client.read(),
-        Read1::Packet(0x90, vec![0, 9, 0, 1, 2]),
-        "conformance-assert: legacy-suback-order"
+    let mut cases = vec![(three_filters(V311), vec![0, 1, 2])];
+    cases.extend(unsorted_requests(V311));
+    let wrong = suback_order_mismatches(V311, b"three-filters", &cases);
+    assert!(
+        wrong.is_empty(),
+        "conformance-assert: legacy-suback-order (codes expected, then read: {wrong:02x?})"
     );
 }
 
@@ -685,6 +782,12 @@ fn refused_by_full_retained_inventory(client: &mut Client, qos: u8) -> Read1 {
 /// of a subscriber: (PUBACK, PUBREC, PUBCOMP) read by the publisher and the
 /// PUBREL read by the subscriber, with the identifiers sent.
 fn exchanges(level: u8) -> ([Read1; 3], Read1, [u8; 2]) {
+    exchanges_with(level, None)
+}
+
+/// `exchanges`, the subscriber's PUBREC carrying `pubrec_reason` (MQTT 5)
+/// when given, short when not.
+fn exchanges_with(level: u8, pubrec_reason: Option<u8>) -> ([Read1; 3], Read1, [u8; 2]) {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, level, b"ack-subscriber");
     subscribe(&mut subscriber, level, 1, b"a/2", 2, 2);
@@ -718,7 +821,9 @@ fn exchanges(level: u8) -> ([Read1; 3], Read1, [u8; 2]) {
         match (first >> 1) & 3 {
             1 => subscriber.send(&[0x40, 2, id[0], id[1]]),
             2 => {
-                subscriber.send(&[0x50, 2, id[0], id[1]]);
+                let mut pubrec = id.to_vec();
+                pubrec.extend(pubrec_reason);
+                subscriber.send(&packet(0x50, &pubrec));
                 pubrel = subscriber.read();
                 sent = id;
                 subscriber.send(&[0x70, 2, id[0], id[1]]);
@@ -736,12 +841,30 @@ fn ack_of(read: &Read1, kind: u8) -> Option<[u8; 2]> {
     }
 }
 
+/// The first packet a publisher reads after a QoS 0 PUBLISH and a PINGREQ:
+/// the PINGRESP, unless the PUBLISH was acknowledged.
+fn after_qos0_publish(level: u8) -> Read1 {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"qos0-publisher");
+    let mut body = Vec::new();
+    bytes_field(b"a/0", &mut body);
+    if level == V5 {
+        body.push(0);
+    }
+    body.extend_from_slice(b"zero");
+    let mut bytes = packet(0x30, &body);
+    bytes.extend_from_slice(&[0xc0, 0]);
+    publisher.send(&bytes);
+    publisher.read()
+}
+
 #[test]
 fn acknowledgements_carry_the_identifier_they_answer() {
     let ([puback, pubrec, pubcomp], pubrel, sent) = exchanges(V5);
+    let after_qos0 = after_qos0_publish(V5);
     assert!(
-        matches!(pubrec, Read1::Packet(0x50, _)),
-        "conformance-assert: qos2-answered-by-pubrec ({pubrec:02x?})"
+        matches!(pubrec, Read1::Packet(0x50, _)) && after_qos0 == Read1::Packet(0xd0, vec![]),
+        "conformance-assert: qos2-answered-by-pubrec ({pubrec:02x?}; after a QoS 0 PUBLISH: {after_qos0:02x?})"
     );
     assert_eq!(
         ack_of(&puback, 0x40),
@@ -758,10 +881,13 @@ fn acknowledgements_carry_the_identifier_they_answer() {
         Some([0x0c, 0x0d]),
         "conformance-assert: pubcomp-identifier ({pubcomp:02x?})"
     );
-    assert_eq!(
-        ack_of(&pubrel, 0x62),
-        Some(sent),
-        "conformance-assert: pubrel-identifier ({pubrel:02x?})"
+    // A PUBREC with reason 0x10 (No matching subscribers) is still a
+    // success: it too is followed by the PUBREL of its delivery.
+    let (_, pubrel_after_0x10, sent_before_0x10) = exchanges_with(V5, Some(0x10));
+    assert!(
+        ack_of(&pubrel, 0x62) == Some(sent)
+            && ack_of(&pubrel_after_0x10, 0x62) == Some(sent_before_0x10),
+        "conformance-assert: pubrel-identifier ({pubrel:02x?} for {sent:02x?}; after PUBREC 0x10: {pubrel_after_0x10:02x?} for {sent_before_0x10:02x?})"
     );
 }
 
@@ -900,10 +1026,10 @@ fn a_suback_uses_subscribe_reason_codes_in_the_order_of_the_filters() {
             )),
         "conformance-assert: suback-reason-in-set ({codes:02x?})"
     );
-    assert_eq!(
-        codes,
-        [0, 1, 2],
-        "conformance-assert: suback-order ({codes:02x?})"
+    let unsorted = suback_order_mismatches(V5, b"ordered-filters", &unsorted_requests(V5));
+    assert!(
+        codes == [0, 1, 2] && unsorted.is_empty(),
+        "conformance-assert: suback-order ({codes:02x?}; codes expected, then read: {unsorted:02x?})"
     );
 }
 
@@ -1176,41 +1302,64 @@ fn a_legacy_unsubscribe_of_several_filters_gets_one_unsuback() {
 fn a_legacy_publish_has_its_topic_name_first() {
     let broker = Broker::start();
     let mut subscriber = connected(&broker, V311, b"topic-first-subscriber");
-    subscribe(&mut subscriber, V311, 1, b"tn/first", 1, 1);
+    subscribe(&mut subscriber, V311, 1, b"tn/#", 1, 1);
     let mut publisher = connected(&broker, V311, b"topic-first-publisher");
-    let mut body = Vec::new();
-    bytes_field(b"tn/first", &mut body);
-    body.extend_from_slice(&5u16.to_be_bytes());
-    body.extend_from_slice(b"payload");
-    publisher.send(&packet(0x32, &body));
-    let read = subscriber.read();
-    let Read1::Packet(first, body) = &read else {
-        panic!("conformance-guard: forwarded-publish ({read:02x?})");
-    };
-    assert!(
-        *first >> 4 == 3 && (first >> 1) & 3 == 1,
-        "conformance-guard: qos1-forward ({first:02x})"
-    );
-    assert!(
-        body.len() == 2 + 8 + 2 + 7
-            && body[..2] == [0, 8]
-            && &body[2..10] == b"tn/first"
-            && body[10..12] != [0, 0]
-            && &body[12..] == b"payload",
-        "conformance-assert: legacy-topic-first ({body:02x?})"
+    // An ASCII Topic Name, and one of characters encoded on two, three and
+    // four bytes.
+    for (id, topic) in [(5u16, "tn/first"), (6, "tn/\u{e9}\u{20ac}\u{1d11e}")] {
+        publisher.send(&publish_qos1(V311, topic.as_bytes(), id, b"payload"));
+        let read = subscriber.read();
+        let Read1::Packet(first, body) = &read else {
+            panic!("conformance-guard: forwarded-publish ({read:02x?})");
+        };
+        assert!(
+            *first >> 4 == 3 && (first >> 1) & 3 == 1,
+            "conformance-guard: qos1-forward ({first:02x})"
+        );
+        let n = topic.len();
+        assert!(
+            body.len() == 2 + n + 2 + 7
+                && body[..2] == (n as u16).to_be_bytes()
+                && &body[2..2 + n] == topic.as_bytes()
+                && body[2 + n..4 + n] != [0, 0]
+                && &body[4 + n..] == b"payload",
+            "conformance-assert: legacy-topic-first ({topic:?}: {body:02x?})"
+        );
+        subscriber.send(&packet(0x40, &body[2 + n..4 + n]));
+    }
+    let mut ill_formed = connected(&broker, V311, b"topic-first-ill-formed");
+    ill_formed.send(&publish_qos1(V311, b"tn/\xff", 7, b"payload"));
+    let read = ill_formed.read();
+    assert_eq!(
+        read,
+        Read1::Closed,
+        "conformance-assert: legacy-topic-first (an ill-formed UTF-8 Topic Name is not closed)"
     );
 }
 
 #[test]
 fn reserved_subscription_option_bits_make_the_subscribe_malformed() {
     let broker = Broker::start();
-    let mut client = connected(&broker, V5, b"reserved-options");
-    client.send(&subscribe_request(V5, 1, b"r/t", 0x41));
-    let read = client.read();
+    let mut accepted = Vec::new();
+    // Bit 6, bit 7 and both, on the only filter and on a second filter
+    // behind a valid one.
+    for reserved in [0x40u8, 0x80, 0xc0] {
+        let only: &[(&[u8], u8)] = &[(b"r/t", reserved | 1)];
+        let second: &[(&[u8], u8)] = &[(b"r/a", 1), (b"r/t", reserved | 1)];
+        for filters in [only, second] {
+            let mut client = connected(&broker, V5, b"reserved-options");
+            client.send(&filters_request(V5, 1, filters));
+            let read = client.read();
+            if !(read == Read1::Closed
+                || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)))
+            {
+                accepted.push((filters.len(), reserved, read));
+            }
+        }
+    }
     assert!(
-        read == Read1::Closed
-            || matches!(&read, Read1::Packet(0xe0, body) if body.first() == Some(&0x81)),
-        "conformance-assert: reserved-option-bits-malformed ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: reserved-option-bits-malformed (not refused, as (filters, reserved bits, read): {accepted:02x?})"
     );
 }
 
