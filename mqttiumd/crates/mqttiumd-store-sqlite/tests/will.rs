@@ -93,7 +93,7 @@ fn establish_will(
     ));
     let StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
         SessionChange::Opened { session, .. },
-    ))) = result.reply
+    ))) = result.reply()
     else {
         panic!("will_open_not_durable: {result:?}");
     };
@@ -177,7 +177,7 @@ fn retained_will_owned_after_finish_and_receipt_retirement(mut world: World<impl
                     publish: true,
                 }
             ))
-            .committed_now
+            .committed_now()
     );
     let pending = world.store.snapshot().unwrap();
     assert!(!pending.sessions.contains_key(&guard.session));
@@ -185,7 +185,7 @@ fn retained_will_owned_after_finish_and_receipt_retirement(mut world: World<impl
     let admission = will_publication(&world, will, 3, Some(0b10));
     let result = world.store.apply(&admission);
     assert!(
-        result.committed_now,
+        result.committed_now(),
         "retained_will_admission_failed_after_source_cleanup"
     );
     let state = world.store.snapshot().unwrap();
@@ -202,7 +202,7 @@ fn retained_will_owned_after_finish_and_receipt_retirement(mut world: World<impl
             .collect::<Vec<_>>(),
         [false, true]
     );
-    assert_eq!(world.store.apply(&admission).reply, result.reply);
+    assert_eq!(world.store.apply(&admission).reply(), result.reply());
     assert_eq!(world.store.snapshot().unwrap(), state);
     for session in [world.b, world.c] {
         assert_eq!(
@@ -228,7 +228,7 @@ fn retained_will_owned_after_finish_and_receipt_retirement(mut world: World<impl
     assert_eq!(retained_only.accounts.references, References::new(1));
     assert_eq!(accounts_match_what_is_held(&retained_only), Ok(()));
     assert_eq!(
-        world.store.apply(&admission).reply,
+        world.store.apply(&admission).reply(),
         StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
     );
     assert_eq!(world.store.snapshot().unwrap(), retained_only);
@@ -272,7 +272,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
             publish: true,
         },
     );
-    assert!(world.store.apply(&end).committed_now);
+    assert!(world.store.apply(&end).committed_now());
     let pending = world.store.snapshot().unwrap();
     assert!(!pending.sessions.contains_key(&guard.session));
     assert_eq!(
@@ -283,7 +283,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
     let publish = publication(&world, guard.opened_by.unwrap(), 3);
     let applied = world.store.apply(&publish);
     assert!(
-        applied.committed_now,
+        applied.committed_now(),
         "will_not_admitted_after_source_erased: {applied:?}"
     );
     let admitted = world.store.snapshot().unwrap();
@@ -291,7 +291,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
     assert_eq!(admitted.obligations.len(), 2);
     assert_eq!(admitted.payloads.values().next().unwrap().references, 2);
     assert_eq!(accounts_match_what_is_held(&admitted), Ok(()));
-    assert_eq!(world.store.apply(&publish).reply, applied.reply);
+    assert_eq!(world.store.apply(&publish).reply(), applied.reply());
     assert_eq!(
         world.store.snapshot().unwrap(),
         admitted,
@@ -299,7 +299,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
     );
     let again = publication(&world, guard.opened_by.unwrap(), 4);
     assert!(
-        !world.store.apply(&again).committed_now,
+        !world.store.apply(&again).committed_now(),
         "consumed_intent_recreated_permission"
     );
     assert_eq!(world.store.snapshot().unwrap().obligations.len(), 2);
@@ -333,7 +333,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
                 target_revision: Revision::new(1),
                 packet_id
             })))
-            .committed_now
+            .committed_now()
     );
     let finish = operation_command(Recipe::FinishDelivery(FinishDelivery {
         operation: operation_id(world.epoch, 6),
@@ -343,13 +343,13 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
         packet_id,
         claim,
     }));
-    assert!(world.store.apply(&finish).committed_now);
+    assert!(world.store.apply(&finish).committed_now());
     let ended = world.store.snapshot().unwrap();
     assert!(ended.obligations.is_empty() && ended.payloads.is_empty());
     assert_eq!(ended.accounts.payload_bytes.get(), 0);
     assert_eq!(ended.accounts.references.get(), 0);
     let repeated = world.store.apply(&finish);
-    assert!(!repeated.committed_now);
+    assert!(!repeated.committed_now());
     assert_eq!(
         world.store.snapshot().unwrap(),
         ended,
@@ -372,7 +372,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
     let after_gc = world.store.snapshot().unwrap();
     assert!(after_gc.operations.is_empty());
     assert_eq!(
-        world.store.apply(&publish).reply,
+        world.store.apply(&publish).reply(),
         StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
     );
     assert_eq!(world.store.snapshot().unwrap(), after_gc);
@@ -394,7 +394,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
                     publish: true
                 }
             ))
-            .committed_now
+            .committed_now()
     );
     let no_targets = |seq, pubseq, payseq| {
         let operation = operation_id(world.epoch, seq);
@@ -428,11 +428,11 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
         }
     };
     assert!(
-        !world.store.apply(&no_targets(9, 3, 9)).committed_now,
+        !world.store.apply(&no_targets(9, 3, 9)).committed_now(),
         "collected_publication_identity_reused"
     );
     assert!(
-        !world.store.apply(&no_targets(10, 10, 3)).committed_now,
+        !world.store.apply(&no_targets(10, 10, 3)).committed_now(),
         "collected_payload_identity_reused"
     );
     assert!(
@@ -444,7 +444,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
             .contains_key(&newer.opened_by.unwrap())
     );
     assert!(
-        world.store.apply(&no_targets(11, 11, 11)).committed_now,
+        world.store.apply(&no_targets(11, 11, 11)).committed_now(),
         "fresh_will_could_not_progress_after_retirement"
     );
 }
@@ -482,7 +482,7 @@ fn startup_and_normal_cancel(mut world: World<impl DurableStore>) {
         world
             .store
             .apply(&publication(&world, guard.opened_by.unwrap(), 1))
-            .committed_now
+            .committed_now()
     );
     let newer = establish(&mut world.store, world.epoch, 2, SessionExpiry::Never);
     assert!(
@@ -497,7 +497,7 @@ fn startup_and_normal_cancel(mut world: World<impl DurableStore>) {
                     publish: false
                 }
             ))
-            .committed_now
+            .committed_now()
     );
     assert!(
         world.store.snapshot().unwrap().wills.is_empty(),
@@ -630,12 +630,12 @@ fn canonical_pressure(mut store: impl DurableStore) {
             .is_none_or(|n| n > 8 * 1024 * 1024)
         {
             assert_eq!(
-                result.reply,
+                result.reply(),
                 StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
                 "large_receipt_budget_did_not_suspend"
             );
             assert!(
-                !result.wrote,
+                !result.wrote(),
                 "budget_failure_created_large_rejection_receipt"
             );
             blocked = Some(op);
@@ -643,7 +643,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
         }
         let StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
             SessionChange::Opened { session, .. },
-        ))) = result.reply
+        ))) = result.reply()
         else {
             panic!("unexpected early pressure {n}: {result:?}");
         };
@@ -664,7 +664,7 @@ fn canonical_pressure(mut store: impl DurableStore) {
                         publish: false
                     }
                 ))
-                .committed_now
+                .committed_now()
         );
     }
     let blocked = blocked.expect("real large recipe ceiling reached");

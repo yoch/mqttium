@@ -86,16 +86,16 @@ fn admission<S>(world: &World<S>, n: u64) -> StoreCommand {
 fn prepare<S: DurableStore>(world: &mut World<S>, target: Target) -> StoreCommand {
     for n in 1..=PREFIX_PAIRS {
         let command = admission(world, n);
-        assert!(world.store.apply(&command).committed_now);
+        assert!(world.store.apply(&command).committed_now());
         let release = world.release(2 * n + 1, u16::try_from(n).unwrap(), 2 * n);
-        assert!(world.store.apply(&release).committed_now);
+        assert!(world.store.apply(&release).committed_now());
     }
     let n = PREFIX_PAIRS + 1;
     let command = admission(world, n);
     match target {
         Target::Admit => command,
         Target::Release => {
-            assert!(world.store.apply(&command).committed_now);
+            assert!(world.store.apply(&command).committed_now());
             world.release(2 * n + 1, u16::try_from(n).unwrap(), 2 * n)
         }
     }
@@ -147,7 +147,7 @@ fn child(path: &Path, target: Target) -> Result<(), String> {
     let started = Instant::now();
     let applied = world.store.apply(&command);
     let elapsed = started.elapsed();
-    if !applied.committed_now {
+    if !applied.committed_now() {
         return Err(format!("the target was not committed: {applied:?}"));
     }
     emit(json!({"kind": "CommitReturned", "apply_ns": elapsed.as_nanos().to_string()}))?;
@@ -265,7 +265,7 @@ fn reference(target: Target) -> (DurableState, DurableState, String) {
     let mut world = World::with_limits(&MemoryStore::create, limits());
     let command = prepare(&mut world, target);
     let before = world.store.snapshot().expect("healthy snapshot");
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let after = world.store.snapshot().expect("healthy snapshot");
     (before, after, format!("{:?}", command.recipe.operation()))
 }

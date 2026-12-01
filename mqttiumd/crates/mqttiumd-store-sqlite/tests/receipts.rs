@@ -149,7 +149,7 @@ fn partial_sweeps_unknown_commit_and_reopen_have_absolute_accounting() {
     for sequence in 1..=4 {
         let old = qos1(&memory, sequence);
         assert_eq!(
-            reopened.apply(&old).reply,
+            reopened.apply(&old).reply(),
             StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
         );
     }
@@ -201,7 +201,7 @@ fn maintenance_detects_duplicate_evidence_and_oversize_before_copying() {
         ("DROP TABLE receipt_origins", ReadError::Unavailable),
     ] {
         let (path, mut sql, _memory, empty) = prepared();
-        assert!(sql.store.apply(&qos1(&sql, 1)).committed_now);
+        assert!(sql.store.apply(&qos1(&sql, 1)).committed_now());
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute_batch(mutation).unwrap();
         assert_eq!(
@@ -238,7 +238,7 @@ fn maintenance_detects_duplicate_evidence_and_oversize_before_copying() {
 fn real_receipt_barriers_observe_old_then_committed_state_without_command_identity() {
     use mqttiumd_store_sqlite::receipt_points::ReceiptPoint;
     let (path, mut sql, _memory, empty) = prepared();
-    assert!(sql.store.apply(&qos1(&sql, 1)).committed_now);
+    assert!(sql.store.apply(&qos1(&sql, 1)).committed_now());
     let closure = ReceiptClosure {
         through: OperationSeq::new(1),
         publication_through: PublicationSeq::new(1),

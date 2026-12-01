@@ -81,7 +81,7 @@ fn roomy() -> Limits {
 /// One admission and its release, numbered `n`: two commits.
 fn exchange<S: DurableStore>(world: &mut World<S>, n: u64) {
     for command in pair(world, n) {
-        assert!(world.store.apply(&command).committed_now);
+        assert!(world.store.apply(&command).committed_now());
     }
 }
 
@@ -127,7 +127,7 @@ fn lifecycle_prefix<S: DurableStore>(world: &mut World<S>) {
             admit.source.exchange.session = world.b;
         },
     );
-    assert!(world.store.apply(&own).committed_now);
+    assert!(world.store.apply(&own).committed_now());
     let claim = StoreCommand {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
             operation: operation_id(world.epoch, 9),
@@ -142,7 +142,7 @@ fn lifecycle_prefix<S: DurableStore>(world: &mut World<S>) {
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&claim).committed_now);
+    assert!(world.store.apply(&claim).committed_now());
 }
 
 fn lifecycle_command<S>(world: &World<S>, scenario: &str) -> StoreCommand {
@@ -234,7 +234,7 @@ fn kill_point_child() {
         if point == "store.commit.applied" {
             // The transaction has returned to this adapter, but this test
             // has no core and hands no result over before parking.
-            assert!(applied.committed_now);
+            assert!(applied.committed_now());
             park_at(&point, u64::try_from(at).expect("fits"));
         }
     }
@@ -339,7 +339,7 @@ fn killed_at(point: &str, durable: bool) -> usize {
     }
     let after = after_cut.store.snapshot().expect("healthy snapshot");
     if durable {
-        assert!(reference.store.apply(&commands[cut]).committed_now);
+        assert!(reference.store.apply(&commands[cut]).committed_now());
     }
     holder.kill();
     // No intervention between the kill and the restart: `open` takes the
@@ -356,7 +356,7 @@ fn killed_at(point: &str, durable: bool) -> usize {
     // Submitted again: decided anew (K1), or answered from the durable
     // record without a second effect (K2b), as the reference answers.
     let expected = reference.store.apply(&commands[cut]);
-    assert_eq!(expected.committed_now, !durable);
+    assert_eq!(expected.committed_now(), !durable);
     assert_eq!(store.apply(&commands[cut]), expected);
     assert_eq!(
         store.try_snapshot().expect("decodes"),
@@ -401,7 +401,7 @@ fn the_wal_hook_runs_with_checkpoint_disabled_then_restores_the_threshold() {
         "disabled-while-kill-hook-armed"
     );
     for command in commands(&world).iter().take(20) {
-        assert!(world.store.apply(command).committed_now);
+        assert!(world.store.apply(command).committed_now());
     }
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -418,7 +418,7 @@ fn the_wal_hook_runs_with_checkpoint_disabled_then_restores_the_threshold() {
         "sqlite-autocheckpoint"
     );
     for command in commands(&world).iter().skip(20).take(2) {
-        assert!(world.store.apply(command).committed_now);
+        assert!(world.store.apply(command).committed_now());
     }
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -451,7 +451,7 @@ fn changing_the_autocheckpoint_cannot_replace_an_armed_kill_hook() {
         "changing the autocheckpoint would remove the armed WAL callback"
     );
     assert_eq!(world.store.effective_settings().wal_autocheckpoint, 0);
-    assert!(world.store.apply(&commands(&world)[0]).committed_now);
+    assert!(world.store.apply(&commands(&world)[0]).committed_now());
     assert_eq!(
         hits.load(Ordering::SeqCst),
         1,
@@ -470,8 +470,8 @@ fn full_state_equality_detects_a_missing_obligation_in_a_sound_sqlite_file() {
         exchange(&mut world, n);
     }
     let command = commands(&world)[0].clone();
-    assert!(world.store.apply(&command).committed_now);
-    assert!(expected.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
+    assert!(expected.store.apply(&command).committed_now());
     let complete = expected.store.snapshot().expect("healthy snapshot");
     assert_eq!(
         world.store.try_snapshot().expect("complete state"),
@@ -516,7 +516,7 @@ fn killed_lifecycle_at(scenario: &str, point: &str, durable: bool) {
     let command = lifecycle_command(&expected, scenario);
     let before = expected.store.snapshot().unwrap();
     if durable {
-        assert!(expected.store.apply(&command).committed_now);
+        assert!(expected.store.apply(&command).committed_now());
     }
     let (holder, cut) = Holder::spawn_scenario(&path, point, scenario);
     assert_eq!(cut, 0, "the lifecycle command itself reaches the hook");
@@ -557,7 +557,7 @@ fn killed_lifecycle_at(scenario: &str, point: &str, durable: bool) {
         assert_eq!(found, before);
     }
     let retried = expected.store.apply(&command);
-    assert_eq!(retried.committed_now, !durable);
+    assert_eq!(retried.committed_now(), !durable);
     assert_eq!(reopened.apply(&command), retried);
     assert_eq!(
         reopened.snapshot().unwrap(),

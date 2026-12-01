@@ -470,9 +470,11 @@ pub enum AdminRefused {
 }
 
 /// Why a store answered `PendingOrUnknown` to a command: a diagnosis for
-/// the operator, never an input of the core. Whatever the cause, nothing
-/// is established about the operation, and it may have been committed
-/// only where the cause says the commit itself failed (`Commit`).
+/// the operator, never an input of the core. The cause is that of this
+/// attempt only. It says nothing of an earlier one: an operation an earlier
+/// attempt committed can be answered undecided again, for instance when the
+/// read of its receipt fails, and an attempt whose `Commit` failed may have
+/// been made durable all the same.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnknownCause {
     /// The medium is declared failing (`Durability::Failing`): nothing
@@ -519,23 +521,76 @@ impl UnknownCause {
     }
 }
 
+/// An outcome established before an application, that the application
+/// only reports: the operation was decided (a repetition, answered from its
+/// receipt), retired, or certainly rejected without a receipt of this
+/// application (fenced, closed epoch, another incarnation).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settled {
+    Committed(CommitFacts),
+    Rejected(RejectReason),
+    Retired,
+}
+
+impl Settled {
+    /// The outcome as the core reads it; never `PendingOrUnknown`.
+    #[must_use]
+    pub const fn outcome(self) -> StoreOutcome {
+        match self {
+            Self::Committed(facts) => StoreOutcome::Committed(facts),
+            Self::Rejected(reason) => StoreOutcome::RejectedCertain(reason),
+            Self::Retired => StoreOutcome::RetiredOutcomeUnavailable,
+        }
+    }
+}
+
+impl From<Decision> for Settled {
+    /// What a receipt records.
+    fn from(decision: Decision) -> Self {
+        match decision {
+            Decision::Committed(facts) => Self::Committed(facts),
+            Decision::Rejected(reason) => Self::Rejected(reason),
+        }
+    }
+}
+
 /// What applying a command did.
 ///
 /// An undecided answer (`PendingOrUnknown`) names its cause, and only such
-/// an answer does: the cause is private and set by [`Applied::unknown`],
-/// the one way to build an undecided answer. Equality compares the cause
+/// an answer does. Every field is private and set once by a constructor;
+/// only [`Applied::unknown`] builds an undecided answer, and no constructor
+/// takes an outcome that could be undecided. Equality compares the cause
 /// too: two stores that answer the same command undecided for different
 /// reasons do not give the same answer.
+///
+/// An answer cannot be changed after it is built,
+///
+/// ```compile_fail,E0616
+/// use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
+/// use mqttiumd_store_api::{Applied, Settled};
+///
+/// let mut applied = Applied::settled(Settled::Retired);
+/// applied.reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+/// ```
+///
+/// nor built undecided without its cause:
+///
+/// ```compile_fail,E0451
+/// use mqttiumd_contract::outcome::{StoreOutcome, StoreReply};
+/// use mqttiumd_store_api::Applied;
+///
+/// let _ = Applied {
+///     reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+///     committed_now: false,
+///     wrote: false,
+///     unknown: None,
+/// };
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Applied {
-    pub reply: StoreReply,
-    /// Whether this application is the one that committed the effect of
-    /// the operation. False for a repetition, a rejection or a violation.
-    pub committed_now: bool,
-    /// Whether this application made anything durable: the effect, or
-    /// the receipt of a rejection. The point after a commit is passed
-    /// exactly when this is true.
-    pub wrote: bool,
+    reply: StoreReply,
+    committed_now: bool,
+    wrote: bool,
     /// Present exactly when `reply` is `PendingOrUnknown`.
     unknown: Option<UnknownCause>,
 }
@@ -552,21 +607,26 @@ impl Applied {
         }
     }
 
-    /// An outcome the store established without committing the effect
-    /// now: a repetition of a decided operation, a retirement, or a
-    /// rejection, which `wrote` says this application recorded. Never
-    /// `PendingOrUnknown`: that answer is built by [`Applied::unknown`],
-    /// with its cause.
+    /// The application that recorded the certain rejection of the
+    /// operation, for `reason`, on a receipt.
     #[must_use]
-    pub const fn answered(outcome: StoreOutcome, wrote: bool) -> Self {
-        debug_assert!(
-            !matches!(outcome, StoreOutcome::PendingOrUnknown),
-            "an undecided answer names its cause"
-        );
+    pub const fn rejection_recorded(reason: RejectReason) -> Self {
         Self {
-            reply: StoreReply::Outcome(outcome),
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(reason)),
             committed_now: false,
-            wrote,
+            wrote: true,
+            unknown: None,
+        }
+    }
+
+    /// An outcome established before this application, which writes
+    /// nothing.
+    #[must_use]
+    pub const fn settled(settled: Settled) -> Self {
+        Self {
+            reply: StoreReply::Outcome(settled.outcome()),
+            committed_now: false,
+            wrote: false,
             unknown: None,
         }
     }
@@ -593,7 +653,32 @@ impl Applied {
         }
     }
 
+    /// The reply the core receives.
+    #[inline]
+    #[must_use]
+    pub const fn reply(&self) -> StoreReply {
+        self.reply
+    }
+
+    /// Whether this application is the one that committed the effect of
+    /// the operation. False for a repetition, a rejection or a violation.
+    #[inline]
+    #[must_use]
+    pub const fn committed_now(&self) -> bool {
+        self.committed_now
+    }
+
+    /// Whether this application made anything durable: the effect, or the
+    /// receipt of a rejection. The point after a commit is passed exactly
+    /// when this is true.
+    #[inline]
+    #[must_use]
+    pub const fn wrote(&self) -> bool {
+        self.wrote
+    }
+
     /// Why the reply is `PendingOrUnknown`; `None` for any other reply.
+    #[inline]
     #[must_use]
     pub const fn unknown_cause(&self) -> Option<UnknownCause> {
         self.unknown
@@ -827,27 +912,26 @@ mod tests {
     fn an_undecided_answer_and_only_it_names_a_cause() {
         let unknown = Applied::unknown(UnknownCause::Commit);
         assert_eq!(
-            unknown.reply,
+            unknown.reply(),
             StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
         );
-        assert!(!unknown.committed_now && !unknown.wrote);
+        assert!(!unknown.committed_now() && !unknown.wrote());
         assert_eq!(unknown.unknown_cause(), Some(UnknownCause::Commit));
         assert_ne!(unknown, Applied::unknown(UnknownCause::FailingMedium));
-        let rejected = StoreOutcome::RejectedCertain(RejectReason::Fenced);
         for decided in [
-            Applied::answered(rejected, true),
-            Applied::answered(StoreOutcome::RetiredOutcomeUnavailable, false),
+            Applied::rejection_recorded(RejectReason::Fenced),
+            Applied::settled(Settled::Rejected(RejectReason::Fenced)),
+            Applied::settled(Settled::Retired),
             Applied::violation(StoreViolation::RecipeMismatch),
         ] {
             assert_eq!(decided.unknown_cause(), None, "{decided:?}");
+            assert_ne!(
+                decided.reply(),
+                StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+            );
         }
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "an undecided answer names its cause")]
-    fn an_undecided_answer_is_not_built_without_its_cause() {
-        let _ = Applied::answered(StoreOutcome::PendingOrUnknown, false);
+        assert!(Applied::rejection_recorded(RejectReason::Fenced).wrote());
+        assert!(!Applied::settled(Settled::Retired).wrote());
     }
 
     /// The cause lives in the padding the answer already had.
@@ -857,6 +941,7 @@ mod tests {
             std::mem::size_of::<Applied>(),
             std::mem::size_of::<(StoreReply, bool, bool)>()
         );
+        assert!(std::mem::size_of::<Applied>() <= 96);
     }
 
     #[test]

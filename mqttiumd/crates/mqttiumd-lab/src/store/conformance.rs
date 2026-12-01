@@ -606,11 +606,11 @@ pub fn a_command_of_an_unopened_epoch_never_executes<S: DurableStore>(
         &[world.b, world.c],
     );
     let rejected = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
-    assert_eq!(outcome(world.store.apply(&early).reply), rejected);
+    assert_eq!(outcome(world.store.apply(&early).reply()), rejected);
     assert_eq!(open(&mut world.store), RunEpoch::new(2));
     let applied = world.store.apply(&early);
-    assert_eq!(outcome(applied.reply), rejected);
-    assert!(!applied.committed_now);
+    assert_eq!(outcome(applied.reply()), rejected);
+    assert!(!applied.committed_now());
     assert!(
         world
             .store
@@ -630,8 +630,8 @@ pub fn an_admission_commits_everything_together<S: DurableStore>(
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
     let facts = admitted(&command);
     let applied = world.store.apply(&command);
-    assert_eq!(outcome(applied.reply), StoreOutcome::Committed(facts));
-    assert!(applied.committed_now);
+    assert_eq!(outcome(applied.reply()), StoreOutcome::Committed(facts));
+    assert!(applied.committed_now());
 
     let state = world.store.snapshot().expect("healthy durable snapshot");
     let publication = publication_id(world.epoch, 1);
@@ -686,8 +686,8 @@ pub fn a_repeated_command_returns_its_result_without_a_second_effect<S: DurableS
     let first = world.store.apply(&command);
     let before = world.store.snapshot().expect("healthy durable snapshot");
     let second = world.store.apply(&command);
-    assert_eq!(second.reply, first.reply);
-    assert!(!second.committed_now);
+    assert_eq!(second.reply(), first.reply());
+    assert!(!second.committed_now());
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         before
@@ -708,7 +708,7 @@ pub fn a_failed_guard_leaves_no_admitted_subset<S: DurableStore>(
         &world.admission(1, 7, b"payload", &[world.b, world.c]),
         |admit| admit.targets.as_mut_slice()[1].session_revision = Revision::new(9),
     );
-    assert_eq!(outcome(world.store.apply(&stale).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&stale).reply()), precondition);
     assert_eq!(
         without_receipts(world.store.snapshot().expect("healthy durable snapshot")),
         without_receipts(before)
@@ -723,7 +723,7 @@ pub fn a_failed_guard_leaves_no_admitted_subset<S: DurableStore>(
     let before = world.store.snapshot().expect("healthy durable snapshot");
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
     assert_eq!(
-        outcome(world.store.apply(&command).reply),
+        outcome(world.store.apply(&command).reply()),
         StoreOutcome::PendingOrUnknown
     );
     assert_eq!(
@@ -735,10 +735,10 @@ pub fn a_failed_guard_leaves_no_admitted_subset<S: DurableStore>(
     // the same packet, under a fresh exchange, admits nothing.
     let mut world = World::new(make);
     let first = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&first).committed_now);
+    assert!(world.store.apply(&first).committed_now());
     let before = world.store.snapshot().expect("healthy durable snapshot");
     let hidden = world.admission(2, 7, b"payload", &[world.b, world.c]);
-    assert_eq!(outcome(world.store.apply(&hidden).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&hidden).reply()), precondition);
     let after = world.store.snapshot().expect("healthy durable snapshot");
     assert_eq!(after.publications, before.publications);
     assert_eq!(after.obligations, before.obligations);
@@ -780,7 +780,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
         let mut world = World::with_limits(make, limits);
         let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
         assert_eq!(
-            outcome(world.store.apply(&command).reply),
+            outcome(world.store.apply(&command).reply()),
             StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(resource))
         );
         assert_eq!(
@@ -798,7 +798,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     let before = world.store.snapshot().expect("healthy durable snapshot");
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
     assert_eq!(
-        outcome(world.store.apply(&command).reply),
+        outcome(world.store.apply(&command).reply()),
         StoreOutcome::PendingOrUnknown
     );
     assert_eq!(
@@ -813,7 +813,7 @@ pub fn each_account_is_checked<S: DurableStore>(make: &dyn Fn(StoreIncarnation, 
     limits.receipt_slots = ReceiptSlots::new(1);
     let mut world = World::with_limits(make, limits);
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
 }
 
 /// A rejection stays a rejection after quota is released; the same
@@ -826,12 +826,12 @@ pub fn a_rejection_stays_a_rejection_after_quota_is_released<S: DurableStore>(
     limits.references = References::new(2);
     let mut world = World::with_limits(make, limits);
     let holder = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&holder).committed_now);
+    assert!(world.store.apply(&holder).committed_now());
 
     let refused = world.admission(2, 8, b"payload", &[world.producer]);
     let rejected =
         StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(Resource::References));
-    assert_eq!(outcome(world.store.apply(&refused).reply), rejected);
+    assert_eq!(outcome(world.store.apply(&refused).reply()), rejected);
 
     // Quota is released: the obligation towards `c` ends with `c`.
     assert_eq!(
@@ -847,8 +847,8 @@ pub fn a_rejection_stays_a_rejection_after_quota_is_released<S: DurableStore>(
 
     let before = world.store.snapshot().expect("healthy durable snapshot");
     let again = world.store.apply(&refused);
-    assert_eq!(outcome(again.reply), rejected);
-    assert!(!again.committed_now);
+    assert_eq!(outcome(again.reply()), rejected);
+    assert!(!again.committed_now());
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         before
@@ -860,7 +860,7 @@ pub fn a_rejection_stays_a_rejection_after_quota_is_released<S: DurableStore>(
 
     // A new preparation of the same request gets a new identity.
     let prepared_again = world.admission(3, 8, b"payload", &[world.producer]);
-    assert!(world.store.apply(&prepared_again).committed_now);
+    assert!(world.store.apply(&prepared_again).committed_now());
 }
 
 /// The same operation with another recipe is a violation with no
@@ -872,7 +872,7 @@ pub fn another_recipe_under_the_same_operation_is_a_violation<S: DurableStore>(
     let violation = StoreReply::Violation(StoreViolation::RecipeMismatch);
     let mut world = World::new(make);
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let before = world.store.snapshot().expect("healthy durable snapshot");
 
     let changes: [fn(&mut AdmitPublication); 4] = [
@@ -887,8 +887,8 @@ pub fn another_recipe_under_the_same_operation_is_a_violation<S: DurableStore>(
     for change in changes {
         let other = altered(&command, change);
         let applied = world.store.apply(&other);
-        assert_eq!(applied.reply, violation);
-        assert!(!applied.committed_now);
+        assert_eq!(applied.reply(), violation);
+        assert!(!applied.committed_now());
         assert_eq!(
             world.store.snapshot().expect("healthy durable snapshot"),
             before
@@ -899,7 +899,7 @@ pub fn another_recipe_under_the_same_operation_is_a_violation<S: DurableStore>(
         recipe: command.recipe.clone(),
         payload: Some(SharedBytes::copy_from(b"PAYLOAD", 1024).expect("fits")),
     };
-    assert_eq!(world.store.apply(&other_bytes).reply, violation);
+    assert_eq!(world.store.apply(&other_bytes).reply(), violation);
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         before
@@ -910,12 +910,12 @@ pub fn another_recipe_under_the_same_operation_is_a_violation<S: DurableStore>(
         admit.source.session_revision = Revision::new(9);
     });
     assert!(matches!(
-        world.store.apply(&rejected).reply,
+        world.store.apply(&rejected).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(_))
     ));
     let before = world.store.snapshot().expect("healthy durable snapshot");
     let repaired = world.admission(2, 8, b"payload", &[world.b]);
-    assert_eq!(world.store.apply(&repaired).reply, violation);
+    assert_eq!(world.store.apply(&repaired).reply(), violation);
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         before
@@ -930,7 +930,7 @@ pub fn resolve_returns_a_commit_and_fences_an_absence<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let committed = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&committed).committed_now);
+    assert!(world.store.apply(&committed).committed_now());
     assert_eq!(
         world.store.resolve_and_fence(operation_id(world.epoch, 1)),
         Resolved {
@@ -952,8 +952,8 @@ pub fn resolve_returns_a_commit_and_fences_an_absence<S: DurableStore>(
     assert!(before.fences.contains(&operation_id(world.epoch, 2)));
 
     let late = world.store.apply(&absent);
-    assert_eq!(outcome(late.reply), fenced);
-    assert!(!late.committed_now);
+    assert_eq!(outcome(late.reply()), fenced);
+    assert!(!late.committed_now());
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         before
@@ -980,15 +980,15 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
     let precondition = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
     let mut world = World::new(make);
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
 
     // Another packet, then the right packet under another exchange.
     assert_eq!(
-        outcome(world.store.apply(&world.release(2, 8, 1)).reply),
+        outcome(world.store.apply(&world.release(2, 8, 1)).reply()),
         precondition
     );
     assert_eq!(
-        outcome(world.store.apply(&world.release(3, 7, 99)).reply),
+        outcome(world.store.apply(&world.release(3, 7, 99)).reply()),
         precondition
     );
     assert_eq!(
@@ -1009,8 +1009,8 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
         },
     });
     let applied = world.store.apply(&release);
-    assert_eq!(outcome(applied.reply), released);
-    assert!(applied.committed_now);
+    assert_eq!(outcome(applied.reply()), released);
+    assert!(applied.committed_now());
     let state = world.store.snapshot().expect("healthy durable snapshot");
     assert!(state.inbound.is_empty());
     assert_eq!(state.accounts.exchange_slots, ExchangeSlots::ZERO);
@@ -1019,8 +1019,8 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
     assert_eq!(state.publications.len(), 1);
 
     let again = world.store.apply(&release);
-    assert_eq!(outcome(again.reply), released);
-    assert!(!again.committed_now);
+    assert_eq!(outcome(again.reply()), released);
+    assert!(!again.committed_now());
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         state
@@ -1029,7 +1029,7 @@ pub fn a_release_ends_the_inbound_exchange<S: DurableStore>(
     // A second release of the exchange, under a new identity, finds no
     // slot to end.
     assert_eq!(
-        outcome(world.store.apply(&world.release(5, 7, 1)).reply),
+        outcome(world.store.apply(&world.release(5, 7, 1)).reply()),
         precondition
     );
 }
@@ -1085,9 +1085,9 @@ pub fn a_release_holds_the_slot_of_its_receipt<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let command = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let applied = world.store.apply(&world.release(2, 7, 1));
-    assert_eq!(outcome(applied.reply), inbound_released(&world));
+    assert_eq!(outcome(applied.reply()), inbound_released(&world));
     let state = world.store.snapshot().expect("healthy durable snapshot");
     let held = state.operations.len() + state.fences.len();
     assert_eq!(held, 2);
@@ -1107,13 +1107,13 @@ pub fn a_release_without_a_receipt_slot_changes_nothing<S: DurableStore>(
     limits.receipt_slots = ReceiptSlots::new(1);
     let mut world = World::with_limits(make, limits);
     let command = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let full = world.store.snapshot().expect("healthy durable snapshot");
     assert_eq!(full.inbound.len(), 1);
     let applied = world.store.apply(&world.release(2, 7, 1));
-    assert_eq!(outcome(applied.reply), StoreOutcome::PendingOrUnknown);
-    assert!(!applied.committed_now);
-    assert!(!applied.wrote);
+    assert_eq!(outcome(applied.reply()), StoreOutcome::PendingOrUnknown);
+    assert!(!applied.committed_now());
+    assert!(!applied.wrote());
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         full
@@ -1127,10 +1127,10 @@ pub fn collecting_an_epoch_gives_back_the_slots_of_its_releases<S: DurableStore>
 ) {
     let mut world = World::new(make);
     let command = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let release = world.release(2, 7, 1);
     assert_eq!(
-        outcome(world.store.apply(&release).reply),
+        outcome(world.store.apply(&release).reply()),
         inbound_released(&world)
     );
     let closed = world.epoch;
@@ -1154,7 +1154,7 @@ pub fn deleting_the_producer_deletes_no_obligation_of_another_session<S: Durable
 ) {
     let mut world = World::new(make);
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let before = world.store.snapshot().expect("healthy durable snapshot");
 
     assert_eq!(
@@ -1219,7 +1219,7 @@ pub fn an_older_epoch_is_not_entered_again<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let committed = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&committed).committed_now);
+    assert!(world.store.apply(&committed).committed_now());
     let never_arrived = world.admission(2, 8, b"payload", &[world.b]);
     let old_epoch = world.epoch;
 
@@ -1229,15 +1229,15 @@ pub fn an_older_epoch_is_not_entered_again<S: DurableStore>(
 
     let repeated = world.store.apply(&committed);
     assert_eq!(
-        outcome(repeated.reply),
+        outcome(repeated.reply()),
         StoreOutcome::Committed(admitted(&committed))
     );
-    assert!(!repeated.committed_now);
+    assert!(!repeated.committed_now());
 
     let closed = StoreOutcome::RejectedCertain(RejectReason::EpochClosed);
     let late = world.store.apply(&never_arrived);
-    assert_eq!(outcome(late.reply), closed);
-    assert!(!late.committed_now);
+    assert_eq!(outcome(late.reply()), closed);
+    assert!(!late.committed_now());
     assert_eq!(
         world.store.resolve_and_fence(operation_id(old_epoch, 2)),
         settled(closed)
@@ -1251,7 +1251,7 @@ pub fn an_older_epoch_is_not_entered_again<S: DurableStore>(
     // obligations of the older epoch are still there.
     world.epoch = new_epoch;
     let prepared_again = world.admission(2, 8, b"payload", &[world.b]);
-    assert!(world.store.apply(&prepared_again).committed_now);
+    assert!(world.store.apply(&prepared_again).committed_now());
     assert_eq!(
         world
             .store
@@ -1271,7 +1271,7 @@ pub fn a_collected_identity_is_retired_not_rejected<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let committed = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&committed).committed_now);
+    assert!(world.store.apply(&committed).committed_now());
     let never_arrived = world.admission(2, 8, b"payload", &[world.b]);
     let old_epoch = world.epoch;
 
@@ -1298,8 +1298,8 @@ pub fn a_collected_identity_is_retired_not_rejected<S: DurableStore>(
     let retired = StoreOutcome::RetiredOutcomeUnavailable;
     for command in [&committed, &never_arrived] {
         let applied = world.store.apply(command);
-        assert_eq!(outcome(applied.reply), retired);
-        assert!(!applied.committed_now);
+        assert_eq!(outcome(applied.reply()), retired);
+        assert!(!applied.committed_now());
         assert_eq!(
             world.store.resolve_and_fence(command.recipe.operation()),
             settled(retired)
@@ -1343,7 +1343,7 @@ pub fn recovery_reads_bounded_pages_of_durable_facts<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let committed = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&committed).committed_now);
+    assert!(world.store.apply(&committed).committed_now());
     let rejected = altered(&world.admission(2, 8, b"payload", &[world.b]), |admit| {
         admit.source.session_revision = Revision::new(9);
     });
@@ -1480,7 +1480,7 @@ pub fn recovery_reads_bounded_pages_of_durable_facts<S: DurableStore>(
     let cursor = first.next.expect("more than two facts");
     world.epoch = new_epoch;
     let command = world.admission(4, 9, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     assert_eq!(
         world.store.recover(Some(cursor), 2),
         Err(RecoveryRefused::FrontierMoved)
@@ -1579,7 +1579,7 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
         let command = world.admission(admit, packet, &payload, &[]);
         let applied = world.store.apply(&command);
         assert_eq!(
-            outcome(applied.reply),
+            outcome(applied.reply()),
             StoreOutcome::Committed(admitted(&command)),
             "round {round}"
         );
@@ -1587,7 +1587,7 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
         assert_eq!(state.accounts.payload_bytes, PayloadBytes::ZERO);
         assert!(state.payloads.is_empty());
         let release = world.release(admit + 1, packet, admit);
-        assert!(world.store.apply(&release).committed_now, "round {round}");
+        assert!(world.store.apply(&release).committed_now(), "round {round}");
     }
     // A payload identity still names one payload: another admission
     // under the identity of a payload that was not kept is refused.
@@ -1595,12 +1595,12 @@ pub fn an_admission_without_targets_holds_no_payload_bytes<S: DurableStore>(
         admit.payload.id = PayloadId::new(INCARNATION, world.epoch, OWNER, PayloadSeq::new(1));
     });
     assert_eq!(
-        outcome(world.store.apply(&reused).reply),
+        outcome(world.store.apply(&reused).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
     );
     // With a target the bytes are kept and charged as before.
     let kept = world.admission(10, 10, &payload, &[world.b]);
-    assert!(world.store.apply(&kept).committed_now);
+    assert!(world.store.apply(&kept).committed_now());
     assert_eq!(
         world
             .store
@@ -1620,12 +1620,12 @@ pub fn a_completed_unrouted_exchange_releases_its_publication<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let admission = world.admission(1, 7, b"payload", &[]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let admitted_state = world.store.snapshot().expect("healthy snapshot");
     assert_eq!(admitted_state.publications.len(), 1);
     assert_eq!(admitted_state.inbound.len(), 1);
     assert!(admitted_state.payloads.is_empty());
-    assert!(world.store.apply(&world.release(2, 7, 1)).committed_now);
+    assert!(world.store.apply(&world.release(2, 7, 1)).committed_now());
     let completed = world.store.snapshot().expect("healthy snapshot");
     assert!(
         completed.publications.is_empty(),
@@ -1638,17 +1638,17 @@ pub fn a_completed_unrouted_exchange_releases_its_publication<S: DurableStore>(
 
     let replay = world.store.apply(&admission);
     assert_eq!(
-        outcome(replay.reply),
+        outcome(replay.reply()),
         StoreOutcome::Committed(admitted(&admission))
     );
-    assert!(!replay.committed_now);
+    assert!(!replay.committed_now());
     assert_eq!(world.store.snapshot().expect("healthy snapshot"), completed);
 
     let publication_reused = altered(&world.admission(3, 7, b"new", &[]), |admit| {
         admit.publication = publication_id(world.epoch, 1);
     });
     assert_eq!(
-        outcome(world.store.apply(&publication_reused).reply),
+        outcome(world.store.apply(&publication_reused).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed),
         "collecting metadata must not make a publication identity reusable"
     );
@@ -1656,13 +1656,13 @@ pub fn a_completed_unrouted_exchange_releases_its_publication<S: DurableStore>(
         admit.payload.id = PayloadId::new(INCARNATION, world.epoch, OWNER, PayloadSeq::new(1));
     });
     assert_eq!(
-        outcome(world.store.apply(&payload_reused).reply),
+        outcome(world.store.apply(&payload_reused).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed),
         "collecting metadata must not make a payload identity reusable"
     );
     let new_exchange = world.admission(5, 7, b"new", &[]);
-    assert!(world.store.apply(&new_exchange).committed_now);
-    assert!(world.store.apply(&world.release(6, 7, 5)).committed_now);
+    assert!(world.store.apply(&new_exchange).committed_now());
+    assert!(world.store.apply(&world.release(6, 7, 5)).committed_now());
     let completed_again = world.store.snapshot().expect("healthy snapshot");
     assert!(completed_again.publications.is_empty());
     assert_eq!(accounts_match_what_is_held(&completed_again), Ok(()));
@@ -1677,9 +1677,9 @@ pub fn publication_metadata_lives_until_its_last_relation_ends<S: DurableStore>(
     for release_first in [false, true] {
         let mut world = World::new(make);
         let admission = world.admission(1, 7, b"payload", &[world.b]);
-        assert!(world.store.apply(&admission).committed_now);
+        assert!(world.store.apply(&admission).committed_now());
         if release_first {
-            assert!(world.store.apply(&world.release(2, 7, 1)).committed_now);
+            assert!(world.store.apply(&world.release(2, 7, 1)).committed_now());
         } else {
             assert_eq!(
                 world
@@ -1698,7 +1698,7 @@ pub fn publication_metadata_lives_until_its_last_relation_ends<S: DurableStore>(
                 Ok(AdminDone::SessionDeleted)
             );
         } else {
-            assert!(world.store.apply(&world.release(2, 7, 1)).committed_now);
+            assert!(world.store.apply(&world.release(2, 7, 1)).committed_now());
         }
         let complete = world.store.snapshot().expect("healthy snapshot");
         assert!(complete.publications.is_empty(), "both relations ended");
@@ -1708,7 +1708,7 @@ pub fn publication_metadata_lives_until_its_last_relation_ends<S: DurableStore>(
 
     let mut world = World::new(make);
     let admission = world.admission(1, 7, b"payload", &[]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     assert_eq!(
         world.store.admin(AdminCommand::DeleteSession {
             session: world.producer
@@ -1730,8 +1730,8 @@ pub fn collected_publication_identities_never_enter_a_new_epoch<S: DurableStore>
 ) {
     let mut world = World::new(make);
     let admission = world.admission(1, 7, b"payload", &[]);
-    assert!(world.store.apply(&admission).committed_now);
-    assert!(world.store.apply(&world.release(2, 7, 1)).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
+    assert!(world.store.apply(&world.release(2, 7, 1)).committed_now());
     let closed = world.epoch;
     world.epoch = open(&mut world.store);
     assert_eq!(
@@ -1753,7 +1753,7 @@ pub fn collected_publication_identities_never_enter_a_new_epoch<S: DurableStore>
             }
         });
         assert_eq!(
-            outcome(world.store.apply(&reused).reply),
+            outcome(world.store.apply(&reused).reply()),
             StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
         );
     }
@@ -1761,7 +1761,7 @@ pub fn collected_publication_identities_never_enter_a_new_epoch<S: DurableStore>
         world
             .store
             .apply(&world.admission(5, 7, b"new", &[]))
-            .committed_now
+            .committed_now()
     );
 }
 
@@ -1833,7 +1833,7 @@ pub fn what_is_established_in_epoch_zero_is_never_collected<S: DurableStore>(
     assert!(fence.fenced_now);
     let early = admission_in(zero, world.route_revision, world.producer, 2, 7, b"p", &[]);
     let precondition = StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed);
-    assert_eq!(outcome(world.store.apply(&early).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&early).reply()), precondition);
 
     let closed = world.epoch;
     open(&mut world.store);
@@ -1853,10 +1853,10 @@ pub fn what_is_established_in_epoch_zero_is_never_collected<S: DurableStore>(
     );
     let fenced_command = admission_in(zero, world.route_revision, world.producer, 1, 8, b"p", &[]);
     assert_eq!(
-        outcome(world.store.apply(&fenced_command).reply),
+        outcome(world.store.apply(&fenced_command).reply()),
         rejected_fence
     );
-    assert_eq!(outcome(world.store.apply(&early).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&early).reply()), precondition);
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         state
@@ -1905,12 +1905,12 @@ pub fn every_receipt_and_fence_holds_a_receipt_slot<S: DurableStore>(
         )
     };
     let early = future(2, 7);
-    assert_eq!(outcome(world.store.apply(&early).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&early).reply()), precondition);
     assert_eq!(slots(&world), ReceiptSlots::new(2));
     let refused = altered(&world.admission(3, 8, b"payload", &[world.b]), |admit| {
         admit.costs.receipt_slots = ReceiptSlots::new(2);
     });
-    assert_eq!(outcome(world.store.apply(&refused).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&refused).reply()), precondition);
     assert_eq!(slots(&world), ReceiptSlots::new(3));
 
     // No slot is left.
@@ -1919,8 +1919,8 @@ pub fn every_receipt_and_fence_holds_a_receipt_slot<S: DurableStore>(
     assert_eq!(resolved.outcome, StoreOutcome::PendingOrUnknown);
     assert!(!resolved.fenced_now);
     let applied = world.store.apply(&future(5, 9));
-    assert_eq!(outcome(applied.reply), StoreOutcome::PendingOrUnknown);
-    assert!(!applied.wrote);
+    assert_eq!(outcome(applied.reply()), StoreOutcome::PendingOrUnknown);
+    assert!(!applied.wrote());
     assert_eq!(
         world.store.snapshot().expect("healthy durable snapshot"),
         full
@@ -1937,7 +1937,7 @@ pub fn every_receipt_and_fence_holds_a_receipt_slot<S: DurableStore>(
         Ok(AdminDone::Collected)
     );
     assert_eq!(slots(&world), ReceiptSlots::new(1));
-    assert_eq!(outcome(world.store.apply(&early).reply), precondition);
+    assert_eq!(outcome(world.store.apply(&early).reply()), precondition);
 }
 
 /// The inventory is in the order of record 0014: the epoch, the limits,
@@ -1964,7 +1964,7 @@ pub fn recovered_facts_follow_the_order_of_an_inventory<S: DurableStore>(
         world.route_revision = route_revision;
     }
     let committed = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&committed).committed_now);
+    assert!(world.store.apply(&committed).committed_now());
     open(&mut world.store);
 
     let whole = world.store.recover(None, 64).expect("one page");
@@ -2204,7 +2204,7 @@ pub fn recovery_field_limits_include_fixed_identities<S: DurableStore>(
 ) {
     let mut world = World::new(make);
     let command = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     assert!(
         world
             .store
@@ -2374,7 +2374,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
     };
     let first = update(1, world.route_revision, Some(Qos::AtMostOnce));
     assert!(
-        world.store.apply(&first).committed_now,
+        world.store.apply(&first).committed_now(),
         "typed QoS0 subscription must commit"
     );
     world.route_revision = world.route_revision.checked_next().unwrap();
@@ -2387,7 +2387,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
             .qos,
         Qos::AtMostOnce
     );
-    assert!(!world.store.apply(&first).committed_now);
+    assert!(!world.store.apply(&first).committed_now());
     assert_eq!(world.store.snapshot().unwrap(), stable);
     // Old kind3 keeps its original grant1 meaning even after kind7 exists.
     let legacy = freeze(Recipe::ChangeSubscriptions(ChangeSubscriptions {
@@ -2404,7 +2404,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
         )
         .unwrap(),
     }));
-    assert!(world.store.apply(&legacy).committed_now);
+    assert!(world.store.apply(&legacy).committed_now());
     world.route_revision = world.route_revision.checked_next().unwrap();
     assert_eq!(
         world.store.snapshot().unwrap().routes[TOPIC]
@@ -2418,13 +2418,13 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
         world
             .store
             .apply(&update(3, world.route_revision, Some(Qos::AtMostOnce)))
-            .committed_now
+            .committed_now()
     );
     world.route_revision = world.route_revision.checked_next().unwrap();
     let admission = altered(&world.admission(4, 7, b"first", &[world.b, world.c]), |a| {
         a.targets.as_mut_slice()[0].effective_qos = Qos::AtMostOnce
     });
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let old = DeliveryId {
         publication: publication_id(world.epoch, 4),
         index: 0,
@@ -2433,11 +2433,11 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
         world
             .store
             .apply(&update(5, world.route_revision, Some(Qos::AtLeastOnce)))
-            .committed_now
+            .committed_now()
     );
     world.route_revision = world.route_revision.checked_next().unwrap();
     let second = world.admission(6, 8, b"second", &[world.b]);
-    assert!(world.store.apply(&second).committed_now);
+    assert!(world.store.apply(&second).committed_now());
     let newer = DeliveryId {
         publication: publication_id(world.epoch, 6),
         index: 0,
@@ -2470,7 +2470,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
     let wrong_type = consume(7, newer, world.b);
     let before = world.store.snapshot().unwrap();
     assert_eq!(
-        outcome(world.store.apply(&wrong_type).reply),
+        outcome(world.store.apply(&wrong_type).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
     );
     let after = world.store.snapshot().unwrap();
@@ -2483,13 +2483,13 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
     let consumed = consume(8, old, world.b);
     let applied = world.store.apply(&consumed);
     assert_eq!(
-        outcome(applied.reply),
+        outcome(applied.reply()),
         StoreOutcome::Committed(CommitFacts::DeliveryConsumed {
             delivery: old,
             target: world.b
         })
     );
-    assert!(applied.committed_now);
+    assert!(applied.committed_now());
     let after = world.store.snapshot().unwrap();
     assert!(!after.obligations.contains_key(&old));
     assert!(after.outbound.is_empty());
@@ -2499,7 +2499,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
     );
     assert_eq!(after.accounts.references.get(), 2);
     assert_eq!(accounts_match_what_is_held(&after), Ok(()));
-    assert!(!world.store.apply(&consumed).committed_now);
+    assert!(!world.store.apply(&consumed).committed_now());
     assert_eq!(world.store.snapshot().unwrap(), after);
     assert_eq!(
         world
@@ -2512,7 +2512,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
         })
     );
     assert_eq!(
-        outcome(world.store.apply(&consume(9, old, world.b)).reply),
+        outcome(world.store.apply(&consume(9, old, world.b)).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
     );
     let c = DeliveryId {
@@ -2526,7 +2526,7 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
         target_revision: Revision::new(1),
         packet_id: OutboundPacketId::new(7).unwrap(),
     }));
-    assert!(world.store.apply(&claim).committed_now);
+    assert!(world.store.apply(&claim).committed_now());
     let finish = freeze(Recipe::FinishDelivery(FinishDelivery {
         operation: operation_id(world.epoch, 11),
         delivery: c,
@@ -2535,12 +2535,12 @@ pub fn qos0_grants_and_consumption_preserve_durable_delivery_identity<S: Durable
         packet_id: OutboundPacketId::new(7).unwrap(),
         claim: claim.recipe.operation(),
     }));
-    assert!(world.store.apply(&finish).committed_now);
+    assert!(world.store.apply(&finish).committed_now());
     let after = world.store.snapshot().unwrap();
     assert_eq!(after.payloads.len(), 1);
     assert_eq!(after.accounts.payload_bytes.get(), 6);
     assert_eq!(accounts_match_what_is_held(&after), Ok(()));
-    assert!(world.store.apply(&world.release(12, 7, 4)).committed_now);
+    assert!(world.store.apply(&world.release(12, 7, 4)).committed_now());
     assert!(
         !world
             .store
@@ -2575,7 +2575,7 @@ pub fn qos0_consumption_preserves_unknown_and_atomic_capacity<S: DurableStore>(
             a.costs.exchange_slots = ExchangeSlots::ZERO;
             a.targets.as_mut_slice()[0].effective_qos = Qos::AtMostOnce;
         });
-        assert!(world.store.apply(&admission).committed_now);
+        assert!(world.store.apply(&admission).committed_now());
         let delivery = DeliveryId {
             publication: publication_id(world.epoch, 1),
             index: 0,
@@ -2593,7 +2593,7 @@ pub fn qos0_consumption_preserves_unknown_and_atomic_capacity<S: DurableStore>(
         let before = world.store.snapshot().unwrap();
         if receipts == 1 {
             assert_eq!(
-                outcome(world.store.apply(&consume).reply),
+                outcome(world.store.apply(&consume).reply()),
                 StoreOutcome::PendingOrUnknown
             );
             assert_eq!(
@@ -2602,7 +2602,7 @@ pub fn qos0_consumption_preserves_unknown_and_atomic_capacity<S: DurableStore>(
                 "full receipt account cannot partially consume"
             );
         } else {
-            assert!(world.store.apply(&consume).committed_now);
+            assert!(world.store.apply(&consume).committed_now());
             assert_eq!(
                 world
                     .store
@@ -2622,7 +2622,7 @@ pub fn qos0_consumption_preserves_unknown_and_atomic_capacity<S: DurableStore>(
             );
             assert_eq!(after.accounts.references, References::ZERO);
             assert_eq!(after.accounts.exchange_slots, ExchangeSlots::ZERO);
-            assert!(!world.store.apply(&consume).committed_now);
+            assert!(!world.store.apply(&consume).committed_now());
             assert_eq!(world.store.snapshot().unwrap(), after);
         }
     }
@@ -2642,7 +2642,7 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
     limits.receipt_slots = ReceiptSlots::new(64);
     let mut world = World::with_limits(make, limits);
     let first = world.admission(1, 7, b"older-qos1", &[world.b]);
-    assert!(world.store.apply(&first).committed_now);
+    assert!(world.store.apply(&first).committed_now());
     let freeze = |recipe| Command {
         recipe: FrozenRecipe::freeze(recipe).unwrap(),
         payload: None,
@@ -2666,12 +2666,12 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
     };
     let original_revision = world.route_revision;
     let downgraded = update(2, original_revision, Some(Qos::AtMostOnce));
-    assert!(world.store.apply(&downgraded).committed_now);
+    assert!(world.store.apply(&downgraded).committed_now());
     world.route_revision = world.route_revision.checked_next().unwrap();
     let frozen = world.store.snapshot().unwrap();
     let mismatch = update(2, original_revision, Some(Qos::AtLeastOnce));
     assert_eq!(
-        world.store.apply(&mismatch).reply,
+        world.store.apply(&mismatch).reply(),
         StoreReply::Violation(StoreViolation::RecipeMismatch)
     );
     assert_eq!(
@@ -2682,12 +2682,12 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
     let second = altered(&world.admission(3, 8, b"newer-qos0", &[world.b]), |a| {
         a.targets.as_mut_slice()[0].effective_qos = Qos::AtMostOnce
     });
-    assert!(world.store.apply(&second).committed_now);
+    assert!(world.store.apply(&second).committed_now());
     assert!(
         world
             .store
             .apply(&update(4, world.route_revision, None))
-            .committed_now
+            .committed_now()
     );
     world.route_revision = world.route_revision.checked_next().unwrap();
     let state = world.store.snapshot().unwrap();
@@ -2730,14 +2730,14 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
         target_revision: Revision::new(1),
         packet_id: OutboundPacketId::new(7).unwrap(),
     }));
-    assert!(world.store.apply(&claim).committed_now);
+    assert!(world.store.apply(&claim).committed_now());
     let consume = freeze(Recipe::ConsumeDelivery(ConsumeDelivery {
         operation: operation_id(world.epoch, 6),
         delivery: second_delivery,
         target: world.b,
         target_revision: Revision::new(1),
     }));
-    assert!(world.store.apply(&consume).committed_now);
+    assert!(world.store.apply(&consume).committed_now());
     let after = world.store.snapshot().unwrap();
     assert_eq!(after.outbound.len(), 1);
     assert_eq!(after.accounts.exchange_slots.get(), 3);
@@ -2750,9 +2750,9 @@ pub fn replacing_and_removing_qos0_routes_preserves_older_work<S: DurableStore>(
         packet_id: OutboundPacketId::new(7).unwrap(),
         claim: claim.recipe.operation(),
     }));
-    assert!(world.store.apply(&finish).committed_now);
-    assert!(world.store.apply(&world.release(8, 7, 1)).committed_now);
-    assert!(world.store.apply(&world.release(9, 8, 3)).committed_now);
+    assert!(world.store.apply(&finish).committed_now());
+    assert!(world.store.apply(&world.release(8, 7, 1)).committed_now());
+    assert!(world.store.apply(&world.release(9, 8, 3)).committed_now());
     let ended = world.store.snapshot().unwrap();
     assert!(
         ended.obligations.is_empty()
@@ -2798,7 +2798,8 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
             route_revision: before.route_revision.checked_next().unwrap(),
         }));
     assert_eq!(
-        reply.reply, expected,
+        reply.reply(),
+        expected,
         "subscription upsert must commit through the ordinary operation pipeline"
     );
     let replaced = world.store.snapshot().unwrap();
@@ -2811,7 +2812,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         replaced.sessions[&world.b].revision,
         before.sessions[&world.b].revision
     );
-    assert_eq!(world.store.apply(&command).reply, expected);
+    assert_eq!(world.store.apply(&command).reply(), expected);
     assert_eq!(
         world.store.snapshot().unwrap(),
         replaced,
@@ -2820,7 +2821,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
     world.route_revision = replaced.route_revision;
     let admission = world.admission(92, 7, b"held", &[world.b, world.c]);
     assert!(matches!(
-        world.store.apply(&admission).reply,
+        world.store.apply(&admission).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     let mut changes = BoundedVec::with_capacity(1).unwrap();
@@ -2842,7 +2843,7 @@ pub fn subscriptions_replace_and_remove_without_duplicate_or_hole<S: DurableStor
         payload: None,
     };
     assert!(matches!(
-        world.store.apply(&remove).reply,
+        world.store.apply(&remove).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     let removed = world.store.snapshot().unwrap();
@@ -2870,7 +2871,7 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
     let mut world = World::new(make);
     let admission = world.admission(1, 7, b"payload", &[world.b, world.c]);
     assert!(matches!(
-        world.store.apply(&admission).reply,
+        world.store.apply(&admission).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     let delivery = |index| DeliveryId {
@@ -2890,7 +2891,7 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
     };
     let first = claim(2, world.b, 0);
     assert_eq!(
-        world.store.apply(&first).reply,
+        world.store.apply(&first).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryClaimed {
             delivery: delivery(0),
             target: world.b,
@@ -2905,14 +2906,14 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
         2,
         "one incoming and one outgoing slot coexist"
     );
-    assert!(!world.store.apply(&first).committed_now);
+    assert!(!world.store.apply(&first).committed_now());
     assert_eq!(
         world.store.snapshot().unwrap(),
         before,
         "claim replay changes nothing"
     );
     assert!(matches!(
-        world.store.apply(&claim(3, world.c, 1)).reply,
+        world.store.apply(&claim(3, world.c, 1)).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     let finish = |seq, target, index, claimed_as| Command {
@@ -2928,14 +2929,14 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
         payload: None,
     };
     assert_eq!(
-        world.store.apply(&finish(4, world.b, 0, 99)).reply,
+        world.store.apply(&finish(4, world.b, 0, 99)).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::PreconditionFailed
         ))
     );
     let correct = finish(5, world.b, 0, 2);
     assert!(matches!(
-        world.store.apply(&correct).reply,
+        world.store.apply(&correct).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     let one = world.store.snapshot().unwrap();
@@ -2943,15 +2944,15 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
     assert_eq!(one.payloads.len(), 1);
     assert_eq!(one.accounts.references.get(), 1);
     assert_eq!(one.accounts.exchange_slots.get(), 2);
-    assert!(!world.store.apply(&correct).committed_now);
+    assert!(!world.store.apply(&correct).committed_now());
     assert_eq!(world.store.snapshot().unwrap(), one);
     let release = world.release(6, 7, 1);
     assert!(matches!(
-        world.store.apply(&release).reply,
+        world.store.apply(&release).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     assert!(matches!(
-        world.store.apply(&finish(7, world.c, 1, 3)).reply,
+        world.store.apply(&finish(7, world.c, 1, 3)).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     let ended = world.store.snapshot().unwrap();
@@ -2967,7 +2968,7 @@ pub fn qos1_claim_and_finish_are_conditional_and_idempotent<S: DurableStore>(
         (0, 0, 0)
     );
     assert_eq!(
-        world.store.apply(&finish(8, world.b, 0, 2)).reply,
+        world.store.apply(&finish(8, world.b, 0, 2)).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::PreconditionFailed
         ))
@@ -2993,7 +2994,7 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
                 admit.costs.exchange_slots = ExchangeSlots::ZERO;
             },
         );
-        assert!(world.store.apply(&command).committed_now);
+        assert!(world.store.apply(&command).committed_now());
     }
     let first_delivery = DeliveryId {
         publication: publication_id(world.epoch, 1),
@@ -3016,7 +3017,7 @@ pub fn outgoing_work_is_bounded_and_independent_of_notifications<S: DurableStore
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let before = world.store.snapshot().unwrap();
     let page = world.store.read_work(world.b, None, 8).unwrap();
     assert_eq!(page.items.len(), 8);
@@ -3154,14 +3155,14 @@ pub fn outgoing_capacity_and_filter_guards_are_atomic<S: DurableStore>(
     };
     let before = world.store.snapshot().unwrap();
     assert_eq!(
-        outcome(world.store.apply(&changed).reply),
+        outcome(world.store.apply(&changed).reply()),
         StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(Resource::References))
     );
     let refused = world.store.snapshot().unwrap();
     assert_eq!(refused.routes, before.routes);
     assert_eq!(refused.route_revision, before.route_revision);
     let admission = world.admission(2, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let claim = Command {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
             operation: operation_id(world.epoch, 3),
@@ -3178,7 +3179,7 @@ pub fn outgoing_capacity_and_filter_guards_are_atomic<S: DurableStore>(
     };
     let before = world.store.snapshot().unwrap();
     assert_eq!(
-        outcome(world.store.apply(&claim).reply),
+        outcome(world.store.apply(&claim).reply()),
         StoreOutcome::RejectedCertain(RejectReason::CapacityExceeded(Resource::ExchangeSlots))
     );
     let refused = world.store.snapshot().unwrap();
@@ -3201,7 +3202,7 @@ pub fn deleting_a_claimed_target_releases_only_its_resources<S: DurableStore>(
     use mqttiumd_contract::ids::OutboundPacketId;
     let mut world = World::new(make);
     let admission = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let claim = Command {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
             operation: operation_id(world.epoch, 2),
@@ -3216,7 +3217,7 @@ pub fn deleting_a_claimed_target_releases_only_its_resources<S: DurableStore>(
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&claim).committed_now);
+    assert!(world.store.apply(&claim).committed_now());
     assert_eq!(
         world
             .store
@@ -3256,7 +3257,7 @@ pub fn outgoing_packet_reuse_preserves_claim_identity<S: DurableStore>(
                 admit.costs.exchange_slots = ExchangeSlots::ZERO;
             },
         );
-        assert!(world.store.apply(&admission).committed_now);
+        assert!(world.store.apply(&admission).committed_now());
     }
     let claim = |seq, published_as| Command {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
@@ -3287,29 +3288,29 @@ pub fn outgoing_packet_reuse_preserves_claim_identity<S: DurableStore>(
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&claim(3, 1)).committed_now);
+    assert!(world.store.apply(&claim(3, 1)).committed_now());
     let collision = claim(4, 2);
     assert_eq!(
-        outcome(world.store.apply(&collision).reply),
+        outcome(world.store.apply(&collision).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
     );
     let first_finish = finish(5, 1, 3);
-    assert!(world.store.apply(&first_finish).committed_now);
+    assert!(world.store.apply(&first_finish).committed_now());
     assert_eq!(
-        outcome(world.store.apply(&collision).reply),
+        outcome(world.store.apply(&collision).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed),
         "a certain rejection stays rejected after the slot is freed"
     );
-    assert!(world.store.apply(&claim(6, 2)).committed_now);
+    assert!(world.store.apply(&claim(6, 2)).committed_now());
     let before = world.store.snapshot().unwrap();
-    assert!(!world.store.apply(&first_finish).committed_now);
+    assert!(!world.store.apply(&first_finish).committed_now());
     assert_eq!(
         world.store.snapshot().unwrap(),
         before,
         "a replayed old result owns no newer slot"
     );
     assert_eq!(
-        outcome(world.store.apply(&finish(7, 2, 3)).reply),
+        outcome(world.store.apply(&finish(7, 2, 3)).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
     );
     let refused = world.store.snapshot().unwrap();
@@ -3321,7 +3322,7 @@ pub fn outgoing_packet_reuse_preserves_claim_identity<S: DurableStore>(
         before.accounts.exchange_slots
     );
     assert_eq!(accounts_match_what_is_held(&refused), Ok(()));
-    assert!(world.store.apply(&finish(8, 2, 6)).committed_now);
+    assert!(world.store.apply(&finish(8, 2, 6)).committed_now());
     let ended = world.store.snapshot().unwrap();
     assert!(
         ended.outbound.is_empty()
@@ -3362,7 +3363,7 @@ pub fn live_receipt_collection_is_bounded_and_never_reexecutes<S: DurableStore>(
         })
     };
     let first = admission(&world, 1);
-    assert!(world.store.apply(&first).committed_now);
+    assert!(world.store.apply(&first).committed_now());
     assert!(
         world
             .store
@@ -3370,7 +3371,7 @@ pub fn live_receipt_collection_is_bounded_and_never_reexecutes<S: DurableStore>(
             .fenced_now
     );
     for seq in 3..=4 {
-        assert!(world.store.apply(&admission(&world, seq)).committed_now);
+        assert!(world.store.apply(&admission(&world, seq)).committed_now());
     }
     let closure = ReceiptClosure {
         through: OperationSeq::new(4),
@@ -3394,12 +3395,12 @@ pub fn live_receipt_collection_is_bounded_and_never_reexecutes<S: DurableStore>(
             Ok(Some(StoreOutcome::RetiredOutcomeUnavailable))
         );
         assert_eq!(
-            outcome(world.store.apply(&first).reply),
+            outcome(world.store.apply(&first).reply()),
             StoreOutcome::RetiredOutcomeUnavailable
         );
         let different = altered(&first, |admit| admit.retain = true);
         assert_eq!(
-            outcome(world.store.apply(&different).reply),
+            outcome(world.store.apply(&different).reply()),
             StoreOutcome::RetiredOutcomeUnavailable
         );
         assert_eq!(
@@ -3419,7 +3420,7 @@ pub fn live_receipt_collection_is_bounded_and_never_reexecutes<S: DurableStore>(
     );
     assert_eq!(world.store.snapshot().unwrap().accounts, before.accounts);
     assert!(
-        world.store.apply(&admission(&world, 5)).committed_now,
+        world.store.apply(&admission(&world, 5)).committed_now(),
         "the epoch stays live"
     );
 }
@@ -3451,7 +3452,7 @@ pub fn live_receipt_collection_refuses_holes_and_preserves_identity_guards<S: Du
         })
     };
     for seq in [3, 1] {
-        assert!(world.store.apply(&admission(&world, seq)).committed_now);
+        assert!(world.store.apply(&admission(&world, seq)).committed_now());
     }
     let closure = ReceiptClosure {
         through: OperationSeq::new(3),
@@ -3488,7 +3489,7 @@ pub fn live_receipt_collection_refuses_holes_and_preserves_identity_guards<S: Du
             }
         });
         assert_eq!(
-            outcome(world.store.apply(&alias).reply),
+            outcome(world.store.apply(&alias).reply()),
             StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
         );
         assert!(
@@ -3501,11 +3502,11 @@ pub fn live_receipt_collection_refuses_holes_and_preserves_identity_guards<S: Du
             "an alias refusal itself closes its new operation durably"
         );
         assert_eq!(
-            world.store.apply(&admission(&world, sequence)).reply,
+            world.store.apply(&admission(&world, sequence)).reply(),
             StoreReply::Violation(StoreViolation::RecipeMismatch)
         );
     }
-    assert!(world.store.apply(&admission(&world, 6)).committed_now);
+    assert!(world.store.apply(&admission(&world, 6)).committed_now());
     assert_eq!(
         accounts_match_what_is_held(&world.store.snapshot().unwrap()),
         Ok(())
@@ -3539,10 +3540,10 @@ pub fn live_receipt_collection_has_a_control_reserve<S: DurableStore>(
         })
     };
     for seq in 1..=2 {
-        assert!(world.store.apply(&admission(&world, seq)).committed_now);
+        assert!(world.store.apply(&admission(&world, seq)).committed_now());
     }
     assert_eq!(
-        outcome(world.store.apply(&admission(&world, 3)).reply),
+        outcome(world.store.apply(&admission(&world, 3)).reply()),
         StoreOutcome::PendingOrUnknown
     );
     assert_eq!(
@@ -3573,7 +3574,7 @@ pub fn live_receipt_collection_has_a_control_reserve<S: DurableStore>(
             more: false
         })
     );
-    assert!(world.store.apply(&admission(&world, 4)).committed_now);
+    assert!(world.store.apply(&admission(&world, 4)).committed_now());
 }
 
 /// Legacy sequence zero must never be silently covered by an opt-in empty prefix.
@@ -3589,7 +3590,7 @@ pub fn live_receipt_registration_preserves_legacy_zero<S: DurableStore>(
         admit.qos = Qos::AtLeastOnce;
         admit.costs.exchange_slots = ExchangeSlots::ZERO;
     });
-    assert!(world.store.apply(&zero).committed_now);
+    assert!(world.store.apply(&zero).committed_now());
     let before = world.store.snapshot().unwrap();
     assert!(before.publications.is_empty() && before.payloads.is_empty());
     let closure = ReceiptClosure::empty(ReceiptOrigin::of(zero.recipe.operation()));
@@ -3604,7 +3605,7 @@ pub fn live_receipt_registration_preserves_legacy_zero<S: DurableStore>(
     );
     assert_eq!(world.store.snapshot().unwrap(), before);
     assert!(matches!(
-        outcome(world.store.apply(&zero).reply),
+        outcome(world.store.apply(&zero).reply()),
         StoreOutcome::Committed(_)
     ));
 }
@@ -3633,7 +3634,7 @@ pub fn recovery_omits_logically_retired_receipts_but_preserves_live_claims<S: Du
         Ok(ReceiptCollectionReply::Applied { .. })
     ));
     let admission = world.admission(1, 7, b"alive", &[world.b, world.c]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let delivery = DeliveryId {
         publication: publication_id(old_epoch, 1),
         index: 0,
@@ -3649,7 +3650,7 @@ pub fn recovery_omits_logically_retired_receipts_but_preserves_live_claims<S: Du
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&claim).committed_now);
+    assert!(world.store.apply(&claim).committed_now());
     let before = world.store.snapshot().unwrap();
     let closure = ReceiptClosure {
         through: OperationSeq::new(2),
@@ -3696,7 +3697,7 @@ pub fn recovery_omits_logically_retired_receipts_but_preserves_live_claims<S: Du
         payload: None,
     };
     assert!(
-        world.store.apply(&finish).committed_now,
+        world.store.apply(&finish).committed_now(),
         "the old claim's receipt is not its live identity guard"
     );
     let finished = world.store.snapshot().unwrap();
@@ -3795,7 +3796,7 @@ pub fn live_receipt_frontiers_validate_registration_and_bounds<S: DurableStore>(
         },
     );
     assert_eq!(
-        outcome(world.store.apply(&far).reply),
+        outcome(world.store.apply(&far).reply()),
         StoreOutcome::PendingOrUnknown
     );
     assert_eq!(
@@ -3840,7 +3841,7 @@ pub fn live_receipt_frontiers_validate_registration_and_bounds<S: DurableStore>(
                 admit.publication = publication_id(legacy.epoch, 0);
             }
         });
-        assert!(legacy.store.apply(&zero_id).committed_now);
+        assert!(legacy.store.apply(&zero_id).committed_now());
         let before = legacy.store.snapshot().unwrap();
         let closure = ReceiptClosure::empty(ReceiptOrigin::of(zero_id.recipe.operation()));
         assert_eq!(
@@ -3881,7 +3882,7 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
             world
                 .store
                 .apply(&world.admission(seq, seq as u16 + 6, b"alive", &[]))
-                .committed_now
+                .committed_now()
         );
     }
     for seq in 3..=RECEIPT_CONTROL_RESERVE + 2 {
@@ -3910,7 +3911,7 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
     let after = world.store.snapshot().unwrap();
     assert_eq!(after.inbound, full.inbound);
     assert_eq!(after.publications, full.publications);
-    assert!(world.store.apply(&world.release(515, 7, 1)).committed_now);
+    assert!(world.store.apply(&world.release(515, 7, 1)).committed_now());
     world.epoch = open(&mut world.store);
     let before = world.store.snapshot().unwrap();
     let mut passes = 0;
@@ -3952,7 +3953,7 @@ pub fn collection_at_full_quota_preserves_business_and_startup_collapses_origins
         world.store.established(operation_id(old_epoch, 514)),
         Ok(Some(StoreOutcome::RetiredOutcomeUnavailable))
     );
-    assert!(world.store.apply(&world.release(1, 8, 2)).committed_now);
+    assert!(world.store.apply(&world.release(1, 8, 2)).committed_now());
 }
 
 /// The largest legal product subscription recipes still fit a full 128-step
@@ -4022,11 +4023,11 @@ pub fn a_maximum_product_subscription_prefix_fits_the_collection_budget<S: Durab
         let StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SubscriptionsChanged {
             route_revision,
             ..
-        })) = applied.reply
+        })) = applied.reply()
         else {
             panic!("legal product replacement {sequence} failed: {applied:?}");
         };
-        assert!(applied.committed_now);
+        assert!(applied.committed_now());
         world.route_revision = route_revision;
     }
     assert!(
@@ -4130,7 +4131,7 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
     let a_claim = claim(2, 1);
     let a_finish = finish(3, 1, 2);
     for command in [&a, &a_claim, &a_finish] {
-        assert!(world.store.apply(command).committed_now);
+        assert!(world.store.apply(command).committed_now());
     }
     let closure = ReceiptClosure {
         through: OperationSeq::new(3),
@@ -4150,14 +4151,14 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
         })
     ));
     assert!(world.store.snapshot().unwrap().operations.is_empty());
-    assert!(world.store.apply(&admit(4)).committed_now);
-    assert!(world.store.apply(&claim(5, 4)).committed_now);
+    assert!(world.store.apply(&admit(4)).committed_now());
+    assert!(world.store.apply(&claim(5, 4)).committed_now());
     let b = world.store.snapshot().unwrap();
     assert_eq!(b.outbound[&delivery(4)].packet_id.get(), 1);
     assert_eq!(b.outbound[&delivery(4)].claim, operation_id(world.epoch, 5));
     for obsolete in [&a_finish, &finish(3, 4, 5)] {
         assert_eq!(
-            outcome(world.store.apply(obsolete).reply),
+            outcome(world.store.apply(obsolete).reply()),
             StoreOutcome::RetiredOutcomeUnavailable
         );
         assert_eq!(
@@ -4168,7 +4169,7 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
     }
     for forged in [finish(6, 1, 2), finish(7, 4, 2)] {
         assert_eq!(
-            outcome(world.store.apply(&forged).reply),
+            outcome(world.store.apply(&forged).reply()),
             StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
         );
         let guarded = world.store.snapshot().unwrap();
@@ -4180,7 +4181,7 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
         assert_eq!(guarded.accounts.payload_bytes, b.accounts.payload_bytes);
     }
     let b_finish = finish(8, 4, 5);
-    assert!(world.store.apply(&b_finish).committed_now);
+    assert!(world.store.apply(&b_finish).committed_now());
     let terminal = world.store.snapshot().unwrap();
     assert!(
         terminal.outbound.is_empty()
@@ -4190,7 +4191,7 @@ pub fn recycled_packet_ids_preserve_occurrences_after_receipt_collection<S: Dura
     );
     assert_eq!(terminal.accounts.exchange_slots, ExchangeSlots::ZERO);
     assert_eq!(accounts_match_what_is_held(&terminal), Ok(()));
-    assert!(!world.store.apply(&b_finish).committed_now);
+    assert!(!world.store.apply(&b_finish).committed_now());
     assert_eq!(
         world.store.snapshot().unwrap(),
         terminal,
@@ -4229,7 +4230,7 @@ pub fn lost_claim_results_preserve_packet_reservations_until_guarded_finish<S: D
             admit.qos = Qos::AtLeastOnce;
             admit.costs.exchange_slots = ExchangeSlots::ZERO;
         });
-        assert!(world.store.apply(&admission).committed_now);
+        assert!(world.store.apply(&admission).committed_now());
     }
     let a_claim = claim(3, 1);
     let _lost_claim_reply = world.store.apply(&a_claim);
@@ -4239,7 +4240,7 @@ pub fn lost_claim_results_preserve_packet_reservations_until_guarded_finish<S: D
         a_claim.recipe.operation()
     );
     assert_eq!(
-        outcome(world.store.apply(&claim(4, 2)).reply),
+        outcome(world.store.apply(&claim(4, 2)).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
     );
     assert_eq!(world.store.snapshot().unwrap().outbound, reserved.outbound);
@@ -4280,9 +4281,9 @@ pub fn lost_claim_results_preserve_packet_reservations_until_guarded_finish<S: D
         after_finish,
         "resolution adds no recursive receipt/fence"
     );
-    assert!(world.store.apply(&claim(6, 2)).committed_now);
+    assert!(world.store.apply(&claim(6, 2)).committed_now());
     let reused = world.store.snapshot().unwrap();
-    assert!(!world.store.apply(&a_finish).committed_now);
+    assert!(!world.store.apply(&a_finish).committed_now());
     assert_eq!(world.store.snapshot().unwrap(), reused);
     assert_eq!(
         reused.outbound[&delivery(2)].claim,
@@ -4368,7 +4369,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
             })
         }),
     };
-    assert!(store.apply(&admission).committed_now);
+    assert!(store.apply(&admission).committed_now());
     let discarded = DeliveryId {
         publication: publication_id(claimed_in, 1),
         index: 0,
@@ -4394,7 +4395,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
         .unwrap(),
         payload: None,
     });
-    assert!(claimed.committed_now);
+    assert!(claimed.committed_now());
     let before = store.snapshot().unwrap();
     assert!(!before.outbound[&discarded].started);
 
@@ -4450,7 +4451,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     let discard = finish(1);
     let applied = store.apply(&discard);
     assert_eq!(
-        outcome(applied.reply),
+        outcome(applied.reply()),
         StoreOutcome::Committed(CommitFacts::DeliveryFinished {
             delivery: discarded,
             target: b,
@@ -4459,7 +4460,7 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
         }),
         "a claim that never started is finished by its guard alone"
     );
-    assert!(applied.committed_now);
+    assert!(applied.committed_now());
     let after = store.snapshot().unwrap();
     assert!(!after.obligations.contains_key(&discarded));
     assert!(after.outbound.is_empty());
@@ -4484,12 +4485,12 @@ pub fn a_never_started_claim_is_ended_once_by_its_guarded_finish<S: DurableStore
     );
     assert_eq!(accounts_match_what_is_held(&after), Ok(()));
     assert!(
-        !store.apply(&discard).committed_now,
+        !store.apply(&discard).committed_now(),
         "the repeated finish returns its receipt"
     );
     assert_eq!(store.snapshot().unwrap(), after);
     assert_eq!(
-        outcome(store.apply(&finish(2)).reply),
+        outcome(store.apply(&finish(2)).reply()),
         StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed),
         "the delivery is ended once"
     );

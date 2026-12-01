@@ -74,7 +74,7 @@ fn a_snapshot_after_a_commit_is_the_example_of_the_corpus() {
     limits.max_route_targets = 8;
     let mut world = World::with_limits(&memory, limits);
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let written = snapshot(
         &world.store.snapshot().expect("healthy durable snapshot"),
         CONTEXT,
@@ -161,7 +161,7 @@ fn outgoing_claim_and_finish_snapshots_match_the_canonical_examples() {
     limits.max_route_targets = 8;
     let mut world = World::with_limits(&memory, limits);
     let admission = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let delivery = DeliveryId {
         publication: publication_id(world.epoch, 1),
         index: 0,
@@ -197,7 +197,7 @@ fn outgoing_claim_and_finish_snapshots_match_the_canonical_examples() {
             recipe: FrozenRecipe::freeze(recipe).unwrap(),
             payload: None,
         };
-        assert!(world.store.apply(&command).committed_now);
+        assert!(world.store.apply(&command).committed_now());
         let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
         accepted(&workspace, &written);
         let expected = example(name);
@@ -219,7 +219,7 @@ fn subscription_commit_facts_preserve_session_and_route_revision() {
     limits.max_route_targets = 8;
     let mut world = World::with_limits(&memory, limits);
     let admission = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let mut changes = BoundedVec::with_capacity(1).unwrap();
     changes
         .try_push(SubscriptionChange {
@@ -238,7 +238,7 @@ fn subscription_commit_facts_preserve_session_and_route_revision() {
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
     accepted(&workspace(), &written);
     let expected = example("store-snapshot-subscription-receipt.json");
@@ -253,7 +253,7 @@ fn qos0_grant_snapshot_matches_the_new_canonical_kind_without_changing_old_work(
     limits.max_route_targets = 8;
     let mut world = World::with_limits(&memory, limits);
     let admission = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let changes = BoundedVec::from_slice(
         &[GrantedSubscriptionChange {
             topic: SharedBytes::copy_from(b"p1/example", 256).unwrap(),
@@ -274,7 +274,7 @@ fn qos0_grant_snapshot_matches_the_new_canonical_kind_without_changing_old_work(
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
     accepted(&workspace(), &written);
     let expected = example("store-snapshot-subscription-qos0-receipt.json");
@@ -341,7 +341,7 @@ fn qos0_consumption_snapshot_has_no_claim_and_matches_the_canonical_example() {
             admit.targets.as_mut_slice()[0].effective_qos = Qos::AtMostOnce;
         },
     );
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let command = Command {
         recipe: FrozenRecipe::freeze(Recipe::ConsumeDelivery(ConsumeDelivery {
             operation: operation_id(world.epoch, 25),
@@ -355,7 +355,7 @@ fn qos0_consumption_snapshot_has_no_claim_and_matches_the_canonical_example() {
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
     accepted(&workspace(), &written);
     let expected = example("store-snapshot-delivery-consume-receipt.json");
@@ -389,9 +389,9 @@ fn every_snapshot_of_the_store_is_accepted() {
     limits.references = References::new(2);
     let mut world = World::with_limits(&memory, limits);
     let first = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&first).committed_now);
+    assert!(world.store.apply(&first).committed_now());
     let release = world.release(2, 7, 1);
-    assert!(world.store.apply(&release).committed_now);
+    assert!(world.store.apply(&release).committed_now());
     let refused = world.admission(3, 8, b"payload", &[world.b]);
     let _ = world.store.apply(&refused);
     let precondition = altered(&world.admission(4, 9, b"p", &[world.b]), |admit| {
@@ -1147,7 +1147,7 @@ fn route_options_survive_snapshot_and_recovery_serialization_without_default_noi
 fn legacy_snapshots_omit_default_retained_extension_fields() {
     let mut world = World::with_limits(&memory, fixture_limits());
     let command = world.admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
     assert!(
         written.get("retained").is_none(),
@@ -1190,7 +1190,7 @@ fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags(
         .unwrap(),
         payload: legacy.payload,
     };
-    assert!(world.store.apply(&retained).committed_now);
+    assert!(world.store.apply(&retained).committed_now());
     let replay = Command {
         recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
             update: UpdateSubscriptions {
@@ -1213,7 +1213,7 @@ fn retained_snapshot_preserves_current_ownership_frozen_versions_and_wire_flags(
         .unwrap(),
         payload: None,
     };
-    assert!(world.store.apply(&replay).committed_now);
+    assert!(world.store.apply(&replay).committed_now());
     let written = snapshot(&world.store.snapshot().unwrap(), CONTEXT);
     let retained = written["retained"].as_array().unwrap();
     assert_eq!(retained.len(), 1);

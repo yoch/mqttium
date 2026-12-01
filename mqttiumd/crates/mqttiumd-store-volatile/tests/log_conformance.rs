@@ -275,11 +275,10 @@ fn log_apply_group_matches_sqlite_and_recovers_after_uncompacted_crash() {
     let log_fail = log_world.store.apply_group(&[&a1, &fresh]).unwrap();
     let sql_fail = sql_world.store.apply_group(&[&a1, &fresh]).unwrap();
     assert_eq!(log_fail, sql_fail);
-    assert!(
-        log_fail
-            .iter()
-            .all(|r| matches!(r.reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)))
-    );
+    assert!(log_fail.iter().all(|r| matches!(
+        r.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    )));
     assert_eq!(log_world.store.wal_len(), wal_before);
     assert_eq!(log_world.store.snapshot().unwrap(), expected);
 
@@ -355,9 +354,12 @@ fn log_reopens_after_a_group_larger_than_one_frame() {
         .expect("a group within the bound");
     for (sequence, reply) in (1..=MEMBERS).zip(&replies) {
         assert!(
-            matches!(reply.reply, StoreReply::Outcome(StoreOutcome::Committed(_))),
+            matches!(
+                reply.reply(),
+                StoreReply::Outcome(StoreOutcome::Committed(_))
+            ),
             "member {sequence}: {:?}",
-            reply.reply
+            reply.reply()
         );
     }
     let expected = world
@@ -394,7 +396,7 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
         limits,
     );
     let before = world.admission(1, 1, b"before", &[world.b]);
-    assert!(world.store.apply(&before).committed_now);
+    assert!(world.store.apply(&before).committed_now());
     let expected = world.store.snapshot().expect("the state before");
 
     let length = mqttiumd_contract::capacity::PayloadBytes::new(PAYLOAD as u64);
@@ -409,10 +411,10 @@ fn log_does_not_write_a_command_larger_than_one_frame() {
     );
     let refused = world.store.apply(&large);
     assert_eq!(
-        refused.reply,
+        refused.reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
     );
-    assert!(!refused.committed_now && !refused.wrote);
+    assert!(!refused.committed_now() && !refused.wrote());
     assert_eq!(world.store.snapshot().expect("unchanged"), expected);
     drop(world);
 
@@ -438,8 +440,8 @@ fn log_recovers_from_torn_tail_and_refuses_midfile_corruption() {
     );
     let a1 = world.admission(1, 7, b"first", &[world.b]);
     let a2 = world.admission(2, 8, b"second", &[world.c]);
-    assert!(world.store.apply(&a1).committed_now);
-    assert!(world.store.apply(&a2).committed_now);
+    assert!(world.store.apply(&a1).committed_now());
+    assert!(world.store.apply(&a2).committed_now());
     let valid_len = world.store.wal_len();
     let expected = world.store.snapshot().expect("expected state");
     drop(world);
@@ -529,7 +531,7 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
         limits,
     );
     let a1 = world.admission(1, 7, &[b'x'; 512], &[world.b]);
-    assert!(world.store.apply(&a1).committed_now);
+    assert!(world.store.apply(&a1).committed_now());
     // Automatic compaction should have reset the WAL to header-only.
     assert_eq!(world.store.wal_len(), V2_HEADER);
     let expected = world.store.snapshot().expect("snapshot");
@@ -663,15 +665,15 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
         .apply_group(&[&c1, &c_dup_pi, &c2, &fin1])
         .expect("sql group");
     assert_eq!(log_replies, sql_replies);
-    assert!(log_replies[0].committed_now);
+    assert!(log_replies[0].committed_now());
     assert!(matches!(
-        log_replies[1].reply,
+        log_replies[1].reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             mqttiumd_contract::outcome::RejectReason::PreconditionFailed
         ))
     ));
-    assert!(log_replies[2].committed_now);
-    assert!(log_replies[3].committed_now);
+    assert!(log_replies[2].committed_now());
+    assert!(log_replies[3].committed_now());
 
     let expected = sql_world.store.snapshot().expect("sql snapshot");
     assert_eq!(log_world.store.snapshot().expect("log snapshot"), expected);
@@ -715,7 +717,7 @@ fn claimed_publication_matches_sqlite_and_recovers_after_crash() {
     let r_log = reopened.apply(&fin2);
     let r_sql = sql_world.store.apply(&fin2);
     assert_eq!(r_log, r_sql);
-    assert!(r_log.committed_now);
+    assert!(r_log.committed_now());
     assert_eq!(
         reopened.snapshot().unwrap(),
         sql_world.store.snapshot().unwrap()
@@ -848,15 +850,15 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         .apply_group(&[&m1, &m_dup, &m2, &fin_b])
         .expect("sql group");
     assert_eq!(log_replies, sql_replies);
-    assert!(log_replies[0].committed_now);
+    assert!(log_replies[0].committed_now());
     assert!(matches!(
-        log_replies[1].reply,
+        log_replies[1].reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             mqttiumd_contract::outcome::RejectReason::PreconditionFailed
         ))
     ));
-    assert!(log_replies[2].committed_now);
-    assert!(log_replies[3].committed_now);
+    assert!(log_replies[2].committed_now());
+    assert!(log_replies[3].committed_now());
 
     let expected = sql_world.store.snapshot().expect("sql snapshot");
     assert_eq!(log_world.store.snapshot().expect("log snapshot"), expected);
@@ -915,7 +917,7 @@ fn multi_claimed_publication_matches_sqlite_and_recovers_after_crash() {
         let r_log = reopened.apply(cmd);
         let r_sql = sql_world.store.apply(cmd);
         assert_eq!(r_log, r_sql);
-        assert!(r_log.committed_now);
+        assert!(r_log.committed_now());
     }
     assert_eq!(
         reopened.snapshot().unwrap(),
@@ -940,7 +942,7 @@ fn failed_wal_replacement_suspends_durable_writes_until_repaired() {
         limits,
     );
     let a1 = world.admission(1, 7, b"before-compact", &[world.b]);
-    assert!(world.store.apply(&a1).committed_now);
+    assert!(world.store.apply(&a1).committed_now());
     let snapshot_before = world.store.snapshot().expect("snapshot before");
 
     // Replace the WAL path with a directory so `save_state_atomic(&path)`
@@ -958,11 +960,11 @@ fn failed_wal_replacement_suspends_durable_writes_until_repaired() {
     let a2 = world.admission(2, 8, b"must-not-confirm-desynced", &[world.b]);
     let blocked = world.store.apply(&a2);
     assert_eq!(
-        blocked.reply,
+        blocked.reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
         "desynced WAL must suspend durable confirmations"
     );
-    assert!(!blocked.committed_now && !blocked.wrote);
+    assert!(!blocked.committed_now() && !blocked.wrote());
     assert_eq!(world.store.snapshot().expect("unchanged"), snapshot_before);
 
     // Once the WAL path is restored, a fresh compaction recovers durability.
@@ -972,7 +974,7 @@ fn failed_wal_replacement_suspends_durable_writes_until_repaired() {
         .compact()
         .expect("compaction succeeds after WAL path restored");
     let resumed = world.store.apply(&a2);
-    assert!(resumed.committed_now);
+    assert!(resumed.committed_now());
     let expected = world.store.snapshot().expect("snapshot after resume");
     drop(world);
 
@@ -1012,13 +1014,13 @@ fn closed_log(name: &str) -> ClosedLog {
         world
             .store
             .apply(&world.admission(1, 7, b"first", &[world.b]))
-            .committed_now
+            .committed_now()
     );
     assert!(
         world
             .store
             .apply(&world.admission(2, 8, b"second", &[world.c]))
-            .committed_now
+            .committed_now()
     );
     let valid_len = world.store.wal_len();
     let expected = world.store.snapshot().expect("expected state");
@@ -1125,20 +1127,20 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             world
                 .store
                 .apply(&world.admission(1, 1, b"anchor", &[world.b]))
-                .committed_now
+                .committed_now()
         );
         let pos2 = world.store.wal_len();
         assert!(
             world
                 .store
                 .apply(&world.admission(2, 2, &[0x42; 700], &[world.b]))
-                .committed_now
+                .committed_now()
         );
         assert!(
             world
                 .store
                 .apply(&world.admission(3, 3, b"later-committed", &[world.c]))
-                .committed_now
+                .committed_now()
         );
         drop(world);
 
@@ -1181,14 +1183,14 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         while world.store.wal_len() % SECTOR > 160 {
             let cmd = world.admission(seq, u16::try_from(seq).unwrap(), &[0x11; 32], &[world.b]);
             let applied = world.store.apply(&cmd);
-            assert!(applied.committed_now, "seq={seq}: {applied:?}");
+            assert!(applied.committed_now(), "seq={seq}: {applied:?}");
             seq += 1;
         }
         let pos2 = world.store.wal_len();
         let sector_end = (pos2 / SECTOR + 1) * SECTOR;
         // Frame 2 stays completely inside this sector.
         let f2 = world.admission(seq, u16::try_from(seq).unwrap(), b"small-f2", &[world.b]);
-        assert!(world.store.apply(&f2).committed_now);
+        assert!(world.store.apply(&f2).committed_now());
         seq += 1;
         let pos3 = world.store.wal_len();
         assert!(
@@ -1197,7 +1199,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         );
         // Frame 3 crosses into the next sector so its tail + footer survive.
         let f3 = world.admission(seq, u16::try_from(seq).unwrap(), &[0x33; 600], &[world.c]);
-        assert!(world.store.apply(&f3).committed_now);
+        assert!(world.store.apply(&f3).committed_now());
         assert!(world.store.wal_len() > sector_end + 32);
         drop(world);
 
@@ -1235,7 +1237,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
         let mut seq = 1u64;
         while SECTOR - (world.store.wal_len() % SECTOR) < 120 {
             let cmd = world.admission(seq, u16::try_from(seq).unwrap(), &[0x11; 32], &[world.b]);
-            assert!(world.store.apply(&cmd).committed_now);
+            assert!(world.store.apply(&cmd).committed_now());
             seq += 1;
         }
         let pos2 = world.store.wal_len();
@@ -1323,7 +1325,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             world
                 .store
                 .apply(&world.admission(1, 1, b"anchor", &[world.b]))
-                .committed_now
+                .committed_now()
         );
         let pos2 = world.store.wal_len();
         let expected = world.store.snapshot().expect("anchor state");
@@ -1333,7 +1335,7 @@ fn log_refuses_a_zeroed_first_sector_when_a_committed_frame_follows_within_one_f
             world
                 .store
                 .apply(&world.admission(2, 2, &[0x77; 900], &[world.b]))
-                .committed_now
+                .committed_now()
         );
         drop(world);
 
@@ -1397,13 +1399,13 @@ fn log_refuses_a_damaged_nonzero_length_when_a_committed_frame_follows() {
         world
             .store
             .apply(&world.admission(1, 1, b"first-committed", &[world.b]))
-            .committed_now
+            .committed_now()
     );
     assert!(
         world
             .store
             .apply(&world.admission(2, 2, b"second-committed", &[world.c]))
-            .committed_now
+            .committed_now()
     );
     let end2 = world.store.wal_len();
     drop(world);
@@ -1492,7 +1494,7 @@ fn log_v2_reopens_compacted_and_stale_v1_wal_and_refuses_uncompacted_v1() {
         world
             .store
             .apply(&world.admission(1, 1, b"compacted-v1-state", &[world.b]))
-            .committed_now
+            .committed_now()
     );
     world.store.compact().expect("compact to checkpoint");
     assert_eq!(world.store.wal_len(), V2_HEADER);
@@ -1588,14 +1590,14 @@ fn log_refuses_last_frame_whose_nonzero_header_contradicts_its_own_footer() {
         world
             .store
             .apply(&world.admission(1, 1, b"first-committed", &[world.b]))
-            .committed_now
+            .committed_now()
     );
     let pos2 = world.store.wal_len();
     assert!(
         world
             .store
             .apply(&world.admission(2, 2, b"second-last-committed", &[world.c]))
-            .committed_now
+            .committed_now()
     );
     let end2 = world.store.wal_len();
     drop(world);
@@ -1831,7 +1833,7 @@ fn log_zeroes_what_lies_beyond_its_end_before_it_appends() {
         file.write_all(&vec![0xab; 1024 * 1024]).unwrap();
         file.sync_all().unwrap();
     }
-    assert!(store.apply(&log.third).committed_now);
+    assert!(store.apply(&log.third).committed_now());
     let end = store.wal_len();
     let expected = store
         .snapshot()
@@ -1869,14 +1871,14 @@ fn log_resumes_a_rotation_that_failed_at_the_next_write() {
     std::fs::create_dir(&log.wal_path).expect("a directory in the way of the log");
     assert!(store.compact().is_err(), "the log cannot be replaced");
     assert_eq!(
-        store.apply(&log.third).reply,
+        store.apply(&log.third).reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
         "nothing is written while the log is stale"
     );
 
     std::fs::remove_dir(&log.wal_path).expect("the way is free again");
     assert!(
-        store.apply(&log.third).committed_now,
+        store.apply(&log.third).committed_now(),
         "the next write replaces the log and is committed"
     );
     let expected = store
@@ -1918,7 +1920,7 @@ fn log_does_not_retry_a_failed_checkpoint_at_every_commit() {
         sequence += 1;
         let packet_id = u16::try_from(sequence).expect("small");
         let command = world.admission(sequence, packet_id, &[0x5a; 1024], &[world.b]);
-        assert!(world.store.apply(&command).committed_now, "{sequence}");
+        assert!(world.store.apply(&command).committed_now(), "{sequence}");
     };
 
     // The checkpoint file cannot be replaced: every attempt fails.
@@ -2092,7 +2094,7 @@ fn multi_owner_admission_and_shard_finish_collect_and_recover_identically_in_log
         let r_log = log_world.store.apply(cmd);
         let r_sql = sql_world.store.apply(cmd);
         assert_eq!(r_log, r_sql);
-        assert!(r_log.committed_now);
+        assert!(r_log.committed_now());
     }
 
     // Independent ReceiptCollection per owner (Owner 1 & Owner 2) while Owner 0 keeps its frontier.
@@ -2236,7 +2238,7 @@ fn log_cuts_a_torn_tail_whose_payload_carries_a_forged_footer() {
             world
                 .store
                 .apply(&world.admission(1, 1, b"anchor", &[world.b]))
-                .committed_now
+                .committed_now()
         );
         let pos = world.store.wal_len();
         let expected = world.store.snapshot().expect("anchor state");
@@ -2244,7 +2246,7 @@ fn log_cuts_a_torn_tail_whose_payload_carries_a_forged_footer() {
             world
                 .store
                 .apply(&world.admission(2, 2, &marker, &[world.b]))
-                .committed_now
+                .committed_now()
         );
         (pos, expected)
     };

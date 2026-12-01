@@ -105,7 +105,7 @@ fn prepared_file() -> (
         .unwrap(),
         payload: old.payload,
     };
-    assert!(w.store.apply(&c).committed_now);
+    assert!(w.store.apply(&c).committed_now());
     let claim = Command {
         recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
             operation: operation_id(w.epoch, 2),
@@ -120,7 +120,7 @@ fn prepared_file() -> (
         .unwrap(),
         payload: None,
     };
-    assert!(w.store.apply(&claim).committed_now);
+    assert!(w.store.apply(&claim).committed_now());
     (path, w.store, w.b)
 }
 
@@ -245,7 +245,7 @@ fn maintenance_does_not_read_past_its_publication_budget() {
             .unwrap(),
             payload: old.payload,
         };
-        assert!(w.store.apply(&c).committed_now);
+        assert!(w.store.apply(&c).committed_now());
     }
     let raw = rusqlite::Connection::open(&path).unwrap();
     raw.execute(

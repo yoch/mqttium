@@ -67,7 +67,7 @@ impl DurableStore for TwoRecipes {
             let applied = self.inner.apply(&first);
             assert!(
                 matches!(
-                    applied.reply,
+                    applied.reply(),
                     mqttiumd_contract::outcome::StoreReply::Outcome(StoreOutcome::Committed(_))
                 ),
                 "the first recipe commits: {applied:?}"

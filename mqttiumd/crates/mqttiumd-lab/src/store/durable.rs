@@ -219,7 +219,7 @@ impl MemoryStore {
             },
         );
         match self.commit(staged) {
-            Ok(()) => Applied::answered(StoreOutcome::RejectedCertain(reason), true),
+            Ok(()) => Applied::rejection_recorded(reason),
             Err(cause) => Applied::unknown(cause),
         }
     }
@@ -227,7 +227,7 @@ impl MemoryStore {
 
 /// What is already established about an operation, before any guard.
 enum Established {
-    Outcome(StoreOutcome),
+    Outcome(Settled),
     /// Nothing is recorded, in a space that may still execute.
     Absent(EpochPhase),
 }
@@ -736,35 +736,30 @@ impl Staging for DurableState {
     fn established(&self, operation: OperationId) -> Established {
         if operation.incarnation() != self.ledger.incarnation() {
             // Another data set: it can never execute here.
-            return Established::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed,
-            ));
+            return Established::Outcome(Settled::Rejected(RejectReason::PreconditionFailed));
         }
         if operation.epoch() <= self.collected_through && operation.epoch().get() != 0 {
-            return Established::Outcome(StoreOutcome::RetiredOutcomeUnavailable);
+            return Established::Outcome(Settled::Retired);
         }
         if self
             .receipt_frontiers
             .get(&ReceiptOrigin::of(operation))
             .is_some_and(|closure| operation.sequence() <= closure.through)
         {
-            return Established::Outcome(StoreOutcome::RetiredOutcomeUnavailable);
+            return Established::Outcome(Settled::Retired);
         }
         if let Some(record) = self.operations.get(&operation) {
-            return Established::Outcome(match record.decision {
-                Decision::Committed(facts) => StoreOutcome::Committed(facts),
-                Decision::Rejected(reason) => StoreOutcome::RejectedCertain(reason),
-            });
+            return Established::Outcome(Settled::from(record.decision));
         }
         if self.fences.contains(&operation) {
-            return Established::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced));
+            return Established::Outcome(Settled::Rejected(RejectReason::Fenced));
         }
         match self.ledger.phase_of(operation.epoch()) {
             // Receipts of a closed epoch that was not collected are all
             // here: absent means it never committed, and the closure
             // forbids it from now on.
             EpochPhase::Closed => {
-                Established::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
+                Established::Outcome(Settled::Rejected(RejectReason::EpochClosed))
             }
             phase => Established::Absent(phase),
         }
@@ -2231,21 +2226,19 @@ impl DurableStore for MemoryStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
-        let settled = |outcome| Applied::answered(outcome, false);
+        let settled = Applied::settled;
         let recipe = command.recipe.get();
         let operation = recipe.operation();
         if matches!(
             self.committed.established(operation),
-            Established::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
+            Established::Outcome(Settled::Retired)
         ) {
-            return settled(StoreOutcome::RetiredOutcomeUnavailable);
+            return settled(Settled::Retired);
         }
         let mut canonical = Vec::new();
         if recipe.encode_canonical(&mut canonical).is_err() {
             // A frozen recipe is well formed; one that is not never ran.
-            return settled(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed,
-            ));
+            return settled(Settled::Rejected(RejectReason::PreconditionFailed));
         }
 
         // 1. Recognise an operation that was already decided.
@@ -2450,7 +2443,7 @@ impl DurableStore for MemoryStore {
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {
         Ok(match self.committed.established(operation) {
-            Established::Outcome(outcome) => Some(outcome),
+            Established::Outcome(settled) => Some(settled.outcome()),
             Established::Absent(_) => None,
         })
     }
@@ -2461,7 +2454,7 @@ impl DurableStore for MemoryStore {
             fenced_now: false,
         };
         match self.committed.established(operation) {
-            Established::Outcome(outcome) => settled(outcome),
+            Established::Outcome(established) => settled(established.outcome()),
             Established::Absent(_) => {
                 if !self.receipt_capacity(operation, None) {
                     return settled(StoreOutcome::PendingOrUnknown);

@@ -181,7 +181,7 @@ fn a_group_that_needs_no_write_keeps_its_answers_on_a_failing_medium() {
     let committed = world.admission(1, 7, b"payload", &[world.b]);
     let once = std::slice::from_ref(&committed);
     let first = one_at_a_time(&mut stores.model, once);
-    assert!(first[0].committed_now, "{first:?}");
+    assert!(first[0].committed_now(), "{first:?}");
     assert_eq!(one_at_a_time(&mut stores.sqlite_group, once), first);
     assert_eq!(one_at_a_time(&mut stores.sqlite, once), first);
     assert_eq!(one_at_a_time(&mut stores.volatile_group, once), first);
@@ -193,7 +193,7 @@ fn a_group_that_needs_no_write_keeps_its_answers_on_a_failing_medium() {
     let fresh = world.admission(2, 8, b"payload", &[world.b]);
     let again = one_at_a_time(&mut stores.model, once)[0];
     assert!(
-        !again.committed_now && !again.wrote,
+        !again.committed_now() && !again.wrote(),
         "a repetition: {again:?}"
     );
     stores.answer(

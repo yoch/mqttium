@@ -834,8 +834,8 @@ impl LogStore {
                 // Which members need the frame was decided on the state
                 // before the group: no member may turn a settled one into
                 // a write.
-                debug_assert!(in_frame || !res.wrote, "a write outside its frame");
-                any_wrote |= res.wrote;
+                debug_assert!(in_frame || !res.wrote(), "a write outside its frame");
+                any_wrote |= res.wrote();
                 res
             })
             .collect();
@@ -1029,7 +1029,7 @@ impl DurableStore for LogStore {
             return Applied::unknown(UnknownCause::Commit);
         };
         let res = self.store.apply(command);
-        if !res.wrote {
+        if !res.wrote() {
             self.rollback_wal_to(prev_len);
         } else {
             self.maybe_compact();
@@ -1572,7 +1572,7 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
                     payload,
                 };
                 let applied = store.apply(&cmd);
-                if matches!(applied.reply, StoreReply::Violation(_)) {
+                if matches!(applied.reply(), StoreReply::Violation(_)) {
                     return Err(OpenError::Corrupt);
                 }
             }

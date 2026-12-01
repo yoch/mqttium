@@ -147,7 +147,7 @@ fn an_unreadable_identity_witness_does_not_authorise_an_admission() {
     ] {
         let mut world = World::new(&memory);
         let first = world.admission(1, 7, b"payload", &[]);
-        assert!(world.store.apply(&first).committed_now);
+        assert!(world.store.apply(&first).committed_now());
         let next = world.admission(2, 8, b"next", &[]);
         let mut durable = world.store.snapshot().expect("healthy snapshot");
         durable
@@ -158,11 +158,11 @@ fn an_unreadable_identity_witness_does_not_authorise_an_admission() {
         let mut reopened = MemoryStore::reopen(durable);
         let applied = reopened.apply(&next);
         assert_eq!(
-            applied.reply,
+            applied.reply(),
             StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
         );
         assert!(
-            !applied.wrote,
+            !applied.wrote(),
             "a failed witness read cannot mutate durable state"
         );
         assert_eq!(reopened.established(next.recipe.operation()), Ok(None));

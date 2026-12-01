@@ -105,7 +105,7 @@ fn a_store_opened_again_holds_what_was_committed() {
         route_revision: world.route_revision,
     }
     .admission(1, 7, b"payload", &[world.b, world.c]);
-    assert!(store.apply(&command).committed_now);
+    assert!(store.apply(&command).committed_now());
     let before = store.snapshot().expect("healthy snapshot");
     drop(store);
     let reopened = SqliteStore::open(&path).expect("opened again");
@@ -144,10 +144,10 @@ fn a_failing_medium_writes_nothing_and_answers_unknown() {
     world.store.set_durability(Durability::Failing);
     let applied = world.store.apply(&command);
     assert_eq!(
-        applied.reply,
+        applied.reply(),
         mqttiumd_contract::outcome::StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
     );
-    assert!(!applied.wrote);
+    assert!(!applied.wrote());
     let resolved = world.store.resolve_and_fence(operation_id(world.epoch, 9));
     assert_eq!(resolved.outcome, StoreOutcome::PendingOrUnknown);
     assert_eq!(
@@ -160,7 +160,7 @@ fn a_failing_medium_writes_nothing_and_answers_unknown() {
     let _ = world.store.open_epoch(&command_open);
     assert_eq!(world.store.snapshot().expect("healthy snapshot"), before);
     world.store.set_durability(Durability::Available);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -290,7 +290,7 @@ fn a_value_that_does_not_decode_is_an_error_of_the_snapshot() {
         SqliteStore::create(&path, incarnation, limits).expect("created")
     });
     let command = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(world.store.apply(&command).committed_now());
     drop(world);
     // A decision code no version of this store writes.
     rusqlite::Connection::open(&path)
@@ -351,8 +351,8 @@ fn a_sixteen_page_autocheckpoint_reaches_the_main_database_while_the_writer_live
         mqttiumd_contract::packet::SharedBytes::copy_from(&vec![42; 65_536], 65_536)
             .expect("large payload"),
     );
-    assert!(reference.store.apply(&command).committed_now);
-    assert!(world.store.apply(&command).committed_now);
+    assert!(reference.store.apply(&command).committed_now());
+    assert!(world.store.apply(&command).committed_now());
     let expected = reference.store.snapshot().expect("healthy snapshot");
     assert_eq!(world.store.try_snapshot().expect("live state"), expected);
     // An isolated image deliberately omits the WAL. Unlike a crash run,

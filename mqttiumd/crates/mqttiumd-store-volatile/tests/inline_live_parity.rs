@@ -212,7 +212,7 @@ fn open<S>(w: &World<S>, seq: u64, client: &[u8], guard: SessionGuard, clean: bo
 }
 
 fn committed(reply: &Applied) -> CommitFacts {
-    match reply.reply {
+    match reply.reply() {
         StoreReply::Outcome(StoreOutcome::Committed(facts)) => facts,
         ref other => panic!("not committed: {other:?}"),
     }
@@ -276,13 +276,13 @@ impl Trio {
 
     fn commit(&mut self, command: &Command) -> CommitFacts {
         let reply = self.apply(command);
-        assert!(reply.committed_now, "{reply:?}");
+        assert!(reply.committed_now(), "{reply:?}");
         committed(&reply)
     }
 
     fn refuse(&mut self, command: &Command, reason: RejectReason) {
         let reply = self.apply(command);
-        assert_eq!(reply.reply, rejected(reason));
+        assert_eq!(reply.reply(), rejected(reason));
     }
 
     fn same(&self) -> DurableState {
@@ -612,7 +612,7 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
     ];
     for command in &commands {
         let reply = vol.store.apply(command);
-        assert!(reply.committed_now, "{reply:?}");
+        assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, mem.store.apply(command));
     }
     assert_eq!(vol.store.compact_live_rows(), 2, "compact path not taken");
@@ -663,12 +663,12 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
         None,
     );
     let first = reopened.apply(&fin);
-    assert!(first.committed_now);
+    assert!(first.committed_now());
     assert_eq!(first, sql.apply(&fin));
     assert_eq!(first, mem.store.apply(&fin));
     let again = reopened.apply(&fin);
-    assert!(!again.committed_now);
-    assert_eq!(again.reply, first.reply);
+    assert!(!again.committed_now());
+    assert_eq!(again.reply(), first.reply());
     assert_eq!(again, sql.apply(&fin));
     let second = frozen(
         Recipe::FinishDelivery(FinishDelivery {
@@ -681,7 +681,7 @@ fn a_snapshot_before_the_puback_reopens_and_finishes_once() {
         None,
     );
     let refused = reopened.apply(&second);
-    assert_eq!(refused.reply, rejected(RejectReason::PreconditionFailed));
+    assert_eq!(refused.reply(), rejected(RejectReason::PreconditionFailed));
     assert_eq!(refused, sql.apply(&second));
     assert_eq!(refused, mem.store.apply(&second));
     let after = reopened.snapshot().expect("snapshot");
@@ -819,9 +819,9 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
     assert_eq!(t.vol.store.compact_live_rows(), 1, "compact path not taken");
     let check_retry = |t: &mut Trio, facts: CommitFacts, live: bool| {
         let again = t.apply(&original);
-        assert!(!again.committed_now);
+        assert!(!again.committed_now());
         assert_eq!(
-            again.reply,
+            again.reply(),
             StoreReply::Outcome(StoreOutcome::Committed(facts))
         );
         let mut bytes = b"retry-body".to_vec();
@@ -836,19 +836,19 @@ fn a_retried_live_inline_claim_returns_its_facts_or_a_mismatch() {
         let reply = t.apply(&changed_byte);
         if live {
             assert_eq!(
-                reply.reply,
+                reply.reply(),
                 StoreReply::Violation(StoreViolation::RecipeMismatch)
             );
         } else {
             assert_eq!(
-                reply.reply,
+                reply.reply(),
                 StoreReply::Outcome(StoreOutcome::Committed(facts))
             );
         }
         let changed_field = claimed(&t.vol, 2, 12, b"retry-body", b);
         let reply = t.apply(&changed_field);
         assert_eq!(
-            reply.reply,
+            reply.reply(),
             StoreReply::Violation(StoreViolation::RecipeMismatch)
         );
     };
@@ -1017,7 +1017,7 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
     ];
     for command in &commands {
         let reply = log.store.apply(command);
-        assert!(reply.committed_now, "{reply:?}");
+        assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, sql.store.apply(command));
     }
     assert_eq!(
@@ -1049,10 +1049,10 @@ fn log_store_replays_live_inline_claims_and_partial_finishes() {
     };
     for command in [finish(&w, 6, 2, c, 11), finish(&w, 7, 4, b, 12)] {
         let reply = reopened.apply(&command);
-        assert!(reply.committed_now, "{reply:?}");
+        assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, sql.store.apply(&command));
         let again = reopened.apply(&command);
-        assert!(!again.committed_now);
+        assert!(!again.committed_now());
         assert_eq!(again, sql.store.apply(&command));
     }
     assert_eq!(reopened.snapshot(), sql.store.snapshot());
@@ -1445,7 +1445,7 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
         claimed(&log, 3, 11, b"live-c", c),
     ] {
         let reply = log.store.apply(&command);
-        assert!(reply.committed_now);
+        assert!(reply.committed_now());
         assert_eq!(reply, sql.store.apply(&command));
     }
     assert_eq!(log.store.store().compact_live_rows(), 2);
@@ -1475,16 +1475,16 @@ fn log_store_failing_durability_with_compact_rows_changes_nothing() {
     log.store.set_durability(Durability::Failing);
     for probe in &probes {
         let reply = log.store.apply(probe);
-        assert!(!reply.committed_now, "{reply:?}");
+        assert!(!reply.committed_now(), "{reply:?}");
         assert_eq!(
-            reply.reply,
+            reply.reply(),
             StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
         );
         assert_eq!(log.store.snapshot().as_ref(), Ok(&before));
     }
     let refs: Vec<&Command> = probes.iter().collect();
     let group = log.store.apply_group(&refs).expect("failing group");
-    assert!(group.iter().all(|r| !r.committed_now));
+    assert!(group.iter().all(|r| !r.committed_now()));
     assert_eq!(log.store.snapshot().as_ref(), Ok(&before));
     // An epoch opening probes the inner store with failing durability: it
     // opens nothing and changes no snapshot.
@@ -1701,7 +1701,7 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
         qos1_admission(&vol, 1, b"sets-the-scope", &[c]),
         claimed(&vol, 2, 11, b"before-snapshot", b),
     ] {
-        assert!(vol.store.apply(&command).committed_now);
+        assert!(vol.store.apply(&command).committed_now());
     }
     vol.store.save_snapshot().expect("save snapshot");
     let route_revision = vol.route_revision;
@@ -1762,7 +1762,7 @@ fn a_volatile_store_reopened_from_a_snapshot_then_opened_matches_sqlite() {
         finish(&w, 8, 5, b, 12),
     ] {
         let reply = reopened.apply(&command);
-        assert!(reply.committed_now, "{reply:?}");
+        assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, sql.apply(&command));
     }
     let end = reopened.snapshot().expect("snapshot");
@@ -1856,7 +1856,7 @@ fn a_log_store_reopened_then_opened_matches_sqlite() {
         finish(&w, 6, 3, c, 11),
     ] {
         let reply = again.apply(&command);
-        assert!(reply.committed_now, "{reply:?}");
+        assert!(reply.committed_now(), "{reply:?}");
         assert_eq!(reply, sql.store.apply(&command));
     }
     assert_eq!(again.snapshot(), sql.store.snapshot());

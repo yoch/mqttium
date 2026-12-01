@@ -145,7 +145,7 @@ fn subscriptions_claims_and_last_reference_survive_reopen_without_resurrection()
     drop(reopened);
     let mut reopened = SqliteStore::open(&path).unwrap();
     assert!(
-        !reopened.apply(&terminal).committed_now,
+        !reopened.apply(&terminal).committed_now(),
         "replayed finish cannot free anything again"
     );
     assert_eq!(reopened.snapshot().unwrap(), final_state);
@@ -204,7 +204,7 @@ fn new_commands_preserve_unknown_outcomes_and_reconcile_the_same_operation() {
         memory.store.set_durability(Durability::Failing);
         assert_eq!(sqlite.store.apply(&command), memory.store.apply(&command));
         assert_eq!(
-            sqlite.store.apply(&command).reply,
+            sqlite.store.apply(&command).reply(),
             StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
         );
         assert_eq!(sqlite.store.snapshot().unwrap(), before);
@@ -223,10 +223,10 @@ fn new_commands_preserve_unknown_outcomes_and_reconcile_the_same_operation() {
         memory.store.set_durability(Durability::Available);
         let committed = sqlite.store.apply(&command);
         assert_eq!(committed, memory.store.apply(&command));
-        assert!(committed.committed_now);
+        assert!(committed.committed_now());
         assert_eq!(
             sqlite.store.established(operation),
-            Ok(Some(match committed.reply {
+            Ok(Some(match committed.reply() {
                 StoreReply::Outcome(outcome) => outcome,
                 _ => panic!("no mismatch"),
             }))
@@ -236,7 +236,7 @@ fn new_commands_preserve_unknown_outcomes_and_reconcile_the_same_operation() {
             memory.store.snapshot().unwrap()
         );
         let stable = sqlite.store.snapshot().unwrap();
-        assert!(!sqlite.store.apply(&command).committed_now);
+        assert!(!sqlite.store.apply(&command).committed_now());
         assert_eq!(sqlite.store.snapshot().unwrap(), stable);
     }
     assert!(sqlite.store.snapshot().unwrap().payloads.is_empty());
@@ -267,7 +267,7 @@ fn work_validates_unclaimed_discriminants_before_selecting_qos_or_cursor() {
             world
                 .store
                 .apply(&world.admission(1, 7, b"payload", &[world.b]))
-                .committed_now
+                .committed_now()
         );
         let before = world.store.snapshot().unwrap();
         assert!(before.outbound.is_empty());
@@ -318,7 +318,7 @@ fn work_selects_pending_qos0_and_qos2() {
             world
                 .store
                 .apply(&world.admission(1, 7, b"payload", &[world.b]))
-                .committed_now
+                .committed_now()
         );
         corrupt(&path, &format!("UPDATE obligations SET qos={wire}"));
         let page = world.store.read_work(world.b, None, 8).unwrap();
@@ -341,7 +341,7 @@ fn malformed_claim_metadata_stays_typed_through_all_outgoing_readers() {
             SqliteStore::create(&path, incarnation, limits).unwrap()
         });
         let admission = world.admission(1, 7, b"payload", &[world.b]);
-        assert!(world.store.apply(&admission).committed_now);
+        assert!(world.store.apply(&admission).committed_now());
         let claim = command(Recipe::ClaimDelivery(ClaimDelivery {
             operation: operation_id(world.epoch, 2),
             delivery: DeliveryId {
@@ -352,7 +352,7 @@ fn malformed_claim_metadata_stays_typed_through_all_outgoing_readers() {
             target_revision: Revision::new(1),
             packet_id: OutboundPacketId::new(7).unwrap(),
         }));
-        assert!(world.store.apply(&claim).committed_now);
+        assert!(world.store.apply(&claim).committed_now());
         let target = world.b;
         drop(world.store);
         corrupt(&path, mutation);
@@ -426,7 +426,7 @@ fn consuming_a_qos0_obligation_has_no_claim_and_survives_lost_results_and_restar
     memory.store.set_durability(Durability::Failing);
     assert_eq!(sqlite.store.apply(&consume), memory.store.apply(&consume));
     assert_eq!(
-        sqlite.store.apply(&consume).reply,
+        sqlite.store.apply(&consume).reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
     );
     assert_eq!(sqlite.store.snapshot().unwrap(), before);
@@ -486,7 +486,7 @@ fn consuming_a_qos0_obligation_has_no_claim_and_survives_lost_results_and_restar
         reopened.established(consume.recipe.operation()),
         Ok(Some(established))
     );
-    assert!(!reopened.apply(&consume).committed_now);
+    assert!(!reopened.apply(&consume).committed_now());
     assert_eq!(reopened.snapshot().unwrap(), after);
     assert!(
         reopened
@@ -529,7 +529,7 @@ fn operation_fact_payloads_are_bounded_and_decoded_without_guessing() {
         .unwrap(),
     }));
     assert!(matches!(
-        world.store.apply(&changed).reply,
+        world.store.apply(&changed).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(
             CommitFacts::SubscriptionsChanged { .. }
         ))
@@ -543,7 +543,7 @@ fn operation_fact_payloads_are_bounded_and_decoded_without_guessing() {
     let mut store = SqliteStore::open(&path).unwrap();
     assert_eq!(store.established(operation), Err(ReadError::InvalidData));
     assert_eq!(
-        store.apply(&changed).reply,
+        store.apply(&changed).reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
     );
     assert_eq!(store.snapshot(), Err(ReadError::InvalidData));
@@ -586,7 +586,7 @@ fn a_corrupt_topic_name_is_refused_where_the_row_is_read() {
             world
                 .store
                 .apply(&world.admission(1, 7, b"payload", &[world.b]))
-                .committed_now
+                .committed_now()
         );
         assert_eq!(
             world.store.read_work(world.b, None, 8).unwrap().items.len(),

@@ -128,7 +128,7 @@ impl StoreBackend {
             Self::Log(s) => s.apply(&command),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.apply_owned(command);
-                if res.wrote {
+                if res.wrote() {
                     *dirty = true;
                 }
                 res
@@ -145,7 +145,7 @@ impl StoreBackend {
             Self::Log(s) => s.apply_group(commands),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.apply_group(commands)?;
-                if res.iter().any(|r| r.wrote) {
+                if res.iter().any(|r| r.wrote()) {
                     *dirty = true;
                 }
                 Ok(res)
@@ -358,7 +358,7 @@ impl DurableStore for StoreBackend {
             Self::Log(s) => s.apply(command),
             Self::Volatile { handle, dirty, .. } => {
                 let res = handle.apply(command);
-                if res.wrote {
+                if res.wrote() {
                     *dirty = true;
                 }
                 res
@@ -1754,7 +1754,7 @@ impl DirectWriter {
             }
             if pushes_targets
                 && matches!(
-                    applied.reply,
+                    applied.reply(),
                     StoreReply::Outcome(StoreOutcome::Committed(
                         CommitFacts::PublicationAdmitted { .. }
                             | CommitFacts::RetainedQos0Stored { .. }
@@ -1772,7 +1772,7 @@ impl DirectWriter {
             }
             return StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
         }
-        applied.reply
+        applied.reply()
     }
 
     pub(crate) fn exec_request(&mut self, request: Request) {
@@ -2153,9 +2153,9 @@ fn record_applied(
     let id = recipe.operation();
     let kind = recipe_kind(recipe);
     if kind == "WillAdmission"
-        && applied.committed_now
+        && applied.committed_now()
         && matches!(
-            applied.reply,
+            applied.reply(),
             StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::Committed(
                 mqttiumd_contract::outcome::CommitFacts::WillPublished { .. }
             ))
@@ -2182,9 +2182,9 @@ fn record_result(
 ) {
     let id = recipe.operation();
     let kind = recipe_kind(recipe);
-    if applied.committed_now {
+    if applied.committed_now() {
         use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
-        let will_event = match (recipe, applied.reply) {
+        let will_event = match (recipe, applied.reply()) {
             (
                 Recipe::SessionLifecycle(change),
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(_))),
@@ -2250,9 +2250,9 @@ fn record_result(
                 "operation": operation(id),
                 "command_kind": kind,
                 "details": {
-                    "committed_now": applied.committed_now,
-                    "wrote": applied.wrote,
-                    "outcome": outcome_name(applied.reply),
+                    "committed_now": applied.committed_now(),
+                    "wrote": applied.wrote(),
+                    "outcome": outcome_name(applied.reply()),
                 },
             })
         })
@@ -2349,7 +2349,7 @@ fn group_responses_into(
         lanes[member.owner_idx].pending.push_back(Response::Store {
             effect: member.effect,
             operation: recipe.operation(),
-            reply: applied.reply,
+            reply: applied.reply(),
             targets: targets_of(recipe),
         });
     }
@@ -2394,7 +2394,7 @@ fn lifecycle_group_responses_into(
         out.push_back(ControlResponse::Lifecycle {
             effect: *effect,
             operation: recipe.operation(),
-            reply: applied.reply,
+            reply: applied.reply(),
         });
     }
 }
@@ -2521,7 +2521,7 @@ fn effect_response(
                     "MessageExpire" => Some("message.delivery.expire.committed"),
                     _ => None,
                 };
-                if applied.committed_now
+                if applied.committed_now()
                     && let Some(point) = point
                     && hooks.barrier(point, kind, id, events, cancel).is_err()
                 {
@@ -2533,11 +2533,11 @@ fn effect_response(
                 record_undecided(events, cancel, id, Some(recipe), cause.code(), false);
             }
             #[cfg(not(feature = "test-hooks"))]
-            let reply = applied.reply;
+            let reply = applied.reply();
             #[cfg(feature = "test-hooks")]
-            let mut reply = applied.reply;
+            let mut reply = applied.reply();
             #[cfg(feature = "test-hooks")]
-            if applied.committed_now
+            if applied.committed_now()
                 && matches!(
                     kind,
                     "WillAdmission"
@@ -2956,7 +2956,7 @@ fn replay_controls(
             || before.accounts.references != after.accounts.references
             || before.accounts.payload_bytes != after.accounts.payload_bytes
             || before.accounts.exchange_slots != after.accounts.exchange_slots;
-        let reason = match applied.reply {
+        let reason = match applied.reply() {
             StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::RejectedCertain(
                 reason,
             )) => format!("{reason:?}"),
@@ -2970,11 +2970,11 @@ fn replay_controls(
                     "command_kind": "Admission",
                     "details": {
                         "mode": mode,
-                        "outcome": outcome_name(applied.reply),
+                        "outcome": outcome_name(applied.reply()),
                         "reason": reason,
                         "business_changed": business_changed,
-                        "wrote": applied.wrote,
-                        "committed_now": applied.committed_now,
+                        "wrote": applied.wrote(),
+                        "committed_now": applied.committed_now(),
                         "before_receipts": before.accounts.receipt_slots.get().to_string(),
                         "after_receipts": after.accounts.receipt_slots.get().to_string(),
                         "before_references": before.accounts.references.get().to_string(),
@@ -3997,7 +3997,7 @@ mod tests {
         let before = store.snapshot().unwrap();
         let duplicate = store.apply(&frozen);
         assert!(
-            !duplicate.committed_now,
+            !duplicate.committed_now(),
             "same operation must never repeat Will mutation"
         );
         assert_eq!(
@@ -4246,7 +4246,7 @@ mod tests {
                     .unwrap(),
                     payload: None,
                 })
-                .reply
+                .reply()
         };
         let open = operation(1);
         let reply = apply(

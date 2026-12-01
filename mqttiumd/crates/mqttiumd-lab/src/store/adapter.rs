@@ -1100,7 +1100,7 @@ impl<S: DurableStore> SimStore<S> {
             let Some(named) = operation else {
                 continue;
             };
-            if applied.committed_now {
+            if applied.committed_now() {
                 self.record(StoreEvent::CommitStable {
                     id: transit.id,
                     operation,
@@ -1116,9 +1116,9 @@ impl<S: DurableStore> SimStore<S> {
                 },
                 answer: Answer::Operation {
                     operation: named,
-                    reply: applied.reply,
+                    reply: applied.reply(),
                 },
-                applied: applied.wrote,
+                applied: applied.wrote(),
             });
         }
         Ok(self.finish(produced))
@@ -1202,10 +1202,10 @@ impl<S: DurableStore> SimStore<S> {
                 (
                     Answer::Operation {
                         operation,
-                        reply: applied.reply,
+                        reply: applied.reply(),
                     },
-                    applied.committed_now,
-                    applied.wrote,
+                    applied.committed_now(),
+                    applied.wrote(),
                 )
             }
             Work::Resolve(operation) => {

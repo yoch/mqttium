@@ -68,7 +68,7 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
         .unwrap(),
         payload: old.payload,
     };
-    assert!(w.store.apply(&command).committed_now);
+    assert!(w.store.apply(&command).committed_now());
     let sub = Command {
         recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
             update: UpdateSubscriptions {
@@ -91,7 +91,7 @@ fn prepared_file() -> (PathBuf, SqliteStore, mqttiumd_contract::ids::SessionId) 
         .unwrap(),
         payload: None,
     };
-    assert!(w.store.apply(&sub).committed_now);
+    assert!(w.store.apply(&sub).committed_now());
     (path, w.store, w.b)
 }
 fn corrupt(path: &std::path::Path, sql: &str) {
