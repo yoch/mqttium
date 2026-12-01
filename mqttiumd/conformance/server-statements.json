@@ -2398,7 +2398,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire for both QoS. QoS 1 (`crates/mqttiumd/tests/pending_wire.rs::unacknowledged_publishes_stay_within_the_receive_maximum`): a subscriber of Receive Maximum 1 acknowledges nothing; of two QoS 1 publications it reads one, then the QoS 0 marker published after them (`within-receive-maximum`, runtime mutant `receive-maximum-ignored`). QoS 2 (`an_unfinished_qos2_exchange_stays_within_the_receive_maximum`, added in the last wave of lot 13 after an audit found the QoS 2 half unwitnessed): Receive Maximum 1, two QoS 2 deliveries; the subscriber answers the first with a positive PUBREC and reads the PUBREL but sends no PUBCOMP; over ten marker rounds the second PUBLISH is not sent (`qos2-within-receive-maximum`, core diff mutant `MQTT-3.3.4-9-qos2.mutant`: a positive PUBREC gives the slot back). Not exercised on the wire: the slot a PUBREC of 0x80 or more gives back. Previous note: With Receive Maximum 8, eight of twelve queued messages are written and the rest follow the PUBACKs."
       },
       {

@@ -6962,11 +6962,14 @@
       },
       "mutant_does": "The Receive Maximum of a CONNECT is not read",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave20 (af27be70)"
+        "verdict": "sound",
+        "source": "audit:certify-wave21 (f9cd32a4)"
       },
-      "needs": "B",
-      "finding": "a broker that releases only the QoS 2 slot on PUBREC 0x80 but clears both occupied slots on 0x97 passes because the witness tests only the boundary of the clause\u2019s \u201c128 or greater\u201d range => repeat the fenced maximum-2 case with 0x97, keeping QoS 1 unanswered and requiring at most one replacement."
+      "reviewed": {
+        "by": "independent review, wave21",
+        "at": "f9cd32a4"
+      },
+      "excludes": "Excludes exceeding Receive Maximum 1 in either mixed-QoS order, sending a third PUBLISH while both slots at maximum 2 are occupied, or sending two replacements after PUBREC 0x80 or 0x97 while the QoS 1 delivery remains unanswered."
     },
     {
       "version": "5.0",
@@ -7066,10 +7069,10 @@
       "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "source": "audit:certify-wave21 (f9cd32a4)"
       },
-      "needs": "A",
-      "finding": "the sent-CONNACK case starts its close budget after reading 0x9B, so a late read can credit the CONNECT watchdog with the required closure => use one pre-CONNECT deadline for the refusal and raw EOF/reset, retain the suppressed-CONNACK case, and cover sent and suppressed DISCONNECT plus the 0x80 boundary.",
+      "needs": "B",
+      "finding": "a broker can pass while leaving the connection open after CONNACK 0x80 or when a full output queue prevents a refusal DISCONNECT from being sent => inject a non-capacity session-open rejection for 0x80 and force DISCONNECT enqueue to return Full on a live connection, requiring passive EOF/reset by the existing deadline in each case.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
