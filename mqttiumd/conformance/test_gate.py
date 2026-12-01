@@ -260,6 +260,9 @@ class Verdicts(unittest.TestCase):
                          "unrelated-failure")
         self.assertEqual(v(output("FAILED", "conformance-assert: y"), 101, "a_test", "x")["result"],
                          "unrelated-failure")
+        # A marker printed to stdout before an unrelated panic must NOT count as a kill.
+        spurious = "running 1 test\nconformance-assert: x\ntest owner::tests::a_test ... FAILED\nthread 'x' panicked at src/owner/tests.rs:1:1:\nindex out of bounds\n"
+        self.assertEqual(v(spurious, 101, "a_test", "x")["result"], "unrelated-failure")
         self.assertEqual(v("", None, "a_test", "x", timed_out=True)["result"], "timeout")
         self.assertEqual(v("", -9, "a_test", "x")["result"], "crash")
         self.assertEqual(v("running 0 tests\n", 0, "a_test", "x")["result"], "not-exactly-one-test")
@@ -368,6 +371,27 @@ class Checker(unittest.TestCase):
         for args in (["init", "-q"], ["add", "-A"],
                      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture"]):
             subprocess.run(["git", *args], cwd=cls.base, check=True, capture_output=True)
+        # Re-anchor reviewed.at to this scratch commit so every Checker test runs
+        # with real historical reviewed.at verification enabled (no bypass).
+        cls.base_commit = subprocess.run(
+            ["git", "rev-parse", "--short=8", "HEAD"],
+            cwd=cls.base,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        claims_file = cls.base / check.CLAIMS
+        claims_data = json.loads(claims_file.read_text(encoding="utf-8"))
+        for c in claims_data["claims"]:
+            if "reviewed" in c:
+                c["reviewed"]["at"] = cls.base_commit
+        claims_file.write_text(json.dumps(claims_data, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "anchor reviewed.at"],
+            cwd=cls.base,
+            check=True,
+            capture_output=True,
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -423,6 +447,13 @@ class Checker(unittest.TestCase):
         self.assertTrue(any("uncommitted changes" in e for e in self.errors(directory)))
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "product changed")
         self.assertTrue(any("stale (crates_tree" in e for e in self.errors(directory)))
+        # Uncommitted Cargo.toml edit also invalidates receipts.
+        self.git("reset", "--hard", "HEAD~1")
+        cargo_toml = self.root / "mqttiumd/Cargo.toml"
+        saved_toml = cargo_toml.read_text(encoding="utf-8")
+        cargo_toml.write_text(saved_toml + "\n# edited\n", encoding="utf-8")
+        self.assertTrue(any("uncommitted changes" in e for e in self.errors(directory)))
+        cargo_toml.write_text(saved_toml, encoding="utf-8")
         empty = Path(tempfile.mkdtemp())
         self.assertTrue(any("missing from" in e for e in self.errors(empty)))
 
@@ -481,7 +512,7 @@ class Checker(unittest.TestCase):
         w_sha, m_sha = check.review_digests(self.root, claim)
         claim["reviewed"] = {
             "by": "an independent reader",
-            "at": "a8eafed7",
+            "at": self.base_commit,
             "witness": w_sha,
             "mutant": m_sha,
         }
@@ -498,7 +529,9 @@ class Checker(unittest.TestCase):
         data = json.loads(claims_path.read_text())
         claim = next(c for c in data["claims"]
                      if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
-        self.assertEqual(check.claim_status(claim), "certified")
+        self.assertEqual(check.claim_status(claim, actual=check.review_digests(self.root, claim)), "certified")
+        # Without verified digests, claim_status fails closed.
+        self.assertNotEqual(check.claim_status(claim), "certified")
         for extra, status in (({"needs": "B", "finding": "one value only => add a boundary"}, "needs-B"),
                               ({"fixed": {"at": "a8eafed7", "excludes": "A broker that ... would fail this."}},
                                "fixed, awaiting review")):
@@ -528,7 +561,7 @@ class Checker(unittest.TestCase):
         data = json.loads(claims_path.read_text())
         claim = next(c for c in data["claims"]
                      if c["version"] == "5.0" and c["statement"] == row["id"] and c["assertion"] in cited)
-        self.assertTrue(check.is_sound(claim))
+        self.assertTrue(check.is_sound(claim, actual=check.review_digests(self.root, claim)))
         saved = dict(claim)
 
         def refused_unless_killed_unreviewed(expected):
@@ -816,6 +849,130 @@ class Checker(unittest.TestCase):
             # Removing support.rs fails closed (returns None).
             helper.unlink()
             self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(claim))
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def test_review_hashes_r2_hardening(self):
+        """Regression tests for AUDIT-C3-R2: VARIABLE after backslash-newline,
+        no-space cfg, mutant helper attrs, local helper caller edges, crate-root
+        mod resolution, brace include_str!, outermost cfg(test), exact path,
+        missing reviewed.at commit, and 5-line comment gap before #[test]."""
+        import review_hashes  # noqa: PLC0415
+
+        # 1. Changing VARIABLE (after backslash-newline at mutant.rs:21) or adding an
+        #    arch cfg attribute above with_alias in mutant.rs demotes publish-alias-zero.
+        mut_path = self.root / "mqttiumd/crates/mqttiumd/src/mutant.rs"
+        saved_mut = mut_path.read_text(encoding="utf-8")
+        alias_c = next(c for c in self.claims if c["mutant"] == {"runtime": "publish-alias-zero"})
+        orig_m = review_hashes.DigestIndex(self.root).mutant_digest(alias_c)
+        self.assertIsNotNone(orig_m)
+        self.assertIn('pub const VARIABLE: &str = "MQTTIUMD_MUTANT";', saved_mut)
+        mut_path.write_text(saved_mut.replace('"MQTTIUMD_MUTANT"', '"OTHER_VAR"', 1), encoding="utf-8")
+        self.assertNotEqual(review_hashes.DigestIndex(self.root).mutant_digest(alias_c), orig_m)
+        mut_path.write_text(
+            saved_mut.replace("pub fn with_alias(", '#[cfg(target_arch = "aarch64")]\npub fn with_alias(', 1),
+            encoding="utf-8",
+        )
+        self.assertNotEqual(review_hashes.DigestIndex(self.root).mutant_digest(alias_c), orig_m)
+        mut_path.write_text(saved_mut, encoding="utf-8")
+
+        # 2. Nonexistent reviewed.at commit fails closed.
+        claims_path = self.root / check.CLAIMS
+        saved_claims = claims_path.read_text(encoding="utf-8")
+        data = json.loads(saved_claims)
+        first_rev = next(c for c in data["claims"] if "reviewed" in c)
+        first_rev["reviewed"]["at"] = "deadbeef"
+        claims_path.write_text(json.dumps(data), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(any("not in git history" in e for e in errors), errors)
+        claims_path.write_text(saved_claims, encoding="utf-8")
+
+        # 3. Synthetic Rust checks: crate-root mod resolution, include_str!{}, outermost
+        #    cfg(test), exact path mismatch, no-space cfg, local helper caller edge, 5 comments.
+        scratch = Path(tempfile.mkdtemp())
+        try:
+            tests_dir = scratch / "mqttiumd/crates/demo/tests"
+            (tests_dir / "w").mkdir(parents=True)
+            (tests_dir / "support.rs").write_text('pub fn real() { assert!(true, "conformance-assert: ok"); }\n')
+            (tests_dir / "w/support.rs").write_text("pub fn decoy() {}\n")
+            (tests_dir / "case.txt").write_text("v1\n")
+            w_path = tests_dir / "w.rs"
+            w_path.write_text(
+                'mod support;\n'
+                'const DATA: &str = include_str!{"case.txt"};\n'
+                '#[test]\n// c1\n// c2\n// c3\n// c4\n// c5\n'
+                'fn proof() { let _ = DATA; support::real(); }\n'
+                'fn uncalled() { assert!(false, "conformance-assert: ok-longer"); }\n'
+            )
+            self.assertTrue(check.has_test(w_path, "proof"))
+            good_c = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "file": "mqttiumd/crates/demo/tests/w.rs", "test": "proof", "target": "w", "path": "proof"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            d0 = review_hashes.DigestIndex(scratch).witness_digest(good_c)
+            self.assertIsNotNone(d0)
+            # Mismatching path `other::proof` fails closed even though `proof` is unique.
+            bad_path_c = copy.deepcopy(good_c)
+            bad_path_c["witness"]["path"] = "other::proof"
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(bad_path_c))
+            # Editing real tests/support.rs (NOT tests/w/support.rs) changes digest.
+            (tests_dir / "w/support.rs").write_text("pub fn decoy() { /* ignored */ }\n")
+            self.assertEqual(review_hashes.DigestIndex(scratch).witness_digest(good_c), d0)
+            (tests_dir / "support.rs").write_text('pub fn real() { /* changed */ }\n')
+            d1 = review_hashes.DigestIndex(scratch).witness_digest(good_c)
+            self.assertNotEqual(d1, d0)
+            # Editing include_str!{"case.txt"} changes digest.
+            (tests_dir / "case.txt").write_text("v2\n")
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(good_c), d1)
+            # Reachable text excludes `uncalled` helper's `ok-longer` assertion.
+            reachable = review_hashes.DigestIndex(scratch).witness_reachable_text(good_c)
+            self.assertNotIn("ok-longer", reachable)
+
+            # Nested #[cfg(test)] mod retains outer cfg(test) helper (`super::h()`).
+            src_dir = scratch / "mqttiumd/crates/mqttiumd/src"
+            src_dir.mkdir(parents=True)
+            nested = src_dir / "nested.rs"
+            nested.write_text(
+                '#[cfg(test)]\nmod outer {\n'
+                '    fn h() -> i32 { 1 }\n'
+                '    #[cfg(test)]\n    mod inner {\n'
+                '        #[test]\n        fn t() { assert_eq!(super::h(), 1, "conformance-assert: ok"); }\n'
+                '    }\n}\n'
+            )
+            nc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "file": "mqttiumd/crates/mqttiumd/src/nested.rs", "test": "t", "target": "lib", "path": "nested::outer::inner::t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            nd0 = review_hashes.DigestIndex(scratch).witness_digest(nc)
+            self.assertIsNotNone(nd0)
+            nested.write_text(nested.read_text().replace("-> i32 { 1 }", "-> i32 { 2 }"))
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(nc), nd0)
+
+            # No-space #[cfg(feature="mutants")] + local gated helper caller edge.
+            (src_dir / "mutant.rs").write_text(
+                'pub const VARIABLE: &str = "V";\n'
+                'macro_rules! mutants { ($($v:ident => $n:literal, $d:literal;)*) => { pub enum Mutant { $($v,)* } } }\n'
+                'mutants! { Foo => "foo", "d"; }\n'
+                'pub fn named(_: &str) -> Option<Mutant> { None }\n'
+                'pub fn selected() -> Option<Mutant> { None }\n'
+                'pub fn active(_: Mutant) -> bool { false }\n'
+                'pub fn any_of(_: &[Mutant]) -> bool { false }\n'
+            )
+            (src_dir / "site.rs").write_text(
+                '#[cfg(feature="mutants")]\nfn pick() -> bool { crate::mutant::active(crate::mutant::Mutant::Foo) }\n'
+                '#[cfg(feature="mutants")]\nfn act() { if pick() { let _ = 1; } }\n'
+            )
+            mc = {"version": "5.0", "statement": "MQTT-1.0.0-1", "assertion": "ok", "mutant": {"runtime": "foo"}}
+            md0 = review_hashes.DigestIndex(scratch).mutant_digest(mc)
+            self.assertIsNotNone(md0)
+            (src_dir / "site.rs").write_text((src_dir / "site.rs").read_text().replace("let _ = 1;", "let _ = 2;"))
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).mutant_digest(mc), md0)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

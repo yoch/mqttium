@@ -202,19 +202,19 @@ def _follows_test_attribute(lines: list[str], index: int) -> bool:
 
 def has_test(path: Path, name: str) -> bool:
     """Whether `path` defines a test function called exactly `name`."""
-    lines = _lines(path)
     if path.suffix == ".py":
+        lines = _lines(path)
         definition = re.compile(r"\s*(async\s+)?def\s+" + re.escape(name) + r"\s*\(")
         return any(definition.match(line) for line in lines)
     if path.suffix != ".rs":
         return False
-    definition = re.compile(
-        r"\s*(pub(\([a-z]+\))?\s+)?(async\s+)?fn\s+" + re.escape(name) + r"\s*[(<]"
-    )
-    return any(
-        definition.match(line) and _follows_test_attribute(lines, index)
-        for index, line in enumerate(lines)
-    )
+    conformance_dir = Path(__file__).resolve().parent
+    sys.path.insert(0, str(conformance_dir))
+    try:
+        import review_hashes  # noqa: PLC0415
+    finally:
+        sys.path.pop(0)
+    return review_hashes.has_rust_test(path, name)
 
 
 def has_symbol(path: Path, symbol: str) -> bool:
@@ -386,6 +386,35 @@ def _git_commit_exists(root: Path, revision: str) -> bool:
     return proc.returncode == 0
 
 
+def _load_claims_at(root: Path, revision: str) -> dict | None:
+    """Load `CLAIMS` from git commit `revision`, keyed by `(version, statement, witness, assertion)`."""
+    proc = subprocess.run(
+        ["git", "show", f"{revision}:{CLAIMS}"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("claims"), list):
+        return None
+    keyed: dict = {}
+    for item in data["claims"]:
+        if isinstance(item, dict) and all(k in item for k in ("version", "statement", "witness", "assertion")):
+            key = (item["version"], item["statement"], claim_witness(item), item["assertion"])
+            keyed[key] = item
+    return keyed
+
+
+def _assertion_pattern(assertion: str) -> re.Pattern[str]:
+    return re.compile(rf"conformance-assert:\s*{re.escape(assertion)}(?![A-Za-z0-9._-])")
+
+
 def check_claims(
     root: Path,
     claims: list[dict],
@@ -402,6 +431,7 @@ def check_claims(
     gate_run, wire_witness, review_hashes = _gate(root)
     digest_index = review_hashes.DigestIndex(root)
     git_indices: dict[str, object] = {}
+    git_claims: dict[str, dict | None] = {}
     commit_present: dict[str, bool] = {}
     for index, claim in enumerate(claims):
         where = f"claim {index + 1}"
@@ -422,19 +452,43 @@ def check_claims(
             rev_at = reviewed["at"]
             if rev_at not in commit_present:
                 commit_present[rev_at] = _git_commit_exists(root, rev_at)
-            if commit_present[rev_at]:
+            if not commit_present[rev_at]:
+                history_ok = False
+                if history_bad_out is not None:
+                    history_bad_out.add(key)
+                errors.append(
+                    f"{where}: reviewed commit {rev_at} is not in git history; fetch full history"
+                )
+            else:
                 if rev_at not in git_indices:
                     git_indices[rev_at] = review_hashes.DigestIndex(root, revision=rev_at)
-                at_actual = git_indices[rev_at].for_claim(claim)
-                bad_at = _reviewed_stale(reviewed, at_actual)
-                if bad_at:
+                    git_claims[rev_at] = _load_claims_at(root, rev_at)
+                old_by_key = git_claims[rev_at]
+                old_claim = old_by_key.get(key) if old_by_key is not None else None
+                if (
+                    old_claim is None
+                    or review_hashes._canonical_witness_selector(old_claim)
+                    != review_hashes._canonical_witness_selector(claim)
+                    or review_hashes._canonical_mutant_selector(old_claim)
+                    != review_hashes._canonical_mutant_selector(claim)
+                ):
                     history_ok = False
                     if history_bad_out is not None:
                         history_bad_out.add(key)
                     errors.append(
-                        f"{where}: reviewed hashes do not match commit {rev_at} "
-                        f"({', '.join(bad_at)} differed at {rev_at}); do not backfill hashes under an older commit"
+                        f"{where}: claim selector did not exist with the same binding at reviewed commit {rev_at}"
                     )
+                else:
+                    at_actual = git_indices[rev_at].for_claim(old_claim)
+                    bad_at = _reviewed_stale(reviewed, at_actual)
+                    if bad_at:
+                        history_ok = False
+                        if history_bad_out is not None:
+                            history_bad_out.add(key)
+                        errors.append(
+                            f"{where}: reviewed hashes do not match commit {rev_at} "
+                            f"({', '.join(bad_at)} differed at {rev_at}); do not backfill hashes under an older commit"
+                        )
         check_review(claim, where, errors, actual=actual)
         check_needs(claim, where, errors, actual=actual, history_ok=history_ok)
         if key in keyed:
@@ -462,15 +516,15 @@ def check_claims(
             if not has_test(path, witness.get("test", "")):
                 errors.append(f"{where}: {witness['file']} has no test function named {witness.get('test')}")
             else:
-                bound_text = digest_index.witness_bound_text(claim)
-                if bound_text is None:
+                reachable_text = digest_index.witness_reachable_text(claim)
+                if reachable_text is None:
                     errors.append(
                         f"{where}: {witness['file']}::{witness.get('test')} could not be resolved uniquely "
-                        f"(ambiguous test name or unresolved module dependency)"
+                        f"(qualified path mismatch, ambiguous test name, or unresolved module dependency)"
                     )
-                elif f"conformance-assert: {assertion}" not in bound_text:
+                elif not _assertion_pattern(assertion).search(reachable_text):
                     errors.append(
-                        f"{where}: {witness['file']}::{witness.get('test')} (and its bound helpers) "
+                        f"{where}: {witness['file']}::{witness.get('test')} (and its reachable helpers) "
                         f"never names conformance-assert: {assertion}"
                     )
         else:
@@ -510,7 +564,7 @@ def _reviewed_well_formed(reviewed) -> bool:
 
 def _reviewed_stale(reviewed: dict, actual: tuple[str | None, str | None] | None) -> list[str]:
     if actual is None:
-        return []
+        return ["witness (unverified)", "mutant (unverified)"]
     actual_witness, actual_mutant = actual
     stale: list[str] = []
     if actual_witness is None:
@@ -720,15 +774,25 @@ def check_receipts(root: Path, claims: list[dict], directory: Path, errors: list
     """Each claim of a certified row has a receipt of run.py for this tree."""
     gate_run, _, _ = _gate(root)
     dirty = subprocess.run(
-        ["git", "status", "--porcelain", "--", "mqttiumd/crates", "mqttiumd/Cargo.lock"],
+        [
+            "git",
+            "status",
+            "--porcelain",
+            "--",
+            "mqttiumd/crates",
+            "mqttiumd/Cargo.lock",
+            "mqttiumd/Cargo.toml",
+        ],
         cwd=root,
         capture_output=True,
         text=True,
         check=False,
     )
-    if dirty.returncode == 0 and dirty.stdout.strip():
+    if dirty.returncode != 0:
+        errors.append("receipts: could not verify working-tree cleanliness via git status")
+    elif dirty.stdout.strip():
         errors.append(
-            "receipts: working tree has uncommitted changes in mqttiumd/crates or Cargo.lock; "
+            "receipts: working tree has uncommitted changes in mqttiumd/crates, Cargo.lock or Cargo.toml; "
             "receipts certify committed HEAD only"
         )
     receipts = {}
@@ -778,7 +842,11 @@ def check_statement_set(version: str, ids: list, expected: list[str], errors: li
         )
 
 
-def validate(root: Path, receipts: Path | None = None) -> tuple[dict, list[str]]:
+def validate(
+    root: Path,
+    receipts: Path | None = None,
+    status_out: dict | None = None,
+) -> tuple[dict, list[str]]:
     """Read and check the register. Returns it with every error found."""
     errors: list[str] = []
     sources = source_ids(root, errors)
@@ -799,13 +867,18 @@ def validate(root: Path, receipts: Path | None = None) -> tuple[dict, list[str]]
         check_statement_set(version, ids, expected, errors)
     digests_by_key: dict = {}
     history_bad: set = set()
+    claims_list = load_claims(root, errors)
     keyed = check_claims(
         root,
-        load_claims(root, errors),
+        claims_list,
         errors,
         digests_out=digests_by_key,
         history_bad_out=history_bad,
     )
+    if status_out is not None:
+        status_out["claims"] = claims_list
+        status_out["digests"] = digests_by_key
+        status_out["history_bad"] = history_bad
     certified: list[dict] = []
     for version in sources:
         for entry in versions.get(version) or []:
@@ -924,7 +997,11 @@ def render_section(versions: dict, status: str, title: str, meaning: str) -> lis
     return lines
 
 
-def render_claim_counts(claims: list[dict], digests: dict | None = None) -> list[str]:
+def render_claim_counts(
+    claims: list[dict],
+    digests: dict | None = None,
+    history_bad: set | None = None,
+) -> list[str]:
     """The claims of `claims.json` by their review status under the bar."""
     lines = [
         "",
@@ -939,24 +1016,19 @@ def render_claim_counts(claims: list[dict], digests: dict | None = None) -> list
         "| Review status | " + " | ".join(f"MQTT {version}" for version in SOURCES) + " |",
         "| - | " + " | ".join("-:" for _ in SOURCES) + " |",
     ]
+    def _status(claim: dict) -> str:
+        key = (
+            (claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
+            if "statement" in claim and "assertion" in claim
+            else None
+        )
+        actual = digests.get(key) if digests is not None and key is not None else None
+        ok_hist = key not in history_bad if history_bad is not None and key is not None else True
+        return claim_status(claim, actual=actual, history_ok=ok_hist)
+
     for status in CLAIM_STATUSES:
         counts = [
-            str(
-                sum(
-                    1
-                    for claim in claims
-                    if claim.get("version") == version
-                    and claim_status(
-                        claim,
-                        actual=digests.get(
-                            (claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
-                        )
-                        if digests is not None and "statement" in claim and "assertion" in claim
-                        else None,
-                    )
-                    == status
-                )
-            )
+            str(sum(1 for claim in claims if claim.get("version") == version and _status(claim) == status))
             for version in SOURCES
         ]
         lines.append(f"| {status} | " + " | ".join(counts) + " |")
@@ -965,7 +1037,12 @@ def render_claim_counts(claims: list[dict], digests: dict | None = None) -> list
     return lines
 
 
-def render_summary(register: dict, claims: list[dict] | None = None) -> str:
+def render_summary(
+    register: dict,
+    claims: list[dict] | None = None,
+    digests: dict | None = None,
+    history_bad: set | None = None,
+) -> str:
     versions = register["versions"]
     lines = [
         "# Server-side conformance register: summary",
@@ -990,18 +1067,21 @@ def render_summary(register: dict, claims: list[dict] | None = None) -> str:
     ]
     lines += render_counts(versions)
     if claims:
-        lines += render_claim_counts(claims)
+        lines += render_claim_counts(claims, digests=digests, history_bad=history_bad)
     for status, title, meaning in SECTIONS:
         lines += render_section(versions, status, title, meaning)
     return "\n".join(lines) + "\n"
 
 
 def run(root: Path, check_only: bool, out=sys.stdout, receipts: Path | None = None) -> int:
-    register, errors = validate(root, receipts)
+    validated: dict = {}
+    register, errors = validate(root, receipts, status_out=validated)
     if errors:
         raise Refused(errors)
-    claims = load_claims(root, [])
-    summary = render_summary(register, claims)
+    claims = validated.get("claims", [])
+    digests = validated.get("digests", {})
+    history_bad = validated.get("history_bad", set())
+    summary = render_summary(register, claims, digests=digests, history_bad=history_bad)
     path = root / SUMMARY
     current = path.read_text(encoding="utf-8") if path.is_file() else None
     if check_only and current != summary:
@@ -1021,7 +1101,16 @@ def run(root: Path, check_only: bool, out=sys.stdout, receipts: Path | None = No
             file=out,
         )
     for version in SOURCES:
-        statuses = [claim_status(claim) for claim in claims if claim.get("version") == version]
+        statuses = [
+            claim_status(
+                claim,
+                actual=digests.get((claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])),
+                history_ok=(claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
+                not in history_bad,
+            )
+            for claim in claims
+            if claim.get("version") == version
+        ]
         counts = ", ".join(f"{status} {statuses.count(status)}" for status in CLAIM_STATUSES)
         print(f"MQTT {version}: claims: {counts}", file=out)
     if receipts is not None:
@@ -1244,6 +1333,9 @@ def _claim_statuses() -> list[str]:
     digest = "a" * 64
     sound = {
         "version": "5.0",
+        "statement": "MQTT-1.0.0-1",
+        "witness": {"kind": "wire", "scenario": "demo/s"},
+        "assertion": "ok",
         "review": {"verdict": "sound", "source": "audit:demo"},
         "excludes": "A broker that does otherwise would fail this.",
         "reviewed": {"by": "an independent reader", "at": "a8eafed7", "witness": digest, "mutant": digest},
@@ -1254,14 +1346,20 @@ def _claim_statuses() -> list[str]:
     fixed = {"version": "3.1.1", "fixed": {"at": "a8eafed7", "excludes": "A broker that ... would fail this."}}
     unread = {"version": "3.1.1", "needs": "review"}
     claims = [sound, needs_a, needs_b, fixed, unread, {"version": "3.1.1"}]
+    sound_key = ("5.0", "MQTT-1.0.0-1", "demo/s", "ok")
+    verified_digests = {sound_key: (digest, digest)}
     failures = []
+    # Without verified digests, `claim_status` must fail closed (never certified).
+    if claim_status(sound) == "certified":
+        failures.append("claim_status(sound) without digests returned certified")
     wanted = ["| certified | 1 | 0 |", "| needs-A | 1 | 0 |", "| needs-B | 0 | 1 |",
               "| fixed, awaiting review | 0 | 1 |", "| unreviewed | 0 | 2 |", "| claims | 2 | 4 |"]
-    lines = render_claim_counts(claims)
+    lines = render_claim_counts(claims, digests=verified_digests)
     failures += [f"the claim counts: no line {line!r} in {lines}" for line in wanted if line not in lines]
     for claim in claims:
         errors: list[str] = []
-        check_needs(claim, "demo", errors)
+        actual = (digest, digest) if claim is sound else None
+        check_needs(claim, "demo", errors, actual=actual)
         if errors:
             failures.append(f"a well-formed claim was refused: {errors}")
     bad = (
@@ -1274,10 +1372,11 @@ def _claim_statuses() -> list[str]:
     )
     for name, claim, expected in bad:
         errors = []
-        check_needs(claim, "demo", errors)
+        actual = (digest, digest) if "reviewed" in claim else None
+        check_needs(claim, "demo", errors, actual=actual)
         if not any(expected in error for error in errors):
             failures.append(f"{name}: expected {expected!r}, got {errors}")
-        if is_sound(claim):
+        if is_sound(claim, actual=actual):
             failures.append(f"{name}: counted as certified")
     return failures
 

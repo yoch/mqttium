@@ -158,6 +158,7 @@ def digests(claim: dict, root: Path = REPO) -> dict:
     out = {
         "crates_tree": git("rev-parse", "HEAD:mqttiumd/crates", cwd=root),
         "cargo_lock": git("rev-parse", "HEAD:mqttiumd/Cargo.lock", cwd=root),
+        "cargo_toml": git("rev-parse", "HEAD:mqttiumd/Cargo.toml", cwd=root),
         "witness": sha256(root / witness["file"]),
         "claims_entry": hashlib.sha256(json.dumps(claim, sort_keys=True).encode()).hexdigest(),
         "helpers": {name: sha256(root / "mqttiumd" / name) for name in HELPERS},
@@ -189,9 +190,16 @@ def native_verdict(output: str, returncode: int | None, test: str, assertion: st
         return {"result": "passed", "detail": "ok"}
     if status == "ignored":
         return {"result": "skipped", "detail": "ignored"}
-    named = re.findall(r"conformance-(assert|guard): ([A-Za-z0-9._-]+)", output)
-    panicked = re.search(r"panicked at [^\n]*\n([^\n]*)", output)
-    detail = panicked.group(1).strip() if panicked else "no panic message"
+    # Tie the kill marker strictly to the panic payload (not arbitrary earlier
+    # stdout/stderr text printed before an unrelated panic).
+    panic_block = re.search(
+        r"panicked at [^\n]*\n(.*?)(?:\nnote: run with |\n\n|\Z)",
+        output,
+        re.S,
+    )
+    panic_text = panic_block.group(1) if panic_block else ""
+    detail = panic_text.splitlines()[0].strip() if panic_text.strip() else "no panic message"
+    named = re.findall(r"conformance-(assert|guard): ([A-Za-z0-9._-]+)", panic_text)
     if ("assert", assertion) in named:
         return {"result": "failed-at-assertion", "detail": detail}
     if any(kind == "guard" for kind, _ in named):
