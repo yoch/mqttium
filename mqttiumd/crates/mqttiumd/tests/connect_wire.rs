@@ -428,33 +428,60 @@ fn connected_v5(broker: &Broker, client_id: &[u8]) -> Client {
     client
 }
 
-/// A ClientID, a Topic Name or Filter and a Will Topic are each checked
-/// again below the codec, so the string here is one the broker reads and
-/// keeps nothing of: a User Property of a SUBSCRIBE, which an open
-/// connection answers by a SUBACK.
-#[test]
-fn a_surrogate_in_a_received_string_is_refused() {
-    let broker = Broker::start();
-    let mut client = connected_v5(&broker, b"surrogate");
+/// The first answer to a SUBSCRIBE whose User Property value is `a`,
+/// `value`, `b`, on a fresh connection of `client_id`. A ClientID, a Topic
+/// Name or Filter and a Will Topic are each checked again below the codec,
+/// so the string here is one the broker reads and keeps nothing of, which
+/// an open connection answers by a SUBACK.
+fn user_property_answer(broker: &Broker, client_id: &[u8], value: &[u8]) -> Read1 {
+    let mut client = connected_v5(broker, client_id);
     let mut properties = vec![0x26];
     bytes_field(b"k", &mut properties);
-    bytes_field(b"a\xed\xa0\x80b", &mut properties);
+    bytes_field(&[b"a", value, b"b"].concat(), &mut properties);
     let mut body = 7u16.to_be_bytes().to_vec();
     varint(properties.len(), &mut body);
     body.extend_from_slice(&properties);
     bytes_field(b"s/t", &mut body);
     body.push(1);
     client.send(&packet(0x82, &body));
-    let first = client.read();
-    let refused = match &first {
+    client.read()
+}
+
+/// A refusal of a received string: a close, or a DISCONNECT of reason 0x80
+/// or more.
+fn string_refused(first: &Read1) -> bool {
+    match first {
         Read1::Closed => true,
         Read1::Packet(0xe0, body) => body.first().is_some_and(|&reason| reason >= 0x80),
         Read1::Packet(..) | Read1::Silent | Read1::Truncated | Read1::Late => false,
-    };
-    assert!(
-        refused,
-        "conformance-assert: surrogate-refused (U+D800 in a User Property: {first:02x?})"
-    );
+    }
+}
+
+#[test]
+fn a_surrogate_in_a_received_string_is_refused() {
+    let broker = Broker::start();
+    // U+D7FF and U+E000, the scalar values on either side of the surrogates.
+    for value in [b"\xed\x9f\xbf", b"\xee\x80\x80"] {
+        let first = user_property_answer(&broker, b"surrogate", value);
+        assert!(
+            matches!(&first, Read1::Packet(0x90, _)),
+            "conformance-guard: scalar-accepted ({value:02x?}: {first:02x?})"
+        );
+    }
+    // The first and last high surrogates (U+D800, U+DBFF), then the first
+    // and last low ones (U+DC00, U+DFFF).
+    for value in [
+        b"\xed\xa0\x80",
+        b"\xed\xaf\xbf",
+        b"\xed\xb0\x80",
+        b"\xed\xbf\xbf",
+    ] {
+        let first = user_property_answer(&broker, b"surrogate", value);
+        assert!(
+            string_refused(&first),
+            "conformance-assert: surrogate-refused ({value:02x?} in a User Property: {first:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -538,23 +565,66 @@ fn a_connect_with_bytes_after_its_last_field_is_closed() {
     );
 }
 
+/// A field of a CONNECT payload: its name, and its bytes.
+type Field = (&'static str, Vec<u8>);
+
+/// The Will fields of a CONNECT at `level`: the Will Properties (empty,
+/// level 5 only), the Will Topic and the Will Payload (the Will Message of
+/// MQTT 3.1.1).
+fn will_fields(level: u8, topic: &[u8], payload: &[u8]) -> Vec<Field> {
+    let mut fields = Vec::new();
+    if level == V5 {
+        fields.push(("Will Properties", vec![0]));
+    }
+    let payload_name = if level == V5 {
+        "Will Payload"
+    } else {
+        "Will Message"
+    };
+    for (name, value) in [("Will Topic", topic), (payload_name, payload)] {
+        let mut field = Vec::new();
+        bytes_field(value, &mut field);
+        fields.push((name, field));
+    }
+    fields
+}
+
+/// The bytes of `fields`, in order.
+fn concatenated(fields: &[Field]) -> Vec<u8> {
+    fields.iter().flat_map(|(_, field)| field.clone()).collect()
+}
+
+/// A CONNECT at `level` with the Will Flag and Will QoS 1 whose payload
+/// after `client_id` is `fields`.
+fn with_will_fields(level: u8, client_id: &[u8], fields: &[Field]) -> Vec<u8> {
+    packet(
+        0x10,
+        &connect_body(level, 0x02 | 0x04 | 0x08, client_id, &concatenated(fields)),
+    )
+}
+
 #[test]
 fn a_will_flag_without_its_will_payload_is_closed() {
     let broker = Broker::start();
-    // Will Flag, Will QoS 1: Will Properties and Will Topic, then the end.
-    let mut tail = vec![0];
-    bytes_field(b"will/t", &mut tail);
-    let (first, closed) = refused_and_closed(
-        &broker,
-        &packet(
-            0x10,
-            &connect_body(V5, 0x02 | 0x04 | 0x08, b"no-payload", &tail),
-        ),
-    );
+    let fields = will_fields(V5, b"will/t", b"");
+    let mut control = Client::open(&broker);
+    control.send(&with_will_fields(V5, b"empty-payload", &fields));
+    let first = control.read();
     assert!(
-        !is_success(&first) && closed,
-        "conformance-assert: will-payload-required (no Will Payload: {first:02x?}, closed {closed})"
+        is_success(&first),
+        "conformance-guard: empty-will-payload-accepted ({first:02x?})"
     );
+    // The same CONNECT ended before each Will field in turn.
+    for (kept, (missing, _)) in fields.iter().enumerate() {
+        let (first, closed) = refused_and_closed(
+            &broker,
+            &with_will_fields(V5, b"no-payload", &fields[..kept]),
+        );
+        assert!(
+            !is_success(&first) && closed,
+            "conformance-assert: will-payload-required (ends before the {missing}: {first:02x?}, closed {closed})"
+        );
+    }
 }
 
 // -- MQTT 3.1.1 ---------------------------------------------------------
@@ -765,15 +835,18 @@ fn legacy_malformed(broker: &Broker, connect: &[u8]) -> Read1 {
 #[test]
 fn a_legacy_will_qos_without_the_will_flag_is_closed_without_connack() {
     let broker = Broker::start();
-    let first = legacy_malformed(
-        &broker,
-        &packet(0x10, &connect_body(V311, 0x02 | 0x08, b"will-qos-bit", &[])),
-    );
-    assert_eq!(
-        first,
-        Read1::Closed,
-        "conformance-assert: will-qos-without-flag-refused"
-    );
+    // Will QoS 1, 2 and 3: every pattern of the two bits but 0.
+    for bits in [0x08, 0x10, 0x18] {
+        let first = legacy_malformed(
+            &broker,
+            &packet(0x10, &connect_body(V311, 0x02 | bits, b"will-qos-bit", &[])),
+        );
+        assert_eq!(
+            first,
+            Read1::Closed,
+            "conformance-assert: will-qos-without-flag-refused (Will QoS bits {bits:#04x})"
+        );
+    }
 }
 
 #[test]
@@ -796,18 +869,29 @@ fn a_legacy_will_retain_without_the_will_flag_is_closed_without_connack() {
 #[test]
 fn legacy_will_fields_without_the_will_flag_are_closed_without_connack() {
     let broker = Broker::start();
-    let mut tail = Vec::new();
-    bytes_field(b"will/t", &mut tail);
-    bytes_field(b"gone", &mut tail);
-    let first = legacy_malformed(
-        &broker,
-        &packet(0x10, &connect_body(V311, 0x02, b"will-fields", &tail)),
-    );
-    assert_eq!(
-        first,
-        Read1::Closed,
-        "conformance-assert: will-fields-without-flag-refused"
-    );
+    let fields = will_fields(V311, b"will/t", b"gone");
+    // Each thing the Will Flag 0 forbids, alone: one Will field after the
+    // ClientId, both, a Will QoS bit, the Will Retain bit.
+    let cases: [(&str, u8, &[Field]); 4] = [
+        ("a Will Topic", 0x02, &fields[..1]),
+        ("a Will Topic and Message", 0x02, &fields),
+        ("Will QoS 1", 0x02 | 0x08, &[]),
+        ("Will Retain", 0x02 | 0x20, &[]),
+    ];
+    for (label, flags, present) in cases {
+        let first = legacy_malformed(
+            &broker,
+            &packet(
+                0x10,
+                &connect_body(V311, flags, b"will-fields", &concatenated(present)),
+            ),
+        );
+        assert_eq!(
+            first,
+            Read1::Closed,
+            "conformance-assert: will-fields-without-flag-refused ({label})"
+        );
+    }
 }
 
 #[test]
@@ -1150,20 +1234,26 @@ fn a_legacy_wrong_protocol_name_is_not_accepted() {
 #[test]
 fn a_legacy_will_flag_without_its_will_message_is_closed_without_connack() {
     let broker = Broker::start();
-    let mut tail = Vec::new();
-    bytes_field(b"will/t", &mut tail);
-    let first = legacy_malformed(
-        &broker,
-        &packet(
-            0x10,
-            &connect_body(V311, 0x02 | 0x04 | 0x08, b"no-message", &tail),
-        ),
-    );
+    let fields = will_fields(V311, b"will/t", b"");
+    let mut control = Client::open(&broker);
+    control.send(&with_will_fields(V311, b"empty-message", &fields));
     assert_eq!(
-        first,
-        Read1::Closed,
-        "conformance-assert: legacy-will-message-required"
+        control.read(),
+        Read1::Packet(0x20, vec![0, 0]),
+        "conformance-guard: empty-will-message-accepted"
     );
+    // The same CONNECT ended before each Will field in turn.
+    for (kept, (missing, _)) in fields.iter().enumerate() {
+        let first = legacy_malformed(
+            &broker,
+            &with_will_fields(V311, b"no-message", &fields[..kept]),
+        );
+        assert_eq!(
+            first,
+            Read1::Closed,
+            "conformance-assert: legacy-will-message-required (ends before the {missing})"
+        );
+    }
 }
 
 #[test]
@@ -1288,17 +1378,12 @@ fn an_unsupported_authentication_method_is_refused_then_closed() {
 
 /// A CONNECT at `level` with a Will (QoS 1) whose topic is `topic`.
 fn with_will_topic(level: u8, topic: &[u8]) -> Vec<u8> {
-    let mut tail = Vec::new();
-    if level == V5 {
-        tail.push(0);
-    }
-    bytes_field(topic, &mut tail);
-    bytes_field(b"gone", &mut tail);
-    packet(
-        0x10,
-        &connect_body(level, 0x02 | 0x04 | 0x08, b"will-topic", &tail),
-    )
+    with_will_fields(level, b"will-topic", &will_fields(level, topic, b"gone"))
 }
+
+/// Will Topics a string may not be: a byte UTF-8 never uses (FF), a
+/// surrogate (U+D800), "/" encoded on two bytes (C0 AF), and U+0000.
+const ILL_FORMED_WILL_TOPICS: [&[u8]; 4] = [b"w/\xff", b"w/\xed\xa0\x80", b"w/\xc0\xaf", b"w/\x00"];
 
 #[test]
 fn an_ill_formed_utf8_will_topic_is_refused_then_closed() {
@@ -1310,22 +1395,33 @@ fn an_ill_formed_utf8_will_topic_is_refused_then_closed() {
         is_success(&first),
         "conformance-guard: will-topic-accepted ({first:02x?})"
     );
-    let (first, closed) = refused_and_closed(&broker, &with_will_topic(V5, b"w/\xff"));
-    assert!(
-        !is_success(&first) && closed,
-        "conformance-assert: will-topic-utf8 (Will Topic w/FF: {first:02x?}, closed {closed})"
-    );
+    for topic in ILL_FORMED_WILL_TOPICS {
+        let (first, closed) = refused_and_closed(&broker, &with_will_topic(V5, topic));
+        assert!(
+            !is_success(&first) && closed,
+            "conformance-assert: will-topic-utf8 (Will Topic {topic:02x?}: {first:02x?}, closed {closed})"
+        );
+    }
 }
 
 #[test]
 fn a_legacy_ill_formed_utf8_will_topic_is_closed_without_connack() {
     let broker = Broker::start();
-    let first = legacy_malformed(&broker, &with_will_topic(V311, b"w/\xff"));
+    let mut control = Client::open(&broker);
+    control.send(&with_will_topic(V311, b"w/ok"));
     assert_eq!(
-        first,
-        Read1::Closed,
-        "conformance-assert: legacy-will-topic-utf8"
+        control.read(),
+        Read1::Packet(0x20, vec![0, 0]),
+        "conformance-guard: will-topic-accepted"
     );
+    for topic in ILL_FORMED_WILL_TOPICS {
+        let first = legacy_malformed(&broker, &with_will_topic(V311, topic));
+        assert_eq!(
+            first,
+            Read1::Closed,
+            "conformance-assert: legacy-will-topic-utf8 (Will Topic {topic:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -1427,19 +1523,28 @@ fn the_client_keep_alive_is_the_one_enforced() {
     );
 }
 
+/// A CONNECT at `level` with the connect `flags` byte and, at level 5, a
+/// Session Expiry Interval of 300 s, then `tail`: its session outlives the
+/// connection unless `flags` starts a clean one at level 4.
+fn lasting_connect(level: u8, flags: u8, client_id: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes_field(b"MQTT", &mut body);
+    body.extend_from_slice(&[level, flags, 0, 60]);
+    if level == V5 {
+        body.extend_from_slice(&[5, 0x11, 0, 0, 0x01, 0x2c]);
+    }
+    bytes_field(client_id, &mut body);
+    body.extend_from_slice(tail);
+    packet(0x10, &body)
+}
+
 /// A refused CONNECT of a ClientID whose session is stored (Will QoS 2,
 /// Clean Start 0) gets Session Present 0.
 fn refusal_with_a_stored_session(level: u8) -> Read1 {
     let broker = Broker::start();
-    let mut stored = Vec::new();
-    bytes_field(b"MQTT", &mut stored);
-    stored.extend_from_slice(&[level, 0x00, 0, 60]);
-    if level == V5 {
-        stored.extend_from_slice(&[5, 0x11, 0, 0, 0x01, 0x2c]);
-    }
-    bytes_field(b"stored", &mut stored);
+    let stored = lasting_connect(level, 0x00, b"stored", &[]);
     let mut first = Client::open(&broker);
-    first.send(&packet(0x10, &stored));
+    first.send(&stored);
     assert!(is_success(&first.read()), "conformance-guard: connected");
     first.send(&[0xe0, 0]);
     assert_eq!(
@@ -1448,41 +1553,77 @@ fn refusal_with_a_stored_session(level: u8) -> Read1 {
         "conformance-guard: disconnected"
     );
     let mut again = Client::open(&broker);
-    again.send(&packet(0x10, &stored));
+    again.send(&stored);
     assert!(
         matches!(again.read(), Read1::Packet(0x20, body) if body[0] == 1),
         "conformance-guard: session-stored"
     );
     drop(again);
-    let mut tail = Vec::new();
-    if level == V5 {
-        tail.push(0);
-    }
-    bytes_field(b"will/t", &mut tail);
-    bytes_field(b"gone", &mut tail);
-    let mut body = Vec::new();
-    bytes_field(b"MQTT", &mut body);
-    body.extend_from_slice(&[level, 0x04 | 0x10, 0, 60]);
-    if level == V5 {
-        body.extend_from_slice(&[5, 0x11, 0, 0, 0x01, 0x2c]);
-    }
-    bytes_field(b"stored", &mut body);
-    body.extend_from_slice(&tail);
+    let will = concatenated(&will_fields(level, b"will/t", b"gone"));
     let mut refused = Client::open(&broker);
-    refused.send(&packet(0x10, &body));
+    refused.send(&lasting_connect(level, 0x04 | 0x10, b"stored", &will));
+    refused.read()
+}
+
+/// The CONNACK of a new ClientID once the store holds as many sessions as
+/// it may (4,096), each made by a level-5 connection of its own and left
+/// stored: a refusal decided when the session is opened, not when the
+/// CONNECT is read.
+fn refusal_at_session_open() -> Read1 {
+    const SESSIONS: usize = 4_096;
+    // Concurrent connections, so that the store commits several sessions
+    // at once; within the connection limit of a `test-hooks` build (16).
+    const MAKERS: usize = 8;
+    let broker = Broker::start();
+    let addr = broker.addr;
+    std::thread::scope(|scope| {
+        for maker in 0..MAKERS {
+            scope.spawn(move || {
+                for index in (maker..SESSIONS).step_by(MAKERS) {
+                    let mut client = Client::open_at(addr);
+                    client.send(&lasting_connect(
+                        V5,
+                        0x02,
+                        format!("held-{index}").as_bytes(),
+                        &[],
+                    ));
+                    let read = client.read();
+                    assert!(
+                        is_success(&read),
+                        "conformance-guard: session-stored ({index}: {read:02x?})"
+                    );
+                    client.send(&[0xe0, 0]);
+                    assert_eq!(
+                        client.read(),
+                        Read1::Closed,
+                        "conformance-guard: disconnected ({index})"
+                    );
+                }
+            });
+        }
+    });
+    let mut refused = Client::open(&broker);
+    refused.send(&lasting_connect(V5, 0x02, b"one-too-many", &[]));
     refused.read()
 }
 
 #[test]
 fn a_refusal_connack_has_session_present_0() {
-    let read = refusal_with_a_stored_session(V5);
+    let at_connect = refusal_with_a_stored_session(V5);
     assert!(
-        matches!(&read, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
-        "conformance-guard: refused ({read:02x?})"
+        matches!(&at_connect, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] >= 0x80),
+        "conformance-guard: refused ({at_connect:02x?})"
+    );
+    let at_session_open = refusal_at_session_open();
+    assert!(
+        matches!(&at_session_open, Read1::Packet(0x20, body) if body.len() >= 2 && body[1] == 0x97),
+        "conformance-guard: refused-at-session-open ({at_session_open:02x?})"
     );
     assert!(
-        matches!(&read, Read1::Packet(0x20, body) if body[0] == 0),
-        "conformance-assert: refusal-session-present-0 ({read:02x?})"
+        [&at_connect, &at_session_open]
+            .iter()
+            .all(|read| matches!(read, Read1::Packet(0x20, body) if body[0] == 0)),
+        "conformance-assert: refusal-session-present-0 (when the CONNECT is read {at_connect:02x?}; when the session is opened {at_session_open:02x?})"
     );
 }
 
