@@ -168,11 +168,11 @@ fn subscribe<S: DurableStore>(
 fn commit<S: DurableStore>(store: &mut S, command: &Command) -> CommitFacts {
     let reply = store.apply(command);
     assert!(
-        reply.committed_now,
+        reply.committed_now(),
         "{reply:?} recipe={:?}",
         command.recipe.get()
     );
-    match reply.reply {
+    match reply.reply() {
         StoreReply::Outcome(StoreOutcome::Committed(facts)) => facts,
         other => panic!("not committed: {other:?}"),
     }
@@ -244,7 +244,7 @@ pub fn retained_replacement_clear_and_replay_freeze<S: DurableStore>(
     commit(&mut w.store, &b);
     // An old known operation and its resolver return knowledge, never another mutation.
     assert_eq!(
-        w.store.apply(&a).reply,
+        w.store.apply(&a).reply(),
         StoreReply::Outcome(StoreOutcome::Committed(original))
     );
     assert_eq!(
@@ -347,7 +347,7 @@ pub fn thirty_two_topics_and_ordered_options<S: DurableStore>(
     value.admission.publication = publication_id(w.epoch, range_end);
     collision.recipe = FrozenRecipe::freeze(Recipe::RetainedPublication(value)).unwrap();
     assert_eq!(
-        w.store.apply(&collision).reply,
+        w.store.apply(&collision).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::PreconditionFailed
         )),
@@ -383,12 +383,12 @@ pub fn thirty_two_topics_and_ordered_options<S: DurableStore>(
         ReceiptCollectionReply::Applied { .. }
     ));
     assert_eq!(
-        w.store.apply(&sub).reply,
+        w.store.apply(&sub).reply(),
         StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
     );
     let other = admitted(&w, 67, b"fresh", b"fresh", Qos::AtLeastOnce, &[]);
     assert_eq!(
-        w.store.apply(&other).reply,
+        w.store.apply(&other).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::PreconditionFailed
         )),
@@ -435,7 +435,7 @@ pub fn quota_full_replacement_and_no_local_client_identity<S: DurableStore>(
     }
     let denied = admitted(&w, 33, b"v/33", b"extra", Qos::AtLeastOnce, &[]);
     assert!(matches!(
-        w.store.apply(&denied).reply,
+        w.store.apply(&denied).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::CapacityExceeded(_)
         ))
@@ -559,7 +559,7 @@ pub fn collected_retained_identities_never_execute_again<S: DurableStore>(
         let clear = admitted(&w, 2, b"retired", b"", qos, &[]);
         commit(&mut w.store, &clear);
         assert_eq!(
-            w.store.apply(&a).reply,
+            w.store.apply(&a).reply(),
             StoreReply::Outcome(StoreOutcome::Committed(original))
         );
         let state = w.store.snapshot().unwrap();
@@ -586,7 +586,7 @@ pub fn collected_retained_identities_never_execute_again<S: DurableStore>(
         );
         for command in [&same_pub, &same_payload] {
             assert_eq!(
-                w.store.apply(command).reply,
+                w.store.apply(command).reply(),
                 StoreReply::Outcome(StoreOutcome::RejectedCertain(
                     RejectReason::PreconditionFailed
                 )),
@@ -610,7 +610,7 @@ pub fn collected_retained_identities_never_execute_again<S: DurableStore>(
         ));
         for old in [&a, &with_ids(&a, None, None, true)] {
             assert_eq!(
-                w.store.apply(old).reply,
+                w.store.apply(old).reply(),
                 StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable),
                 "retired_retained_operation_reexecuted"
             );
@@ -629,7 +629,7 @@ pub fn collected_retained_identities_never_execute_again<S: DurableStore>(
         );
         for command in [&same_pub, &same_payload] {
             assert_eq!(
-                w.store.apply(command).reply,
+                w.store.apply(command).reply(),
                 StoreReply::Outcome(StoreOutcome::RejectedCertain(
                     RejectReason::PreconditionFailed
                 )),
@@ -660,7 +660,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
     commit(&mut w.store, &a);
     let sub = subscribe(&w, 2, w.b, 1000, &[(b"range/#", Qos::AtMostOnce, 0)]);
     assert!(matches!(
-        w.store.apply(&sub).reply,
+        w.store.apply(&sub).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::CapacityExceeded(_)
         ))
@@ -673,7 +673,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
         false,
     );
     assert_eq!(
-        w.store.apply(&collision).reply,
+        w.store.apply(&collision).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::PreconditionFailed
         )),
@@ -711,7 +711,7 @@ pub fn rejected_replay_ranges_remain_reserved<S: DurableStore>(
         ReceiptCollectionReply::Applied { .. }
     ));
     assert_eq!(
-        w.store.apply(&sub).reply,
+        w.store.apply(&sub).reply(),
         StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
     );
     let state = w.store.snapshot().unwrap();
@@ -875,12 +875,12 @@ pub mod expiry {
             RejectReason::PreconditionFailed,
         ));
         assert_eq!(
-            w.store.apply(&started).reply,
+            w.store.apply(&started).reply(),
             rejected,
             "started_without_expiry_was_committed"
         );
         assert_eq!(
-            w.store.apply(&started).reply,
+            w.store.apply(&started).reply(),
             rejected,
             "rejected_start_was_executed_on_retry"
         );
@@ -1012,7 +1012,7 @@ pub mod expiry {
         assert!(state.payloads.is_empty());
         assert!(state.publications.is_empty());
         assert_eq!(
-            w.store.apply(&admitted).reply,
+            w.store.apply(&admitted).reply(),
             StoreReply::Outcome(StoreOutcome::Committed(original))
         );
         assert!(
@@ -1098,7 +1098,7 @@ pub mod expiry {
                     }),
                     None
                 ))
-                .reply,
+                .reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             ))
@@ -1125,7 +1125,7 @@ pub mod expiry {
                     }),
                     None
                 ))
-                .reply,
+                .reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             ))
@@ -1149,7 +1149,7 @@ pub mod expiry {
             None,
         );
         assert!(matches!(
-            w.store.apply(&late).reply,
+            w.store.apply(&late).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             ))
@@ -1527,7 +1527,7 @@ pub mod expiry {
             },
         );
         assert_eq!(
-            w.store.apply(&bad).reply,
+            w.store.apply(&bad).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             )),
@@ -1541,7 +1541,7 @@ pub mod expiry {
             foreign,
         );
         assert_eq!(
-            w.store.apply(&bad).reply,
+            w.store.apply(&bad).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             )),
@@ -1572,7 +1572,7 @@ pub mod expiry {
             at(19),
         );
         assert_eq!(
-            w.store.apply(&replay).reply,
+            w.store.apply(&replay).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             )),
@@ -1602,7 +1602,7 @@ pub mod expiry {
             at(1),
         );
         assert!(matches!(
-            w.store.apply(&replay).reply,
+            w.store.apply(&replay).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::CapacityExceeded(_)
             ))
@@ -1629,7 +1629,7 @@ pub mod expiry {
         a.admission.publication = publication_id(w.epoch, range_end);
         collision.recipe = FrozenRecipe::freeze(Recipe::ExpiringPublication(value)).unwrap();
         assert_eq!(
-            w.store.apply(&collision).reply,
+            w.store.apply(&collision).reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::PreconditionFailed
             )),
@@ -1654,7 +1654,7 @@ pub mod expiry {
             "timed_replay_full_range_not_guarded_before_receipt_gc"
         );
         assert_eq!(
-            w.store.apply(&old).reply,
+            w.store.apply(&old).reply(),
             StoreReply::Outcome(StoreOutcome::Committed(facts))
         );
         let closure = ReceiptClosure {
@@ -1671,11 +1671,11 @@ pub mod expiry {
             ReceiptCollectionReply::Applied { .. }
         ));
         assert_eq!(
-            w.store.apply(&replay).reply,
+            w.store.apply(&replay).reply(),
             StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
         );
         assert_eq!(
-            w.store.apply(&old).reply,
+            w.store.apply(&old).reply(),
             StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
         );
         assert_eq!(

@@ -392,7 +392,7 @@ fn the_store_never_contradicts_a_terminal_result() {
             code /= base;
             match step {
                 Step::Apply(index) => {
-                    observe(index, outcome(world.store.apply(&commands[index]).reply));
+                    observe(index, outcome(world.store.apply(&commands[index]).reply()));
                 }
                 Step::Resolve(index) => {
                     let operation = operation_id(first_epoch, index as u64 + 1);
@@ -421,7 +421,7 @@ fn the_store_never_contradicts_a_terminal_result() {
                     // Ends the exchange of whichever admission took the
                     // slot: the other may then take it.
                     let release = world.release(3, 7, 1);
-                    let reply = outcome(world.store.apply(&release).reply);
+                    let reply = outcome(world.store.apply(&release).reply());
                     released |= matches!(reply, StoreOutcome::Committed(_));
                 }
             }

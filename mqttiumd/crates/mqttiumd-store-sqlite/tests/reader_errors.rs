@@ -67,7 +67,7 @@ fn an_unreadable_identity_witness_does_not_authorise_an_admission() {
             b"next",
             &[],
         );
-        assert!(store.apply(&first).committed_now);
+        assert!(store.apply(&first).committed_now());
         drop(store);
         change(
             &path,
@@ -76,11 +76,11 @@ fn an_unreadable_identity_witness_does_not_authorise_an_admission() {
         let mut store = SqliteStore::open(&path).expect("physical opening succeeds");
         let applied = store.apply(&next);
         assert_eq!(
-            applied.reply,
+            applied.reply(),
             StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
         );
         assert!(
-            !applied.wrote,
+            !applied.wrote(),
             "a failed witness read cannot mutate durable state"
         );
         assert_eq!(store.established(next.recipe.operation()), Ok(None));
@@ -242,7 +242,7 @@ fn external_corruption_invalidates_warm_witness_and_work_caches() {
         b"first",
         &[consumer],
     );
-    assert!(store.apply(&first).committed_now);
+    assert!(store.apply(&first).committed_now());
     // Warm both caches (work_verified + witness/open_receipts).
     let page = store.read_work(consumer, None, 8).expect("warm work cache");
     assert_eq!(page.items.as_slice().len(), 1);
@@ -255,7 +255,7 @@ fn external_corruption_invalidates_warm_witness_and_work_caches() {
         b"second",
         &[consumer],
     );
-    assert!(store.apply(&second).committed_now);
+    assert!(store.apply(&second).committed_now());
 
     // Corrupt an obligations row via an external connection while `store` stays open.
     change(&path, "UPDATE obligations SET phase = 99");
@@ -281,9 +281,9 @@ fn external_corruption_invalidates_warm_witness_and_work_caches() {
     );
     let applied = store.apply(&third);
     assert_eq!(
-        applied.reply,
+        applied.reply(),
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
         "external operations corruption must invalidate witness cache via PRAGMA data_version"
     );
-    assert!(!applied.wrote);
+    assert!(!applied.wrote());
 }

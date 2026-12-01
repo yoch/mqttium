@@ -55,9 +55,9 @@ fn world(path: &Path) -> World<SqliteStore> {
 fn exchange(world: &mut World<SqliteStore>, n: u64) {
     let packet = u16::try_from(n % 60_000 + 1).expect("fits");
     let admission = world.admission(2 * n, packet, b"payload", &[world.b]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let release = world.release(2 * n + 1, packet, 2 * n);
-    assert!(world.store.apply(&release).committed_now);
+    assert!(world.store.apply(&release).committed_now());
 }
 
 /// While the writer commits in another thread, every state the inspector

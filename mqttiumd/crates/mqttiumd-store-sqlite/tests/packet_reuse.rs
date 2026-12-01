@@ -170,7 +170,7 @@ fn recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi() {
             memory.store.set_durability(Durability::Failing);
             assert_eq!(sql.apply(&a_finish), memory.store.apply(&a_finish));
             assert_eq!(
-                sql.apply(&a_finish).reply,
+                sql.apply(&a_finish).reply(),
                 StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
             );
             assert_eq!(sql.snapshot().unwrap(), before);
@@ -206,7 +206,7 @@ fn recovery_reserves_unloaded_claim_and_failed_finish_cannot_free_its_pi() {
     assert_eq!(sql.apply(&b_claim), memory.store.apply(&b_claim));
     let reused = sql.snapshot().unwrap();
     assert_eq!(reused.outbound[&delivery(2)].claim, operation_id(epoch, 4));
-    assert!(!sql.apply(&a_finish).committed_now);
+    assert!(!sql.apply(&a_finish).committed_now());
     assert_eq!(sql.snapshot().unwrap(), reused);
     let obsolete = finish(epoch, 5, 2, operation_id(old_epoch, 3));
     assert_eq!(sql.apply(&obsolete), memory.store.apply(&obsolete));

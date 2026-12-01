@@ -130,11 +130,12 @@ fn volatile_apply_group_matches_sqlite_and_memory_differentially() {
     let vol_fail = vol.store.apply_group(&[&a1, &fresh]).unwrap();
     let sql_fail = sql.store.apply_group(&[&a1, &fresh]).unwrap();
     assert_eq!(vol_fail, sql_fail);
-    assert!(
-        vol_fail
-            .iter()
-            .all(|r| { matches!(r.reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)) })
-    );
+    assert!(vol_fail.iter().all(|r| {
+        matches!(
+            r.reply(),
+            StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+        )
+    }));
     assert_eq!(vol.store.snapshot().unwrap(), before);
 
     // Read-only group on failing medium still answers established outcomes.
@@ -165,8 +166,8 @@ fn volatile_handle_snapshot_round_trips_through_sqlite_and_enforces_writer_lock(
     let mut world = World::prepare(handle);
     let a1 = world.admission(1, 7, b"snapshot-payload-1", &[world.b, world.c]);
     let a2 = world.admission(2, 8, b"snapshot-payload-2", &[world.c]);
-    assert!(world.store.apply(&a1).committed_now);
-    assert!(world.store.apply(&a2).committed_now);
+    assert!(world.store.apply(&a1).committed_now());
+    assert!(world.store.apply(&a2).committed_now());
     let expected = world.store.snapshot().expect("volatile snapshot");
 
     // Atomic Schema-14 snapshot on disk.
@@ -296,9 +297,9 @@ fn volatile_receipt_collection_pages_in_ascending_order_like_sqlite_and_memory()
             admit.qos = Qos::AtLeastOnce;
             admit.costs.exchange_slots = ExchangeSlots::ZERO;
         });
-        assert!(vol.store.apply(&admission).committed_now);
-        assert!(mem.store.apply(&admission).committed_now);
-        assert!(sql.store.apply(&admission).committed_now);
+        assert!(vol.store.apply(&admission).committed_now());
+        assert!(mem.store.apply(&admission).committed_now());
+        assert!(sql.store.apply(&admission).committed_now());
     }
     for seq in fences {
         let operation = operation_id(vol.epoch, seq);

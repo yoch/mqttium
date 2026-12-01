@@ -250,7 +250,7 @@ fn expect_open(applied: Applied) -> (SessionId, bool) {
             session_present,
             ..
         },
-    ))) = applied.reply
+    ))) = applied.reply()
     else {
         panic!("open did not commit: {applied:?}");
     };
@@ -259,10 +259,10 @@ fn expect_open(applied: Applied) -> (SessionId, bool) {
 
 fn rejected(applied: Applied, reason: RejectReason) {
     assert_eq!(
-        applied.reply,
+        applied.reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(reason))
     );
-    assert!(!applied.committed_now);
+    assert!(!applied.committed_now());
 }
 
 #[test]
@@ -274,10 +274,10 @@ fn lifecycle_replay_and_attachment_cas_preserve_business_state() {
     let (session, present) = expect_open(p.apply(&first));
     assert!(!present);
     let replay = p.apply(&first);
-    assert!(!replay.committed_now && !replay.wrote);
+    assert!(!replay.committed_now() && !replay.wrote());
     let mismatch = opening(first_op, b"different", None, false, SessionExpiry::Never);
     assert_eq!(
-        p.apply(&mismatch).reply,
+        p.apply(&mismatch).reply(),
         StoreReply::Violation(StoreViolation::RecipeMismatch)
     );
     let old = SessionGuard {
@@ -323,7 +323,7 @@ fn lifecycle_replay_and_attachment_cas_preserve_business_state() {
             current,
             SessionEndReason::TransportLost
         ))
-        .committed_now
+        .committed_now()
     );
     assert!(!p.state().sessions.contains_key(&session));
     let (next, present) = expect_open(p.apply(&opening(
@@ -352,7 +352,7 @@ fn lifecycle_replay_and_attachment_cas_preserve_business_state() {
             guard,
             SessionEndReason::Disconnect
         ))
-        .committed_now
+        .committed_now()
     );
     p.reopen();
 }
@@ -406,7 +406,7 @@ fn replacement_at_the_full_session_quota_reuses_only_its_own_slot() {
             },
             SessionEndReason::Disconnect
         ))
-        .committed_now
+        .committed_now()
     );
     let (admitted, _) = expect_open(p.apply(&opening(
         operation_id(p.mem.epoch, 4),
@@ -446,7 +446,7 @@ fn loaded_termination(finite: bool) {
         assert!(present);
     }
     let first = p.mem.admission(1, 7, b"shared", &[p.mem.b, p.mem.c]);
-    assert!(p.apply(&first).committed_now);
+    assert!(p.apply(&first).committed_now());
     let delivery = DeliveryId {
         publication: publication_id(p.mem.epoch, 1),
         index: 0,
@@ -458,7 +458,7 @@ fn loaded_termination(finite: bool) {
         target_revision: Revision::new(1),
         packet_id: OutboundPacketId::new(7).unwrap(),
     }));
-    assert!(p.apply(&claim).committed_now);
+    assert!(p.apply(&claim).committed_now());
     let produced_by_b = altered(
         &p.mem.admission(3, 8, b"producer-survives", &[p.mem.c]),
         |admit| {
@@ -466,7 +466,7 @@ fn loaded_termination(finite: bool) {
             admit.source.exchange.session = p.mem.b;
         },
     );
-    assert!(p.apply(&produced_by_b).committed_now);
+    assert!(p.apply(&produced_by_b).committed_now());
     let close = if finite {
         let guard = SessionGuard {
             session: p.mem.b,
@@ -480,7 +480,7 @@ fn loaded_termination(finite: bool) {
                 observed_at: 0,
             },
         );
-        assert!(p.apply(&detach).committed_now);
+        assert!(p.apply(&detach).committed_now());
         let detached = p.state().sessions[&p.mem.b].detached.unwrap();
         lifecycle(
             operation_id(p.mem.epoch, 4),
@@ -516,7 +516,7 @@ fn loaded_termination(finite: bool) {
     );
     p.state();
     assert_eq!(
-        closed.reply,
+        closed.reply(),
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
             SessionChange::Closed {
                 session: p.mem.b,
@@ -556,7 +556,7 @@ fn loaded_termination(finite: bool) {
     );
     let replay = p.apply(&claim);
     assert!(
-        !replay.committed_now,
+        !replay.committed_now(),
         "historical claim receipt cannot recreate a cancelled responsibility"
     );
     let stale = altered(
@@ -582,7 +582,7 @@ fn loaded_termination(finite: bool) {
                 target_revision: Revision::new(1),
                 packet_id: OutboundPacketId::new(7).unwrap(),
             })))
-            .committed_now
+            .committed_now()
         );
         assert!(
             p.apply(&command(Recipe::FinishDelivery(FinishDelivery {
@@ -593,10 +593,10 @@ fn loaded_termination(finite: bool) {
                 packet_id: OutboundPacketId::new(7).unwrap(),
                 claim: claim_op,
             })))
-            .committed_now
+            .committed_now()
         );
     }
-    assert!(p.apply(&p.mem.release(10, 7, 1)).committed_now);
+    assert!(p.apply(&p.mem.release(10, 7, 1)).committed_now());
     let drained = p.state();
     assert!(
         drained.obligations.is_empty() && drained.outbound.is_empty() && drained.inbound.is_empty()
@@ -624,7 +624,7 @@ fn only_an_actual_epoch_open_expires_zero_sessions_and_commit_failure_is_atomic(
     assert!(present && b == p.mem.b);
     assert!(
         p.apply(&p.mem.admission(2, 7, b"shared", &[p.mem.b, p.mem.c]))
-            .committed_now
+            .committed_now()
     );
     let previous = p.state();
     p.sql.store.set_durability(Durability::Failing);
@@ -747,7 +747,7 @@ fn receipted_ephemeral_cycles_collect_without_reusing_session_or_attachment_iden
                 },
                 SessionEndReason::TransportLost
             ))
-            .committed_now
+            .committed_now()
         );
         if number % 32 == 0 {
             closure.through = OperationSeq::new(number * 2);
@@ -762,7 +762,7 @@ fn receipted_ephemeral_cycles_collect_without_reusing_session_or_attachment_iden
     assert_eq!(p.state().next_session.get(), 516);
     p = p.reopen();
     assert_eq!(
-        p.apply(&first).reply,
+        p.apply(&first).reply(),
         StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
     );
     let altered_identity = opening(
@@ -773,7 +773,7 @@ fn receipted_ephemeral_cycles_collect_without_reusing_session_or_attachment_iden
         SessionExpiry::Never,
     );
     assert_eq!(
-        p.apply(&altered_identity).reply,
+        p.apply(&altered_identity).reply(),
         StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
     );
     rejected(
@@ -890,7 +890,7 @@ fn finite_detach_keeps_the_captured_deadline_and_expire_checks_the_exact_occurre
         deadline: Some(1_000_000_010),
     };
     assert_eq!(
-        applied.reply,
+        applied.reply(),
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
             SessionChange::Detached {
                 session,
@@ -901,8 +901,8 @@ fn finite_detach_keeps_the_captured_deadline_and_expire_checks_the_exact_occurre
     );
     checkpoint(&mut p, 7, 900_000_100);
     assert_eq!(
-        p.apply(&detach).reply,
-        applied.reply,
+        p.apply(&detach).reply(),
+        applied.reply(),
         "same-operation resolve cannot rearm at commit or result time"
     );
     rejected(
@@ -936,7 +936,7 @@ fn finite_detach_keeps_the_captured_deadline_and_expire_checks_the_exact_occurre
         },
     ));
     assert!(
-        matches!(expired.reply,StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(SessionChange::Closed {session:ended,..}))) if ended==session)
+        matches!(expired.reply(),StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(SessionChange::Closed {session:ended,..}))) if ended==session)
     );
     assert!(!p.state().sessions.contains_key(&session));
 }
@@ -1120,7 +1120,7 @@ fn old_detachment_results_and_timers_cannot_rebind_a_resumed_attachment() {
             observed_at: 10,
         },
     );
-    let old_reply = p.apply(&command).reply;
+    let old_reply = p.apply(&command).reply();
     let old = p.state().sessions[&session].detached.unwrap();
     let resumed = operation_id(epoch, 3);
     let (same, present) = expect_open(p.apply(&finite_open(
@@ -1134,7 +1134,7 @@ fn old_detachment_results_and_timers_cannot_rebind_a_resumed_attachment() {
     assert_eq!(same, session);
     let before = p.state();
     assert_eq!(
-        p.apply(&command).reply,
+        p.apply(&command).reply(),
         old_reply,
         "a historical reply keeps its original detachment identity"
     );
@@ -1558,7 +1558,7 @@ fn a_secured_open_of_an_unowned_client_id_is_rejected_with_certainty() {
     );
     rejected(store.apply(&unowned), RejectReason::PreconditionFailed);
     assert_eq!(
-        store.apply(&unowned).reply,
+        store.apply(&unowned).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(
             RejectReason::PreconditionFailed
         )),

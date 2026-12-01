@@ -40,7 +40,7 @@ use mqttiumd_lab::store::conformance::{
 };
 use mqttiumd_lab::store::durable::MemoryStore;
 use mqttiumd_store_api::Limits;
-use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved, UnknownCause};
+use mqttiumd_store_api::{Applied, DurableState, DurableStore, Resolved, Settled, UnknownCause};
 
 use crate::SqliteStore;
 
@@ -162,7 +162,7 @@ impl Trio {
     fn everywhere(&mut self, commands: &[Command]) {
         for command in commands {
             let applied = self.faulted.store.apply(command);
-            assert!(applied.wrote, "{applied:?}");
+            assert!(applied.wrote(), "{applied:?}");
             assert_eq!(self.reference.store.apply(command), applied);
             assert_eq!(self.model.store.apply(command), applied, "the model");
         }
@@ -266,7 +266,7 @@ fn operation(command: &Command) -> OperationId {
 }
 
 fn outcome(applied: &Applied) -> StoreOutcome {
-    match applied.reply {
+    match applied.reply() {
         StoreReply::Outcome(outcome) => outcome,
         StoreReply::Violation(violation) => panic!("a reference violated: {violation:?}"),
     }
@@ -277,7 +277,14 @@ fn outcome(applied: &Applied) -> StoreOutcome {
 fn recognised(expected: &[Applied]) -> Vec<Applied> {
     expected
         .iter()
-        .map(|applied| Applied::answered(outcome(applied), false))
+        .map(|applied| {
+            Applied::settled(match outcome(applied) {
+                StoreOutcome::Committed(facts) => Settled::Committed(facts),
+                StoreOutcome::RejectedCertain(reason) => Settled::Rejected(reason),
+                StoreOutcome::RetiredOutcomeUnavailable => Settled::Retired,
+                StoreOutcome::PendingOrUnknown => panic!("a reference left it undecided"),
+            })
+        })
         .collect()
 }
 
@@ -394,7 +401,7 @@ fn a_group_whose_durable_commit_returns_an_error_is_reconciled_without_a_second_
     assert_eq!(
         expected
             .iter()
-            .map(|applied| (applied.committed_now, applied.wrote))
+            .map(|applied| (applied.committed_now(), applied.wrote()))
             .collect::<Vec<_>>(),
         [
             (true, true),
@@ -406,7 +413,7 @@ fn a_group_whose_durable_commit_returns_an_error_is_reconciled_without_a_second_
         "four commits and the receipt of one rejection"
     );
     assert!(matches!(
-        expected[2].reply,
+        expected[2].reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(_))
     ));
 
@@ -501,7 +508,7 @@ fn a_command_whose_durable_commit_returns_an_error_is_reconciled_without_a_secon
             "the engine logged one commit for this command"
         );
         let applied = trio.sequentially(std::slice::from_ref(command));
-        assert!(applied[0].wrote, "{applied:?}");
+        assert!(applied[0].wrote(), "{applied:?}");
         let committed = trio.faulted.store.snapshot().expect("healthy snapshot");
         assert_ne!(committed, before);
         trio.same_state();
@@ -525,13 +532,13 @@ fn a_command_whose_durable_commit_returns_an_error_is_reconciled_without_a_secon
     assert_eq!(
         expected
             .iter()
-            .map(|applied| applied.committed_now)
+            .map(|applied| applied.committed_now())
             .collect::<Vec<_>>(),
         [true, true, false],
         "an admission, its release and a rejection"
     );
     assert!(matches!(
-        expected[2].reply,
+        expected[2].reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(_))
     ));
 
@@ -641,18 +648,18 @@ fn a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its
     let expected = trio.sequentially(&commands);
     assert!(
         matches!(
-            expected[0].reply,
+            expected[0].reply(),
             StoreReply::Outcome(StoreOutcome::RejectedCertain(
                 RejectReason::SessionCapacityExceeded
             ))
-        ) && !expected[0].committed_now
-            && expected[0].wrote,
+        ) && !expected[0].committed_now()
+            && expected[0].wrote(),
         "the fresh open is refused at capacity, with its receipt: {:?}",
         expected[0]
     );
     assert!(
         matches!(
-            expected[1].reply,
+            expected[1].reply(),
             StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
                 SessionChange::Opened {
                     session,
@@ -661,7 +668,7 @@ fn a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its
                     ..
                 }
             ))) if session == resumed
-        ) && expected[1].committed_now,
+        ) && expected[1].committed_now(),
         "the detached session resumes: {:?}",
         expected[1]
     );

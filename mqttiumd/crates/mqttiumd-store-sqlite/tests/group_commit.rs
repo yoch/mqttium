@@ -266,12 +266,12 @@ fn pairs<S>(world: &World<S>, numbers: std::ops::RangeInclusive<u64>) -> Vec<Com
 fn committed_now(replies: &[Applied]) -> Vec<bool> {
     replies
         .iter()
-        .map(|applied| applied.committed_now)
+        .map(|applied| applied.committed_now())
         .collect()
 }
 
 fn wrote(replies: &[Applied]) -> Vec<bool> {
-    replies.iter().map(|applied| applied.wrote).collect()
+    replies.iter().map(|applied| applied.wrote()).collect()
 }
 
 #[test]
@@ -310,10 +310,10 @@ fn a_group_survives_reopening_like_its_sequential_twin() {
     let again = reopened.apply_group(&members).expect("within the bound");
     assert_eq!(again.len(), commands.len());
     assert!(again.iter().all(|applied| matches!(
-        applied.reply,
+        applied.reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
-    ) && !applied.committed_now
-        && !applied.wrote));
+    ) && !applied.committed_now()
+        && !applied.wrote()));
     assert_eq!(reopened.snapshot().expect("healthy"), expected);
 }
 
@@ -508,11 +508,11 @@ fn session_lifecycle_in_a_group(name: &str, replace: bool) {
     let replies = twin.compare(&commands);
     assert_eq!(committed_now(&replies), [true, true, true, false]);
     assert_eq!(
-        replies[3].reply,
+        replies[3].reply(),
         rejected(RejectReason::PreconditionFailed),
         "the last member saw the lifecycle command before it"
     );
-    assert!(replies[3].wrote, "its refusal is recorded");
+    assert!(replies[3].wrote(), "its refusal is recorded");
     let state = twin.grouped.store.snapshot().expect("healthy");
     assert!(!state.sessions.contains_key(&twin.sequential.b));
 }
@@ -583,7 +583,7 @@ fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
     // replaces, so the guard of the session lets both through, and the
     // one of a client without a Will is committed. Both come after a
     // member that installs a Will.
-    let opened = |reply: &Applied| match reply.reply {
+    let opened = |reply: &Applied| match reply.reply() {
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
             SessionChange::Opened { session, .. },
         ))) => session,
@@ -614,7 +614,7 @@ fn opens_after_a_member_that_installs_a_will_commit_in_the_same_group() {
     let replies = twin.compare(&again);
     assert_eq!(committed_now(&replies), [true, false, true]);
     assert_eq!(
-        replies[1].reply,
+        replies[1].reply(),
         rejected(RejectReason::PreconditionFailed),
         "the Will of the client refuses its reopening"
     );
@@ -642,13 +642,13 @@ fn an_operation_presented_twice_in_one_group_is_decided_once() {
         [true, false, false, true, false, false]
     );
     assert_eq!(wrote(&replies), [true, false, false, true, false, false]);
-    assert_eq!(replies[1].reply, replies[0].reply, "the repetition");
+    assert_eq!(replies[1].reply(), replies[0].reply(), "the repetition");
     assert_eq!(
-        replies[2].reply,
+        replies[2].reply(),
         StoreReply::Violation(StoreViolation::RecipeMismatch)
     );
-    assert_eq!(replies[4].reply, replies[3].reply);
-    assert_eq!(replies[5].reply, replies[0].reply);
+    assert_eq!(replies[4].reply(), replies[3].reply());
+    assert_eq!(replies[5].reply(), replies[0].reply());
     let state = twin.grouped.store.snapshot().expect("healthy");
     assert_eq!(state.operations.len(), 2);
     assert_eq!(state.publications.len(), 1);
@@ -705,13 +705,13 @@ fn a_refused_member_is_recorded_and_its_neighbours_still_apply() {
         ]
     );
     for refused in [1, 2, 4] {
-        assert_eq!(replies[refused].reply, precondition, "member {refused}");
-        assert!(replies[refused].wrote, "member {refused} left a receipt");
+        assert_eq!(replies[refused].reply(), precondition, "member {refused}");
+        assert!(replies[refused].wrote(), "member {refused} left a receipt");
     }
-    assert_eq!(replies[6].reply, precondition);
-    assert!(!replies[6].wrote, "answered from the receipt of member 1");
-    assert_eq!(replies[10].reply, full);
-    assert!(replies[10].wrote);
+    assert_eq!(replies[6].reply(), precondition);
+    assert!(!replies[6].wrote(), "answered from the receipt of member 1");
+    assert_eq!(replies[10].reply(), full);
+    assert!(replies[10].wrote());
 
     // The receipts are durable with the group: they are there after the
     // store is closed and opened again, beside what the members committed.
@@ -794,7 +794,7 @@ fn a_member_without_a_receipt_slot_is_unknown_inside_a_group_too() {
         assert_eq!(replies[unknown], NO_RECEIPT_ROOM, "member {unknown}");
     }
     assert!(matches!(
-        replies[6].reply,
+        replies[6].reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     for absent in [3, 4, 5] {
@@ -912,10 +912,10 @@ fn opening(command: &Command) -> Option<(&SharedBytes, bool)> {
 
 /// The session this reply says was opened by its own application.
 fn opened_now(reply: &Applied) -> Option<SessionId> {
-    match reply.reply {
+    match reply.reply() {
         StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
             SessionChange::Opened { session, .. },
-        ))) if reply.committed_now => Some(session),
+        ))) if reply.committed_now() => Some(session),
         _ => None,
     }
 }
@@ -1066,7 +1066,7 @@ fn a_group_of_one_equals_apply() {
     ]
     .concat();
     assert!(matches!(
-        replies[0].reply,
+        replies[0].reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
     ));
     assert_eq!(replies[1], FAILING);
@@ -1146,9 +1146,9 @@ fn a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain() {
     let durable = [prefix[0].clone(), prefix[1].clone()];
     let recognised = twin.compare(&durable);
     assert!(recognised.iter().all(|applied| matches!(
-        applied.reply,
+        applied.reply(),
         StoreReply::Outcome(StoreOutcome::Committed(_))
-    ) && !applied.wrote));
+    ) && !applied.wrote()));
 
     twin.durability(Durability::Available);
     // Nothing is established about a member of the failed group, the one
@@ -1167,12 +1167,15 @@ fn a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain() {
     // Presented again on a healthy medium, the group is decided as its
     // sequential twin decides it: the fenced member stays refused.
     let replies = twin.compare(&commands);
-    assert_eq!(replies[0].reply, rejected(RejectReason::Fenced));
+    assert_eq!(replies[0].reply(), rejected(RejectReason::Fenced));
     assert_eq!(
         committed_now(&replies),
         [false, false, true, true, false, false]
     );
-    assert_eq!(replies[4].reply, rejected(RejectReason::PreconditionFailed));
+    assert_eq!(
+        replies[4].reply(),
+        rejected(RejectReason::PreconditionFailed)
+    );
 }
 
 /// The bytes of a group are bounded by its members, not by a limit of its
@@ -1201,7 +1204,7 @@ fn the_largest_group_of_the_largest_admissions_is_bounded_by_the_accounts() {
     expected[MAX_GROUP - 1] = false;
     assert_eq!(committed_now(&replies), expected);
     assert_eq!(
-        replies[MAX_GROUP - 1].reply,
+        replies[MAX_GROUP - 1].reply(),
         rejected(RejectReason::CapacityExceeded(Resource::PayloadBytes))
     );
     let state = twin.grouped.store.snapshot().expect("healthy");
@@ -1463,7 +1466,7 @@ fn a_committed_group_whose_answers_were_lost_is_found_again_by_identity() {
     let committed = twin.grouped.store.snapshot().expect("healthy");
 
     for (command, applied) in commands.iter().zip(&lost) {
-        let StoreReply::Outcome(outcome) = &applied.reply else {
+        let StoreReply::Outcome(outcome) = &applied.reply() else {
             panic!("a member of this group has an outcome: {applied:?}");
         };
         assert_eq!(
@@ -1486,7 +1489,7 @@ fn a_committed_group_whose_answers_were_lost_is_found_again_by_identity() {
     assert_eq!(wrote(&again), [false; 7]);
     assert_eq!(committed_now(&again), [false; 7]);
     for (again, lost) in again.iter().zip(&lost) {
-        assert_eq!(again.reply, lost.reply);
+        assert_eq!(again.reply(), lost.reply());
     }
     assert_eq!(twin.grouped.store.snapshot().expect("healthy"), committed);
 }
@@ -1538,7 +1541,7 @@ mod killed {
 
     fn prefix<S: DurableStore>(world: &mut World<S>) {
         for command in pairs(world, 1..=BEFORE) {
-            assert!(world.store.apply(&command).committed_now);
+            assert!(world.store.apply(&command).committed_now());
         }
     }
 
@@ -1595,7 +1598,7 @@ mod killed {
         assert_eq!(passed(), (1, 1));
         // `apply` keeps one commit for each command.
         for command in pairs(&world, 10..=11) {
-            assert!(world.store.apply(&command).committed_now);
+            assert!(world.store.apply(&command).committed_now());
         }
         assert_eq!(passed(), (5, 5));
     }

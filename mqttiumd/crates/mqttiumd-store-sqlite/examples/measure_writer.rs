@@ -229,11 +229,11 @@ fn committed(store: &mut impl DurableStore, command: &Command) -> Duration {
     let elapsed = started.elapsed();
     assert!(
         matches!(
-            applied.reply,
+            applied.reply(),
             StoreReply::Outcome(StoreOutcome::Committed(_))
         ),
         "not committed: {:?}",
-        applied.reply
+        applied.reply()
     );
     elapsed
 }
@@ -385,9 +385,12 @@ fn grouped<S: GroupWriter>(
         assert_eq!(applied.len(), members.len());
         for reply in &applied {
             assert!(
-                matches!(reply.reply, StoreReply::Outcome(StoreOutcome::Committed(_))),
+                matches!(
+                    reply.reply(),
+                    StoreReply::Outcome(StoreOutcome::Committed(_))
+                ),
                 "not committed: {:?}",
-                reply.reply
+                reply.reply()
             );
         }
         pending.clear();

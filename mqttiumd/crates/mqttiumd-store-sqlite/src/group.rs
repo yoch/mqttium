@@ -109,7 +109,7 @@ impl SqliteStore {
                 // The engine drops a whole transaction on some errors; a
                 // statement after that would be committed on its own.
                 Ok(applied) if !tx.is_autocommit() => {
-                    any_wrote |= applied.wrote;
+                    any_wrote |= applied.wrote();
                     replies.push(applied);
                 }
                 // Dropping the transaction rolls back what is left of it.

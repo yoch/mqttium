@@ -536,7 +536,7 @@ fn after_a_crash_a_new_epoch_is_opened_and_the_older_one_is_not_entered_again() 
     let admitted = world.admission(1, 7, b"payload", &[world.b, world.c]);
     let in_transit = world.admission(2, 8, b"payload", &[world.b]);
     let mut world = world.wrap(|store| SimStore::new(store, LIMITS));
-    assert!(world.store.store_mut().apply(&admitted).committed_now);
+    assert!(world.store.store_mut().apply(&admitted).committed_now());
     let durable = world
         .store
         .store()
@@ -594,10 +594,10 @@ fn after_a_crash_a_new_epoch_is_opened_and_the_older_one_is_not_entered_again() 
     let before = sim.store().snapshot().expect("healthy durable snapshot");
     let late = sim.store_mut().apply(&in_transit);
     assert_eq!(
-        late.reply,
+        late.reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
     );
-    assert!(!late.committed_now);
+    assert!(!late.committed_now());
     assert_eq!(
         sim.store().snapshot().expect("healthy durable snapshot"),
         before

@@ -99,7 +99,7 @@ use mqttiumd_store_api::{
     MessageExpirySweep, ObligationPhase, ObligationRecord, OperationRecord, OutboundRecord,
     PayloadRecord, PublicationRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage,
     RecoveryRefused, Resolved, RetainedRecord, RouteTarget, SessionClockAnchor,
-    SessionClockReading, SessionRecord, SessionState, UnknownCause, WorkPage,
+    SessionClockReading, SessionRecord, SessionState, Settled, UnknownCause, WorkPage,
 };
 
 use mqttiumd_contract::receipts::{
@@ -1622,7 +1622,7 @@ fn unread(fault: &Fault) -> Applied {
 /// for `reason`: its refusal says no receipt slot was left.
 const fn rejection_answer<T>(recorded: &Txn<T, ()>, reason: RejectReason) -> Applied {
     match recorded {
-        Txn::Committed(_) => Applied::answered(StoreOutcome::RejectedCertain(reason), true),
+        Txn::Committed(_) => Applied::rejection_recorded(reason),
         Txn::Refused(()) => Applied::unknown(UnknownCause::NoReceiptRoom),
         Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(*error)),
         Txn::NotWritten(cause) => Applied::unknown(*cause),
@@ -1664,27 +1664,25 @@ fn recognise_with_meta(
     caches: &mut StoreCaches,
     delta: &TxDelta,
 ) -> Recognised {
-    let settled = |outcome| Recognised::Settled(Applied::answered(outcome, false));
+    let settled = |settled| Recognised::Settled(Applied::settled(settled));
     let unknown = |cause| Recognised::Settled(Applied::unknown(cause));
     let unreadable = |fault: Fault| Recognised::Settled(unread(&fault));
     let recipe = command.recipe.get();
     let operation = recipe.operation();
 
     if operation.incarnation() != meta.ledger.incarnation() {
-        return settled(StoreOutcome::RejectedCertain(
-            RejectReason::PreconditionFailed,
-        ));
+        return settled(Settled::Rejected(RejectReason::PreconditionFailed));
     }
     // Logical retirement wins even while a bounded sweep leaves physical rows.
     if operation.epoch() <= meta.collected_through && operation.epoch().get() != 0 {
-        return settled(StoreOutcome::RetiredOutcomeUnavailable);
+        return settled(Settled::Retired);
     }
     let frontier = match receipts::frontier(conn, meta, ReceiptOrigin::of(operation)) {
         Ok(frontier) => frontier,
         Err(fault) => return unreadable(fault),
     };
     if frontier.is_some_and(|closure| operation.sequence() <= closure.through) {
-        return settled(StoreOutcome::RetiredOutcomeUnavailable);
+        return settled(Settled::Retired);
     }
     // 1. Recognise an operation that was already decided.
     let record = match read_operation(conn, operation) {
@@ -1721,19 +1719,16 @@ fn recognise_with_meta(
         if record.recipe != canonical || !same_payload {
             return Recognised::Settled(Applied::violation(StoreViolation::RecipeMismatch));
         }
-        return settled(match record.decision {
-            Decision::Committed(facts) => StoreOutcome::Committed(facts),
-            Decision::Rejected(reason) => StoreOutcome::RejectedCertain(reason),
-        });
+        return settled(Settled::from(record.decision));
     }
     match fenced(conn, operation) {
-        Ok(true) => return settled(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        Ok(true) => return settled(Settled::Rejected(RejectReason::Fenced)),
         Ok(false) => {}
         Err(fault) => return unreadable(fault),
     }
     let phase = match meta.ledger.phase_of(operation.epoch()) {
         EpochPhase::Closed => {
-            return settled(StoreOutcome::RejectedCertain(RejectReason::EpochClosed));
+            return settled(Settled::Rejected(RejectReason::EpochClosed));
         }
         phase => phase,
     };
@@ -3818,7 +3813,7 @@ mod transaction_read_tests {
             assert_eq!(
                 replies
                     .iter()
-                    .map(|applied| applied.committed_now)
+                    .map(|applied| applied.committed_now())
                     .collect::<Vec<_>>(),
                 expected,
                 "fault at read {healthy}"
@@ -3834,7 +3829,7 @@ mod transaction_read_tests {
             assert!(!state.operations.contains_key(&absent));
             assert_eq!(world.store.established(absent), Ok(None));
             // Submitted again, it is decided as a first submission.
-            assert!(world.store.apply(&commands[failed]).committed_now);
+            assert!(world.store.apply(&commands[failed]).committed_now());
             drop(world);
             std::fs::remove_dir_all(directory).expect("cleanup");
         }

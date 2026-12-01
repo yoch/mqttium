@@ -842,7 +842,7 @@ fn a_crash_loses_what_is_volatile_and_keeps_what_is_durable() {
     // opening: it is not entered again.
     open(restarted.store_mut());
     assert_eq!(
-        restarted.store_mut().apply(&held_command).reply,
+        restarted.store_mut().apply(&held_command).reply(),
         StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
     );
 }
@@ -865,7 +865,7 @@ fn evidence_that_cannot_be_kept_is_reported_as_lost() {
 fn recovery_pages_read_through_the_adapter_leave_their_evidence() {
     let mut bench = bench();
     let command = bench.admission(1, 7, b"payload", &[bench.b, bench.c]);
-    assert!(bench.store.store_mut().apply(&command).committed_now);
+    assert!(bench.store.store_mut().apply(&command).committed_now());
     open(bench.store.store_mut());
     bench.store.take_events();
 

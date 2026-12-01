@@ -62,7 +62,7 @@ use mqttiumd_store_api::{
     MAX_RECOVERY_INVENTORY_ROWS, MESSAGE_EXPIRY_SWEEP_DELIVERIES,
     MESSAGE_EXPIRY_SWEEP_PUBLICATIONS, MessageExpirySweep, ObligationPhase, ObligationRecord,
     OutboundRecord, ReadBudget, ReadError, RecoveryCursor, RecoveryPage, RecoveryRefused, Resolved,
-    RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionState,
+    RetainedRecord, RouteTarget, SessionClockAnchor, SessionClockReading, SessionState, Settled,
     UnknownCause, WillPage, WorkPage,
 };
 
@@ -248,7 +248,7 @@ impl<'a> From<&'a mqttiumd_contract::retained::RetainedQos0> for Admission<'a> {
 }
 
 enum Established {
-    Outcome(StoreOutcome),
+    Outcome(Settled),
     Absent,
 }
 
@@ -1087,31 +1087,26 @@ impl VolatileStore {
 
     fn established_inner(&self, operation: OperationId) -> Established {
         if operation.incarnation() != self.ledger.incarnation() {
-            return Established::Outcome(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed,
-            ));
+            return Established::Outcome(Settled::Rejected(RejectReason::PreconditionFailed));
         }
         if operation.epoch() <= self.collected_through && operation.epoch().get() != 0 {
-            return Established::Outcome(StoreOutcome::RetiredOutcomeUnavailable);
+            return Established::Outcome(Settled::Retired);
         }
         if self
             .frontier_of(ReceiptOrigin::of(operation))
             .is_some_and(|closure| operation.sequence() <= closure.through)
         {
-            return Established::Outcome(StoreOutcome::RetiredOutcomeUnavailable);
+            return Established::Outcome(Settled::Retired);
         }
         if let Some(record) = self.operations.get(&operation) {
-            return Established::Outcome(match record.decision {
-                Decision::Committed(facts) => StoreOutcome::Committed(facts),
-                Decision::Rejected(reason) => StoreOutcome::RejectedCertain(reason),
-            });
+            return Established::Outcome(Settled::from(record.decision));
         }
         if !self.fences.is_empty() && self.fences.contains(&operation) {
-            return Established::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced));
+            return Established::Outcome(Settled::Rejected(RejectReason::Fenced));
         }
         match self.ledger.phase_of(operation.epoch()) {
             EpochPhase::Closed => {
-                Established::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
+                Established::Outcome(Settled::Rejected(RejectReason::EpochClosed))
             }
             _ => Established::Absent,
         }
@@ -1354,7 +1349,7 @@ impl VolatileStore {
             witness_bounds,
         );
         self.revision = next_rev;
-        Applied::answered(StoreOutcome::RejectedCertain(reason), true)
+        Applied::rejection_recorded(reason)
     }
 
     #[inline]
@@ -3303,20 +3298,18 @@ impl VolatileStore {
         frozen: mqttiumd_contract::command::FrozenRecipe,
         mut payload: Option<SharedBytes>,
     ) -> Applied {
-        let settled = |outcome| Applied::answered(outcome, false);
+        let settled = Applied::settled;
         let operation = frozen.operation();
         // Single-pass recognition without touching canonical bytes on the live path.
         if operation.incarnation() != self.ledger.incarnation() {
-            return settled(StoreOutcome::RejectedCertain(
-                RejectReason::PreconditionFailed,
-            ));
+            return settled(Settled::Rejected(RejectReason::PreconditionFailed));
         }
         if (operation.epoch() <= self.collected_through && operation.epoch().get() != 0)
             || self
                 .frontier_of(ReceiptOrigin::of(operation))
                 .is_some_and(|closure| operation.sequence() <= closure.through)
         {
-            return settled(StoreOutcome::RetiredOutcomeUnavailable);
+            return settled(Settled::Retired);
         }
         if let Some(record) = self.operations.get(&operation) {
             let recipe = frozen.get();
@@ -3346,17 +3339,14 @@ impl VolatileStore {
             if !record.recipe.matches_frozen(&frozen) || !same_payload {
                 return Applied::violation(StoreViolation::RecipeMismatch);
             }
-            return settled(match record.decision {
-                Decision::Committed(facts) => StoreOutcome::Committed(facts),
-                Decision::Rejected(reason) => StoreOutcome::RejectedCertain(reason),
-            });
+            return settled(Settled::from(record.decision));
         }
         if !self.fences.is_empty() && self.fences.contains(&operation) {
-            return settled(StoreOutcome::RejectedCertain(RejectReason::Fenced));
+            return settled(Settled::Rejected(RejectReason::Fenced));
         }
         let phase = match self.ledger.phase_of(operation.epoch()) {
             EpochPhase::Closed => {
-                return settled(StoreOutcome::RejectedCertain(RejectReason::EpochClosed));
+                return settled(Settled::Rejected(RejectReason::EpochClosed));
             }
             phase => phase,
         };
@@ -4182,7 +4172,7 @@ impl DurableStore for VolatileStore {
 
     fn established(&self, operation: OperationId) -> Result<Option<StoreOutcome>, ReadError> {
         Ok(match self.established_inner(operation) {
-            Established::Outcome(outcome) => Some(outcome),
+            Established::Outcome(settled) => Some(settled.outcome()),
             Established::Absent => None,
         })
     }
@@ -4193,7 +4183,7 @@ impl DurableStore for VolatileStore {
             fenced_now: false,
         };
         match self.established_inner(operation) {
-            Established::Outcome(outcome) => settled(outcome),
+            Established::Outcome(established) => settled(established.outcome()),
             Established::Absent => {
                 if !self.receipt_capacity(operation, None) {
                     return settled(StoreOutcome::PendingOrUnknown);

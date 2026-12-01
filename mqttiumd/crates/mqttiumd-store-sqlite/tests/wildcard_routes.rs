@@ -118,7 +118,7 @@ fn wildcard_options_are_committed_recovered_and_replaced_without_history() {
         Some(Qos::AtLeastOnce),
         4,
     );
-    assert!(store.apply(&command).committed_now);
+    assert!(store.apply(&command).committed_now());
     let state = store.snapshot().unwrap();
     assert_eq!(
         state.routes[b"sensor/+".as_slice()][0].options.bits(),
@@ -136,7 +136,7 @@ fn wildcard_options_are_committed_recovered_and_replaced_without_history() {
         4
     );
     assert!(
-        !store.apply(&command).committed_now,
+        !store.apply(&command).committed_now(),
         "same operation remains idempotent after reopen"
     );
     for (sequence, bits, qos) in [
@@ -155,7 +155,7 @@ fn wildcard_options_are_committed_recovered_and_replaced_without_history() {
                     Some(qos),
                     bits
                 ))
-                .committed_now
+                .committed_now()
         );
         let state = store.snapshot().unwrap();
         assert_eq!(state.routes.len(), 1);
@@ -172,7 +172,7 @@ fn old_obligations_and_uncertain_operations_keep_their_admitted_routing<S: Durab
     use mqttiumd_lab::store::conformance::{TOPIC, World};
     let mut world = World::with_limits(make, limits());
     let admission = world.admission(1, 7, b"before-replacement", &[world.b, world.c]);
-    assert!(world.store.apply(&admission).committed_now);
+    assert!(world.store.apply(&admission).committed_now());
     let before = world.store.snapshot().unwrap();
     let change = update(
         world.b,
@@ -184,10 +184,13 @@ fn old_obligations_and_uncertain_operations_keep_their_admitted_routing<S: Durab
     );
     // Deliberately discard the real terminal reply. Resolve must use this
     // operation and the frozen cut, rather than preparing a new route change.
-    assert!(world.store.apply(&change).committed_now);
+    assert!(world.store.apply(&change).committed_now());
     let operation = change.recipe.get().operation();
     let known = world.store.resolve_and_fence(operation).outcome;
-    assert_eq!(world.store.apply(&change).reply, StoreReply::Outcome(known));
+    assert_eq!(
+        world.store.apply(&change).reply(),
+        StoreReply::Outcome(known)
+    );
     let after = world.store.snapshot().unwrap();
     assert_eq!(
         after.obligations, before.obligations,
@@ -223,11 +226,11 @@ fn old_obligations_and_uncertain_operations_keep_their_admitted_routing<S: Durab
         8,
     );
     assert_eq!(
-        world.store.apply(&mismatch).reply,
+        world.store.apply(&mismatch).reply(),
         StoreReply::Violation(StoreViolation::RecipeMismatch)
     );
     assert_eq!(world.store.snapshot().unwrap(), after);
-    assert!(!world.store.apply(&admission).committed_now);
+    assert!(!world.store.apply(&admission).committed_now());
     assert_eq!(
         world.store.snapshot().unwrap(),
         after,
@@ -265,7 +268,7 @@ fn invalid_sqlite_filter_or_options_is_typed_before_routing_can_hide_it() {
                     Some(Qos::AtLeastOnce),
                     4
                 ))
-                .committed_now
+                .committed_now()
         );
         let raw = rusqlite::Connection::open(directory.db()).unwrap();
         raw.execute("UPDATE routes SET options=?1", [options])
@@ -308,7 +311,7 @@ fn invalid_sqlite_filter_or_options_is_typed_before_routing_can_hide_it() {
                     Some(Qos::AtLeastOnce),
                     0
                 ))
-                .committed_now
+                .committed_now()
         );
         let raw = rusqlite::Connection::open(directory.db()).unwrap();
         raw.execute("UPDATE routes SET topic=?1", [filter]).unwrap();
@@ -386,7 +389,7 @@ fn oversized_durable_filter_preserves_the_limit_diagnostic_in_both_stores() {
                 Some(Qos::AtLeastOnce),
                 0
             ))
-            .committed_now
+            .committed_now()
     );
     let raw = rusqlite::Connection::open(directory.db()).unwrap();
     raw.execute("UPDATE routes SET topic=?1", [oversized.as_slice()])
