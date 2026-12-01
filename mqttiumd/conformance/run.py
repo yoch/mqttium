@@ -495,7 +495,9 @@ class Gate:
         receipt = {"schema": SCHEMA, "claim": claim_key(claim), "version": claim["version"],
                    "statement": claim["statement"], "witness": witness_id(claim), "assertion": claim["assertion"],
                    "head": git("rev-parse", "HEAD"), "dirty": self.dirty, "digests": digests(claim),
-                   "rustc": subprocess.run(["rustc", "-Vv"], cwd=MQ, capture_output=True, text=True).stdout,
+                   "rustc": subprocess.run(
+                       ["rustc", "-Vv"], cwd=MQ, capture_output=True, text=True, check=True, env=clean_env()
+                   ).stdout,
                    "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         slug = receipt_slug(claim)
         work = self.out / slug

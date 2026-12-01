@@ -1339,6 +1339,179 @@ class Checker(unittest.TestCase):
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 
+    def test_review_hashes_r5_hardening(self):
+        """Regression tests for AUDIT-C3-R5: macro_rules! mod decoy, custom
+        [lib] path crate root, `# /*c*/ [...]` and `pub(crate)mod`, transitive
+        sibling #[test] through external support module, intervening statements
+        before wire check branches, commented `else` arm `if`-condition, lexical
+        namespace shadowing, and clean_env on rustc -Vv."""
+        import inspect  # noqa: PLC0415
+        import review_hashes  # noqa: PLC0415
+
+        # 1. `rustc -Vv` runs under `clean_env()` with `check=True`.
+        certify_src = inspect.getsource(run.Gate.certify)
+        self.assertIn("clean_env()", certify_src)
+        self.assertIn("check=True", certify_src)
+
+        # 2. Inserting a statement right before `if assertion.check == "fits-within":`
+        #    changes the digest of a `fits-within` wire claim.
+        fits_claim = next(
+            c for c in self.claims
+            if c["witness"]["kind"] == "wire"
+            and c["witness"]["file"].endswith("properties-diagnostics-within-maximum-packet-size-v5.toml")
+            and "reviewed" in c
+        )
+        ww_path = self.root / "mqttiumd/conformance/wire_witness.py"
+        saved_ww = ww_path.read_text(encoding="utf-8")
+        fd0 = review_hashes.DigestIndex(self.root).witness_digest(fits_claim)
+        self.assertIsNotNone(fd0)
+        marker_if = '    if assertion.check == "fits-within":'
+        self.assertIn(marker_if, saved_ww)
+        ww_path.write_text(
+            saved_ww.replace(marker_if, '    records = dict(records)\n' + marker_if, 1),
+            encoding="utf-8",
+        )
+        try:
+            self.assertNotEqual(review_hashes.DigestIndex(self.root).witness_digest(fits_claim), fd0)
+        finally:
+            ww_path.write_text(saved_ww, encoding="utf-8")
+
+        scratch = Path(tempfile.mkdtemp())
+        try:
+            # 3. `mod tests;` inside `macro_rules!` + `include!` fails closed.
+            crate_dir = scratch / "mqttiumd/crates/c"
+            src_dir = crate_dir / "src"
+            src_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2024"\n',
+                encoding="utf-8",
+            )
+            (src_dir / "lib.rs").write_text(
+                'macro_rules! decoy { () => { mod tests; }; }\n'
+                'include!("inc.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "inc.rs").write_text("mod tests;\n", encoding="utf-8")
+            (src_dir / "tests.rs").write_text('#[test]\nfn t() { assert!(true, "conformance-assert: ok"); }\n')
+            lib_c = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "lib", "file": "mqttiumd/crates/c/src/tests.rs", "test": "t", "path": "tests::t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(lib_c))
+            # Even without `include!`, `mod tests;` ONLY inside `macro_rules!` fails closed.
+            (src_dir / "lib.rs").write_text("macro_rules! decoy { () => { mod tests; }; }\n", encoding="utf-8")
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(lib_c))
+
+            # 4. `# /*comment*/ [path = "other.rs"] mod tests;` AND `#[path = "other.rs"] pub(crate)mod tests;`
+            #    redirect away from `tests.rs` so `tests.rs` fails closed.
+            (src_dir / "other.rs").write_text('#[test]\nfn t() { assert!(true, "conformance-assert: ok"); }\n')
+            for decl in (
+                '# /*comment*/ [path = "other.rs"] mod tests;\n',
+                '#[path = "other.rs"] pub(crate)mod tests;\n',
+            ):
+                (src_dir / "lib.rs").write_text(decl, encoding="utf-8")
+                self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(lib_c), decl)
+
+            # 5. `[lib] path = "src/root.rs"` resolves `mod helper;` to `src/helper.rs`, NOT `src/root/helper.rs`.
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\npath = "src/root.rs"\n',
+                encoding="utf-8",
+            )
+            (src_dir / "root.rs").write_text("mod helper;\n", encoding="utf-8")
+            (src_dir / "helper.rs").write_text('#[test]\nfn t() { assert!(true, "conformance-assert: ok"); }\n')
+            (src_dir / "root").mkdir()
+            (src_dir / "root" / "helper.rs").write_text('#[test]\nfn t() { assert!(true, "conformance-assert: ok"); }\n')
+            good_helper = copy.deepcopy(lib_c)
+            good_helper["witness"]["file"] = "mqttiumd/crates/c/src/helper.rs"
+            good_helper["witness"]["path"] = "helper::t"
+            bad_helper = copy.deepcopy(good_helper)
+            bad_helper["witness"]["file"] = "mqttiumd/crates/c/src/root/helper.rs"
+            self.assertIsNotNone(review_hashes.DigestIndex(scratch).witness_digest(good_helper))
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(bad_helper))
+
+            # 6. `proof -> support::relay -> crate::sibling` (sibling #[test]) is hashed in witness_digest.
+            tdir = crate_dir / "tests"
+            tdir.mkdir()
+            (tdir / "support.rs").write_text("pub fn relay() { crate::sibling(); }\n", encoding="utf-8")
+            (tdir / "w.rs").write_text(
+                "mod support;\n"
+                '#[test]\nfn sibling() { assert!(true, "conformance-assert: ok"); }\n'
+                "#[test]\nfn proof() { support::relay(); }\n",
+                encoding="utf-8",
+            )
+            wc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "w", "file": "mqttiumd/crates/c/tests/w.rs", "test": "proof", "path": "proof"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            wd0 = review_hashes.DigestIndex(scratch).witness_digest(wc)
+            self.assertIsNotNone(wd0)
+            (tdir / "w.rs").write_text(
+                (tdir / "w.rs").read_text(encoding="utf-8").replace("assert!(true,", "assert!(false,"),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(wc), wd0)
+
+            # 7. Commented `else`: `if pred() { ... } /* comment */ else { #[cfg(feature = "mutants")] ... }`
+            #    still binds `pred()`.
+            msrc = scratch / "mqttiumd/crates/mqttiumd/src"
+            msrc.mkdir(parents=True)
+            (msrc / "mutant.rs").write_text(
+                'pub const VARIABLE: &str = "V";\n'
+                'macro_rules! mutants { ($($v:ident => $n:literal, $d:literal;)*) => { pub enum Mutant { $($v,)* } } }\n'
+                'mutants! { Foo => "foo", "d"; }\n'
+                'pub fn named(_: &str) -> Option<Mutant> { None }\n'
+                'pub fn selected() -> Option<Mutant> { None }\n'
+                'pub fn active(_: Mutant) -> bool { false }\n'
+                'pub fn any_of(_: &[Mutant]) -> bool { false }\n',
+                encoding="utf-8",
+            )
+            (msrc / "site.rs").write_text(
+                "fn f(x: u8) {\n"
+                "    if x == 1 { let _ = 0; } /* normal comment */ else {\n"
+                '        #[cfg(feature = "mutants")]\n'
+                "        if crate::mutant::active(crate::mutant::Mutant::Foo) { return; }\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            mc = {"version": "5.0", "statement": "MQTT-1.0.0-1", "assertion": "ok", "mutant": {"runtime": "foo"}}
+            md0 = review_hashes.DigestIndex(scratch).mutant_digest(mc)
+            self.assertIsNotNone(md0)
+            (msrc / "site.rs").write_text(
+                (msrc / "site.rs").read_text(encoding="utf-8").replace("x == 1", "x == 2"),
+                encoding="utf-8",
+            )
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).mutant_digest(mc), md0)
+
+            # 8. Lexical namespace shadowing: inside `nested`, `nested::a::check` shadows crate-root `a::check`.
+            (tdir / "shadow.rs").write_text(
+                'mod a { pub fn check() { assert!(false, "conformance-assert: ok"); } }\n'
+                "mod nested {\n"
+                "    mod a { pub fn check() { assert!(true); } }\n"
+                "    #[test]\n"
+                "    fn t() { a::check(); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            sc = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "package": "c", "target": "shadow", "file": "mqttiumd/crates/c/tests/shadow.rs", "test": "t", "path": "nested::t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            reachable = review_hashes.DigestIndex(scratch).witness_reachable_text(sc)
+            self.assertIsNotNone(reachable)
+            self.assertNotIn("conformance-assert: ok", reachable)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
     def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
         register_path = self.root / check.REGISTER
         register = json.loads(register_path.read_text())
