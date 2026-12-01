@@ -1,5 +1,7 @@
 //! Bounded product observations, independent of fixture-based campaign verdicts.
+use crate::writer::CommandKind;
 use mqttiumd_contract::ids::OperationId;
+use mqttiumd_store_api::UnknownCause;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -96,6 +98,39 @@ const MAX_TALLIES: usize = 96;
 /// cause and one command kind (see [`Events::emit_undecided`]).
 const UNDECIDED_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Why an answer is undecided, as a `store_result_undecided` record names
+/// it: the cause the store gave, or a test hook that withheld the store's
+/// answer and answered `PendingOrUnknown` in its place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum UndecidedCause {
+    Store(UnknownCause),
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+    Withheld,
+}
+
+impl UndecidedCause {
+    /// The name the record gives the cause.
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Store(cause) => cause.code(),
+            Self::Withheld => "answer_withheld",
+        }
+    }
+}
+
+/// Ordered by name: every cause has a name of its own.
+impl Ord for UndecidedCause {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.code().cmp(other.code())
+    }
+}
+
+impl PartialOrd for UndecidedCause {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The last `store_result_undecided` record of one cause and one command
 /// kind, and the answers counted since without a record.
 struct Coalesced {
@@ -162,9 +197,9 @@ struct Log {
     bytes: usize,
     first_seq: u64,
     tallies: BTreeMap<String, u64>,
-    /// Keyed by cause and command kind, both from fixed sets of names, so
-    /// the map stays as small as those sets.
-    undecided: BTreeMap<(&'static str, &'static str), Coalesced>,
+    /// Keyed by cause and command kind, both finite types: the map holds at
+    /// most one entry for each pair.
+    undecided: BTreeMap<(UndecidedCause, Option<CommandKind>), Coalesced>,
     /// The kind whose next record a test makes fail, once.
     #[cfg(test)]
     fail_next: Option<&'static str>,
@@ -230,10 +265,10 @@ impl Events {
     /// record as `store_result_undecided_suppressed`. Session lifecycle
     /// commands are bounded too: clients that get no CONNACK reconnect in a
     /// loop. `fields` receives the suppressed count.
-    pub fn emit_undecided(
+    pub(crate) fn emit_undecided(
         &self,
-        cause: &'static str,
-        kind: &'static str,
+        cause: UndecidedCause,
+        kind: Option<CommandKind>,
         now: Instant,
         fields: impl FnOnce(u64) -> Value,
     ) -> io::Result<()> {
@@ -684,16 +719,18 @@ mod tests {
         let path = directory.0.join("events.jsonl");
         let events = Events::open_at(&path, Level::Ops).unwrap();
         let start = Instant::now();
-        let emit = |cause: &'static str, kind: &'static str, ms: u64| {
+        let failing = UndecidedCause::Store(UnknownCause::FailingMedium);
+        let commit = UndecidedCause::Store(UnknownCause::Commit);
+        let emit = |cause: UndecidedCause, kind: CommandKind, ms: u64| {
             events
                 .emit_undecided(
                     cause,
-                    kind,
+                    Some(kind),
                     start + Duration::from_millis(ms),
                     |suppressed| {
                         json!({
-                            "command_kind": kind,
-                            "details": {"cause": cause, "suppressed": suppressed.to_string()},
+                            "command_kind": kind.name(),
+                            "details": {"cause": cause.code(), "suppressed": suppressed.to_string()},
                         })
                     },
                 )
@@ -702,20 +739,20 @@ mod tests {
         // A flood of one cause and one kind: the first answer at once, the
         // others within the interval counted.
         for ms in 0..100 {
-            emit("failing_medium", "Admission", ms);
+            emit(failing, CommandKind::Admission, ms);
         }
         // Another cause, and another kind, are pairs of their own.
-        emit("commit", "Admission", 50);
-        emit("failing_medium", "Release", 50);
+        emit(commit, CommandKind::Admission, 50);
+        emit(failing, CommandKind::Release, 50);
         // Session opens are bounded as well: a client that gets no answer
         // reconnects in a loop.
         for ms in 0..3 {
-            emit("failing_medium", "SessionOpen", ms);
+            emit(failing, CommandKind::SessionOpen, ms);
         }
         // Once the interval passed, the next answer of the pair is written
         // with the count it suppressed; the one after is counted again.
-        emit("failing_medium", "Admission", 1_000);
-        emit("failing_medium", "Admission", 1_001);
+        emit(failing, CommandKind::Admission, 1_000);
+        emit(failing, CommandKind::Admission, 1_001);
         events.flush_tallies().unwrap();
         let rows = read(&path);
         let written: Vec<(&str, &str, &str)> = rows
