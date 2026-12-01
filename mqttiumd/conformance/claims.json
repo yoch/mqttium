@@ -1362,11 +1362,14 @@
       },
       "mutant_does": "When an inbound QoS 2 publication's Message Expiry Interval has actually passed, releasing it suppresses PUBCOMP while unexpired exchanges still receive PUBCOMP",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "verdict": "sound",
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "A",
-      "finding": "the store proves copy 7 expired while copy 8 remained, but a broker that buffers PUBCOMP(7) until the publisher sends another packet passes because PINGREQ precedes the first read => after PUBREL(7), require successful same-ID PUBCOMP on a bounded passive read."
+      "reviewed": {
+        "by": "independent review, wave19",
+        "at": "fae6cade"
+      },
+      "excludes": "Excludes suppressing the successful same-identifier PUBCOMP after the message has demonstrably expired, or withholding it until the publisher sends another packet."
     },
     {
       "version": "5.0",
@@ -6293,12 +6296,15 @@
       },
       "mutant_does": "A PINGREQ pipelined behind CONNECT is answered before the CONNACK",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "verdict": "sound",
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "A",
-      "finding": "the mutant produces [Closed, Closed], which contains no packet sent before CONNACK and therefore establishes no ordering violation => hold session-open pending with a test hook and require the mutant transcript to contain an actual PINGRESP or queued PUBLISH before a successful CONNACK.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave19",
+        "at": "fae6cade"
+      },
+      "excludes": "Excludes sending a pipelined PINGRESP before a successful CONNACK on a fresh or resumed connection, or replaying a queued PUBLISH before the resumed CONNACK."
     },
     {
       "version": "5.0",
@@ -6794,10 +6800,10 @@
       "mutant_does": "A malformed packet of a connected client leaves its connection open after DISCONNECT 0x81",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "source": "audit:certify-wave19 (fae6cade)"
       },
       "needs": "A",
-      "finding": "the 500 ms clock starts after DISCONNECT is read, so a delayed read can credit the 1.5 s Keep Alive closure to the malformed packet or protocol error => use one deadline from before sending the offending packet through receipt of the expected reason and raw EOF/reset.",
+      "finding": "a broker can send the expected DISCONNECT and leave closure to Keep Alive: if the reader is suspended during its final peek, it can credit the later EOF because it never rechecks the deadline after the read => reuse connect_wire.rs\u2019s deadline-checked frame reader and raw_close_by after the refusal.",
       "severity": "S"
     },
     {
@@ -6928,10 +6934,10 @@
       "mutant_does": "A finite Session Expiry Interval is read as never",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "A",
-      "finding": "a broker can retain the expired session throughout the idle poll and discard it on the next matching PUBLISH because the witness ignores the returned snapshot => assert absence of the original session, route, and debt in that snapshot before publishing, then retain the post-publication check."
+      "needs": "B",
+      "finding": "a broker that expires one-second sessions but retains other finite sessions indefinitely passes => run the same pre-publication store assertion at a second finite interval, keeping one second as the smallest positive interval."
     },
     {
       "version": "5.0",
@@ -6951,10 +6957,10 @@
       "mutant_does": "The Receive Maximum of a CONNECT is not read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "B",
-      "finding": "a broker can pass both mixed-QoS orders at maximum 1 yet clear every outstanding slot on one negative PUBREC => fill a maximum-2 window with one packet of each QoS, send PUBREC 0x80 for the QoS 2 packet, and verify at most one replacement while QoS 1 remains unanswered.",
+      "needs": "A",
+      "finding": "at maximum 2 a broker can send a third PUBLISH before the negative PUBREC and still pass: the first replacement count starts after PUBREC and credits that buffered packet to the newly freed slot => fence and assert zero replacements before PUBREC, then count separately after it.",
       "severity": "S"
     },
     {
@@ -6974,12 +6980,15 @@
       },
       "mutant_does": "A positive PUBREC gives the delivery's Receive Maximum slot back before its PUBCOMP",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave17 (f8db6983)"
+        "verdict": "sound",
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "A",
-      "finding": "the maximum-2 case counts replacements before and after PUBCOMP together, so one premature replacement can consume the allowance for the later PUBCOMP and pass => require zero replacements through both positive PUBRECs and PUBRELs before sending PUBCOMP, then count replacements separately.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave19",
+        "at": "fae6cade"
+      },
+      "excludes": "Excludes releasing a QoS 2 slot on successful PUBREC before PUBCOMP at maxima 1 and 2, or releasing both occupied slots on one PUBCOMP."
     },
     {
       "version": "5.0",
@@ -7184,11 +7193,14 @@
       },
       "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH carries identifier 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave18 (f8db6983)"
+        "verdict": "sound",
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "A",
-      "finding": "a broker sends the QoS 1 messages at QoS 2 and passes because the witness checks identifiers, payloads and DUP but never checks the outgoing QoS bits => compare each first-send header and replay header with the QoS expected for that payload."
+      "reviewed": {
+        "by": "independent review, wave19",
+        "at": "fae6cade"
+      },
+      "excludes": "Excludes sharing an outstanding identifier, sending a fresh QoS 1 payload at the wrong QoS or with DUP set, or replaying an unanswered payload with changed QoS, changed identifier or DUP clear."
     },
     {
       "version": "5.0",
@@ -7636,10 +7648,10 @@
       "mutant_does": "A send quota at zero still sends one PUBLISH",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave18 (f8db6983)"
+        "source": "audit:certify-wave19 (fae6cade)"
       },
       "needs": "B",
-      "finding": "a broker decrements quota on QoS 1 sends only and passes because QoS 1 always occupies the sole slot => occupy it with an unanswered QoS 2 delivery and check that subsequent QoS 1 and QoS 2 deliveries both wait."
+      "finding": "a FIFO broker that admits a second QoS 2 delivery behind an unanswered QoS 2 delivery can pass [2,1,2] because the blocked QoS 1 head hides the second QoS 2 => add [2,2] and verify that only the first delivery appears before acknowledgement."
     },
     {
       "version": "3.1.1",
@@ -7791,11 +7803,14 @@
       },
       "mutant_does": "A session without a connection gets no copy",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave18 (f8db6983)"
+        "verdict": "sound",
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "A",
-      "finding": "a broker queues copies for publications received over MQTT 5 but omits them when accepting a 3.1.1 PUBLISH => publish over level 4, require its matching PUBACK, and retain the two per-session store checks before reconnect."
+      "reviewed": {
+        "by": "independent review, wave19",
+        "at": "fae6cade"
+      },
+      "excludes": "Excludes acknowledging a 3.1.1 publication while omitting its stored copy from either of two matching offline sessions, or failing to deliver either copy on resume."
     },
     {
       "version": "3.1.1",
@@ -8045,11 +8060,14 @@
       },
       "mutant_does": "The writer gives a held MQTT 5 PUBLISH the Message Expiry Interval as received, not the remaining one",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave18 (f8db6983)"
+        "verdict": "sound",
+        "source": "audit:certify-wave19 (fae6cade)"
       },
-      "needs": "B",
-      "finding": "a broker always subtracts elapsed time from 600 regardless of the received interval and passes both holds => also send a short, still-live interval and compute the expected range from that publication\u2019s own value."
+      "reviewed": {
+        "by": "independent review, wave19",
+        "at": "fae6cade"
+      },
+      "excludes": "Excludes forwarding either the 10-second or 600-second publication with an expiry outside the remaining range calculated from its own interval and measured wait."
     },
     {
       "version": "5.0",

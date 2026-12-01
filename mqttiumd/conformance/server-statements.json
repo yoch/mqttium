@@ -1229,7 +1229,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::the_connack_comes_before_any_other_packet`): a CONNECT and a PINGREQ in one write are answered CONNACK 0x00, then PINGRESP (`connack-first`). Runtime mutant `pingreq-before-connack`. Previous note: With CONNECT and a second packet in one write, nothing is sent before the CONNACK."
       },
       {
@@ -2001,7 +2001,7 @@
         ],
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_held_copy_is_delivered_with_its_remaining_message_expiry`): a QoS 1 publication with Message Expiry Interval 600 s, held 2.2 s for an offline session, is delivered on resume with an interval of at least 590 and less than 600 (`message-expiry-decremented`). Runtime mutant `message-expiry-as-received` at the writer's last decision (`net.rs:prepare_expiry`, which overwrites the interval the encoder computed). The encoder also computes the remaining interval when the frame is built: a frame built and written at once shows no difference between the two, so the mutant sits where the value is final. Previous note: The writer replaces the interval by the remaining lifetime at the first byte it sends.",
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-3.3.2-7",
@@ -4088,7 +4088,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified by the core witness `message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl` (design 9), QoS 2 with and without retain: PUBREC(7, Success) is written after the admission commits; the clock passes the message's expiry (2 s seen at 10 s, now 20 s); the late PUBREL(7) gives a release of that exchange, and its commit is answered by exactly one successful PUBCOMP(7), with no new admission and no exchange left (`pubcomp-after-expiry`; diff mutant `MQTT-4.3.3-13.mutant`: under a running message clock the release ends without PUBCOMP). The SQLite zero-TTL witness `zero_replacement_at_capacity_and_qos2_continuation` stays as the evidence that expiry removed the application message. Previous note: An expired inbound QoS 2 message keeps its exchange until PUBREL and PUBCOMP."
       },
       {
@@ -6912,7 +6912,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_outgoing_identifiers_are_non_zero_and_unused`, level 4): the two unacknowledged QoS 1 deliveries carry distinct identifiers (`legacy-identifiers-unused`). Runtime mutant `legacy-outgoing-identifier-constant`. Previous note: Core level: a new delivery draws an unused identifier, is first sent with DUP 0 and stays owed until its PUBACK. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -7043,7 +7043,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_message_is_added_to_a_legacy_offline_session`, level 4): a CleanSession 0 session subscribed at QoS 1 and left by DISCONNECT; a QoS 1 publication taken meanwhile is delivered after the reconnection, within 40 marker rounds (`legacy-offline-session-gets-message`). Core diff mutant `MQTT-4.5.0-1.mutant` (shared with 5.0). Previous note: A QoS 1 publication is stored for the matching offline session and delivered at reconnection. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
