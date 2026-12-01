@@ -426,7 +426,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_without_a_session_creates_a_new_one`): a CONNECT with Clean Start 0, Session Expiry 300 s and a ClientID no session has is answered by a success CONNACK with Session Present 0 (`new-session-created`), and the next connection of that ClientID with Clean Start 0 resumes it (Session Present 1). Core diff mutant `MQTT-3.1.2-6.mutant` (`owner/sessions.rs:plan_session_open`): such a CONNECT creates no session and is refused with CONNACK 0x80. Previous note: An unknown ClientID with Clean Start 0 gets a new session and Session Present 0."
       },
       {
@@ -638,7 +638,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_user_name_without_its_flag_is_refused_then_closed`): a CONNECT with User Name Flag 0 followed by a User Name string gets no success CONNACK and is closed (`user-name-absent`). Runtime mutant `user-name-without-flag-read` (`codec::client_connect`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
@@ -665,7 +665,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_password_without_its_flag_is_refused_then_closed`): a CONNECT with Password Flag 0 followed by a Password (binary, not UTF-8) gets no success CONNACK and is closed (`password-absent`). Runtime mutant `password-without-flag-read`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect) Fields are read according to the flags and any byte left over is `TrailingFields`, malformed. Not asserted."
       },
       {
@@ -812,7 +812,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_too_large_delivery_is_discarded_as_if_completed`, last wave of lot 13): a subscriber of Maximum Packet Size 128 and Receive Maximum 1 is sent a 300-byte QoS 1 message, then a short one. The large PUBLISH is never read (`too-large-not-sent`; diff mutant `MQTT-3.1.2-25-sent.mutant` lifts both size tests, the core's in `owner/pubsub.rs:plan_delivery_emit` and the writer's in `runtime/sink.rs`, since either alone stops it), and the delivery behaves as completed: the short one is read within forty marker rounds, the Receive Maximum slot not held (`discarded-as-completed`; core diff mutant `MQTT-3.1.2-25.mutant`: the too large delivery stays owed). Previous note: A QoS 1 or 2 delivery whose PUBLISH would exceed the client's Maximum Packet Size is not sent and ends through the FinishDelivery guarded by its claim; the connection stays open and the next delivery is sent (record 0025 as amended). The core tests cover QoS 1 and 2, with and without Message Expiry; the cited runtime and executable tests cover QoS 1 and 2 on the wire."
       },
       {
@@ -930,7 +930,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::distinct_client_ids_name_distinct_sessions`): a session of session-alpha (expiry 300 s) is kept; a Clean Start 0 CONNECT of session-beta (same first 7 bytes) gets Session Present 0 (`client-id-identifies-session`). Runtime mutant `client-id-prefix`. Previous note: The session found at reconnection, with its subscription and queued messages, is the one of the ClientID."
       },
       {
@@ -1161,7 +1161,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_is_processed_both_ways`): a session (expiry 300 s) reconnected with Clean Start 0 gets Session Present 1, then with Clean Start 1 Session Present 0 (`clean-start-processed`). Runtime mutant `clean-start-inverted`. Previous note: Both values of Clean Start are exercised against a stored session."
       },
       {
@@ -1692,7 +1692,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_removes_the_retained_message`, SQLite store): after a retained r/c then an empty retained r/c, a new subscriber reads first the live publication sent after its SUBACK, no retained message (`cleared-no-retained`). Store diff mutant `MQTT-3.3.1-10.mutant` (shared with the 3.1.1 row): the empty PUBLISH leaves the retained message. The live zero-length delivery to existing targets stays cited below. Previous note: Store level: an empty retained publication removes the stored value and is still published live."
       },
       {
@@ -1712,7 +1712,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_empty_retained_publish_is_not_stored`): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first: neither the old message nor an empty one is held. The diff keeps the old one; a store that kept the empty message would replay it the same way (`empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -2842,7 +2842,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_identical_subscription_replaces_the_existing_one`): a subscription of q/t at QoS 1 then the same filter at QoS 0: a QoS 1 publication is delivered at QoS 0 (`subscription-replaced`). Core and store diff mutant `MQTT-3.8.4-3-v5-options.mutant` (the existing route keeps its QoS and options, in the route index and in the store row). The retained replay of the replacement is witnessed by MQTT-3.8.4-4. Previous note: Core level: subscribing again to the same filter leaves one route with the last QoS and options."
       },
       {
@@ -3120,7 +3120,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_unsubscribe_filter_is_compared_character_by_character`): with uc/+ subscribed, an UNSUBSCRIBE of uc/t is answered 0x11 and a publication on uc/t is still delivered, before the marker (`unsubscribe-exact-match`). Runtime mutant `unsubscribe-filter-generalized`. Previous note: Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#` and answers 0x11; the exact filter removes it."
       },
       {
@@ -3944,7 +3944,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire for the QoS 2 sender the statement is about (`crates/mqttiumd/tests/resume_phases_wire.rs::a_sent_qos2_publish_is_not_expired_on_resume`): two QoS 2 PUBLISH packets with Message Expiry 1 s are sent to a persistent subscriber; it answers neither X nor (after its PUBREC and the PUBREL) the release of Y, and resumes after 2.5 s on the same process: X is sent again as a DUP PUBLISH with its identifier (`sent-qos2-publish-not-expired`, core diff mutant `MQTT-4.3.3-7.mutant`: a started delivery not yet awaiting PUBCOMP is subject to expiry) and the PUBREL of Y again (`released-qos2-not-expired`, core diff mutant `MQTT-4.3.3-7-released.mutant`: a delivery awaiting PUBCOMP is subject to expiry), both before a fresh marker (`owner/deliveries.rs:expiry_allows_send`). Regraded in the last wave of lot 13: the row was certified until then with a QoS 1 witness (`a_sent_publish_is_not_expired_on_resume`, kept as complementary evidence without a claim), which does not reach the statement's QoS 2 sender. Not exercised: the remaining interval the writer gives a started frame (`net.rs:prepare_expiry`), and a resume after a restart."
       },
       {
@@ -4416,7 +4416,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::matching_does_not_normalize_a_topic_name`): a subscriber of n/U+00E9 (composed) reads, before a fence, only the publication on the composed name, not the one on n/e U+0301 (decomposed, canonically equivalent) (`no-normalization`). Runtime mutant `topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `é/#` the topic `e/x`."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::matching_does_not_normalize_a_topic_name`): a subscriber of n/U+00E9 (composed) reads, before a fence, only the publication on the composed name, not the one on n/e U+0301 (decomposed, canonically equivalent) (`no-normalization`). Runtime mutant `topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `\u00e9/#` the topic `e/x`."
       },
       {
         "id": "MQTT-4.8.2-1",
@@ -5247,7 +5247,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire at level 4 for both halves. DISCONNECT (`crates/mqttiumd/tests/strings_will_wire.rs::the_legacy_will_is_removed_after_disconnect`): a level-4 connection with a Will (CleanSession 1) sends DISCONNECT; the session ends with it and 40 marker rounds show only markers (`legacy-will-removed-after-disconnect`, runtime mutant `legacy-will-kept-after-disconnect`). Once published (`a_published_legacy_will_is_removed`, last wave of lot 13): a level-4 Will is published when its connection is lost, then 40 more marker rounds read no second copy (`legacy-will-removed-once-published`, store diff mutant `MQTT-3.1.2-10-published.mutant`, shared with the MQTT 5.0 row: the deciding store code is the same). Previous note: The stored Will is gone after a DISCONNECT and after its publication."
       },
       {
@@ -5283,7 +5283,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::a_legacy_connection_without_a_will_publishes_none_when_lost`, level 4): a control connection with a Will, lost, shows its Will within 40 marker rounds (guard); a connection without the Will Flag, lost the same way, leaves 40 rounds of markers only (`no-will-no-publication`). Runtime mutant `legacy-will-without-flag`. The absence is bounded by the rounds the control needed, not proven for all time. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:finish_close) Without a Will no Will operation is opened for the connection; no test asserts the absence of a publication at its end."
       },
       {
@@ -5647,7 +5647,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_legacy_connect_with_the_reserved_flag_is_closed_without_connack`): a level-4 CONNECT with the reserved connect flag set is closed without any packet, no CONNACK (`malformed-connect-no-connack`). Runtime mutant `legacy-malformed-connect-answered` (`runtime.rs`, refusal path): the malformed CONNECT gets a response limit and a CONNACK refusal is written before the close. The other malformed level-4 CONNECTs of the same file (Will bits and fields without the flag, ill-formed strings) are closed the same way. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/codec.rs:client_connect, mqttiumd/crates/mqttiumd/src/runtime.rs:packet_at) A malformed CONNECT carries no validated response limit, so nothing is written and the connection is closed. No test asserts the absence of a CONNACK for a malformed 3.1.1 CONNECT."
       },
       {
@@ -6110,7 +6110,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_empty_retained_publish_is_not_stored`, level 4): after a retained message and an empty retained PUBLISH on r/c, a new subscriber gets the live publication first (`legacy-empty-retained-not-stored`). Diff mutant `MQTT-3.3.1-10.mutant` (shared). Previous note: Store level: after the empty publication the retained table is empty."
       },
       {
@@ -6601,7 +6601,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_unsubscribe_filter_is_compared_character_by_character`, level 4): with uc/+ subscribed, an UNSUBSCRIBE of uc/t is acknowledged and a publication on uc/t is still delivered, before the marker (`legacy-unsubscribe-exact-match`). Runtime mutant `legacy-unsubscribe-filter-generalized`. Previous note: Core level: UNSUBSCRIBE `a/+` leaves the subscription `a/#`; the exact filter removes it."
       },
       {
@@ -6936,7 +6936,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message`, level 4): a 3.1.1 publisher: a QoS 1 PUBLISH of identifier 5 is answered PUBACK 5; a second QoS 1 PUBLISH of identifier 5 is answered PUBACK 5 and delivered as a new message (both payloads within 40 marker rounds) (`legacy-qos1-reuse-is-new`). Runtime mutant `legacy-reused-qos1-identifier-dropped`. Previous note: Partial (lot 13 slice 4): the legacy encoder echoes a supplied PUBACK identifier and the core admits distinct same-identifier publications (cited). Not certified: the deciding code is the core's identifier admission, shared with MQTT 5; a mutant treating a reused QoS 1 identifier after PUBACK as a duplicate needs state the owner does not keep (a diff that adds it), not written this wave. Previous note: PUBACK carries the identifier of the PUBLISH after the durable admission, and a reused identifier is a new publication."
       },
       {
@@ -7352,7 +7352,7 @@
         ],
         "evidence_kind": "direct",
         "certification": "killed-unreviewed",
-        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::legacy_matching_does_not_normalize_a_topic_name`, level 4): as the 5.0 row (`legacy-no-normalization`). Runtime mutant `legacy-topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `é/#` the topic `e/x`."
+        "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::legacy_matching_does_not_normalize_a_topic_name`, level 4): as the 5.0 row (`legacy-no-normalization`). Runtime mutant `legacy-topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `\u00e9/#` the topic `e/x`."
       },
       {
         "id": "MQTT-4.8.0-1",
