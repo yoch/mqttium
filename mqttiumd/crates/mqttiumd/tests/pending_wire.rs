@@ -1521,53 +1521,56 @@ fn unacknowledged_publishes_stay_within_the_receive_maximum() {
         );
     }
     // At the maximum of 2, one delivery of each QoS fills the window. A
-    // PUBREC 0x80 ends the QoS 2 exchange alone: while the QoS 1 delivery
-    // stays unanswered, one of the two publications queued may follow, not
-    // both.
-    let broker = Broker::start();
-    let mut subscriber = receive_maximum_subscriber(&broker, 2, b"rm-negative");
-    let mut publisher = connected(&broker, V5, b"rm-publisher");
-    for (id, qos) in (1..).zip([1, 2, 1, 2]) {
-        publish_at(&mut publisher, qos, id, b"rm/t", b"q");
+    // negative PUBREC (tested at the 0x80 boundary and at 0x97) ends the
+    // QoS 2 exchange alone: while the QoS 1 delivery stays unanswered, one
+    // of the two publications queued may follow, not both.
+    for reason in [0x80u8, 0x97u8] {
+        let broker = Broker::start();
+        let subscriber_id = format!("rm-negative-{reason:02x}");
+        let mut subscriber = receive_maximum_subscriber(&broker, 2, subscriber_id.as_bytes());
+        let mut publisher = connected(&broker, V5, b"rm-publisher");
+        for (id, qos) in (1..).zip([1, 2, 1, 2]) {
+            publish_at(&mut publisher, qos, id, b"rm/t", b"q");
+        }
+        let window = [
+            unanswered(&mut subscriber, V5),
+            unanswered(&mut subscriber, V5),
+        ];
+        let qos = window.each_ref().map(|read| (read.first >> 1) & 3);
+        assert!(
+            qos.contains(&1) && qos.contains(&2),
+            "conformance-guard: window-of-each-qos ({qos:?})"
+        );
+        let ended = window
+            .iter()
+            .find(|read| (read.first >> 1) & 3 == 2)
+            .and_then(|read| read.packet_id)
+            .expect("conformance-guard: qos-2-identifier");
+        // Fence before sending the negative PUBREC: neither of the two queued
+        // publications may arrive while both slots are still occupied.
+        let mut early = 0;
+        for _ in 0..4 {
+            early += marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            early, 0,
+            "conformance-assert: within-receive-maximum ({early} sent before PUBREC {reason:#04x} with both slots occupied, maximum 2)"
+        );
+        let mut pubrec = ended.to_be_bytes().to_vec();
+        pubrec.push(reason);
+        subscriber.send(&packet(0x50, &pubrec));
+        let mut replacements = 0;
+        for _ in 0..10 {
+            replacements +=
+                marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            replacements <= 1,
+            "conformance-assert: within-receive-maximum ({replacements} sent after a PUBREC {reason:#04x} with the QoS 1 delivery unanswered, maximum 2)"
+        );
     }
-    let window = [
-        unanswered(&mut subscriber, V5),
-        unanswered(&mut subscriber, V5),
-    ];
-    let qos = window.each_ref().map(|read| (read.first >> 1) & 3);
-    assert!(
-        qos.contains(&1) && qos.contains(&2),
-        "conformance-guard: window-of-each-qos ({qos:?})"
-    );
-    let ended = window
-        .iter()
-        .find(|read| (read.first >> 1) & 3 == 2)
-        .and_then(|read| read.packet_id)
-        .expect("conformance-guard: qos-2-identifier");
-    // Fence before sending PUBREC 0x80: neither of the two queued publications
-    // may arrive while both slots are still occupied.
-    let mut early = 0;
-    for _ in 0..4 {
-        early += marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(
-        early, 0,
-        "conformance-assert: within-receive-maximum ({early} sent before PUBREC 0x80 with both slots occupied, maximum 2)"
-    );
-    let mut pubrec = ended.to_be_bytes().to_vec();
-    pubrec.push(0x80);
-    subscriber.send(&packet(0x50, &pubrec));
-    let mut replacements = 0;
-    for _ in 0..10 {
-        replacements +=
-            marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(
-        replacements <= 1,
-        "conformance-assert: within-receive-maximum ({replacements} sent after a PUBREC 0x80 with the QoS 1 delivery unanswered, maximum 2)"
-    );
 }
 
 #[test]
