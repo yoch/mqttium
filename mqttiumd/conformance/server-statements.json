@@ -1109,7 +1109,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_client_id_not_granted_to_the_certificate_is_refused_then_closed`): on the mTLS listener (demonstration PKI, openssl s_client), the granted ClientID is accepted (control); a ClientID the certificate is not granted gets CONNACK 0x87 (guard) and the TLS stream ends within 1 s; under the mutant only the 3 s CONNECT deadline closes it (`unauthorized-client-id-closed`). Runtime mutant `authorization-refusal-kept-open`. (`runtime.rs:authorization_refusal`). A mutant that skips the check instead stalls the session open until that deadline (no CONNACK): a crash class, not used. The Will topic refusal and the plaintext listener are not exercised. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_client) On the mTLS listener a ClientID or Will topic not granted to the certificate gets CONNACK 0x87 and the connection is closed. The policy is unit-tested, the refusal path is not; the plaintext listener authenticates nobody."
       },
       {
@@ -3378,7 +3378,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_refusal_pipelined_behind_connect_comes_after_the_connack`): a CONNECT and a malformed SUBSCRIBE (options 0xC0) in one write are answered with a CONNACK below 0x80, then a DISCONNECT >= 0x80 or a close. Observed, allowed: a SUBSCRIBE with fixed-header flags 0000 pipelined the same way closes the connection with no packet (header-level refusal; no DISCONNECT is sent) (`connack-before-disconnect`). Runtime mutant `disconnect-before-connack`. Previous note: A refusal of a packet pipelined behind CONNECT waits: the client reads CONNACK 0x00, then DISCONNECT. Regrade wave of lot 13: a refused CONNECT (reserved flag; Will QoS 2) is answered by a refusing CONNACK or a close, never a DISCONNECT (`pending_wire.rs::a_refused_connect_is_answered_by_no_disconnect`, `no-disconnect-before-connack`, runtime mutant `refused-connect-disconnect`)."
       },
       {
@@ -3523,7 +3523,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_server_disconnect_is_followed_by_the_close`): a connected client (Keep Alive 1 s) sends a SUBSCRIBE with options QoS 3: DISCONNECT 0x82, then the close within 500 ms (`disconnect-then-close`). Runtime mutant `protocol-error-disconnect-kept-open`. Previous note: After the broker's DISCONNECT has been written the connection is closed."
       },
       {
@@ -3713,7 +3713,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "certified",
+        "certification": "killed-unreviewed",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): the two unacknowledged QoS 1 deliveries carry distinct identifiers. The other duties of the sender are witnessed by MQTT-4.3.2-2 (QoS 1, DUP 0) and MQTT-3.3.1-1 (resent, DUP 1) (`identifiers-unused`). Runtime mutant `outgoing-identifier-constant`. Previous note: Core level: each new delivery draws an identifier that no unfinished claim holds."
       },
       {

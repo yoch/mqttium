@@ -420,6 +420,7 @@ class Checker(unittest.TestCase):
         directory = self.receipt_dir()
         codec = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
         codec.write_text("fn x() { changed() }\n")
+        self.assertTrue(any("uncommitted changes" in e for e in self.errors(directory)))
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "product changed")
         self.assertTrue(any("stale (crates_tree" in e for e in self.errors(directory)))
         empty = Path(tempfile.mkdtemp())
@@ -656,6 +657,167 @@ class Checker(unittest.TestCase):
         self.assertEqual(len(stale_claims), 1, stale_claims)
         rt_path.write_text(saved_rt, encoding="utf-8")
         self.assertEqual(self.errors(), [])
+
+        # 7. Editing mutant::with_alias (callee of codec.rs:2697) demotes publish-alias-zero,
+        #    and editing shared selection logic (`active`) demotes runtime mutants.
+        mut_path = self.root / "mqttiumd/crates/mqttiumd/src/mutant.rs"
+        saved_mut = mut_path.read_text(encoding="utf-8")
+        self.assertIn("pub fn with_alias(", saved_mut)
+        mut_path.write_text(
+            saved_mut.replace("pub fn with_alias(", "pub fn with_alias(/* edited */", 1),
+            encoding="utf-8",
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("alias-never-zero" in e and "reviewed is stale (mutant changed" in e for e in errors),
+            errors,
+        )
+        mut_path.write_text(
+            saved_mut.replace("pub fn active(mutant: Mutant) -> bool {", "pub fn active(mutant: Mutant) -> bool { /* edited */", 1),
+            encoding="utf-8",
+        )
+        errors = self.errors()
+        self.assertTrue(any("reviewed is stale (mutant changed" in e for e in errors), errors)
+        mut_path.write_text(saved_mut, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 8. Adding #[cfg(target_arch = "aarch64")] above a mutant site demotes it,
+        #    while editing the standalone `if flags & 0x40 != 0` after codec.rs:699 does NOT.
+        saved_codec = codec_path.read_text(encoding="utf-8")
+        self.assertIn("if flags & 0x40 != 0 {", saved_codec)
+        codec_path.write_text(
+            saved_codec.replace("if flags & 0x40 != 0 {", "if flags & 0x40 != 0 { /* benign */", 1),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.errors(), [])
+        alias_site = '#[cfg(feature = "mutants")]\n    if version == Version::V5'
+        self.assertIn(alias_site, saved_codec)
+        codec_path.write_text(
+            saved_codec.replace(alias_site, '#[cfg(target_arch = "aarch64")]\n    ' + alias_site, 1),
+            encoding="utf-8",
+        )
+        errors = self.errors()
+        self.assertTrue(
+            any("alias-never-zero" in e and "reviewed is stale (mutant changed" in e for e in errors),
+            errors,
+        )
+        codec_path.write_text(saved_codec, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 9. Changing claim selector fields (target / path / features) demotes the review.
+        claims_path = self.root / check.CLAIMS
+        saved_claims_txt = claims_path.read_text(encoding="utf-8")
+        data = json.loads(saved_claims_txt)
+        native_c = next(c for c in data["claims"] if c["witness"]["kind"] == "native" and "reviewed" in c)
+        native_c["witness"]["target"] = "other_target"
+        claims_path.write_text(json.dumps(data), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any(native_c["assertion"] in e and "reviewed is stale (witness changed" in e for e in errors),
+            errors,
+        )
+        claims_path.write_text(saved_claims_txt, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 10. Unavailable digest fails closed (ambiguous short test name in two modules
+        #     without a unique qualified path) and `claim_status` never certifies when None.
+        self.assertNotEqual(check.claim_status(target, actual=(None, target["reviewed"]["mutant"])), "certified")
+        self.assertNotEqual(check.claim_status(target, actual=(None, None)), "certified")
+        dup_file = self.root / target["witness"]["file"]
+        dup_saved = dup_file.read_text(encoding="utf-8")
+        dup_file.write_text(
+            dup_saved + f"\nmod dup_shadow {{ #[test] fn {target['witness']['test']}() {{}} }}\n",
+            encoding="utf-8",
+        )
+        # Drop qualified `path` on the claim so the duplicate short name is ambiguous -> fails closed!
+        data = json.loads(saved_claims_txt)
+        for c in data["claims"]:
+            if c["witness"].get("test") == target["witness"]["test"]:
+                c["witness"].pop("path", None)
+        claims_path.write_text(json.dumps(data), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any("witness (unavailable)" in e and "could not be resolved uniquely" in " | ".join(errors) for e in errors),
+            errors,
+        )
+        dup_file.write_text(dup_saved, encoding="utf-8")
+        claims_path.write_text(saved_claims_txt, encoding="utf-8")
+        self.assertEqual(self.errors(), [])
+
+        # 11. Backfilling current hashes under an older reviewed.at commit is refused when commit exists in git.
+        head_before = subprocess.run(
+            ["git", "rev-parse", "--short=8", "HEAD"],
+            cwd=self.root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        wire_path.write_text(saved_wire + "\n# post-review edit\n", encoding="utf-8")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "edit wire witness")
+        new_w, new_m = check.review_digests(self.root, wire_claim)
+        data = json.loads(claims_path.read_text(encoding="utf-8"))
+        for c in data["claims"]:
+            if c["witness"].get("file") == wire_claim["witness"]["file"] and "reviewed" in c:
+                cw, cm = check.review_digests(self.root, c)
+                c["reviewed"]["at"] = head_before
+                c["reviewed"]["witness"] = cw
+                c["reviewed"]["mutant"] = cm
+        claims_path.write_text(json.dumps(data), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any("do not backfill hashes under an older commit" in e for e in errors),
+            errors,
+        )
+
+    def test_review_hashes_raw_string_and_external_mod_and_called_test(self):
+        """Raw strings cannot forge #[test]; external `mod` files and called
+        sibling #[test] functions are bound; unresolvable `mod` fails closed."""
+        import review_hashes  # noqa: PLC0415
+
+        scratch = Path(tempfile.mkdtemp())
+        try:
+            tests_dir = scratch / "mqttiumd/crates/demo/tests"
+            tests_dir.mkdir(parents=True)
+            helper = tests_dir / "support.rs"
+            helper.write_text("pub fn check() { assert!(true, \"conformance-assert: ok\"); }\n", encoding="utf-8")
+            witness = tests_dir / "w.rs"
+            witness.write_text(
+                'mod support;\n'
+                'const RAW: &str = r#"#[test]\nfn decoy() { let a = 1; }"#;\n'
+                '#[test]\nfn called_sibling() { let _ = RAW; support::check(); }\n'
+                '#[test]\nfn target_test() { called_sibling(); }\n'
+                '#[test]\nfn unrelated_test() { assert!(true); }\n',
+                encoding="utf-8",
+            )
+            claim = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "file": "mqttiumd/crates/demo/tests/w.rs", "test": "target_test"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            d0 = review_hashes.DigestIndex(scratch).witness_digest(claim)
+            self.assertIsNotNone(d0)
+            # Editing unrelated_test leaves digest unchanged.
+            witness.write_text(witness.read_text().replace("assert!(true);", "assert!(1 == 1);"), encoding="utf-8")
+            self.assertEqual(review_hashes.DigestIndex(scratch).witness_digest(claim), d0)
+            # Editing raw string decoy changes digest (NOT stripped as sibling test).
+            witness.write_text(witness.read_text().replace("let a = 1;", "let a = 2;"), encoding="utf-8")
+            d1 = review_hashes.DigestIndex(scratch).witness_digest(claim)
+            self.assertNotEqual(d1, d0)
+            # Editing called_sibling changes digest (NOT stripped).
+            witness.write_text(witness.read_text().replace("let _ = RAW;", "let _x = RAW;"), encoding="utf-8")
+            d2 = review_hashes.DigestIndex(scratch).witness_digest(claim)
+            self.assertNotEqual(d2, d1)
+            # Editing external support.rs changes digest.
+            helper.write_text("pub fn check() { /* weakened */ }\n", encoding="utf-8")
+            d3 = review_hashes.DigestIndex(scratch).witness_digest(claim)
+            self.assertNotEqual(d3, d2)
+            # Removing support.rs fails closed (returns None).
+            helper.unlink()
+            self.assertIsNone(review_hashes.DigestIndex(scratch).witness_digest(claim))
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
     def test_an_assertion_citation_on_a_row_that_is_not_certified_is_refused(self):
         register_path = self.root / check.REGISTER

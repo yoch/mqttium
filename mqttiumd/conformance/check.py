@@ -376,11 +376,22 @@ def claim_witness(claim: dict) -> str:
     return f"{witness.get('file')}::{witness.get('test')}"
 
 
+def _git_commit_exists(root: Path, revision: str) -> bool:
+    proc = subprocess.run(
+        ["git", "cat-file", "-e", f"{revision}^{{commit}}"],
+        cwd=root,
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def check_claims(
     root: Path,
     claims: list[dict],
     errors: list[str],
     digests_out: dict | None = None,
+    history_bad_out: set | None = None,
 ) -> dict:
     """Every claim of `claims.json`: its witness defines the assertion for
     the statement, and its mutant is a product-only patch. Returns the
@@ -390,6 +401,8 @@ def check_claims(
         return keyed
     gate_run, wire_witness, review_hashes = _gate(root)
     digest_index = review_hashes.DigestIndex(root)
+    git_indices: dict[str, object] = {}
+    commit_present: dict[str, bool] = {}
     for index, claim in enumerate(claims):
         where = f"claim {index + 1}"
         try:
@@ -403,8 +416,27 @@ def check_claims(
         actual = digest_index.for_claim(claim)
         if digests_out is not None:
             digests_out[key] = actual
+        history_ok = True
+        reviewed = claim.get("reviewed")
+        if _reviewed_well_formed(reviewed):
+            rev_at = reviewed["at"]
+            if rev_at not in commit_present:
+                commit_present[rev_at] = _git_commit_exists(root, rev_at)
+            if commit_present[rev_at]:
+                if rev_at not in git_indices:
+                    git_indices[rev_at] = review_hashes.DigestIndex(root, revision=rev_at)
+                at_actual = git_indices[rev_at].for_claim(claim)
+                bad_at = _reviewed_stale(reviewed, at_actual)
+                if bad_at:
+                    history_ok = False
+                    if history_bad_out is not None:
+                        history_bad_out.add(key)
+                    errors.append(
+                        f"{where}: reviewed hashes do not match commit {rev_at} "
+                        f"({', '.join(bad_at)} differed at {rev_at}); do not backfill hashes under an older commit"
+                    )
         check_review(claim, where, errors, actual=actual)
-        check_needs(claim, where, errors, actual=actual)
+        check_needs(claim, where, errors, actual=actual, history_ok=history_ok)
         if key in keyed:
             errors.append(f"{where}: claimed twice")
         keyed[key] = claim
@@ -429,8 +461,18 @@ def check_claims(
         elif witness.get("kind") == "native":
             if not has_test(path, witness.get("test", "")):
                 errors.append(f"{where}: {witness['file']} has no test function named {witness.get('test')}")
-            elif f"conformance-assert: {assertion}" not in path.read_text(encoding="utf-8"):
-                errors.append(f"{where}: {witness['file']} never names conformance-assert: {assertion}")
+            else:
+                bound_text = digest_index.witness_bound_text(claim)
+                if bound_text is None:
+                    errors.append(
+                        f"{where}: {witness['file']}::{witness.get('test')} could not be resolved uniquely "
+                        f"(ambiguous test name or unresolved module dependency)"
+                    )
+                elif f"conformance-assert: {assertion}" not in bound_text:
+                    errors.append(
+                        f"{where}: {witness['file']}::{witness.get('test')} (and its bound helpers) "
+                        f"never names conformance-assert: {assertion}"
+                    )
         else:
             errors.append(f"{where}: a witness is wire or native")
         try:
@@ -471,9 +513,13 @@ def _reviewed_stale(reviewed: dict, actual: tuple[str | None, str | None] | None
         return []
     actual_witness, actual_mutant = actual
     stale: list[str] = []
-    if actual_witness is not None and reviewed["witness"] != actual_witness:
+    if actual_witness is None:
+        stale.append("witness (unavailable)")
+    elif reviewed["witness"] != actual_witness:
         stale.append("witness")
-    if actual_mutant is not None and reviewed["mutant"] != actual_mutant:
+    if actual_mutant is None:
+        stale.append("mutant (unavailable)")
+    elif reviewed["mutant"] != actual_mutant:
         stale.append("mutant")
     return stale
 
@@ -522,6 +568,7 @@ def check_needs(
     where: str,
     errors: list[str],
     actual: tuple[str | None, str | None] | None = None,
+    history_ok: bool = True,
 ) -> None:
     """A claim's `needs`, `finding` and `fixed`, each well formed."""
     needs, finding, fixed = claim.get("needs"), claim.get("finding"), claim.get("fixed")
@@ -544,13 +591,17 @@ def check_needs(
         ):
             errors.append(f"{where}: fixed is {{at: the fixing commit, excludes: the violating behaviour "
                           f"the new witness rules out}}")
-    if (needs is not None or fixed is not None) and is_reviewed_sound(claim, actual=actual):
+    if (needs is not None or fixed is not None) and is_reviewed_sound(claim, actual=actual, history_ok=history_ok):
         errors.append(f"{where}: a claim that needs work or awaits review carries no sound review")
 
 
-def claim_status(claim: dict, actual: tuple[str | None, str | None] | None = None) -> str:
+def claim_status(
+    claim: dict,
+    actual: tuple[str | None, str | None] | None = None,
+    history_ok: bool = True,
+) -> str:
     """certified, needs-A, needs-B, fixed (awaiting review) or unreviewed."""
-    if is_sound(claim, actual=actual):
+    if is_sound(claim, actual=actual, history_ok=history_ok):
         return "certified"
     if claim.get("fixed") is not None:
         return "fixed, awaiting review"
@@ -559,18 +610,31 @@ def claim_status(claim: dict, actual: tuple[str | None, str | None] | None = Non
     return "unreviewed"
 
 
-def is_sound(claim: dict, actual: tuple[str | None, str | None] | None = None) -> bool:
+def is_sound(
+    claim: dict,
+    actual: tuple[str | None, str | None] | None = None,
+    history_ok: bool = True,
+) -> bool:
     """Whether the claim may back a certified row: reviewed sound by an
     independent reader who recorded what the witness excludes and whose
     witness/mutant hashes still match, and nothing left to do on it."""
-    return is_reviewed_sound(claim, actual=actual) and claim.get("needs") is None and claim.get("fixed") is None
+    return (
+        is_reviewed_sound(claim, actual=actual, history_ok=history_ok)
+        and claim.get("needs") is None
+        and claim.get("fixed") is None
+    )
 
 
-def is_reviewed_sound(claim: dict, actual: tuple[str | None, str | None] | None = None) -> bool:
+def is_reviewed_sound(
+    claim: dict,
+    actual: tuple[str | None, str | None] | None = None,
+    history_ok: bool = True,
+) -> bool:
     review = claim.get("review")
     reviewed = claim.get("reviewed")
     return (
-        isinstance(review, dict)
+        history_ok
+        and isinstance(review, dict)
         and review.get("verdict") == "sound"
         and isinstance(claim.get("excludes"), str)
         and bool(claim["excludes"].strip())
@@ -605,6 +669,7 @@ def check_entry(
     keyed=None,
     certified=None,
     digests=None,
+    history_bad=None,
 ) -> None:
     if not isinstance(entry, dict):
         errors.append(f"{version}: an entry is not an object")
@@ -623,6 +688,12 @@ def check_entry(
                         actual=digests.get((claim["version"], claim["statement"], claim_witness(claim), claim["assertion"]))
                         if digests is not None
                         else None,
+                        history_ok=(
+                            (claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
+                            not in history_bad
+                            if history_bad is not None
+                            else True
+                        ),
                     )
                     for claim in claims
                 )
@@ -648,6 +719,18 @@ def check_entry(
 def check_receipts(root: Path, claims: list[dict], directory: Path, errors: list[str]) -> None:
     """Each claim of a certified row has a receipt of run.py for this tree."""
     gate_run, _, _ = _gate(root)
+    dirty = subprocess.run(
+        ["git", "status", "--porcelain", "--", "mqttiumd/crates", "mqttiumd/Cargo.lock"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if dirty.returncode == 0 and dirty.stdout.strip():
+        errors.append(
+            "receipts: working tree has uncommitted changes in mqttiumd/crates or Cargo.lock; "
+            "receipts certify committed HEAD only"
+        )
     receipts = {}
     for path in sorted(directory.glob("receipts/*.json")) + sorted(directory.glob("*.json")):
         data = read_json(path, errors, "receipt")
@@ -715,11 +798,18 @@ def validate(root: Path, receipts: Path | None = None) -> tuple[dict, list[str]]
         ids = [entry.get("id") if isinstance(entry, dict) else None for entry in entries]
         check_statement_set(version, ids, expected, errors)
     digests_by_key: dict = {}
-    keyed = check_claims(root, load_claims(root, errors), errors, digests_out=digests_by_key)
+    history_bad: set = set()
+    keyed = check_claims(
+        root,
+        load_claims(root, errors),
+        errors,
+        digests_out=digests_by_key,
+        history_bad_out=history_bad,
+    )
     certified: list[dict] = []
     for version in sources:
         for entry in versions.get(version) or []:
-            check_entry(root, version, entry, errors, keyed, certified, digests_by_key)
+            check_entry(root, version, entry, errors, keyed, certified, digests_by_key, history_bad)
     if receipts is not None:
         check_receipts(root, certified, receipts, errors)
     return register, errors
@@ -834,7 +924,7 @@ def render_section(versions: dict, status: str, title: str, meaning: str) -> lis
     return lines
 
 
-def render_claim_counts(claims: list[dict]) -> list[str]:
+def render_claim_counts(claims: list[dict], digests: dict | None = None) -> list[str]:
     """The claims of `claims.json` by their review status under the bar."""
     lines = [
         "",
@@ -851,7 +941,22 @@ def render_claim_counts(claims: list[dict]) -> list[str]:
     ]
     for status in CLAIM_STATUSES:
         counts = [
-            str(sum(1 for claim in claims if claim.get("version") == version and claim_status(claim) == status))
+            str(
+                sum(
+                    1
+                    for claim in claims
+                    if claim.get("version") == version
+                    and claim_status(
+                        claim,
+                        actual=digests.get(
+                            (claim["version"], claim["statement"], claim_witness(claim), claim["assertion"])
+                        )
+                        if digests is not None and "statement" in claim and "assertion" in claim
+                        else None,
+                    )
+                    == status
+                )
+            )
             for version in SOURCES
         ]
         lines.append(f"| {status} | " + " | ".join(counts) + " |")
