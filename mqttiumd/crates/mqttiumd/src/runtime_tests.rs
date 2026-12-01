@@ -4831,7 +4831,7 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut writer =
         Writer::spawn(path.clone(), events.clone(), hooks.clone(), cancel.clone()).unwrap();
-    let (result, cancelled_at) = thread::scope(|scope| {
+    let (result, returned_at, cancelled_at) = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
             let deadline = Instant::now() + PATIENCE;
             let mut hit = false;
@@ -4860,7 +4860,9 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
             Limits::BOUNDED,
             0,
         );
-        (result, watcher.join().unwrap())
+        // Taken before the writer's cleanup, which has a budget of its own.
+        let returned_at = Instant::now();
+        (result, returned_at, watcher.join().unwrap())
     });
     finish_startup_writer(&mut writer);
     assert!(
@@ -4868,7 +4870,7 @@ fn cancellation_during_unacknowledged_registration_never_announces_ready() {
         "the actual durable empty-prefix reply must be lost before cancellation is injected"
     );
     assert!(
-        cancelled_at.unwrap().elapsed() < Duration::from_secs(2),
+        returned_at.duration_since(cancelled_at.unwrap()) < Duration::from_secs(2),
         "cancellation must not wait for the ten-second owner retry or thirty-second registration budget"
     );
     assert!(matches!(
