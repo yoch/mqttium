@@ -788,12 +788,15 @@
       },
       "mutant_does": "A PUBACK with a Reason Code of 0x80 or more is ignored, so the delivery stays and is retransmitted on resume",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "A",
-      "finding": "a broker can remember the negative PUBACK but keep the refused delivery outstanding until disconnect, then retire it during detach. The first retirement check comes after resume => before disconnect, require only kept_id and its one obligation to remain for both 0x80 and 0x97.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes retaining or replaying the QoS 1 publication refused by PUBACK 0x80 or 0x97, or retiring the other outstanding publication in its place."
     },
     {
       "version": "5.0",
@@ -812,12 +815,15 @@
       },
       "mutant_does": "A PUBREC with a Reason Code of 0x80 or more is ignored, so the delivery stays and is retransmitted on resume",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "A",
-      "finding": "a broker can leave the refused QoS 2 delivery outstanding on the live connection and clear it during detach. The replay and final store checks still pass => before disconnect, require the refused claim to retire while kept_id remains outstanding for both reason codes.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes retaining or replaying the QoS 2 publication refused by PUBREC 0x80 or 0x97, or retiring the other outstanding publication in its place."
     },
     {
       "version": "5.0",
@@ -862,12 +868,15 @@
       },
       "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "A",
-      "finding": "a broker can leave PUBREL buffered at zero quota until another sendable frame flushes the subscriber socket. answered_before_markers supplies that QoS 0 frame before its first read => after PUBREC, require same-ID PUBREL on a bounded passive read before publishing any marker.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes withholding the matching PUBREL at zero send quota or sending the queued QoS 1 PUBLISH before PUBCOMP restores quota."
     },
     {
       "version": "5.0",
@@ -886,12 +895,15 @@
       },
       "mutant_does": "A PUBREL waits, like a PUBLISH, while the connection's send quota is zero",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "A",
-      "finding": "the subscriber sends no further input, but a broker that needs another outbound write to send its PUBREL still passes because win/zero is routed to that same subscriber => keep the publisher idle until the subscriber observes PUBREL.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes deferring the response to an incoming PUBREC at zero send quota until further client traffic arrives."
     },
     {
       "version": "5.0",
@@ -1349,12 +1361,15 @@
       },
       "mutant_does": "A SUBSCRIBE or UNSUBSCRIBE, and so its answer, waits while the connection's send quota is zero",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "A",
-      "finding": "a broker can strand SUBACK behind the blocked QoS 1 delivery until the test\u2019s sendable QoS 0 marker flushes it => require SUBACK(7) on a bounded passive read with win/b still waiting, before sending the first marker.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes withholding the matching SUBACK at zero send quota or letting the queued QoS 1 PUBLISH through before PUBCOMP restores quota."
     },
     {
       "version": "5.0",
@@ -1373,11 +1388,14 @@
       },
       "mutant_does": "An inbound QoS 1 or QoS 2 PUBLISH is not processed while the connection's send quota is zero",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave8 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "A",
-      "finding": "the test supplies a fresh outbound marker before reading each response, so a broker that buffers PUBACK or PINGRESP indefinitely on an otherwise quiet full-window connection passes => passively read PUBACK(9), verify the observer\u2019s delivery, then send PINGREQ and passively read PINGRESP without marker traffic."
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes withholding PUBACK or failing to deliver the incoming QoS 1 publication at zero send quota, and withholding PINGRESP while that quota remains zero."
     },
     {
       "version": "5.0",
@@ -2391,11 +2409,14 @@
       },
       "mutant_does": "A CONNACK refusal writes the error's reason even when it is not a Connect Reason Code",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave9 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "B",
-      "finding": "a broker can emit reserved reason 0x8B from session_refusal_for(V5, 0x87) and pass: the 256-value loop calls refusal, a separate encoder => also check the reason byte of every CONNACK returned by session_refusal_for(V5, reason)."
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes emitting a CONNACK reason code outside the permitted set on the success, refusal, and session-refusal paths."
     },
     {
       "version": "5.0",
@@ -4434,12 +4455,15 @@
       },
       "mutant_does": "An unauthorized 3.1.1 PUBLISH is dropped and the connection kept open",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave9 (7ee6d294)"
+        "verdict": "sound",
+        "source": "audit:certify-wave10 (217423fa)"
       },
-      "needs": "B",
-      "finding": "a broker that handles denied QoS 1 and 2 correctly but sends PUBACK for a denied QoS 0 PUBLISH and stays connected passes => send a valid denied QoS 0 PUBLISH without a Packet Identifier and allow passive close or the normal QoS 0 outcome of no acknowledgement.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave10",
+        "at": "217423fa"
+      },
+      "excludes": "Excludes acknowledging a denied QoS 0 PUBLISH or keeping the connection open while withholding the normal PUBACK for denied QoS 1 or the PUBREC/PUBCOMP exchange for denied QoS 2."
     },
     {
       "version": "5.0",

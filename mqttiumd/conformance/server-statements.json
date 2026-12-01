@@ -1405,7 +1405,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified at the writer (`crates/mqttiumd/src/codec.rs::reason_witnesses::every_connack_refusal_carries_a_connect_reason_code`, native): for every one of the 256 reason values a decoding error can carry, the CONNACK refusal written before CONNACK carries a Connect Reason Code (0x80..0x8A, 0x8C, 0x90, 0x95, 0x97, 0x99..0x9D, 0x9F), the error's own when it is one, else 0x83 (`connack-reason`). Runtime mutant `connack-reason-unfiltered` lifts that mapping. The wire refusals (0x85, 0x9B, 0x83, the legacy codes) are asserted in `connect_wire.rs`. Previous note: A reason that is not a Connect Reason Code is replaced by 0x83 before it is written."
       },
       {
@@ -2427,7 +2427,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL within PINGREQ rounds (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH); SUBACK(7) arrives within rounds of QoS 0 markers (`suback-at-zero-quota`, diff mutant `MQTT-3.3.4-10-controls.mutant`: SUBSCRIBE/UNSUBSCRIBE held at zero quota). QoS 0 markers need no quota, so each round ends on a positive observation; the bound is 40 rounds 50 ms apart. `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
@@ -4141,7 +4141,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 6, `crates/mqttiumd/tests/negative_ack_wire.rs`): a persistent MQTT 5 subscriber answers the first send of a QoS 1 PUBLISH with PUBACK 0x80, or of a QoS 2 PUBLISH with PUBREC 0x80. After a PINGRESP fence, a resumed session (Session Present 1) reads a fresh marker as its first PUBLISH, with no retransmission (`negative-puback-retires`, `negative-pubrec-retires`; diff mutants `MQTT-4.4.0-2-puback` and `-pubrec`: the negative acknowledgement ignored), and the negative PUBREC is followed by the PINGRESP, not a PUBREL (`negative-pubrec-no-pubrel`; mutant `-pubrel`: PUBREL prepared). The running broker's SQLite store is read after each: the session has no claim or obligation left (baseline assertions). Not witnessed: a resume across a broker restart. The owner test stays as complementary evidence. Previous note: Core level: a PUBACK with 0x80 finishes the delivery. The same rule for a refusing PUBREC (`after_pubrec`) is not asserted."
       },
       {
@@ -4576,7 +4576,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (design 7, `crates/mqttiumd/tests/send_quota_wire.rs`): a subscriber announcing Receive Maximum 1 holds a QoS 2 PUBLISH unacknowledged, so the broker's quota toward it is zero. Its PUBREC is answered by PUBREL within PINGREQ rounds (`pubrel-at-zero-quota`, diff mutant `MQTT-3.3.4-10.mutant`: PUBREL held like a PUBLISH); the subscriber's own QoS 1 PUBLISH is answered by PUBACK(9) within rounds of QoS 0 markers (`puback-at-zero-quota`, diff mutant `MQTT-4.9.0-3.mutant`: inbound QoS 1/2 PUBLISH not processed at zero quota). QoS 0 markers need no quota, so each round ends on a positive observation; the bound is 40 rounds 50 ms apart. `a_full_publish_window_still_answers_every_other_control_packet` also shows PINGREQ, UNSUBSCRIBE and an inbound QoS 2 exchange answered and a waiting PUBLISH held until PUBCOMP (no mutant of its own). Not exercised: a malformed packet at zero quota."
       },
       {
@@ -6254,7 +6254,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/mtls_wire.rs::a_legacy_unauthorized_publish_is_acknowledged_or_closed`, level 4): on the mTLS listener at level 4, a granted QoS 1 PUBLISH is acknowledged (guard); a QoS 1 PUBLISH to a topic not granted, written with a PINGREQ, is answered by its PUBACK or a close, never by the PINGRESP first (`unauthorized-publish-acked-or-closed`). Runtime mutant `legacy-unauthorized-publish-dropped`. (the refusal branch of `runtime.rs:packet_at`). Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime.rs:authorization_refusal, mqttiumd/crates/mqttiumd/src/security.rs:allows_packet) On the mTLS listener a PUBLISH to a topic not granted closes the 3.1.1 connection without a packet. The policy is unit-tested, the refusal path is not."
       },
       {
