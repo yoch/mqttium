@@ -1292,17 +1292,17 @@
       "statement": "MQTT-4.3.3-13",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
-        "test": "message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl",
-        "package": "mqttiumd-core",
-        "target": "lib",
-        "path": "owner::pubsub::tests::message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl"
+        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "test": "a_qos2_pubrel_after_message_expiry_still_gets_pubcomp",
+        "package": "mqttiumd",
+        "target": "pending_wire",
+        "path": "a_qos2_pubrel_after_message_expiry_still_gets_pubcomp"
       },
       "assertion": "pubcomp-after-expiry",
       "mutant": {
         "diff": "mqttiumd/conformance/mutants/MQTT-4.3.3-13.mutant"
       },
-      "mutant_does": "Under a running message clock, the commit of an inbound release ends the exchange without its PUBCOMP",
+      "mutant_does": "When an inbound QoS 2 publication's Message Expiry Interval has actually passed, releasing it suppresses PUBCOMP while unexpired exchanges still receive PUBCOMP",
       "review": {
         "verdict": "off-target",
         "source": "audit:full-pass (ff3547fe)"
@@ -6176,9 +6176,9 @@
       },
       "assertion": "empty-retained-not-stored",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-empty-stored.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message",
+      "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
       "review": {
         "verdict": "off-target",
         "source": "audit:full-pass (ff3547fe)"
@@ -6200,9 +6200,9 @@
       },
       "assertion": "legacy-empty-retained-not-stored",
       "mutant": {
-        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-10.mutant"
+        "diff": "mqttiumd/conformance/mutants/MQTT-3.3.1-7-empty-stored.mutant"
       },
-      "mutant_does": "An empty retained PUBLISH leaves the retained message",
+      "mutant_does": "A zero-byte retained PUBLISH is stored as an empty retained row in SQLite",
       "review": {
         "verdict": "off-target",
         "source": "audit:full-pass (ff3547fe)"
@@ -7368,11 +7368,14 @@
       "statement": "MQTT-4.3.2-2",
       "witness": {
         "kind": "native",
-        "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+        "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
         "test": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message",
         "package": "mqttiumd",
-        "target": "pending_wire",
-        "path": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message"
+        "target": "admission_barrier_wire",
+        "path": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message",
+        "features": [
+          "test-hooks"
+        ]
       },
       "assertion": "legacy-qos1-reuse-is-new",
       "mutant": {

@@ -1,18 +1,64 @@
 diff --git a/mqttiumd/crates/mqttiumd-core/src/owner.rs b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-index 3e34d917..0b053a6c 100644
+index 3e34d917..9f401a22 100644
 --- a/mqttiumd/crates/mqttiumd-core/src/owner.rs
 +++ b/mqttiumd/crates/mqttiumd-core/src/owner.rs
-@@ -3890,7 +3890,12 @@ impl Owner {
+@@ -793,6 +793,8 @@ struct Slot {
+     /// A known durable lifecycle cut cancelled this session's own exchange.
+     /// Unknown command knowledge remains here until its receipt is consumed.
+     retired: bool,
++    /// MUTANT MQTT-4.3.3-13: original message expiry recorded for this exchange.
++    expiry: Option<MessageExpiry>,
+ }
+ 
+ impl Slot {
+@@ -4007,7 +4009,19 @@ impl Owner {
                          }
                      }
                  } else {
 -                    self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
-+                    // MUTANT MQTT-4.3.3-13: under a running message clock (the
-+                    // expiry mechanism), a release ends the exchange without
-+                    // its PUBCOMP.
-+                    if self.message_now.is_none() {
++                    // MUTANT MQTT-4.3.3-13: suppress PUBCOMP only when this
++                    // exchange's message expiry has actually passed.
++                    let expired = slot.expiry.is_some_and(|e| {
++                        self.message_now.is_some_and(|now| {
++                            matches!(
++                                e.state(now),
++                                Ok(crate::contract::message_expiry::ExpiryState::Expired)
++                            )
++                        })
++                    });
++                    if !expired {
 +                        self.plan_answer(slot, OutboundFrame::Pubcomp { packet_id, reason }, draft)?;
 +                    }
                      Change::End {
                          slot: index,
                          finished,
+@@ -4645,6 +4659,13 @@ impl Owner {
+                 // The plan checked the account and the table.
+                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
+                 let op = in_flight.operation;
++                let expiry = match input.as_ref() {
++                    Some(Input::Packet {
++                        packet: InboundPacket::Publish { expiry, .. },
++                        ..
++                    }) => *expiry,
++                    _ => None,
++                };
+                 self.push_slot(|| Slot {
+                     session,
+                     packet_id,
+@@ -4659,6 +4680,7 @@ impl Owner {
+                     release_preparations: 0,
+                     state: SlotState::AdmissionPending(in_flight),
+                     retired: false,
++                    expiry,
+                 })?;
+                 if !inline_claims.is_empty() {
+                     let Some(Input::Packet {
+@@ -5145,6 +5167,7 @@ impl Owner {
+                     release_preparations: 0,
+                     state: SlotState::AwaitPubrel,
+                     retired: false,
++                    expiry: None,
+                 })?;
+             }
+             // What an older epoch established about its operations

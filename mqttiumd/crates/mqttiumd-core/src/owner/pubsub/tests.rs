@@ -4281,7 +4281,7 @@ fn message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl() {
                     .count();
                 assert_eq!(
                     pubcomps, 1,
-                    "conformance-assert: pubcomp-after-expiry (retain {retain}: {done:?})"
+                    "expired QoS 2 inbound exchange still gets PUBCOMP (retain {retain}: {done:?})"
                 );
                 assert!(
                     !done

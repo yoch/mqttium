@@ -4078,8 +4078,8 @@
             "test": "zero_replacement_at_capacity_and_qos2_continuation"
           },
           {
-            "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
-            "test": "message_expiry_qos12_admission_freezes_origin_and_handshakes_outlive_ttl",
+            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "test": "a_qos2_pubrel_after_message_expiry_still_gets_pubcomp",
             "assertion": "pubcomp-after-expiry"
           }
         ],
@@ -6918,7 +6918,7 @@
         "status": "covered",
         "evidence": [
           {
-            "file": "mqttiumd/crates/mqttiumd/tests/pending_wire.rs",
+            "file": "mqttiumd/crates/mqttiumd/tests/admission_barrier_wire.rs",
             "test": "a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message",
             "assertion": "legacy-qos1-reuse-is-new"
           },

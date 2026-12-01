@@ -1,0 +1,26 @@
+diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
+index 2e94c8a1..8c5a1b20 100644
+--- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
++++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
+@@ -1109,7 +1109,11 @@ fn stage_admission(
+     } else {
+         None
+     };
+-    let reference_count = if expired { 0 } else { reference_count };
++    // MUTANT MQTT-3.3.1-7: a zero-byte retained publication is stored as a
++    // retained row instead of being left unstored.
++    let store_empty_retained = retained_mask.is_some() && length == 0 && !expired;
++    let reference_count =
++        if expired { 0 } else { reference_count } + u64::from(store_empty_retained);
+     conn.prepare_cached(
+         "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+@@ -1297,7 +1301,7 @@ fn stage_admission(
+             .checked_sub(admit.costs.payload_bytes)
+             .ok_or(Abort::Refused(failed))?;
+     }
+-    if retained_mask.is_some() && length > 0 && !expired {
++    if retained_mask.is_some() && (length > 0 || store_empty_retained) && !expired {
+         retained::install(
+             conn,
+             admit.topic.as_slice(),

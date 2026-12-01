@@ -38,6 +38,15 @@ impl Broker {
     /// A broker whose every admission waits at `admission.prepared` until
     /// the test releases it.
     fn start_paused() -> Self {
+        Self::start_with(&["--test-pause", "admission.prepared,admission.committed"])
+    }
+
+    /// A broker with no admission pause hooks.
+    fn start_plain() -> Self {
+        Self::start_with(&[])
+    }
+
+    fn start_with(extra: &[&str]) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "mqttiumd-admission-barrier-{}-{}",
             std::process::id(),
@@ -57,9 +66,8 @@ impl Broker {
             dir.join("events.jsonl").to_str().unwrap(),
             "--test-control",
             dir.to_str().unwrap(),
-            "--test-pause",
-            "admission.prepared,admission.committed",
         ]);
+        command.args(extra);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -424,4 +432,93 @@ fn a_legacy_pubrec_leaves_only_once_the_broker_owns_the_message() {
         reused.after_commit,
         reused.released
     );
+}
+
+fn legacy_publish_payload(read: &Read1) -> Option<(Vec<u8>, Vec<u8>)> {
+    let Read1::Packet(first, body) = read else {
+        return None;
+    };
+    if first >> 4 != 3 || body.len() < 2 {
+        return None;
+    }
+    let len = usize::from(u16::from_be_bytes([body[0], body[1]]));
+    let mut at = 2 + len;
+    if first & 0x06 != 0 {
+        at += 2;
+    }
+    if at > body.len() {
+        return None;
+    }
+    Some((body[2..2 + len].to_vec(), body[at..].to_vec()))
+}
+
+#[test]
+fn a_legacy_qos1_identifier_reused_after_its_puback_is_a_new_message() {
+    // 1. Stalled admission: PUBACK must not be sent before the broker commits
+    // ownership of the MQTT 3.1.1 QoS 1 publication.
+    let (around, delivery) = acknowledgement_around_ownership(V311, 1);
+    assert!(
+        after_ownership(&around, 0x40),
+        "conformance-assert: legacy-qos1-reuse-is-new (premature PUBACK before ownership: before_commit {:02x?}, after_commit {:02x?}, released {:02x?})",
+        around.before_commit,
+        around.after_commit,
+        around.released
+    );
+    assert!(
+        delivered(&delivery, 1),
+        "conformance-guard: owned-message-delivered ({delivery:02x?})"
+    );
+    // 2. Reused Packet Identifier after PUBACK with both DUP 0 and DUP 1:
+    // treated as a new publication both times.
+    for dup in [false, true] {
+        let broker = Broker::start_plain();
+        let mut subscriber = Client::connected(&broker, V311, b"reuse-sub");
+        subscriber.subscribe(V311, b"ri/t", 0);
+        subscriber.subscribe(V311, b"ri/m", 0);
+        let mut publisher = Client::connected(&broker, V311, b"reuse-pub");
+        publisher.send(&publish(V311, 1, b"ri/t", 5, b"one"));
+        assert_eq!(
+            publisher.read(Duration::from_secs(5)),
+            Read1::Packet(0x40, vec![0, 5]),
+            "conformance-guard: first-puback"
+        );
+        let mut reused = publish(V311, 1, b"ri/t", 5, b"two");
+        if dup {
+            reused[0] |= 0x08;
+        }
+        publisher.send(&reused);
+        let answer = publisher.read(Duration::from_secs(1));
+        let mut payloads = Vec::new();
+        for _ in 0..40 {
+            let mut mbody = Vec::new();
+            bytes_field(b"ri/m", &mut mbody);
+            mbody.extend_from_slice(b"marker");
+            publisher.send(&packet(0x30, &mbody));
+            publisher.send(&[0xc0, 0]);
+            assert_eq!(
+                publisher.read(Duration::from_secs(5)),
+                Read1::Packet(0xd0, vec![]),
+                "conformance-guard: marker-pingresp"
+            );
+            loop {
+                let got = subscriber.read(Duration::from_secs(5));
+                let (topic, payload) = legacy_publish_payload(&got).unwrap_or_else(|| {
+                    panic!("conformance-guard: subscriber-publish ({got:02x?})")
+                });
+                if topic == b"ri/m" {
+                    break;
+                }
+                payloads.push(payload);
+            }
+            if payloads.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            answer == Read1::Packet(0x40, vec![0, 5])
+                && payloads == [b"one".to_vec(), b"two".to_vec()],
+            "conformance-assert: legacy-qos1-reuse-is-new (DUP {dup}: answer {answer:02x?}, payloads {payloads:?})"
+        );
+    }
 }

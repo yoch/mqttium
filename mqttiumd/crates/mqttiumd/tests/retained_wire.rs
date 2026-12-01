@@ -15,10 +15,10 @@
 
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -26,9 +26,10 @@ const V5: u8 = 5;
 const V311: u8 = 4;
 
 struct Broker {
-    child: Child,
+    child: Option<Child>,
     addr: SocketAddr,
     dir: PathBuf,
+    remove_on_drop: bool,
 }
 
 impl Broker {
@@ -44,6 +45,11 @@ impl Broker {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
+        Self::start_at(dir, extra, true)
+    }
+
+    /// Starts a broker on an existing or fresh `dir`.
+    fn start_at(dir: PathBuf, extra: &[&str], remove_on_drop: bool) -> Self {
         let mut command = broker_command(env!("CARGO_BIN_EXE_mqttiumd"));
         command.args([
             "--db",
@@ -71,16 +77,61 @@ impl Broker {
             .unwrap()
             .parse()
             .unwrap();
-        Self { child, addr, dir }
+        Self {
+            child: Some(child),
+            addr,
+            dir,
+            remove_on_drop,
+        }
+    }
+
+    /// Cleanly stops the broker with SIGINT, keeping `dir` intact for restart.
+    fn stop(mut self) -> PathBuf {
+        let mut child = self.child.take().expect("a running broker");
+        let pid = nix::unistd::Pid::from_raw(child.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "conformance-guard: clean-stop ({status})");
+                break;
+            }
+            assert!(Instant::now() < deadline, "conformance-guard: clean-stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.remove_on_drop = false;
+        self.dir.clone()
     }
 }
 
 impl Drop for Broker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if self.remove_on_drop {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+}
+
+/// Inspects the running (or stopped) broker's SQLite store and returns
+/// whether `topic` currently has a retained row (and, if so, its payload).
+fn retained_row(dir: &Path, topic: &[u8]) -> Option<Vec<u8>> {
+    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+        .expect("inspect the store");
+    let record = state.retained.get(topic)?;
+    let publication = state
+        .publications
+        .get(&record.publication)
+        .expect("retained publication exists");
+    let bytes = state
+        .payloads
+        .get(&publication.payload)
+        .map(|p| p.bytes.clone())
+        .unwrap_or_default();
+    Some(bytes)
 }
 
 fn varint(mut n: usize, out: &mut Vec<u8>) {
@@ -455,11 +506,43 @@ fn cleared(level: u8) -> (Vec<Vec<u8>>, Vec<Forwarded>) {
 
 #[test]
 fn an_empty_retained_publish_removes_the_retained_message() {
-    let (live, reads) = cleared(V5);
+    let broker = Broker::start();
+    let mut existing = connected(&broker, V5, b"clear-existing");
+    subscribe(&mut existing, V5, 1, b"r/c", 0x01, 1);
+    let mut publisher = connected(&broker, V5, b"clear-publisher");
+    publish(&mut publisher, V5, 1, b"r/c", 1, true, b"old");
+    let mut control = connected(&broker, V5, b"clear-control");
+    subscribe(&mut control, V5, 1, b"r/c", 0x01, 1);
+    let stored = forwarded(&mut control, V5);
+    assert!(
+        stored.payload == b"old"
+            && stored.first & 1 == 1
+            && retained_row(&broker.dir, b"r/c") == Some(b"old".to_vec()),
+        "conformance-guard: retained-stored ({stored:02x?})"
+    );
+    publish(&mut publisher, V5, 2, b"r/c", 1, true, b"");
+    let live = vec![
+        forwarded(&mut existing, V5).payload,
+        forwarded(&mut existing, V5).payload,
+    ];
+    let after_clear = retained_row(&broker.dir, b"r/c");
+    let reads = drained_after_subscribe(&broker, V5, b"r/c", 0x01);
+    // Drop clients, restart the broker on the same SQLite store, and verify a
+    // fresh subscriber still observes no retained message after recovery.
+    drop(existing);
+    drop(control);
+    drop(publisher);
+    let dir = broker.stop();
+    let restarted = Broker::start_at(dir, &[], true);
+    let after_restart = retained_row(&restarted.dir, b"r/c");
+    let reads_after_restart = drained_after_subscribe(&restarted, V5, b"r/c", 0x01);
     assert!(
         live == [b"old".to_vec(), Vec::new()]
-            && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: cleared-no-retained (existing subscriber {live:02x?}; later one {reads:02x?})"
+            && after_clear.is_none()
+            && payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()]
+            && after_restart.is_none()
+            && payloads(&reads_after_restart) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: cleared-no-retained (existing {live:02x?}; store after clear {after_clear:02x?}, wire {reads:02x?}; store after restart {after_restart:02x?}, wire {reads_after_restart:02x?})"
     );
 }
 
@@ -791,21 +874,79 @@ fn a_legacy_new_subscription_gets_the_retained_message() {
     );
 }
 
+struct EmptyRetainedCheck {
+    fresh_row: Option<Vec<u8>>,
+    fresh_reads: Vec<Forwarded>,
+    seeded_row: Option<Vec<u8>>,
+    seeded_reads: Vec<Forwarded>,
+}
+
+/// Exercises empty retained publications on BOTH a fresh topic (never seeded)
+/// and a previously seeded topic: inspects the durable retained table
+/// immediately after each empty retained PUBLISH, and checks that a fresh
+/// subscriber receives only live deliveries.
+fn empty_retained_not_stored(level: u8) -> EmptyRetainedCheck {
+    let broker = Broker::start();
+    let mut publisher = connected(&broker, level, b"empty-publisher");
+    // 1. Fresh topic: never held a retained message.
+    assert!(
+        retained_row(&broker.dir, b"r/fresh").is_none(),
+        "conformance-guard: fresh-topic-empty"
+    );
+    publish(&mut publisher, level, 1, b"r/fresh", 1, true, b"");
+    let fresh_row = retained_row(&broker.dir, b"r/fresh");
+    let fresh_reads = drained_after_subscribe(&broker, level, b"r/fresh", 0x01);
+    // 2. Seeded topic: previously held "old", confirmed via control and store.
+    publish(&mut publisher, level, 2, b"r/c", 1, true, b"old");
+    let mut control = connected(&broker, level, b"empty-control");
+    subscribe(&mut control, level, 1, b"r/c", 0x01, 1);
+    let stored = forwarded(&mut control, level);
+    assert!(
+        stored.payload == b"old"
+            && stored.first & 1 == 1
+            && retained_row(&broker.dir, b"r/c") == Some(b"old".to_vec()),
+        "conformance-guard: retained-stored ({stored:02x?})"
+    );
+    publish(&mut publisher, level, 3, b"r/c", 1, true, b"");
+    let seeded_row = retained_row(&broker.dir, b"r/c");
+    let seeded_reads = drained_after_subscribe(&broker, level, b"r/c", 0x01);
+    EmptyRetainedCheck {
+        fresh_row,
+        fresh_reads,
+        seeded_row,
+        seeded_reads,
+    }
+}
+
 #[test]
 fn an_empty_retained_publish_is_not_stored() {
-    let (_, reads) = cleared(V5);
+    let r = empty_retained_not_stored(V5);
     assert!(
-        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: empty-retained-not-stored ({reads:02x?})"
+        r.fresh_row.is_none()
+            && payloads(&r.fresh_reads) == [b"live".to_vec(), b"marker".to_vec()]
+            && r.seeded_row.is_none()
+            && payloads(&r.seeded_reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: empty-retained-not-stored (fresh row {:02x?}, wire {:02x?}; seeded row {:02x?}, wire {:02x?})",
+        r.fresh_row,
+        r.fresh_reads,
+        r.seeded_row,
+        r.seeded_reads
     );
 }
 
 #[test]
 fn a_legacy_empty_retained_publish_is_not_stored() {
-    let (_, reads) = cleared(V311);
+    let r = empty_retained_not_stored(V311);
     assert!(
-        payloads(&reads) == [b"live".to_vec(), b"marker".to_vec()],
-        "conformance-assert: legacy-empty-retained-not-stored ({reads:02x?})"
+        r.fresh_row.is_none()
+            && payloads(&r.fresh_reads) == [b"live".to_vec(), b"marker".to_vec()]
+            && r.seeded_row.is_none()
+            && payloads(&r.seeded_reads) == [b"live".to_vec(), b"marker".to_vec()],
+        "conformance-assert: legacy-empty-retained-not-stored (fresh row {:02x?}, wire {:02x?}; seeded row {:02x?}, wire {:02x?})",
+        r.fresh_row,
+        r.fresh_reads,
+        r.seeded_row,
+        r.seeded_reads
     );
 }
 
