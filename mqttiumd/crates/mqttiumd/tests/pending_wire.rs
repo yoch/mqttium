@@ -302,38 +302,108 @@ impl Client {
         closed
     }
 
-    /// The next packet, or the close, if either starts within `limit`;
-    /// `None` when the broker stays silent until then. Nothing is sent.
-    fn read_within(&mut self, limit: Duration) -> Option<Read1> {
-        let deadline = Instant::now() + limit;
-        let started = loop {
+    /// Reads `buf` before `deadline`. Returns `Ok(true)` when filled, `Ok(false)`
+    /// on EOF/reset before `deadline`, or `Err(())` if `deadline` elapses.
+    fn read_exact_by(&mut self, buf: &mut [u8], deadline: Instant) -> Result<bool, ()> {
+        let mut filled = 0;
+        while filled < buf.len() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break false;
+                return Err(());
             }
             self.stream.set_read_timeout(Some(left)).unwrap();
-            match self.stream.peek(&mut [0u8; 1]) {
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return if Instant::now() <= deadline {
+                        Ok(false)
+                    } else {
+                        Err(())
+                    };
+                }
+                Ok(n) => filled += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    break false;
+                    return Err(());
                 }
-                // A byte, the end of stream or a reset: `read` decides which.
-                _ => break true,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::UnexpectedEof
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return if Instant::now() <= deadline {
+                        Ok(false)
+                    } else {
+                        Err(())
+                    };
+                }
+                Err(e) => panic!("conformance-guard: read-by ({e})"),
             }
-        };
+        }
+        if Instant::now() <= deadline {
+            Ok(true)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Reads one complete packet or EOF/reset under a single `deadline`,
+    /// rechecking `Instant::now() <= deadline` after every read.
+    fn read_by(&mut self, deadline: Instant) -> Option<Read1> {
+        let result = (|| {
+            let mut first = [0u8; 1];
+            match self.read_exact_by(&mut first, deadline) {
+                Ok(true) => {}
+                Ok(false) => return Some(Read1::Closed),
+                Err(()) => return None,
+            }
+            let (mut length, mut shift) = (0usize, 0);
+            loop {
+                let mut byte = [0u8; 1];
+                match self.read_exact_by(&mut byte, deadline) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(Read1::Closed),
+                    Err(()) => return None,
+                }
+                length |= usize::from(byte[0] & 0x7f) << shift;
+                shift += 7;
+                if byte[0] & 0x80 == 0 {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; length];
+            if !body.is_empty() {
+                match self.read_exact_by(&mut body, deadline) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(Read1::Closed),
+                    Err(()) => return None,
+                }
+            }
+            Some(Read1::Packet(first[0], body))
+        })();
         self.stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        started.then(|| self.read())
+        result
     }
 
-    /// The packets read until the broker closes the connection or
-    /// `deadline` passes, and whether it closed it by then.
+    /// The next packet, or the close, completed within `limit`; `None` when
+    /// `limit` elapses first. Nothing is sent.
+    fn read_within(&mut self, limit: Duration) -> Option<Read1> {
+        self.read_by(Instant::now() + limit)
+    }
+
+    /// The packets read until the broker closes the connection or `deadline`
+    /// passes, and whether raw EOF/reset was observed by `deadline` (rechecked
+    /// after the read so a suspended thread cannot credit a later timeout).
     fn until_closed(&mut self, deadline: Instant) -> (Vec<Read1>, bool) {
         let mut read = Vec::new();
         loop {
-            match self.read_within(deadline.saturating_duration_since(Instant::now())) {
-                Some(Read1::Closed) => return (read, true),
+            match self.read_by(deadline) {
+                Some(Read1::Closed) => return (read, Instant::now() <= deadline),
                 Some(packet) => read.push(packet),
                 None => return (read, false),
             }
@@ -1160,72 +1230,85 @@ fn distinct_client_ids_name_distinct_sessions() {
 
 #[test]
 fn a_session_whose_expiry_passed_is_discarded() {
-    let broker = Broker::start();
-    let mut first = Client::open(&broker);
-    first.send(&connect_v5(0x02, &[0x11, 0, 0, 0, 1], b"short-session"));
-    assert!(is_success(&first.read()), "conformance-guard: connected");
-    subscribe(&mut first, V5, 1, b"ex/t", 1, 1);
-    first.send(&[0xe0, 0]);
-    assert_eq!(
-        first.read(),
-        Read1::Closed,
-        "conformance-guard: disconnected"
-    );
-    let mut publisher = connected(&broker, V5, b"ex-pub");
-    publish_acknowledged(&mut publisher, V5, 1, b"ex/t", &[], b"debt");
-    let seeded = store_until(&broker, b"short-session", |v| {
-        v.routes.iter().any(|r| r == b"ex/t") && v.owed.len() == 1
-    });
-    assert!(
-        seeded.routes.iter().any(|r| r == b"ex/t") && seeded.owed.len() == 1,
-        "conformance-guard: session-seeded ({seeded:?})"
-    );
-    let original = session_of(&durable_state(&broker), b"short-session").unwrap();
-    // While the client stays offline: once its 1 s have passed, the session,
-    // its route and its debt are gone before anything else is published, and
-    // a later publication on its filter is owed to no session.
-    let discarded = |state: &DurableState| {
-        let remnant = session_view(state, original);
-        !state.sessions.contains_key(&original)
-            && session_of(state, b"short-session").is_none()
-            && remnant.routes.is_empty()
-            && remnant.owed.is_empty()
-    };
-    let expired = state_until(&broker, discarded);
-    assert!(
-        discarded(&expired),
-        "conformance-assert: expired-session-discarded (before the next publication, session {original:?} recorded {}, its store {:?})",
-        expired.sessions.contains_key(&original),
-        session_view(&expired, original)
-    );
-    publish_acknowledged(&mut publisher, V5, 2, b"ex/t", &[], b"after-expiry");
-    let offline = durable_state(&broker);
-    let remnant = session_view(&offline, original);
-    assert!(
-        !offline.sessions.contains_key(&original)
-            && session_of(&offline, b"short-session").is_none()
-            && remnant.routes.is_empty()
-            && remnant.owed.is_empty(),
-        "conformance-assert: expired-session-discarded (before the reconnection, session {original:?} recorded {}, its store {remnant:?})",
-        offline.sessions.contains_key(&original)
-    );
-    let (mut second, present) = session(&broker, 0x00, b"short-session");
-    // Subscribe a fresh marker filter only; neither the old queued debt nor a
-    // new publication on `ex/t` may be delivered, and the old route/obligation
-    // must be gone from the store.
-    subscribe(&mut second, V5, 2, b"ex/marker", 0, 0);
-    publish_acknowledged(&mut publisher, V5, 3, b"ex/t", &[], b"after-reconnection");
-    let leaked = payloads_within_markers(&mut second, &mut publisher, b"ex/marker", &[b"never"], 0);
-    let after = store_until(&broker, b"short-session", |v| {
-        !v.routes.iter().any(|r| r == b"ex/t") && v.owed.is_empty()
-    });
-    assert!(
-        !present
-            && leaked.is_empty()
-            && !after.routes.iter().any(|r| r == b"ex/t")
-            && after.owed.is_empty(),
-        "conformance-assert: expired-session-discarded (present {present}, leaked {leaked:?}, store {after:?})"
-    );
+    // Verify both the smallest positive interval (1 s) and a second finite
+    // interval (2 s).
+    for expiry_secs in [1u32, 2u32] {
+        let broker = Broker::start();
+        let client_id = format!("short-session-{expiry_secs}");
+        let client_bytes = client_id.as_bytes();
+        let mut expiry_prop = [0x11, 0, 0, 0, 0];
+        expiry_prop[1..5].copy_from_slice(&expiry_secs.to_be_bytes());
+        let mut first = Client::open(&broker);
+        first.send(&connect_v5(0x02, &expiry_prop, client_bytes));
+        assert!(
+            is_success(&first.read()),
+            "conformance-guard: connected ({expiry_secs}s)"
+        );
+        subscribe(&mut first, V5, 1, b"ex/t", 1, 1);
+        first.send(&[0xe0, 0]);
+        assert_eq!(
+            first.read(),
+            Read1::Closed,
+            "conformance-guard: disconnected ({expiry_secs}s)"
+        );
+        let mut publisher = connected(&broker, V5, b"ex-pub");
+        publish_acknowledged(&mut publisher, V5, 1, b"ex/t", &[], b"debt");
+        let seeded = store_until(&broker, client_bytes, |v| {
+            v.routes.iter().any(|r| r == b"ex/t") && v.owed.len() == 1
+        });
+        assert!(
+            seeded.routes.iter().any(|r| r == b"ex/t") && seeded.owed.len() == 1,
+            "conformance-guard: session-seeded ({expiry_secs}s: {seeded:?})"
+        );
+        let original = session_of(&durable_state(&broker), client_bytes).unwrap();
+        // While the client stays offline: once `expiry_secs` has passed, the
+        // session, its route and its debt are gone before anything else is
+        // published, and a later publication on its filter is owed to no
+        // session.
+        let discarded = |state: &DurableState| {
+            let remnant = session_view(state, original);
+            !state.sessions.contains_key(&original)
+                && session_of(state, client_bytes).is_none()
+                && remnant.routes.is_empty()
+                && remnant.owed.is_empty()
+        };
+        let expired = state_until(&broker, discarded);
+        assert!(
+            discarded(&expired),
+            "conformance-assert: expired-session-discarded ({expiry_secs}s before the next publication, session {original:?} recorded {}, its store {:?})",
+            expired.sessions.contains_key(&original),
+            session_view(&expired, original)
+        );
+        publish_acknowledged(&mut publisher, V5, 2, b"ex/t", &[], b"after-expiry");
+        let offline = durable_state(&broker);
+        let remnant = session_view(&offline, original);
+        assert!(
+            !offline.sessions.contains_key(&original)
+                && session_of(&offline, client_bytes).is_none()
+                && remnant.routes.is_empty()
+                && remnant.owed.is_empty(),
+            "conformance-assert: expired-session-discarded ({expiry_secs}s before the reconnection, session {original:?} recorded {}, its store {remnant:?})",
+            offline.sessions.contains_key(&original)
+        );
+        let (mut second, present) = session(&broker, 0x00, client_bytes);
+        // Subscribe a fresh marker filter only; neither the old queued debt nor
+        // a new publication on `ex/t` may be delivered, and the old
+        // route/obligation must be gone from the store.
+        subscribe(&mut second, V5, 2, b"ex/marker", 0, 0);
+        publish_acknowledged(&mut publisher, V5, 3, b"ex/t", &[], b"after-reconnection");
+        let leaked =
+            payloads_within_markers(&mut second, &mut publisher, b"ex/marker", &[b"never"], 0);
+        let after = store_until(&broker, client_bytes, |v| {
+            !v.routes.iter().any(|r| r == b"ex/t") && v.owed.is_empty()
+        });
+        assert!(
+            !present
+                && leaked.is_empty()
+                && !after.routes.iter().any(|r| r == b"ex/t")
+                && after.owed.is_empty(),
+            "conformance-assert: expired-session-discarded ({expiry_secs}s: present {present}, leaked {leaked:?}, store {after:?})"
+        );
+    }
 }
 
 /// A subscriber of Receive Maximum `maximum`, subscribed to `rm/t` at QoS 2
@@ -1461,6 +1544,17 @@ fn unacknowledged_publishes_stay_within_the_receive_maximum() {
         .find(|read| (read.first >> 1) & 3 == 2)
         .and_then(|read| read.packet_id)
         .expect("conformance-guard: qos-2-identifier");
+    // Fence before sending PUBREC 0x80: neither of the two queued publications
+    // may arrive while both slots are still occupied.
+    let mut early = 0;
+    for _ in 0..4 {
+        early += marker_round(&mut subscriber, &mut publisher, V5, b"rm/marker", false).len();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        early, 0,
+        "conformance-assert: within-receive-maximum ({early} sent before PUBREC 0x80 with both slots occupied, maximum 2)"
+    );
     let mut pubrec = ended.to_be_bytes().to_vec();
     pubrec.push(0x80);
     subscriber.send(&packet(0x50, &pubrec));
@@ -1491,8 +1585,9 @@ fn the_initial_send_quota_does_not_exceed_the_receive_maximum() {
 #[test]
 fn a_send_quota_at_zero_sends_no_qos1_publish() {
     // A QoS 1 delivery takes the only slot and the next, at QoS 1 or 2,
-    // waits; then a QoS 2 delivery takes it, and one at each QoS waits.
-    for publications in [&[1, 1][..], &[1, 2], &[2, 1, 2]] {
+    // waits; then a QoS 2 delivery takes it, and one at each QoS waits
+    // (including a direct QoS 2 behind QoS 2 with no QoS 1 ahead of it).
+    for publications in [&[1, 1][..], &[1, 2], &[2, 1, 2], &[2, 2]] {
         let count = within_receive_maximum(1, publications, b"rm-zero");
         assert!(
             count == 1,
