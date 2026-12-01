@@ -290,6 +290,14 @@ fn refused(read: &Read1) -> bool {
     }
 }
 
+/// The cases of `answers` whose answer `refusal` does not accept.
+fn not_refused<C>(answers: Vec<(C, Read1)>, refusal: fn(&Read1) -> bool) -> Vec<(C, Read1)> {
+    answers
+        .into_iter()
+        .filter(|(_, read)| !refusal(read))
+        .collect()
+}
+
 /// A connected client (both wildcard filters granted first, so the same
 /// characters are shown valid in a Topic Filter) that sends a QoS 1 PUBLISH
 /// of `topic`; returns the first packet read after it.
@@ -313,9 +321,16 @@ fn names_not_refused(names: &[&[u8]]) -> Vec<(Vec<u8>, Read1)> {
         .collect()
 }
 
+/// Topic Names holding `wildcard` as a last level, alone, as an inner
+/// level, and inside a level.
+fn wildcard_names(wildcard: char) -> [Vec<u8>; 4] {
+    ["t/*", "*", "t/*/x", "t/a*"].map(|name| name.replace('*', &wildcard.to_string()).into_bytes())
+}
+
 #[test]
 fn a_hash_in_a_topic_name_is_refused() {
-    let accepted = names_not_refused(&[b"t/#", b"#", b"t/#/x", b"t/a#"]);
+    let names: Vec<Vec<u8>> = ['#', '+'].into_iter().flat_map(wildcard_names).collect();
+    let accepted = names_not_refused(&names.iter().map(Vec::as_slice).collect::<Vec<_>>());
     assert!(
         accepted.is_empty(),
         "conformance-assert: hash-topic-name-refused (not refused: {accepted:02x?})"
@@ -331,22 +346,45 @@ fn a_plus_in_a_topic_name_is_refused_while_filters_hold_it() {
     );
 }
 
+/// A NUL inside a PUBLISH Topic Name and inside the Topic Filter of a
+/// SUBSCRIBE and of an UNSUBSCRIBE, each on a connection of its own: the
+/// first packet read after each.
+fn nul_names_answered(level: u8) -> Vec<(&'static str, Read1)> {
+    let name: &[u8] = b"t/a\0b";
+    vec![
+        ("PUBLISH", publish_answer(level, name)),
+        (
+            "SUBSCRIBE",
+            answer(
+                level,
+                &packet(0x82, &list_body(level, &[], &[(name, Some(1))])),
+            ),
+        ),
+        (
+            "UNSUBSCRIBE",
+            answer(
+                level,
+                &packet(0xa2, &list_body(level, &[], &[(name, None)])),
+            ),
+        ),
+    ]
+}
+
 #[test]
 fn a_nul_in_a_topic_name_is_refused() {
-    let read = publish_answer(V5, b"t/a\0b");
+    let accepted = not_refused(nul_names_answered(V5), refused);
     assert!(
-        refused(&read),
-        "conformance-assert: nul-topic-name-refused ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: nul-topic-name-refused (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_nul_in_a_topic_name_is_closed() {
-    let read = publish_answer(V311, b"t/a\0b");
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-nul-topic-name-closed"
+    let open = not_refused(nul_names_answered(V311), closed);
+    assert!(
+        open.is_empty(),
+        "conformance-assert: legacy-nul-topic-name-closed (not closed: {open:02x?})"
     );
 }
 
@@ -390,10 +428,31 @@ fn a_property_length_on_more_bytes_than_needed_is_refused() {
 
 #[test]
 fn an_ill_formed_utf8_topic_name_is_refused() {
-    let read = publish_answer(V5, b"t/\xff");
+    let valid = answer(V5, &publish_qos1(V5, b"t/x", 3));
     assert!(
-        refused(&read),
-        "conformance-assert: topic-name-utf8 ({read:02x?})"
+        matches!(valid, Read1::Packet(0x40, _)),
+        "conformance-guard: valid-publish-answered ({valid:02x?})"
+    );
+    // The fields of the valid PUBLISH with the identifier first. Read with
+    // the Topic Name first, as the layout requires, its Topic Name is
+    // 00 03 74: a NUL and a control character.
+    let mut reordered = 3u16.to_be_bytes().to_vec();
+    bytes_field(b"t/x", &mut reordered);
+    reordered.push(0);
+    reordered.extend_from_slice(b"payload");
+    let accepted = not_refused(
+        vec![
+            ("ill-formed UTF-8", publish_answer(V5, b"t/\xff")),
+            (
+                "identifier before the Topic Name",
+                answer(V5, &packet(0x32, &reordered)),
+            ),
+        ],
+        refused,
+    );
+    assert!(
+        accepted.is_empty(),
+        "conformance-assert: topic-name-utf8 (not refused: {accepted:02x?})"
     );
 }
 
@@ -785,59 +844,94 @@ fn an_auth_with_flags_0001_is_refused_as_malformed() {
     );
 }
 
+/// After a SUBSCRIBE (`subscribe`, each filter at QoS 1) or an
+/// UNSUBSCRIBE of two valid filters is answered (guard), an ill-formed
+/// UTF-8 filter as the only one and as the second behind a valid one: the
+/// first packet read after each.
+fn ill_formed_filters_answered(level: u8, subscribe: bool) -> Vec<(&'static str, Read1)> {
+    let (first, ack) = if subscribe {
+        (0x82, 0x90)
+    } else {
+        (0xa2, 0xb0)
+    };
+    let request = |filters: &[&[u8]]| {
+        let filters: Vec<_> = filters
+            .iter()
+            .map(|filter| (*filter, subscribe.then_some(1u8)))
+            .collect();
+        packet(first, &list_body(level, &[], &filters))
+    };
+    let valid = answer(level, &request(&[&b"s/a"[..], b"s/b"]));
+    assert!(
+        matches!(valid, Read1::Packet(kind, _) if kind == ack),
+        "conformance-guard: valid-filters-answered ({valid:02x?})"
+    );
+    vec![
+        ("only filter", answer(level, &request(&[&b"s/\xff"[..]]))),
+        (
+            "second filter",
+            answer(level, &request(&[&b"s/a"[..], b"s/\xff"])),
+        ),
+    ]
+}
+
 #[test]
 fn an_ill_formed_utf8_subscribe_filter_is_refused() {
-    let read = answer(
-        V5,
-        &packet(0x82, &list_body(V5, &[], &[(b"s/\xff", Some(1))])),
-    );
+    let accepted = not_refused(ill_formed_filters_answered(V5, true), refused);
     assert!(
-        refused(&read),
-        "conformance-assert: subscribe-filter-utf8 ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: subscribe-filter-utf8 (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn an_ill_formed_utf8_unsubscribe_filter_is_refused() {
-    let read = answer(V5, &packet(0xa2, &list_body(V5, &[], &[(b"s/\xff", None)])));
+    let accepted = not_refused(ill_formed_filters_answered(V5, false), refused);
     assert!(
-        refused(&read),
-        "conformance-assert: unsubscribe-filter-utf8 ({read:02x?})"
+        accepted.is_empty(),
+        "conformance-assert: unsubscribe-filter-utf8 (not refused: {accepted:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_ill_formed_utf8_subscribe_filter_is_closed() {
-    let read = answer(
-        V311,
-        &packet(0x82, &list_body(V311, &[], &[(b"s/\xff", Some(1))])),
-    );
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-subscribe-filter-utf8"
+    let open = not_refused(ill_formed_filters_answered(V311, true), closed);
+    assert!(
+        open.is_empty(),
+        "conformance-assert: legacy-subscribe-filter-utf8 (not closed: {open:02x?})"
     );
 }
 
 #[test]
 fn a_legacy_ill_formed_utf8_unsubscribe_filter_is_closed() {
-    let read = answer(
-        V311,
-        &packet(0xa2, &list_body(V311, &[], &[(b"s/\xff", None)])),
+    let open = not_refused(ill_formed_filters_answered(V311, false), closed);
+    assert!(
+        open.is_empty(),
+        "conformance-assert: legacy-unsubscribe-filter-utf8 (not closed: {open:02x?})"
     );
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-unsubscribe-filter-utf8"
-    );
+}
+
+/// A SUBSCRIBE without any filter, and one whose only filter ends where
+/// its Subscription Options should follow: the first packet read after
+/// each, on a connection of its own.
+fn subscribes_without_a_filter_answered(level: u8) -> [Read1; 2] {
+    [
+        answer(level, &packet(0x82, &list_body(level, &[], &[]))),
+        answer(
+            level,
+            &packet(0x82, &list_body(level, &[], &[(b"s/t", None)])),
+        ),
+    ]
 }
 
 #[test]
 fn a_subscribe_without_a_filter_is_refused() {
-    let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[])));
+    let [empty, without_options] = subscribes_without_a_filter_answered(V5);
+    // The filter without its options is a Malformed Packet, not a
+    // Protocol Error.
     assert!(
-        protocol_error(&read),
-        "conformance-assert: empty-subscribe-refused ({read:02x?})"
+        protocol_error(&empty) && refused(&without_options),
+        "conformance-assert: empty-subscribe-refused (no filter: {empty:02x?}; a filter without its options: {without_options:02x?})"
     );
 }
 
@@ -852,11 +946,10 @@ fn an_unsubscribe_without_a_filter_is_refused() {
 
 #[test]
 fn a_legacy_subscribe_without_a_filter_is_closed() {
-    let read = answer(V311, &packet(0x82, &list_body(V311, &[], &[])));
-    assert_eq!(
-        read,
-        Read1::Closed,
-        "conformance-assert: legacy-empty-subscribe-closed"
+    let answers = subscribes_without_a_filter_answered(V311);
+    assert!(
+        answers.iter().all(closed),
+        "conformance-assert: legacy-empty-subscribe-closed (no filter, then a filter without its QoS: {answers:02x?})"
     );
 }
 
@@ -882,16 +975,56 @@ fn no_local_on_a_shared_filter_is_a_protocol_error() {
     );
 }
 
-#[test]
-fn a_misplaced_hash_in_a_filter_is_not_granted() {
-    for filter in [&b"a/#/b"[..], &b"a#"[..], &b"a/b#"[..]] {
-        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
-        assert!(
-            not_granted(&read),
-            "conformance-assert: misplaced-hash-refused ({:?}: {read:02x?})",
-            String::from_utf8_lossy(filter)
+/// The answer to a SUBSCRIBE of `filter` at QoS 1, on a connection of its
+/// own.
+fn subscribe_answer(level: u8, filter: &str) -> Read1 {
+    answer(
+        level,
+        &packet(
+            0x82,
+            &list_body(level, &[], &[(filter.as_bytes(), Some(1))]),
+        ),
+    )
+}
+
+/// The SUBACK granting QoS 1 to the one filter of `subscribe_answer`.
+fn granted_qos1(level: u8) -> Read1 {
+    Read1::Packet(
+        0x90,
+        if level == V5 {
+            vec![0, 5, 0, 1]
+        } else {
+            vec![0, 5, 1]
+        },
+    )
+}
+
+/// After `#` alone and as the last level are granted (guard), a `#` that
+/// is not the last level, or does not fill its level: the filters whose
+/// answer `not_granted` does not accept.
+fn misplaced_hashes_granted(level: u8) -> Vec<(&'static str, Read1)> {
+    for filter in ["#", "a/#"] {
+        let read = subscribe_answer(level, filter);
+        assert_eq!(
+            read,
+            granted_qos1(level),
+            "conformance-guard: valid-hash-granted ({filter:?})"
         );
     }
+    let answers = ["a/#/b", "#/b", "a#", "a/b#"]
+        .into_iter()
+        .map(|filter| (filter, subscribe_answer(level, filter)))
+        .collect();
+    not_refused(answers, not_granted)
+}
+
+#[test]
+fn a_misplaced_hash_in_a_filter_is_not_granted() {
+    let granted = misplaced_hashes_granted(V5);
+    assert!(
+        granted.is_empty(),
+        "conformance-assert: misplaced-hash-refused (not refused: {granted:02x?})"
+    );
 }
 
 #[test]
@@ -908,17 +1041,11 @@ fn a_plus_not_filling_its_level_is_not_granted() {
 
 #[test]
 fn a_legacy_misplaced_hash_in_a_filter_is_not_granted() {
-    for filter in [&b"a/#/b"[..], &b"a#"[..], &b"a/b#"[..]] {
-        let read = answer(
-            V311,
-            &packet(0x82, &list_body(V311, &[], &[(filter, Some(1))])),
-        );
-        assert!(
-            not_granted(&read),
-            "conformance-assert: legacy-misplaced-hash-refused ({:?}: {read:02x?})",
-            String::from_utf8_lossy(filter)
-        );
-    }
+    let granted = misplaced_hashes_granted(V311);
+    assert!(
+        granted.is_empty(),
+        "conformance-assert: legacy-misplaced-hash-refused (not refused: {granted:02x?})"
+    );
 }
 
 #[test]
@@ -939,51 +1066,69 @@ fn a_legacy_plus_not_filling_its_level_is_not_granted() {
 #[test]
 fn a_share_name_with_a_wildcard_is_a_protocol_error() {
     // The well-formed shared filter is refused as unsupported (0x9E).
-    let valid = answer(
-        V5,
-        &packet(0x82, &list_body(V5, &[], &[(b"$share/g/t", Some(1))])),
-    );
+    let valid = subscribe_answer(V5, "$share/g/t");
     assert!(
         matches!(&valid, Read1::Packet(0xe0, body) if body.first() == Some(&0x9e)),
         "conformance-guard: shared-subscriptions-unsupported ({valid:02x?})"
     );
-    for filter in [&b"$share/g+/t"[..], &b"$share/#/t"[..]] {
-        let read = answer(V5, &packet(0x82, &list_body(V5, &[], &[(filter, Some(1))])));
-        assert!(
-            protocol_error(&read),
-            "conformance-assert: share-name-wildcard-refused ({:?}: {read:02x?})",
-            String::from_utf8_lossy(filter)
-        );
-    }
+    // A ShareName holding a wildcard, a ShareName with no `/` after it,
+    // and a `/` with no Topic Filter after it.
+    let answers = ["$share/g+/t", "$share/#/t", "$share/g", "$share/g/"]
+        .into_iter()
+        .map(|filter| (filter, subscribe_answer(V5, filter)))
+        .collect();
+    let accepted = not_refused(answers, protocol_error);
+    assert!(
+        accepted.is_empty(),
+        "conformance-assert: share-name-wildcard-refused (not refused: {accepted:02x?})"
+    );
 }
 
 #[test]
 fn an_empty_share_name_is_a_protocol_error() {
-    let read = answer(
-        V5,
-        &packet(0x82, &list_body(V5, &[], &[(b"$share//t", Some(1))])),
-    );
+    let empty = subscribe_answer(V5, "$share//t");
+    // The prefix is exactly `$share/`: another case is an ordinary Topic
+    // Filter, granted, where a shared one is refused (0x9E) or, with an
+    // empty ShareName, a Protocol Error.
+    let misread: Vec<_> = ["$Share/g/t", "$Share//t"]
+        .into_iter()
+        .map(|filter| (filter, subscribe_answer(V5, filter)))
+        .filter(|(_, read)| *read != granted_qos1(V5))
+        .collect();
     assert!(
-        protocol_error(&read),
-        "conformance-assert: share-name-empty-refused ({read:02x?})"
+        protocol_error(&empty) && misread.is_empty(),
+        "conformance-assert: share-name-empty-refused (empty ShareName: {empty:02x?}; ordinary filters not granted: {misread:02x?})"
     );
 }
 
 #[test]
 fn an_ill_formed_utf8_user_property_is_refused() {
-    for (key, value) in [(&b"k"[..], &b"v\xff"[..]), (&b"k\xff"[..], &b"v"[..])] {
-        let mut properties = vec![0x26];
-        bytes_field(key, &mut properties);
-        bytes_field(value, &mut properties);
-        let read = answer(
-            V5,
-            &packet(0x82, &list_body(V5, &properties, &[(b"s/t", Some(1))])),
-        );
-        assert!(
-            refused(&read),
-            "conformance-assert: user-property-utf8 ({key:02x?}, {value:02x?}: {read:02x?})"
-        );
-    }
+    // Each string ill-formed alone: a byte no UTF-8 text holds, then a NUL,
+    // well-formed UTF-8 that MQTT forbids.
+    let pairs: [(&[u8], &[u8]); 4] = [
+        (b"k", b"v\xff"),
+        (b"k\xff", b"v"),
+        (b"k", b"v\0w"),
+        (b"k\0l", b"v"),
+    ];
+    let answers = pairs
+        .into_iter()
+        .map(|(key, value)| {
+            let mut properties = vec![0x26];
+            bytes_field(key, &mut properties);
+            bytes_field(value, &mut properties);
+            let read = answer(
+                V5,
+                &packet(0x82, &list_body(V5, &properties, &[(b"s/t", Some(1))])),
+            );
+            ((key, value), read)
+        })
+        .collect();
+    let accepted = not_refused(answers, refused);
+    assert!(
+        accepted.is_empty(),
+        "conformance-assert: user-property-utf8 (not refused: {accepted:02x?})"
+    );
 }
 
 /// The broker under test. `MQTTIUMD_TEST_BROKER_ARGS` (whitespace-separated)
