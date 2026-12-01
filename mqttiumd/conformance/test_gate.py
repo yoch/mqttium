@@ -767,12 +767,27 @@ class Checker(unittest.TestCase):
         codec_path.write_text(saved_codec, encoding="utf-8")
         self.assertEqual(self.errors(), [])
 
-        # 9. Changing claim selector fields (target / path / features) demotes the review.
+        # 9. Changing claim selector fields (target / features) demotes the review.
         claims_path = self.root / check.CLAIMS
         saved_claims_txt = claims_path.read_text(encoding="utf-8")
         data = json.loads(saved_claims_txt)
         native_c = next(c for c in data["claims"] if c["witness"]["kind"] == "native" and "reviewed" in c)
         native_c["witness"]["target"] = "other_target"
+        claims_path.write_text(json.dumps(data), encoding="utf-8")
+        errors = self.errors()
+        self.assertTrue(
+            any(native_c["assertion"] in e and "reviewed is stale (witness (unavailable) changed" in e for e in errors),
+            errors,
+        )
+        data = json.loads(saved_claims_txt)
+        native_c = next(
+            c
+            for c in data["claims"]
+            if c["witness"]["kind"] == "native"
+            and "reviewed" in c
+            and not c["witness"].get("features")
+        )
+        native_c["witness"]["features"] = ["test-hooks"]
         claims_path.write_text(json.dumps(data), encoding="utf-8")
         errors = self.errors()
         self.assertTrue(

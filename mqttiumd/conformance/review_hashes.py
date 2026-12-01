@@ -45,18 +45,12 @@ WIRE_EVALUATOR = "mqttiumd/conformance/wire_witness.py"
 _VARIANT_DEF = re.compile(
     r'(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9]*)\s*=>\s*"([a-z0-9-]+)"\s*,\s*"(?:\\[\s\S]|[^"\\])*"\s*;'
 )
-_FN_DEF = re.compile(
-    r"(?:(?<![A-Za-z0-9_])pub(?:\([^)]*\))?\s+)?(?:(?<![A-Za-z0-9_])(?:const|async|unsafe)\s+)*(?<![A-Za-z0-9_])fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]"
-)
+_FN_DEF = re.compile(r"(?<![A-Za-z0-9_])fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]")
 _CONST_STATIC_DEF = re.compile(
-    r"(?:(?<![A-Za-z0-9_])pub(?:\([^)]*\))?\s+)?(?<![A-Za-z0-9_])(?:const|static)\s+(?:mut\s+)?([A-Z0-9_]+)\s*:"
+    r"(?<![A-Za-z0-9_])(?:const|static)\s+(?:mut\s+)?([A-Z0-9_]+)\s*:"
 )
-_MOD_BLOCK_DEF = re.compile(
-    r"(?:(?<![A-Za-z0-9_])pub(?:\([^)]*\))?\s+)?(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
-)
-_MOD_DECL = re.compile(
-    r"(?:(?<![A-Za-z0-9_])pub(?:\([^)]*\))?\s+)?(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
-)
+_MOD_BLOCK_DEF = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+_MOD_DECL = re.compile(r"(?<![A-Za-z0-9_])mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;")
 _INCLUDE_MACRO = re.compile(r"\b(include|include_str|include_bytes)\s*!\s*([(\[{])")
 _WORD_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _DIRECT_VARIANT_RE = re.compile(r"\bMutant\s*::\s*([A-Z][A-Za-z0-9]*)\b")
@@ -100,7 +94,9 @@ def sha256_bytes(data: bytes) -> str:
 
 
 def _blank_preserving_newlines(segment: str) -> str:
-    return re.sub(r"[^\n]", " ", segment)
+    if "\n" not in segment:
+        return " " * len(segment)
+    return "\n".join(" " * len(line) for line in segment.split("\n"))
 
 
 def mask_rust(text: str) -> str:
@@ -146,18 +142,33 @@ def mask_rust(text: str) -> str:
     return masked
 
 
+_RUNTIME_MUTANT_NAMES_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+
+
 def runtime_mutant_names(root: Path) -> set[str]:
     """All runtime mutant names declared in `MUTANT_SOURCE` (shared with run.py)."""
     path = root / MUTANT_SOURCE
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return set()
-    text = path.read_text(encoding="utf-8")
+    cache_key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _RUNTIME_MUTANT_NAMES_CACHE.get(cache_key)
+    if cached is not None:
+        return set(cached)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
     masked = mask_rust(text)
     names: set[str] = set()
     for match in _VARIANT_DEF.finditer(text):
         if masked[match.start() : match.start() + len(match.group(1))].strip() == "":
             continue
         names.add(match.group(2))
+    if len(_RUNTIME_MUTANT_NAMES_CACHE) > 64:
+        _RUNTIME_MUTANT_NAMES_CACHE.clear()
+    _RUNTIME_MUTANT_NAMES_CACHE[cache_key] = frozenset(names)
     return names
 
 
@@ -318,6 +329,49 @@ def _index_brace_headers(text: str, masked: str) -> list[tuple[int, int, str]]:
     return blocks
 
 
+def _item_start_with_qualifiers(masked: str, kw_pos: int, allow_fn_quals: bool = False) -> int:
+    """Step backward from a `fn`/`mod`/`const`/`static` keyword across optional
+    `const`/`async`/`unsafe` and `pub[(...)]` qualifiers."""
+    pos = kw_pos
+    if allow_fn_quals:
+        while True:
+            ws = pos
+            while ws > 0 and masked[ws - 1].isspace():
+                ws -= 1
+            if ws == pos:
+                break
+            matched = False
+            for qual in ("const", "async", "unsafe"):
+                q_start = ws - len(qual)
+                if (
+                    q_start >= 0
+                    and masked[q_start:ws] == qual
+                    and (q_start == 0 or not (masked[q_start - 1].isalnum() or masked[q_start - 1] == "_"))
+                ):
+                    pos = q_start
+                    matched = True
+                    break
+            if not matched:
+                break
+    ws = pos
+    while ws > 0 and masked[ws - 1].isspace():
+        ws -= 1
+    if ws < pos:
+        end = ws
+        if end > 0 and masked[end - 1] == ")":
+            open_p = masked.rfind("(", max(0, end - 64), end - 1)
+            if open_p != -1 and ")" not in masked[open_p + 1 : end - 1]:
+                end = open_p
+        p_start = end - 3
+        if (
+            p_start >= 0
+            and masked[p_start:end] == "pub"
+            and (p_start == 0 or not (masked[p_start - 1].isalnum() or masked[p_start - 1] == "_"))
+        ):
+            pos = p_start
+    return pos
+
+
 def _extract_mod_blocks(
     text: str,
     masked: str,
@@ -329,8 +383,9 @@ def _extract_mod_blocks(
         name = match.group(1)
         open_pos = match.end() - 1
         end = _matching_delim(masked, open_pos, "{", "}")
-        stack = _attr_stack_before(attrs, match.start(), masked)
-        start = stack[0][0] if stack else match.start()
+        item_start = _item_start_with_qualifiers(masked, match.start())
+        stack = _attr_stack_before(attrs, item_start, masked)
+        start = stack[0][0] if stack else item_start
         mods.append((name, start, end, stack))
     return mods
 
@@ -345,7 +400,8 @@ def _extract_test_spans(
     spans: list[tuple[str, str, int, int]] = []
     for match in _FN_DEF.finditer(masked):
         name = match.group(1)
-        stack = _attr_stack_before(attrs, match.start(), masked)
+        item_start = _item_start_with_qualifiers(masked, match.start(), allow_fn_quals=True)
+        stack = _attr_stack_before(attrs, item_start, masked)
         if not any(_is_test_attr(a[2]) for a in stack):
             continue
         fn_pos = match.end() - 1
@@ -364,7 +420,7 @@ def _extract_test_spans(
         if body_open is None:
             continue
         end = _matching_delim(masked, body_open, "{", "}")
-        start = stack[0][0] if stack else match.start()
+        start = stack[0][0] if stack else item_start
         enclosing = [m[0] for m in sorted(mods, key=lambda item: item[1]) if m[1] <= start and end <= m[2]]
         qualified = "::".join([*enclosing, name])
         spans.append((name, qualified, start, end))
@@ -425,8 +481,9 @@ def _extract_items_with_attrs(
         if body_open is None:
             continue
         end = _matching_delim(masked, body_open, "{", "}")
-        stack = _attr_stack_before(attrs, match.start(), masked)
-        start = stack[0][0] if stack else match.start()
+        item_start = _item_start_with_qualifiers(masked, match.start(), allow_fn_quals=True)
+        stack = _attr_stack_before(attrs, item_start, masked)
+        start = stack[0][0] if stack else item_start
         parents = [
             cfg_txt for sc_start, sc_end, cfg_txt in enclosing_cfgs if sc_start < start and end <= sc_end
         ]
@@ -455,8 +512,9 @@ def _extract_items_with_attrs(
                 break
         if end is None:
             continue
-        stack = _attr_stack_before(attrs, match.start(), masked)
-        start = stack[0][0] if stack else match.start()
+        item_start = _item_start_with_qualifiers(masked, match.start())
+        stack = _attr_stack_before(attrs, item_start, masked)
+        start = stack[0][0] if stack else item_start
         parents = [
             cfg_txt for sc_start, sc_end, cfg_txt in enclosing_cfgs if sc_start < start and end <= sc_end
         ]
@@ -525,6 +583,8 @@ def _extract_cfg_mutants_sites(
     """Every positive `#[cfg(... feature = "mutants" ...)]` site as
     `(start, end, full_site_with_attrs_cfgs_and_predicates, masked_body)`."""
     attrs = _extract_attributes(text, masked)
+    if not any(_is_positive_mutants_cfg(a[2]) for a in attrs):
+        return []
     enclosing_cfgs = _extract_enclosing_cfg_scopes(text, masked, attrs)
     brace_headers = _index_brace_headers(text, masked)
     sites: list[tuple[int, int, str, str]] = []
@@ -908,40 +968,43 @@ def _collect_external_deps(
     collection (`visited_bytes`) and Rust dependency traversal (`visited_rust`)
     separately so `include_str!("x.rs")` followed by `include!("x.rs")` still
     traverses `x.rs`. Each collected tuple is `(path, bytes, is_rust_code)`."""
-    attrs = _extract_attributes(text, masked)
-    mods = _extract_mod_blocks(text, masked, attrs)
-    for match in _MOD_DECL.finditer(masked):
-        mod_name = match.group(1)
-        decl_pos = match.start()
-        stack = _attr_stack_before(attrs, decl_pos, masked)
-        path_attr = None
-        for _, _, a_text in stack:
-            is_path, decoded = _decode_path_attribute(a_text)
-            if is_path:
-                if decoded is None:
-                    return False
-                path_attr = decoded
-        inline_mods = [
-            m[0] for m in sorted(mods, key=lambda item: item[1]) if m[1] < decl_pos < m[2]
-        ]
-        target = _resolve_mod_file(source, current_rel, inline_mods, mod_name, path_attr)
-        if target is None:
-            return False
-        raw = source.read_bytes(target)
-        if raw is None:
-            return False
-        if target not in visited_bytes:
-            visited_bytes.add(target)
-            collected.append((target, raw, True))
-        if target not in visited_rust:
-            visited_rust.add(target)
-            dep_text = raw.decode("utf-8")
-            dep_masked = mask_rust(dep_text)
-            if not _collect_external_deps(
-                source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected
-            ):
+    mod_matches = list(_MOD_DECL.finditer(masked)) if "mod" in masked else []
+    if mod_matches:
+        attrs = _extract_attributes(text, masked)
+        mods = _extract_mod_blocks(text, masked, attrs)
+        for match in mod_matches:
+            mod_name = match.group(1)
+            decl_pos = _item_start_with_qualifiers(masked, match.start())
+            stack = _attr_stack_before(attrs, decl_pos, masked)
+            path_attr = None
+            for _, _, a_text in stack:
+                is_path, decoded = _decode_path_attribute(a_text)
+                if is_path:
+                    if decoded is None:
+                        return False
+                    path_attr = decoded
+            inline_mods = [
+                m[0] for m in sorted(mods, key=lambda item: item[1]) if m[1] < decl_pos < m[2]
+            ]
+            target = _resolve_mod_file(source, current_rel, inline_mods, mod_name, path_attr)
+            if target is None:
                 return False
-    for match in _INCLUDE_MACRO.finditer(masked):
+            raw = source.read_bytes(target)
+            if raw is None:
+                return False
+            if target not in visited_bytes:
+                visited_bytes.add(target)
+                collected.append((target, raw, True))
+            if target not in visited_rust:
+                visited_rust.add(target)
+                dep_text = raw.decode("utf-8")
+                dep_masked = mask_rust(dep_text)
+                if not _collect_external_deps(
+                    source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected
+                ):
+                    return False
+    include_matches = list(_INCLUDE_MACRO.finditer(masked)) if "include" in masked else []
+    for match in include_matches:
         macro_name = match.group(1)
         open_ch = match.group(2)
         close_ch = _DELIM_CLOSE[open_ch]
@@ -1006,8 +1069,9 @@ def _extract_file_items_indexed(
         if body_open is None:
             continue
         end = _matching_delim(masked, body_open, "{", "}")
-        stack = _attr_stack_before(attrs, match.start(), masked)
-        start = stack[0][0] if stack else match.start()
+        item_start = _item_start_with_qualifiers(masked, match.start(), allow_fn_quals=True)
+        stack = _attr_stack_before(attrs, item_start, masked)
+        start = stack[0][0] if stack else item_start
         items.setdefault(name, []).append((text[start:end], set(_WORD_RE.findall(masked[start:end])), start, end))
     for match in _CONST_STATIC_DEF.finditer(masked):
         name = match.group(1)
@@ -1032,8 +1096,9 @@ def _extract_file_items_indexed(
                 break
         if end is None:
             continue
-        stack = _attr_stack_before(attrs, match.start(), masked)
-        start = stack[0][0] if stack else match.start()
+        item_start = _item_start_with_qualifiers(masked, match.start())
+        stack = _attr_stack_before(attrs, item_start, masked)
+        start = stack[0][0] if stack else item_start
         items.setdefault(name, []).append((text[start:end], set(_WORD_RE.findall(masked[start:end])), start, end))
     return items
 
@@ -1100,6 +1165,20 @@ class DigestIndex:
                 list[tuple[str, str, int, int]],
                 dict[str, list[tuple[str, set[str], int, int]]],
             ],
+        ] = {}
+        self._bound_cache: dict[
+            tuple[str, str, str | None, str | None, str | None],
+            tuple[
+                str,
+                str,
+                str,
+                dict[str, list[tuple[str, set[str], int, int]]],
+                int,
+                int,
+                list[tuple[str, bytes, bool]],
+                str,
+            ]
+            | None,
         ] = {}
         self._wire_eval_slices: dict[str, str] | None = None
         self._runtime_loaded = False
@@ -1214,6 +1293,22 @@ class DigestIndex:
         test = witness.get("test")
         if not isinstance(test, str) or not test:
             return None
+        cache_key = (
+            rel,
+            test,
+            witness.get("path") if isinstance(witness.get("path"), str) else None,
+            witness.get("package") if isinstance(witness.get("package"), str) else None,
+            witness.get("target") if isinstance(witness.get("target"), str) else None,
+        )
+        if cache_key in self._bound_cache:
+            return self._bound_cache[cache_key]
+        result = self._compute_bound_native_parts(witness, rel, test)
+        self._bound_cache[cache_key] = result
+        return result
+
+    def _compute_bound_native_parts(
+        self, witness: dict, rel: str, test: str
+    ) -> tuple[str, str, str, dict[str, list[tuple[str, set[str], int, int]]], int, int, list[tuple[str, bytes, bool]], str] | None:
         if not rel.endswith(".rs"):
             raw = self.source.read_bytes(rel)
             if raw is None:
