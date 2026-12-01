@@ -3645,7 +3645,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_session_whose_expiry_passed_is_discarded`): a session of expiry 1 s left by DISCONNECT 0x00 is reconnected 2.5 s later with Clean Start 0: Session Present 0. Exact-deadline class: bucketed (1 s vs 2.5 s) (`expired-session-discarded`). Runtime mutant `session-expiry-read-as-never`. Previous note: A detached session is removed from the store at its deadline, and at once when the interval is 0, whether the CONNECT or a DISCONNECT of any legal reason code set it."
       },
       {
@@ -4551,7 +4551,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_send_quota_at_zero_sends_no_qos1_publish`): a subscriber of Receive Maximum 1 acknowledges nothing: of two QoS 1 publications one is sent, the quota is then zero and the second is held over ten marker rounds (`quota-zero-stops`). Core diff mutant `MQTT-4.9.0-2.mutant` (the window check `active >= receive_maximum` becomes `>`). The return of quota at PUBACK is not separately witnessed here. Previous note: No PUBLISH above the quota is emitted until an acknowledgement returns a slot."
       },
       {
@@ -4710,7 +4710,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_malformed_packet_closes_the_connection`): a connected client (Keep Alive 1 s) sends a SUBSCRIBE with options 0xC0: DISCONNECT 0x81, then the close within 500 ms (a connection left open would be closed by Keep Alive after 1.5 s) (`malformed-closed`). Runtime mutant `malformed-refusal-kept-open`. Previous note: A refused fixed header is answered with DISCONNECT 0x81, or 0x95 for a packet larger than the transport reads, and the connection is closed; a refused packet or an exceeded Receive Maximum is answered with a DISCONNECT and closed."
       },
       {

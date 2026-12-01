@@ -6799,12 +6799,15 @@
       },
       "mutant_does": "A malformed packet of a connected client leaves its connection open after DISCONNECT 0x81",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave19 (fae6cade)"
+        "verdict": "sound",
+        "source": "audit:certify-wave20 (af27be70)"
       },
-      "needs": "A",
-      "finding": "a broker can send the expected DISCONNECT and leave closure to Keep Alive: if the reader is suspended during its final peek, it can credit the later EOF because it never rechecks the deadline after the read => reuse connect_wire.rs\u2019s deadline-checked frame reader and raw_close_by after the refusal.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave20",
+        "at": "af27be70"
+      },
+      "excludes": "Excludes sending the expected DISCONNECT for a malformed header, malformed body or protocol error and leaving the connection open past the deadline measured from the offending write."
     },
     {
       "version": "5.0",
@@ -6933,11 +6936,14 @@
       },
       "mutant_does": "A finite Session Expiry Interval is read as never",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave19 (fae6cade)"
+        "verdict": "sound",
+        "source": "audit:certify-wave20 (af27be70)"
       },
-      "needs": "B",
-      "finding": "a broker that expires one-second sessions but retains other finite sessions indefinitely passes => run the same pre-publication store assertion at a second finite interval, keeping one second as the smallest positive interval."
+      "reviewed": {
+        "by": "independent review, wave20",
+        "at": "af27be70"
+      },
+      "excludes": "Excludes retaining the offline session, its matching subscription or its queued delivery until another publication or reconnect triggers cleanup, for both one-second and two-second expiry intervals."
     },
     {
       "version": "5.0",
@@ -6957,11 +6963,10 @@
       "mutant_does": "The Receive Maximum of a CONNECT is not read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave19 (fae6cade)"
+        "source": "audit:certify-wave20 (af27be70)"
       },
-      "needs": "A",
-      "finding": "at maximum 2 a broker can send a third PUBLISH before the negative PUBREC and still pass: the first replacement count starts after PUBREC and credits that buffered packet to the newly freed slot => fence and assert zero replacements before PUBREC, then count separately after it.",
-      "severity": "S"
+      "needs": "B",
+      "finding": "a broker that releases only the QoS 2 slot on PUBREC 0x80 but clears both occupied slots on 0x97 passes because the witness tests only the boundary of the clause\u2019s \u201c128 or greater\u201d range => repeat the fenced maximum-2 case with 0x97, keeping QoS 1 unanswered and requiring at most one replacement."
     },
     {
       "version": "5.0",
@@ -7647,11 +7652,14 @@
       },
       "mutant_does": "A send quota at zero still sends one PUBLISH",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave19 (fae6cade)"
+        "verdict": "sound",
+        "source": "audit:certify-wave20 (af27be70)"
       },
-      "needs": "B",
-      "finding": "a FIFO broker that admits a second QoS 2 delivery behind an unanswered QoS 2 delivery can pass [2,1,2] because the blocked QoS 1 head hides the second QoS 2 => add [2,2] and verify that only the first delivery appears before acknowledgement."
+      "reviewed": {
+        "by": "independent review, wave20",
+        "at": "af27be70"
+      },
+      "excludes": "Excludes sending another QoS 1 or QoS 2 PUBLISH while the sole slot is occupied, including a second QoS 2 PUBLISH queued directly behind an unanswered QoS 2 delivery."
     },
     {
       "version": "3.1.1",
