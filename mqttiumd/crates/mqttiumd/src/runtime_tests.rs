@@ -8994,7 +8994,7 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
         );
         // Drain the initial TLS `Authenticated` notice so later reads observe packets.
         let mut incoming = VecDeque::new();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + PATIENCE;
         while !incoming
             .iter()
             .any(|p| matches!(p, net::Incoming::Authenticated { .. }))
@@ -9005,6 +9005,12 @@ fn tls_shard_connection_without_ack_credit_still_reads_what_needs_none() {
                 .drain_incoming(&mut incoming, 8);
             thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            incoming
+                .iter()
+                .any(|p| matches!(p, net::Incoming::Authenticated { .. })),
+            "the TLS `Authenticated` notice arrived before the ACK-credit scenario"
+        );
         incoming.clear();
 
         // Consume the single ACK credit via a first PUBACK left unconsumed in the inbox.
