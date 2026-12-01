@@ -469,6 +469,56 @@ pub enum AdminRefused {
     Inconsistent,
 }
 
+/// Why a store answered `PendingOrUnknown` to a command: a diagnosis for
+/// the operator, never an input of the core. Whatever the cause, nothing
+/// is established about the operation, and it may have been committed
+/// only where the cause says the commit itself failed (`Commit`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnknownCause {
+    /// The medium is declared failing (`Durability::Failing`): nothing
+    /// that had to be written was.
+    FailingMedium,
+    /// The write transaction could not be begun.
+    Begin,
+    /// A read, or a statement that stages the command, failed; the code
+    /// says how. A durable value that does not decode is `InvalidData`.
+    /// SQLite reports a failed statement of its staging, a write included,
+    /// through the same codes.
+    Read(ReadError),
+    /// No room for a receipt: the command could be recorded neither as
+    /// decided nor as rejected (receipt slots, or the bounded room of open
+    /// Will receipts).
+    NoReceiptRoom,
+    /// The revision of the store reached its end; nothing wraps.
+    RevisionExhausted,
+    /// The commit failed: SQLite's `COMMIT`, or the write and sync of the
+    /// log store's frame. The transaction may be durable all the same.
+    Commit,
+    /// The engine dropped the transaction of a group under a member, or a
+    /// savepoint of it could not be closed: no member may be committed.
+    TransactionLost,
+}
+
+impl UnknownCause {
+    /// The stable name of the cause, in snake case.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::FailingMedium => "failing_medium",
+            Self::Begin => "begin",
+            Self::Read(ReadError::InvalidData) => "read_invalid_data",
+            Self::Read(ReadError::LimitExceeded) => "read_limit_exceeded",
+            Self::Read(ReadError::Unavailable) => "read_unavailable",
+            Self::Read(ReadError::Io) => "read_io",
+            Self::Read(ReadError::AllocationFailed) => "read_allocation_failed",
+            Self::NoReceiptRoom => "no_receipt_room",
+            Self::RevisionExhausted => "revision_exhausted",
+            Self::Commit => "commit",
+            Self::TransactionLost => "transaction_lost",
+        }
+    }
+}
+
 /// What applying a command did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Applied {
@@ -480,6 +530,14 @@ pub struct Applied {
     /// the receipt of a rejection. The point after a commit is passed
     /// exactly when this is true.
     pub wrote: bool,
+}
+
+impl Applied {
+    /// Why the reply is `PendingOrUnknown`. Not recorded yet: `None`.
+    #[must_use]
+    pub const fn unknown_cause(&self) -> Option<UnknownCause> {
+        None
+    }
 }
 
 /// What `ResolveAndFence` established.

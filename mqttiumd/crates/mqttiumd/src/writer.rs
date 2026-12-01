@@ -3924,6 +3924,145 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An undecided answer of the durable store is written at the ops level
+    /// with its cause: a session open alone, and every open of a group, each
+    /// with its own record. A committed open writes no such record.
+    #[test]
+    fn an_undecided_store_answer_is_written_at_the_ops_level_with_its_cause() {
+        use crate::events::Level;
+        use mqttiumd_contract::command::{Command, FrozenRecipe};
+        use mqttiumd_contract::ids::{LogicalOwnerId, OperationSeq};
+        use mqttiumd_contract::outcome::StoreOutcome;
+        use mqttiumd_contract::session::SessionLifecycle;
+        use mqttiumd_store_api::Durability;
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-undecided-writer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let (mut store, boot) = bootstrap(&dir.join("store.sqlite")).unwrap();
+        let path = dir.join("events.jsonl");
+        let events = Events::open_at(&path, Level::Ops).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hooks = Hooks::default();
+        let mut state = BusinessState::default();
+        let operation_of = |n| {
+            OperationId::new(
+                boot.grant.incarnation(),
+                boot.grant.epoch(),
+                LogicalOwnerId::new(0),
+                OperationSeq::new(n),
+            )
+        };
+        let effect = |n| EffectId {
+            epoch: boot.grant.epoch(),
+            owner: LogicalOwnerId::new(0),
+            sequence: EffectSeq::new(n),
+        };
+        let open = |n: u64, client: &[u8]| Command {
+            recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+                operation: operation_of(n),
+                action: SessionAction::OpenWillAt {
+                    client_id: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
+                    expected: None,
+                    clean_start: true,
+                    expiry: SessionExpiry::OnDisconnect,
+                    now: 0,
+                    will: None,
+                },
+            }))
+            .unwrap(),
+            payload: None,
+        };
+        let medium = |store: &mut StoreBackend, durability| match store {
+            StoreBackend::Durable(sqlite) => sqlite.set_durability(durability),
+            _ => panic!("the durable store"),
+        };
+
+        medium(&mut store, Durability::Failing);
+        let alone = control_response(
+            &mut store,
+            ControlRequest::Lifecycle(OwnedEffect::new(
+                effect(1),
+                Effect::Persist {
+                    command: open(1, b"alone"),
+                },
+            )),
+            &events,
+            &hooks,
+            &cancel,
+            &mut state,
+        );
+        assert!(matches!(
+            alone,
+            ControlResponse::Lifecycle {
+                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                ..
+            }
+        ));
+        let batch = [
+            (effect(2), open(2, b"first")),
+            (effect(3), open(3, b"second")),
+        ];
+        let mut out = VecDeque::new();
+        lifecycle_group_responses_into(&mut store, &batch, &events, &cancel, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|reply| matches!(
+            reply,
+            ControlResponse::Lifecycle {
+                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                ..
+            }
+        )));
+
+        medium(&mut store, Durability::Available);
+        let healthy = control_response(
+            &mut store,
+            ControlRequest::Lifecycle(OwnedEffect::new(
+                effect(4),
+                Effect::Persist {
+                    command: open(4, b"healthy"),
+                },
+            )),
+            &events,
+            &hooks,
+            &cancel,
+            &mut state,
+        );
+        assert!(matches!(
+            healthy,
+            ControlResponse::Lifecycle {
+                reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                ..
+            }
+        ));
+        assert!(!cancel.load(Ordering::Relaxed));
+        assert!(!events.lost_records());
+
+        let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|row: &serde_json::Value| row["kind"] == "store_result_undecided")
+            .collect();
+        assert_eq!(
+            rows.len(),
+            3,
+            "one record for each undecided open: {rows:?}"
+        );
+        for (row, (n, group)) in rows.iter().zip([(1, false), (2, true), (3, true)]) {
+            assert_eq!(row["operation"], operation(operation_of(n)));
+            assert_eq!(row["command_kind"], "SessionOpen");
+            assert_eq!(row["details"]["cause"], "failing_medium");
+            assert_eq!(row["details"]["group"], group);
+            assert_eq!(row["details"]["wrote"], false);
+            assert_eq!(row["details"]["suppressed"], "0");
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(feature = "test-hooks")]
     #[test]
     fn retired_probe_respects_the_entire_reserved_replay_range() {
