@@ -3132,7 +3132,7 @@ fn a_real_delayed_pubcomp_write_receipt_cannot_release_a_new_packet_identifier_u
         );
         runtime.packet(generation, 0x34, publish_body(1)).unwrap();
         let serial = runtime.peers[&generation].receiving_serial(1).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
         while runtime
             .frames
             .values()
@@ -3142,6 +3142,13 @@ fn a_real_delayed_pubcomp_write_receipt_cannot_release_a_new_packet_identifier_u
             runtime.connections().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
+        assert!(
+            !runtime
+                .frames
+                .values()
+                .any(|p| p.kind == FrameKind::Pubcomp),
+            "the receipt of the old PUBCOMP was consumed"
+        );
         assert_eq!(runtime.peers[&generation].receiving_serial(1), Some(serial));
         for next in 2..=8 {
             runtime
