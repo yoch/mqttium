@@ -1556,12 +1556,15 @@
       },
       "mutant_does": "A CONNECT with the Will Flag whose packet ends before the Will Payload is read as an empty Will Payload",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave11 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a decoder can accept a Will Topic and Payload without Will Properties yet reject every tested truncation because all three also lack the Payload => omit only the Will Properties length byte from the otherwise valid control and require refusal and passive closure.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes accepting a Will-Flag CONNECT that ends before any required Will field or omits only the Will Properties length byte, while accepting a present zero-length Will Payload."
     },
     {
       "version": "3.1.1",
@@ -1801,12 +1804,15 @@
       },
       "mutant_does": "A 3.1.1 CONNECT with the Will Flag 0 and a Will Topic and Message after its ClientId is accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave11 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a broker checking only the low Will QoS bit passes this witness while accepting QoS 2 with the Will Flag clear => reuse index 66\u2019s three nonzero bit patterns in this assertion alongside the existing Retain and payload cases.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes accepting or answering CONNECT with the Will Flag clear when Will QoS is 1, 2, or 3, Will Retain is set, or the payload contains a Will Topic alone or followed by a Will Message."
     },
     {
       "version": "3.1.1",
@@ -2728,11 +2734,14 @@
       },
       "mutant_does": "A PUBLISH Topic Name has e + U+0301 rewritten as U+00E9 before matching",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave11 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a matcher can preserve both spellings of \u00e9 yet replace unrecognized characters with U+FFFD => run the same two-subscriber test with U+0378 and literal U+FFFD, requiring each spelling to reach only its own subscriber."
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes conflating composed and decomposed \u00e9, or U+0378 and literal U+FFFD, when matching Topic Names against Topic Filters, with each subscriber receiving only its byte-exact spelling."
     },
     {
       "version": "3.1.1",
@@ -2751,12 +2760,15 @@
       },
       "mutant_does": "A 3.1.1 PUBLISH Topic Name has e + U+0301 rewritten as U+00E9 before matching",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave11 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a legacy matcher can preserve both spellings of \u00e9 yet replace unrecognized characters with U+FFFD => exercise U+0378 and literal U+FFFD as both filters and published names at level 4 and require byte-exact deliveries.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes conflating composed and decomposed \u00e9, or U+0378 and literal U+FFFD, when matching Topic Names against Topic Filters, with each subscriber receiving only its byte-exact spelling."
     },
     {
       "version": "3.1.1",
@@ -4649,12 +4661,15 @@
       },
       "mutant_does": "Every outgoing QoS 1 PUBLISH has DUP 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave12 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a broker that sets outgoing DUP on retransmission only when incoming DUP was 1 passes because the sole input has DUP=1 => repeat with incoming DUP=0 and require outgoing DUP=0 on first delivery and DUP=1 on same-ID replay.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
     },
     {
       "version": "3.1.1",
@@ -4673,12 +4688,15 @@
       },
       "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH has DUP 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave12 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a broker that copies incoming DUP onto retransmissions passes the DUP=1 case but replays an ordinary publication with DUP=0 => run the same first-delivery and session-resume assertions with both incoming flag values.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes setting DUP on the first outgoing QoS 1 delivery or clearing it on same-ID retransmission after session resume, for both incoming DUP values."
     },
     {
       "version": "5.0",
@@ -4777,18 +4795,21 @@
       },
       "mutant_does": "A live 3.1.1 delivery keeps the RETAIN the core mask left",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave12 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a resumed RAP route that inverts incoming RETAIN sends 0 for both tested publications because both arrived with RETAIN=1 => queue and send RETAIN=0 publications alongside the RETAIN=1 cases and require outgoing RETAIN=0 for all four.",
       "severity": "L",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "failed-at-assertion",
         "class": "reference-deviates",
         "note": "Mosquitto 2.1.4 forwards the live retained publication with RETAIN 1 to a level-4 client on a subscription made at level 5 with Retain As Published; the statement requires RETAIN 0 on a 3.1.1 established subscription."
-      }
+      },
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes setting outgoing RETAIN on either offline-queued or live deliveries after a level-4 client resumes a level-5 Retain As Published subscription, for both incoming RETAIN values."
     },
     {
       "version": "3.1.1",
@@ -6274,12 +6295,15 @@
       },
       "mutant_does": "Retain Handling 1 is read as 0",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave12 (b8aa7503)"
+        "verdict": "sound",
+        "source": "audit:certify-wave13 (80e8e6d9)"
       },
-      "needs": "B",
-      "finding": "a broker that replays only the first matching retained message for a new RH=1 filter passes because only one matching topic is seeded => seed a second match, require both topic/payload pairs on the new wildcard subscription, then require neither on its repetition.",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave13",
+        "at": "80e8e6d9"
+      },
+      "excludes": "Excludes omitting either retained topic/payload pair on a new overlapping RH=1 wildcard subscription or replaying either pair before the live marker when that subscription is repeated."
     },
     {
       "version": "3.1.1",

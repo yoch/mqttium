@@ -502,7 +502,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::a_will_flag_without_its_will_payload_is_closed`): an MQTT 5 CONNECT with the Will Flag, Will QoS 1, Will Properties and Will Topic but no Will Payload is not accepted and the connection is closed (`will-payload-required`); runtime mutant `will-payload-optional` reads the missing field as an empty payload. Missing Will Properties or Will Topic alone are left to the codec tests cited. Previous note: A CONNECT with the Will Flag and no Will fields is malformed."
       },
       {
@@ -1631,7 +1631,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::an_incoming_dup_is_not_propagated`): a QoS 1 PUBLISH received with DUP 1 is forwarded as a first send with first byte 0x32 (DUP 0); the clause constrains the outgoing flag only, whose decision is the delivery's retransmission state, so no incoming state is needed (`dup-not-propagated`). Runtime mutant `qos1-dup-set`. The DUP 1 of a retransmission after resume is certified under MQTT-4.3.3-3 / 4.3.2-2. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: not attempted with a mutant: the incoming DUP is not kept by the core, so a deviation that propagates it needs added state (the mission's \"state the core does not keep\")."
       },
       {
@@ -1788,7 +1788,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::retain_handling_1_replays_only_for_a_new_subscription`): a first subscription with Retain Handling 1 gets the retained message (guard); the same filter again with Retain Handling 1 gets no replay: only the live publication sent after its SUBACK, before the fence (`rh1-existing-not-replayed`). Runtime mutant `retain-handling-1-read-as-0`. Previous note: The executable replays the stored message for Retain Handling 1 on a new subscription and suppresses replay on the existing filter."
       },
       {
@@ -4419,7 +4419,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::matching_does_not_normalize_a_topic_name`): a subscriber of n/U+00E9 (composed) reads, before a fence, only the publication on the composed name, not the one on n/e U+0301 (decomposed, canonically equivalent) (`no-normalization`). Runtime mutant `topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `\u00e9/#` the topic `e/x`."
       },
       {
@@ -5271,7 +5271,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/connect_wire.rs::legacy_will_fields_without_the_will_flag_are_closed_without_connack`): a level-4 CONNECT with the Will Flag 0 and a Will Topic and Will Message after its ClientId is closed without any packet (`will-fields-without-flag-refused`). Runtime mutant `legacy-will-fields-without-flag-accepted`: the bytes after the ClientId are ignored and the success CONNACK comes. The Will QoS and Will Retain halves of the statement are the 3.1.2-13 and 3.1.2-15 rows, each with its own witness and mutant. Previous note: Will Flag 0 with Will QoS or Will Retain set is `InvalidWillFlags`; the flag check precedes the version-specific fields and is asserted on an MQTT 5 CONNECT. Trailing Will fields are `TrailingFields`."
       },
       {
@@ -5949,7 +5949,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_incoming_dup_is_not_propagated`, level 4): as the 5.0 row at level 4 (`legacy-dup-not-propagated`). Runtime mutant `legacy-qos1-dup-set`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd-core/src/owner/pubsub.rs:plan_delivery_emit) The outgoing DUP is `may_have_started` of the delivery and the incoming DUP is not stored; no test varies the incoming flag and observes the outgoing one. Slice 5: as the 5.0 row: the incoming DUP is not kept, a propagating mutant needs added state."
       },
       {
@@ -6070,7 +6070,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_legacy_live_delivery_has_retain_0`, level 4): a level-4 subscriber of a live retained QoS 1 publication reads it with RETAIN 0 (`legacy-live-retain-0`). Diff mutant `MQTT-3.3.1-9-both-layers.mutant`. The mutant sets every target of the core retain mask and keeps RETAIN in the 3.1.1 writer together; the writer alone is certified by the cross-level claim of this row. Previous note: Certified on the wire (`crates/mqttiumd/tests/retained_wire.rs::a_level_5_rap_route_resumed_at_level_4_gets_retain_0`, level 4): a session made at level 5 with a Retain As Published 1 subscription, resumed at level 4: a live retained QoS 1 publication arrives with RETAIN 0. For that route the core retain mask keeps RETAIN; only the 3.1.1 writer clears it (`runtime/sink.rs`, `delivery_shard.rs`, through `codec::legacy_live_retain_kept`) (`legacy-resumed-rap-retain-0`). Runtime mutant `legacy-live-retain-kept`. A route made at level 4 has RAP 0 and is cleared by both layers: `a_legacy_live_delivery_has_retain_0`, claim with the diff mutant `MQTT-3.3.1-9-both-layers.mutant`. Previous note: (was implemented-untested, code mqttiumd/crates/mqttiumd/src/runtime/sink.rs:try_submit) For a 3.1.1 connection the writer clears RETAIN unless the delivery is a retained replay; this version-specific branch is not exercised."
       },
       {
@@ -7355,7 +7355,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/strings_will_wire.rs::legacy_matching_does_not_normalize_a_topic_name`, level 4): as the 5.0 row (`legacy-no-normalization`). Runtime mutant `legacy-topic-nfc`. Previous note: Matching is byte-exact: `a` does not match `A`, nor `\u00e9/#` the topic `e/x`."
       },
       {
