@@ -875,35 +875,52 @@ fn an_identical_subscribe_with_retain_handling_0_resends_the_retained_message() 
     );
 }
 
-/// A retained message on `r/s`, held by a subscription of `r/s` with Retain
-/// Handling 1 (its replay read), then a SUBSCRIBE of the overlapping filter
-/// `r/+` with Retain Handling 1, twice: the payloads each SUBSCRIBE of
-/// `r/+` gets before a fence on `r/f9` published once its SUBACK is read.
-/// The first makes a new subscription, the second finds it existing.
-fn overlapping_filter_replays() -> [Vec<Vec<u8>>; 2] {
+/// Two retained messages on `r/s` ("kept") and `r/t` ("second"), with `r/s`
+/// first subscribed with Retain Handling 1 (its replay read), then a SUBSCRIBE
+/// of the overlapping wildcard `r/+` with Retain Handling 1, twice: the sorted
+/// `(topic, payload)` pairs each SUBSCRIBE of `r/+` gets before a fence on
+/// `r/f9` published once its SUBACK is read. The first makes a new subscription
+/// and must replay both matches; the second finds it existing and replays
+/// neither.
+fn overlapping_filter_replays() -> [Vec<(Vec<u8>, Vec<u8>)>; 2] {
     let broker = Broker::start();
     let mut publisher = connected(&broker, V5, b"ro-publisher");
     publish(&mut publisher, V5, 1, b"r/s", 1, true, b"kept");
+    publish(&mut publisher, V5, 2, b"r/t", 1, true, b"second");
     let mut subscriber = connected(&broker, V5, b"ro-subscriber");
     subscribe(&mut subscriber, V5, 1, b"r/s", 0x11, 1);
     let read = forwarded(&mut subscriber, V5);
     assert!(
-        read.payload == b"kept" && read.first == 0x33,
+        read.topic == b"r/s" && read.payload == b"kept" && read.first == 0x33,
         "conformance-guard: first-replay ({read:02x?})"
     );
     [2u16, 3].map(|packet_id| {
         subscribe(&mut subscriber, V5, packet_id, b"r/+", 0x11, 1);
-        publish(&mut publisher, V5, packet_id, b"r/f9", 1, false, b"fence");
-        let mut payloads = Vec::new();
+        publish(
+            &mut publisher,
+            V5,
+            packet_id + 10,
+            b"r/f9",
+            1,
+            false,
+            b"fence",
+        );
+        let mut replays = Vec::new();
         loop {
             let read = forwarded(&mut subscriber, V5);
             if read.topic == b"r/f9" {
-                return payloads;
+                replays.sort();
+                return replays;
             }
-            payloads.push(read.payload);
+            assert_eq!(
+                read.first & 1,
+                1,
+                "conformance-guard: replay-retain-flag ({read:02x?})"
+            );
+            replays.push((read.topic, read.payload));
             assert!(
-                payloads.len() <= 4,
-                "conformance-guard: bounded ({payloads:02x?})"
+                replays.len() <= 4,
+                "conformance-guard: bounded ({replays:02x?})"
             );
         }
     })
@@ -915,7 +932,11 @@ fn retain_handling_1_replays_only_for_a_new_subscription() {
     let [overlapping, repeated] = overlapping_filter_replays();
     assert!(
         identical == [(0x30, b"live".to_vec())]
-            && overlapping == [b"kept".to_vec()]
+            && overlapping
+                == [
+                    (b"r/s".to_vec(), b"kept".to_vec()),
+                    (b"r/t".to_vec(), b"second".to_vec()),
+                ]
             && repeated.is_empty(),
         "conformance-assert: rh1-existing-not-replayed (the identical filter again {identical:02x?}; a new overlapping filter {overlapping:02x?}, then that filter again {repeated:02x?})"
     );
@@ -1186,10 +1207,10 @@ fn a_legacy_live_delivery_has_retain_0() {
     );
 }
 
-/// A QoS 1 PUBLISH received with DUP 1, forwarded to a subscriber whose
-/// session outlives its connection and which does not acknowledge it: the
-/// first send, then the send again once the session is resumed.
-fn forwarded_after_incoming_dup(level: u8) -> [Forwarded; 2] {
+/// A QoS 1 PUBLISH received with `incoming_dup`, forwarded to a subscriber
+/// whose session outlives its connection and which does not acknowledge it:
+/// the first send, then the send again once the session is resumed.
+fn forwarded_after_incoming_dup(level: u8, incoming_dup: bool) -> [Forwarded; 2] {
     let broker = Broker::start();
     let (mut subscriber, _) = persistent(&broker, level, b"dup-subscriber");
     subscribe(&mut subscriber, level, 1, b"d/1", 1, 1);
@@ -1201,7 +1222,7 @@ fn forwarded_after_incoming_dup(level: u8) -> [Forwarded; 2] {
         body.push(0);
     }
     body.extend_from_slice(b"again");
-    publisher.send(&packet(0x3a, &body));
+    publisher.send(&packet(if incoming_dup { 0x3a } else { 0x32 }, &body));
     assert!(
         matches!(publisher.read(), Read1::Packet(0x40, ack) if ack[..2] == [0, 7]),
         "conformance-guard: publisher-puback"
@@ -1228,26 +1249,29 @@ fn first_send_dup_0_then_dup_1(sends: &[Forwarded; 2]) -> bool {
 
 #[test]
 fn an_incoming_dup_is_not_propagated() {
-    let sends = forwarded_after_incoming_dup(V5);
-    assert!(
-        first_send_dup_0_then_dup_1(&sends),
-        "conformance-assert: dup-not-propagated ({sends:02x?})"
-    );
+    for incoming_dup in [true, false] {
+        let sends = forwarded_after_incoming_dup(V5, incoming_dup);
+        assert!(
+            first_send_dup_0_then_dup_1(&sends),
+            "conformance-assert: dup-not-propagated (incoming_dup={incoming_dup}: {sends:02x?})"
+        );
+    }
 }
 
 #[test]
 fn a_legacy_incoming_dup_is_not_propagated() {
-    let sends = forwarded_after_incoming_dup(V311);
-    assert!(
-        first_send_dup_0_then_dup_1(&sends),
-        "conformance-assert: legacy-dup-not-propagated ({sends:02x?})"
-    );
+    for incoming_dup in [true, false] {
+        let sends = forwarded_after_incoming_dup(V311, incoming_dup);
+        assert!(
+            first_send_dup_0_then_dup_1(&sends),
+            "conformance-assert: legacy-dup-not-propagated (incoming_dup={incoming_dup}: {sends:02x?})"
+        );
+    }
 }
 
 /// A session made at level 5 with a Retain As Published subscription, then
-/// resumed at level 4: a retained publication made while it was offline,
-/// then a live one, reach it with RETAIN 0. The core's retain mask keeps
-/// RETAIN for this route; the 3.1.1 writer clears it.
+/// resumed at level 4: both RETAIN=1 and RETAIN=0 publications made while
+/// offline, then live after resume, reach it with RETAIN 0.
 #[test]
 fn a_level_5_rap_route_resumed_at_level_4_gets_retain_0() {
     let broker = Broker::start();
@@ -1262,16 +1286,25 @@ fn a_level_5_rap_route_resumed_at_level_4_gets_retain_0() {
     );
     let mut publisher = connected(&broker, V5, b"cross-publisher");
     publish(&mut publisher, V5, 1, b"r/x", 1, true, b"retained-offline");
+    publish(&mut publisher, V5, 2, b"r/x", 1, false, b"plain-offline");
     let (mut resumed, present) = persistent(&broker, V311, b"cross-level");
     assert!(present, "conformance-guard: resumed-at-level-4");
-    publish(&mut publisher, V5, 2, b"r/x", 1, true, b"retained-live");
-    let reads = [forwarded(&mut resumed, V311), forwarded(&mut resumed, V311)]
-        .map(|read| (read.first, read.payload));
+    publish(&mut publisher, V5, 3, b"r/x", 1, true, b"retained-live");
+    publish(&mut publisher, V5, 4, b"r/x", 1, false, b"plain-live");
+    let reads = [
+        forwarded(&mut resumed, V311),
+        forwarded(&mut resumed, V311),
+        forwarded(&mut resumed, V311),
+        forwarded(&mut resumed, V311),
+    ]
+    .map(|read| (read.first, read.payload));
     assert_eq!(
         reads,
         [
             (0x32, b"retained-offline".to_vec()),
-            (0x32, b"retained-live".to_vec())
+            (0x32, b"plain-offline".to_vec()),
+            (0x32, b"retained-live".to_vec()),
+            (0x32, b"plain-live".to_vec()),
         ],
         "conformance-assert: legacy-resumed-rap-retain-0 ({reads:02x?})"
     );

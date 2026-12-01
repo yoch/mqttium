@@ -614,7 +614,8 @@ fn a_will_flag_without_its_will_payload_is_closed() {
         is_success(&first),
         "conformance-guard: empty-will-payload-accepted ({first:02x?})"
     );
-    // The same CONNECT ended before each Will field in turn.
+    // The same CONNECT ended before each Will field in turn, plus omitting
+    // only Will Properties while keeping Will Topic and Will Payload.
     for (kept, (missing, _)) in fields.iter().enumerate() {
         let (first, closed) = refused_and_closed(
             &broker,
@@ -625,6 +626,14 @@ fn a_will_flag_without_its_will_payload_is_closed() {
             "conformance-assert: will-payload-required (ends before the {missing}: {first:02x?}, closed {closed})"
         );
     }
+    let (first, closed) = refused_and_closed(
+        &broker,
+        &with_will_fields(V5, b"no-will-props", &fields[1..]),
+    );
+    assert!(
+        !is_success(&first) && closed,
+        "conformance-assert: will-payload-required (missing Will Properties only: {first:02x?}, closed {closed})"
+    );
 }
 
 // -- MQTT 3.1.1 ---------------------------------------------------------
@@ -871,11 +880,14 @@ fn legacy_will_fields_without_the_will_flag_are_closed_without_connack() {
     let broker = Broker::start();
     let fields = will_fields(V311, b"will/t", b"gone");
     // Each thing the Will Flag 0 forbids, alone: one Will field after the
-    // ClientId, both, a Will QoS bit, the Will Retain bit.
-    let cases: [(&str, u8, &[Field]); 4] = [
+    // ClientId, both, each nonzero Will QoS bit pattern, and the Will Retain
+    // bit.
+    let cases: [(&str, u8, &[Field]); 6] = [
         ("a Will Topic", 0x02, &fields[..1]),
         ("a Will Topic and Message", 0x02, &fields),
         ("Will QoS 1", 0x02 | 0x08, &[]),
+        ("Will QoS 2", 0x02 | 0x10, &[]),
+        ("Will QoS 3", 0x02 | 0x18, &[]),
         ("Will Retain", 0x02 | 0x20, &[]),
     ];
     for (label, flags, present) in cases {

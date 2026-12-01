@@ -445,8 +445,12 @@ fn alone(spelling: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// `n/` then U+00E9, and `n/` then e and U+0301: canonically equivalent,
-/// different bytes.
-const NFC_SPELLINGS: [&[u8]; 2] = [b"n/\xc3\xa9", b"n/e\xcc\x81"];
+/// different bytes; plus U+0378 (unassigned) beside literal U+FFFD to exclude
+/// replacement of unrecognized characters.
+const NO_NORM_SPELLINGS: [[&[u8]; 2]; 2] = [
+    [b"n/\xc3\xa9", b"n/e\xcc\x81"],
+    [b"n/\xcd\xb8", b"n/\xef\xbf\xbd"],
+];
 
 /// U+FEFF before the first level and inside a level, each beside the same
 /// topic without it.
@@ -454,22 +458,26 @@ const BOM_SPELLINGS: [[&[u8]; 2]; 2] = [[b"\xef\xbb\xbfb/t", b"b/t"], [b"b/\xef\
 
 #[test]
 fn matching_does_not_normalize_a_topic_name() {
-    let seen = delivered_by_spelling(V5, NFC_SPELLINGS);
-    assert_eq!(
-        seen,
-        NFC_SPELLINGS.map(alone),
-        "conformance-assert: no-normalization"
-    );
+    for spellings in NO_NORM_SPELLINGS {
+        let seen = delivered_by_spelling(V5, spellings);
+        assert_eq!(
+            seen,
+            spellings.map(alone),
+            "conformance-assert: no-normalization ({spellings:02x?})"
+        );
+    }
 }
 
 #[test]
 fn legacy_matching_does_not_normalize_a_topic_name() {
-    let seen = delivered_by_spelling(V311, NFC_SPELLINGS);
-    assert_eq!(
-        seen,
-        NFC_SPELLINGS.map(alone),
-        "conformance-assert: legacy-no-normalization"
-    );
+    for spellings in NO_NORM_SPELLINGS {
+        let seen = delivered_by_spelling(V311, spellings);
+        assert_eq!(
+            seen,
+            spellings.map(alone),
+            "conformance-assert: legacy-no-normalization ({spellings:02x?})"
+        );
+    }
 }
 
 #[test]
