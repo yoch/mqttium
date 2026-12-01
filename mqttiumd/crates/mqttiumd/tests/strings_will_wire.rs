@@ -409,78 +409,79 @@ fn read_to_fence(subscriber: &mut Client, level: u8, fence: &[u8]) -> Vec<(Vec<u
     }
 }
 
-fn no_normalization(level: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// One subscriber of each of two spellings of a topic, then a publication
+/// of each spelling whose payload is the spelling itself: what each
+/// subscriber reads up to a fence. A broker that rewrites neither spelling
+/// into the other delivers each to its own subscriber only.
+fn delivered_by_spelling(level: u8, spellings: [&[u8]; 2]) -> [Vec<(Vec<u8>, Vec<u8>)>; 2] {
     let broker = Broker::start();
-    let mut subscriber = connected(&broker, level, b"nfc-subscriber");
-    subscribe(&mut subscriber, level, 1, b"n/\xc3\xa9", 1, 1);
-    subscribe(&mut subscriber, level, 2, b"n/fence", 1, 1);
-    let mut publisher = connected(&broker, level, b"nfc-publisher");
-    publish(
-        &mut publisher,
-        level,
-        1,
-        b"n/e\xcc\x81",
-        1,
-        false,
-        b"decomposed",
+    let subscribers = [(b"spelling-a", spellings[0]), (b"spelling-b", spellings[1])].map(
+        |(client_id, filter)| {
+            let mut subscriber = connected(&broker, level, client_id);
+            subscribe(&mut subscriber, level, 1, filter, 1, 1);
+            subscribe(&mut subscriber, level, 2, b"s/fence", 1, 1);
+            subscriber
+        },
     );
-    publish(
-        &mut publisher,
-        level,
-        2,
-        b"n/\xc3\xa9",
-        1,
-        false,
-        b"composed",
-    );
-    publish(&mut publisher, level, 3, b"n/fence", 1, false, b"fence");
-    read_to_fence(&mut subscriber, level, b"n/fence")
+    let mut publisher = connected(&broker, level, b"spelling-publisher");
+    for (packet_id, spelling) in (1..).zip(spellings) {
+        publish(
+            &mut publisher,
+            level,
+            packet_id,
+            spelling,
+            1,
+            false,
+            spelling,
+        );
+    }
+    publish(&mut publisher, level, 3, b"s/fence", 1, false, b"fence");
+    subscribers.map(|mut subscriber| read_to_fence(&mut subscriber, level, b"s/fence"))
 }
+
+/// What the subscriber of `spelling` reads when it alone matches it.
+fn alone(spelling: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    vec![(spelling.to_vec(), spelling.to_vec())]
+}
+
+/// `n/` then U+00E9, and `n/` then e and U+0301: canonically equivalent,
+/// different bytes.
+const NFC_SPELLINGS: [&[u8]; 2] = [b"n/\xc3\xa9", b"n/e\xcc\x81"];
+
+/// U+FEFF before the first level and inside a level, each beside the same
+/// topic without it.
+const BOM_SPELLINGS: [[&[u8]; 2]; 2] = [[b"\xef\xbb\xbfb/t", b"b/t"], [b"b/\xef\xbb\xbft", b"b/t"]];
 
 #[test]
 fn matching_does_not_normalize_a_topic_name() {
-    let seen = no_normalization(V5);
+    let seen = delivered_by_spelling(V5, NFC_SPELLINGS);
     assert_eq!(
         seen,
-        [(b"n/\xc3\xa9".to_vec(), b"composed".to_vec())],
+        NFC_SPELLINGS.map(alone),
         "conformance-assert: no-normalization"
     );
 }
 
 #[test]
 fn legacy_matching_does_not_normalize_a_topic_name() {
-    let seen = no_normalization(V311);
+    let seen = delivered_by_spelling(V311, NFC_SPELLINGS);
     assert_eq!(
         seen,
-        [(b"n/\xc3\xa9".to_vec(), b"composed".to_vec())],
+        NFC_SPELLINGS.map(alone),
         "conformance-assert: legacy-no-normalization"
     );
 }
 
 #[test]
 fn a_legacy_leading_bom_is_kept() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V311, b"bom-subscriber");
-    subscribe(&mut subscriber, V311, 1, b"\xef\xbb\xbfb/t", 1, 1);
-    subscribe(&mut subscriber, V311, 2, b"b/t", 1, 1);
-    subscribe(&mut subscriber, V311, 3, b"b/fence", 1, 1);
-    let mut publisher = connected(&broker, V311, b"bom-publisher");
-    publish(
-        &mut publisher,
-        V311,
-        1,
-        b"\xef\xbb\xbfb/t",
-        1,
-        false,
-        b"bom",
-    );
-    publish(&mut publisher, V311, 2, b"b/fence", 1, false, b"fence");
-    let seen = read_to_fence(&mut subscriber, V311, b"b/fence");
-    assert_eq!(
-        seen,
-        [(b"\xef\xbb\xbfb/t".to_vec(), b"bom".to_vec())],
-        "conformance-assert: bom-kept"
-    );
+    for spellings in BOM_SPELLINGS {
+        let seen = delivered_by_spelling(V311, spellings);
+        assert_eq!(
+            seen,
+            spellings.map(alone),
+            "conformance-assert: bom-kept ({spellings:02x?})"
+        );
+    }
 }
 
 #[test]
@@ -494,10 +495,12 @@ fn a_legacy_packet_identifier_0_is_closed() {
     bytes_field(b"z/t", &mut publish);
     publish.extend_from_slice(&[0, 0]);
     publish.extend_from_slice(b"zero");
+    // A close as the first read: no SUBACK, UNSUBACK, PUBACK or PUBREC.
     for (name, bytes) in [
         ("SUBSCRIBE", packet(0x82, &subscribe)),
         ("UNSUBSCRIBE", packet(0xa2, &unsubscribe)),
         ("QoS 1 PUBLISH", packet(0x32, &publish)),
+        ("QoS 2 PUBLISH", packet(0x34, &publish)),
     ] {
         let broker = Broker::start();
         let mut client = connected(&broker, V311, b"zero-id");
@@ -946,20 +949,14 @@ fn the_will_is_removed_after_a_disconnect_0x00() {
 
 #[test]
 fn a_leading_bom_is_kept() {
-    let broker = Broker::start();
-    let mut subscriber = connected(&broker, V5, b"bom-subscriber");
-    subscribe(&mut subscriber, V5, 1, b"\xef\xbb\xbfb/t", 1, 1);
-    subscribe(&mut subscriber, V5, 2, b"b/t", 1, 1);
-    subscribe(&mut subscriber, V5, 3, b"b/fence", 1, 1);
-    let mut publisher = connected(&broker, V5, b"bom-publisher");
-    publish(&mut publisher, V5, 1, b"\xef\xbb\xbfb/t", 1, false, b"bom");
-    publish(&mut publisher, V5, 2, b"b/fence", 1, false, b"fence");
-    let seen = read_to_fence(&mut subscriber, V5, b"b/fence");
-    assert_eq!(
-        seen,
-        [(b"\xef\xbb\xbfb/t".to_vec(), b"bom".to_vec())],
-        "conformance-assert: leading-bom-kept"
-    );
+    for spellings in BOM_SPELLINGS {
+        let seen = delivered_by_spelling(V5, spellings);
+        assert_eq!(
+            seen,
+            spellings.map(alone),
+            "conformance-assert: leading-bom-kept ({spellings:02x?})"
+        );
+    }
 }
 
 #[test]
