@@ -194,7 +194,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::outgoing_identifiers_are_non_zero_and_unused`): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`identifiers-non-zero`). Runtime mutant `outgoing-identifier-zero`. Previous note: Core level: two outgoing deliveries get identifiers 1 and 2, and an identifier stays unavailable until the finish of its exchange is known."
       },
       {
@@ -551,7 +551,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::will_qos_without_the_will_flag_is_refused`): a CONNECT with Will Flag 0 and Will QoS 1 gets a CONNACK >= 0x80 or a close, never a success CONNACK (`v5-will-qos-without-flag-refused`). Runtime mutant `will-qos-without-flag-accepted`. Previous note: Will Flag 0 with a non-zero Will QoS is `InvalidWillFlags`."
       },
       {
@@ -1321,7 +1321,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::clean_start_0_resumes_the_stored_session`): the CONNACK of that Clean Start 0 reconnection has Session Present 1 (`stored-session-present-1`). Diff mutant `MQTT-3.2.2-2.mutant` (shared). Previous note: Session Present is 1 for a stored session and 0 for an unknown ClientID, read from the socket."
       },
       {
@@ -1976,7 +1976,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_copy_whose_message_expiry_passed_offline_is_not_delivered`): for an offline session, a QoS 1 copy of Message Expiry 1 s then one of 600 s; reconnected after 2.5 s, the first delivery is the 600 s one (`expired-copy-deleted`). Runtime mutant `message-expiry-ignored`. Previous note: An expired copy is disposed before its first byte, on the write path and in the store."
       },
       {
@@ -2100,7 +2100,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_response_topic_must_be_utf8`): a QoS 1 PUBLISH whose Response Topic holds FF is answered with DISCONNECT >= 0x80 or a close, never a PUBACK (`response-topic-utf8`). Diff mutant `MQTT-3.3.2-13-both-layers.mutant`: the codec and the contract both check this field (both stay: the decoder's grammar, and the boundary into the pure crates); a mutant of one layer alone survives. Previous note: Response Topic (0x08) must be a valid MQTT UTF-8 Encoded String; malformed UTF-8 is rejected with DISCONNECT 0x81 and valid values are forwarded unaltered (ADR 0053)."
       },
       {
@@ -2124,7 +2124,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_response_topic_has_no_wildcard`): a QoS 1 PUBLISH whose Response Topic is r/# is answered with DISCONNECT >= 0x80 or a close, never a PUBACK (`response-topic-no-wildcard`). Diff mutant `MQTT-3.3.2-14-both-layers.mutant`: the codec and the contract both check this field (both stay: the decoder's grammar, and the boundary into the pure crates); a mutant of one layer alone survives. Previous note: Response Topic containing '+' or '#' is rejected as a Protocol Error (0x82) and never forwarded (ADR 0053)."
       },
       {
@@ -2236,7 +2236,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_content_type_must_be_utf8`): a QoS 1 PUBLISH whose Content Type holds FF is answered with DISCONNECT >= 0x80 or a close, never a PUBACK (`content-type-utf8`). Diff mutant `MQTT-3.3.2-19-both-layers.mutant`: the codec and the contract both check this field (both stay: the decoder's grammar, and the boundary into the pure crates); a mutant of one layer alone survives. Previous note: Content Type (0x03) must be a valid MQTT UTF-8 Encoded String; malformed UTF-8 is rejected with DISCONNECT 0x81 and valid values are forwarded unaltered (ADR 0053)."
       },
       {
@@ -2308,7 +2308,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::overlapping_subscriptions_deliver_at_their_maximum_qos`): with q/+ at QoS 1 and q/t at QoS 0, a QoS 1 publication on q/t is delivered (once) at QoS 1 (`overlap-maximum-qos`). Core diff mutant `MQTT-3.3.4-2.mutant` (shared with 3.1.1 MQTT-3.3.5-1). Previous note: Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
       },
       {
@@ -2950,7 +2950,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_suback_code_is_the_qos_granted`): the SUBACK code of a QoS 1 subscription equals the QoS at which a QoS 1 publication is then delivered (`suback-code-is-granted-qos`). Runtime mutant `suback-granted-understated`. Previous note: The reason is the granted QoS, which is the requested one, or a failure such as 0x97."
       },
       {
@@ -2974,7 +2974,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_delivery_has_the_minimum_of_the_publication_and_subscription_qos`): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 3.1.1 MQTT-3.8.4-6). Previous note: Core and store level: a live or retained delivery has the minimum of the published and granted QoS. Regrade wave of lot 13: the witness also asserts the other direction (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0); a mutant giving every delivery the granted QoS survived, since QoS 0 publications do not take the minimum computation of the route index, so that half has no claim."
       },
       {
@@ -3758,7 +3758,7 @@
         ],
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::an_unacknowledged_qos1_publish_is_sent_again`): a QoS 1 delivery sent to a persistent session and not acknowledged before the connection is lost is delivered again on resume, before marker rounds end (`unacknowledged-kept`). Core diff mutant `MQTT-4.3.2-3.mutant` (`owner/pubsub.rs:plan_delivery_emit`: a QoS 1 delivery that may have started is discarded as acknowledged when it is to be sent again). Why the closing wave's mutant survived: it was the QoS 1 copy of the MQTT-4.3.3-3 diff, which also requires `delivery.frame.is_none()`; that holds after a broker restart (the 4.3.3-3 witness) but not on a reconnection to the same process, where the delivery keeps its encoded frame, so the guarded branch was never taken. The window slot held until the PUBACK is asserted in the core test cited below. Previous note: A delivery stays owed until its PUBACK is committed: it is replayed after a reconnection and holds its window slot.",
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed"
+        "certification": "certified"
       },
       {
         "id": "MQTT-4.3.2-4",
@@ -3805,7 +3805,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos1_identifier_reused_after_its_puback_is_a_new_message`): after the PUBACK of a QoS 1 PUBLISH of identifier 5, a second QoS 1 PUBLISH of identifier 5 is acknowledged and delivered as a new message (both payloads within 40 marker rounds) (`qos1-reuse-is-new`). Runtime mutant `reused-qos1-identifier-dropped`. Previous note: A PUBLISH reusing an acknowledged identifier, DUP set or not, is a new admission."
       },
       {
@@ -4020,7 +4020,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_qos2_publish_resent_before_its_pubrel_is_answered_by_pubrec_only`): a QoS 2 PUBLISH of identifier 7 sent again with DUP 1 before the PUBREL gets PUBREC 7 again; PUBREL 7 gets PUBCOMP 7; the message is delivered once (ten marker rounds after its delivery) (`resent-qos2-pubrec-only`). Runtime mutant `duplicate-qos2-renumbered`. Previous note: A repeated PUBLISH is answered with PUBREC again and creates no second admission, also across a reconnection."
       },
       {
@@ -4523,7 +4523,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::the_initial_send_quota_does_not_exceed_the_receive_maximum`): a subscriber of Receive Maximum 2 acknowledges nothing; of three QoS 1 publications it reads two, then the QoS 0 marker (`initial-quota-within-receive-maximum`). Runtime mutant `receive-maximum-plus-one`. Previous note: The send quota of a connection is the Receive Maximum of its CONNECT."
       },
       {
@@ -4953,7 +4953,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_outgoing_identifiers_are_non_zero_and_unused`, level 4): two QoS 1 deliveries read and not acknowledged carry non-zero identifiers (`legacy-identifiers-non-zero`). Runtime mutant `legacy-outgoing-identifier-zero`. Previous note: Core level: an identifier is unused when drawn, kept for the replay and free again after the acknowledgement is committed. The deciding code is shared by both protocol versions; the test drives it with an MQTT 5 connection or below the wire."
       },
       {
@@ -6242,7 +6242,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::legacy_overlapping_subscriptions_deliver_at_their_maximum_qos`, level 4): with q/+ at QoS 1 and q/t at QoS 0, a QoS 1 publication on q/t is delivered at QoS 1 (`legacy-overlap-maximum-qos`). Core diff mutant `MQTT-3.3.4-2.mutant` (shared with 5.0 MQTT-3.3.4-2). Previous note: Core level: overlapping subscriptions of one session give one delivery at their maximum QoS."
       },
       {
@@ -6490,7 +6490,7 @@
           }
         ],
         "evidence_kind": "direct",
-        "certification": "killed-unreviewed",
+        "certification": "certified",
         "note": "Certified on the wire (`crates/mqttiumd/tests/pending_wire.rs::a_legacy_delivery_has_the_minimum_of_the_publication_and_subscription_qos`, level 4): a QoS 1 publication to a QoS 0 subscription is delivered at QoS 0 (`legacy-delivered-qos-minimum`). Core diff mutant `MQTT-3.8.4-8.mutant` (shared with 5.0 MQTT-3.8.4-8). Previous note: Core and store level: a delivery has the minimum of the published and granted QoS; the granted QoS is the requested one. Regrade wave of lot 13: the witness also asserts the other direction (a QoS 0 publication to a QoS 2 grant is delivered at QoS 0); a mutant giving every delivery the granted QoS survived, since QoS 0 publications do not take the minimum computation of the route index, so that half has no claim."
       },
       {

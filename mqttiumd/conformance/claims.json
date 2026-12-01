@@ -1363,10 +1363,10 @@
       "mutant_does": "When an inbound QoS 2 publication's Message Expiry Interval has actually passed, releasing it suppresses PUBCOMP while unexpired exchanges still receive PUBCOMP",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
       "needs": "A",
-      "finding": "a broker that suppresses PUBCOMP only after actually applying expiry can pass if it delivers message 7 instead. The resume helpers acknowledge that delivery, so zero remaining obligations also satisfies the guard => while the subscriber is still offline, verify that 7\u2019s specific delivery was deleted and 8\u2019s remains before sending PUBREL(7)."
+      "finding": "the store proves copy 7 expired while copy 8 remained, but a broker that buffers PUBCOMP(7) until the publisher sends another packet passes because PINGREQ precedes the first read => after PUBREL(7), require successful same-ID PUBCOMP on a bounded passive read."
     },
     {
       "version": "5.0",
@@ -5975,11 +5975,14 @@
       },
       "mutant_does": "The Message Expiry Interval of a received PUBLISH is not read",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "A",
-      "finding": "a broker can retain and charge the expired copy indefinitely while the subscriber stays offline, then delete it on reconnect and pass => before reconnect, observe the short copy and its charge disappear while the long copy remains queued."
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes keeping the expired offline copy or its payload and reference charges until reconnect, or deleting the unexpired control copy with it."
     },
     {
       "version": "3.1.1",
@@ -6211,12 +6214,15 @@
       },
       "mutant_does": "A resumed stored session reports Session Present 0",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker setting Session Present=1 on every Clean Start=0 CONNECT passes because the witness uses that flag only for an existing session => also",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes reporting Session Present as 0 for the stored session or 1 for the unseen ClientID on successful Clean Start=0 connections."
     },
     {
       "version": "5.0",
@@ -6288,10 +6294,10 @@
       "mutant_does": "A PINGREQ pipelined behind CONNECT is answered before the CONNACK",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker can hold PINGRESP correctly yet send a queued PUBLISH before the resume CONNACK => seed an offline delivery, hold session-open pending, and verify the",
+      "needs": "A",
+      "finding": "the mutant produces [Closed, Closed], which contains no packet sent before CONNACK and therefore establishes no ordering violation => hold session-open pending with a test hook and require the mutant transcript to contain an actual PINGRESP or queued PUBLISH before a successful CONNACK.",
       "severity": "S"
     },
     {
@@ -6627,12 +6633,15 @@
       },
       "mutant_does": "Will QoS bits without the Will Flag are accepted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker checking only the low Will QoS bit rejects QoS 1 but accepts QoS 2 with Will Flag clear => exercise all three nonzero Will QoS bit",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes successfully accepting CONNECT with the Will Flag clear for each nonzero Will QoS bit pattern, 1, 2, and 3."
     },
     {
       "version": "5.0",
@@ -6703,12 +6712,15 @@
       },
       "mutant_does": "The Response Topic is read without the UTF-8 check, in the codec and in the contract",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker rejecting FF but accepting U+0000 or an encoded surrogate in Response Topic passes => test both separately alongside a valid multibyte Response",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains 0xFF, U+0000, or the encoded surrogate U+D800."
     },
     {
       "version": "5.0",
@@ -6727,12 +6739,15 @@
       },
       "mutant_does": "A Response Topic with a wildcard is accepted by the codec and the contract",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker rejecting only a terminal # passes while accepting + or embedded wildcard characters => test both characters as whole levels and inside a",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Response Topic contains # or +, either as a whole level or embedded in a level."
     },
     {
       "version": "5.0",
@@ -6751,12 +6766,15 @@
       },
       "mutant_does": "The Content Type is read without the UTF-8 check, in the codec and in the contract",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker rejecting FF but accepting MQTT-prohibited U+0000 in Content Type passes => add embedded-NUL and surrogate cases with a valid multibyte control.",
-      "severity": "L"
+      "severity": "L",
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes acknowledging a QoS 1 PUBLISH whose Content Type contains 0xFF, U+0000, or the encoded surrogate U+D800."
     },
     {
       "version": "5.0",
@@ -6776,10 +6794,10 @@
       "mutant_does": "A malformed packet of a connected client leaves its connection open after DISCONNECT 0x81",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker closing on malformed SUBSCRIBE options but leaving a connection open after a recognized Protocol Error passes => exercise both error classes and",
+      "needs": "A",
+      "finding": "the 500 ms clock starts after DISCONNECT is read, so a delayed read can credit the 1.5 s Keep Alive closure to the malformed packet or protocol error => use one deadline from before sending the offending packet through receipt of the expected reason and raw EOF/reset.",
       "severity": "S"
     },
     {
@@ -6910,10 +6928,10 @@
       "mutant_does": "A finite Session Expiry Interval is read as never",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
       "needs": "A",
-      "finding": "a broker can keep routing to the expired session until its ClientID reconnects, then discard the old route and debt and pass every check => publish after expiry while the client is still offline and inspect the original session ID, route, and obligations before reconnecting."
+      "finding": "a broker can retain the expired session throughout the idle poll and discard it on the next matching PUBLISH because the witness ignores the returned snapshot => assert absence of the original session, route, and debt in that snapshot before publishing, then retain the post-publication check."
     },
     {
       "version": "5.0",
@@ -6933,10 +6951,10 @@
       "mutant_does": "The Receive Maximum of a CONNECT is not read",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
       "needs": "B",
-      "finding": "A broker maintaining separate QoS 1 and QoS 2 windows passes the QoS-1-only test but can send two packets under Receive Maximum=1 => queue one of each",
+      "finding": "a broker can pass both mixed-QoS orders at maximum 1 yet clear every outstanding slot on one negative PUBREC => fill a maximum-2 window with one packet of each QoS, send PUBREC 0x80 for the QoS 2 packet, and verify at most one replacement while QoS 1 remains unanswered.",
       "severity": "S"
     },
     {
@@ -6957,10 +6975,10 @@
       "mutant_does": "A positive PUBREC gives the delivery's Receive Maximum slot back before its PUBCOMP",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker resetting the entire window on one PUBCOMP passes because the witness never sends PUBCOMP => fill two slots, advance both to PUBREL,",
+      "needs": "A",
+      "finding": "the maximum-2 case counts replacements before and after PUBCOMP together, so one premature replacement can consume the allowance for the later PUBCOMP and pass => require zero replacements through both positive PUBRECs and PUBRELs before sending PUBCOMP, then count replacements separately.",
       "severity": "S"
     },
     {
@@ -6980,12 +6998,15 @@
       },
       "mutant_does": "The Receive Maximum is read one higher",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker always initializing its send quota to two passes because the only advertised maximum is two => also advertise one, establish",
-      "severity": "S"
+      "severity": "S",
+      "reviewed": {
+        "by": "independent review, wave17",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes an initial send quota of zero or above the advertised Receive Maximum for maxima 1 and 2, with mixed QoS demand exceeding each limit."
     },
     {
       "version": "5.0",
@@ -7031,10 +7052,10 @@
       "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave17 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker that closes after sending an error CONNACK but stays open when the peer\u2019s packet-size limit suppresses that CONNACK passes. => Repeat the refusal",
+      "needs": "A",
+      "finding": "the sent-CONNACK case starts its close budget after reading 0x9B, so a late read can credit the CONNECT watchdog with the required closure => use one pre-CONNECT deadline for the refusal and raw EOF/reset, retain the suppressed-CONNACK case, and cover sent and suppressed DISCONNECT plus the 0x80 boundary.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
@@ -7085,11 +7106,14 @@
       },
       "mutant_does": "An outgoing QoS 1 PUBLISH carries identifier 0",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker that assigns zero or reuses an outstanding identifier only for QoS 2 passes the two QoS 1 deliveries. => Hold QoS 1 and QoS 2 deliveries outstanding"
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes sending identifier zero on any of four concurrently outstanding QoS 1 and QoS 2 deliveries."
     },
     {
       "version": "5.0",
@@ -7134,11 +7158,14 @@
       },
       "mutant_does": "An outgoing 3.1.1 QoS 1 PUBLISH carries identifier 0",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave7 (4f2324ce)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "a broker that assigns nonzero identifiers at QoS 1 but emits identifier 0 at QoS 2 passes => repeat the outbound identifier check at QoS 2 and verify each replay keeps its message's original identifier."
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes sending identifier zero on any of four concurrently outstanding QoS 1 and QoS 2 deliveries to a persistent 3.1.1 session."
     },
     {
       "version": "3.1.1",
@@ -7158,10 +7185,10 @@
       "mutant_does": "Every outgoing 3.1.1 QoS 1 PUBLISH carries identifier 1",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "source": "audit:certify-wave18 (f8db6983)"
       },
       "needs": "A",
-      "finding": "a broker can replay one twice, once under each expected identifier, and lose two. The assertion compares only the sorted identifiers and flags => record and compare each original payload\u2013identifier pair on resume."
+      "finding": "a broker sends the QoS 1 messages at QoS 2 and passes because the witness checks identifiers, payloads and DUP but never checks the outgoing QoS bits => compare each first-send header and replay header with the QoS expected for that payload."
     },
     {
       "version": "5.0",
@@ -7284,11 +7311,14 @@
       },
       "mutant_does": "The subscription maximum QoS is ignored",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "Both test cases expect QoS 0, so a broker that always delivers at QoS 0 passes. => Add publication/grant pairs (2,1) and (1,2) and require QoS 1 for both."
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes forwarding at the higher QoS when publication QoS and granted QoS differ, whichever is lower."
     },
     {
       "version": "3.1.1",
@@ -7307,11 +7337,14 @@
       },
       "mutant_does": "The subscription maximum QoS is ignored",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker that grants the requested QoS but sends every delivery at QoS 0 passes both cases. => Add (2,1) and (1,2) publication/grant cases and"
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes forwarding to the 3.1.1 subscriber at the higher QoS when publication QoS and granted QoS differ, whichever is lower."
     },
     {
       "version": "5.0",
@@ -7330,8 +7363,8 @@
       },
       "mutant_does": "Overlapping subscriptions give the lowest QoS",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -7339,8 +7372,11 @@
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 sends one copy per matching subscription, QoS 0 for q/t first then QoS 1 for q/+, which MQTT 5.0 3.3.4 allows (further copies MAY be sent); the witness reads the first copy only, so it encodes this broker's single delivery at the maximum QoS."
       },
-      "needs": "B",
-      "finding": "a broker that always delivers overlaps at QoS 1 passes both permutations because both have maximum grant 1 => add grants 0 and 2 with a QoS 2 publication and require a matching QoS 2 copy."
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes delivering a QoS 2 publication only at the lower of two overlapping grants when the higher grant is 1 or 2, in either filter order."
     },
     {
       "version": "3.1.1",
@@ -7359,8 +7395,8 @@
       },
       "mutant_does": "Overlapping subscriptions give the lowest QoS",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -7368,8 +7404,11 @@
         "class": "witness-encodes-broker-choice",
         "note": "As MQTT 5.0 MQTT-3.3.4-2: Mosquitto 2.1.4 sends a QoS 0 copy then a QoS 1 copy (allowed, 3.1.1 section 3.3.5); the witness's first-copy reading encodes this broker's single delivery."
       },
-      "needs": "B",
-      "finding": "a broker that caps every overlapping delivery at QoS 1 passes both permutations => add a grant pair whose maximum is 2 and require the published message at QoS 2."
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes delivering a QoS 2 publication to the 3.1.1 subscriber only at the lower overlapping grant, in either filter order."
     },
     {
       "version": "5.0",
@@ -7388,11 +7427,14 @@
       },
       "mutant_does": "A SUBACK writes a granted QoS one lower than granted",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker that echoes the requested QoS even when it grants less passes because request and grant coincide. => Exercise a lower grant or refused filter"
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes reporting a successful SUBACK code different from the observed delivery grant at QoS 0, 1 or 2, or reporting success for the refused filter."
     },
     {
       "version": "5.0",
@@ -7437,11 +7479,14 @@
       },
       "mutant_does": "A QoS 1 PUBLISH reusing the previous identifier is dropped as a duplicate",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "A broker that suppresses post-PUBACK identifier reuse only when DUP is 1 passes because the helper sends DUP 0. => Run the reuse exchange with both DUP values"
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes suppressing a new QoS 1 payload that reuses an acknowledged identifier, whether its DUP flag is clear or set."
     },
     {
       "version": "5.0",
@@ -7486,11 +7531,14 @@
       },
       "mutant_does": "A QoS 2 PUBLISH with DUP 1 is read as a new exchange",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave7 (4f2324ce)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "B",
-      "finding": "a broker that acknowledges only the first repeat before PUBREL passes => send two repeats with the same identifier before PUBREL, require a matching PUBREC for each, and require exactly one onward delivery in total."
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes withholding the matching PUBREC from either of two repeats before PUBREL or delivering the repeated publication more than once to the onward subscriber."
     },
     {
       "version": "5.0",
@@ -7588,10 +7636,10 @@
       "mutant_does": "A send quota at zero still sends one PUBLISH",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave18 (f8db6983)"
       },
       "needs": "B",
-      "finding": "A broker that gates QoS 1 correctly but sends QoS 2 at zero quota passes. => Fill the window with QoS 1, queue QoS 2, and verify it is held until PUBACK using"
+      "finding": "a broker decrements quota on QoS 1 sends only and passes because QoS 1 always occupies the sole slot => occupy it with an unanswered QoS 2 delivery and check that subsequent QoS 1 and QoS 2 deliveries both wait."
     },
     {
       "version": "3.1.1",
@@ -7744,10 +7792,10 @@
       "mutant_does": "A session without a connection gets no copy",
       "review": {
         "verdict": "weaker",
-        "source": "audit:certify-wave7 (4f2324ce)"
+        "source": "audit:certify-wave18 (f8db6983)"
       },
       "needs": "A",
-      "finding": "a broker that keeps only the latest publication per topic and sends it on reconnect can pass without adding the message to each matching session at ownership => establish two matching offline sessions, require successful acceptance, and inspect both sessions' obligations for that publication before either reconnects."
+      "finding": "a broker queues copies for publications received over MQTT 5 but omits them when accepting a 3.1.1 PUBLISH => publish over level 4, require its matching PUBACK, and retain the two per-session store checks before reconnect."
     },
     {
       "version": "3.1.1",
@@ -7998,10 +8046,10 @@
       "mutant_does": "The writer gives a held MQTT 5 PUBLISH the Message Expiry Interval as received, not the remaining one",
       "review": {
         "verdict": "weaker",
-        "source": "audit:full-pass (ff3547fe)"
+        "source": "audit:certify-wave18 (f8db6983)"
       },
       "needs": "B",
-      "finding": "Always subtracting two seconds passes the revised 590..=598 range after the single 2.2-second wait. => Use two controlled elapsed times with disjoint"
+      "finding": "a broker always subtracts elapsed time from 600 regardless of the received interval and passes both holds => also send a short, still-live interval and compute the expected range from that publication\u2019s own value."
     },
     {
       "version": "5.0",
@@ -8020,11 +8068,14 @@
       },
       "mutant_does": "A QoS 1 PUBLISH that may have been sent and has no PUBACK is discarded, as if acknowledged, when it is to be sent again",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave6 (69af8828)"
+        "verdict": "sound",
+        "source": "audit:certify-wave18 (f8db6983)"
       },
-      "needs": "A",
-      "finding": "a wrong PUBACK can queue retirement of the original delivery, with the write committing after the PINGRESP and first snapshot. The final empty snapshot then passes even if the matching PUBACK did nothing => drain the wrong ACK\u2019s store work before inspecting the claim, then send the matching ACK and verify retirement."
+      "reviewed": {
+        "by": "independent review, wave18",
+        "at": "f8db6983"
+      },
+      "excludes": "Excludes retiring the resumed QoS 1 delivery on a wrong-identifier PUBACK or retaining it after the matching PUBACK."
     }
   ]
 }
