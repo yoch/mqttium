@@ -36,7 +36,7 @@ use mqttiumd_contract::message_expiry::{
     ExpireDelivery, ExpiringAdmission, ExpiryState, MarkDeliveryStarted, MessageExpiry, MessageTime,
 };
 use mqttiumd_contract::outcome::{
-    CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreReply, StoreViolation,
+    CommitFacts, OpeningOutcome, RejectReason, StoreOutcome, StoreViolation,
 };
 use mqttiumd_contract::packet::{Qos, SharedBytes};
 use mqttiumd_contract::pubsub::{MAX_SUBSCRIPTIONS, SubscriptionOptions};
@@ -265,6 +265,18 @@ impl From<UnknownCause> for CommitErr {
 }
 
 type Step<T> = Result<T, CommitErr>;
+
+/// The answers of a group whose members were applied in turn on a failing
+/// medium: when one of them needed a write, none can be committed and every
+/// member is answered `FailingMedium`; otherwise each keeps its answer.
+pub(crate) fn collapse_on_failing_medium(replies: Vec<Applied>) -> Vec<Applied> {
+    let failing = Applied::unknown(UnknownCause::FailingMedium);
+    if replies.contains(&failing) {
+        vec![failing; replies.len()]
+    } else {
+        replies
+    }
+}
 
 fn check_charge(used: Accounts, limits: Limits, costs: Accounts) -> Result<Accounts, RejectReason> {
     let payload_bytes = used
@@ -1049,29 +1061,28 @@ impl VolatileStore {
             [only] => return Ok(vec![self.apply(only)]),
             _ => {}
         }
+        let replies: Vec<Applied> = commands.iter().map(|c| self.apply(c)).collect();
+        // On a failing medium nothing is written: a member that needed a
+        // write was answered `FailingMedium`, and the group is then not
+        // committed, as `SqliteStore::apply_group` answers it. A group that
+        // needed no write keeps the answers of its members.
         if self.durability == Durability::Failing {
-            let replies: Vec<Applied> = commands.iter().map(|c| self.apply(c)).collect();
-            if replies
-                .iter()
-                .any(|r| matches!(r.reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)))
-            {
-                return Ok(vec![
-                    Applied::unknown(UnknownCause::FailingMedium);
-                    commands.len()
-                ]);
-            }
-            return Ok(replies);
+            return Ok(collapse_on_failing_medium(replies));
         }
-        Ok(commands.iter().map(|c| self.apply(c)).collect())
+        Ok(replies)
     }
 
+    /// The revision of the next write: the end of the counter comes
+    /// before the failing medium, as in every store.
     fn next_revision(&self) -> Result<u64, UnknownCause> {
+        let next = self
+            .revision
+            .checked_add(1)
+            .ok_or(UnknownCause::RevisionExhausted)?;
         if self.durability == Durability::Failing {
             return Err(UnknownCause::FailingMedium);
         }
-        self.revision
-            .checked_add(1)
-            .ok_or(UnknownCause::RevisionExhausted)
+        Ok(next)
     }
 
     fn established_inner(&self, operation: OperationId) -> Established {

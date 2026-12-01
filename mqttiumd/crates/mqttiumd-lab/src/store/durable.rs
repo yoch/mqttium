@@ -181,14 +181,16 @@ impl MemoryStore {
     /// Check the whole relevant scope before treating an identity as unused.
     /// Commits a staged copy: it becomes the committed state, one
     /// revision later, or nothing changes, for the cause returned.
+    /// The end of the revision counter comes before the failing medium, as
+    /// in every store.
     fn commit(&mut self, mut staged: DurableState) -> Result<(), UnknownCause> {
-        if self.durability == Durability::Failing {
-            return Err(UnknownCause::FailingMedium);
-        }
         staged.revision = staged
             .revision
             .checked_add(1)
             .ok_or(UnknownCause::RevisionExhausted)?;
+        if self.durability == Durability::Failing {
+            return Err(UnknownCause::FailingMedium);
+        }
         self.committed = staged;
         Ok(())
     }
