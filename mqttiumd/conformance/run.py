@@ -61,6 +61,7 @@ HERE = Path(__file__).resolve().parent
 MQ = HERE.parent
 REPO = MQ.parent
 sys.path.insert(0, str(HERE))
+import review_hashes  # noqa: E402
 import wire_witness  # noqa: E402
 
 COMPAT = MQ / "tests" / "compat"
@@ -125,9 +126,8 @@ def load_claims(path: Path = CLAIMS) -> list[dict]:
 
 
 def runtime_mutants(root: Path = REPO) -> set[str]:
-    """The mutant names the runtime crate defines."""
-    text = (root / MUTANT_SOURCE).read_text(encoding="utf-8")
-    return set(re.findall(r'^\s*[A-Z][A-Za-z0-9]* => "([a-z0-9-]+)",$', text, re.M))
+    """The mutant names the runtime crate defines (shared parser with review_hashes)."""
+    return review_hashes.runtime_mutant_names(root)
 
 
 def mutant_paths(patch: str) -> list[str]:
@@ -159,6 +159,7 @@ def digests(claim: dict, root: Path = REPO) -> dict:
         "crates_tree": git("rev-parse", "HEAD:mqttiumd/crates", cwd=root),
         "cargo_lock": git("rev-parse", "HEAD:mqttiumd/Cargo.lock", cwd=root),
         "cargo_toml": git("rev-parse", "HEAD:mqttiumd/Cargo.toml", cwd=root),
+        "rust_toolchain": sha256(root / "mqttiumd/rust-toolchain.toml"),
         "witness": sha256(root / witness["file"]),
         "claims_entry": hashlib.sha256(json.dumps(claim, sort_keys=True).encode()).hexdigest(),
         "helpers": {name: sha256(root / "mqttiumd" / name) for name in HELPERS},
@@ -190,21 +191,44 @@ def native_verdict(output: str, returncode: int | None, test: str, assertion: st
         return {"result": "passed", "detail": "ok"}
     if status == "ignored":
         return {"result": "skipped", "detail": "ignored"}
-    # Tie the kill marker strictly to the panic payload (not arbitrary earlier
-    # stdout/stderr text printed before an unrelated panic).
-    panic_block = re.search(
-        r"panicked at [^\n]*\n(.*?)(?:\nnote: run with |\n\n|\Z)",
+    # Require the selected test thread's own terminal panic (never a caught
+    # worker thread panic) and match the marker strictly as that panic's own
+    # assertion/guard label (not embedded inside another guard's diagnostic value).
+    test_thread = mine[0][0]
+    panics = re.findall(
+        r"thread '([^']+)' (?:\(\d+\) )?panicked at [^\n]*\n(.*?)(?=\n(?:thread '[^']+' (?:\(\d+\) )?panicked at |note: run with |test [^\n]* \.\.\. |failures:|\n\n|\Z))",
         output,
         re.S,
     )
-    panic_text = panic_block.group(1) if panic_block else ""
-    detail = panic_text.splitlines()[0].strip() if panic_text.strip() else "no panic message"
-    named = re.findall(r"conformance-(assert|guard): ([A-Za-z0-9._-]+)", panic_text)
-    if ("assert", assertion) in named:
-        return {"result": "failed-at-assertion", "detail": detail}
-    if any(kind == "guard" for kind, _ in named):
-        return {"result": "guard-not-reached", "detail": detail}
-    return {"result": "unrelated-failure", "detail": detail}
+    own_panics = [payload for thread_name, payload in panics if thread_name == test_thread]
+    if len(own_panics) != 1:
+        detail = own_panics[-1].splitlines()[0].strip() if own_panics else "no panic on test thread"
+        return {"result": "unrelated-failure", "detail": detail}
+    panic_text = own_panics[0]
+    first_line = panic_text.splitlines()[0].strip() if panic_text.strip() else "no panic message"
+    # Rust `assert!` / `expect` / `panic!` puts the message on line 1;
+    # `assert_eq!` / `assert_ne!` puts `assertion \`left == right\` failed: <msg>`
+    # on line 1 (or puts `<msg>` on the line after `assertion ... failed`).
+    label = re.match(
+        r"^(?:assertion `[^`]+` failed:\s*)?conformance-(assert|guard): ([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])",
+        first_line,
+    )
+    if label is None and re.match(r"^assertion `[^`]+` failed\s*$", first_line):
+        for line in panic_text.splitlines()[1:]:
+            candidate = re.match(
+                r"^\s*conformance-(assert|guard): ([A-Za-z0-9._-]+)(?![A-Za-z0-9._-])",
+                line,
+            )
+            if candidate is not None:
+                label = candidate
+                break
+    if label is not None:
+        kind, name = label.group(1), label.group(2)
+        if kind == "guard":
+            return {"result": "guard-not-reached", "detail": first_line}
+        if kind == "assert" and name == assertion:
+            return {"result": "failed-at-assertion", "detail": first_line}
+    return {"result": "unrelated-failure", "detail": first_line}
 
 
 def wire_verdict(verdict: dict, incidents: list, assertion_reason: str) -> dict:
@@ -259,8 +283,18 @@ def certified(receipt: dict) -> tuple[bool, str]:
 # -- builds and plays ------------------------------------------------------------
 
 def clean_env(**extra) -> dict:
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "MQTTIUMD_MUTANT")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "CARGO_TARGET_DIR",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTFLAGS",
+            "MQTTIUMD_MUTANT",
+            "MQTTIUMD_TEST_BROKER_ARGS",
+        )
+    }
     env.update(extra)
     return env
 

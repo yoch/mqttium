@@ -244,7 +244,7 @@ NATIVE = "owner::tests::a_test"
 def output(status, panic=""):
     text = f"running 1 test\ntest {NATIVE} ... {status}\n"
     if panic:
-        text += f"thread 'x' panicked at src/owner/tests.rs:1:1:\n{panic}\n"
+        text += f"thread '{NATIVE}' panicked at src/owner/tests.rs:1:1:\n{panic}\n"
     return text
 
 
@@ -254,19 +254,49 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(v(output("ok"), 0, "a_test", "x")["result"], "passed")
         self.assertEqual(v(output("FAILED", "conformance-assert: x (dup true)"), 101, "a_test", "x")["result"],
                          "failed-at-assertion")
+        self.assertEqual(
+            v(output("FAILED", "assertion `left == right` failed: conformance-assert: x\n  left: 1\n right: 2"), 101, "a_test", "x")["result"],
+            "failed-at-assertion",
+        )
         self.assertEqual(v(output("FAILED", "conformance-guard: first-refusal"), 101, "a_test", "x")["result"],
                          "guard-not-reached")
+        # A guard panic whose diagnostic text embeds `conformance-assert: x` must stay guard-not-reached!
+        self.assertEqual(
+            v(output("FAILED", "conformance-guard: first (payload \"conformance-assert: x\")"), 101, "a_test", "x")["result"],
+            "guard-not-reached",
+        )
         self.assertEqual(v(output("FAILED", "index out of bounds"), 101, "a_test", "x")["result"],
                          "unrelated-failure")
         self.assertEqual(v(output("FAILED", "conformance-assert: y"), 101, "a_test", "x")["result"],
                          "unrelated-failure")
+        # A caught worker-thread panic naming the assertion + unrelated test failure must NOT count as a kill.
+        worker_panic = (
+            f"running 1 test\ntest {NATIVE} ... FAILED\n"
+            "thread 'worker' panicked at src/worker.rs:1:1:\nconformance-assert: x\n"
+            f"thread '{NATIVE}' panicked at src/owner/tests.rs:1:1:\nindex out of bounds\n"
+        )
+        self.assertEqual(v(worker_panic, 101, "a_test", "x")["result"], "unrelated-failure")
         # A marker printed to stdout before an unrelated panic must NOT count as a kill.
-        spurious = "running 1 test\nconformance-assert: x\ntest owner::tests::a_test ... FAILED\nthread 'x' panicked at src/owner/tests.rs:1:1:\nindex out of bounds\n"
+        spurious = (
+            f"running 1 test\nconformance-assert: x\ntest {NATIVE} ... FAILED\n"
+            f"thread '{NATIVE}' panicked at src/owner/tests.rs:1:1:\nindex out of bounds\n"
+        )
         self.assertEqual(v(spurious, 101, "a_test", "x")["result"], "unrelated-failure")
         self.assertEqual(v("", None, "a_test", "x", timed_out=True)["result"], "timeout")
         self.assertEqual(v("", -9, "a_test", "x")["result"], "crash")
         self.assertEqual(v("running 0 tests\n", 0, "a_test", "x")["result"], "not-exactly-one-test")
         self.assertEqual(v(output("ignored"), 0, "a_test", "x")["result"], "skipped")
+        # clean_env clears ambient MQTTIUMD_TEST_BROKER_ARGS.
+        import os  # noqa: PLC0415
+        old = os.environ.get("MQTTIUMD_TEST_BROKER_ARGS")
+        os.environ["MQTTIUMD_TEST_BROKER_ARGS"] = "--io-threads 0"
+        try:
+            self.assertNotIn("MQTTIUMD_TEST_BROKER_ARGS", run.clean_env())
+        finally:
+            if old is None:
+                os.environ.pop("MQTTIUMD_TEST_BROKER_ARGS", None)
+            else:
+                os.environ["MQTTIUMD_TEST_BROKER_ARGS"] = old
 
     def test_witness_features(self):
         native = {"witness": {"kind": "native"}}
@@ -973,6 +1003,119 @@ class Checker(unittest.TestCase):
             self.assertIsNotNone(md0)
             (src_dir / "site.rs").write_text((src_dir / "site.rs").read_text().replace("let _ = 1;", "let _ = 2;"))
             self.assertNotEqual(review_hashes.DigestIndex(scratch).mutant_digest(mc), md0)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def test_review_hashes_r3_hardening(self):
+        """Regression tests for AUDIT-C3-R3: Cargo [[test]] redirect, wire evaluator
+        binding, controlling predicate around mutant site, aliased Mutant import
+        rejected, #[path = r"real.rs"], dual include_str!/include!, unused external
+        function excluded from reachable text, and rust-toolchain.toml dirty check."""
+        import review_hashes  # noqa: PLC0415
+
+        # 1. Editing wire_witness.py's outbound-aliases evaluator demotes claim 2.
+        ww_path = self.root / "mqttiumd/conformance/wire_witness.py"
+        saved_ww = ww_path.read_text(encoding="utf-8")
+        c2 = next(c for c in self.claims if c["assertion"] == "alias-never-zero")
+        w0 = review_hashes.DigestIndex(self.root).witness_digest(c2)
+        self.assertIn('for stimulus_mark, mark in assertion.fields["subscribers"]:', saved_ww)
+        ww_path.write_text(
+            saved_ww.replace(
+                'for stimulus_mark, mark in assertion.fields["subscribers"]:',
+                'for stimulus_mark, mark in assertion.fields["subscribers"][:1]:',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        self.assertNotEqual(review_hashes.DigestIndex(self.root).witness_digest(c2), w0)
+        ww_path.write_text(saved_ww, encoding="utf-8")
+
+        # 2. Wrapping codec.rs:2693 in `if packet.is_some()` changes publish-alias-zero digest.
+        codec_path = self.root / "mqttiumd/crates/mqttiumd/src/codec.rs"
+        saved_codec = codec_path.read_text(encoding="utf-8")
+        m0 = review_hashes.DigestIndex(self.root).mutant_digest(c2)
+        anchor = '    #[cfg(feature = "mutants")]\n    if version == Version::V5'
+        self.assertIn(anchor, saved_codec)
+        codec_path.write_text(
+            saved_codec.replace(anchor, '    if packet.is_some() {\n' + anchor, 1).replace(
+                "            expiry_value_offset,\n        ));\n    }",
+                "            expiry_value_offset,\n        ));\n    }\n    }",
+                1,
+            ),
+            encoding="utf-8",
+        )
+        self.assertNotEqual(review_hashes.DigestIndex(self.root).mutant_digest(c2), m0)
+        # Adding an aliased `use crate::mutant::Mutant :: PublishAliasZero as Chosen;` gated site fails closed!
+        codec_path.write_text(
+            saved_codec + '\n#[cfg(feature = "mutants")]\nfn rogue() { use crate::mutant::Mutant :: PublishAliasZero as Chosen; let _ = crate::mutant::active(Chosen); }\n',
+            encoding="utf-8",
+        )
+        self.assertIsNone(review_hashes.DigestIndex(self.root).mutant_digest(c2))
+        codec_path.write_text(saved_codec, encoding="utf-8")
+
+        # 3. Redirecting a [[test]] target in Cargo.toml fails closed.
+        crate_toml = self.root / "mqttiumd/crates/mqttiumd/Cargo.toml"
+        saved_crate_toml = crate_toml.read_text(encoding="utf-8")
+        pw_c = next(c for c in self.claims if c["witness"]["file"].endswith("pending_wire.rs"))
+        self.assertIsNotNone(review_hashes.DigestIndex(self.root).witness_digest(pw_c))
+        crate_toml.write_text(
+            saved_crate_toml + '\n[[test]]\nname = "pending_wire"\npath = "tests/other.rs"\n',
+            encoding="utf-8",
+        )
+        self.assertIsNone(review_hashes.DigestIndex(self.root).witness_digest(pw_c))
+        crate_toml.write_text(saved_crate_toml, encoding="utf-8")
+
+        # 4. Dirty rust-toolchain.toml fails `--receipts` check.
+        directory = self.receipt_dir()
+        tc_path = self.root / "mqttiumd/rust-toolchain.toml"
+        saved_tc = tc_path.read_text(encoding="utf-8")
+        tc_path.write_text(saved_tc + "\n# edited\n", encoding="utf-8")
+        self.assertTrue(any("uncommitted changes" in e for e in self.errors(directory)))
+        tc_path.write_text(saved_tc, encoding="utf-8")
+
+        # 5. Raw #[path = r"real.rs"], dual include_str!/include!, and unused external fn excluded.
+        scratch = Path(tempfile.mkdtemp())
+        try:
+            tests_dir = scratch / "mqttiumd/crates/demo/tests"
+            tests_dir.mkdir(parents=True)
+            (tests_dir / "support.rs").write_text("pub fn decoy() {}\n")
+            (tests_dir / "real.rs").write_text(
+                'pub fn used() { assert!(true, "conformance-assert: ok"); }\n'
+                'pub fn unused_ext() { assert!(false, "conformance-assert: bogus"); }\n'
+            )
+            (tests_dir / "expected.txt").write_text("alpha\n")
+            (tests_dir / "inc.rs").write_text('pub const EXP: &str = include_str!("expected.txt");\n')
+            (tests_dir / "w.rs").write_text(
+                '#[path = r"real.rs"]\nmod support;\n'
+                'const RAW_INC: &str = include_str!("inc.rs");\n'
+                'include!("inc.rs");\n'
+                '#[test]\nfn t() { let _ = (RAW_INC, EXP); support::used(); }\n'
+            )
+            c = {
+                "version": "5.0",
+                "statement": "MQTT-1.0.0-1",
+                "assertion": "ok",
+                "witness": {"kind": "native", "file": "mqttiumd/crates/demo/tests/w.rs", "test": "t", "target": "w", "path": "t"},
+                "mutant": {"diff": "m.mutant"},
+            }
+            d0 = review_hashes.DigestIndex(scratch).witness_digest(c)
+            self.assertIsNotNone(d0)
+            # Editing real.rs changes digest; editing decoy support.rs does not.
+            (tests_dir / "support.rs").write_text("pub fn decoy() { /* ignored */ }\n")
+            self.assertEqual(review_hashes.DigestIndex(scratch).witness_digest(c), d0)
+            (tests_dir / "real.rs").write_text(
+                'pub fn used() { assert!(1 == 1, "conformance-assert: ok"); }\n'
+                'pub fn unused_ext() { assert!(false, "conformance-assert: bogus"); }\n'
+            )
+            d1 = review_hashes.DigestIndex(scratch).witness_digest(c)
+            self.assertNotEqual(d1, d0)
+            # Editing expected.txt (nested inside include!("inc.rs") after include_str!("inc.rs")) changes digest!
+            (tests_dir / "expected.txt").write_text("beta\n")
+            self.assertNotEqual(review_hashes.DigestIndex(scratch).witness_digest(c), d1)
+            # Reachable text excludes `unused_ext` from real.rs.
+            reachable = review_hashes.DigestIndex(scratch).witness_reachable_text(c)
+            self.assertIn("conformance-assert: ok", reachable)
+            self.assertNotIn("conformance-assert: bogus", reachable)
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

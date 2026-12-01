@@ -4,12 +4,15 @@ Each reviewed claim carries two SHA-256 digests (`witness` and `mutant`) bound
 to the claim selector (`version`, `statement`, `assertion`, witness/mutant
 selectors) and the exact code reviewed:
 
-- Wire witness: the `.toml` witness file.
-- Native witness: the selected `#[test]` function matched by exact Cargo
-  module path, all non-test helpers in the enclosing test file or outermost
-  `#[cfg(test)]` module, any transitively called sibling `#[test]` functions,
-  and any referenced external `mod <name>;` / `include*!` files resolved under
-  Rust's crate-root/module rules. Unresolvable dependencies fail closed (`None`).
+- Wire witness: the `.toml` witness file plus the assertion's evaluator branch
+  and transitive helpers in `mqttiumd/conformance/wire_witness.py`.
+- Native witness: the package `Cargo.toml` target binding (`package.name`,
+  `autotests`, `[lib]` / `[[test]]` path), the selected `#[test]` function
+  matched by exact Cargo module path, all non-test helpers in the enclosing
+  test file or outermost `#[cfg(test)]` module, any transitively called sibling
+  `#[test]` functions, and any referenced external `mod <name>;` / `include*!`
+  files resolved under Rust's crate-root/module rules. Unresolvable bindings
+  or dependencies fail closed (`None`).
 - Diff mutant: the `.mutant` patch file.
 - Runtime mutant: the core selection machinery of `mutant.rs` (mandatory;
   missing core items fail closed), the mutant's declaration, the transitive
@@ -17,8 +20,8 @@ selectors) and the exact code reviewed:
   attribute stack and enclosing `#[cfg(...)]` attributes, including callees
   invoked from matched sites such as `with_alias`), and every
   `#[cfg(... feature = "mutants" ...)]` site and file-local gated helper
-  (both callers and callees) with complete attribute stacks and enclosing
-  `#[cfg(...)]` attributes.
+  (both callers and callees) with complete attribute stacks, enclosing
+  `#[cfg(...)]` attributes, and enclosing function/match/controlling predicates.
 
 All Rust scanning runs on a comment- and literal-masked copy of the source with
 identical byte/character offsets (including escaped newlines inside strings) so
@@ -27,14 +30,17 @@ raw strings or comments cannot forge or hide items. Standard library only.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 MUTANT_SOURCE = "mqttiumd/crates/mqttiumd/src/mutant.rs"
 RUNTIME_SRC = "mqttiumd/crates/mqttiumd/src"
+WIRE_EVALUATOR = "mqttiumd/conformance/wire_witness.py"
 
 _VARIANT_DEF = re.compile(
     r'(?<![A-Za-z0-9_])([A-Z][A-Za-z0-9]*)\s*=>\s*"([a-z0-9-]+)"\s*,\s*"(?:\\[\s\S]|[^"\\])*"\s*;'
@@ -53,9 +59,14 @@ _MOD_DECL = re.compile(
 )
 _INCLUDE_MACRO = re.compile(r"\b(include|include_str|include_bytes)\s*!\s*([(\[{])")
 _WORD_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
-_DIRECT_VARIANT_RE = re.compile(r"\bMutant::([A-Z][A-Za-z0-9]*)\b")
-_MUTANT_CALL_RE = re.compile(r"\bmutant::([A-Za-z_][A-Za-z0-9_]*)\b")
-_PATH_ATTR_RE = re.compile(r'^#\[\s*path\s*=\s*"([^"]+)"\s*\]\Z', re.S)
+_DIRECT_VARIANT_RE = re.compile(r"\bMutant\s*::\s*([A-Z][A-Za-z0-9]*)\b")
+_MUTANT_CALL_RE = re.compile(r"\bmutant\s*::\s*([A-Za-z_][A-Za-z0-9_]*)\b")
+_ANY_PATH_ATTR_RE = re.compile(r"^#\[\s*path\b")
+_DECODE_PATH_ATTR_RE = re.compile(
+    r'^#\[\s*path\s*=\s*(?:"([^"\\]*)"|r(#*)"([\s\S]*?)"\2)\s*\]\Z'
+)
+_MOD_MUTANT_PLUMBING_RE = re.compile(r"\bmod\s+mutant\s*;")
+_USE_MUTANT_RE = re.compile(r"\buse\b[^;]*\b(?:mutant|Mutant)\b")
 
 # `\\[\s\S]` handles Rust string line-continuations (`\` immediately before `\n`).
 _RUST_LEX = re.compile(
@@ -133,6 +144,21 @@ def mask_rust(text: str) -> str:
     masked = "".join(out)
     assert len(masked) == len(text)
     return masked
+
+
+def runtime_mutant_names(root: Path) -> set[str]:
+    """All runtime mutant names declared in `MUTANT_SOURCE` (shared with run.py)."""
+    path = root / MUTANT_SOURCE
+    if not path.is_file():
+        return set()
+    text = path.read_text(encoding="utf-8")
+    masked = mask_rust(text)
+    names: set[str] = set()
+    for match in _VARIANT_DEF.finditer(text):
+        if masked[match.start() : match.start() + len(match.group(1))].strip() == "":
+            continue
+        names.add(match.group(2))
+    return names
 
 
 def _scan_punct(masked: str, start: int = 0):
@@ -250,6 +276,46 @@ def _extract_enclosing_cfg_scopes(
             continue
         scopes.append((body_open, body_end, a_text))
     return scopes
+
+
+def _index_brace_headers(text: str, masked: str) -> list[tuple[int, int, str]]:
+    """Map every `{ ... }` block to its controlling header (enclosing `fn`,
+    `if`/`else`, `match`, match arm `pat =>`, `while`, `for`, `loop`, `mod`, `impl`)."""
+    blocks: list[tuple[int, int, str]] = []
+    stack: list[int] = []
+    for ch, pos in _scan_punct(masked):
+        if ch == "{":
+            stack.append(pos)
+        elif ch == "}" and stack:
+            open_pos = stack.pop()
+            # Walk backward from `open_pos` to the nearest `;`, `{`, or `}` at the same
+            # nesting level (stopping at the start of the enclosing statement/header).
+            p = open_pos - 1
+            paren = bracket = 0
+            header_start = 0
+            while p >= 0:
+                c = masked[p]
+                if c == ")":
+                    paren += 1
+                elif c == "(":
+                    if paren == 0:
+                        header_start = p + 1
+                        break
+                    paren -= 1
+                elif c == "]":
+                    bracket += 1
+                elif c == "[":
+                    if bracket == 0:
+                        header_start = p + 1
+                        break
+                    bracket -= 1
+                elif paren == 0 and bracket == 0 and c in ";{}":
+                    header_start = p + 1
+                    break
+                p -= 1
+            header = re.sub(r"\s+", " ", text[header_start:open_pos]).strip()
+            blocks.append((open_pos, pos + 1, header))
+    return blocks
 
 
 def _extract_mod_blocks(
@@ -457,9 +523,10 @@ def _extract_cfg_mutants_sites(
     masked: str,
 ) -> list[tuple[int, int, str, str]]:
     """Every positive `#[cfg(... feature = "mutants" ...)]` site as
-    `(start, end, full_site_text_with_attrs_and_enclosing_cfgs, masked_body)`."""
+    `(start, end, full_site_with_attrs_cfgs_and_predicates, masked_body)`."""
     attrs = _extract_attributes(text, masked)
     enclosing_cfgs = _extract_enclosing_cfg_scopes(text, masked, attrs)
+    brace_headers = _index_brace_headers(text, masked)
     sites: list[tuple[int, int, str, str]] = []
     seen_item_starts: set[int] = set()
     for a_start, a_end, a_text in attrs:
@@ -486,8 +553,22 @@ def _extract_cfg_mutants_sites(
             for sc_start, sc_end, cfg_txt in enclosing_cfgs
             if sc_start < site_start and site_end <= sc_end
         ]
+        # Bind controlling predicates and enclosing function/match headers along the
+        # ancestor brace chain so gating an existing mutation site (e.g. wrapping it
+        # in `if packet.is_some() { ... }`) immediately changes its digest without
+        # demoting on edits to unrelated sibling statements.
+        ancestors = [
+            hdr
+            for b_open, b_end, hdr in sorted(brace_headers, key=lambda item: item[0])
+            if b_open < site_start and site_end <= b_end and hdr
+        ]
         raw_site = text[site_start:site_end]
-        header = ("\n".join(parents) + "\n") if parents else ""
+        prefix_parts = []
+        if parents:
+            prefix_parts.append("CFGS:" + "\n".join(parents))
+        if ancestors:
+            prefix_parts.append("CTX:" + " > ".join(ancestors))
+        header = ("\n".join(prefix_parts) + "\n") if prefix_parts else ""
         sites.append((site_start, site_end, header + raw_site, masked[site_start:site_end]))
     return sites
 
@@ -566,41 +647,199 @@ def _canonical_mutant_selector(claim: dict) -> str:
     return json.dumps(selector, sort_keys=True, separators=(",", ":"))
 
 
-def _file_cargo_module_prefix(relative: str, target: str | None) -> tuple[str | None, bool]:
-    """Return `(module_prefix, target_ok)` for a Rust file in a Cargo package.
+def _extract_wire_evaluator_slices(wire_py_text: str) -> dict[str, str]:
+    """Parse `wire_witness.py` via stdlib `ast` and map each assertion `check`
+    name to its evaluator branch plus transitively called helpers in `wire_witness.py`."""
+    tree = ast.parse(wire_py_text)
+    funcs: dict[str, ast.FunctionDef] = {}
+    check_fields_entries: dict[str, str] = {}
+    rules_src = ""
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            funcs[node.name] = node
+        elif isinstance(node, ast.Assign):
+            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if "RULES" in targets:
+                rules_src = ast.get_source_segment(wire_py_text, node) or ""
+            elif "CHECK_FIELDS" in targets and isinstance(node.value, ast.Dict):
+                for k_node, v_node in zip(node.value.keys, node.value.values):
+                    if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                        check_fields_entries[k_node.value] = (
+                            ast.get_source_segment(wire_py_text, v_node) or ""
+                        )
+    evaluate_fn = funcs.get("evaluate")
+    if evaluate_fn is None:
+        return {}
 
-    For `crates/<pkg>/tests/<stem>.rs` (integration-test crate root), prefix is `""`
-    and `target` (when specified) must be `<stem>`.
-    For `crates/<pkg>/src/lib.rs` or `main.rs`, prefix is `""`.
-    For `crates/<pkg>/src/a/b.rs`, prefix is `"a::b"` (or `"a"` for `a/mod.rs`).
+    def _helper_closure(root_node: ast.AST, check_name: str) -> list[str]:
+        called: set[str] = set()
+        queue = [root_node]
+        while queue:
+            cur = queue.pop()
+            for sub in ast.walk(cur):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    fname = sub.func.id
+                    if fname in funcs and fname != "evaluate" and fname not in called:
+                        called.add(fname)
+                        queue.append(funcs[fname])
+        out: list[str] = []
+        if check_name in check_fields_entries:
+            out.append(f"CHECK_FIELDS[{check_name!r}]={check_fields_entries[check_name]}")
+        if check_name == "outbound-aliases" and rules_src:
+            out.append(rules_src)
+        for fname in sorted(called):
+            seg = ast.get_source_segment(wire_py_text, funcs[fname])
+            if seg:
+                out.append(seg)
+        return out
+
+    branches: dict[str, str] = {}
+    fallback_stmts: list[ast.stmt] = []
+    prelude_stmts: list[ast.stmt] = []
+    seen_check_if = False
+    for stmt in evaluate_fn.body:
+        matched_check = None
+        if (
+            isinstance(stmt, ast.If)
+            and isinstance(stmt.test, ast.Compare)
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.Eq)
+            and len(stmt.test.comparators) == 1
+            and isinstance(stmt.test.comparators[0], ast.Constant)
+            and isinstance(stmt.test.comparators[0].value, str)
+            and isinstance(stmt.test.left, ast.Attribute)
+            and stmt.test.left.attr == "check"
+        ):
+            matched_check = stmt.test.comparators[0].value
+        if matched_check is not None:
+            seen_check_if = True
+            seg = ast.get_source_segment(wire_py_text, stmt) or ""
+            prelude = "\n".join(ast.get_source_segment(wire_py_text, s) or "" for s in prelude_stmts)
+            helpers = "\n---\n".join(_helper_closure(stmt, matched_check))
+            branches[matched_check] = "\n===\n".join([prelude, seg, helpers])
+        elif not seen_check_if:
+            prelude_stmts.append(stmt)
+        else:
+            fallback_stmts.append(stmt)
+    if fallback_stmts:
+        prelude = "\n".join(ast.get_source_segment(wire_py_text, s) or "" for s in prelude_stmts)
+        fb_src = "\n".join(ast.get_source_segment(wire_py_text, s) or "" for s in fallback_stmts)
+        fake_mod = ast.Module(body=fallback_stmts, type_ignores=[])
+        helpers = "\n---\n".join(_helper_closure(fake_mod, "outbound-aliases"))
+        branches["outbound-aliases"] = "\n===\n".join([prelude, fb_src, helpers])
+    return branches
+
+
+def _verify_cargo_target_binding(
+    source: FileSource,
+    relative: str,
+    package: str | None,
+    target: str | None,
+) -> tuple[str | None, str | None]:
+    """Verify `relative` against its Cargo package manifest (`Cargo.toml`).
+
+    Returns `(module_prefix, manifest_binding_fingerprint)` or `(None, None)`
+    when the target is redirected elsewhere or unsupported (fail closed).
     """
+    parts = Path(relative).parts
+    # Find enclosing crate directory containing Cargo.toml.
+    crate_dir: Path | None = None
+    for idx in range(len(parts) - 1, 0, -1):
+        cand = Path(*parts[:idx])
+        if source.read_bytes((cand / "Cargo.toml").as_posix()) is not None:
+            crate_dir = cand
+            break
+    if crate_dir is None:
+        # Synthetic minimal fixtures without Cargo.toml fall back cleanly only when
+        # no package is asserted.
+        if package is not None:
+            return None, None
+        return _file_cargo_module_prefix_fallback(relative, target), ""
+
+    manifest_raw = source.read_text((crate_dir / "Cargo.toml").as_posix())
+    if manifest_raw is None:
+        return None, None
+    try:
+        manifest = tomllib.loads(manifest_raw)
+    except tomllib.TOMLDecodeError:
+        return None, None
+
+    pkg_table = manifest.get("package")
+    if not isinstance(pkg_table, dict) or not isinstance(pkg_table.get("name"), str):
+        return None, None
+    pkg_name = pkg_table["name"]
+    if package is not None and pkg_name != package:
+        return None, None
+
+    rel_in_crate = Path(relative).relative_to(crate_dir).as_posix()
+    rel_parts = Path(rel_in_crate).parts
+    autotests = pkg_table.get("autotests", True)
+    lib_table = manifest.get("lib") if isinstance(manifest.get("lib"), dict) else {}
+    test_entries = manifest.get("test") if isinstance(manifest.get("test"), list) else []
+
+    if target == "lib" or (target is None and rel_parts and rel_parts[0] == "src"):
+        lib_path = lib_table.get("path", "src/lib.rs")
+        if not isinstance(lib_path, str):
+            return None, None
+        lib_dir = Path(lib_path).parent.as_posix()
+        if rel_in_crate == lib_path:
+            prefix = ""
+        elif rel_in_crate.startswith(lib_dir + "/") and rel_in_crate.endswith(".rs"):
+            sub = Path(rel_in_crate).relative_to(lib_dir).parts
+            mod_parts = list(sub[:-1]) + ([] if sub[-1] == "mod.rs" else [sub[-1][:-3]])
+            prefix = "::".join(mod_parts)
+        else:
+            return None, None
+        binding = json.dumps({"package": pkg_name, "target": "lib", "lib": lib_table}, sort_keys=True)
+        return prefix, binding
+
+    if target is not None:
+        matching_tests = [t for t in test_entries if isinstance(t, dict) and t.get("name") == target]
+        if len(matching_tests) > 1:
+            return None, None
+        if len(matching_tests) == 1:
+            entry = matching_tests[0]
+            declared_path = entry.get("path")
+            if declared_path is None:
+                # Default Cargo path for named [[test]] without explicit `path`.
+                expected_paths = (f"tests/{target}.rs", f"tests/{target}/main.rs")
+            elif isinstance(declared_path, str):
+                expected_paths = (Path(declared_path).as_posix(),)
+            else:
+                return None, None
+            if rel_in_crate not in expected_paths:
+                return None, None
+            binding = json.dumps({"package": pkg_name, "target": target, "test": entry}, sort_keys=True)
+            return "", binding
+        # No explicit [[test]] entry: Cargo discovers tests/<target>.rs or tests/<target>/main.rs iff autotests != false.
+        if not autotests:
+            return None, None
+        if rel_in_crate in (f"tests/{target}.rs", f"tests/{target}/main.rs"):
+            binding = json.dumps({"package": pkg_name, "target": target, "autotests": autotests}, sort_keys=True)
+            return "", binding
+        return None, None
+
+    return _file_cargo_module_prefix_fallback(relative, target), json.dumps({"package": pkg_name}, sort_keys=True)
+
+
+def _file_cargo_module_prefix_fallback(relative: str, target: str | None) -> str | None:
     parts = Path(relative).parts
     if "tests" in parts:
         idx = parts.index("tests")
         rest = parts[idx + 1 :]
         if len(rest) == 1 and rest[0].endswith(".rs"):
             stem = rest[0][:-3]
-            return "", (target is None or target == stem)
-        if len(rest) >= 2 and rest[-1] == "main.rs":
-            return "", (target is None or target == rest[0])
-        if len(rest) >= 2 and rest[-1].endswith(".rs"):
-            mod_parts = list(rest[:-1]) + ([] if rest[-1] == "mod.rs" else [rest[-1][:-3]])
-            # First component may be the integration-test directory target.
-            if target is not None and mod_parts and mod_parts[0] == target:
-                mod_parts = mod_parts[1:]
-            return "::".join(mod_parts), True
+            return "" if (target is None or target == stem) else None
     if "src" in parts:
         idx = parts.index("src")
         rest = parts[idx + 1 :]
         if not rest or not rest[-1].endswith(".rs"):
-            return None, False
-        if rest == ("lib.rs",):
-            return "", (target is None or target == "lib")
-        if rest == ("main.rs",):
-            return "", (target is None or target in ("bin", Path(relative).parts[idx - 1]))
+            return None
+        if rest in (("lib.rs",), ("main.rs",)):
+            return ""
         mod_parts = list(rest[:-1]) + ([] if rest[-1] == "mod.rs" else [rest[-1][:-3]])
-        return "::".join(mod_parts), (target is None or target == "lib")
-    return "", True
+        return "::".join(mod_parts)
+    return ""
 
 
 def _is_crate_root_or_mod_rs(relative: str) -> bool:
@@ -610,7 +849,6 @@ def _is_crate_root_or_mod_rs(relative: str) -> bool:
     parts = path.parts
     if "tests" in parts:
         idx = parts.index("tests")
-        # `tests/<name>.rs` is an integration-test crate root!
         if len(parts) == idx + 2 and path.suffix == ".rs":
             return True
     return False
@@ -632,7 +870,6 @@ def _resolve_mod_file(
         base_dir = base_dir / inline
 
     if path_attr is not None:
-        # `#[path = "..."]` is relative to the directory of the declaring module.
         rel_dir = current.parent if not inline_mods else base_dir
         candidate = (rel_dir / path_attr).as_posix()
         return candidate if source.read_bytes(candidate) is not None else None
@@ -646,16 +883,31 @@ def _resolve_mod_file(
     return None
 
 
+def _decode_path_attribute(attr_text: str) -> tuple[bool, str | None]:
+    """Return `(is_path_attr, decoded_path)`. If `is_path_attr` is True and
+    `decoded_path` is None, the attribute is unsupported and caller must fail closed."""
+    stripped = attr_text.strip()
+    if not _ANY_PATH_ATTR_RE.match(stripped):
+        return False, None
+    match = _DECODE_PATH_ATTR_RE.match(stripped)
+    if not match:
+        return True, None
+    return True, match.group(1) if match.group(1) is not None else match.group(3)
+
+
 def _collect_external_deps(
     source: FileSource,
     current_rel: str,
     text: str,
     masked: str,
-    visited: set[str],
-    collected: list[tuple[str, bytes]],
+    visited_bytes: set[str],
+    visited_rust: set[str],
+    collected: list[tuple[str, bytes, bool]],
 ) -> bool:
-    """Resolve `mod <name>;` and `include*!` in `masked`. Returns False if any
-    dependency cannot be resolved (caller fails closed)."""
+    """Resolve `mod <name>;` and `include*!` in `masked`. Tracks content
+    collection (`visited_bytes`) and Rust dependency traversal (`visited_rust`)
+    separately so `include_str!("x.rs")` followed by `include!("x.rs")` still
+    traverses `x.rs`. Each collected tuple is `(path, bytes, is_rust_code)`."""
     attrs = _extract_attributes(text, masked)
     mods = _extract_mod_blocks(text, masked, attrs)
     for match in _MOD_DECL.finditer(masked):
@@ -664,26 +916,33 @@ def _collect_external_deps(
         stack = _attr_stack_before(attrs, decl_pos, masked)
         path_attr = None
         for _, _, a_text in stack:
-            pm = _PATH_ATTR_RE.match(a_text.strip())
-            if pm:
-                path_attr = pm.group(1)
+            is_path, decoded = _decode_path_attribute(a_text)
+            if is_path:
+                if decoded is None:
+                    return False
+                path_attr = decoded
         inline_mods = [
             m[0] for m in sorted(mods, key=lambda item: item[1]) if m[1] < decl_pos < m[2]
         ]
         target = _resolve_mod_file(source, current_rel, inline_mods, mod_name, path_attr)
         if target is None:
             return False
-        if target not in visited:
-            visited.add(target)
-            raw = source.read_bytes(target)
-            if raw is None:
-                return False
-            collected.append((target, raw))
+        raw = source.read_bytes(target)
+        if raw is None:
+            return False
+        if target not in visited_bytes:
+            visited_bytes.add(target)
+            collected.append((target, raw, True))
+        if target not in visited_rust:
+            visited_rust.add(target)
             dep_text = raw.decode("utf-8")
             dep_masked = mask_rust(dep_text)
-            if not _collect_external_deps(source, target, dep_text, dep_masked, visited, collected):
+            if not _collect_external_deps(
+                source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected
+            ):
                 return False
     for match in _INCLUDE_MACRO.finditer(masked):
+        macro_name = match.group(1)
         open_ch = match.group(2)
         close_ch = _DELIM_CLOSE[open_ch]
         open_pos = match.end() - 1
@@ -692,58 +951,33 @@ def _collect_external_deps(
         except ValueError:
             return False
         arg = text[open_pos + 1 : close_pos - 1].strip()
-        lit = re.fullmatch(r'"([^"]+)"', arg)
+        lit = re.fullmatch(r'(?:"([^"\\]*)"|r(#*)"([\s\S]*?)"\2)', arg)
         if not lit:
             return False
-        target = (Path(current_rel).parent / lit.group(1)).as_posix()
+        rel_arg = lit.group(1) if lit.group(1) is not None else lit.group(3)
+        target = (Path(current_rel).parent / rel_arg).as_posix()
         raw = source.read_bytes(target)
         if raw is None:
             return False
-        if target not in visited:
-            visited.add(target)
-            collected.append((target, raw))
-            if match.group(1) == "include":
-                dep_text = raw.decode("utf-8")
-                dep_masked = mask_rust(dep_text)
-                if not _collect_external_deps(source, target, dep_text, dep_masked, visited, collected):
-                    return False
+        is_rust_include = macro_name == "include"
+        if target not in visited_bytes:
+            visited_bytes.add(target)
+            collected.append((target, raw, is_rust_include))
+        elif is_rust_include:
+            # Upgrade an earlier include_str!/include_bytes! entry to Rust code too.
+            for idx, (p, b, r_flag) in enumerate(collected):
+                if p == target and not r_flag:
+                    collected[idx] = (p, b, True)
+                    break
+        if is_rust_include and target not in visited_rust:
+            visited_rust.add(target)
+            dep_text = raw.decode("utf-8")
+            dep_masked = mask_rust(dep_text)
+            if not _collect_external_deps(
+                source, target, dep_text, dep_masked, visited_bytes, visited_rust, collected
+            ):
+                return False
     return True
-
-
-def _extract_reachable_text(
-    target_text: str,
-    target_masked: str,
-    file_items: dict[str, list[tuple[str, set[str], int, int]]],
-    scope_start: int,
-    scope_end: int,
-    external: list[tuple[str, bytes]],
-) -> str:
-    """Text of the selected test plus all helper items transitively referenced by
-    it inside `[scope_start, scope_end]` and external dependencies."""
-    reached_names: set[str] = set()
-    frontier_words = set(_WORD_RE.findall(target_masked))
-    changed = True
-    while changed:
-        changed = False
-        for name, entries in file_items.items():
-            if name in reached_names or name not in frontier_words:
-                continue
-            in_scope_entries = [e for e in entries if e[2] >= scope_start and e[3] <= scope_end]
-            if not in_scope_entries:
-                continue
-            reached_names.add(name)
-            for _, words, _, _ in in_scope_entries:
-                frontier_words.update(words)
-            changed = True
-
-    parts = [target_text]
-    for name in sorted(reached_names):
-        for raw_body, _, st, en in file_items[name]:
-            if st >= scope_start and en <= scope_end:
-                parts.append(raw_body)
-    for _, raw_dep in external:
-        parts.append(raw_dep.decode("utf-8", errors="replace"))
-    return "\n".join(parts)
 
 
 def _extract_file_items_indexed(
@@ -751,7 +985,7 @@ def _extract_file_items_indexed(
     masked: str,
     attrs: list[tuple[int, int, str]],
 ) -> dict[str, list[tuple[str, set[str], int, int]]]:
-    """Index all `fn`/`const`/`static` items in a witness file once:
+    """Index all `fn`/`const`/`static` items in a Rust file once:
     `name -> [(raw_text, body_words, start, end)]`."""
     items: dict[str, list[tuple[str, set[str], int, int]]] = {}
     for match in _FN_DEF.finditer(masked):
@@ -804,6 +1038,52 @@ def _extract_file_items_indexed(
     return items
 
 
+def _extract_reachable_text(
+    target_text: str,
+    target_masked: str,
+    file_items: dict[str, list[tuple[str, set[str], int, int]]],
+    scope_start: int,
+    scope_end: int,
+    external: list[tuple[str, bytes, bool]],
+) -> str:
+    """Text of the selected test plus all helper items transitively referenced by
+    it inside `[scope_start, scope_end]` and external Rust modules (excludes
+    uncalled helpers in both main and external modules and non-Rust fixture data)."""
+    combined: dict[str, list[tuple[str, set[str]]]] = {}
+    for name, entries in file_items.items():
+        scoped = [(raw, words) for raw, words, st, en in entries if st >= scope_start and en <= scope_end]
+        if scoped:
+            combined[name] = scoped
+    for _, raw_dep, is_rust in external:
+        if not is_rust:
+            continue
+        dep_text = raw_dep.decode("utf-8", errors="replace")
+        dep_masked = mask_rust(dep_text)
+        dep_attrs = _extract_attributes(dep_text, dep_masked)
+        dep_items = _extract_file_items_indexed(dep_text, dep_masked, dep_attrs)
+        for name, entries in dep_items.items():
+            combined.setdefault(name, []).extend((raw, words) for raw, words, _, _ in entries)
+
+    reached_names: set[str] = set()
+    frontier_words = set(_WORD_RE.findall(target_masked))
+    changed = True
+    while changed:
+        changed = False
+        for name, entries in combined.items():
+            if name in reached_names or name not in frontier_words:
+                continue
+            reached_names.add(name)
+            for _, words in entries:
+                frontier_words.update(words)
+            changed = True
+
+    parts = [target_text]
+    for name in sorted(reached_names):
+        for raw_body, _ in combined[name]:
+            parts.append(raw_body)
+    return "\n".join(parts)
+
+
 class DigestIndex:
     """Cached witness and mutant content digests for one checkout or git commit."""
 
@@ -821,6 +1101,7 @@ class DigestIndex:
                 dict[str, list[tuple[str, set[str], int, int]]],
             ],
         ] = {}
+        self._wire_eval_slices: dict[str, str] | None = None
         self._runtime_loaded = False
         self._core_valid = False
         self._core_infra_text = ""
@@ -830,6 +1111,12 @@ class DigestIndex:
         self._cfg_sites: list[tuple[str, str, set[str], set[str], set[str]]] = []
         self._cfg_helper_fns: dict[tuple[str, str], tuple[str, set[str], set[str]]] = {}
         self._runtime_digests: dict[str, str | None] = {}
+
+    def _get_wire_evaluator_slices(self) -> dict[str, str]:
+        if self._wire_eval_slices is None:
+            py_text = self.source.read_text(WIRE_EVALUATOR)
+            self._wire_eval_slices = _extract_wire_evaluator_slices(py_text) if py_text else {}
+        return self._wire_eval_slices
 
     def _load_runtime_mutants(self) -> None:
         if self._runtime_loaded:
@@ -875,7 +1162,9 @@ class DigestIndex:
         for core_name in sorted(core_reached):
             core_parts.append("\n".join(raw for raw, _ in self._mutant_items[core_name]))
         self._core_infra_text = "\n---\n".join(core_parts)
-        self._core_valid = True
+
+        known_variants = {v for v, _ in self._variant_decls.values()}
+        known_mutant_syms = set(self._mutant_items)
 
         for rel in self.source.list_rs_files(RUNTIME_SRC):
             if rel == MUTANT_SOURCE:
@@ -885,9 +1174,24 @@ class DigestIndex:
                 continue
             file_masked = mask_rust(file_text)
             for _, _, full_site, site_masked in _extract_cfg_mutants_sites(file_text, file_masked):
+                # Reject `use ... mutant ...` / aliased Mutant imports inside gated sites (fail closed).
+                if _USE_MUTANT_RE.search(site_masked):
+                    self._core_valid = False
+                    return
                 direct_variants = set(_DIRECT_VARIANT_RE.findall(site_masked))
-                called_mutant_syms = set(_MUTANT_CALL_RE.findall(site_masked))
+                called_mutant_syms = set(_MUTANT_CALL_RE.findall(site_masked)) - {"Mutant"}
                 site_words = set(_WORD_RE.findall(site_masked))
+                # Any direct Mutant::X must name a known variant; any bare `Mutant` reference
+                # without `Mutant::Known` or `mod mutant;` fails closed.
+                if not direct_variants.issubset(known_variants):
+                    self._core_valid = False
+                    return
+                if not called_mutant_syms.issubset(known_mutant_syms):
+                    self._core_valid = False
+                    return
+                if "Mutant" in site_words and not direct_variants and not _MOD_MUTANT_PLUMBING_RE.search(site_masked):
+                    self._core_valid = False
+                    return
                 self._cfg_sites.append((rel, full_site, direct_variants, called_mutant_syms, site_words))
                 fn_match = _FN_DEF.search(site_masked)
                 if fn_match:
@@ -897,10 +1201,12 @@ class DigestIndex:
                         site_words,
                     )
 
+        self._core_valid = True
+
     def _bound_native_parts(
         self, claim: dict
-    ) -> tuple[str, str, str, dict[str, list[tuple[str, set[str], int, int]]], int, int, list[tuple[str, bytes]]] | None:
-        """Return `(bound_text, target_text, target_masked, file_items, scope_start, scope_end, external)` or `None`."""
+    ) -> tuple[str, str, str, dict[str, list[tuple[str, set[str], int, int]]], int, int, list[tuple[str, bytes, bool]], str] | None:
+        """Return `(bound_text, target_text, target_masked, file_items, scope_start, scope_end, external, cargo_binding)` or `None`."""
         witness = claim.get("witness")
         if not isinstance(witness, dict) or not isinstance(witness.get("file"), str):
             return None
@@ -913,12 +1219,15 @@ class DigestIndex:
             if raw is None:
                 return None
             decoded = raw.decode("utf-8")
-            return decoded, decoded, decoded, {}, 0, len(decoded), []
-        file_prefix, target_ok = _file_cargo_module_prefix(
+            return decoded, decoded, decoded, {}, 0, len(decoded), [], ""
+
+        file_prefix, cargo_binding = _verify_cargo_target_binding(
+            self.source,
             rel,
+            witness.get("package") if isinstance(witness.get("package"), str) else None,
             witness.get("target") if isinstance(witness.get("target"), str) else None,
         )
-        if not target_ok or file_prefix is None:
+        if file_prefix is None or cargo_binding is None:
             return None
 
         cached = self._native_cache.get(rel)
@@ -938,7 +1247,6 @@ class DigestIndex:
         qualified_hint = witness.get("path") if isinstance(witness.get("path"), str) else None
         matching = [span for span in spans if span[0] == test]
         if qualified_hint is not None:
-            # Always require exact Cargo qualified-path agreement, even for a unique short name.
             exact_matches = []
             for span in matching:
                 full_path = f"{file_prefix}::{span[1]}" if file_prefix else span[1]
@@ -950,8 +1258,6 @@ class DigestIndex:
         target = matching[0]
         _, _, target_start, target_end = target
 
-        # Narrow to the OUTERMOST enclosing `#[cfg(test)] mod ...` block when present
-        # (preserves enclosing test helpers such as `super::helper()` in nested test mods).
         scope_start, scope_end = 0, len(text)
         cfg_test_mods = [
             (m_start, m_end)
@@ -1004,8 +1310,10 @@ class DigestIndex:
 
         bound_text = "".join(parts)
         bound_masked = "".join(masked_parts)
-        external: list[tuple[str, bytes]] = []
-        if not _collect_external_deps(self.source, rel, bound_text, bound_masked, {rel}, external):
+        external: list[tuple[str, bytes, bool]] = []
+        if not _collect_external_deps(
+            self.source, rel, bound_text, bound_masked, {rel}, {rel}, external
+        ):
             return None
         external.sort(key=lambda item: item[0])
         return (
@@ -1016,6 +1324,7 @@ class DigestIndex:
             scope_start,
             scope_end,
             external,
+            cargo_binding,
         )
 
     def witness_reachable_text(self, claim: dict) -> str | None:
@@ -1026,7 +1335,7 @@ class DigestIndex:
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        _, target_text, target_masked, file_items, scope_start, scope_end, external = bound
+        _, target_text, target_masked, file_items, scope_start, scope_end, external, _ = bound
         return _extract_reachable_text(
             target_text, target_masked, file_items, scope_start, scope_end, external
         )
@@ -1041,19 +1350,43 @@ class DigestIndex:
             raw = self.source.read_bytes(witness["file"])
             if raw is None:
                 return None
-            return sha256_bytes(b"wire-witness-v2\0" + selector.encode("utf-8") + b"\0" + raw)
+            try:
+                parsed = tomllib.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+                return None
+            assertion_name = claim.get("assertion")
+            check_name = None
+            for entry in parsed.get("assertion", []):
+                if isinstance(entry, dict) and entry.get("name") == assertion_name:
+                    check_name = entry.get("check")
+                    break
+            if not isinstance(check_name, str):
+                return None
+            eval_slice = self._get_wire_evaluator_slices().get(check_name)
+            if eval_slice is None:
+                return None
+            return sha256_bytes(
+                b"wire-witness-v3\0"
+                + selector.encode("utf-8")
+                + b"\0"
+                + raw
+                + b"\0eval:"
+                + eval_slice.encode("utf-8")
+            )
         if kind != "native":
             return None
         bound = self._bound_native_parts(claim)
         if bound is None:
             return None
-        bound_text, _, _, _, _, _, external = bound
+        bound_text, _, _, _, _, _, external, cargo_binding = bound
         hasher = hashlib.sha256()
-        hasher.update(b"native-witness-v2\0")
+        hasher.update(b"native-witness-v3\0")
         hasher.update(selector.encode("utf-8"))
+        hasher.update(b"\0cargo:")
+        hasher.update(cargo_binding.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(bound_text.encode("utf-8"))
-        for dep_path, dep_bytes in external:
+        for dep_path, dep_bytes, _ in external:
             hasher.update(b"\0dep:")
             hasher.update(dep_path.encode("utf-8"))
             hasher.update(b"\0")
@@ -1083,7 +1416,6 @@ class DigestIndex:
         changed = True
         while changed:
             changed = False
-            # Callers & callees inside mutant.rs.
             for item in non_core_items:
                 words = self._item_words[item]
                 if item not in reached and not reached.isdisjoint(words):
@@ -1094,8 +1426,6 @@ class DigestIndex:
                     if callee not in reached:
                         reached.add(callee)
                         changed = True
-            # Match #[cfg(... mutants ...)] sites calling this variant, a reached mutant.rs item,
-            # or an already-matched file-local gated helper (caller edge!).
             local_names_by_file: dict[str, set[str]] = {}
             for h_rel, h_name in matched_local_helpers:
                 local_names_by_file.setdefault(h_rel, set()).add(h_name)
@@ -1109,14 +1439,12 @@ class DigestIndex:
                     for sym in called_syms & non_core_items:
                         if sym not in reached:
                             reached.add(sym)
-                    # Record if this site itself is a local helper, or calls one.
                     for (h_rel, h_name), (_, h_mut_syms, _) in self._cfg_helper_fns.items():
                         if h_rel == rel and h_name in site_words and (h_rel, h_name) not in matched_local_helpers:
                             matched_local_helpers.add((h_rel, h_name))
                             for sym in h_mut_syms & non_core_items:
                                 if sym not in reached:
                                     reached.add(sym)
-            # Bidirectional caller & callee expansion across file-local gated helpers.
             for h_rel, h_name in list(matched_local_helpers):
                 _, _, h_words = self._cfg_helper_fns[(h_rel, h_name)]
                 for (other_rel, other_name), (_, o_mut_syms, o_words) in self._cfg_helper_fns.items():
@@ -1146,7 +1474,7 @@ class DigestIndex:
             for h_rel, h_name in sorted(matched_local_helpers)
         ]
         payload = "\0".join([
-            "runtime-code-v3",
+            "runtime-code-v4",
             name,
             decl,
             self._core_infra_text,

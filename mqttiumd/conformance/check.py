@@ -782,6 +782,7 @@ def check_receipts(root: Path, claims: list[dict], directory: Path, errors: list
             "mqttiumd/crates",
             "mqttiumd/Cargo.lock",
             "mqttiumd/Cargo.toml",
+            "mqttiumd/rust-toolchain.toml",
         ],
         cwd=root,
         capture_output=True,
@@ -792,7 +793,7 @@ def check_receipts(root: Path, claims: list[dict], directory: Path, errors: list
         errors.append("receipts: could not verify working-tree cleanliness via git status")
     elif dirty.stdout.strip():
         errors.append(
-            "receipts: working tree has uncommitted changes in mqttiumd/crates, Cargo.lock or Cargo.toml; "
+            "receipts: working tree has uncommitted changes in mqttiumd/crates, Cargo.lock, Cargo.toml or rust-toolchain.toml; "
             "receipts certify committed HEAD only"
         )
     receipts = {}
