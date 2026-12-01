@@ -16,8 +16,12 @@ A witness file (`conformance/witnesses/<area>-<what>-vN.toml`) holds:
   - `publish`: `conn`, `topic`, `payload`, `qos` 0 (followed by a
     PINGREQ/PINGRESP fence), 1 (with `packet_id`, read up to its PUBACK) or
     2 (with `packet_id`: the PUBREC is read, then PUBREL sent and PUBCOMP
-    read), `stimulus` (a mark on the recorded PUBLISH) and `mark` (on the
-    PINGRESP, PUBACK or PUBREC read);
+    read), `retain` (default false), `stimulus` (a mark on the recorded
+    PUBLISH) and `mark` (on the PINGRESP, PUBACK or PUBREC read). With
+    `count`, at QoS 1 and without `packet_id` or `stimulus`: `count`
+    publications of `topic/1` to `topic/<count>`, sent `WINDOW` at a time
+    (identifiers 1 to `WINDOW`), each window's PUBACKs read before the next
+    is sent, and `mark` on the last read;
   - `refuse`: `conn`, `bytes` (hex of what the client writes, a packet the
     broker refuses), `mark` (on the read until the broker closes the
     connection);
@@ -50,9 +54,11 @@ declared) and, when the guard holds, a verdict with a reason:
   `rule:<rule>`; a wrong effective topic or payload `consistency`.
 - `fits-within`: `connect` (the stimulus mark of a CONNECT whose Maximum
   Packet Size is `limit`), `limit`, `property` (`reason_string` or
-  `user_property`) and `packets` as `[mark, packet type]` pairs. Guard: the
-  CONNECT announced exactly `limit`, and each record holds one decoded packet
-  of that type (for a `refuse` record, the packet before the close). Check:
+  `user_property`) and `packets` as `[mark, packet type]` pairs, or
+  `[mark, packet type, reason code]` for a packet that must carry that
+  reason. Guard: the CONNECT announced exactly `limit`, and each record
+  holds one decoded packet of that type, of that reason when one is given
+  (for a `refuse` record, the packet before the close). Check:
   no packet both carries the property and takes more than `limit` bytes on
   the wire (reason `property-beyond-limit`), and none takes more than
   `limit` bytes at all (reason `oversize`).
@@ -94,7 +100,7 @@ PROPERTY_NAMES = {name: kind for name, kind in wire.PROPERTIES.values()}
 STEP_FIELDS = {
     "connect": ({"do", "conn", "client_id"}, {"properties", "clean", "stimulus", "mark"}),
     "subscribe": ({"do", "conn", "packet_id", "filters"}, {"mark"}),
-    "publish": ({"do", "conn", "topic", "payload", "qos"}, {"packet_id", "stimulus", "mark"}),
+    "publish": ({"do", "conn", "topic", "payload", "qos"}, {"packet_id", "retain", "count", "stimulus", "mark"}),
     "drain": ({"do", "conn", "count"}, {"mark"}),
     "refuse": ({"do", "conn", "bytes"}, {"mark"}),
 }
@@ -108,6 +114,9 @@ CHECK_FIELDS = {
 ASSERTION_FIELDS = {"name", "statement", "requires", "check"}
 RULES = ("none", "nonzero", "within-maximum")
 TOP_FIELDS = {"scenario", "doc", "step", "assertion"}
+# The QoS 1 PUBLISH packets a counted `publish` step leaves unacknowledged
+# at once: the Receive Maximum this broker announces.
+WINDOW = 8
 
 
 @dataclass(frozen=True)
@@ -253,17 +262,29 @@ def load(path: Path, known_statements=None) -> Witness:
             topic = _text(step["topic"], f"{where}: topic")
             payload = step["payload"]
             _expect(isinstance(payload, str), f"{where}: payload is a string")
-            if qos == 0:
+            retain = step.get("retain", False)
+            _expect(type(retain) is bool, f"{where}: retain is true or false")
+            if "count" in step:
+                _expect(qos == 1 and not {"packet_id", "stimulus"} & set(step),
+                        f"{where}: a counted PUBLISH is QoS 1, without packet_id or stimulus")
+                count = _int(step["count"], f"{where}: count", 1, 10_000)
+                for index in range(count):
+                    steps.append(dsl.send(conn, wire.publish(f"{topic}/{index + 1}", payload.encode(), qos=1,
+                                                             retain=retain, packet_id=index % WINDOW + 1,
+                                                             level=level)))
+                    if index % WINDOW == WINDOW - 1 or index == count - 1:
+                        steps.append(dsl.recv(conn, index % WINDOW + 1))
+            elif qos == 0:
                 _expect("packet_id" not in step, f"{where}: a QoS 0 PUBLISH has no packet_id")
-                steps.append(dsl.send(conn, wire.publish(topic, payload.encode(), level=level)))
+                steps.append(dsl.send(conn, wire.publish(topic, payload.encode(), retain=retain, level=level)))
                 if "stimulus" in step:
                     steps.append(new_mark(step["stimulus"], where))
                 steps += [dsl.send(conn, wire.pingreq()), dsl.recv(conn)]
             else:
                 _expect("packet_id" in step, f"{where}: a QoS {qos} PUBLISH has a packet_id")
                 packet_id = _int(step["packet_id"], f"{where}: packet_id", 1, 0xFFFF)
-                steps.append(dsl.send(conn, wire.publish(topic, payload.encode(), qos=qos, packet_id=packet_id,
-                                                         level=level)))
+                steps.append(dsl.send(conn, wire.publish(topic, payload.encode(), qos=qos, retain=retain,
+                                                         packet_id=packet_id, level=level)))
                 if "stimulus" in step:
                     steps.append(new_mark(step["stimulus"], where))
                 steps.append(dsl.recv(conn))
@@ -308,8 +329,9 @@ def load(path: Path, known_statements=None) -> Witness:
             _int(fields["limit"], f"{where}: limit", 1, 268_435_460)
             packets = fields["packets"]
             _expect(isinstance(packets, list) and packets and all(
-                isinstance(p, list) and len(p) == 2 and p[1] in wire.TYPE_NAMES.values() for p in packets),
-                f"{where}: packets is a list of [mark, packet type]")
+                isinstance(p, list) and len(p) in (2, 3) and p[1] in wire.TYPE_NAMES.values()
+                and all(type(code) is int and 0 <= code <= 255 for code in p[2:]) for p in packets),
+                f"{where}: packets is a list of [mark, packet type] or [mark, packet type, reason code]")
             pairs = [[fields["connect"], fields["connect"]]]
         elif check == "within-maximum-packet-size":
             cases = fields["cases"]
@@ -421,13 +443,14 @@ def evaluate(witness: Witness, assertion: Assertion, transcript) -> Verdict:
                 or stimulus.get("properties", {}).get("maximum_packet_size") != limit:
             return _guard_failed(f"{assertion.fields['connect']}: no CONNECT announcing {limit} bytes")
         lines, beyond, oversize = [], [], []
-        for mark, kind in assertion.fields["packets"]:
+        for mark, kind, *reason in assertion.fields["packets"]:
             record = records.get(mark)
             got = record.get("got", []) if record else []
             closed = record is not None and record.get("op") == "until_close" and record.get("end") in ("eof", "reset")
             if not record or not (record.get("end") == "ok" or closed) or len(got) != 1 \
-                    or got[0].get("type") != kind:
+                    or got[0].get("type") != kind or (reason and got[0].get("reason") != reason[0]):
                 return _guard_failed(f"{mark}: not one decoded {kind}"
+                                     f"{f' of reason {reason[0]:#04x}' if reason else ''}"
                                      f" ({record.get('end') if record else 'no record'})")
             packet = got[0]
             size, has = packet["wire_bytes"], name in packet.get("properties", {})

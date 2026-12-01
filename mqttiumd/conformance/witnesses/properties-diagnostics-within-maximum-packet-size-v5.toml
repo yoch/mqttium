@@ -14,15 +14,19 @@
 # SUBSCRIBE with reserved option bits refused by the decoder
 # (`codec::refusal`), the other DISCONNECT encoder. A third announces 23:
 # its connection is closed without any packet. A fourth, under 24, is
-# refused with CONNACK 0x8C (an unsupported Authentication Method). The limits are negotiated on
-# the wire, none is seeded.
+# refused with CONNACK 0x8C (an unsupported Authentication Method). A
+# fifth, under 24, fills the retained store (4,096 topics), then has a
+# retained QoS 1 and a retained QoS 2 publication of a new topic refused
+# with PUBACK and PUBREC 0x97 (Quota exceeded). The limits are negotiated
+# on the wire, none is seeded.
 # Loaded by conformance/wire_witness.py (its docstring is the format).
 
 scenario = "properties/diagnostics-within-maximum-packet-size-v5"
 doc = """A client announcing Maximum Packet Size 24 receives a CONNACK and a SUBACK of 19
 filters of exactly 24 bytes, a one-filter SUBACK, a PUBACK, a PUBREC and a refusing
 DISCONNECT, none larger than 24 bytes or carrying a Reason String or User Property
-beyond it; a client announcing 23 is closed without a packet."""
+beyond it; so are the refusing PUBACK and PUBREC another such client receives once
+the retained store is full; a client announcing 23 is closed without a packet."""
 
 [[step]]
 do = "connect"
@@ -130,6 +134,44 @@ conn = "over"
 bytes = "828f01000a0000046f2f30300000046f2f30310000046f2f30320000046f2f30330000046f2f30340000046f2f30350000046f2f30360000046f2f30370000046f2f30380000046f2f30390000046f2f31300000046f2f31310000046f2f31320000046f2f31330000046f2f31340000046f2f31350000046f2f31360000046f2f31370000046f2f31380000046f2f313900"
 mark = "suback-over"
 
+# A refusing PUBACK and PUBREC, where a broker would explain itself: once
+# the retained store holds its 4,096 topics, a retained publication of a
+# new topic is refused with 0x97 (Quota exceeded), at QoS 1 and at QoS 2.
+[[step]]
+do = "connect"
+conn = "full"
+client_id = "w-diagnostics-full"
+properties = { maximum_packet_size = 24 }
+
+[[step]]
+do = "publish"
+conn = "full"
+topic = "inventory"
+payload = "r"
+qos = 1
+retain = true
+count = 4096
+
+[[step]]
+do = "publish"
+conn = "full"
+topic = "beyond/one"
+payload = "q1"
+qos = 1
+retain = true
+packet_id = 9
+mark = "puback-refused"
+
+[[step]]
+do = "publish"
+conn = "full"
+topic = "beyond/two"
+payload = "q2"
+qos = 2
+retain = true
+packet_id = 10
+mark = "pubrec-refused"
+
 [[assertion]]
 name = "connack-reason-string-within-limit"
 statement = "MQTT-3.2.2-19"
@@ -158,7 +200,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "reason_string"
-packets = [["puback", "PUBACK"]]
+packets = [["puback", "PUBACK"], ["puback-refused", "PUBACK", 0x97]]
 
 [[assertion]]
 name = "puback-user-property-within-limit"
@@ -168,7 +210,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "user_property"
-packets = [["puback", "PUBACK"]]
+packets = [["puback", "PUBACK"], ["puback-refused", "PUBACK", 0x97]]
 
 [[assertion]]
 name = "pubrec-reason-string-within-limit"
@@ -178,7 +220,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "reason_string"
-packets = [["pubrec", "PUBREC"]]
+packets = [["pubrec", "PUBREC"], ["pubrec-refused", "PUBREC", 0x97]]
 
 [[assertion]]
 name = "pubrec-user-property-within-limit"
@@ -188,7 +230,7 @@ check = "fits-within"
 connect = "connect"
 limit = 24
 property = "user_property"
-packets = [["pubrec", "PUBREC"]]
+packets = [["pubrec", "PUBREC"], ["pubrec-refused", "PUBREC", 0x97]]
 
 [[assertion]]
 name = "suback-reason-string-within-limit"

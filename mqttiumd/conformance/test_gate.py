@@ -109,11 +109,26 @@ class Loader(unittest.TestCase):
             (GOOD.replace('sent = ["sent-a"]', 'sent = ["sent-b"]'), "reads marks no step sets: ['sent-b']"),
             (GOOD.replace('filters = [["t", 1]]', 'filters = [["t", 300]]'), "options byte"),
             (GOOD.replace('conn = "p"\ntopic', 'conn = "q"\ntopic'), "q is used before its connect step"),
+            (GOOD.replace("qos = 0\n", "qos = 0\ncount = 3\n"), "a counted PUBLISH is QoS 1"),
+            (GOOD.replace("qos = 0\n", "qos = 0\nretain = 1\n"), "retain is true or false"),
             ("scenario = [", "not readable TOML"),
         ]
         for text, message in cases:
             with self.subTest(message=message):
                 self.refused(text, message)
+
+    def test_a_counted_publish_is_sent_window_by_window(self):
+        counted = '[[step]]\ndo = "publish"\nconn = "p"\ntopic = "f"\npayload = "r"\nqos = 1\nretain = true\n' \
+                  'count = 10\nmark = "filled"\n\n[[step]]\ndo = "drain"'
+        witness = wire_witness.load(write(self.dir, GOOD.replace('[[step]]\ndo = "drain"', counted)))
+        steps = witness.scenario.steps
+        start = next(i for i, step in enumerate(steps) if step.get("data", b"")[:1] == b"\x33")
+        played = steps[start:start + 12]
+        self.assertEqual([step["op"] for step in played], ["send"] * 8 + ["recv", "send", "send", "recv"])
+        self.assertEqual([step["count"] for step in played if step["op"] == "recv"], [8, 2])
+        sent = [step["data"] for step in played if step["op"] == "send"]
+        self.assertEqual(sent[0], bytes([0x33, 9, 0, 3]) + b"f/1" + bytes([0, 1, 0]) + b"r")
+        self.assertEqual(sent[9], bytes([0x33, 10, 0, 4]) + b"f/10" + bytes([0, 2, 0]) + b"r")
 
     def test_an_unknown_statement_is_refused(self):
         with self.assertRaises(wire_witness.WitnessError):
@@ -184,6 +199,26 @@ class Checks(unittest.TestCase):
         refused = copy.deepcopy(base)
         refused[1]["got"][0]["reason"] = 0x87
         self.assertFalse(wire_witness.evaluate(witness, assertion, refused).guard)
+
+    def test_fits_within_a_refusal(self):
+        witness = wire_witness.load(HERE / "witnesses" / "properties-diagnostics-within-maximum-packet-size-v5.toml")
+        assertion = witness.assertions["puback-reason-string-within-limit"]
+
+        def verdict(refusal):
+            return wire_witness.evaluate(witness, assertion, [
+                {"op": "send", "packet": {"type": "CONNECT", "level": 5, "properties": {"maximum_packet_size": 24}},
+                 "mark": "connect"},
+                {"op": "recv", "got": [{"type": "PUBACK", "reason": 0x10, "wire_bytes": 5}], "end": "ok",
+                 "mark": "puback"},
+                {"op": "recv", "got": [refusal], "end": "ok", "mark": "puback-refused"},
+            ])
+
+        self.assertEqual(verdict({"type": "PUBACK", "reason": 0x97, "wire_bytes": 5}).reason, "ok")
+        # A Reason String on the refusal only takes it beyond the limit.
+        explained = {"type": "PUBACK", "reason": 0x97, "wire_bytes": 40, "properties": {"reason_string": "q" * 32}}
+        self.assertEqual(verdict(explained).reason, "property-beyond-limit")
+        # A PUBACK that accepts is not the refusal the assertion judges.
+        self.assertFalse(verdict({"type": "PUBACK", "reason": 0x10, "wire_bytes": 5}).guard)
 
     def test_within_maximum_packet_size(self):
         witness = wire_witness.load(HERE / "witnesses" / "properties-diagnostics-within-maximum-packet-size-v5.toml")
