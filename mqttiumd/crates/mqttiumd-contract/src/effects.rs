@@ -736,6 +736,19 @@ impl<'a> EffectOffer<'a> {
     /// Hands the effect by value to `submit`, the by-value form of an
     /// adapter: an effect it hands back is put back in its place, and the
     /// offer is refused.
+    ///
+    /// The effect handed back must be the one offered. This is checked at
+    /// run time by identity, when the adapter refuses: the effect handed
+    /// back must carry the `EffectId` of the one offered. It is not a
+    /// type-level proof. It catches an adapter that hands back another
+    /// effect, a different queued one for instance, but not one that
+    /// rebuilds an effect under the same identity with `OwnedEffect::new`.
+    ///
+    /// # Panics
+    ///
+    /// When the adapter refuses with an effect of another identity: a
+    /// violation of the contract of [`EffectSink`], after which the place
+    /// would hold an effect the owner never offered.
     pub fn submit_with(
         self,
         submit: impl FnOnce(OwnedEffect) -> SubmitResult,
@@ -743,9 +756,13 @@ impl<'a> EffectOffer<'a> {
         let Some(effect) = self.slot.take() else {
             panic!("an offer holds its effect until it ends");
         };
+        let offered = effect.id();
         match submit(effect) {
             SubmitResult::Accepted => SubmitDecision::Accepted(OfferAccepted(PhantomData)),
             SubmitResult::NotSubmitted { effect, reason } => {
+                if effect.id() != offered {
+                    panic!("an adapter refused an offer with another effect");
+                }
                 *self.slot = Some(effect);
                 SubmitDecision::Refused(OfferRefused {
                     reason,
