@@ -4869,11 +4869,16 @@
       },
       "mutant_does": "A CONNECT refused with CONNACK 0x87 is not closed by the refusal",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "sound",
+        "source": "audit:certify-wave23 (712f20e8)"
       },
-      "needs": "A",
-      "finding": "the pre-existing timing gap remains: a broker can leave the denied mTLS connection open until the three-second CONNECT watchdog and pass if the test reads the refusal shortly before expiry => start one deadline before sending CONNECT and require both the refusal and passive TLS closure within it."
+      "excludes": "Excludes a broker that refuses the certificate\u2019s unauthorized ClientID but leaves its TLS connection open until the CONNECT watchdog.",
+      "reviewed": {
+        "by": "independent review, wave23",
+        "at": "712f20e8",
+        "witness": "421963a03d576e6bf9b3207bb52e2557a2626a7c1a301c27a1dcd91295206c3b",
+        "mutant": "95aaed449c11d5463d4754d39c103c84b5ba86944a632ba8dcc7b026b7b6f6b3"
+      }
     },
     {
       "version": "3.1.1",
@@ -6303,11 +6308,16 @@
       },
       "mutant_does": "A packet pipelined behind CONNECT is refused by a DISCONNECT before the CONNACK",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "sound",
+        "source": "audit:certify-wave23 (712f20e8)"
       },
-      "needs": "A",
-      "finding": "removing PingreqBeforeConnack leaves DisconnectBeforeConnack unchanged for the pipelined SUBSCRIBE, but the mutant receipt records Closed then Closed. The assertion fails without any DISCONNECT being sent => make the mutant emit a DISCONNECT while CONNECT is pending and require the kill transcript to show that packet before a successful CONNACK."
+      "excludes": "Excludes sending DISCONNECT for the pipelined malformed SUBSCRIBE before a successful CONNACK, the exact packet order observed in the mutant receipt.",
+      "reviewed": {
+        "by": "independent review, wave23",
+        "at": "712f20e8",
+        "witness": "8795cad850e655792fa0f24ce6890236ff2507fa3b3bcb229ce76cfb9131af67",
+        "mutant": "d8b16ee14a45bc79f1a9ac97b28bce9f276c877aa2ae2558de310ad492e6c207"
+      }
     },
     {
       "version": "5.0",
@@ -7322,8 +7332,8 @@
       },
       "mutant_does": "The connection stays open after the broker sends DISCONNECT 0x82",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "sound",
+        "source": "audit:certify-wave23 (712f20e8)"
       },
       "reference": {
         "mosquitto": "2.1.4",
@@ -7331,8 +7341,13 @@
         "class": "reference-deviates",
         "note": "The guard's stimulus (Subscription Options with Maximum QoS 3, a Protocol Error by MQTT 5.0 3.8.3.1) is answered 0x81 by Mosquitto 2.1.4 instead of 0x82, so the close that follows is not compared."
       },
-      "needs": "A",
-      "finding": "the helper refactor preserves a pre-existing timing gap: a broker can send DISCONNECT 0x82, leave the socket open, and pass if the test reads the refusal less than 500 ms before Keep Alive closes it => use one deadline from before the malformed SUBSCRIBE through the expected DISCONNECT and passive EOF/reset."
+      "excludes": "Excludes sending DISCONNECT 0x82 for invalid subscription options and leaving the connection open until Keep Alive expires.",
+      "reviewed": {
+        "by": "independent review, wave23",
+        "at": "712f20e8",
+        "witness": "3fcef2998bfe6d29da9499b3d0a01b2eeadd00213437016ae6dd73cfd7b00e29",
+        "mutant": "57429a7b9e4d02a81d3d1e8f4a826235bf49aeb7343923e0c8fa4d5687412030"
+      }
     },
     {
       "version": "5.0",
@@ -7634,10 +7649,16 @@
       },
       "mutant_does": "An outgoing QoS 1 PUBLISH carries identifier 0",
       "review": {
-        "verdict": "weaker",
-        "source": "witness extended for 266; awaiting re-review"
+        "verdict": "sound",
+        "source": "audit:certify-wave23 (712f20e8)"
       },
-      "needs": "review"
+      "excludes": "Excludes assigning identifier zero to the outstanding QoS 1 and QoS 2 publications exercised on the wire.",
+      "reviewed": {
+        "by": "independent review, wave23",
+        "at": "712f20e8",
+        "witness": "5096610100fd2ef816fbe7bb3209b73a1178f3cfebdb8effc715770e8d2318de",
+        "mutant": "31ef1218aa0f6e42a3d0a00bd84792d6be0d7507a87d7038649eaf599c771e9b"
+      }
     },
     {
       "version": "5.0",
@@ -7656,11 +7677,16 @@
       },
       "mutant_does": "Every outgoing QoS 1 PUBLISH carries identifier 1",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:certify-wave22-drift (cb04a51e)"
+        "verdict": "sound",
+        "source": "audit:certify-wave23 (712f20e8)"
       },
-      "needs": "B",
-      "finding": "the old witness caught identifier reuse on two consecutive unacknowledged QoS 1 sends. The replacement always interposes QoS 2, so an allocator that advances its QoS 1 identifier only on a QoS 2 send can pass => retain the mixed case and restore two consecutive deliveries verified on the wire as QoS 1, with distinct identifiers before either PUBACK."
+      "excludes": "Excludes reusing an outstanding identifier on the tested connection, including for two distinct consecutive QoS 1 deliveries before either PUBACK.",
+      "reviewed": {
+        "by": "independent review, wave23",
+        "at": "712f20e8",
+        "witness": "3380090287a1afa919d910286a3172e37d29f597b6dc8ce1ca1bdab226b87394",
+        "mutant": "9800d8edd49fa95932a29d6e4d7a0fbc822ab66bf196d809f67d68d0bd303e0a"
+      }
     },
     {
       "version": "3.1.1",
