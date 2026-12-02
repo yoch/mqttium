@@ -846,7 +846,6 @@ pub(super) fn run_inner(
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
-        will_published_wake: false,
         last_session_change: None,
         batch_session_changes: Vec::new(),
         session_cardinality_dirty: false,

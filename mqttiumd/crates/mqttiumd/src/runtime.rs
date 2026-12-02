@@ -946,9 +946,6 @@ struct Runtime<'a> {
     lifecycle_inflight: BTreeMap<EffectId, OperationId>,
     /// `ControlResponse::Barrier` answers received (shutdown only).
     control_barriers_answered: u64,
-    /// The input being stepped is a committed `WillPublished` answer: once
-    /// the owner applies it, every session is woken for its deliveries.
-    will_published_wake: bool,
     scratch_lifecycle_ops: Vec<OperationId>,
     /// Lifecycle/Will `ResolveAndFence` effect IDs currently tracked in the
     /// core's outbox: preserved until removed from the outbox so a stale
@@ -2991,6 +2988,11 @@ impl Runtime<'_> {
                     None;
                 let mut ready_work: Option<(SessionId, bool)> = None;
                 let mut will_progress = false;
+                // The input is a committed `WillPublished` answer: once the
+                // owner applies it, every session is woken for its
+                // deliveries. Local to this step: a step nested in its
+                // dispatch has its own.
+                let mut will_published = false;
                 let mut opening: Option<ConnectionGeneration> = None;
                 let mut lifecycle_result: Option<OperationId> = None;
                 let mut business: Option<ConnectionGeneration> = None;
@@ -3125,7 +3127,7 @@ impl Runtime<'_> {
                                 }
                                 CommitFacts::WillPublished { .. } => {
                                     will_progress = true;
-                                    self.will_published_wake = true;
+                                    will_published = true;
                                 }
                                 CommitFacts::SessionLifecycle(_) => {
                                     may_change_bindings = true;
@@ -3304,6 +3306,15 @@ impl Runtime<'_> {
                 let previous_lifecycle =
                     opening.and_then(|conn| self.owner.lifecycle_op_for_connection(conn));
                 let mut applied = false;
+                // What the owner says of this step, read as soon as it is
+                // applied: the dispatch below can close a connection and
+                // drain the inputs again, and each nested step replaces
+                // these hints.
+                let mut absorbed = false;
+                let mut may_unblock_work = false;
+                let mut inline_ready: Option<SessionId> = None;
+                let mut inline_ready_extra: Vec<SessionId> = Vec::new();
+                let mut lifecycle_settled = false;
                 let work_limit = if is_recovery {
                     WorkUnits::new(u64::MAX)
                 } else {
@@ -3445,6 +3456,19 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        absorbed = self.owner.last_step_absorbed();
+                        may_unblock_work = self.owner.last_step_may_unblock_work();
+                        if let Some(operation) = lifecycle_result {
+                            lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
+                        }
+                        if may_unblock_work && (self.shards.is_some() || ready_work.is_none()) {
+                            inline_ready = self.owner.last_inline_ready_target();
+                            if inline_ready.is_some()
+                                && !self.owner.last_inline_ready_extra().is_empty()
+                            {
+                                inline_ready_extra = self.owner.last_inline_ready_extra().to_vec();
+                            }
+                        }
                         self.progress = self.progress.wrapping_add(1);
                         if is_receipt_collected {
                             self.receipt_pressure_blocked = false;
@@ -3477,7 +3501,7 @@ impl Runtime<'_> {
                         }
                         // An absorbed input (a stale, repeated or unretained
                         // result) returned nothing anyone waits for.
-                        if (wakes_business || returns_credit) && !self.owner.last_step_absorbed() {
+                        if (wakes_business || returns_credit) && !absorbed {
                             if self.capacity_waiters != 0 {
                                 self.credit_progress = self.clock_now();
                             }
@@ -3605,36 +3629,29 @@ impl Runtime<'_> {
                     }
                 }
                 if applied && let Some(operation) = lifecycle_result {
-                    self.lifecycle_result_applied(operation, control_refusal)?;
+                    self.lifecycle_result_applied(operation, lifecycle_settled, control_refusal)?;
                 }
-                if will_progress {
-                    let wake_sessions = std::mem::take(&mut self.will_published_wake);
-                    // Only a transition the owner applied moves the Wills on.
-                    if applied && !self.owner.last_step_absorbed() {
-                        self.continue_will_discovery()?;
-                        if wake_sessions {
-                            // The Will's deliveries are committed.
-                            let targets: Vec<_> =
-                                self.sessions.values().map(|session| session.id).collect();
-                            for session in targets {
-                                self.queue_work(session);
-                            }
+                // Only a transition the owner applied moves the Wills on.
+                if will_progress && applied && !absorbed {
+                    self.continue_will_discovery()?;
+                    if will_published {
+                        // The Will's deliveries are committed.
+                        let targets: Vec<_> =
+                            self.sessions.values().map(|session| session.id).collect();
+                        for session in targets {
+                            self.queue_work(session);
                         }
                     }
                 }
-                if applied && self.owner.last_step_may_unblock_work() {
+                if applied && may_unblock_work {
                     if self.shards.is_some() {
-                        self.queue_shard_ready_work();
+                        self.queue_shard_ready_work(inline_ready, &inline_ready_extra);
                     } else if let Some((session, initial)) = ready_work {
                         self.rearm_ready_work(session, initial);
-                    } else if let Some(first) = self.owner.last_inline_ready_target() {
+                    } else if let Some(first) = inline_ready {
                         self.rearm_ready_work(first, false);
-                        if !self.owner.last_inline_ready_extra().is_empty() {
-                            let extra: Vec<SessionId> =
-                                self.owner.last_inline_ready_extra().to_vec();
-                            for target in extra {
-                                self.rearm_ready_work(target, false);
-                            }
+                        for target in inline_ready_extra {
+                            self.rearm_ready_work(target, false);
                         }
                     }
                 }
@@ -3911,12 +3928,11 @@ impl Runtime<'_> {
     /// lease's last mark (cold: no shards).
     #[cold]
     #[inline(never)]
-    fn queue_shard_ready_work(&mut self) {
-        if let Some(first) = self.owner.last_inline_ready_target() {
+    fn queue_shard_ready_work(&mut self, first: Option<SessionId>, extra: &[SessionId]) {
+        if let Some(first) = first {
             self.queue_work(first);
-            for index in 0..self.owner.last_inline_ready_extra().len() {
-                let target = self.owner.last_inline_ready_extra()[index];
-                self.queue_work(target);
+            for target in extra {
+                self.queue_work(*target);
             }
         }
     }
@@ -3941,15 +3957,18 @@ impl Runtime<'_> {
         }
     }
 
-    /// The result of a lifecycle operation was applied (cold).
+    /// The result of a lifecycle operation was applied (cold). `settled`:
+    /// the step that applied it left the operation no longer live, as read
+    /// right after that step.
     #[cold]
     #[inline(never)]
     fn lifecycle_result_applied(
         &mut self,
         operation: OperationId,
+        settled: bool,
         control_refusal: Option<&'static str>,
     ) -> Result<(), Failure> {
-        if !self.owner.lifecycle_operation_is_live(operation) {
+        if settled {
             self.session_requests
                 .retain(|_, pending| pending.operation != Some(operation));
             // A known no-effect result is not a completed detach/expiry.
