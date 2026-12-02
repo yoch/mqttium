@@ -81,6 +81,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc;
 
+mod log_group;
 mod r1;
 #[cfg(feature = "test-hooks")]
 mod r2;

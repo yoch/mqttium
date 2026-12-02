@@ -1367,6 +1367,16 @@ impl WriterLoop {
         self.stopping
     }
 
+    /// An administrative command applied to the writer's store between two
+    /// passes, as a test prepares a store's state.
+    #[cfg(test)]
+    pub(crate) fn admin_for_test(
+        &mut self,
+        command: mqttiumd_store_api::AdminCommand,
+    ) -> Result<mqttiumd_store_api::AdminDone, mqttiumd_store_api::AdminRefused> {
+        self.store.admin(command)
+    }
+
     /// One pass of the writer's loop. It never blocks on its lanes: where
     /// the loop waited, the pass returns `Wait` and the caller waits.
     pub(crate) fn turn(&mut self) -> WriterTurn {
