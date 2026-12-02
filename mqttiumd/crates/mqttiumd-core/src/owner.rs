@@ -2121,28 +2121,37 @@ impl Owner {
         self.last_step_may_unblock_work
     }
 
-    /// Whether the last applied transition absorbed its input: it applied
-    /// `Change::Nothing` and emitted no effect, as for a result the owner
-    /// judged stale, repeated or no longer retained. Nothing waits on such
-    /// a step. `false` claims nothing: a step that cannot prove it absorbed
-    /// its input, or that was not applied, reads `false`.
+    /// Whether the last step absorbed its input: it was applied with
+    /// `Change::Nothing`, emitted no effect and recorded nothing else (no
+    /// remembered close, release, receipt, claim outcome or drawn
+    /// identity), as for a result the owner judged stale, repeated or no
+    /// longer retained. Nothing waits on such a step. `false` claims
+    /// nothing: a step that changed anything, that was not applied, or that
+    /// cannot prove it absorbed its input reads `false`.
     ///
-    /// Every step of the owner (`step*`, `step_shard_inline_committed`,
-    /// `step_shard_qos0`) resets it first, so it describes only the most
-    /// recent step: a caller reads it before anything that can step this
-    /// owner again (ADR 0073).
+    /// Every step of the owner (`step*`, an empty in-place slot included,
+    /// `step_shard_inline_committed`, `step_shard_qos0`) resets it first, so
+    /// it describes only the most recent step: a caller reads it before
+    /// anything that can step this owner again (ADR 0073).
     ///
     /// ```
     /// use mqttiumd_core::contract::effects::Input;
     /// use mqttiumd_core::contract::step::{StepOutcome, TurnGrant};
     /// use mqttiumd_core::owner::Owner;
     ///
-    /// /// Whether the step of `input` may have moved on work that waits.
-    /// fn moved_on(owner: &mut Owner, input: Input, grant: TurnGrant) -> bool {
+    /// /// Steps `input` and says whether the step absorbed it. The outcome
+    /// /// is handed back whole: on `NeedCapacity` or `Exhausted` it holds
+    /// /// the input, which the caller keeps to present again.
+    /// fn step_judged(owner: &mut Owner, input: Input, grant: TurnGrant) -> (StepOutcome, bool) {
     ///     let outcome = owner.step(input, grant);
     ///     // Read at once, before anything can step the owner again.
     ///     let absorbed = owner.last_step_absorbed();
-    ///     matches!(outcome, StepOutcome::Applied { .. }) && !absorbed
+    ///     (outcome, absorbed)
+    /// }
+    ///
+    /// /// Only an applied step that was not absorbed may move work on.
+    /// fn moves_work(judged: &(StepOutcome, bool)) -> bool {
+    ///     matches!(judged, (StepOutcome::Applied { .. }, false))
     /// }
     /// ```
     #[must_use]
@@ -2308,9 +2317,8 @@ impl Owner {
         sink: Option<&mut S>,
         mut oracle: Option<&mut (dyn InlineClaimOracle + 'o)>,
     ) -> (StepResult, usize) {
-        let Some(input) = input_slot.as_ref() else {
-            return (StepResult::Fatal(CoreFault::ImpossibleInput), 0);
-        };
+        // Every hint describes this step from here on, an empty slot
+        // included.
         self.last_observed_puback_ignored = false;
         self.last_step_may_unblock_work = true;
         self.last_step_absorbed = false;
@@ -2319,6 +2327,9 @@ impl Owner {
             self.last_inline_ready_extra.clear();
         }
         self.last_finished_delivery = None;
+        let Some(input) = input_slot.as_ref() else {
+            return (StepResult::Fatal(CoreFault::ImpossibleInput), 0);
+        };
         let planned_work = self.cost(input);
         if let Some(missing) = planned_work.checked_sub(grant.work_limit)
             && missing > WorkUnits::ZERO
@@ -4583,6 +4594,22 @@ impl Owner {
             self.apply_release(released)?;
         }
         self.apply_change(change, input, oracle)?;
+        // `Change::Nothing` absorbed the input only if the plan recorded
+        // nothing else in the draft either: a close (a generation closed
+        // before it was bound is remembered), a release, a receipt, a
+        // claim outcome or a drawn identity is applied all the same.
+        if self.last_step_absorbed
+            && (draft.closed.is_some()
+                || draft.released.is_some()
+                || inline_outcome.is_some()
+                || draft.delegated_inline_resolved.is_some()
+                || draft.non_inline_resolved.is_some()
+                || draft.receipt_issued.is_some()
+                || draft.receipt_consumed.is_some()
+                || draft.counters != self.counters)
+        {
+            self.last_step_absorbed = false;
+        }
         let has_non_inline = draft
             .non_inline_resolved
             .as_ref()

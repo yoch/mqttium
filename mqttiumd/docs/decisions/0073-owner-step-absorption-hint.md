@@ -30,15 +30,21 @@ are replaced by the next step. Two defects followed from that:
 ## Decision
 
 1. **Scope.** `last_step_absorbed()` is `true` exactly when the last step of
-   the owner was applied with `Change::Nothing` and emitted no effect: its
-   input changed nothing and nothing waits on it. `false` claims nothing: a
-   step that was refused (`NeedCapacity`, `Exhausted`, `Fatal`), that changed
-   state, that emitted an effect, or that cannot prove it absorbed its input
-   (a delegated claim for a session the shard does not hold, for one) reads
-   `false`. A caller may therefore skip work on `true` only; `false` is always
-   safe.
+   the owner was applied with `Change::Nothing`, emitted no effect and
+   recorded nothing else in its draft: no close (a generation closed before
+   it was bound is remembered, and refuses a later CONNACK), no release, no
+   receipt issued or consumed, no inline or delegated claim outcome, no
+   resolved non-inline admission and no drawn identity. Its input then
+   changed nothing but the owner's revision, and nothing waits on it.
+   `false` claims nothing: a step that was refused (`NeedCapacity`,
+   `Exhausted`, `Fatal`, an empty in-place slot included), that changed
+   state, that emitted an effect, that recorded any of the above, or that
+   cannot prove it absorbed its input (a delegated claim for a session the
+   shard does not hold, for one) reads `false`. A caller may therefore skip
+   work on `true` only; `false` is always safe.
 2. **Lifetime.** Every step entry of the owner resets the hint before it
-   plans anything: `step` and its variants (through `step_with_draft`),
+   looks at its input: `step` and its variants (through `step_with_draft`,
+   before the check of an empty in-place slot),
    `step_shard_inline_committed` and `step_shard_qos0`. The hint describes
    the most recent step and is valid only until the next one. A caller reads
    it immediately after the step, before anything that can step the same
@@ -66,12 +72,19 @@ use mqttiumd_core::contract::effects::Input;
 use mqttiumd_core::contract::step::{StepOutcome, TurnGrant};
 use mqttiumd_core::owner::Owner;
 
-/// Whether the step of `input` may have moved on work that waits.
-fn moved_on(owner: &mut Owner, input: Input, grant: TurnGrant) -> bool {
+/// Steps `input` and says whether the step absorbed it. The outcome
+/// is handed back whole: on `NeedCapacity` or `Exhausted` it holds
+/// the input, which the caller keeps to present again.
+fn step_judged(owner: &mut Owner, input: Input, grant: TurnGrant) -> (StepOutcome, bool) {
     let outcome = owner.step(input, grant);
     // Read at once, before anything can step the owner again.
     let absorbed = owner.last_step_absorbed();
-    matches!(outcome, StepOutcome::Applied { .. }) && !absorbed
+    (outcome, absorbed)
+}
+
+/// Only an applied step that was not absorbed may move work on.
+fn moves_work(judged: &(StepOutcome, bool)) -> bool {
+    matches!(judged, (StepOutcome::Applied { .. }, false))
 }
 ```
 
@@ -85,6 +98,11 @@ The same example is the documentation test of the accessor
   the self-transitions are absorbed and change no flight.
 - `owner::shard::tests::a_shard_qos0_step_after_an_absorbed_input_is_not_absorbed`:
   the hint does not outlive the step that set it.
+- `owner::tests::product_closed_generation_cannot_receive_a_late_creation_acknowledgement`:
+  the first close of an unbound generation, which is remembered, is not
+  absorbed; its duplicate is.
+- `owner::shard::tests::an_empty_step_after_an_absorbed_input_is_not_absorbed`:
+  an empty in-place step, refused as `Fatal`, reads `false`.
 - `runtime::tests::open_resolution::a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate`:
   a nested drain absorbing the duplicate of a committed Will does not take
   its wake; the idle subscriber receives the Will with no further traffic.
@@ -95,7 +113,9 @@ The same example is the documentation test of the accessor
 ## Consequences
 
 - The runtime adds one bool read per applied step (`last_step_absorbed`);
-  the other hints are read once, as before, only earlier.
+  the other hints are read once, as before, only earlier. The core reads
+  the hint once per applied step and checks the draft only on a step that
+  applied `Change::Nothing`.
 - A sticky hint remains easy to misread. Returning the fact in the step's
   outcome (`StepResult::Applied`) would bind it to the step by type; that is
   a change of the public step result and is left to a later record.
