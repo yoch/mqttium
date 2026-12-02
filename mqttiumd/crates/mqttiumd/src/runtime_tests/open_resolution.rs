@@ -1570,62 +1570,105 @@ fn work_wakes(runtime: &Runtime<'_>) -> usize {
         .count()
 }
 
-/// A late answer of a settled open is judged by the owner and moves
-/// nothing: with a capacity waiter, it is no credit progress, retries no
-/// deferred packet and wakes no session's work. Only a transition the
-/// owner applies may do that.
+/// A stale answer moves no work, even for a live flight: only a transition
+/// the owner applies may wake business work. An open's answer is lost and
+/// five resolutions are issued; the answer of the third, no longer
+/// retained once the fourth and fifth exist (`owner::Answers`), reaches
+/// the owner while the open is still live and is absorbed. A publication
+/// really waits meanwhile for the one exchange credit, which a held write
+/// receipt keeps: the stale answer must neither count as credit progress
+/// nor retry it, nor wake any session. Nor must the open's own answer,
+/// relayed after a retained resolution settled the open.
 #[test]
-fn a_late_answer_of_a_settled_open_is_no_credit_progress() {
-    with_runtime(128, |runtime, directory| {
-        let (generation, mut client) = peer(runtime);
+fn a_stale_answer_of_a_live_flight_moves_no_work() {
+    with_runtime(1, |runtime, directory| {
+        // A real waiter: the second QoS 1 publication needs the only
+        // exchange credit, which returns with the first PUBACK's write
+        // receipt, held here.
+        let (publisher, _publishing) = connected(runtime, b"stale-waiter");
+        let (_receipts, lane) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
+        let _real = std::mem::replace(
+            &mut runtime.peers.get_mut(&publisher).unwrap().io.written,
+            lane.into(),
+        );
+        for id in 1..=2u8 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b't', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        until(runtime, |r| {
+            business_packets(&r.deferred_inputs, publisher) == 1
+                && r.capacity_waiters == 1
+                && r.inflight.is_empty()
+        });
+
+        let (opening, _opening_client) = peer(runtime);
         runtime
-            .connect(generation, connect_packet(b"late-credit"))
+            .connect(opening, connect_packet(b"stale-ranks"))
             .unwrap();
-        let answer = next_control_reply(runtime);
+        let lost = next_control_reply(runtime);
         let ControlResponse::Lifecycle {
             operation,
             reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
             ..
-        } = answer.clone()
+        } = lost.clone()
         else {
             panic!("the authentic committed open");
         };
         let mut held = Vec::new();
-        let probe_answer = next_held_answer(runtime, &mut held);
-        relay_control_reply(runtime, answer);
+        for _ in 0..5 {
+            next_held_answer(runtime, &mut held);
+        }
+        until(runtime, |r| {
+            r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
+        });
+        assert!(runtime.owner.lifecycle_operation_is_live(operation));
+        assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
+        assert_eq!(runtime.capacity_waiters, 1);
+        // Any later credit progress reads a later clock.
+        thread::sleep(Duration::from_millis(2));
+        let credit = runtime.credit_progress;
+        let wakes = work_wakes(runtime);
+
+        let stale = held[2].clone();
+        relay_control_reply(runtime, stale);
         runtime.drain_inputs().unwrap();
         runtime.dispatch().unwrap();
-        assert!(runtime.owner.is_finished_operation(operation));
-        let (kind, body) = read_frame(&mut client);
-        assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]), "CONNACK 0x00");
-        until_timed(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending
-                && r.lifecycle_inflight.is_empty()
-                && r.control_inputs.is_empty()
-                && r.peers[&generation].connected
-        });
-
-        // A waiter whose wait a returned credit would restart.
-        runtime.capacity_waiters += 1;
-        let before = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .expect("a past instant");
-        runtime.credit_progress = before;
-        let wakes = work_wakes(runtime);
-        relay_control_reply(runtime, probe_answer);
-        assert_eq!(work_wakes(runtime), wakes, "no session woken");
-        runtime.drain_inputs().unwrap();
-        runtime.capacity_waiters -= 1;
-        assert_eq!(runtime.credit_progress, before, "no credit progress");
+        assert!(
+            runtime.owner.lifecycle_operation_is_live(operation),
+            "the third resolution is no longer retained: its answer is absorbed"
+        );
+        assert_eq!(runtime.credit_progress, credit, "no credit progress");
         assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+        assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
+        assert_eq!(runtime.capacity_waiters, 1);
+        assert_eq!(work_wakes(runtime), wakes, "no session woken");
+
+        // The fifth, retained, settles the open; the lost answer of the
+        // open itself is then absorbed as well.
+        relay_control_reply(runtime, held[4].clone());
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(!runtime.owner.lifecycle_operation_is_live(operation));
+        until(runtime, |r| {
+            r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
+        });
+        thread::sleep(Duration::from_millis(2));
+        let credit = runtime.credit_progress;
+        let wakes = work_wakes(runtime);
+        relay_control_reply(runtime, lost);
+        runtime.drain_inputs().unwrap();
+        assert_eq!(runtime.credit_progress, credit, "no credit progress");
+        assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+        assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
+        assert_eq!(work_wakes(runtime), wakes, "no session woken");
         assert!(core_faults(directory).is_empty());
     });
 }
 
 /// A late copy of the answer that published a Will is absorbed and moves
 /// no Will work: the Will cursor stays where it is (no discovery asked
-/// for, no Will page read), no session is woken, and with a capacity
-/// waiter it is no credit progress.
+/// for, no Will page read) and no session is woken.
 #[test]
 fn a_late_answer_of_a_published_will_moves_no_will_work() {
     with_runtime(128, |runtime, directory| {
@@ -1681,17 +1724,11 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
                 && !r.owner.session_status().lifecycle_pending
         });
 
-        runtime.capacity_waiters += 1;
-        let before = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .expect("a past instant");
-        runtime.credit_progress = before;
         let wakes = work_wakes(runtime);
         let status = runtime.owner.will_status();
         relay_control_reply(runtime, late);
-        assert_eq!(work_wakes(runtime), wakes, "no session woken");
         runtime.drain_inputs().unwrap();
-        runtime.capacity_waiters -= 1;
+        assert_eq!(work_wakes(runtime), wakes, "no session woken");
         assert!(
             !runtime
                 .control_inputs
@@ -1701,7 +1738,6 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
         );
         assert!(runtime.will_reads.is_none(), "no Will page read");
         assert_eq!(runtime.owner.will_status(), status);
-        assert_eq!(runtime.credit_progress, before, "no credit progress");
         assert!(core_faults(directory).is_empty());
     });
 }
