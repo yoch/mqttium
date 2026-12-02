@@ -871,7 +871,10 @@ connect A
 ";
     let world = world(&dir.0, schedule);
     let refused = try_run(&world, schedule, &no_actions()).unwrap_err();
-    assert_eq!(refused, "A cannot connect: the run does not listen (Register)");
+    assert_eq!(
+        refused,
+        "A cannot connect: the run does not listen (Register)"
+    );
     let rest = "
 mqttiumd-replay/v1 scenario=cancel-registered k=0 store=sqlite
 stop-run
