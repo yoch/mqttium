@@ -552,30 +552,46 @@ fn served_frame(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, Vec<u
     client
         .set_read_timeout(Some(Duration::from_millis(2)))
         .unwrap();
-    while client.peek(&mut first).is_err() {
-        assert!(Instant::now() < deadline, "no frame arrived");
-        pump(runtime);
+    loop {
+        match client.peek(&mut first) {
+            Ok(0) => panic!("peer closed before any frame byte arrived"),
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "no frame arrived");
+                pump(runtime);
+            }
+            Err(err) => panic!("peek failed waiting for frame: {err:?}"),
+        }
     }
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     read_frame(client)
 }
 
-fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
+fn try_read_frame(client: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
     let mut byte = [0];
-    client.read_exact(&mut byte).unwrap();
+    client.read_exact(&mut byte)?;
     let first = byte[0];
     let mut remaining = 0usize;
     for digit in 0..4 {
-        client.read_exact(&mut byte).unwrap();
+        client.read_exact(&mut byte)?;
         remaining |= usize::from(byte[0] & 127) << (digit * 7);
         if byte[0] & 128 == 0 {
             assert!(remaining <= BOUNDS.max_packet);
             let mut body = vec![0; remaining];
-            client.read_exact(&mut body).unwrap();
-            return (first, body);
+            client.read_exact(&mut body)?;
+            return Ok((first, body));
         }
     }
     panic!("malformed server frame");
+}
+
+fn read_frame(client: &mut impl Read) -> (u8, Vec<u8>) {
+    try_read_frame(client).unwrap()
 }
 
 fn publish_body(packet_id: u16) -> Vec<u8> {
@@ -8719,6 +8735,17 @@ fn disconnect_with_zero_expiry_ends_the_session(reason: u8, expected_wills: usiz
 /// cannot be given a non-zero one at DISCONNECT, whatever the reason code.
 #[test]
 fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
+    let close_events = |directory: &Path, generation: ConnectionGeneration| -> Vec<String> {
+        let gen_id = generation.get().to_string();
+        std::fs::read_to_string(directory.join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                line.contains("\"connection_closed\"") && line.contains(&format!("\"{gen_id}\""))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
     for reason in [0x00u8, 0x04, 0x80, 0x83] {
         with_runtime(128, |runtime, directory| {
             let (generation, mut client) = peer(runtime);
@@ -8726,15 +8753,55 @@ fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
             connect.expiry = SessionExpiry::OnDisconnect;
             runtime.connect(generation, connect).unwrap();
             until(runtime, |r| r.session_requests.is_empty());
-            assert_eq!(read_frame(&mut client).0, 0x20);
+            let (connack_kind, _) = try_read_frame(&mut client).unwrap_or_else(|err| {
+                panic!(
+                    "reason {reason:#04x}: reading CONNACK failed ({err:?}); connection_closed={:?}",
+                    close_events(directory, generation)
+                )
+            });
+            assert_eq!(connack_kind, 0x20, "reason {reason:#04x}: expected CONNACK");
             runtime
                 .packet(generation, 0xe0, vec![reason, 5, 0x11, 0, 0, 0, 7])
                 .unwrap();
-            assert_eq!(
-                served_frame(runtime, &mut client),
-                (0xe0, vec![0x82, 0]),
-                "reason {reason:#04x}"
-            );
+            let deadline = Instant::now() + PATIENCE;
+            let mut first = [0u8; 1];
+            client
+                .set_read_timeout(Some(Duration::from_millis(2)))
+                .unwrap();
+            loop {
+                match client.peek(&mut first) {
+                    Ok(0) => panic!(
+                        "reason {reason:#04x}: EOF before DISCONNECT 0x82; connection_closed={:?}",
+                        close_events(directory, generation)
+                    ),
+                    Ok(_) => break,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "reason {reason:#04x}: timed out waiting for DISCONNECT 0x82; connection_closed={:?}",
+                            close_events(directory, generation)
+                        );
+                        pump(runtime);
+                    }
+                    Err(err) => panic!(
+                        "reason {reason:#04x}: peek before DISCONNECT 0x82 failed ({err:?}); connection_closed={:?}",
+                        close_events(directory, generation)
+                    ),
+                }
+            }
+            client.set_read_timeout(Some(PATIENCE)).unwrap();
+            let frame = try_read_frame(&mut client).unwrap_or_else(|err| {
+                panic!(
+                    "reason {reason:#04x}: reading DISCONNECT 0x82 failed ({err:?}); connection_closed={:?}",
+                    close_events(directory, generation)
+                )
+            });
+            assert_eq!(frame, (0xe0, vec![0x82, 0]), "reason {reason:#04x}");
             until(runtime, |r| {
                 !r.peers.contains_key(&generation)
                     && !r.owner.session_status().lifecycle_pending
@@ -8747,6 +8814,80 @@ fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
             assert!(durable.sessions.is_empty(), "reason {reason:#04x}");
         });
     }
+}
+
+/// A queued terminal `DISCONNECT` frame must not be shut down early by the old
+/// 300 ms close grace before the reactor writes it: graceful retirement waits
+/// for that terminal frame's own `Written::Terminal` completion, while a
+/// genuinely stalled socket still retires past `CLOSE_FLUSH_FALLBACK`.
+#[test]
+fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_completion() {
+    with_runtime(128, |runtime, _| {
+        // 1) Delayed reactor flush (> 300 ms): peer stays alive until output
+        // resumes, client receives DISCONNECT 0x82, and peer retires cleanly.
+        let (generation, mut client) = peer(runtime);
+        let mut connect = connect_packet(b"flush-before-close");
+        connect.expiry = SessionExpiry::OnDisconnect;
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+
+        runtime.peers[&generation].io.hold_output(true);
+        runtime
+            .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
+            .unwrap();
+        assert!(
+            runtime.peers[&generation].closing().is_some(),
+            "forbidden expiry DISCONNECT queues terminal close"
+        );
+        // Advance peer_deadline_check past 300 ms while 0xe0 is still queued.
+        runtime
+            .peer_deadline_check(
+                generation,
+                Instant::now() + Duration::from_millis(350),
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(
+            runtime.peers.contains_key(&generation),
+            "queued terminal 0xe0 must not be aborted at 350 ms"
+        );
+
+        runtime.peers[&generation].io.hold_output(false);
+        assert_eq!(served_frame(runtime, &mut client), (0xe0, vec![0x82, 0]));
+        until(runtime, |r| {
+            !r.peers.contains_key(&generation)
+                && !r.owner.session_status().lifecycle_pending
+                && r.lifecycle_inflight.is_empty()
+        });
+
+        // 2) Genuinely blocked output still retires past CLOSE_FLUSH_FALLBACK.
+        let (stalled, mut stalled_client) = peer(runtime);
+        let mut connect2 = connect_packet(b"flush-fallback");
+        connect2.expiry = SessionExpiry::OnDisconnect;
+        runtime.connect(stalled, connect2).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut stalled_client).0, 0x20);
+        runtime.peers[&stalled].io.hold_output(true);
+        runtime
+            .packet(stalled, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
+            .unwrap();
+        assert!(runtime.peers[&stalled].closing().is_some());
+        runtime
+            .peer_deadline_check(
+                stalled,
+                Instant::now() + CLOSE_FLUSH_FALLBACK + Duration::from_millis(10),
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(
+            !runtime.peers.contains_key(&stalled),
+            "genuinely blocked close must still retire past CLOSE_FLUSH_FALLBACK"
+        );
+    });
 }
 
 #[test]

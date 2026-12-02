@@ -85,6 +85,11 @@ struct LifecycleFlight {
 /// its CONNACK: a connection still pending after it is closed, silently
 /// when no answer for its session open is known.
 pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
+/// Bounded fallback deadline for retiring a closing peer whose terminal
+/// `DISCONNECT` / refusal `CONNACK` frame cannot flush onto a genuinely
+/// stalled socket; healthy sockets retire immediately upon that frame's own
+/// `Written::Complete` receipt.
+const CLOSE_FLUSH_FALLBACK: Duration = Duration::from_secs(2);
 /// How long the owner waits for the answer to a session open before its
 /// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
 /// resolution answered at once still reaches the client in time.
@@ -283,6 +288,11 @@ struct PeerCold {
     capacity_wait: Option<Instant>,
     requests: Option<Requests>,
     closing: Option<(&'static str, Instant)>,
+    /// Uncorrelated completion sequence of the terminal closing frame that
+    /// triggered `closing`; graceful retirement waits until `collect_written`
+    /// observes at least this sequence so earlier completions never close early.
+    closing_write_seq: u64,
+    uncorrelated_complete_seen: u64,
     deferred_publish: Option<DeferredPublish>,
     /// The packets read past `deferred_publish`, in their order, with their
     /// bytes counted.
@@ -308,6 +318,7 @@ impl PeerCold {
             && self.capacity_wait.is_none()
             && self.requests.is_none()
             && self.closing.is_none()
+            && self.uncorrelated_complete_seen == 0
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
             && self.blocked_output.is_none()
@@ -463,7 +474,10 @@ impl Peer {
 
     #[inline]
     fn set_closing(&mut self, value: (&'static str, Instant)) {
-        self.cold_mut().closing = Some(value);
+        let terminal_seq = self.io.uncorrelated_complete_enqueued();
+        let cold = self.cold_mut();
+        cold.closing = Some(value);
+        cold.closing_write_seq = terminal_seq;
         self.io.mark_closing();
     }
 
@@ -6676,7 +6690,7 @@ impl Runtime<'_> {
         let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
         let last_heard_or_pkt = p.last_heard_or_packet(self.started);
         let expired = if let Some((code, since)) = closing
-            && now.saturating_duration_since(since) > Duration::from_millis(300)
+            && now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK
         {
             Some(code)
         } else if (p.pending || !p.connected)
@@ -6880,10 +6894,15 @@ impl Runtime<'_> {
                                 continue;
                             }
                             self.written_complete(effect, connection, bytes)?;
-                        } else if let Some((code, _)) =
-                            self.peers.get(&generation).and_then(Peer::closing)
-                        {
-                            tls_close = Some(code);
+                        } else if let Some(peer) = self.peers.get_mut(&generation) {
+                            let cold = peer.cold_mut();
+                            cold.uncorrelated_complete_seen =
+                                cold.uncorrelated_complete_seen.saturating_add(1);
+                            if let Some((code, _)) = cold.closing
+                                && cold.uncorrelated_complete_seen >= cold.closing_write_seq
+                            {
+                                tls_close = Some(code);
+                            }
                         }
                     }
                     net::Written::Failed { correlation, code } => {

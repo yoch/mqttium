@@ -818,6 +818,7 @@ pub(super) struct ConnCore {
     wake: Wake,
     ready: Option<(Arc<ReadyQueue>, u64)>,
     pub(super) heard: AtomicU64,
+    uncorrelated_complete_enqueued: AtomicU64,
     pub(super) cancelled: AtomicBool,
     closing: AtomicBool,
     outgoing_waiter: AtomicBool,
@@ -925,6 +926,7 @@ impl ConnCore {
             wake,
             ready,
             heard: AtomicU64::new(0),
+            uncorrelated_complete_enqueued: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
@@ -2497,14 +2499,33 @@ impl Connection {
     )]
     #[inline]
     pub fn try_send_outgoing(&self, frame: Write) -> Result<(), TrySendError<Write>> {
-        #[cfg(test)]
-        {
-            self.outgoing.try_send(frame)
+        let track_uncorrelated = frame.correlation.is_none() && frame.report != WriteReport::None;
+        let res = {
+            #[cfg(test)]
+            {
+                self.outgoing.try_send(frame)
+            }
+            #[cfg(not(test))]
+            {
+                self.core.try_send_outgoing(frame)
+            }
+        };
+        if res.is_ok() && track_uncorrelated {
+            self.core
+                .uncorrelated_complete_enqueued
+                .fetch_add(1, Ordering::Relaxed);
         }
-        #[cfg(not(test))]
-        {
-            self.core.try_send_outgoing(frame)
-        }
+        res
+    }
+
+    /// Monotonic count of uncorrelated frames enqueued with a completion
+    /// report on this connection, used to tie graceful close to the terminal
+    /// frame's own completion.
+    #[inline]
+    pub fn uncorrelated_complete_enqueued(&self) -> u64 {
+        self.core
+            .uncorrelated_complete_enqueued
+            .load(Ordering::Relaxed)
     }
 
     /// Records a SUBSCRIBE read on this connection: frames of a delivery
