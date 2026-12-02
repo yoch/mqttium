@@ -2602,6 +2602,64 @@ fn record_undecided(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test does in `group_responses_into` of its thread at the last
+    /// point before the group's store call, given the group's members.
+    static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
+        const { std::cell::RefCell::new(None) };
+    /// A defect a test plants in the writer of its thread.
+    static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// What a test does before a group commit (`BEFORE_GROUP_COMMIT`).
+#[cfg(test)]
+type GroupCommitSeam = Box<dyn FnMut(&[Member])>;
+
+/// Defects a test plants in its thread's writer (`WRITER_MUTANT`).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WriterMutant {
+    /// Publishes an answer for the group's first member before the commit.
+    AnswerBeforeCommit,
+}
+
+/// Runs the planted defect, then the seam of `BEFORE_GROUP_COMMIT`, if a
+/// test set them: the seam comes after every chance the defect had to
+/// publish.
+#[cfg(test)]
+fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
+    if WRITER_MUTANT.with(std::cell::Cell::get) == Some(WriterMutant::AnswerBeforeCommit)
+        && let Some(member) = members.first()
+    {
+        let lane = &lanes[member.owner_idx];
+        if lane
+            .rtx
+            .try_send(Response::Store {
+                effect: member.effect,
+                operation: member.command.recipe.get().operation(),
+                reply: StoreReply::Outcome(
+                    mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown,
+                ),
+                targets: Vec::new(),
+            })
+            .is_ok()
+        {
+            lane.wake.wake();
+        }
+    }
+    BEFORE_GROUP_COMMIT.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam(members);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn before_group_commit(_members: &[Member], _lanes: &mut [OwnerLane]) {}
+
 /// One command of a group, the owner lane that submitted it, and the effect
 /// carrying it.
 struct Member {
@@ -2628,6 +2686,7 @@ fn group_responses_into(
     {
         cancel.store(true, Ordering::Relaxed);
     }
+    before_group_commit(members, lanes);
     let (applied, group) = match store.apply_group(&commands) {
         Ok(applied) => (applied, count > 1),
         // The caller bounds a group; an oversized one is applied in turn.
