@@ -1765,6 +1765,7 @@ impl DirectWriter {
                 }
             }
         };
+        let command_kind = CommandKind::of(command.recipe.get());
         let is_will = matches!(command.recipe.get(), Recipe::WillPublication(_));
         let needs_result_record = matches!(
             command.recipe.get(),
@@ -1792,9 +1793,7 @@ impl DirectWriter {
                 &self.events,
                 &self.cancel,
                 operation,
-                recipe_for_post
-                    .as_ref()
-                    .map(|recipe| CommandKind::of(recipe.get())),
+                Some(command_kind),
                 UndecidedCause::Store(cause),
                 false,
             );
@@ -1823,7 +1822,14 @@ impl DirectWriter {
         #[cfg(test)]
         if lose_answer {
             if applied.unknown_cause().is_none() {
-                record_undecided(&self.events, &self.cancel, operation, None, WITHHELD, false);
+                record_undecided(
+                    &self.events,
+                    &self.cancel,
+                    operation,
+                    Some(command_kind),
+                    WITHHELD,
+                    false,
+                );
             }
             return StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
         }

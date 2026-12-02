@@ -65,9 +65,21 @@ fn served_frame_timed(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8,
     client
         .set_read_timeout(Some(Duration::from_millis(2)))
         .unwrap();
-    while client.peek(&mut first).is_err() {
-        assert!(Instant::now() < deadline, "no frame arrived");
-        pump_timed(runtime);
+    loop {
+        match client.peek(&mut first) {
+            Ok(0) => panic!("peer closed before any frame byte arrived"),
+            Ok(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                assert!(Instant::now() < deadline, "no frame arrived");
+                pump_timed(runtime);
+            }
+            Err(err) => panic!("peek failed waiting for frame: {err:?}"),
+        }
     }
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     read_frame(client)
@@ -270,12 +282,24 @@ fn a_burst_of_opens_on_a_failing_medium_stays_bounded() {
                     .unwrap();
                 clients.push((generation, client));
             }
-            let mut most = 0;
+            let mut most_persist = 0;
+            let mut most_resolve = 0;
             let deadline = Instant::now() + PATIENCE;
             while clients.iter().any(|(g, _)| runtime.peers.contains_key(g)) {
                 assert!(Instant::now() < deadline, "the clients stayed open");
                 pump_timed(runtime);
-                most = most.max(runtime.lifecycle_inflight.len());
+                let persist = runtime
+                    .lifecycle_inflight
+                    .values()
+                    .filter(|entry| !entry.resolve)
+                    .count();
+                let resolve = runtime
+                    .lifecycle_inflight
+                    .values()
+                    .filter(|entry| entry.resolve)
+                    .count();
+                most_persist = most_persist.max(persist);
+                most_resolve = most_resolve.max(resolve);
                 thread::sleep(Duration::from_millis(1));
             }
             let seconds = started.elapsed().as_secs();
@@ -285,27 +309,35 @@ fn a_burst_of_opens_on_a_failing_medium_stays_bounded() {
                     "no CONNACK on an undecided open"
                 );
             }
-            assert!(most <= LIFECYCLE_IN_FLIGHT, "{most}");
+            assert!(most_persist <= LIFECYCLE_IN_FLIGHT, "{most_persist}");
+            assert!(
+                most_resolve <= LIFECYCLE_RESOLVE_IN_FLIGHT,
+                "{most_resolve}"
+            );
             let opens: std::collections::BTreeSet<String> =
                 events_of(directory, "command_submitted")
                     .iter()
                     .filter(|row| row["details"]["action"] == "Open")
                     .map(|row| row["operation"].to_string())
                     .collect();
+            assert_eq!(opens.len(), OPENS, "all opens must be recorded: {opens:?}");
             let resolved = events_of(directory, "store_resolved");
             let mut per_open = std::collections::BTreeMap::<String, usize>::new();
             for row in &resolved {
                 *per_open.entry(row["operation"].to_string()).or_default() += 1;
             }
             assert!(
+                !per_open.is_empty(),
+                "at least one prompt probe must run during the failing-medium burst"
+            );
+            assert!(
                 per_open.values().all(|count| *count == 1),
                 "one prompt resolution per open before the full delay: {per_open:?}"
             );
             assert!(per_open.len() <= OPENS, "{per_open:?}");
             assert!(
-                per_open
-                    .keys()
-                    .all(|id| opens.is_empty() || opens.contains(id))
+                per_open.keys().all(|id| opens.contains(id)),
+                "resolved operations must belong to submitted opens: {per_open:?} vs {opens:?}"
             );
             let undecided = events_of(directory, "store_result_undecided");
             let bound = 2 * (usize::try_from(seconds).unwrap() + 1);
@@ -407,6 +439,18 @@ fn the_old_will_once_and_the_replacement_intact(
         .collect();
     assert_eq!(published, [opening], "one Will, of the first attachment");
     assert_eq!(state.wills.len(), 1, "the replacement's Will stays armed");
+    let replacement_session = runtime.peers[&new]
+        .session
+        .expect("replacement peer must hold its session");
+    let (&will_id, intent) = state.wills.iter().next().expect("armed replacement Will");
+    assert_ne!(
+        will_id, opening,
+        "armed Will must belong to the replacement attachment"
+    );
+    assert_eq!(intent.session, replacement_session);
+    assert_eq!(intent.client_id.as_slice(), b"will-racer");
+    assert_eq!(intent.spec.payload.as_slice(), b"replacement-will");
+    assert_eq!(intent.state, mqttiumd_contract::will::WillState::Armed);
 }
 
 /// The Will race, first ordering (ADR 0071, ADR 0059): the Will open
@@ -571,4 +615,404 @@ fn until_open_committed(
         thread::sleep(Duration::from_millis(1));
     }
     found.unwrap()
+}
+
+/// Services preflight `WillBarrier` control replies so queued opens submit
+/// their `Persist` commands, while intercepting and holding `Lifecycle`
+/// replies in `held` without delivering them to the runtime.
+fn drain_barriers_holding_lifecycle(runtime: &mut Runtime<'_>, held: &mut Vec<ControlResponse>) {
+    while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
+        match response {
+            ControlResponse::Lifecycle { .. } => held.push(response),
+            other => runtime.apply_control_response(other).unwrap(),
+        }
+    }
+}
+
+/// Sixteen permanently missing `Persist` replies fill every Persist slot in
+/// `lifecycle_inflight`. Reserved recovery capacity (`LIFECYCLE_RESOLVE_IN_FLIGHT`)
+/// must still reconcile all sixteen opens, reclaim their superseded `Persist`
+/// entries, admit a seventeenth open, and absorb late replies cleanly.
+#[test]
+fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
+    const OPENS: usize = LIFECYCLE_IN_FLIGHT;
+    with_runtime(128, |runtime, directory| {
+        let mut clients = Vec::new();
+        for n in 0..OPENS {
+            let (generation, client) = peer(runtime);
+            let name = format!("lost-all-{n}");
+            runtime
+                .connect(generation, connect_packet(name.as_bytes()))
+                .unwrap();
+            clients.push((generation, client));
+        }
+        // Drive preflight barriers and submission of all 16 Persist commands
+        // while intercepting and holding all 16 authentic Persist replies.
+        let mut lost_replies = Vec::with_capacity(OPENS);
+        let deadline = Instant::now() + PATIENCE;
+        while lost_replies.len() < OPENS {
+            assert!(Instant::now() < deadline, "all 16 opens must submit");
+            drain_barriers_holding_lifecycle(runtime, &mut lost_replies);
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        for reply in &lost_replies {
+            assert!(matches!(
+                reply,
+                ControlResponse::Lifecycle {
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            runtime
+                .lifecycle_inflight
+                .values()
+                .filter(|entry| !entry.resolve)
+                .count(),
+            OPENS
+        );
+
+        // Reserved recovery slots must reconcile every open and reclaim all 16
+        // superseded Persist entries without deadlocking lifecycle_inflight.
+        let mut max_resolves = 0usize;
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.owner.session_status().lifecycle_pending
+            || !runtime.lifecycle_inflight.is_empty()
+        {
+            assert!(Instant::now() < deadline, "all 16 opens must reconcile");
+            pump_timed(runtime);
+            let resolves = runtime
+                .lifecycle_inflight
+                .values()
+                .filter(|entry| entry.resolve)
+                .count();
+            max_resolves = max_resolves.max(resolves);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            max_resolves <= LIFECYCLE_RESOLVE_IN_FLIGHT,
+            "unanswered probes exceeded reserved capacity: {max_resolves}"
+        );
+        assert!(runtime.lifecycle_inflight.is_empty());
+
+        // A seventeenth open must now be admitted cleanly.
+        let (gen17, mut client17) = peer(runtime);
+        runtime
+            .connect(gen17, connect_packet(b"open-seventeenth"))
+            .unwrap();
+        let (kind, body) = served_frame_timed(runtime, &mut client17);
+        assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]));
+        assert!(runtime.peers[&gen17].connected);
+
+        // Late arrival of the 16 dropped Persist replies is absorbed as stale.
+        for reply in lost_replies {
+            relay_control_reply(runtime, reply);
+        }
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
+        });
+        let ignored = events_of(directory, "session_result_ignored")
+            .into_iter()
+            .filter(|row| row["details"]["code"] == "stale_lifecycle_result")
+            .count();
+        assert_eq!(ignored, OPENS);
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        assert_eq!(state.sessions.len(), OPENS + 1);
+    });
+}
+
+/// Even when late terminal `Persist` replies settle four probed opens in the
+/// core while their four `ResolveAndFence` requests are still unanswered at
+/// the writer, writer admission holds unanswered lifecycle probes at
+/// `LIFECYCLE_RESOLVE_IN_FLIGHT` (4): a fifth probe waits until one of the
+/// four probe replies returns, and then progresses.
+#[test]
+fn unanswered_probes_stay_bounded_at_four_even_after_late_persist_replies() {
+    const OPENS: usize = LIFECYCLE_RESOLVE_IN_FLIGHT * 2;
+    with_runtime(128, |runtime, _| {
+        let mut clients = Vec::new();
+        for n in 0..OPENS {
+            let (generation, client) = peer(runtime);
+            let name = format!("probe-cap-{n}");
+            runtime
+                .connect(generation, connect_packet(name.as_bytes()))
+                .unwrap();
+            clients.push((generation, client));
+        }
+        // Hold all 8 Persist replies by operation id while servicing preflight
+        // WillBarrier reads so all 8 Persist commands submit.
+        let mut raw_persists = Vec::with_capacity(OPENS);
+        let deadline = Instant::now() + PATIENCE;
+        while raw_persists.len() < OPENS {
+            assert!(Instant::now() < deadline, "all 8 opens must submit");
+            drain_barriers_holding_lifecycle(runtime, &mut raw_persists);
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut held_persists = std::collections::BTreeMap::new();
+        for reply in raw_persists {
+            let ControlResponse::Lifecycle { operation, .. } = reply else {
+                panic!("expected lifecycle Persist reply");
+            };
+            held_persists.insert(operation, reply);
+        }
+
+        // Wait for the first 4 prompt probes to be submitted and intercept
+        // their replies so all 4 stay unanswered in `lifecycle_inflight`.
+        let mut held_probes = Vec::with_capacity(LIFECYCLE_RESOLVE_IN_FLIGHT);
+        let deadline = Instant::now() + PATIENCE;
+        while held_probes.len() < LIFECYCLE_RESOLVE_IN_FLIGHT {
+            assert!(Instant::now() < deadline, "4 prompt probes must submit");
+            drain_barriers_holding_lifecycle(runtime, &mut held_probes);
+            runtime.due_deadlines().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let initial_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
+            .lifecycle_inflight
+            .iter()
+            .filter(|(_, entry)| entry.resolve)
+            .map(|(effect, entry)| (*effect, entry.operation))
+            .collect();
+        assert_eq!(initial_probes.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
+        let probed_ops: std::collections::BTreeSet<OperationId> =
+            initial_probes.values().copied().collect();
+        assert_eq!(probed_ops.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
+        for reply in &held_probes {
+            let ControlResponse::Lifecycle { effect, .. } = reply else {
+                panic!("expected lifecycle ResolveAndFence reply");
+            };
+            assert!(initial_probes.contains_key(effect));
+        }
+
+        // Deliver the late terminal Persist replies for the 4 probed opens:
+        // the core removes their flights (core `probing == 0`), but their 4
+        // probes remain unanswered in `lifecycle_inflight`.
+        for op in &probed_ops {
+            let reply = held_persists.remove(op).expect("held Persist reply");
+            relay_control_reply(runtime, reply);
+        }
+        runtime.drain_inputs().unwrap();
+        assert_eq!(
+            runtime
+                .lifecycle_inflight
+                .values()
+                .filter(|entry| entry.resolve)
+                .count(),
+            LIFECYCLE_RESOLVE_IN_FLIGHT,
+            "late Persist replies must not clear unanswered probe slots"
+        );
+
+        // Advance past the next open_resolution_delay so the remaining 4 opens
+        // emit ResolveAndFence in the core; writer admission must hold them in
+        // the outbox while all 4 probe slots remain occupied.
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime
+            .owner
+            .outbox()
+            .pending()
+            .any(|e| matches!(e.effect(), Effect::ResolveAndFence { .. }))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "fifth open must queue ResolveAndFence"
+            );
+            runtime.due_deadlines().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let current_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
+            .lifecycle_inflight
+            .iter()
+            .filter(|(_, entry)| entry.resolve)
+            .map(|(effect, entry)| (*effect, entry.operation))
+            .collect();
+        assert_eq!(
+            current_probes, initial_probes,
+            "no fifth probe may be admitted while four remain unanswered"
+        );
+        assert!(
+            runtime
+                .writer
+                .threaded_mut()
+                .control_receiver
+                .try_recv()
+                .is_err(),
+            "writer must receive no fifth probe while four remain unanswered"
+        );
+
+        // Free one probe slot: the waiting fifth probe must be admitted next
+        // and resolve its operation.
+        relay_control_reply(runtime, held_probes.remove(0));
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        let after_free: std::collections::BTreeMap<EffectId, OperationId> = runtime
+            .lifecycle_inflight
+            .iter()
+            .filter(|(_, entry)| entry.resolve)
+            .map(|(effect, entry)| (*effect, entry.operation))
+            .collect();
+        assert_eq!(after_free.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
+        let newly_admitted: Vec<(EffectId, OperationId)> = after_free
+            .iter()
+            .filter(|(effect, _)| !initial_probes.contains_key(effect))
+            .map(|(effect, op)| (*effect, *op))
+            .collect();
+        assert_eq!(
+            newly_admitted.len(),
+            1,
+            "freeing one place must admit the waiting fifth probe"
+        );
+        assert!(
+            !probed_ops.contains(&newly_admitted[0].1),
+            "fifth probe must belong to a waiting open"
+        );
+
+        // Drain the remaining held probe replies and let the remaining opens finish.
+        for reply in held_probes {
+            relay_control_reply(runtime, reply);
+        }
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
+        });
+        for reply in held_persists.into_values() {
+            relay_control_reply(runtime, reply);
+        }
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
+        });
+    });
+}
+
+/// Same-ClientID reconnect started *while* the old Will open's reconciliation
+/// is still in flight: the old socket receives zero bytes, the old attachment's
+/// Will is published once, the replacement receives exactly one CONNACK, and
+/// SQLite keeps only the replacement's armed Will (matching owner and payload).
+#[test]
+fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_will_intact() {
+    with_runtime(128, |runtime, directory| {
+        let mut watching = will_watcher(runtime);
+        let (old, mut old_client) = peer(runtime);
+        runtime
+            .connect(old, will_connect(b"will-racer", SessionExpiry::Never))
+            .unwrap();
+        let lost = next_control_reply(runtime);
+        let ControlResponse::Lifecycle {
+            operation: opening,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            ..
+        } = lost.clone()
+        else {
+            panic!("the authentic committed Will open");
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while runtime.lifecycle_inflight.len() < 2 {
+            assert!(Instant::now() < deadline, "no prompt resolution");
+            runtime.due_deadlines().unwrap();
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let resolved = next_control_reply(runtime);
+        assert!(matches!(
+            &resolved,
+            ControlResponse::Lifecycle {
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                ..
+            } if *operation == opening
+        ));
+        while runtime.peers.contains_key(&old) {
+            assert!(Instant::now() < deadline, "the CONNECT deadline closes");
+            runtime.connections().unwrap();
+            runtime.drain_inputs().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            received_until_closed(runtime, &mut old_client).is_empty(),
+            "old socket closed silently without CONNACK"
+        );
+
+        // Start the same-ClientID replacement *before* relaying `resolved`, so
+        // the replacement connects while old reconciliation is still pending.
+        let mut replacement = will_connect(b"will-racer", SessionExpiry::Never);
+        if let Some(will) = replacement.will.as_mut() {
+            will.payload = SharedBytes::copy_from(b"replacement-will", 32768).unwrap();
+        }
+        let (new, mut new_client) = peer(runtime);
+        runtime.connect(new, replacement).unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(
+            runtime.owner.session_status().lifecycle_pending,
+            "old open reconciliation is still pending"
+        );
+        assert!(
+            !runtime.peers[&new].connected,
+            "replacement waits while old open reconciles"
+        );
+
+        // Now complete reconciliation while the replacement is waiting.
+        relay_control_reply(runtime, resolved);
+        let (kind, body) = served_frame_timed(runtime, &mut watching);
+        assert_eq!(kind & 0xf0, 0x30, "the old Will is published");
+        assert!(
+            body.windows(b"offline-private".len())
+                .any(|w| w == b"offline-private")
+        );
+        let (ack_kind, ack_body) = served_frame_timed(runtime, &mut new_client);
+        assert_eq!(ack_kind, 0x20, "the replacement's CONNACK");
+        assert_eq!(ack_body[1], 0x00, "replacement CONNACK success");
+
+        // Late arrival of the dropped original Persist reply sends nothing.
+        relay_control_reply(runtime, lost);
+        assert!(
+            stays_silent(runtime, &mut new_client),
+            "no late CONNACK on the replacement socket"
+        );
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending
+                && r.lifecycle_inflight.is_empty()
+                && r.closing_inputs.is_empty()
+        });
+        assert!(stays_silent(runtime, &mut watching), "the old Will once");
+        assert!(runtime.peers[&new].connected);
+
+        let state =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        let published: Vec<_> = state
+            .operations
+            .values()
+            .filter_map(|row| match row.decision {
+                mqttiumd_store_api::Decision::Committed(CommitFacts::WillPublished {
+                    will,
+                    ..
+                }) => Some(will),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, [opening], "one Will, of the first attachment");
+        assert_eq!(
+            state.wills.len(),
+            1,
+            "only the replacement Will stays armed"
+        );
+        let replacement_session = runtime.peers[&new]
+            .session
+            .expect("replacement peer must hold its session");
+        let (&will_id, intent) = state.wills.iter().next().expect("armed replacement Will");
+        assert_ne!(will_id, opening);
+        assert_eq!(intent.session, replacement_session);
+        assert_eq!(intent.client_id.as_slice(), b"will-racer");
+        assert_eq!(intent.spec.payload.as_slice(), b"replacement-will");
+        assert_eq!(intent.state, mqttiumd_contract::will::WillState::Armed);
+    });
 }

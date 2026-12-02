@@ -68,6 +68,19 @@ const OUTGOING_BINDINGS: usize = 128;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
+/// Reserved recovery capacity on the control lane for lifecycle
+/// `ResolveAndFence` probes, matching the core's `PROMPT_OPEN_RESOLUTIONS`
+/// ceiling: unanswered `Persist` attempts can never starve reconciliation, and
+/// at most `LIFECYCLE_RESOLVE_IN_FLIGHT` unanswered lifecycle probes exist at
+/// the writer even if a late `Persist` reply settles a flight first (ADR 0071).
+const LIFECYCLE_RESOLVE_IN_FLIGHT: usize = mqttiumd_core::owner::PROMPT_OPEN_RESOLUTIONS;
+
+/// One control-lane lifecycle request awaiting its writer reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LifecycleFlight {
+    operation: OperationId,
+    resolve: bool,
+}
 /// The time a connection has to be established, from its acceptance to
 /// its CONNACK: a connection still pending after it is closed, silently
 /// when no answer for its session open is known.
@@ -911,8 +924,9 @@ struct Runtime<'a> {
     /// Will admissions wait for this set to drain so they never overtake and
     /// invalidate in-flight admissions of unrelated clients.
     inflight_route_ops: ScopedSeqMap<EffectId, ()>,
-    lifecycle_inflight: BTreeMap<EffectId, OperationId>,
+    lifecycle_inflight: BTreeMap<EffectId, LifecycleFlight>,
     scratch_lifecycle_ops: Vec<OperationId>,
+    scratch_stale_resolves: Vec<OperationId>,
     last_session_change: Option<OperationId>,
     batch_session_changes: Vec<OperationId>,
     session_cardinality_dirty: bool,
@@ -3267,6 +3281,7 @@ impl Runtime<'_> {
                         inflight_route_ops: &mut self.inflight_route_ops,
                         lifecycle_inflight: &mut self.lifecycle_inflight,
                         lifecycle_ops: &[],
+                        stale_resolves: &[],
                         will_operation: None,
                         will_reads: &mut self.will_reads,
                         work_reads: &mut self.work_reads,
@@ -4128,6 +4143,16 @@ impl Runtime<'_> {
         }
         self.owner
             .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
+        self.scratch_stale_resolves.clear();
+        for pending in self.owner.outbox().pending() {
+            if let Effect::ResolveAndFence { operation } = pending.effect()
+                && !self.scratch_lifecycle_ops.contains(operation)
+                && self.owner.will_dispatch().map(|(op, _)| op) != Some(*operation)
+                && self.owner.is_finished_operation(*operation)
+            {
+                self.scratch_stale_resolves.push(*operation);
+            }
+        }
         let shards_active = self.shards.is_some();
         let mut sink = Sink {
             writer: &mut self.writer,
@@ -4139,6 +4164,7 @@ impl Runtime<'_> {
             inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
             lifecycle_ops: &self.scratch_lifecycle_ops,
+            stale_resolves: &self.scratch_stale_resolves,
             will_operation: self.owner.will_dispatch().map(|(op, _)| op),
             will_reads: &mut self.will_reads,
             work_reads: &mut self.work_reads,
@@ -4343,8 +4369,23 @@ impl Runtime<'_> {
                 operation,
                 reply,
             } => {
-                if self.lifecycle_inflight.get(&effect) == Some(&operation) {
+                if self
+                    .lifecycle_inflight
+                    .get(&effect)
+                    .is_some_and(|flight| flight.operation == operation)
+                {
                     self.lifecycle_inflight.remove(&effect);
+                    let terminal =
+                        !matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown));
+                    if terminal {
+                        // A terminal lifecycle outcome settles this operation:
+                        // reclaim any superseded Persist entry whose reply was
+                        // lost so future opens are never starved, while keeping
+                        // still-unanswered ResolveAndFence probes counted until
+                        // their own writer reply arrives (ADR 0071).
+                        self.lifecycle_inflight
+                            .retain(|_, entry| entry.operation != operation || entry.resolve);
+                    }
                     if matches!(
                         reply,
                         StoreReply::Outcome(StoreOutcome::Committed(
@@ -7442,8 +7483,9 @@ struct Sink<'a, 'b> {
     events: &'a Events,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
-    lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
+    lifecycle_inflight: &'a mut BTreeMap<EffectId, LifecycleFlight>,
     lifecycle_ops: &'a [OperationId],
+    stale_resolves: &'a [OperationId],
     will_operation: Option<OperationId>,
     will_reads: &'a mut Option<EffectId>,
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,

@@ -266,6 +266,16 @@ impl Owner {
             || self.lifecycle_deadline_is_live(token)
     }
 
+    /// Whether `operation` has already settled into the remembered finished
+    /// set (so a queued `ResolveAndFence` for it no longer needs a writer RPC).
+    #[must_use]
+    pub fn is_finished_operation(&self, operation: OperationId) -> bool {
+        match self.finished_by_op.as_ref() {
+            Some(index) => index.contains_key(&operation),
+            None => self.finished.iter().any(|item| item.operation == operation),
+        }
+    }
+
     fn receipt_flight(
         &self,
         collection: ReceiptCollection,

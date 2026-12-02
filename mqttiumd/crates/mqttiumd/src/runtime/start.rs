@@ -844,6 +844,7 @@ pub(super) fn run_inner(
         inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         lifecycle_inflight: BTreeMap::new(),
         scratch_lifecycle_ops: Vec::new(),
+        scratch_stale_resolves: Vec::new(),
         last_session_change: None,
         batch_session_changes: Vec::new(),
         session_cardinality_dirty: false,

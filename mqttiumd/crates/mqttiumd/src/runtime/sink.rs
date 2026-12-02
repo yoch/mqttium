@@ -45,17 +45,36 @@ fn recipe_touches_routes(recipe: &Recipe) -> bool {
 
 impl Sink<'_, '_> {
     fn submit_lifecycle(&mut self, effect: OwnedEffect) -> SubmitResult {
-        if self.lifecycle_inflight.len() >= LIFECYCLE_IN_FLIGHT {
-            return SubmitResult::NotSubmitted {
-                effect,
-                reason: SubmitBlock::InFlightLimit,
-            };
-        }
-        let operation_id = match effect.effect() {
-            Effect::Persist { command } => command.recipe.operation(),
-            Effect::ResolveAndFence { operation } => *operation,
+        let (operation_id, is_resolve) = match effect.effect() {
+            Effect::Persist { command } => (command.recipe.operation(), false),
+            Effect::ResolveAndFence { operation } => (*operation, true),
             _ => unreachable!("lifecycle effect classified by caller"),
         };
+        if is_resolve {
+            let other_resolves = self
+                .lifecycle_inflight
+                .values()
+                .filter(|entry| entry.resolve && entry.operation != operation_id)
+                .count();
+            if other_resolves >= LIFECYCLE_RESOLVE_IN_FLIGHT {
+                return SubmitResult::NotSubmitted {
+                    effect,
+                    reason: SubmitBlock::InFlightLimit,
+                };
+            }
+        } else {
+            let persist_in_flight = self
+                .lifecycle_inflight
+                .values()
+                .filter(|entry| !entry.resolve)
+                .count();
+            if persist_in_flight >= LIFECYCLE_IN_FLIGHT {
+                return SubmitResult::NotSubmitted {
+                    effect,
+                    reason: SubmitBlock::InFlightLimit,
+                };
+            }
+        }
         let id = effect.id();
         let record_submitted = self.events.records("command_submitted");
         let details = record_submitted.then(|| match effect.effect() {
@@ -68,7 +87,20 @@ impl Sink<'_, '_> {
         {
             Ok(()) => {
                 self.wake_control = true;
-                self.lifecycle_inflight.insert(id, operation_id);
+                if is_resolve {
+                    // Reclaim any superseded earlier probe of this same
+                    // operation whose reply was lost; a late reply is absorbed
+                    // as stale when it arrives.
+                    self.lifecycle_inflight
+                        .retain(|_, entry| !(entry.resolve && entry.operation == operation_id));
+                }
+                self.lifecycle_inflight.insert(
+                    id,
+                    LifecycleFlight {
+                        operation: operation_id,
+                        resolve: is_resolve,
+                    },
+                );
                 if let Some(details) = details
                     && self
                         .events
@@ -1219,6 +1251,14 @@ impl Sink<'_, '_> {
                     || self.will_operation == Some(*operation) =>
             {
                 self.submit_lifecycle(effect)
+            }
+            Effect::ResolveAndFence { operation } if self.stale_resolves.contains(operation) => {
+                // Already settled (e.g. a late Persist reply finished the
+                // operation while this ResolveAndFence waited in the outbox):
+                // drop it rather than routing a stale lifecycle probe onto the
+                // business lane.
+                let _ = effect.into_parts();
+                SubmitResult::Accepted
             }
             Effect::ResolveAndFence { operation } => {
                 if self.inflight.len() >= self.limits.in_flight || !self.writer_reply_room() {

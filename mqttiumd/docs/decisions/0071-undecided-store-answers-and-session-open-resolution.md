@@ -97,14 +97,20 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     second prompt probe.
   - Writer ordering is preserved by sending lifecycle `Persist` and
     `ResolveAndFence` through the same FIFO control lane.
-  - Prompt probes are bounded **in the core** to at most
-    `PROMPT_OPEN_RESOLUTIONS = 4` unanswered prompt probes at a time (placed in
-    the core rather than the runtime sink so refusing a probe never head-of-line
-    blocks the FIFO effect box). An open finding all four places taken keeps
-    its permission and retries at its next `open_resolution_delay` without
-    emitting a resolution while no place is free; each probing open releases
-    its place on its answer or at its next full-delay deadline. Under sustained
-    writer pressure (or while waiting for lifecycle room, since
+  - Prompt probes are paced **in the core** to at most
+    `PROMPT_OPEN_RESOLUTIONS = 4` concurrent `Prompt::Probing` flights (so an
+    open finding all four places taken keeps its permission and retries at its
+    next `open_resolution_delay` without head-of-line blocking the FIFO effect
+    box), and **bounded at writer admission** (`LIFECYCLE_RESOLVE_IN_FLIGHT =
+    PROMPT_OPEN_RESOLUTIONS = 4`) in a reserved recovery pool separate from the
+    16 `LIFECYCLE_IN_FLIGHT` `Persist` slots. Reserving recovery capacity
+    ensures 16 permanently lost `Persist` replies can never starve
+    reconciliation; once a terminal outcome settles an operation, superseded
+    `Persist` entries for that operation are reclaimed (and any late reply is
+    absorbed as stale), while still-unanswered `ResolveAndFence` probes stay
+    counted until their own writer reply arrives (so a late terminal `Persist`
+    reply cannot raise unanswered probes at the writer above four). Under
+    sustained writer pressure (or while waiting for lifecycle room, since
     `CONNECT_DEADLINE` runs from transport acceptance while
     `open_resolution_delay` runs from writer acceptance), the one-shot probe
     may still miss the 3 s `connect_deadline`, in which case the peer falls
@@ -185,7 +191,8 @@ over Option III + I.
 
 - Operators gain bounded, typed, attempt-local visibility into every undecided
   store answer without weakening the core's store abstraction.
-- Transient open failures and lost replies resolve inside the 3 s CONNECT
-  window with an authoritative `0x00` or `0x88` / `0x03` instead of waiting 10 s
-  behind silent EOF, while persistent outages remain strictly honest (never
-  emitting speculative refusals).
+- When a transient open failure or lost reply resolves in time, the live peer
+  receives an authoritative `0x00` or `0x88` / `0x03` inside the 3 s CONNECT
+  window instead of waiting 10 s behind silent EOF; when the deadline expires
+  first or an outage persists, the peer closes silently while authoritative
+  reconciliation continues in background (never emitting speculative refusals).
