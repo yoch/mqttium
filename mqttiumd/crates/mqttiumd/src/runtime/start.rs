@@ -361,7 +361,7 @@ fn journal_complete(events: &Events) -> Result<(), Failure> {
     }
 }
 
-fn check_startup_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
+pub(super) fn check_startup_cancel(cancel: &AtomicBool) -> Result<(), Failure> {
     if cancel.load(Ordering::Relaxed) {
         Err(Failure::plain("startup_cancelled"))
     } else {
@@ -427,6 +427,198 @@ fn startup_reply<T>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+/// What start-up has read of the recovery so far: where the next page
+/// starts, the facts counted, and whether the run's own epoch was among
+/// them.
+#[derive(Default)]
+pub(super) struct Recovery {
+    pub(super) cursor: Option<mqttiumd_store_api::RecoveryCursor>,
+    rows: usize,
+    saw_epoch: bool,
+}
+
+impl Recovery {
+    /// Applies the writer's answer to one recovery request: the page is
+    /// refused unless it is within the bound and its epoch is the run's,
+    /// then the owner takes it whole. Whether it was the last page.
+    pub(super) fn apply(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        response: Response,
+        cancel: &AtomicBool,
+    ) -> Result<bool, Failure> {
+        let Response::Recovery(page) = response else {
+            return Err(Failure::plain("recovery_protocol"));
+        };
+        let page = page.map_err(|refused| match refused {
+            mqttiumd_store_api::RecoveryRefused::Read(e) => Failure::read(e, ReadPhase::Recovery),
+            _ => Failure::plain(refused.code()),
+        })?;
+        check_startup_cancel(cancel)?;
+        self.rows = self
+            .rows
+            .checked_add(page.facts.as_slice().len())
+            .filter(|v| *v <= 65536)
+            .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Recovery))?;
+        for fact in page.facts.as_slice() {
+            if let RecoveredFact::Epoch {
+                incarnation: found,
+                epoch: found_epoch,
+            } = fact
+            {
+                if *found != runtime.incarnation || *found_epoch != runtime.epoch {
+                    return Err(Failure::plain("recovered_epoch_mismatch"));
+                }
+                self.saw_epoch = true;
+            }
+        }
+        let last = page.next.is_none();
+        self.cursor = page.next;
+        runtime.queue(Input::Recovery {
+            facts: page.facts,
+            last,
+        })?;
+        runtime.drain_inputs()?;
+        if !runtime.inputs.is_empty() {
+            return Err(Failure::plain("recovery_incomplete"));
+        }
+        Ok(last)
+    }
+
+    /// After the last page: the run's epoch was read and the owner left
+    /// recovery.
+    pub(super) fn finish(&self, runtime: &Runtime<'_>) -> Result<(), Failure> {
+        if !self.saw_epoch || runtime.owner.is_recovering() {
+            return Err(Failure::plain("recovery_incomplete"));
+        }
+        Ok(())
+    }
+}
+
+/// The collection of the receipts of every epoch before the run's.
+pub(super) fn closed_collection(
+    epoch: mqttiumd_contract::ids::RunEpoch,
+) -> Result<ClosedReceiptCollection, Failure> {
+    Ok(ClosedReceiptCollection {
+        through: mqttiumd_contract::ids::RunEpoch::new(
+            epoch
+                .get()
+                .checked_sub(1)
+                .ok_or_else(|| Failure::plain("epoch_underflow"))?,
+        ),
+        limit: 128,
+    })
+}
+
+/// The writer's answer to one step of the start-up collection of closed
+/// receipts, journalled: `Some(true)` when it is complete, `Some(false)`
+/// when more is left, `None` when undecided (asked again after a pause).
+pub(super) fn closed_collection_reply(
+    events: &Events,
+    collection: ClosedReceiptCollection,
+    reply: ControlResponse,
+) -> Result<Option<bool>, Failure> {
+    let ControlResponse::Closed {
+        collection: found,
+        result,
+    } = reply
+    else {
+        return Err(Failure::plain("startup_collection_protocol"));
+    };
+    if found != collection {
+        return Err(Failure::plain("startup_collection_protocol"));
+    }
+    match result? {
+        ClosedReceiptReply::Applied {
+            through,
+            removed,
+            removed_origins,
+            retained,
+            more,
+        } => {
+            events
+                .emit(
+                    "closed_receipts_collected",
+                    json!({
+                        "details": {
+                            "through": through.get().to_string(),
+                            "removed": removed,
+                            "removed_origins": removed_origins,
+                            "retained": retained.to_string(),
+                            "more": more,
+                        },
+                    }),
+                )
+                .map_err(event_failure)?;
+            Ok(Some(!more))
+        }
+        ClosedReceiptReply::PendingOrUnknown => Ok(None),
+        ClosedReceiptReply::Refused(_) => Err(Failure::plain("startup_collection_refused")),
+    }
+}
+
+/// The clocks of the run and the receipt policy, journalled once the
+/// coordinator's receipts are registered and before it listens.
+pub(super) fn announce_clocks(
+    runtime: &mut Runtime<'_>,
+    events: &Events,
+    limits: Limits,
+    collect_closed: bool,
+) -> Result<(), Failure> {
+    runtime.emit_session_clock_anchor()?;
+    let now = runtime.message_now()?;
+    events
+        .emit(
+            "message_expiry_clock",
+            json!({
+                "details": {
+                    "domain": hex_domain(now.domain),
+                    "tick": now.tick.to_string(),
+                    "origin_status": runtime.clock.origin_status(),
+                    "policy": "quarantine-on-unknown-origin",
+                    "time_unit": "nanoseconds",
+                    "scan_ms": 100,
+                    "batch": MESSAGE_EXPIRY_PAGE_SIZE,
+                    "started_proof": "positive-socket-write-then-durable-marker",
+                    "terminal_input_slots": limits.terminal_inputs,
+                    "socket_write_receipt_slots": net::WRITTEN_SLOTS,
+                },
+            }),
+        )
+        .map_err(event_failure)?;
+    events.emit("receipt_policy",json!({
+        "details": {
+            "receipt_window": mqttiumd_contract::receipts::RECEIPT_WINDOW,
+            "receipt_data_window": mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW,
+            "receipt_control_reserve": mqttiumd_contract::receipts::RECEIPT_CONTROL_RESERVE,
+            "receipt_collection_rows": mqttiumd_contract::receipts::MAX_COLLECTION_ROWS,
+            "receipt_collection_bytes": mqttiumd_store_api::ReadBudget::COLLECTION.max_bytes,
+            "receipt_collection_field_bytes": mqttiumd_store_api::ReadBudget::COLLECTION.max_field_bytes,
+            "receipt_collection_trigger": mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER,
+            "max_receipt_origins": mqttiumd_contract::receipts::MAX_RECEIPT_ORIGINS,
+            "startup_origins_trigger": 32,
+            "startup_receipts_trigger": 4096,
+            "startup_closed_collection": collect_closed,
+            "control_request_slots": crate::writer::CONTROL_QUEUE,
+            "control_reply_slots": crate::writer::CONTROL_QUEUE,
+            "control_input_slots": crate::writer::CONTROL_QUEUE,
+        },
+    })).map_err(event_failure)?;
+    Ok(())
+}
+
+/// One pass of the coordinator while it waits for its own receipt
+/// registration: no listener and no business command exist yet.
+pub(super) fn registration_pass(
+    runtime: &mut Runtime<'_>,
+    cancel: &AtomicBool,
+) -> Result<(), Failure> {
+    runtime.writer_results()?;
+    check_startup_cancel(cancel)?;
+    runtime.due_deadlines()?;
+    runtime.drain_inputs()?;
+    runtime.dispatch()
 }
 #[cfg(test)]
 thread_local! {
@@ -671,239 +863,29 @@ pub(super) fn run_inner(
         }
         _ => return Err(Failure::plain("startup_protocol")),
     };
-    let epoch = boot.grant.epoch();
-    let incarnation = boot.grant.incarnation();
     let collect_closed = boot.collect_closed;
     let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;
-    let total_owners = NonZeroU32::new(
-        u32::try_from(delivery_shards)
-            .ok()
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| Failure::plain("authority_allocation"))?,
-    )
-    .ok_or_else(|| Failure::plain("authority_allocation"))?;
-    let mut authority = OwnerAuthority::from_grant(boot.grant, total_owners)
-        .map_err(|_| Failure::plain("authority_allocation"))?;
-    let outbox = authority
-        .create_outbox(
-            LogicalOwnerId::new(0),
-            NonZeroUsize::new(limits.effect_box).expect("nonzero"),
-            nz(64),
-        )
-        .map_err(|_| Failure::plain("outbox_creation"))?;
     // Every session can hold a window of exchanges only its client ends:
     // the table is sized for the sessions, not for the connections (record
     // 0061).
     let max_exchanges = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
-    let mut owner = Owner::new(
-        OwnerConfig {
-            max_sessions: nz(crate::writer::SESSIONS as u32),
-            max_routes: nz(mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32),
-            max_exchanges: nz(max_exchanges as u32),
-            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
-            account: AccountId::new(1),
-            payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
-            resolution_delay: LogicalDuration::new(10000),
-            retained_operations: nz(128),
-            remembered_connections: nz(8),
-        },
-        outbox,
-    )
-    .map_err(|_| Failure::plain("owner_creation"))?;
-    owner.set_open_resolution_delay(open_resolution_delay());
-    // The direct writer applies a business Persist when the sink accepts it
-    // and queues its answer before any later input: no deadline can fire
-    // before that answer (record 0001).
-    owner.set_persist_answered_on_accept(writer.is_direct());
-    #[cfg(feature = "test-hooks")]
-    let enable_inline_claims = hooks.directory.is_none();
-    #[cfg(not(feature = "test-hooks"))]
-    let enable_inline_claims = true;
-    if enable_inline_claims {
-        owner.enable_inline_claims();
-    }
-    if delivery_shards > 0 {
-        owner.enable_delegated_deliveries();
-    }
-    let mut session_revisions = FlatMap::new();
-    for s in boot.sessions.values() {
-        session_revisions.insert(s.id, s.revision);
-    }
-    // The worker handle stays in outer run for cleanup even if recovery fails.
-    let expiry_timers = boot
-        .sessions
-        .values()
-        .filter_map(|s| {
-            s.detached
-                .as_deref()
-                .copied()
-                .filter(|d| d.deadline.is_some())
-                .map(|detached| {
-                    (
-                        s.id,
-                        ExpiryTimer {
-                            guard: SessionGuard {
-                                session: s.id,
-                                opened_by: s.opened_by,
-                            },
-                            detached,
-                            queued: false,
-                        },
-                    )
-                })
-        })
-        .collect();
-    let mut runtime = Runtime {
-        progress: 0,
-        wake,
-        limits,
-        security,
-        message_expiry_request: None,
-        message_expiry_retry: false,
-        message_expiry_retry_attempts: 0,
-        message_expiry_observation: None,
-        message_expiry_after: None,
-        message_expiry_scan: Instant::now(),
-        message_expiry_input: None,
-        message_scan_left: false,
-        session_scan_left: false,
-        pass_now: None,
-        keep_alive_due: std::collections::BinaryHeap::new(),
-        scratch_keep_alive: Vec::new(),
-        shrink_due: Vec::new(),
-        message_last_time: None,
-        last_message_clock_sync: Instant::now(),
-        message_clock_needed: true,
-        clock: boot.clock,
-        clock_anchor: boot.clock_anchor,
-        clock_checkpoint: None,
-        last_clock_checkpoint: Instant::now(),
-        checkpoint_degraded: false,
-        expiry_timers,
-        expiry_inputs: VecDeque::new(),
-        last_expiry_inventory: None,
-        owner,
-        _authority: authority,
-        shards: None,
-        shard_notices: Vec::new(),
-        pending_suback_notify: FlatSet::new(),
-        incarnation,
-        epoch,
+    let mut runtime = runtime_on_boot(
         writer,
-        events: events.clone(),
-        peers: PeerTable::new(),
-        topic_cache: codec::TopicCache::new(),
-        ready_peers: net::ReadyQueue::new(),
-        ready_raw: Vec::new(),
-        pending_peers: FlatSet::new(),
-        capacity_waiters: 0,
-        retiring: Vec::new(),
-        session_ids: boot.sessions.values().map(|s| s.id).collect(),
-        session_revisions,
-        sessions: boot.sessions,
-        session_requests: BTreeMap::new(),
-        will_connects: BTreeMap::new(),
-        will_reads: None,
-        last_will_deferred: None,
-        next_session_request: 0,
-        generation: ConnectionGeneration::new(0),
-        peer_cursor: 0,
-        peer_keys: Vec::new(),
-        scratch_incoming: VecDeque::new(),
-        scratch_written: Vec::new(),
-        scratch_progress: Vec::new(),
-        scratch_responses: Vec::new(),
-        sink_close: Vec::new(),
-        sink_mark_pending: Vec::new(),
-        sink_work_targets: Vec::new(),
-        sink_attach_ready: Vec::new(),
-        sink_suback_ready: Vec::new(),
-        last_peer_deadline_scan: Instant::now(),
-        inputs: VecDeque::new(),
-        ack_inputs: VecDeque::new(),
-        control_inputs: VecDeque::new(),
-        closing_inputs: VecDeque::new(),
-        terminal_inputs: VecDeque::new(),
-        terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        deferred_inputs: VecDeque::new(),
-        deferred_by_conn: FlatMap::new(),
-        effects_awaited: false,
-        deferred_retries: 0,
-        credit_progress: Instant::now(),
-        #[cfg(test)]
-        force_result_capacity: None,
-        #[cfg(test)]
-        immediate_reply_off: false,
-        #[cfg(test)]
-        immediate_replies: 0,
-        #[cfg(test)]
-        selection_trace: None,
-        timers: BTreeMap::new(),
-        inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        lifecycle_inflight: BTreeMap::new(),
-        scratch_lifecycle_ops: Vec::new(),
-        outbox_lifecycle_resolves: BTreeSet::new(),
-        control_barriers_answered: 0,
-        last_session_change: None,
-        batch_session_changes: Vec::new(),
-        session_cardinality_dirty: false,
-        last_session_cardinality: None,
-        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        pending_work: VecDeque::new(),
-        pending_work_set: BTreeSet::new(),
-        queued_work_sessions: FlatSet::new(),
-        cached_bindings: FlatMap::new(),
-        bindings_dirty: true,
-        stale_frames_dirty: false,
-        timers_dirty: false,
-        receipt_pressure_blocked: false,
-        last_work_scan: Instant::now(),
-        last_will_scan: Instant::now(),
-        last_maintenance_flush: Instant::now(),
-        maintenance_needed: false,
-        #[cfg(feature = "test-hooks")]
-        work_cache: BTreeMap::new(),
-        #[cfg(feature = "test-hooks")]
-        deferred_work: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        emission_barriers: VecDeque::new(),
-        #[cfg(feature = "test-hooks")]
-        last_consume_result: None,
-        started: Instant::now(),
-        #[cfg(feature = "test-hooks")]
-        captured: None,
-        #[cfg(feature = "test-hooks")]
+        boot,
+        wake,
         hooks,
-        #[cfg(feature = "test-hooks")]
-        deferred_ack: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_ack_used: false,
-        retained_output: Default::default(),
-        frames: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
-        outgoing_bindings: FlatMap::new(),
-        puback_observation: 0,
-        #[cfg(feature = "test-hooks")]
-        copied_puback: None,
-        #[cfg(feature = "test-hooks")]
-        deferred_outgoing_written: None,
-        #[cfg(feature = "test-hooks")]
-        copied_outgoing_frame: None,
-        #[cfg(feature = "test-hooks")]
-        last_finish_result: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_change: None,
-        #[cfg(feature = "test-hooks")]
-        copied_session_close: None,
-    };
+        events,
+        security,
+        limits,
+        delivery_shards,
+    )?;
+    let (epoch, incarnation) = (runtime.epoch, runtime.incarnation);
     let result = (|| {
-        let mut cursor = None;
-        let mut rows = 0usize;
-        let mut saw_epoch = false;
+        let mut recovery = Recovery::default();
         loop {
             check_startup_cancel(&cancel)?;
-            let response = match runtime.writer.exec_recovery(cursor)? {
+            let response = match runtime.writer.exec_recovery(recovery.cursor)? {
                 Some(reply) => reply,
                 None => {
                     let StoreHandle::Threaded(w) = &runtime.writer else {
@@ -917,59 +899,13 @@ pub(super) fn run_inner(
                     )?
                 }
             };
-            let Response::Recovery(page) = response else {
-                return Err(Failure::plain("recovery_protocol"));
-            };
-            let page = page.map_err(|refused| match refused {
-                mqttiumd_store_api::RecoveryRefused::Read(e) => {
-                    Failure::read(e, ReadPhase::Recovery)
-                }
-                _ => Failure::plain(refused.code()),
-            })?;
-            check_startup_cancel(&cancel)?;
-            rows = rows
-                .checked_add(page.facts.as_slice().len())
-                .filter(|v| *v <= 65536)
-                .ok_or_else(|| Failure::read(ReadError::LimitExceeded, ReadPhase::Recovery))?;
-            for fact in page.facts.as_slice() {
-                if let RecoveredFact::Epoch {
-                    incarnation: found,
-                    epoch: found_epoch,
-                } = fact
-                {
-                    if *found != incarnation || *found_epoch != epoch {
-                        return Err(Failure::plain("recovered_epoch_mismatch"));
-                    }
-                    saw_epoch = true;
-                }
-            }
-            let last = page.next.is_none();
-            cursor = page.next;
-            runtime.queue(Input::Recovery {
-                facts: page.facts,
-                last,
-            })?;
-            runtime.drain_inputs()?;
-            if !runtime.inputs.is_empty() {
-                return Err(Failure::plain("recovery_incomplete"));
-            }
-            if last {
+            if recovery.apply(&mut runtime, response, &cancel)? {
                 break;
             }
         }
-        if !saw_epoch || runtime.owner.is_recovering() {
-            return Err(Failure::plain("recovery_incomplete"));
-        }
+        recovery.finish(&runtime)?;
         if collect_closed {
-            let collection = ClosedReceiptCollection {
-                through: mqttiumd_contract::ids::RunEpoch::new(
-                    epoch
-                        .get()
-                        .checked_sub(1)
-                        .ok_or_else(|| Failure::plain("epoch_underflow"))?,
-                ),
-                limit: 128,
-            };
+            let collection = closed_collection(epoch)?;
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut completed = false;
             for _ in 0..128 {
@@ -991,47 +927,13 @@ pub(super) fn run_inner(
                         )?
                     }
                 };
-                let ControlResponse::Closed {
-                    collection: found,
-                    result,
-                } = reply
-                else {
-                    return Err(Failure::plain("startup_collection_protocol"));
-                };
-                if found != collection {
-                    return Err(Failure::plain("startup_collection_protocol"));
-                }
-                match result? {
-                    ClosedReceiptReply::Applied {
-                        through,
-                        removed,
-                        removed_origins,
-                        retained,
-                        more,
-                    } => {
-                        events
-                            .emit(
-                                "closed_receipts_collected",
-                                json!({
-                                    "details": {
-                                        "through": through.get().to_string(),
-                                        "removed": removed,
-                                        "removed_origins": removed_origins,
-                                        "retained": retained.to_string(),
-                                        "more": more,
-                                    },
-                                }),
-                            )
-                            .map_err(event_failure)?;
-                        if !more {
-                            completed = true;
-                            break;
-                        }
+                match closed_collection_reply(events, collection, reply)? {
+                    Some(true) => {
+                        completed = true;
+                        break;
                     }
-                    ClosedReceiptReply::PendingOrUnknown => thread::sleep(Duration::from_millis(2)),
-                    ClosedReceiptReply::Refused(_) => {
-                        return Err(Failure::plain("startup_collection_refused"));
-                    }
+                    Some(false) => {}
+                    None => thread::sleep(Duration::from_millis(2)),
                 }
             }
             if !completed {
@@ -1047,11 +949,7 @@ pub(super) fn run_inner(
             if Instant::now() >= deadline {
                 return Err(Failure::plain("receipt_registration_deadline"));
             }
-            runtime.writer_results()?;
-            check_startup_cancel(&cancel)?;
-            runtime.due_deadlines()?;
-            runtime.drain_inputs()?;
-            runtime.dispatch()?;
+            registration_pass(&mut runtime, &cancel)?;
             thread::sleep(Duration::from_millis(1));
         }
         if delivery_shards > 0 {
@@ -1099,45 +997,7 @@ pub(super) fn run_inner(
                 }
             }
         }
-        runtime.emit_session_clock_anchor()?;
-        let now = runtime.message_now()?;
-        events
-            .emit(
-                "message_expiry_clock",
-                json!({
-                    "details": {
-                        "domain": hex_domain(now.domain),
-                        "tick": now.tick.to_string(),
-                        "origin_status": runtime.clock.origin_status(),
-                        "policy": "quarantine-on-unknown-origin",
-                        "time_unit": "nanoseconds",
-                        "scan_ms": 100,
-                        "batch": MESSAGE_EXPIRY_PAGE_SIZE,
-                        "started_proof": "positive-socket-write-then-durable-marker",
-                        "terminal_input_slots": limits.terminal_inputs,
-                        "socket_write_receipt_slots": net::WRITTEN_SLOTS,
-                    },
-                }),
-            )
-            .map_err(event_failure)?;
-        events.emit("receipt_policy",json!({
-            "details": {
-                "receipt_window": mqttiumd_contract::receipts::RECEIPT_WINDOW,
-                "receipt_data_window": mqttiumd_contract::receipts::RECEIPT_DATA_WINDOW,
-                "receipt_control_reserve": mqttiumd_contract::receipts::RECEIPT_CONTROL_RESERVE,
-                "receipt_collection_rows": mqttiumd_contract::receipts::MAX_COLLECTION_ROWS,
-                "receipt_collection_bytes": mqttiumd_store_api::ReadBudget::COLLECTION.max_bytes,
-                "receipt_collection_field_bytes": mqttiumd_store_api::ReadBudget::COLLECTION.max_field_bytes,
-                "receipt_collection_trigger": mqttiumd_contract::receipts::RECEIPT_COLLECTION_TRIGGER,
-                "max_receipt_origins": mqttiumd_contract::receipts::MAX_RECEIPT_ORIGINS,
-                "startup_origins_trigger": 32,
-                "startup_receipts_trigger": 4096,
-                "startup_closed_collection": collect_closed,
-                "control_request_slots": crate::writer::CONTROL_QUEUE,
-                "control_reply_slots": crate::writer::CONTROL_QUEUE,
-                "control_input_slots": crate::writer::CONTROL_QUEUE,
-            },
-        })).map_err(event_failure)?;
+        announce_clocks(&mut runtime, events, limits, collect_closed)?;
         if let Some(sqlite) = &sqlite {
             events
                 .emit(
@@ -1422,6 +1282,270 @@ pub(super) fn run_inner(
     // What was counted since the last summary, the stop of the shards
     // included, is not lost at the end.
     let flushed = runtime.events.flush_tallies().map_err(event_failure);
+    run_outcome(
+        events,
+        result,
+        session_result,
+        socket_result,
+        (shard_result, masked_shard_fault),
+        flushed,
+    )
+}
+
+/// The runtime a run starts from the writer's boot: the owner and its
+/// authority, the session cache with each recovered session's revision and
+/// the expiry timer of each detached one, and every scan and interval
+/// stamped at this instant of the actors' clock.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn runtime_on_boot<'a>(
+    writer: StoreHandle<'a>,
+    boot: Boot,
+    wake: crate::wake::Wake,
+    hooks: Hooks,
+    events: &Events,
+    security: Option<Security>,
+    limits: Limits,
+    delivery_shards: usize,
+) -> Result<Runtime<'a>, Failure> {
+    let _ = &hooks;
+    let epoch = boot.grant.epoch();
+    let incarnation = boot.grant.incarnation();
+    let total_owners = NonZeroU32::new(
+        u32::try_from(delivery_shards)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Failure::plain("authority_allocation"))?,
+    )
+    .ok_or_else(|| Failure::plain("authority_allocation"))?;
+    let mut authority = OwnerAuthority::from_grant(boot.grant, total_owners)
+        .map_err(|_| Failure::plain("authority_allocation"))?;
+    let outbox = authority
+        .create_outbox(
+            LogicalOwnerId::new(0),
+            NonZeroUsize::new(limits.effect_box).expect("nonzero"),
+            nz(64),
+        )
+        .map_err(|_| Failure::plain("outbox_creation"))?;
+    // Every session can hold a window of exchanges only its client ends:
+    // the table is sized for the sessions, not for the connections (record
+    // 0061).
+    let max_exchanges = crate::writer::SESSIONS * crate::receiving::MAXIMUM;
+    let mut owner = Owner::new(
+        OwnerConfig {
+            max_sessions: nz(crate::writer::SESSIONS as u32),
+            max_routes: nz(mqttiumd_contract::pubsub::MAX_SUBSCRIPTIONS as u32),
+            max_exchanges: nz(max_exchanges as u32),
+            session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
+            account: AccountId::new(1),
+            payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
+            resolution_delay: LogicalDuration::new(10000),
+            retained_operations: nz(128),
+            remembered_connections: nz(8),
+        },
+        outbox,
+    )
+    .map_err(|_| Failure::plain("owner_creation"))?;
+    owner.set_open_resolution_delay(open_resolution_delay());
+    // The direct writer applies a business Persist when the sink accepts it
+    // and queues its answer before any later input: no deadline can fire
+    // before that answer (record 0001).
+    owner.set_persist_answered_on_accept(writer.is_direct());
+    #[cfg(feature = "test-hooks")]
+    let enable_inline_claims = hooks.directory.is_none();
+    #[cfg(not(feature = "test-hooks"))]
+    let enable_inline_claims = true;
+    if enable_inline_claims {
+        owner.enable_inline_claims();
+    }
+    if delivery_shards > 0 {
+        owner.enable_delegated_deliveries();
+    }
+    let mut session_revisions = FlatMap::new();
+    for s in boot.sessions.values() {
+        session_revisions.insert(s.id, s.revision);
+    }
+    // The worker handle stays in outer run for cleanup even if recovery fails.
+    let expiry_timers = boot
+        .sessions
+        .values()
+        .filter_map(|s| {
+            s.detached
+                .as_deref()
+                .copied()
+                .filter(|d| d.deadline.is_some())
+                .map(|detached| {
+                    (
+                        s.id,
+                        ExpiryTimer {
+                            guard: SessionGuard {
+                                session: s.id,
+                                opened_by: s.opened_by,
+                            },
+                            detached,
+                            queued: false,
+                        },
+                    )
+                })
+        })
+        .collect();
+    Ok(Runtime {
+        progress: 0,
+        wake,
+        limits,
+        security,
+        message_expiry_request: None,
+        message_expiry_retry: false,
+        message_expiry_retry_attempts: 0,
+        message_expiry_observation: None,
+        message_expiry_after: None,
+        message_expiry_scan: crate::mono::now(),
+        message_expiry_input: None,
+        message_scan_left: false,
+        session_scan_left: false,
+        pass_now: None,
+        keep_alive_due: std::collections::BinaryHeap::new(),
+        scratch_keep_alive: Vec::new(),
+        shrink_due: Vec::new(),
+        message_last_time: None,
+        last_message_clock_sync: crate::mono::now(),
+        message_clock_needed: true,
+        clock: boot.clock,
+        clock_anchor: boot.clock_anchor,
+        clock_checkpoint: None,
+        last_clock_checkpoint: crate::mono::now(),
+        checkpoint_degraded: false,
+        expiry_timers,
+        expiry_inputs: VecDeque::new(),
+        last_expiry_inventory: None,
+        owner,
+        _authority: authority,
+        shards: None,
+        shard_notices: Vec::new(),
+        pending_suback_notify: FlatSet::new(),
+        incarnation,
+        epoch,
+        writer,
+        events: events.clone(),
+        peers: PeerTable::new(),
+        topic_cache: codec::TopicCache::new(),
+        ready_peers: net::ReadyQueue::new(),
+        ready_raw: Vec::new(),
+        pending_peers: FlatSet::new(),
+        capacity_waiters: 0,
+        retiring: Vec::new(),
+        session_ids: boot.sessions.values().map(|s| s.id).collect(),
+        session_revisions,
+        sessions: boot.sessions,
+        session_requests: BTreeMap::new(),
+        will_connects: BTreeMap::new(),
+        will_reads: None,
+        last_will_deferred: None,
+        next_session_request: 0,
+        generation: ConnectionGeneration::new(0),
+        peer_cursor: 0,
+        peer_keys: Vec::new(),
+        scratch_incoming: VecDeque::new(),
+        scratch_written: Vec::new(),
+        scratch_progress: Vec::new(),
+        scratch_responses: Vec::new(),
+        sink_close: Vec::new(),
+        sink_mark_pending: Vec::new(),
+        sink_work_targets: Vec::new(),
+        sink_attach_ready: Vec::new(),
+        sink_suback_ready: Vec::new(),
+        last_peer_deadline_scan: crate::mono::now(),
+        inputs: VecDeque::new(),
+        ack_inputs: VecDeque::new(),
+        control_inputs: VecDeque::new(),
+        closing_inputs: VecDeque::new(),
+        terminal_inputs: VecDeque::new(),
+        terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        deferred_inputs: VecDeque::new(),
+        deferred_by_conn: FlatMap::new(),
+        effects_awaited: false,
+        deferred_retries: 0,
+        credit_progress: crate::mono::now(),
+        #[cfg(test)]
+        force_result_capacity: None,
+        #[cfg(test)]
+        immediate_reply_off: false,
+        #[cfg(test)]
+        immediate_replies: 0,
+        #[cfg(test)]
+        selection_trace: None,
+        timers: BTreeMap::new(),
+        inflight: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        inflight_route_ops: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        lifecycle_inflight: BTreeMap::new(),
+        scratch_lifecycle_ops: Vec::new(),
+        outbox_lifecycle_resolves: BTreeSet::new(),
+        control_barriers_answered: 0,
+        last_session_change: None,
+        batch_session_changes: Vec::new(),
+        session_cardinality_dirty: false,
+        last_session_cardinality: None,
+        work_reads: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        pending_work: VecDeque::new(),
+        pending_work_set: BTreeSet::new(),
+        queued_work_sessions: FlatSet::new(),
+        cached_bindings: FlatMap::new(),
+        bindings_dirty: true,
+        stale_frames_dirty: false,
+        timers_dirty: false,
+        receipt_pressure_blocked: false,
+        last_work_scan: crate::mono::now(),
+        last_will_scan: crate::mono::now(),
+        last_maintenance_flush: crate::mono::now(),
+        maintenance_needed: false,
+        #[cfg(feature = "test-hooks")]
+        work_cache: BTreeMap::new(),
+        #[cfg(feature = "test-hooks")]
+        deferred_work: VecDeque::new(),
+        #[cfg(feature = "test-hooks")]
+        emission_barriers: VecDeque::new(),
+        #[cfg(feature = "test-hooks")]
+        last_consume_result: None,
+        started: crate::mono::now(),
+        #[cfg(feature = "test-hooks")]
+        captured: None,
+        #[cfg(feature = "test-hooks")]
+        hooks,
+        #[cfg(feature = "test-hooks")]
+        deferred_ack: None,
+        #[cfg(feature = "test-hooks")]
+        deferred_ack_used: false,
+        retained_output: Default::default(),
+        frames: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
+        outgoing_bindings: FlatMap::new(),
+        puback_observation: 0,
+        #[cfg(feature = "test-hooks")]
+        copied_puback: None,
+        #[cfg(feature = "test-hooks")]
+        deferred_outgoing_written: None,
+        #[cfg(feature = "test-hooks")]
+        copied_outgoing_frame: None,
+        #[cfg(feature = "test-hooks")]
+        last_finish_result: None,
+        #[cfg(feature = "test-hooks")]
+        copied_session_change: None,
+        #[cfg(feature = "test-hooks")]
+        copied_session_close: None,
+    })
+}
+
+/// The outcome of a run once its sessions, transports and shards have
+/// stopped, before the writer's: a shard left running is the outcome, any
+/// earlier failure journalled after it; otherwise the first failure in the
+/// order of the stop, the run's own first.
+pub(super) fn run_outcome(
+    events: &Events,
+    result: Result<(), Failure>,
+    session_result: Result<(), Failure>,
+    socket_result: Result<(), Failure>,
+    shards: (Result<(), Failure>, Option<Failure>),
+    flushed: Result<(), Failure>,
+) -> Result<(), Failure> {
+    let (shard_result, masked_shard_fault) = shards;
     match shard_result {
         // A shard left running is the outcome of the run: its thread may
         // still hold accepted work. An earlier failure is journalled first,
