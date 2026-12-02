@@ -8887,20 +8887,39 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
             "queued terminal 0xe0 must not be aborted at 350 ms"
         );
 
-        let released_at = Instant::now();
+        // Release the output without serving the runtime: the reactor
+        // writes both frames, and the terminal one's completion waits.
+        let (code, since) = runtime.peers[&generation]
+            .closing()
+            .expect("the terminal close is queued");
         runtime.peers[&generation].io.hold_output(false);
-        assert_eq!(served_frame(runtime, &mut client), (0xd0, vec![]));
-        assert_eq!(served_frame(runtime, &mut client), (0xe0, vec![0x82, 0]));
+        assert_eq!(read_frame(&mut client), (0xd0, vec![]));
+        assert_eq!(read_frame(&mut client), (0xe0, vec![0x82, 0]));
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.peers[&generation].io.has_pending_written() {
+            assert!(
+                Instant::now() < deadline,
+                "terminal 0xe0 completion must arrive"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        // One pass at the very instant the close was queued: no deadline of
+        // the closing peer, `CLOSE_FLUSH_FALLBACK` included, can be due in
+        // it, so only collecting the terminal frame's completion can start
+        // the retirement, before any later deadline sweep.
+        runtime.connections_at(since).unwrap();
+        assert!(
+            runtime
+                .peers
+                .get(&generation)
+                .is_none_or(|p| p.retire_code() == Some(code)),
+            "collecting the terminal completion must start retirement in that same pass"
+        );
         until(runtime, |r| {
             !r.peers.contains_key(&generation)
                 && !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
         });
-        assert!(
-            released_at.elapsed() < CLOSE_FLUSH_FALLBACK,
-            "peer must retire on its terminal frame completion, not wait for CLOSE_FLUSH_FALLBACK ({:?})",
-            released_at.elapsed()
-        );
 
         // 2) Genuinely blocked output still retires past CLOSE_FLUSH_FALLBACK.
         let (stalled, mut stalled_client) = peer(runtime);
@@ -9040,9 +9059,12 @@ fn overlapping_takeovers_preserve_incumbent_disconnect_0x8e() {
 }
 
 /// On TLS, when a terminal close completion arrives while an earlier frame
-/// fact is still queued in `terminal_inputs`, persisting `closing_flushed`
-/// across passes retires the quiet TLS connection immediately once that
-/// terminal input drains instead of waiting for `CLOSE_FLUSH_FALLBACK`.
+/// fact of the same connection is still queued in `terminal_inputs`, the
+/// connection pass defers the close, and the persisted `closing_flushed`
+/// retires the quiet TLS connection on the next pass once that fact has
+/// drained, instead of waiting for `CLOSE_FLUSH_FALLBACK`. The fact is a
+/// real one, the completion of a PUBACK, held in its lane by a pass budget
+/// of zero terminal facts.
 #[test]
 fn tls_flushed_terminal_close_retires_immediately_after_terminal_input_drains() {
     with_runtime(128, |runtime, directory| {
@@ -9054,52 +9076,60 @@ fn tls_flushed_terminal_close_retires_immediately_after_terminal_input_drains() 
         assert_eq!(read_frame(&mut tls_client).0, 0x20);
         until(runtime, |r| !r.peers[&generation].io.has_pending_written());
 
-        // Enqueue forbidden-expiry DISCONNECT so the TLS socket writes 0xe0.
+        // A QoS 1 PUBLISH whose PUBACK completion stays queued: no pass
+        // takes a terminal fact while the budget is zero.
+        let pass_facts = runtime.limits.pass_facts;
+        runtime.limits.pass_facts = 0;
+        let holds_frame_fact = |r: &Runtime<'_>| {
+            r.terminal_inputs.iter().any(|input| {
+                matches!(input, Input::FrameResult { connection, .. }
+                    if connection.generation == generation)
+            })
+        };
+        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        until(runtime, holds_frame_fact);
+        assert_eq!(read_frame(&mut tls_client).0, 0x40, "PUBACK");
+
+        // Forbidden-expiry DISCONNECT: the TLS socket writes 0xe0 and its
+        // completion arrives behind the held PUBACK fact.
         runtime
             .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
             .unwrap();
         assert_eq!(read_frame(&mut tls_client), (0xe0, vec![0x82, 0]));
+        let (code, since) = runtime.peers[&generation]
+            .closing()
+            .expect("the terminal close is queued");
         let deadline = Instant::now() + PATIENCE;
         while !runtime.peers[&generation].io.has_pending_written() {
             assert!(Instant::now() < deadline, "TLS 0xe0 completion must arrive");
             thread::sleep(Duration::from_millis(1));
         }
 
-        // Collect the TLS terminal write completion without running the
-        // retirement tail (as happens when `connections()` defers on a blocked
-        // earlier frame fact in `terminal_inputs` and hits `continue`).
-        runtime
+        // Both passes run at the instant the close was queued, so neither
+        // the 300 ms grace nor `CLOSE_FLUSH_FALLBACK` can decide them.
+        runtime.connections_at(since).unwrap();
+        assert!(holds_frame_fact(runtime), "the PUBACK fact is still held");
+        let peer = runtime
             .peers
-            .get_mut(&generation)
-            .unwrap()
-            .cold_mut()
-            .closing = Some(("packet_refused", Instant::now()));
-        let code = runtime.collect_written(generation).unwrap();
-        assert_eq!(code, Some("packet_refused"));
+            .get(&generation)
+            .expect("the close waits for the earlier frame fact");
+        assert_eq!(peer.retire_code(), None, "not retiring yet");
         assert!(
-            runtime.peers[&generation]
-                .cold
-                .as_deref()
-                .is_some_and(|c| c.closing_flushed),
-            "collect_written must persist closing_flushed across passes"
+            peer.cold.as_deref().is_some_and(|c| c.closing_flushed),
+            "the terminal completion is remembered across passes"
         );
 
-        // With the socket completely quiet (`has_pending_written() == false`),
-        // the very next `connections()` pass must enter retirement immediately
-        // via persisted `closing_flushed` (well below 2 s fallback).
-        assert!(!runtime.peers[&generation].io.has_pending_written());
-        let retired_at = Instant::now();
-        runtime.pending_peers.insert(generation);
-        runtime.connections().unwrap();
+        runtime.limits.pass_facts = pass_facts;
+        runtime.connections_at(since).unwrap();
         assert!(
             runtime
                 .peers
                 .get(&generation)
-                .is_none_or(|p| p.retire_code() == Some("packet_refused")),
-            "quiet TLS peer with persisted closing_flushed must start retiring on the next pass"
+                .is_none_or(|p| p.retire_code() == Some(code)),
+            "the quiet TLS peer starts retiring on the pass that drains the fact"
         );
+        assert!(!holds_frame_fact(runtime), "the PUBACK fact drained");
         until(runtime, |r| !r.peers.contains_key(&generation));
-        assert!(retired_at.elapsed() < CLOSE_FLUSH_FALLBACK);
     });
 }
 
