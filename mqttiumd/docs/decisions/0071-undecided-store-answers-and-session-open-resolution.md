@@ -64,18 +64,19 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     masked by `UnknownCause::Commit`).
   - When a batch genuinely requires a write and fails at commit, every member
     answers `Commit` (or `TransactionLost` if the SQLite transaction was lost).
-- **Operator-only triage helper (pending implementation on `dev/lot14`)**:
-  `UnknownCause` will expose
+- **Operator-only triage helper**:
+  `UnknownCause` exposes
   `pub const fn attempt_may_have_committed(self) -> bool` returning `false` for
   `Begin`, `Read(_)`, `NoReceiptRoom`, `RevisionExhausted`, and `FailingMedium`,
   and `true` conservatively for `Commit` and `TransactionLost`. The bounded
   `Level::Ops` event `store_result_undecided` (keyed by finite typed command
-  kind and cause) will carry `attempt_may_have_committed` (conservatively `true`
-  when a test hook withholds an answer). `mqttiumd-core` does not inspect
-  `UnknownCause` or this helper; wire decisions never depend on attempt-local
-  diagnostics.
+  kind and cause) carries `attempt_may_have_committed` (conservatively `true`
+  for `UndecidedCause::Withheld` and for `UndecidedCause::Unresolved` /
+  `resolution_undecided`, since `Resolved` carries no store cause).
+  `mqttiumd-core` does not inspect `UnknownCause` or this helper; wire
+  decisions never depend on attempt-local diagnostics.
 
-### 2. Undecided session opens (Option III with fallback I — pending implementation on `dev/lot14`)
+### 2. Undecided session opens (Option III with fallback I)
 
 - **No speculative refusal while `Indeterminate`**: The broker never transmits
   `CONNACK 0x88` (MQTT 5.0) or `0x03` (MQTT 3.1.1) while a session open's
@@ -83,25 +84,35 @@ operational and protocol problems surfaced during Lot 13 consolidation:
   acceptance is unresolved (MQTT 5.0 §3.1.4 / §3.2.2.2 / §4.13.2; MQTT 3.1.1
   §3.2.2.3).
 - **One budgeted prompt `ResolveAndFence` probe inside the 3 s CONNECT deadline**:
-  Each open `OperationId` has a single one-shot prompt resolution permission
-  shared by two triggers:
-  1. an open-specific submission timer (targeting ~1 s while the peer's 3 s
-     `connect_deadline` remains), covering completely lost replies; and
+  Each open `OperationId` carries a four-state one-shot prompt resolution
+  permission (`Never`, `Allowed`, `Probing(EffectId)`, `Spent`) in
+  `mqttiumd-core`, shared by two triggers:
+  1. an open-specific submission timer (`OPEN_RESOLUTION_DELAY =
+     CONNECT_DEADLINE / 3`, i.e. 1 s inside the 3 s `connect_deadline`),
+     covering completely lost replies; and
   2. an immediate trigger when an explicit `StoreResult(PendingOrUnknown)`
      arrives for that open.
-  - Whichever trigger fires first consumes the one-shot permission so a stale
-    timer or late undecided reply cannot emit a second prompt probe.
-  - Writer ordering is preserved so the fence cannot overtake the original open.
-  - Prompt probes are admitted under a shared bounded writer budget (accounting
-    for SQLite `resolve_and_fence` opening `BEGIN IMMEDIATE` even on
-    `FailingMedium`, where one failed batch of 16 opens can otherwise fan out
-    to 16 individual transactions). Under sustained writer pressure, the
-    one-shot probe may still miss the 3 s `connect_deadline`, in which case the
-    peer falls back cleanly to silent close while reconciliation completes in
-    background.
+  - Whichever trigger fires first replaces the armed deadline and consumes the
+    one-shot permission so a stale timer or late undecided reply cannot emit a
+    second prompt probe.
+  - Writer ordering is preserved by sending lifecycle `Persist` and
+    `ResolveAndFence` through the same FIFO control lane.
+  - Prompt probes are bounded **in the core** to at most
+    `PROMPT_OPEN_RESOLUTIONS = 4` unanswered prompt probes at a time (placed in
+    the core rather than the runtime sink so refusing a probe never head-of-line
+    blocks the FIFO effect box). An open finding all four places taken keeps
+    its permission and retries at its next `open_resolution_delay` without
+    emitting a resolution while no place is free; each probing open releases
+    its place on its answer or at its next full-delay deadline. Under sustained
+    writer pressure (or while waiting for lifecycle room, since
+    `CONNECT_DEADLINE` runs from transport acceptance while
+    `open_resolution_delay` runs from writer acceptance), the one-shot probe
+    may still miss the 3 s `connect_deadline`, in which case the peer falls
+    back cleanly to silent close while reconciliation completes in background.
   - Any subsequent unresolved attempts retain the 10 s `resolution_delay`
     backoff, and undecided resolve answers are logged under the bounded
-    `store_result_undecided` event with kind `resolve`.
+    `store_result_undecided` event with kind `resolve` and cause
+    `resolution_undecided`.
 - **Authoritative wire outcomes**:
   - `Committed(Opened)` on the still-live originating connection -> `CONNACK
     0x00` with the committed `Session Present` flag (never delivered to a
@@ -144,27 +155,31 @@ over Option III + I.
 
 ## Verification
 
-- **Implemented and verified at `c09f12c6` (`Applied` / `Settled` / `UnknownCause`):**
-  - Compile-fail doctests in `crates/mqttiumd-store-api/src/lib.rs`.
+- `Applied` / `Settled` / `UnknownCause` invariants, precedence, and triage:
+  - Compile-fail doctests and API tests in `crates/mqttiumd-store-api/src/lib.rs`.
   - Cross-store differential precedence tests in
     `crates/mqttiumd-store-volatile/tests/undecided_precedence.rs` and
     injected WAL frame-failure test in
     `crates/mqttiumd-store-volatile/src/log.rs`.
-- **Pending implementation and verification on `dev/lot14`:**
-  - Per-store tests for `UnknownCause::attempt_may_have_committed` (pinning a
-    failed receipt read on a previously committed operation, a durable commit
-    whose call returned an error, and conservative `true` for withheld answers).
-  - Codec tests admitting MQTT 5.0 `0x88` and pinning MQTT 3.1.1 `0x03` for
-    `Fenced`.
-  - Core and runtime tests for the one-shot prompt `ResolveAndFence` (both
-    triggers, `0x00` on committed open, `0x88` / `0x03` on fenced open, silent
-    close when still undecided or past 3 s under pressure, and shared writer
-    budget under a storm).
-  - Mixed-group race witnesses covering **both orderings** (open committed
+  - Attempt-local diagnostic tests in
+    `crates/mqttiumd-store-sqlite/tests/attempt_diagnostics.rs` (failed receipt
+    read on a previously committed operation),
+    `crates/mqttiumd-store-sqlite/src/commit_error_tests.rs` (durable commit
+    returning an error), and `crates/mqttiumd/src/writer.rs` (`Withheld` and
+    unresolved `ResolveAndFence` logging under kind `resolve`).
+- Codec, core, and runtime open-resolution witnesses:
+  - Codec unit tests in `crates/mqttiumd/src/codec.rs` admitting MQTT 5.0
+    `0x88` and pinning MQTT 3.1.1 `0x03` for `Fenced`.
+  - Core unit tests in `crates/mqttiumd-core/src/owner/sessions.rs` covering
+    both triggers consuming the one-shot permission, `0x88` on `Fenced`,
+    `PROMPT_OPEN_RESOLUTIONS = 4` bounding, and deferred retry of waiting opens
+    across groups of 16.
+  - Runtime tests in `crates/mqttiumd/src/runtime_tests/open_resolution.rs`
+    covering lost-reply resolution to `CONNACK 0x00`, fenced refusal to `0x88`
+    and `0x03`, persistent silent-close fallback and background reconciliation,
+    failing-medium burst bounding, and **both Will orderings** (open committed
     before close and queued open committed after close) against a subscriber
-    and a same-`ClientID` reconnect, verifying one Will admission for the old
-    attachment, its late CONNACK suppressed, and the replacement attachment and
-    Will intact.
+    and a same-`ClientID` reconnect.
 
 ## Consequences
 

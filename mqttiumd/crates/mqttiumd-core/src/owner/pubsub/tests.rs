@@ -167,7 +167,6 @@ fn world_with_exchanges(max_exchanges: u32) -> Owner {
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(1024),
         resolution_delay: LogicalDuration::new(1),
-        open_resolution_delay: LogicalDuration::new(1),
         retained_operations: nonzero(max_exchanges.max(16) * 2),
         remembered_connections: nonzero(4),
     };
@@ -5756,7 +5755,6 @@ fn multi_target_inline_claim_full_partial_rollback_and_retire() {
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(4096),
         resolution_delay: LogicalDuration::new(1),
-        open_resolution_delay: LogicalDuration::new(1),
         retained_operations: nonzero(16),
         remembered_connections: nonzero(8),
     };

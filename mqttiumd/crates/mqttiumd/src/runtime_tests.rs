@@ -181,13 +181,13 @@ fn with_runtime_at(
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10000),
-            open_resolution_delay: open_resolution_delay(),
             retained_operations: nz(128),
             remembered_connections: nz(8),
         },
         outbox,
     )
     .unwrap();
+    owner.set_open_resolution_delay(open_resolution_delay());
     if shards != 0 {
         owner.enable_inline_claims();
         owner.enable_delegated_deliveries();
@@ -9774,13 +9774,13 @@ fn direct_runtime<'a>(
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10000),
-            open_resolution_delay: open_resolution_delay(),
             retained_operations: nz(128),
             remembered_connections: nz(8),
         },
         outbox,
     )
     .unwrap();
+    owner.set_open_resolution_delay(open_resolution_delay());
     owner.enable_inline_claims();
     let mut runtime = Runtime {
         progress: 0,

@@ -348,6 +348,16 @@
       "decision": "0065",
       "path": "docs/decisions/0065-lot9-refusals-fairness-and-atomic-fanout.md",
       "sha256": "946b1753ba52a71ab8e7f08ffca19c1ab6903313c6d99798cde4f39782eefea7"
+    },
+    {
+      "decision": "0070",
+      "path": "docs/decisions/0070-effect-offer-and-refusal-identity.md",
+      "sha256": "6960e030906e9f254a609cff1cd0baec955b53cd3bafbbfaeba8128c54da57f2"
+    },
+    {
+      "decision": "0071",
+      "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
+      "sha256": "d65601e7339d7308ff065d828203c100b1375a9a492a7ad071334cb344eb8cec"
     }
   ],
   "entries": [

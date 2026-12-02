@@ -1382,7 +1382,6 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
-                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(4),
             },
@@ -1410,11 +1409,12 @@ mod tests {
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(1024),
             resolution_delay: LogicalDuration::new(DELAY),
-            open_resolution_delay: LogicalDuration::new(OPEN_DELAY),
             retained_operations: bound(16),
             remembered_connections: bound(4),
         };
-        recovered(Owner::new(config, outbox).unwrap())
+        let mut owner = Owner::new(config, outbox).unwrap();
+        owner.set_open_resolution_delay(LogicalDuration::new(OPEN_DELAY));
+        recovered(owner)
     }
     fn recovered(mut owner: Owner) -> Owner {
         let incarnation = owner.incarnation;
@@ -2665,7 +2665,6 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
-                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(8),
             },
@@ -2917,7 +2916,6 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
-                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(8),
             },

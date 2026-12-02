@@ -705,13 +705,13 @@ pub(super) fn run_inner(
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10000),
-            open_resolution_delay: open_resolution_delay(),
             retained_operations: nz(128),
             remembered_connections: nz(8),
         },
         outbox,
     )
     .map_err(|_| Failure::plain("owner_creation"))?;
+    owner.set_open_resolution_delay(open_resolution_delay());
     // The direct writer applies a business Persist when the sink accepts it
     // and queues its answer before any later input: no deadline can fire
     // before that answer (record 0001).

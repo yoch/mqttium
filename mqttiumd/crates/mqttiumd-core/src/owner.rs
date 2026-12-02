@@ -134,13 +134,6 @@ pub struct OwnerConfig {
     /// 0001). The timer adapter counts it from its acceptance of the
     /// deadline.
     pub resolution_delay: LogicalDuration,
-    /// The delay after which an unanswered session open gets its one
-    /// prompt resolution (ADR 0071), counted like `resolution_delay`. It
-    /// is meant to fall well inside the time a client waits for its
-    /// CONNACK; every later resolution of the open waits
-    /// `resolution_delay`. A configuration without a shorter CONNACK wait
-    /// gives `resolution_delay` itself.
-    pub open_resolution_delay: LogicalDuration,
     /// Operations that ended which the owner retains, the latest ones, so
     /// that a late result contradicting one of them is a fault. A result
     /// for an operation that ended before them is no longer seen: it is
@@ -1155,7 +1148,6 @@ impl Draft {
 /// #     account: AccountId::new(1),
 /// #     payload_bytes: PayloadBytes::new(16),
 /// #     resolution_delay: LogicalDuration::new(5),
-/// #     open_resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
 /// #     remembered_connections: one,
 /// # };
@@ -1197,7 +1189,6 @@ impl Draft {
 /// #     account: AccountId::new(1),
 /// #     payload_bytes: PayloadBytes::new(16),
 /// #     resolution_delay: LogicalDuration::new(5),
-/// #     open_resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
 /// #     remembered_connections: one,
 /// # };
@@ -1266,7 +1257,9 @@ pub struct Owner {
     closed: BoundedQueue<ConnectionGeneration>,
     closed_set: BTreeSet<ConnectionGeneration>,
     resolution_delay: LogicalDuration,
-    /// See `OwnerConfig::open_resolution_delay`.
+    /// Delay after which an unanswered session open gets its one prompt
+    /// resolution (ADR 0071), defaulting to `resolution_delay` and updated
+    /// via [`Owner::set_open_resolution_delay`].
     open_resolution_delay: LogicalDuration,
     /// The store adapter answers a business `Persist` when it accepts it,
     /// before any later input: no deadline runs for it (record 0001).
@@ -1505,7 +1498,7 @@ impl Owner {
             closed,
             closed_set: BTreeSet::new(),
             resolution_delay: config.resolution_delay,
-            open_resolution_delay: config.open_resolution_delay,
+            open_resolution_delay: config.resolution_delay,
             persist_answered_on_accept: false,
             pubsub,
             receipts,
@@ -1553,6 +1546,12 @@ impl Owner {
     /// when a live publication targets a single caught-up online subscriber.
     pub fn enable_inline_claims(&mut self) {
         self.inline_claim_enabled = true;
+    }
+
+    /// Sets the delay after which an unanswered session open gets its one
+    /// prompt resolution (ADR 0071). Defaults to `OwnerConfig::resolution_delay`.
+    pub fn set_open_resolution_delay(&mut self, delay: LogicalDuration) {
+        self.open_resolution_delay = delay;
     }
 
     /// The box of the owner. It is always present: a renewal replaces it
