@@ -280,6 +280,7 @@ fn config() -> OwnerConfig {
         account: AccountId::new(9),
         payload_bytes: PayloadBytes::new(16),
         resolution_delay: LogicalDuration::new(5),
+        open_resolution_delay: LogicalDuration::new(5),
         retained_operations: bound(4),
         remembered_connections: bound(4),
     }

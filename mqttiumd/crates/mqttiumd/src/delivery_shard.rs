@@ -405,6 +405,7 @@ impl ShardPool {
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10_000),
+            open_resolution_delay: LogicalDuration::new(10_000),
             retained_operations: NonZeroU32::new(128).expect("nonzero"),
             remembered_connections: NonZeroU32::new(8).expect("nonzero"),
         };

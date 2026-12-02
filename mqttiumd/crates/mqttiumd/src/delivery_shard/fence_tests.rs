@@ -54,6 +54,7 @@ fn harness(name: &str) -> Harness {
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(4096),
             resolution_delay: LogicalDuration::new(10),
+            open_resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(16),
             remembered_connections: nz(2),
         },

@@ -68,6 +68,20 @@ const OUTGOING_BINDINGS: usize = 128;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
+/// The time a connection has to be established, from its acceptance to
+/// its CONNACK: a connection still pending after it is closed, silently
+/// when no answer for its session open is known.
+pub(crate) const CONNECT_DEADLINE: Duration = Duration::from_secs(3);
+/// How long the owner waits for the answer to a session open before its
+/// one prompt resolution (ADR 0071): a third of [`CONNECT_DEADLINE`], so a
+/// resolution answered at once still reaches the client in time.
+pub(crate) const OPEN_RESOLUTION_DELAY: Duration =
+    Duration::from_millis(CONNECT_DEADLINE.as_millis() as u64 / 3);
+
+/// [`OPEN_RESOLUTION_DELAY`] as the owner counts it, in milliseconds.
+pub(crate) fn open_resolution_delay() -> LogicalDuration {
+    LogicalDuration::new(u64::try_from(OPEN_RESOLUTION_DELAY.as_millis()).unwrap_or(u64::MAX))
+}
 /// Closing and terminal facts applied by one pass over the inputs. With
 /// the ordinary inputs of the same pass they stay under the effect box.
 const PASS_FACTS: usize = 16;
@@ -6625,8 +6639,7 @@ impl Runtime<'_> {
         {
             Some(code)
         } else if (p.pending || !p.connected)
-            && now.saturating_duration_since(p.created_instant(self.started))
-                > Duration::from_secs(3)
+            && now.saturating_duration_since(p.created_instant(self.started)) > CONNECT_DEADLINE
         {
             Some("connect_deadline")
         } else if capacity_wait.is_some_and(|since| {

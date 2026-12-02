@@ -22,6 +22,29 @@ pub struct SessionStatus {
 /// Maximum distinct non-destructive session openings admitted concurrently.
 pub const MAX_CONCURRENT_SESSION_OPENS: usize = 16;
 
+/// Prompt resolutions of session opens that may be unanswered at a time
+/// (ADR 0071). A failed group of opens would otherwise ask the store for as
+/// many resolutions at once, each a write transaction of its own on a
+/// medium that is failing. An open whose prompt resolution finds them all
+/// unanswered has none: it is resolved after the resolution delay.
+pub const PROMPT_OPEN_RESOLUTIONS: usize = 4;
+
+/// The one prompt resolution a session open may have (ADR 0071): either
+/// its first deadline, which falls after the open resolution delay, or an
+/// undecided answer, whichever comes first, spends it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Prompt {
+    /// Not an open: every resolution waits the resolution delay.
+    Never,
+    /// An open neither trigger has reached.
+    Allowed,
+    /// The prompt `ResolveAndFence`, still unanswered: it counts against
+    /// [`PROMPT_OPEN_RESOLUTIONS`].
+    Probing(EffectId),
+    /// Spent: every further resolution waits the resolution delay.
+    Spent,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Flight {
     pub(super) command: SessionLifecycle,
@@ -30,16 +53,22 @@ pub(super) struct Flight {
     pub(super) connection_closed: bool,
     pub(super) batch_safe: bool,
     pub(super) creates_session: bool,
+    pub(super) prompt: Prompt,
     pub(super) in_flight: InFlight,
 }
 
 #[derive(Debug)]
 pub(super) enum Change {
     Submit(Flight),
+    /// The command stays open. Each `Some` replaces what the flight holds:
+    /// the deadline armed for it, a resolution whose answer it now takes,
+    /// the state of its prompt resolution.
     Await {
         operation: OperationId,
         phase: CommandPhase,
-        resolution: Option<(DeadlineToken, EffectId)>,
+        deadline: Option<DeadlineToken>,
+        resolution: Option<EffectId>,
+        prompt: Option<Prompt>,
     },
     TransportClosed(OperationId),
     Applied {
@@ -204,13 +233,26 @@ impl Owner {
         draft: &mut Draft,
     ) -> Result<Flight, Stop> {
         let operation = self.operation(draft)?;
+        let opens = matches!(
+            action,
+            SessionAction::Open { .. }
+                | SessionAction::OpenAt { .. }
+                | SessionAction::OpenWillAt { .. }
+        );
         let command = SessionLifecycle { operation, action };
-        let in_flight = self.plan_submission(
-            operation,
-            Recipe::SessionLifecycle(command.clone()),
-            None,
-            draft,
-        )?;
+        let recipe = Recipe::SessionLifecycle(command.clone());
+        // An open is resolved first after the shorter open delay: its
+        // client waits for a CONNACK (ADR 0071).
+        let (in_flight, prompt) = if opens {
+            let delay = self.open_resolution_delay;
+            let in_flight = self.plan_submission_after(operation, recipe, delay, draft)?;
+            (in_flight, Prompt::Allowed)
+        } else {
+            (
+                self.plan_submission(operation, recipe, None, draft)?,
+                Prompt::Never,
+            )
+        };
         Ok(Flight {
             command,
             client_id,
@@ -218,6 +260,7 @@ impl Owner {
             connection_closed,
             batch_safe,
             creates_session,
+            prompt,
             in_flight,
         })
     }
@@ -804,12 +847,14 @@ impl Owner {
                         | SessionAction::OpenWillAt { .. }
                 ) && !flight.connection_closed
                 {
+                    // A fenced open certainly never executes: Server
+                    // unavailable (ADR 0071).
                     draft.emit(|| Effect::SessionRefused {
                         connection: flight.connection,
-                        reason: if reason == RejectReason::SessionCapacityExceeded {
-                            0x97
-                        } else {
-                            0x80
+                        reason: match reason {
+                            RejectReason::SessionCapacityExceeded => 0x97,
+                            RejectReason::Fenced => 0x88,
+                            _ => 0x80,
                         },
                     })?;
                 }
@@ -820,15 +865,59 @@ impl Owner {
                     followup,
                 })))
             }
+            // An undecided answer spends the prompt resolution of an
+            // open at once rather than after its deadline (ADR 0071).
+            (Verdict::Transition(CommandPhase::Indeterminate), _)
+                if flight.prompt == Prompt::Allowed =>
+            {
+                self.plan_prompt_resolution(flight, CommandPhase::Indeterminate, draft)
+                    .map(Some)
+            }
             (Verdict::Transition(CommandPhase::Indeterminate), _) => {
                 Ok(Some(changed(Change::Await {
                     operation,
                     phase: CommandPhase::Indeterminate,
+                    deadline: None,
                     resolution: None,
+                    prompt: (flight.prompt == Prompt::Probing(effect)).then_some(Prompt::Spent),
                 })))
             }
             _ => Err(IMPOSSIBLE),
         }
+    }
+    /// Spends the prompt resolution of an open: a `ResolveAndFence` if
+    /// fewer than [`PROMPT_OPEN_RESOLUTIONS`] are unanswered, none
+    /// otherwise, and in both cases a deadline after the full resolution
+    /// delay in place of the one armed, so a deadline already armed can no
+    /// longer resolve it promptly. The writer serves the lifecycle
+    /// commands of the owner in order: the resolution cannot overtake the
+    /// open it resolves.
+    fn plan_prompt_resolution(
+        &self,
+        flight: &Flight,
+        phase: CommandPhase,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        let operation = flight.in_flight.operation;
+        let probing = self
+            .lifecycle
+            .iter()
+            .filter(|f| matches!(f.prompt, Prompt::Probing(_)))
+            .count();
+        let (resolution, prompt) = if probing < PROMPT_OPEN_RESOLUTIONS {
+            let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
+            (Some(effect), Prompt::Probing(effect))
+        } else {
+            (None, Prompt::Spent)
+        };
+        let deadline = self.arm_deadline(draft)?;
+        Ok(changed(Change::Await {
+            operation,
+            phase,
+            deadline: Some(deadline),
+            resolution,
+            prompt: Some(prompt),
+        }))
     }
     fn valid_session_change(&self, flight: &Flight, change: SessionChange) -> bool {
         let Some(current_revision) = self.route_revision else {
@@ -991,6 +1080,11 @@ impl Owner {
         else {
             return Err(IMPOSSIBLE);
         };
+        // The first deadline of an open no answer reached: its prompt
+        // resolution (ADR 0071).
+        if flight.prompt == Prompt::Allowed {
+            return self.plan_prompt_resolution(flight, phase, draft).map(Some);
+        }
         let operation = flight.in_flight.operation;
         let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
@@ -1001,7 +1095,11 @@ impl Owner {
         Ok(Some(changed(Change::Await {
             operation,
             phase,
-            resolution: Some((deadline, effect)),
+            deadline: Some(deadline),
+            resolution: Some(effect),
+            // A prompt resolution left unanswered this long no longer
+            // holds a place among the prompt ones.
+            prompt: matches!(flight.prompt, Prompt::Probing(_)).then_some(Prompt::Spent),
         })))
     }
     pub(super) fn apply_session(&mut self, change: Change) -> Result<(), CoreFault> {
@@ -1022,7 +1120,9 @@ impl Owner {
             Change::Await {
                 operation,
                 phase,
+                deadline,
                 resolution,
+                prompt,
             } => {
                 let flight = self
                     .lifecycle
@@ -1030,11 +1130,16 @@ impl Owner {
                     .find(|f| f.in_flight.operation == operation)
                     .ok_or(CoreFault::StalePlan)?;
                 flight.in_flight.phase = phase;
-                if let Some((deadline, effect)) = resolution {
+                if let Some(deadline) = deadline {
                     flight.in_flight.deadline = deadline;
+                }
+                if let Some(effect) = resolution {
                     let prev =
                         core::mem::replace(&mut flight.in_flight.answers, Answers::new(effect));
                     flight.in_flight.answers = prev.with(effect);
+                }
+                if let Some(prompt) = prompt {
+                    flight.prompt = prompt;
                 }
             }
             Change::Applied {
@@ -1235,7 +1340,7 @@ mod tests {
     fn world() -> Owner {
         world_with_outbox(32)
     }
-    fn recovering_world_with_outbox(capacity: usize) -> Owner {
+    fn fresh_outbox(capacity: usize) -> Outbox {
         let incarnation = StoreIncarnation::new(1);
         let epoch = RunEpoch::new(2);
         let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -1248,13 +1353,16 @@ mod tests {
             .unwrap();
         let mut authority =
             OwnerAuthority::from_grant(opening.hand_over().unwrap(), bound(1)).unwrap();
-        let outbox = authority
+        authority
             .create_outbox(
                 LogicalOwnerId::new(4),
                 NonZeroUsize::new(capacity).unwrap(),
                 bound(8),
             )
-            .unwrap();
+            .unwrap()
+    }
+    fn recovering_world_with_outbox(capacity: usize) -> Owner {
+        let outbox = fresh_outbox(capacity);
         Owner::new(
             OwnerConfig {
                 max_sessions: bound(1),
@@ -1264,6 +1372,7 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
+                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(4),
             },
@@ -1272,7 +1381,32 @@ mod tests {
         .unwrap()
     }
     fn world_with_outbox(capacity: usize) -> Owner {
-        let mut owner = recovering_world_with_outbox(capacity);
+        let owner = recovering_world_with_outbox(capacity);
+        recovered(owner)
+    }
+    /// The resolution delays of the prompt-resolution tests: an open is
+    /// resolved first after `OPEN_DELAY`, every other time after `DELAY`.
+    const DELAY: u64 = 10_000;
+    const OPEN_DELAY: u64 = 1_000;
+    /// A recovered owner of `sessions` sessions whose two resolution
+    /// delays differ.
+    fn prompt_world(sessions: u32) -> Owner {
+        let outbox = fresh_outbox(64);
+        let config = OwnerConfig {
+            max_sessions: bound(sessions),
+            max_routes: bound(4),
+            max_exchanges: bound(8),
+            session_qos2_exchanges: NonZeroU32::MAX,
+            account: AccountId::new(1),
+            payload_bytes: PayloadBytes::new(1024),
+            resolution_delay: LogicalDuration::new(DELAY),
+            open_resolution_delay: LogicalDuration::new(OPEN_DELAY),
+            retained_operations: bound(16),
+            remembered_connections: bound(4),
+        };
+        recovered(Owner::new(config, outbox).unwrap())
+    }
+    fn recovered(mut owner: Owner) -> Owner {
         let incarnation = owner.incarnation;
         let epoch = owner.epoch;
         let facts = [
@@ -2521,6 +2655,7 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
+                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(8),
             },
@@ -2772,6 +2907,7 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
+                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: bound(16),
                 remembered_connections: bound(8),
             },
@@ -2969,6 +3105,9 @@ mod tests {
             }
             let flights = owner.lifecycle.as_slice().to_vec();
             assert_eq!(flights.len(), 2, "both opens are in flight together");
+            // Each undecided answer spends the open's prompt resolution at
+            // once (ADR 0071).
+            let mut prompt = Vec::new();
             for flight in &flights {
                 let out = apply(
                     &mut owner,
@@ -2985,6 +3124,10 @@ mod tests {
                     )),
                     "an unknown answer is neither a CONNACK nor a refusal: {out:?}"
                 );
+                prompt.extend(out.iter().filter_map(|(id, e)| match e {
+                    Effect::ResolveAndFence { operation } => Some((*id, *operation)),
+                    _ => None,
+                }));
             }
             assert_eq!(owner.lifecycle_count(), 2, "nothing is guessed");
             assert_eq!(owner.connection_of(SessionId::new(1)), None);
@@ -3011,21 +3154,22 @@ mod tests {
             let mut refused = false;
             let mut connack = false;
             for flight in &order {
-                let resolve = apply(
-                    &mut owner,
-                    Input::Deadline {
-                        token: flight.in_flight.deadline,
-                        now: LogicalTime::new(10_000),
-                    },
-                );
-                let (effect, operation) = resolve
+                let (effect, operation) = prompt
                     .iter()
-                    .find_map(|(id, e)| match e {
-                        Effect::ResolveAndFence { operation } => Some((*id, *operation)),
-                        _ => None,
-                    })
-                    .expect("the timed-out open is resolved by the store");
-                assert_eq!(operation, flight.command.operation);
+                    .copied()
+                    .find(|(_, operation)| *operation == flight.command.operation)
+                    .expect("the undecided open is resolved by the store");
+                assert!(
+                    apply(
+                        &mut owner,
+                        Input::Deadline {
+                            token: flight.in_flight.deadline,
+                            now: LogicalTime::new(10_000),
+                        },
+                    )
+                    .is_empty(),
+                    "its first deadline no longer resolves it"
+                );
                 let out = apply(
                     &mut owner,
                     Input::StoreResult {
@@ -3063,6 +3207,309 @@ mod tests {
                 Some(ConnectionGeneration::new(11))
             );
             assert_eq!(owner.connection_of(SessionId::new(3)), None);
+        }
+    }
+
+    /// ADR 0071: one prompt resolution per session open, spent by its
+    /// first deadline (after the open resolution delay) or by an undecided
+    /// answer, whichever comes first; never a second one.
+    mod prompt_resolution {
+        use super::super::{Flight, MAX_CONCURRENT_SESSION_OPENS, PROMPT_OPEN_RESOLUTIONS, Prompt};
+        use super::*;
+
+        fn open(owner: &mut Owner, connection: u64, client: &[u8]) -> Vec<(EffectId, Effect)> {
+            submit(owner, connection, client, SessionExpiry::Never)
+        }
+        fn flight_of(owner: &Owner, connection: u64) -> &Flight {
+            owner
+                .lifecycle
+                .iter()
+                .find(|f| f.connection == ConnectionGeneration::new(connection))
+                .expect("the open is in flight")
+        }
+        fn armed(effects: &[(EffectId, Effect)]) -> Vec<u64> {
+            effects
+                .iter()
+                .filter_map(|(_, e)| match e {
+                    Effect::ArmDeadline { after, .. } => Some(after.get()),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn resolutions(effects: &[(EffectId, Effect)]) -> Vec<(EffectId, OperationId)> {
+            effects
+                .iter()
+                .filter_map(|(id, e)| match e {
+                    Effect::ResolveAndFence { operation } => Some((*id, *operation)),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn deadline(owner: &mut Owner, token: DeadlineToken) -> Vec<(EffectId, Effect)> {
+            apply(
+                owner,
+                Input::Deadline {
+                    token,
+                    now: LogicalTime::new(100),
+                },
+            )
+        }
+        fn reply(
+            owner: &mut Owner,
+            effect: EffectId,
+            operation: OperationId,
+            outcome: StoreOutcome,
+        ) -> Vec<(EffectId, Effect)> {
+            apply(
+                owner,
+                Input::StoreResult {
+                    effect,
+                    operation,
+                    reply: StoreReply::Outcome(outcome),
+                },
+            )
+        }
+        fn connack(effects: &[(EffectId, Effect)], connection: u64) -> bool {
+            effects.iter().any(|(_, e)| {
+                matches!(
+                    e,
+                    Effect::EmitFrame {
+                        connection: key,
+                        frame: OutboundFrame::Connack { .. },
+                        ..
+                    } if key.generation == ConnectionGeneration::new(connection)
+                )
+            })
+        }
+        fn refusal(effects: &[(EffectId, Effect)]) -> Option<u8> {
+            effects.iter().find_map(|(_, e)| match e {
+                Effect::SessionRefused { reason, .. } => Some(*reason),
+                _ => None,
+            })
+        }
+
+        /// Trigger 1: no answer at all. The first deadline of the open
+        /// falls after the open delay and resolves it; the next waits the
+        /// full delay. A late undecided answer of the open then asks for
+        /// nothing more, and the committed resolution acknowledges it.
+        #[test]
+        fn a_lost_open_answer_is_resolved_once_after_the_open_delay() {
+            let mut owner = prompt_world(2);
+            let submitted = open(&mut owner, 1, b"lost");
+            assert_eq!(
+                armed(&submitted),
+                [OPEN_DELAY],
+                "the first deadline of an open"
+            );
+            let flight = flight_of(&owner, 1).clone();
+            let operation = flight.command.operation;
+            let token = flight.in_flight.deadline().expect("armed");
+            let probe = deadline(&mut owner, token);
+            let [(effect, resolved)] = resolutions(&probe)[..] else {
+                panic!("one prompt resolution: {probe:?}");
+            };
+            assert_eq!(resolved, operation);
+            assert_eq!(armed(&probe), [DELAY], "every later resolution waits");
+            assert!(deadline(&mut owner, token).is_empty(), "a deadline once");
+            let late = reply(
+                &mut owner,
+                flight.in_flight.answers.persist_id(),
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            assert!(resolutions(&late).is_empty(), "no second prompt resolution");
+            assert!(armed(&late).is_empty());
+            let committed = reply(
+                &mut owner,
+                effect,
+                operation,
+                StoreOutcome::Committed(CommitFacts::SessionLifecycle(opened(
+                    1,
+                    SessionExpiry::Never,
+                ))),
+            );
+            assert!(connack(&committed, 1), "{committed:?}");
+            assert_eq!(owner.lifecycle_count(), 0);
+        }
+
+        /// Trigger 2: an undecided answer resolves the open at once, in
+        /// place of its deadline, which no longer resolves anything. The
+        /// resolution proves the open fenced: Server unavailable.
+        #[test]
+        fn an_undecided_open_answer_is_resolved_at_once_and_its_deadline_goes_stale() {
+            let mut owner = prompt_world(2);
+            open(&mut owner, 1, b"undecided");
+            let flight = flight_of(&owner, 1).clone();
+            let operation = flight.command.operation;
+            let first = flight.in_flight.deadline().expect("armed");
+            let probe = reply(
+                &mut owner,
+                flight.in_flight.answers.persist_id(),
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            let [(effect, resolved)] = resolutions(&probe)[..] else {
+                panic!("one prompt resolution: {probe:?}");
+            };
+            assert_eq!(resolved, operation);
+            assert_eq!(armed(&probe), [DELAY]);
+            assert_ne!(flight_of(&owner, 1).in_flight.deadline(), Some(first));
+            assert!(
+                deadline(&mut owner, first).is_empty(),
+                "the open deadline armed first resolves nothing"
+            );
+            let fenced = reply(
+                &mut owner,
+                effect,
+                operation,
+                StoreOutcome::RejectedCertain(RejectReason::Fenced),
+            );
+            assert_eq!(refusal(&fenced), Some(0x88), "{fenced:?}");
+            assert!(!connack(&fenced, 1));
+            assert_eq!(owner.lifecycle_count(), 0);
+        }
+
+        /// A prompt resolution left undecided spends the permission: the
+        /// open is resolved again only after the full delay, and again
+        /// after each.
+        #[test]
+        fn a_still_undecided_open_is_resolved_again_only_after_the_full_delay() {
+            let mut owner = prompt_world(2);
+            open(&mut owner, 1, b"persistent");
+            let flight = flight_of(&owner, 1).clone();
+            let operation = flight.command.operation;
+            let probe = reply(
+                &mut owner,
+                flight.in_flight.answers.persist_id(),
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            let [(effect, _)] = resolutions(&probe)[..] else {
+                panic!("one prompt resolution: {probe:?}");
+            };
+            let undecided = reply(
+                &mut owner,
+                effect,
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            assert!(
+                undecided.is_empty(),
+                "nothing before the full delay: {undecided:?}"
+            );
+            assert_eq!(flight_of(&owner, 1).prompt, Prompt::Spent);
+            for _ in 0..2 {
+                let token = flight_of(&owner, 1).in_flight.deadline().expect("armed");
+                let retry = deadline(&mut owner, token);
+                let [(effect, _)] = resolutions(&retry)[..] else {
+                    panic!("one resolution per deadline: {retry:?}");
+                };
+                assert_eq!(armed(&retry), [DELAY]);
+                let again = reply(
+                    &mut owner,
+                    effect,
+                    operation,
+                    StoreOutcome::PendingOrUnknown,
+                );
+                assert!(again.is_empty(), "{again:?}");
+            }
+            assert_eq!(owner.lifecycle_count(), 1, "reconciled in the background");
+        }
+
+        /// A fenced open is refused as Server unavailable, a capacity
+        /// refusal keeps 0x97 and any other lifecycle rejection 0x80.
+        #[test]
+        fn each_refused_open_keeps_its_own_reason() {
+            for (reason, code) in [
+                (RejectReason::Fenced, 0x88),
+                (RejectReason::SessionCapacityExceeded, 0x97),
+                (RejectReason::PreconditionFailed, 0x80),
+                (RejectReason::EpochClosed, 0x80),
+            ] {
+                let mut owner = prompt_world(2);
+                open(&mut owner, 1, b"refused");
+                let refused = answer(&mut owner, StoreOutcome::RejectedCertain(reason));
+                assert_eq!(refusal(&refused), Some(code), "{reason:?}");
+            }
+        }
+
+        /// A group of opens answered undecided together, as a failed group
+        /// commit answers them, asks for at most
+        /// `PROMPT_OPEN_RESOLUTIONS` prompt resolutions; the others, and
+        /// every deadline armed first, wait the full delay.
+        #[test]
+        fn a_failed_group_of_opens_asks_for_a_bounded_number_of_prompt_resolutions() {
+            let mut owner = prompt_world(32);
+            let opens = u64::try_from(MAX_CONCURRENT_SESSION_OPENS).unwrap();
+            for connection in 1..=opens {
+                open(&mut owner, connection, connection.to_string().as_bytes());
+            }
+            assert_eq!(owner.lifecycle_count(), MAX_CONCURRENT_SESSION_OPENS);
+            let flights: Vec<Flight> = owner.lifecycle.to_vec();
+            let mut prompt = Vec::new();
+            for flight in &flights {
+                let out = reply(
+                    &mut owner,
+                    flight.in_flight.answers.persist_id(),
+                    flight.command.operation,
+                    StoreOutcome::PendingOrUnknown,
+                );
+                prompt.extend(resolutions(&out));
+                assert_eq!(armed(&out), [DELAY], "each open waits the full delay");
+            }
+            assert_eq!(prompt.len(), PROMPT_OPEN_RESOLUTIONS);
+            for flight in &flights {
+                let token = flight.in_flight.deadline().expect("armed");
+                assert!(deadline(&mut owner, token).is_empty(), "stale");
+            }
+            // The answers of the prompt resolutions free their places, but
+            // the opens that found none have spent their permission.
+            for (effect, operation) in &prompt {
+                let out = reply(
+                    &mut owner,
+                    *effect,
+                    *operation,
+                    StoreOutcome::PendingOrUnknown,
+                );
+                assert!(out.is_empty(), "{out:?}");
+            }
+            assert!(
+                owner
+                    .lifecycle
+                    .iter()
+                    .all(|flight| flight.prompt == Prompt::Spent)
+            );
+            let mut later = 0;
+            for flight in flights {
+                let token = flight_of(&owner, flight.connection.get())
+                    .in_flight
+                    .deadline()
+                    .expect("armed");
+                later += resolutions(&deadline(&mut owner, token)).len();
+            }
+            assert_eq!(
+                later, MAX_CONCURRENT_SESSION_OPENS,
+                "one each after the delay"
+            );
+        }
+
+        /// The deadline of a close, or of any lifecycle command that is not
+        /// an open, keeps the full delay and never resolves promptly.
+        #[test]
+        fn a_lifecycle_command_other_than_an_open_keeps_the_full_delay() {
+            let mut owner = prompt_world(2);
+            let first = submit(&mut owner, 1, b"closing", SessionExpiry::OnDisconnect);
+            known(&mut owner, &first, opened(1, SessionExpiry::OnDisconnect));
+            let close = apply(
+                &mut owner,
+                Input::ConnectionClosed {
+                    connection: ConnectionGeneration::new(1),
+                },
+            );
+            assert_eq!(armed(&close), [DELAY]);
+            assert_eq!(owner.lifecycle.first().unwrap().prompt, Prompt::Never);
+            let undecided = answer(&mut owner, StoreOutcome::PendingOrUnknown);
+            assert!(resolutions(&undecided).is_empty(), "{undecided:?}");
         }
     }
 }

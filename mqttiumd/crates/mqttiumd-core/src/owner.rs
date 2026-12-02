@@ -134,6 +134,13 @@ pub struct OwnerConfig {
     /// 0001). The timer adapter counts it from its acceptance of the
     /// deadline.
     pub resolution_delay: LogicalDuration,
+    /// The delay after which an unanswered session open gets its one
+    /// prompt resolution (ADR 0071), counted like `resolution_delay`. It
+    /// is meant to fall well inside the time a client waits for its
+    /// CONNACK; every later resolution of the open waits
+    /// `resolution_delay`. A configuration without a shorter CONNACK wait
+    /// gives `resolution_delay` itself.
+    pub open_resolution_delay: LogicalDuration,
     /// Operations that ended which the owner retains, the latest ones, so
     /// that a late result contradicting one of them is a fault. A result
     /// for an operation that ended before them is no longer seen: it is
@@ -1148,6 +1155,7 @@ impl Draft {
 /// #     account: AccountId::new(1),
 /// #     payload_bytes: PayloadBytes::new(16),
 /// #     resolution_delay: LogicalDuration::new(5),
+/// #     open_resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
 /// #     remembered_connections: one,
 /// # };
@@ -1189,6 +1197,7 @@ impl Draft {
 /// #     account: AccountId::new(1),
 /// #     payload_bytes: PayloadBytes::new(16),
 /// #     resolution_delay: LogicalDuration::new(5),
+/// #     open_resolution_delay: LogicalDuration::new(5),
 /// #     retained_operations: one,
 /// #     remembered_connections: one,
 /// # };
@@ -1257,6 +1266,8 @@ pub struct Owner {
     closed: BoundedQueue<ConnectionGeneration>,
     closed_set: BTreeSet<ConnectionGeneration>,
     resolution_delay: LogicalDuration,
+    /// See `OwnerConfig::open_resolution_delay`.
+    open_resolution_delay: LogicalDuration,
     /// The store adapter answers a business `Persist` when it accepts it,
     /// before any later input: no deadline runs for it (record 0001).
     persist_answered_on_accept: bool,
@@ -1494,6 +1505,7 @@ impl Owner {
             closed,
             closed_set: BTreeSet::new(),
             resolution_delay: config.resolution_delay,
+            open_resolution_delay: config.open_resolution_delay,
             persist_answered_on_accept: false,
             pubsub,
             receipts,
@@ -3099,11 +3111,41 @@ impl Owner {
         self.plan_frozen_submission(operation, recipe, payload, draft)
     }
 
+    /// `plan_submission` whose first deadline, if one is armed, falls
+    /// `delay` after the store adapter accepted the command.
+    fn plan_submission_after(
+        &self,
+        operation: OperationId,
+        recipe: Recipe,
+        delay: LogicalDuration,
+        draft: &mut Draft,
+    ) -> Result<InFlight, Stop> {
+        let recipe = FrozenRecipe::freeze(recipe).map_err(|error| match error {
+            RecipeError::AllocationFailed => Stop::from(AllocationFailed),
+            _ => IMPOSSIBLE,
+        })?;
+        self.plan_frozen_submission_after(operation, recipe, None, delay, draft)
+    }
+
     fn plan_frozen_submission(
         &self,
         operation: OperationId,
         recipe: FrozenRecipe,
         payload: Option<SharedBytes>,
+        draft: &mut Draft,
+    ) -> Result<InFlight, Stop> {
+        self.plan_frozen_submission_after(operation, recipe, payload, self.resolution_delay, draft)
+    }
+
+    /// `plan_frozen_submission` whose first deadline, if one is armed,
+    /// falls `delay` after the store adapter accepted the command.
+    #[inline(always)]
+    fn plan_frozen_submission_after(
+        &self,
+        operation: OperationId,
+        recipe: FrozenRecipe,
+        payload: Option<SharedBytes>,
+        delay: LogicalDuration,
         draft: &mut Draft,
     ) -> Result<InFlight, Stop> {
         self.prepare_receipt_entry(recipe.get(), draft)?;
@@ -3121,7 +3163,7 @@ impl Owner {
         let deadline = if answered {
             NO_DEADLINE
         } else {
-            self.arm_deadline(draft)?
+            self.arm_deadline_after(delay, draft)?
         };
         Ok(InFlight {
             operation,
@@ -3133,10 +3175,20 @@ impl Owner {
 
     /// Draws a deadline token and arms it after the resolution delay.
     fn arm_deadline(&self, draft: &mut Draft) -> Result<DeadlineToken, Stop> {
+        self.arm_deadline_after(self.resolution_delay, draft)
+    }
+
+    /// Draws a deadline token and arms it after `delay`.
+    #[inline(always)]
+    fn arm_deadline_after(
+        &self,
+        delay: LogicalDuration,
+        draft: &mut Draft,
+    ) -> Result<DeadlineToken, Stop> {
         let deadline = draw(&mut draft.counters.deadline, DeadlineToken::checked_next)?;
         draft.emit(|| Effect::ArmDeadline {
             token: deadline,
-            after: self.resolution_delay,
+            after: delay,
         })?;
         Ok(deadline)
     }

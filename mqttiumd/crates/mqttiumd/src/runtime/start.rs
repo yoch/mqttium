@@ -705,6 +705,7 @@ pub(super) fn run_inner(
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
             resolution_delay: LogicalDuration::new(10000),
+            open_resolution_delay: open_resolution_delay(),
             retained_operations: nz(128),
             remembered_connections: nz(8),
         },

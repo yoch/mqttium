@@ -106,6 +106,7 @@ pub fn owner_config(
         account: AccountId::new(1),
         payload_bytes: PayloadBytes::new(payload_bytes),
         resolution_delay: LogicalDuration::new(resolution_delay),
+        open_resolution_delay: LogicalDuration::new(resolution_delay),
         retained_operations: bound(16, "retained operation")?,
         remembered_connections: bound(16, "remembered connection")?,
     })

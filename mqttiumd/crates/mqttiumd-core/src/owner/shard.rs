@@ -1113,6 +1113,7 @@ mod tests {
             account: AccountId::new(1),
             payload_bytes: PayloadBytes::new(64 * 1024),
             resolution_delay: LogicalDuration::new(10),
+            open_resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(64),
             remembered_connections: nz(32),
         }

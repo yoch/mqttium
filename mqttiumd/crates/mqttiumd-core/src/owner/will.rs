@@ -459,6 +459,7 @@ mod tests {
                 account: AccountId::new(1),
                 payload_bytes: PayloadBytes::new(1024),
                 resolution_delay: LogicalDuration::new(1),
+                open_resolution_delay: LogicalDuration::new(1),
                 retained_operations: nz(32),
                 remembered_connections: nz(4),
             },
