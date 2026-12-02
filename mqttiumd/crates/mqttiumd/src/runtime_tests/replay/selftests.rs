@@ -636,6 +636,55 @@ fn a_closed_transport_fails_named_expectations_at_once() {
     }
 }
 
+/// The scenario action of the next test: from a thread of its own, the
+/// client writes its last packet and closes its socket at once, while the
+/// schedule goes on to its expectation.
+fn last_packet_actions(client: Rc<RefCell<Option<thread::JoinHandle<()>>>>) -> Actions {
+    Rc::new(RefCell::new(
+        move |world: &mut World, words: &[&str]| match words {
+            ["send-and-close", name] => {
+                let socket = match world.clients.get(*name) {
+                    Some(entry) => entry.socket.try_clone().unwrap(),
+                    None => return Some(Err(format!("no client {name}"))),
+                };
+                let packet = connect_v5(name.as_bytes(), None);
+                *client.borrow_mut() = Some(thread::spawn(move || {
+                    let mut socket = socket;
+                    socket.write_all(&packet).unwrap();
+                    socket.shutdown(std::net::Shutdown::Both).unwrap();
+                }));
+                Some(Ok("writing, then closing".into()))
+            }
+            _ => None,
+        },
+    ))
+}
+
+/// A client's last packet followed at once by its close, written while the
+/// expectation polls: the transport queues the packet, then ends its
+/// publications. The packet and the end are read together, so however the
+/// reactor's two publications fall between the expectation's polls, it
+/// finds the packet; it never reports a packet already queued as one that
+/// can no longer come. Played 200 times, each on a fresh run.
+#[test]
+fn a_last_packet_followed_by_the_close_satisfies_expect_incoming() {
+    for round in 0..200 {
+        let dir = Directory::new("last-packet");
+        let schedule = format!(
+            "{START_UP}connect C\nacceptor\ncoord\nsend-and-close C\nexpect incoming C connect\n"
+        );
+        let world = world(&dir.0, &schedule);
+        let client = Rc::new(RefCell::new(None));
+        let result = try_run(&world, &schedule, &last_packet_actions(Rc::clone(&client)));
+        if let Some(handle) = client.borrow_mut().take() {
+            handle.join().unwrap();
+        }
+        if let Err(reason) = result {
+            panic!("round {round}: {reason}");
+        }
+    }
+}
+
 /// The acceptor runs only once the run listens, and holds at most four
 /// transports the coordinator has not taken.
 #[test]

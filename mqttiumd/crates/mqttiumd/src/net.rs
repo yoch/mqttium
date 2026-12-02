@@ -2419,43 +2419,34 @@ impl Connection {
         self.core.to_core.lock().unwrap().incoming.len()
     }
 
-    /// The first byte of each packet the transport has queued for the
-    /// coordinator, in order, read under its lock: nothing is taken.
+    /// What the transport has queued for the coordinator, read under one
+    /// hold of its lock and nothing taken: the first byte of each packet
+    /// and the byte count of each completed write receipt (started,
+    /// unstarted and failed writes are not among them), each in order, and
+    /// whether it has ended its publications (no packet or write receipt
+    /// can be queued any more). Read together, a fact queued just before
+    /// the end is never taken for absent beside that end.
     #[cfg(test)]
-    pub(crate) fn queued_packet_firsts(&self) -> Vec<u8> {
+    pub(crate) fn queued_for_core(&self) -> (Vec<u8>, Vec<usize>, bool) {
         let state = self.core.to_core.lock().unwrap();
-        state
+        let packets = state
             .incoming
             .iter()
             .filter_map(|incoming| match incoming {
                 Incoming::Packet { first, .. } => Some(*first),
                 _ => None,
             })
-            .collect()
-    }
-
-    /// The byte count of each completed write whose receipt the transport
-    /// has queued for the coordinator, in order: started, unstarted and
-    /// failed writes are not among them. Nothing is taken.
-    #[cfg(test)]
-    pub(crate) fn queued_complete_writes(&self) -> Vec<usize> {
-        let state = self.core.to_core.lock().unwrap();
-        state
+            .collect();
+        let writes = state
             .written
             .iter()
             .filter_map(|written| match written {
                 Written::Complete { bytes, .. } => Some(*bytes),
                 _ => None,
             })
-            .collect()
-    }
-
-    /// Whether the transport has ended its publications to the coordinator:
-    /// no packet or write receipt can be queued any more.
-    #[cfg(test)]
-    pub(crate) fn publications_ended(&self) -> bool {
-        let state = self.core.to_core.lock().unwrap();
-        state.alive & (ALIVE_IN_TX | ALIVE_WRITTEN_TX) == 0
+            .collect();
+        let ended = state.alive & (ALIVE_IN_TX | ALIVE_WRITTEN_TX) == 0;
+        (packets, writes, ended)
     }
 
     /// Publishes `written` to the coordinator as the transport publishes a

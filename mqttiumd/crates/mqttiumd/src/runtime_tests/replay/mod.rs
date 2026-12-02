@@ -56,7 +56,8 @@
 //! closed transport publishes neither, and a started write is not a
 //! completed one). A fact that does not come fails the replay; one that
 //! can no longer come (the transport ended its publications) fails it at
-//! once. `expect connack` and `expect closed` are client reads: they take
+//! once. What was queued and the end are read under one hold of the
+//! transport's lock, so a fact queued just before the end is found. `expect connack` and `expect closed` are client reads: they take
 //! bytes from the client's socket, which can return TCP receive credit to
 //! the broker's side, and they can change what the transport may write
 //! next.
@@ -1483,14 +1484,11 @@ impl World {
         self.observe(&format!("{kind} of {client}"), |world| {
             let runtime = world.runtime.as_ref()?;
             let io = &runtime.peers.get(&generation)?.io;
-            let queued = io
-                .queued_packet_firsts()
-                .iter()
-                .any(|first| first >> 4 == packet_type);
-            if queued {
+            let (packets, _, ended) = io.queued_for_core();
+            if packets.iter().any(|first| first >> 4 == packet_type) {
                 return Some(world.published(runtime, generation));
             }
-            (!io.publications_ended()).then_some(false)
+            (!ended).then_some(false)
         })
     }
 
@@ -1522,10 +1520,11 @@ impl World {
         self.observe(&what, |world| {
             let runtime = world.runtime.as_ref()?;
             let io = &runtime.peers.get(&generation)?.io;
-            if io.queued_complete_writes().contains(&bytes) {
+            let (_, writes, ended) = io.queued_for_core();
+            if writes.contains(&bytes) {
                 return Some(world.published(runtime, generation));
             }
-            (!io.publications_ended()).then_some(false)
+            (!ended).then_some(false)
         })
     }
 
