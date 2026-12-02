@@ -803,18 +803,6 @@ fn four_permanently_lost_probe_replies_do_not_starve_a_fifth_open_or_delivery() 
     });
 }
 
-/// Removes a hook file when dropped, also while a failed assertion unwinds:
-/// a writer held on it is released before the runtime is torn down, so the
-/// failure reported is the assertion, not a writer that never finished.
-#[cfg(feature = "test-hooks")]
-struct RemoveOnDrop(PathBuf);
-#[cfg(feature = "test-hooks")]
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// When the writer actually holds four `ResolveAndFence` probes unfinished,
 /// writer admission caps distinct probe effect IDs at `LIFECYCLE_RESOLVE_IN_FLIGHT`
 /// (4) across BOTH late terminal `Persist` replies AND a second retry deadline

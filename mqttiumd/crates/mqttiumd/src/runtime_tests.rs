@@ -9134,6 +9134,103 @@ fn tls_flushed_terminal_close_retires_immediately_after_terminal_input_drains() 
     });
 }
 
+/// Removes a hook file when dropped, also while a failed assertion unwinds:
+/// a writer or a task held on it is released before the runtime is torn down, so the
+/// failure reported is the assertion, not a writer that never finished.
+#[cfg(feature = "test-hooks")]
+struct RemoveOnDrop(PathBuf);
+#[cfg(feature = "test-hooks")]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Shutdown never completes past a connection still retiring. A TLS
+/// client with an indefinite session expiry ends its session with a
+/// DISCONNECT of expiry zero; the override is applied only when its
+/// retirement finishes. That retirement is held until shutdown has nothing
+/// else left: shutdown must wait for it, so the session ends durably, and
+/// a reconnection after a restart finds no session (Session Present 0).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn shutdown_waits_for_a_retiring_tls_peer_that_ended_its_session() {
+    let store = Directory::new();
+    let controls = Directory::new();
+    let hold = controls.0.join("hold-tls-finish");
+    let held = controls.0.join("held-tls-finish");
+    let clock: Arc<dyn SessionClock> = Arc::new(crate::session_time::SystemClock::new().unwrap());
+    with_runtime_at(
+        &store.0,
+        128,
+        128,
+        TestWriter::Single(clock.clone()),
+        Hooks {
+            directory: Some(controls.0.clone()),
+            pause: vec![],
+        },
+        |runtime, directory| {
+            let (generation, mut tls_client) = tls_test_peer(runtime, directory);
+            let mut connect = connect_packet(b"tls-ended-at-shutdown");
+            connect.expiry = SessionExpiry::Never;
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut tls_client).0, 0x20);
+            until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+
+            // DISCONNECT, Session Expiry Interval 0: the session ends with
+            // the connection, once its retirement finishes.
+            std::fs::write(&hold, b"").unwrap();
+            let _guard = RemoveOnDrop(hold.clone());
+            runtime
+                .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 0])
+                .unwrap();
+            until(runtime, |_| held.exists());
+            assert!(runtime.peers.contains_key(&generation), "still retiring");
+
+            // Released only once shutdown waits for it, or once it says it
+            // is complete.
+            let events = directory.join("events.jsonl");
+            let release = {
+                let hold = hold.clone();
+                thread::spawn(move || {
+                    let deadline = Instant::now() + PATIENCE;
+                    while Instant::now() < deadline
+                        && !std::fs::read_to_string(&events).is_ok_and(|text| {
+                            text.contains("\"shutdown_peers_retiring\"")
+                                || text.contains("\"session_shutdown_completed\"")
+                        })
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = std::fs::remove_file(&hold);
+                })
+            };
+            let result = runtime.shutdown_sessions(PATIENCE);
+            release.join().unwrap();
+            result.unwrap();
+        },
+    );
+    with_runtime_at(
+        &store.0,
+        128,
+        128,
+        TestWriter::Single(clock),
+        Hooks::default(),
+        |runtime, _| {
+            let (generation, mut client) = peer(runtime);
+            let mut connect = connect_packet(b"tls-ended-at-shutdown");
+            connect.clean_start = false;
+            connect.expiry = SessionExpiry::Never;
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            let (kind, body) = read_frame(&mut client);
+            assert_eq!(kind, 0x20);
+            assert_eq!(body[0] & 1, 0, "the session the client ended is gone");
+        },
+    );
+}
+
 #[test]
 fn normal_disconnect_with_zero_expiry_ends_the_session_and_discards_the_will() {
     disconnect_with_zero_expiry_ends_the_session(0x00, 0);

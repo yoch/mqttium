@@ -288,6 +288,26 @@ impl Task {
             .is_some_and(|dir| std::fs::remove_file(dir.join(name)).is_ok())
     }
 
+    /// A test run can hold an ending task before its last act: while
+    /// `hold-tls-finish` exists the task marks `held-tls-finish` and waits,
+    /// whatever cancelled it, for at most 30 s. Test builds only; it keeps
+    /// this reactor thread.
+    #[cfg(feature = "test-hooks")]
+    fn hold_finish(&self) {
+        let Some(directory) = self.trace.0.directory.as_ref() else {
+            return;
+        };
+        let held = directory.join("held-tls-finish");
+        let start = std::time::Instant::now();
+        while directory.join("hold-tls-finish").exists()
+            && start.elapsed() < std::time::Duration::from_secs(30)
+        {
+            let _ = std::fs::write(&held, b"");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = std::fs::remove_file(&held);
+    }
+
     #[cfg(feature = "test-hooks")]
     fn observe_boundary(
         &self,
@@ -864,6 +884,8 @@ impl Driven for Task {
 
     fn finish(self: Box<Self>, code: &'static str) {
         let mut task = *self;
+        #[cfg(feature = "test-hooks")]
+        task.hold_finish();
         task.close_notify(code);
         task.core.stop(code);
         let active = task
