@@ -725,30 +725,38 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
     });
 }
 
-/// Even when late terminal `Persist` replies settle four probed opens in the
-/// core while their four `ResolveAndFence` requests are still unanswered at
-/// the writer, writer admission holds unanswered lifecycle probes at
-/// `LIFECYCLE_RESOLVE_IN_FLIGHT` (4): a fifth probe waits until one of the
-/// four probe replies returns, and then progresses.
+/// Four permanently lost probe replies must not pin recovery slots or stall
+/// later opens or unrelated business deliveries: writer recovery credit
+/// releases as soon as the writer finishes each probe, independent of whether
+/// the lossy outcome reply is ever delivered.
 #[test]
-fn unanswered_probes_stay_bounded_at_four_even_after_late_persist_replies() {
-    const OPENS: usize = LIFECYCLE_RESOLVE_IN_FLIGHT * 2;
+fn four_permanently_lost_probe_replies_do_not_starve_a_fifth_open_or_delivery() {
+    const PROBED: usize = LIFECYCLE_RESOLVE_IN_FLIGHT;
+    const OPENS: usize = PROBED + 1;
     with_runtime(128, |runtime, _| {
+        // An unrelated subscriber + publisher pair to verify ordinary business
+        // delivery keeps progressing cleanly.
+        let (sub_gen, mut sub_client) = connected(runtime, b"unrelated-sub");
+        runtime
+            .packet(sub_gen, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        assert_eq!(served_frame_timed(runtime, &mut sub_client).0, 0x90);
+        let (pub_gen, mut pub_client) = connected(runtime, b"unrelated-pub");
+
         let mut clients = Vec::new();
         for n in 0..OPENS {
             let (generation, client) = peer(runtime);
-            let name = format!("probe-cap-{n}");
+            let name = format!("lost-probe-{n}");
             runtime
                 .connect(generation, connect_packet(name.as_bytes()))
                 .unwrap();
             clients.push((generation, client));
         }
-        // Hold all 8 Persist replies by operation id while servicing preflight
-        // WillBarrier reads so all 8 Persist commands submit.
+        // Intercept all 5 Persist replies.
         let mut raw_persists = Vec::with_capacity(OPENS);
         let deadline = Instant::now() + PATIENCE;
         while raw_persists.len() < OPENS {
-            assert!(Instant::now() < deadline, "all 8 opens must submit");
+            assert!(Instant::now() < deadline, "all 5 opens must submit");
             drain_barriers_holding_lifecycle(runtime, &mut raw_persists);
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
@@ -762,133 +770,438 @@ fn unanswered_probes_stay_bounded_at_four_even_after_late_persist_replies() {
             held_persists.insert(operation, reply);
         }
 
-        // Wait for the first 4 prompt probes to be submitted and intercept
-        // their replies so all 4 stay unanswered in `lifecycle_inflight`.
-        let mut held_probes = Vec::with_capacity(LIFECYCLE_RESOLVE_IN_FLIGHT);
+        // Wait for the first 4 prompt probes to execute in the writer, then
+        // drop all 4 probe replies permanently (never relaying them).
+        let mut dropped_probes = Vec::with_capacity(PROBED);
         let deadline = Instant::now() + PATIENCE;
-        while held_probes.len() < LIFECYCLE_RESOLVE_IN_FLIGHT {
-            assert!(Instant::now() < deadline, "4 prompt probes must submit");
-            drain_barriers_holding_lifecycle(runtime, &mut held_probes);
+        while dropped_probes.len() < PROBED {
+            assert!(Instant::now() < deadline, "4 prompt probes must execute");
+            drain_barriers_holding_lifecycle(runtime, &mut dropped_probes);
             runtime.due_deadlines().unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        let initial_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
-            .lifecycle_inflight
+        let probed_ops: Vec<OperationId> = dropped_probes
             .iter()
-            .filter(|(_, entry)| entry.resolve)
-            .map(|(effect, entry)| (*effect, entry.operation))
+            .map(|reply| match reply {
+                ControlResponse::Lifecycle { operation, .. } => *operation,
+                _ => panic!("expected lifecycle probe reply"),
+            })
             .collect();
-        assert_eq!(initial_probes.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
-        let probed_ops: std::collections::BTreeSet<OperationId> =
-            initial_probes.values().copied().collect();
-        assert_eq!(probed_ops.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
-        for reply in &held_probes {
-            let ControlResponse::Lifecycle { effect, .. } = reply else {
-                panic!("expected lifecycle ResolveAndFence reply");
-            };
-            assert!(initial_probes.contains_key(effect));
-        }
+        drop(dropped_probes); // Permanently lost!
 
-        // Deliver the late terminal Persist replies for the 4 probed opens:
-        // the core removes their flights (core `probing == 0`), but their 4
-        // probes remain unanswered in `lifecycle_inflight`.
-        for op in &probed_ops {
-            let reply = held_persists.remove(op).expect("held Persist reply");
+        // Settle the 4 probed opens via their late Persist replies; the 5th
+        // open still has no Persist reply and must resolve via its own probe.
+        for op in probed_ops {
+            let reply = held_persists.remove(&op).expect("held Persist");
             relay_control_reply(runtime, reply);
         }
-        runtime.drain_inputs().unwrap();
+        let (fifth_op, _lost_fifth_persist) = held_persists.into_iter().next().expect("fifth open");
+
+        // Trigger the 5th open's resolution deadline AND send an unrelated
+        // QoS 1 publish at the same time: both must progress without starving.
+        for due in runtime.timers.values_mut() {
+            *due = Instant::now();
+        }
+        runtime.packet(pub_gen, 0x32, publish_body(7)).unwrap();
+
+        let (puback_kind, _) = served_frame_timed(runtime, &mut pub_client);
+        assert_eq!(puback_kind, 0x40, "unrelated QoS 1 publish must progress");
+        let (deliver_kind, _) = served_frame_timed(runtime, &mut sub_client);
         assert_eq!(
-            runtime
+            deliver_kind & 0xf0,
+            0x30,
+            "unrelated QoS 1 delivery must reach subscriber"
+        );
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
+        });
+        assert!(
+            clients.iter().all(|(g, _)| runtime.peers[g].connected),
+            "fifth open ({fifth_op:?}) and first four opens must all settle cleanly"
+        );
+    });
+}
+
+/// When the writer actually holds four `ResolveAndFence` probes unfinished,
+/// writer admission caps distinct probe effect IDs at `LIFECYCLE_RESOLVE_IN_FLIGHT`
+/// (4) across BOTH late terminal `Persist` replies AND a second retry deadline
+/// (never admitting 5 or 8 probes). Releasing one probe at the writer admits
+/// the waiting fifth probe immediately.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
+    const OPENS: usize = LIFECYCLE_RESOLVE_IN_FLIGHT * 2;
+    let controls = Directory::new();
+    let hold_file = controls.0.join("hold-lifecycle-resolve");
+    let held_marker = controls.0.join("held-lifecycle-resolve");
+    let release_one = controls.0.join("release-lifecycle-resolve");
+    with_runtime_clock_hooks(
+        128,
+        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        Hooks {
+            directory: Some(controls.0.clone()),
+            pause: vec![],
+        },
+        |runtime, _| {
+            let mut clients = Vec::new();
+            for n in 0..OPENS {
+                let (generation, client) = peer(runtime);
+                let name = format!("held-probe-{n}");
+                runtime
+                    .connect(generation, connect_packet(name.as_bytes()))
+                    .unwrap();
+                clients.push((generation, client));
+            }
+            // Intercept all 8 Persist replies before pausing ResolveAndFence.
+            let mut raw_persists = Vec::with_capacity(OPENS);
+            let deadline = Instant::now() + PATIENCE;
+            while raw_persists.len() < OPENS {
+                assert!(Instant::now() < deadline, "all 8 opens must submit");
+                drain_barriers_holding_lifecycle(runtime, &mut raw_persists);
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut held_persists = std::collections::BTreeMap::new();
+            for reply in raw_persists {
+                let ControlResponse::Lifecycle { operation, .. } = reply else {
+                    panic!("expected lifecycle Persist reply");
+                };
+                held_persists.insert(operation, reply);
+            }
+
+            // Hold the writer on ResolveAndFence so all 4 probes stay genuinely
+            // unfinished inside the writer / its control queue.
+            std::fs::write(&hold_file, b"").unwrap();
+            for due in runtime.timers.values_mut() {
+                *due = Instant::now();
+            }
+            let deadline = Instant::now() + PATIENCE;
+            while runtime.writer.lifecycle_resolve_pending() < LIFECYCLE_RESOLVE_IN_FLIGHT
+                || !held_marker.exists()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "4 probes must submit and first must pause in writer"
+                );
+                runtime.due_deadlines().unwrap();
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            let initial_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
+                .lifecycle_inflight
+                .iter()
+                .filter(|(_, entry)| entry.resolve)
+                .map(|(effect, entry)| (*effect, entry.operation))
+                .collect();
+            assert_eq!(initial_probes.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
+            let probed_ops: std::collections::BTreeSet<OperationId> =
+                initial_probes.values().copied().collect();
+            assert_eq!(probed_ops.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
+
+            // Check 1 (second retry deadline while writer still holds all 4):
+            // firing the 10 s retry timers must NOT admit retries 5..8 or erase
+            // any of the 4 initial probe correlations.
+            for due in runtime.timers.values_mut() {
+                *due = Instant::now();
+            }
+            runtime.due_deadlines().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            assert_eq!(
+                runtime.writer.lifecycle_resolve_pending(),
+                LIFECYCLE_RESOLVE_IN_FLIGHT
+            );
+            let after_retry_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
+                .lifecycle_inflight
+                .iter()
+                .filter(|(_, entry)| entry.resolve)
+                .map(|(effect, entry)| (*effect, entry.operation))
+                .collect();
+            assert_eq!(
+                after_retry_probes, initial_probes,
+                "10 s retry must not admit extra probes or erase live correlations while writer holds 4"
+            );
+
+            // Check 2 (late terminal Persist replies settle the 4 probed opens):
+            // core `probing` drops to 0, yet writer admission still holds the
+            // remaining opens' probes at 4 until the writer finishes one.
+            for op in &probed_ops {
+                let reply = held_persists.remove(op).expect("held Persist reply");
+                relay_control_reply(runtime, reply);
+            }
+            runtime.drain_inputs().unwrap();
+            for due in runtime.timers.values_mut() {
+                *due = Instant::now();
+            }
+            runtime.due_deadlines().unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            assert_eq!(
+                runtime.writer.lifecycle_resolve_pending(),
+                LIFECYCLE_RESOLVE_IN_FLIGHT,
+                "writer still holds all 4 unfinished probes"
+            );
+            assert!(
+                runtime
+                    .owner
+                    .outbox()
+                    .pending()
+                    .any(|e| matches!(e.effect(), Effect::ResolveAndFence { .. })),
+                "fifth open's probe must wait in outbox while writer holds 4"
+            );
+            assert!(
+                runtime
+                    .lifecycle_inflight
+                    .values()
+                    .filter(|entry| entry.resolve)
+                    .count()
+                    == 0,
+                "terminal Persist replies reclaimed superseded entries while writer credit stays 4"
+            );
+
+            // Check 3 (release 1 probe at writer): freeing one writer slot
+            // admits exactly one waiting probe for an unsettled open.
+            std::fs::write(&release_one, b"").unwrap();
+            let deadline = Instant::now() + PATIENCE;
+            let mut newly_admitted = Vec::new();
+            while newly_admitted.is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "releasing one held probe must admit the waiting fifth probe"
+                );
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                newly_admitted = runtime
+                    .lifecycle_inflight
+                    .iter()
+                    .filter(|(eid, entry)| entry.resolve && !initial_probes.contains_key(eid))
+                    .map(|(eid, entry)| (*eid, entry.operation))
+                    .collect();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(newly_admitted.len(), 1);
+            assert!(!probed_ops.contains(&newly_admitted[0].1));
+
+            // Release the writer completely and drain all remaining opens.
+            std::fs::remove_file(&hold_file).unwrap();
+            for reply in held_persists.into_values() {
+                relay_control_reply(runtime, reply);
+            }
+            until_timed(runtime, |r| {
+                !r.owner.session_status().lifecycle_pending
+                    && r.lifecycle_inflight.is_empty()
+                    && r.writer.lifecycle_resolve_pending() == 0
+            });
+        },
+    );
+}
+
+/// A stale lifecycle `ResolveAndFence` held in the outbox behind blocked
+/// business output stays classified as a lifecycle resolve (and is dropped
+/// without hitting the business writer) even after >128 priority lifecycle
+/// completions evict its operation from the bounded `Finished` ring.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() {
+    let controls = Directory::new();
+    let hold_probe = controls.0.join("hold-lifecycle-resolve");
+    let held_probe = controls.0.join("held-lifecycle-resolve");
+    with_runtime_sessions(
+        512,
+        200,
+        TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap())),
+        Hooks {
+            directory: Some(controls.0.clone()),
+            pause: vec![],
+        },
+        |runtime, directory| {
+            // 1) Block ordinary `Outbox::dispatch` with a single queued
+            // business Persist while keeping `inflight_route_ops` empty so
+            // priority lifecycle controls continue unimpeded.
+            let (pub_gen, _pub_client) = connected(runtime, b"evict-pub");
+            let saved_in_flight = runtime.limits.in_flight;
+            runtime.limits.in_flight = 0;
+            runtime.packet(pub_gen, 0x32, publish_body(1)).unwrap();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            assert!(
+                runtime
+                    .owner
+                    .outbox()
+                    .pending()
+                    .any(|e| matches!(e.effect(), Effect::Persist { .. })),
+                "a blocked business Persist must sit at the front of Outbox::dispatch"
+            );
+
+            // 2) Submit 5 opens with held Persist replies and hold the writer
+            // on ResolveAndFence so the 5th open's probe waits in the outbox
+            // behind the blocked business Persist and enters
+            // `outbox_lifecycle_resolves`.
+            let mut held_opens = Vec::new();
+            for n in 0..5 {
+                let (g, c) = peer(runtime);
+                runtime
+                    .connect(g, connect_packet(format!("evict-init-{n}").as_bytes()))
+                    .unwrap();
+                held_opens.push((g, c));
+            }
+            let mut raw = Vec::new();
+            let deadline = Instant::now() + PATIENCE;
+            while raw.len() < 5 {
+                assert!(Instant::now() < deadline);
+                drain_barriers_holding_lifecycle(runtime, &mut raw);
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut by_op = std::collections::BTreeMap::new();
+            for reply in raw {
+                let ControlResponse::Lifecycle { operation, .. } = reply else {
+                    panic!("expected Persist reply");
+                };
+                by_op.insert(operation, reply);
+            }
+
+            struct RemoveOnDrop(std::path::PathBuf);
+            impl Drop for RemoveOnDrop {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
+            std::fs::write(&hold_probe, b"").unwrap();
+            let hold_guard = RemoveOnDrop(hold_probe.clone());
+            for due in runtime.timers.values_mut() {
+                *due = Instant::now();
+            }
+            let deadline = Instant::now() + PATIENCE;
+            while runtime.writer.lifecycle_resolve_pending() < LIFECYCLE_RESOLVE_IN_FLIGHT
+                || !held_probe.exists()
+            {
+                assert!(Instant::now() < deadline);
+                runtime.due_deadlines().unwrap();
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            let probed_ops: std::collections::BTreeSet<OperationId> = runtime
                 .lifecycle_inflight
                 .values()
                 .filter(|entry| entry.resolve)
-                .count(),
-            LIFECYCLE_RESOLVE_IN_FLIGHT,
-            "late Persist replies must not clear unanswered probe slots"
-        );
+                .map(|entry| entry.operation)
+                .collect();
+            assert_eq!(probed_ops.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
+            let unprobed_op = by_op
+                .keys()
+                .copied()
+                .find(|op| !probed_ops.contains(op))
+                .expect("5th open must remain unprobed while 4 probes fill the core cap");
 
-        // Advance past the next open_resolution_delay so the remaining 4 opens
-        // emit ResolveAndFence in the core; writer admission must hold them in
-        // the outbox while all 4 probe slots remain occupied.
-        let deadline = Instant::now() + PATIENCE;
-        while !runtime
-            .owner
-            .outbox()
-            .pending()
-            .any(|e| matches!(e.effect(), Effect::ResolveAndFence { .. }))
-        {
-            assert!(
-                Instant::now() < deadline,
-                "fifth open must queue ResolveAndFence"
-            );
+            // Settle one probed open via its late Persist reply so the core
+            // releases a probing slot while the writer still holds all 4
+            // probes; the 5th open then emits ResolveAndFence into the outbox
+            // and blocks on the writer-side cap behind the business Persist.
+            let first_probed = *probed_ops.iter().next().unwrap();
+            let first_reply = by_op.remove(&first_probed).unwrap();
+            relay_control_reply(runtime, first_reply);
+            runtime.drain_inputs().unwrap();
+            for due in runtime.timers.values_mut() {
+                *due = Instant::now();
+            }
             runtime.due_deadlines().unwrap();
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
-            thread::sleep(Duration::from_millis(1));
-        }
-        let current_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
-            .lifecycle_inflight
-            .iter()
-            .filter(|(_, entry)| entry.resolve)
-            .map(|(effect, entry)| (*effect, entry.operation))
-            .collect();
-        assert_eq!(
-            current_probes, initial_probes,
-            "no fifth probe may be admitted while four remain unanswered"
-        );
-        assert!(
-            runtime
-                .writer
-                .threaded_mut()
-                .control_receiver
-                .try_recv()
-                .is_err(),
-            "writer must receive no fifth probe while four remain unanswered"
-        );
 
-        // Free one probe slot: the waiting fifth probe must be admitted next
-        // and resolve its operation.
-        relay_control_reply(runtime, held_probes.remove(0));
-        runtime.drain_inputs().unwrap();
-        runtime.dispatch().unwrap();
-        let after_free: std::collections::BTreeMap<EffectId, OperationId> = runtime
-            .lifecycle_inflight
-            .iter()
-            .filter(|(_, entry)| entry.resolve)
-            .map(|(effect, entry)| (*effect, entry.operation))
-            .collect();
-        assert_eq!(after_free.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
-        let newly_admitted: Vec<(EffectId, OperationId)> = after_free
-            .iter()
-            .filter(|(effect, _)| !initial_probes.contains_key(effect))
-            .map(|(effect, op)| (*effect, *op))
-            .collect();
-        assert_eq!(
-            newly_admitted.len(),
-            1,
-            "freeing one place must admit the waiting fifth probe"
-        );
-        assert!(
-            !probed_ops.contains(&newly_admitted[0].1),
-            "fifth probe must belong to a waiting open"
-        );
+            let stale_effect_id = runtime
+                .owner
+                .outbox()
+                .pending()
+                .find_map(|e| match e.effect() {
+                    Effect::ResolveAndFence { operation } if *operation == unprobed_op => {
+                        Some(e.id())
+                    }
+                    _ => None,
+                })
+                .expect("5th lifecycle probe must wait in outbox behind blocked business Persist");
+            let stale_op = unprobed_op;
+            assert!(runtime.outbox_lifecycle_resolves.contains(&stale_effect_id));
 
-        // Drain the remaining held probe replies and let the remaining opens finish.
-        for reply in held_probes {
-            relay_control_reply(runtime, reply);
-        }
-        until_timed(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
-        });
-        for reply in held_persists.into_values() {
-            relay_control_reply(runtime, reply);
-        }
-        until_timed(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
-        });
-    });
+            // 3) Settle `stale_op` and release probes while keeping ordinary
+            // `Outbox::dispatch` blocked (`limits.in_flight == 0`): priority
+            // lifecycle completions run via `dispatch_session_controls` and
+            // evict `stale_op` from the 128-slot `finished` ring while
+            // `stale_effect_id` stays trapped in Outbox behind the business Persist.
+            let stale_reply = by_op.remove(&stale_op).unwrap();
+            relay_control_reply(runtime, stale_reply);
+            for reply in by_op.into_values() {
+                relay_control_reply(runtime, reply);
+            }
+            drop(hold_guard);
+            until_timed(runtime, |r| {
+                !r.owner.session_status().lifecycle_pending
+                    && r.lifecycle_inflight.is_empty()
+                    && r.writer.lifecycle_resolve_pending() == 0
+            });
+            assert_eq!(
+                resolutions_of(directory, stale_op),
+                0,
+                "unsubmitted 5th probe must have zero resolutions before outbox drains"
+            );
+
+            // 66 Open + Detach pairs of finite-expiry sessions (`SessionExpiry::After(60)`):
+            // neither `Open` nor `Detach` mutates routes; 66 `CONNACK`s fit easily
+            // inside the 128-slot outbox while 66 * 2 = 132 > 128 `Finished`
+            // records evict `stale_op` from the bounded `finished` ring.
+            for n in 0..66 {
+                let name = format!("evict-churn-{n}");
+                let (g, _c) = peer(runtime);
+                let mut pkt = connect_packet(name.as_bytes());
+                pkt.expiry = SessionExpiry::After(60);
+                runtime.connect(g, pkt).unwrap();
+                until_timed(runtime, |r| {
+                    r.sessions.contains_key(name.as_bytes())
+                        && !r.owner.session_status().lifecycle_pending
+                        && r.lifecycle_inflight.is_empty()
+                });
+                runtime.close(g, "done").unwrap();
+                until_timed(runtime, |r| {
+                    !r.owner.session_status().lifecycle_pending
+                        && r.lifecycle_inflight.is_empty()
+                        && r.closing_inputs.is_empty()
+                        && !r.peers.contains_key(&g)
+                });
+            }
+            assert!(
+                !runtime.owner.is_finished_operation(stale_op),
+                "stale_op must have been evicted from the bounded finished ring"
+            );
+            assert!(
+                runtime
+                    .owner
+                    .outbox()
+                    .pending()
+                    .any(|e| e.id() == stale_effect_id),
+                "stale probe must still sit in outbox behind blocked business Persist"
+            );
+
+            // 4) Unblock ordinary business output: Outbox::dispatch now visits
+            // `stale_effect_id` and must drop it via `outbox_lifecycle_resolves`
+            // without sending it to the business writer.
+            runtime.limits.in_flight = saved_in_flight;
+            until_timed(runtime, |r| {
+                r.inflight.is_empty() && r.owner.outbox().is_empty()
+            });
+            assert_eq!(
+                resolutions_of(directory, stale_op),
+                0,
+                "stale lifecycle probe must never fall through to the business writer after finished eviction"
+            );
+            assert!(!runtime.outbox_lifecycle_resolves.contains(&stale_effect_id));
+        },
+    );
 }
 
 /// Same-ClientID reconnect started *while* the old Will open's reconciliation

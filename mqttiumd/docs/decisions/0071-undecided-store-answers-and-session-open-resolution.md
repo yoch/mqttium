@@ -102,19 +102,22 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     open finding all four places taken keeps its permission and retries at its
     next `open_resolution_delay` without head-of-line blocking the FIFO effect
     box), and **bounded at writer admission** (`LIFECYCLE_RESOLVE_IN_FLIGHT =
-    PROMPT_OPEN_RESOLUTIONS = 4`) in a reserved recovery pool separate from the
-    16 `LIFECYCLE_IN_FLIGHT` `Persist` slots. Reserving recovery capacity
-    ensures 16 permanently lost `Persist` replies can never starve
-    reconciliation; once a terminal outcome settles an operation, superseded
-    `Persist` entries for that operation are reclaimed (and any late reply is
-    absorbed as stale), while still-unanswered `ResolveAndFence` probes stay
-    counted until their own writer reply arrives (so a late terminal `Persist`
-    reply cannot raise unanswered probes at the writer above four). Under
-    sustained writer pressure (or while waiting for lifecycle room, since
-    `CONNECT_DEADLINE` runs from transport acceptance while
-    `open_resolution_delay` runs from writer acceptance), the one-shot probe
-    may still miss the 3 s `connect_deadline`, in which case the peer falls
-    back cleanly to silent close while reconciliation completes in background.
+    PROMPT_OPEN_RESOLUTIONS = 4`) by a writer-side atomic pending counter
+    separate from the 16 `LIFECYCLE_IN_FLIGHT` `Persist` slots. Reserving
+    recovery capacity ensures 16 permanently lost `Persist` replies can never
+    starve reconciliation; writer recovery credit releases as soon as the writer
+    finishes executing each `ResolveAndFence` (independent of lossy outcome
+    replies), so four permanently lost probe replies never pin recovery slots
+    or stall unrelated outbox work, while four genuinely unfinished probes held
+    at the writer cap admission across late `Persist` replies and 10 s retries.
+    Once a terminal outcome settles an operation, superseded entries for that
+    operation in `lifecycle_inflight` are reclaimed (and any late reply is
+    absorbed as stale). Under sustained writer pressure (or while waiting for
+    lifecycle room, since `CONNECT_DEADLINE` runs from transport acceptance
+    while `open_resolution_delay` runs from writer acceptance), the one-shot
+    probe may still miss the 3 s `connect_deadline`, in which case the peer
+    falls back cleanly to silent close while reconciliation completes in
+    background.
   - Any subsequent unresolved attempts retain the 10 s `resolution_delay`
     backoff, and undecided resolve answers are logged under the bounded
     `store_result_undecided` event with kind `resolve` and cause

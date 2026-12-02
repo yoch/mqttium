@@ -293,6 +293,9 @@ struct PeerCold {
     /// observes at least this sequence so earlier completions never close early.
     closing_write_seq: u64,
     uncorrelated_complete_seen: u64,
+    /// Set once `uncorrelated_complete_seen >= closing_write_seq` while
+    /// `closing.is_some()`, persisting retirement across TLS deferral passes.
+    closing_flushed: bool,
     deferred_publish: Option<DeferredPublish>,
     /// The packets read past `deferred_publish`, in their order, with their
     /// bytes counted.
@@ -319,6 +322,7 @@ impl PeerCold {
             && self.requests.is_none()
             && self.closing.is_none()
             && self.uncorrelated_complete_seen == 0
+            && !self.closing_flushed
             && self.deferred_publish.is_none()
             && self.behind.is_empty()
             && self.blocked_output.is_none()
@@ -335,6 +339,7 @@ impl PeerCold {
             || self.requests.is_some()
             || self.blocked_output.is_some()
             || self.closing.is_some()
+            || self.closing_flushed
     }
 
     #[inline]
@@ -940,7 +945,11 @@ struct Runtime<'a> {
     inflight_route_ops: ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: BTreeMap<EffectId, LifecycleFlight>,
     scratch_lifecycle_ops: Vec<OperationId>,
-    scratch_stale_resolves: Vec<OperationId>,
+    /// Lifecycle/Will `ResolveAndFence` effect IDs currently tracked in the
+    /// core's outbox: preserved until removed from the outbox so a stale
+    /// lifecycle probe never falls through to the business lane even if its
+    /// `Finished` record is evicted from the bounded finished ring.
+    outbox_lifecycle_resolves: BTreeSet<EffectId>,
     last_session_change: Option<OperationId>,
     batch_session_changes: Vec<OperationId>,
     session_cardinality_dirty: bool,
@@ -3295,7 +3304,7 @@ impl Runtime<'_> {
                         inflight_route_ops: &mut self.inflight_route_ops,
                         lifecycle_inflight: &mut self.lifecycle_inflight,
                         lifecycle_ops: &[],
-                        stale_resolves: &[],
+                        outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
                         will_operation: None,
                         will_reads: &mut self.will_reads,
                         work_reads: &mut self.work_reads,
@@ -4157,14 +4166,14 @@ impl Runtime<'_> {
         }
         self.owner
             .copy_lifecycle_ops(&mut self.scratch_lifecycle_ops);
-        self.scratch_stale_resolves.clear();
+        let will_op = self.owner.will_dispatch().map(|(op, _)| op);
         for pending in self.owner.outbox().pending() {
             if let Effect::ResolveAndFence { operation } = pending.effect()
-                && !self.scratch_lifecycle_ops.contains(operation)
-                && self.owner.will_dispatch().map(|(op, _)| op) != Some(*operation)
-                && self.owner.is_finished_operation(*operation)
+                && (self.scratch_lifecycle_ops.contains(operation)
+                    || will_op == Some(*operation)
+                    || self.owner.is_finished_operation(*operation))
             {
-                self.scratch_stale_resolves.push(*operation);
+                self.outbox_lifecycle_resolves.insert(pending.id());
             }
         }
         let shards_active = self.shards.is_some();
@@ -4178,8 +4187,8 @@ impl Runtime<'_> {
             inflight_route_ops: &mut self.inflight_route_ops,
             lifecycle_inflight: &mut self.lifecycle_inflight,
             lifecycle_ops: &self.scratch_lifecycle_ops,
-            stale_resolves: &self.scratch_stale_resolves,
-            will_operation: self.owner.will_dispatch().map(|(op, _)| op),
+            outbox_lifecycle_resolves: &mut self.outbox_lifecycle_resolves,
+            will_operation: will_op,
             will_reads: &mut self.will_reads,
             work_reads: &mut self.work_reads,
             bindings: &self.cached_bindings,
@@ -4393,12 +4402,13 @@ impl Runtime<'_> {
                         !matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown));
                     if terminal {
                         // A terminal lifecycle outcome settles this operation:
-                        // reclaim any superseded Persist entry whose reply was
-                        // lost so future opens are never starved, while keeping
-                        // still-unanswered ResolveAndFence probes counted until
-                        // their own writer reply arrives (ADR 0071).
+                        // reclaim every superseded Persist or ResolveAndFence
+                        // entry for it in `lifecycle_inflight`. Writer-side
+                        // recovery credit is tracked independently by
+                        // `StoreHandle::lifecycle_resolve_pending()` until the
+                        // writer finishes executing each probe (ADR 0071).
                         self.lifecycle_inflight
-                            .retain(|_, entry| entry.operation != operation || entry.resolve);
+                            .retain(|_, entry| entry.operation != operation);
                     }
                     if matches!(
                         reply,
@@ -4987,7 +4997,7 @@ impl Runtime<'_> {
             .get(connect.client_id.as_slice())
             .and_then(|session| self.owner.connection_of(session.id));
         if let Some(old) = old.filter(|old| *old != generation) {
-            self.start_takeover(old)?;
+            self.ensure_takeover_closing(old)?;
         }
         self.will_connects.insert(
             generation,
@@ -5001,6 +5011,20 @@ impl Runtime<'_> {
         );
         self.pump_will_connects()?;
         Ok(())
+    }
+    /// Idempotent takeover close: if `old` is already flushing a terminal
+    /// closing frame (`closing().is_some()`), leave that flush intact so a
+    /// second overlapping takeover does not try to enqueue onto the sealed
+    /// outgoing lane and abort the incumbent's queued `DISCONNECT 0x8e`.
+    fn ensure_takeover_closing(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
+        if self
+            .peers
+            .get(&old)
+            .is_some_and(|peer| peer.closing().is_some())
+        {
+            return Ok(());
+        }
+        self.start_takeover(old)
     }
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
         // The old transport closes before the new Will/Open can be accepted.
@@ -5093,7 +5117,7 @@ impl Runtime<'_> {
                     .get_mut(&connection)
                     .expect("pending connect")
                     .previous = Some(old);
-                self.start_takeover(old)?;
+                self.ensure_takeover_closing(old)?;
                 continue;
             }
             let pending = self
@@ -6460,6 +6484,17 @@ impl Runtime<'_> {
                             self.close(generation, code)?;
                         }
                     }
+                    if tls
+                        && tls_close.is_none()
+                        && let Some((code, _)) = self
+                            .peers
+                            .get(&generation)
+                            .and_then(|peer| peer.cold.as_deref())
+                            .filter(|cold| cold.closing_flushed)
+                            .and_then(|cold| cold.closing)
+                    {
+                        tls_close = Some(code);
+                    }
                     // A TLS write terminal can precede a decoded normal DISCONNECT.
                     // Defer this close until the ordered input terminal. Keep running
                     // connection deadlines while earlier input is held behind Open.
@@ -6689,10 +6724,8 @@ impl Runtime<'_> {
         let closing = p.closing();
         let capacity_wait = p.cold.as_deref().and_then(|c| c.capacity_wait);
         let last_heard_or_pkt = p.last_heard_or_packet(self.started);
-        let expired = if let Some((code, since)) = closing
-            && now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK
-        {
-            Some(code)
+        let expired = if let Some((code, since)) = closing {
+            (now.saturating_duration_since(since) > CLOSE_FLUSH_FALLBACK).then_some(code)
         } else if (p.pending || !p.connected)
             && now.saturating_duration_since(p.created_instant(self.started)) > CONNECT_DEADLINE
         {
@@ -6901,6 +6934,7 @@ impl Runtime<'_> {
                             if let Some((code, _)) = cold.closing
                                 && cold.uncorrelated_complete_seen >= cold.closing_write_seq
                             {
+                                cold.closing_flushed = true;
                                 tls_close = Some(code);
                             }
                         }
@@ -7504,7 +7538,7 @@ struct Sink<'a, 'b> {
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
     lifecycle_inflight: &'a mut BTreeMap<EffectId, LifecycleFlight>,
     lifecycle_ops: &'a [OperationId],
-    stale_resolves: &'a [OperationId],
+    outbox_lifecycle_resolves: &'a mut BTreeSet<EffectId>,
     will_operation: Option<OperationId>,
     will_reads: &'a mut Option<EffectId>,
     work_reads: &'a mut ScopedSeqMap<EffectId, SessionId>,

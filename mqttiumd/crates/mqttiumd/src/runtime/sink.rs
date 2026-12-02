@@ -51,12 +51,12 @@ impl Sink<'_, '_> {
             _ => unreachable!("lifecycle effect classified by caller"),
         };
         if is_resolve {
-            let other_resolves = self
-                .lifecycle_inflight
-                .values()
-                .filter(|entry| entry.resolve && entry.operation != operation_id)
-                .count();
-            if other_resolves >= LIFECYCLE_RESOLVE_IN_FLIGHT {
+            // Writer-side recovery credit: counts every ResolveAndFence
+            // currently queued for or executing inside the writer thread,
+            // across all operations and retry deadlines, and releases as soon
+            // as the writer finishes executing each probe (independent of
+            // lossy outcome replies).
+            if self.writer.lifecycle_resolve_pending() >= LIFECYCLE_RESOLVE_IN_FLIGHT {
                 return SubmitResult::NotSubmitted {
                     effect,
                     reason: SubmitBlock::InFlightLimit,
@@ -88,11 +88,22 @@ impl Sink<'_, '_> {
             Ok(()) => {
                 self.wake_control = true;
                 if is_resolve {
-                    // Reclaim any superseded earlier probe of this same
-                    // operation whose reply was lost; a late reply is absorbed
-                    // as stale when it arrives.
-                    self.lifecycle_inflight
-                        .retain(|_, entry| !(entry.resolve && entry.operation == operation_id));
+                    self.outbox_lifecycle_resolves.remove(&id);
+                    // Keep up to `RECENT_RESOLUTIONS` resolve correlations per
+                    // operation (matching `owner::Answers`) without erasing a
+                    // live recent probe's correlation on retry.
+                    let existing_resolves: Vec<EffectId> = self
+                        .lifecycle_inflight
+                        .iter()
+                        .filter(|(_, entry)| entry.resolve && entry.operation == operation_id)
+                        .map(|(eid, _)| *eid)
+                        .collect();
+                    let keep = mqttiumd_core::owner::RECENT_RESOLUTIONS.saturating_sub(1);
+                    if existing_resolves.len() > keep {
+                        for stale_id in &existing_resolves[..existing_resolves.len() - keep] {
+                            self.lifecycle_inflight.remove(stale_id);
+                        }
+                    }
                 }
                 self.lifecycle_inflight.insert(
                     id,
@@ -1252,11 +1263,11 @@ impl Sink<'_, '_> {
             {
                 self.submit_lifecycle(effect)
             }
-            Effect::ResolveAndFence { operation } if self.stale_resolves.contains(operation) => {
+            Effect::ResolveAndFence { .. } if self.outbox_lifecycle_resolves.remove(&id) => {
                 // Already settled (e.g. a late Persist reply finished the
                 // operation while this ResolveAndFence waited in the outbox):
                 // drop it rather than routing a stale lifecycle probe onto the
-                // business lane.
+                // business lane, even if its Finished record was evicted.
                 let _ = effect.into_parts();
                 SubmitResult::Accepted
             }

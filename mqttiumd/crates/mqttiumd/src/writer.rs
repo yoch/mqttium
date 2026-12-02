@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, TryRecvError, TrySendError},
 };
 use std::thread::{self, JoinHandle};
@@ -862,6 +862,10 @@ pub struct Writer {
     /// reactor can skip empty 100 ms `MessageExpiry` sweeps without waking
     /// the writer thread or starving write batches on the control lane.
     has_expiring: Arc<AtomicBool>,
+    /// Number of owner-0 lifecycle `ResolveAndFence` requests currently queued
+    /// for or executing inside the writer thread, decremented as soon as the
+    /// writer finishes each request (independent of lossy outcome replies).
+    lifecycle_resolve_pending: Arc<AtomicUsize>,
     shard_handles: Vec<ShardStoreHandle>,
     /// Close the request and control lanes of every delivery shard
     /// (`Self::close_shard_lanes`).
@@ -1007,6 +1011,8 @@ impl Writer {
         let wake = crate::wake::Wake::new();
         let has_expiring = Arc::new(AtomicBool::new(true));
         let worker_has_expiring = Arc::clone(&has_expiring);
+        let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
+        let worker_resolve_pending = Arc::clone(&lifecycle_resolve_pending);
 
         let mut lanes = Vec::with_capacity(1 + extra_owners);
         lanes.push(OwnerLane {
@@ -1258,9 +1264,23 @@ impl Writer {
                                     }
                                 }
                                 Ok(request) => {
+                                    let _resolve_done = (idx == 0
+                                        && matches!(
+                                            &request,
+                                            ControlRequest::Lifecycle(e)
+                                                if matches!(
+                                                    e.effect(),
+                                                    Effect::ResolveAndFence { .. }
+                                                )
+                                        ))
+                                    .then(|| ResolveCreditRelease {
+                                        pending: &worker_resolve_pending,
+                                        wake: &lane.wake,
+                                    });
                                     let reply = control_response(
                                         &mut store, request, &events, &hooks, &cancel, &mut state,
                                     );
+                                    drop(_resolve_done);
                                     worker_has_expiring.store(
                                         store.has_expiring_publications(),
                                         Ordering::Release,
@@ -1607,6 +1627,7 @@ impl Writer {
             boot: brx,
             wake,
             has_expiring,
+            lifecycle_resolve_pending,
             shard_handles,
             shard_closers,
             handle: Some(handle),
@@ -1984,12 +2005,36 @@ impl StoreHandle<'_> {
         }
     }
 
+    pub(crate) fn lifecycle_resolve_pending(&self) -> usize {
+        match self {
+            Self::Threaded(writer) => writer.lifecycle_resolve_pending.load(Ordering::Acquire),
+            Self::Direct(_) => 0,
+        }
+    }
+
     pub(crate) fn try_send_control(
         &mut self,
         request: ControlRequest,
     ) -> Result<(), TrySendError<ControlRequest>> {
         match self {
-            Self::Threaded(writer) => writer.control_sender.try_send(request),
+            Self::Threaded(writer) => {
+                let is_resolve = matches!(
+                    &request,
+                    ControlRequest::Lifecycle(e) if matches!(e.effect(), Effect::ResolveAndFence { .. })
+                );
+                if is_resolve {
+                    writer
+                        .lifecycle_resolve_pending
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                let res = writer.control_sender.try_send(request);
+                if res.is_err() && is_resolve {
+                    writer
+                        .lifecycle_resolve_pending
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
+                res
+            }
             Self::Direct(direct) => {
                 direct.exec_control(request);
                 Ok(())
@@ -2002,7 +2047,24 @@ impl StoreHandle<'_> {
         request: ControlRequest,
     ) -> Result<(), TrySendError<ControlRequest>> {
         match self {
-            Self::Threaded(writer) => writer.control_sender.try_send_quiet(request),
+            Self::Threaded(writer) => {
+                let is_resolve = matches!(
+                    &request,
+                    ControlRequest::Lifecycle(e) if matches!(e.effect(), Effect::ResolveAndFence { .. })
+                );
+                if is_resolve {
+                    writer
+                        .lifecycle_resolve_pending
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+                let res = writer.control_sender.try_send_quiet(request);
+                if res.is_err() && is_resolve {
+                    writer
+                        .lifecycle_resolve_pending
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
+                res
+            }
             Self::Direct(direct) => {
                 direct.exec_control(request);
                 Ok(())
@@ -3286,6 +3348,10 @@ fn control_response(
         }
         ControlRequest::Lifecycle(effect) => {
             #[cfg(feature = "test-hooks")]
+            if matches!(effect.effect(), Effect::ResolveAndFence { .. }) {
+                hold_lifecycle_resolve(hooks);
+            }
+            #[cfg(feature = "test-hooks")]
             let failed = fail_lifecycle_medium(store, hooks, effect.effect());
             let response =
                 business_response(store, Request::Effect(effect), events, hooks, cancel, state);
@@ -3426,6 +3492,38 @@ fn fail_lifecycle_medium(store: &mut StoreBackend, hooks: &Hooks, effect: &Effec
         sqlite.set_durability(mqttiumd_store_api::Durability::Failing);
     }
     fail
+}
+
+struct ResolveCreditRelease<'a> {
+    pending: &'a AtomicUsize,
+    wake: &'a crate::wake::Wake,
+}
+
+impl Drop for ResolveCreditRelease<'_> {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        self.wake.wake();
+    }
+}
+
+/// A test run can hold the worker before each lifecycle `ResolveAndFence`:
+/// while `hold-lifecycle-resolve` exists the worker marks
+/// `held-lifecycle-resolve` and waits for a `release-lifecycle-resolve` token,
+/// which it consumes.
+#[cfg(feature = "test-hooks")]
+fn hold_lifecycle_resolve(hooks: &Hooks) {
+    let Some(directory) = hooks.directory.as_ref() else {
+        return;
+    };
+    let held = directory.join("held-lifecycle-resolve");
+    while directory.join("hold-lifecycle-resolve").exists() {
+        let _ = std::fs::write(&held, b"");
+        if consume_file(&directory.join("release-lifecycle-resolve")) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let _ = std::fs::remove_file(&held);
 }
 
 /// A test run can hold the worker before each ordinary command it serves:

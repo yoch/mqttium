@@ -282,7 +282,7 @@ fn with_runtime_at(
         inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
         scratch_lifecycle_ops: Vec::new(),
-        scratch_stale_resolves: Vec::new(),
+        outbox_lifecycle_resolves: BTreeSet::new(),
         last_session_change: None,
         batch_session_changes: Vec::new(),
         session_cardinality_dirty: false,
@@ -8816,15 +8816,18 @@ fn a_disconnect_cannot_raise_a_zero_session_expiry_whatever_its_reason() {
     }
 }
 
-/// A queued terminal `DISCONNECT` frame must not be shut down early by the old
-/// 300 ms close grace before the reactor writes it: graceful retirement waits
-/// for that terminal frame's own `Written::Terminal` completion, while a
-/// genuinely stalled socket still retires past `CLOSE_FLUSH_FALLBACK`.
+/// A queued terminal `DISCONNECT` frame must not be shut down early by an
+/// earlier anonymous completion or by the old 300 ms close grace before the
+/// reactor writes it: graceful retirement waits for that terminal frame's own
+/// `Written::Complete` receipt (retiring immediately, well before fallback),
+/// while a genuinely stalled socket still retires past `CLOSE_FLUSH_FALLBACK`.
 #[test]
 fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_completion() {
     with_runtime(128, |runtime, _| {
-        // 1) Delayed reactor flush (> 300 ms): peer stays alive until output
-        // resumes, client receives DISCONNECT 0x82, and peer retires cleanly.
+        // 1) Earlier anonymous completion delivered while terminal 0xe0 is held,
+        // plus delayed reactor flush (> 300 ms): peer stays alive until output
+        // resumes, client receives DISCONNECT 0x82, and peer retires immediately
+        // on its own completion (well before CLOSE_FLUSH_FALLBACK).
         let (generation, mut client) = peer(runtime);
         let mut connect = connect_packet(b"flush-before-close");
         connect.expiry = SessionExpiry::OnDisconnect;
@@ -8833,6 +8836,28 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
         assert_eq!(read_frame(&mut client).0, 0x20);
         until(runtime, |r| !r.peers[&generation].io.has_pending_written());
 
+        // Enqueue an earlier anonymous PINGRESP with WriteReport::Complete and
+        // wait for the reactor to queue its Written::Complete BEFORE collecting.
+        runtime.peers[&generation]
+            .io
+            .try_send_outgoing(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                report: net::WriteReport::Complete,
+            })
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.peers[&generation].io.has_pending_written() {
+            assert!(
+                Instant::now() < deadline,
+                "earlier anonymous write must complete"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Now hold output and enqueue the terminal DISCONNECT 0x82.
         runtime.peers[&generation].io.hold_output(true);
         runtime
             .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
@@ -8840,6 +8865,13 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
         assert!(
             runtime.peers[&generation].closing().is_some(),
             "forbidden expiry DISCONNECT queues terminal close"
+        );
+        // Drain the earlier anonymous completion while 0xe0 is still held:
+        // "close on any completion" would wrongly close the peer here.
+        runtime.connections().unwrap();
+        assert!(
+            runtime.peers.contains_key(&generation),
+            "earlier anonymous completion must not close the peer ahead of terminal 0xe0"
         );
         // Advance peer_deadline_check past 300 ms while 0xe0 is still queued.
         runtime
@@ -8855,13 +8887,20 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
             "queued terminal 0xe0 must not be aborted at 350 ms"
         );
 
+        let released_at = Instant::now();
         runtime.peers[&generation].io.hold_output(false);
+        assert_eq!(served_frame(runtime, &mut client), (0xd0, vec![]));
         assert_eq!(served_frame(runtime, &mut client), (0xe0, vec![0x82, 0]));
         until(runtime, |r| {
             !r.peers.contains_key(&generation)
                 && !r.owner.session_status().lifecycle_pending
                 && r.lifecycle_inflight.is_empty()
         });
+        assert!(
+            released_at.elapsed() < CLOSE_FLUSH_FALLBACK,
+            "peer must retire on its terminal frame completion, not wait for CLOSE_FLUSH_FALLBACK ({:?})",
+            released_at.elapsed()
+        );
 
         // 2) Genuinely blocked output still retires past CLOSE_FLUSH_FALLBACK.
         let (stalled, mut stalled_client) = peer(runtime);
@@ -8887,6 +8926,172 @@ fn a_queued_terminal_disconnect_survives_past_300ms_and_retires_on_its_own_compl
             !runtime.peers.contains_key(&stalled),
             "genuinely blocked close must still retire past CLOSE_FLUSH_FALLBACK"
         );
+    });
+}
+
+/// An already-closing peer whose refusal CONNACK was queued just before the
+/// 3 s CONNECT deadline must not fall through to the CONNECT-deadline branch
+/// while below `CLOSE_FLUSH_FALLBACK`: once output resumes, the client reads
+/// the refusal bytes before EOF.
+#[test]
+fn a_queued_refusal_survives_past_connect_deadline_until_flushed() {
+    with_runtime(128, |runtime, _| {
+        let (refused, mut refused_client) = peer(runtime);
+        runtime.peers[&refused].io.hold_output(true);
+        // Send a CONNECT with unsupported protocol level (99) so the broker
+        // queues refusal CONNACK 0x84 on a still-unconnected peer.
+        runtime
+            .packet(
+                refused,
+                0x10,
+                vec![0, 4, b'M', b'Q', b'T', b'T', 99, 2, 0, 60, 0, 0, 1, b'a'],
+            )
+            .unwrap();
+        assert!(
+            runtime
+                .peers
+                .get(&refused)
+                .is_some_and(|p| !p.connected && p.closing().is_some()),
+            "refused CONNECT must queue terminal CONNACK while peer is not yet connected"
+        );
+        // Simulate a refusal queued 100 ms before CONNECT_DEADLINE (3 s)
+        // and a sweep 100 ms past CONNECT_DEADLINE: now - created > 3 s,
+        // while now - since = 200 ms < CLOSE_FLUSH_FALLBACK (2 s).
+        let created = runtime.peers[&refused].created_instant(runtime.started);
+        let queued_at = created + CONNECT_DEADLINE - Duration::from_millis(100);
+        runtime.peers.get_mut(&refused).unwrap().cold_mut().closing =
+            Some(("packet_refused", queued_at));
+        runtime
+            .peer_deadline_check(
+                refused,
+                created + CONNECT_DEADLINE + Duration::from_millis(100),
+                true,
+                false,
+            )
+            .unwrap();
+        assert!(
+            runtime.peers.contains_key(&refused),
+            "already-closing peer must not be aborted by CONNECT_DEADLINE"
+        );
+
+        runtime.peers[&refused].io.hold_output(false);
+        let (kind, body) = served_frame(runtime, &mut refused_client);
+        assert_eq!(kind, 0x20, "refusal CONNACK must arrive before EOF");
+        assert_eq!(
+            body[1], 0x01,
+            "Unacceptable Protocol Version refusal reason"
+        );
+        let mut eof = [0u8; 1];
+        refused_client.set_read_timeout(Some(PATIENCE)).unwrap();
+        until(runtime, |r| !r.peers.contains_key(&refused));
+        assert_eq!(refused_client.read(&mut eof).unwrap_or(0), 0);
+    });
+}
+
+/// Two overlapping takeovers of the same ClientID must be idempotent while the
+/// incumbent is already closing, preserving its queued `DISCONNECT 0x8e` until
+/// flushed instead of aborting the socket on the sealed FIFO.
+#[test]
+fn overlapping_takeovers_preserve_incumbent_disconnect_0x8e() {
+    with_runtime(128, |runtime, _| {
+        let (incumbent, mut inc_client) = connected(runtime, b"overlap-takeover");
+        until(runtime, |r| !r.peers[&incumbent].io.has_pending_written());
+        runtime.peers[&incumbent].io.hold_output(true);
+
+        let (rep1, _rep1_client) = peer(runtime);
+        let (rep2, _rep2_client) = peer(runtime);
+        runtime
+            .connect(rep1, connect_packet(b"overlap-takeover"))
+            .unwrap();
+        runtime
+            .connect(rep2, connect_packet(b"overlap-takeover"))
+            .unwrap();
+        assert!(
+            runtime
+                .peers
+                .get(&incumbent)
+                .is_some_and(|p| p.closing().is_some()),
+            "second overlapping takeover must keep incumbent flushing its queued 0x8e"
+        );
+
+        runtime.peers[&incumbent].io.hold_output(false);
+        assert_eq!(
+            served_frame(runtime, &mut inc_client),
+            (0xe0, vec![0x8e, 0]),
+            "incumbent must receive one complete DISCONNECT 0x8e"
+        );
+        until(runtime, |r| !r.peers.contains_key(&incumbent));
+        inc_client.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut extra = [0u8; 1];
+        assert_eq!(
+            inc_client.read(&mut extra).unwrap_or(0),
+            0,
+            "exactly one DISCONNECT 0x8e before EOF"
+        );
+    });
+}
+
+/// On TLS, when a terminal close completion arrives while an earlier frame
+/// fact is still queued in `terminal_inputs`, persisting `closing_flushed`
+/// across passes retires the quiet TLS connection immediately once that
+/// terminal input drains instead of waiting for `CLOSE_FLUSH_FALLBACK`.
+#[test]
+fn tls_flushed_terminal_close_retires_immediately_after_terminal_input_drains() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut tls_client) = tls_test_peer(runtime, directory);
+        let mut connect = connect_packet(b"tls-flushed-close");
+        connect.expiry = SessionExpiry::OnDisconnect;
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut tls_client).0, 0x20);
+        until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+
+        // Enqueue forbidden-expiry DISCONNECT so the TLS socket writes 0xe0.
+        runtime
+            .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
+            .unwrap();
+        assert_eq!(read_frame(&mut tls_client), (0xe0, vec![0x82, 0]));
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.peers[&generation].io.has_pending_written() {
+            assert!(Instant::now() < deadline, "TLS 0xe0 completion must arrive");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Collect the TLS terminal write completion without running the
+        // retirement tail (as happens when `connections()` defers on a blocked
+        // earlier frame fact in `terminal_inputs` and hits `continue`).
+        runtime
+            .peers
+            .get_mut(&generation)
+            .unwrap()
+            .cold_mut()
+            .closing = Some(("packet_refused", Instant::now()));
+        let code = runtime.collect_written(generation).unwrap();
+        assert_eq!(code, Some("packet_refused"));
+        assert!(
+            runtime.peers[&generation]
+                .cold
+                .as_deref()
+                .is_some_and(|c| c.closing_flushed),
+            "collect_written must persist closing_flushed across passes"
+        );
+
+        // With the socket completely quiet (`has_pending_written() == false`),
+        // the very next `connections()` pass must enter retirement immediately
+        // via persisted `closing_flushed` (well below 2 s fallback).
+        assert!(!runtime.peers[&generation].io.has_pending_written());
+        let retired_at = Instant::now();
+        runtime.pending_peers.insert(generation);
+        runtime.connections().unwrap();
+        assert!(
+            runtime
+                .peers
+                .get(&generation)
+                .is_none_or(|p| p.retire_code() == Some("packet_refused")),
+            "quiet TLS peer with persisted closing_flushed must start retiring on the next pass"
+        );
+        until(runtime, |r| !r.peers.contains_key(&generation));
+        assert!(retired_at.elapsed() < CLOSE_FLUSH_FALLBACK);
     });
 }
 
@@ -10014,7 +10219,7 @@ fn direct_runtime<'a>(
         inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
         scratch_lifecycle_ops: Vec::new(),
-        scratch_stale_resolves: Vec::new(),
+        outbox_lifecycle_resolves: BTreeSet::new(),
         last_session_change: None,
         batch_session_changes: Vec::new(),
         session_cardinality_dirty: false,
