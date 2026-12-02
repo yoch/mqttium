@@ -640,6 +640,9 @@ pub enum ControlRequest {
         reading: SessionClockReading,
     },
     Lifecycle(OwnedEffect),
+    /// Answered in the order of the control lane and touching no store:
+    /// its answer follows every answer to a request queued before it.
+    Barrier,
     Collect {
         effect: EffectId,
         collection: ReceiptCollection,
@@ -672,6 +675,7 @@ pub enum ControlResponse {
         reply: StoreReply,
     },
     Failed(Failure),
+    Barrier,
     Collected {
         effect: EffectId,
         collection: ReceiptCollection,
@@ -3376,6 +3380,7 @@ fn control_response(
                 }
             }
         }
+        ControlRequest::Barrier => ControlResponse::Barrier,
         ControlRequest::Closed(collection) => ControlResponse::Closed {
             collection,
             result: store

@@ -944,6 +944,8 @@ struct Runtime<'a> {
     /// correlation: every lifecycle answer goes to the owner, which judges
     /// it against the effects it retains (ADR 0071).
     lifecycle_inflight: BTreeMap<EffectId, OperationId>,
+    /// `ControlResponse::Barrier` answers received (shutdown only).
+    control_barriers_answered: u64,
     scratch_lifecycle_ops: Vec<OperationId>,
     /// Lifecycle/Will `ResolveAndFence` effect IDs currently tracked in the
     /// core's outbox: preserved until removed from the outbox so a stale
@@ -2287,6 +2289,14 @@ impl Runtime<'_> {
         for generation in generations {
             self.close(generation, "shutdown")?;
         }
+        // Completion also needs the answer of a control-lane barrier sent
+        // while everything else was complete and that stayed so: the writer
+        // answers the lane in order, so every lifecycle answer to a request
+        // queued before it (a resolution still executing included) has then
+        // reached the owner, which absorbed it or stopped on it. Its target
+        // count of barrier answers, and whether it is still valid.
+        let mut barrier: Option<(u64, bool)> = None;
+        let mut barriers_sent = self.control_barriers_answered;
         loop {
             self.writer_results()?;
             if self.shards.is_some() {
@@ -2320,7 +2330,39 @@ impl Runtime<'_> {
                 && self.frames.is_empty()
                 && self.timers.is_empty()
                 && self.owner.outbox().is_empty();
-            if complete {
+            let answered =
+                barrier.is_some_and(|(target, _)| self.control_barriers_answered >= target);
+            let mut barrier_holds = false;
+            if !complete {
+                match &mut barrier {
+                    Some(_) if answered => barrier = None,
+                    Some((_, valid)) => *valid = false,
+                    None => {}
+                }
+            } else {
+                match barrier {
+                    Some((_, true)) if answered => barrier_holds = true,
+                    Some(_) if answered => barrier = None,
+                    Some(_) => {}
+                    None => match self.writer.try_send_control(ControlRequest::Barrier) {
+                        Ok(()) => {
+                            barriers_sent += 1;
+                            barrier = Some((barriers_sent, true));
+                            self.events
+                                .emit(
+                                    "shutdown_control_barrier",
+                                    json!({"details": {"barrier": barriers_sent}}),
+                                )
+                                .map_err(event_failure)?;
+                        }
+                        Err(TrySendError::Full(_)) => {}
+                        Err(TrySendError::Disconnected(_)) => {
+                            return Err(Failure::plain("writer_control_disconnected"));
+                        }
+                    },
+                }
+            }
+            if complete && barrier_holds {
                 self.events
                     .emit(
                         "session_shutdown_completed",
@@ -2343,6 +2385,7 @@ impl Runtime<'_> {
                         "retired_flights": status.retired_flights,
                         "in_flight": self.inflight.len()+self.lifecycle_inflight.len(),
                         "closing_inputs": self.closing_inputs.len(),
+                        "control_barrier_pending": barrier.is_some(),
                     },
                 });
                 if let Some((pending, _)) = self.owner.lifecycle_dispatch() {
@@ -4531,6 +4574,9 @@ impl Runtime<'_> {
                         }),
                     )
                     .map_err(event_failure)?;
+            }
+            ControlResponse::Barrier => {
+                self.control_barriers_answered = self.control_barriers_answered.saturating_add(1);
             }
             ControlResponse::Failed(failure) => return Err(failure),
             ControlResponse::Closed { .. } => {
