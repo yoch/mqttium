@@ -435,7 +435,7 @@ fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     let generation = runtime.generation;
     let ready = (runtime.ready_peers.clone(), generation.get());
     runtime.pending_peers.insert(generation);
-    let now_ns = runtime.elapsed_ns(Instant::now());
+    let now_ns = runtime.elapsed_ns(crate::mono::now());
     runtime.peers.insert(
         generation,
         Peer {

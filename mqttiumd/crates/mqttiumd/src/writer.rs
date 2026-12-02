@@ -182,12 +182,12 @@ impl StoreBackend {
                 last_snapshot,
                 dirty,
             } => {
-                if !*dirty || (!force && last_snapshot.elapsed() < *interval) {
+                if !*dirty || (!force && crate::mono::since(*last_snapshot) < *interval) {
                     return Ok(());
                 }
                 match handle.save_snapshot() {
                     Ok(()) => {
-                        *last_snapshot = Instant::now();
+                        *last_snapshot = crate::mono::now();
                         *dirty = false;
                         let _ = events.emit(
                             "volatile_snapshot_saved",
@@ -196,7 +196,7 @@ impl StoreBackend {
                         Ok(())
                     }
                     Err(error) => {
-                        *last_snapshot = Instant::now();
+                        *last_snapshot = crate::mono::now();
                         let read_err = error.read_error();
                         let _ = events.emit(
                             "volatile_snapshot_failed",
@@ -1920,7 +1920,7 @@ impl DirectWriter {
                 state: BusinessState::default(),
                 responses: VecDeque::new(),
                 control_responses: VecDeque::new(),
-                last_snapshot_check: Instant::now(),
+                last_snapshot_check: crate::mono::now(),
                 #[cfg(test)]
                 script: None,
                 #[cfg(test)]
@@ -2601,7 +2601,7 @@ fn record_undecided(
         })
     };
     if events
-        .emit_undecided(cause, kind, Instant::now(), fields)
+        .emit_undecided(cause, kind, crate::mono::now(), fields)
         .is_err()
     {
         cancel.store(true, Ordering::Relaxed);
@@ -3939,7 +3939,7 @@ fn bootstrap_bound(
             StoreBackend::Volatile {
                 handle,
                 snapshot_interval: None,
-                last_snapshot: Instant::now(),
+                last_snapshot: crate::mono::now(),
                 dirty: false,
             }
         }
@@ -3964,7 +3964,7 @@ fn bootstrap_bound(
             StoreBackend::Volatile {
                 handle,
                 snapshot_interval,
-                last_snapshot: Instant::now(),
+                last_snapshot: crate::mono::now(),
                 dirty: !exists,
             }
         }

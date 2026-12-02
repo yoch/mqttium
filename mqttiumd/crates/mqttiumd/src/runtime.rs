@@ -1054,7 +1054,7 @@ impl Runtime<'_> {
 
     #[cfg(test)]
     fn expire_messages(&mut self) -> Result<(), Failure> {
-        self.expire_messages_at(Instant::now())
+        self.expire_messages_at(crate::mono::now())
     }
 
     /// One bounded scan request; a completed page rearms the next page without
@@ -1288,7 +1288,7 @@ impl Runtime<'_> {
                 self.events.emit("session_clock_degraded", json!({
                     "details": {
                         "code": "checkpoint_late",
-                        "age_ms": self.last_clock_checkpoint.elapsed().as_millis().to_string(),
+                        "age_ms": crate::mono::since(self.last_clock_checkpoint).as_millis().to_string(),
                     },
                 })).map_err(event_failure)?;
             }
@@ -1327,7 +1327,7 @@ impl Runtime<'_> {
     /// pass. A check that uses it is at most one pass late.
     #[inline]
     fn clock_now(&self) -> Instant {
-        self.pass_now.unwrap_or_else(Instant::now)
+        self.pass_now.unwrap_or_else(crate::mono::now)
     }
 
     fn turn_from(&mut self, now: Instant) -> Result<(), Failure> {
@@ -1396,7 +1396,7 @@ impl Runtime<'_> {
                                     })
                                     .is_ok()
                             {
-                                peer.set_closing((code, Instant::now()));
+                                peer.set_closing((code, crate::mono::now()));
                                 self.pending_peers.insert(generation);
                                 flushing = true;
                             }
@@ -1617,7 +1617,7 @@ impl Runtime<'_> {
         }
         .map_err(|_| Failure::plain("socket_spawn"))?;
         let sendbuf = io.send_buffer_bytes();
-        let now_ns = self.elapsed_ns(Instant::now());
+        let now_ns = self.elapsed_ns(crate::mono::now());
         self.pending_peers.insert(self.generation);
         self.peers.insert(
             self.generation,
@@ -2049,7 +2049,7 @@ impl Runtime<'_> {
         }
         let cold = peer.cold_mut();
         cold.retire_code = Some(code);
-        cold.closing.get_or_insert((code, Instant::now()));
+        cold.closing.get_or_insert((code, crate::mono::now()));
         let needs_observed = cold.close_observed_at.is_none();
         peer.io.mark_closing();
         self.pending_peers.insert(generation);
@@ -4076,7 +4076,7 @@ impl Runtime<'_> {
                 {
                     let cold = peer.cold_mut();
                     if cold.capacity_wait.is_none() {
-                        cold.capacity_wait = Some(Instant::now());
+                        cold.capacity_wait = Some(crate::mono::now());
                         self.capacity_waiters += 1;
                     }
                     self.pending_peers.insert(key);
@@ -4178,7 +4178,7 @@ impl Runtime<'_> {
         }
     }
     fn due_deadlines(&mut self) -> Result<(), Failure> {
-        self.due_deadlines_at(Instant::now())
+        self.due_deadlines_at(crate::mono::now())
     }
     fn due_deadlines_at(&mut self, now: Instant) -> Result<(), Failure> {
         if self.timers.is_empty() {
@@ -4194,8 +4194,7 @@ impl Runtime<'_> {
             let input = Input::Deadline {
                 token,
                 now: LogicalTime::new(
-                    self.started
-                        .elapsed()
+                    crate::mono::since(self.started)
                         .as_millis()
                         .try_into()
                         .map_err(|_| Failure::plain("clock_exhausted"))?,
@@ -4448,7 +4447,7 @@ impl Runtime<'_> {
                                 .map_err(event_failure)?;
                             waiting.reported_pending = true;
                         }
-                        waiting.retry_at = Instant::now() + Duration::from_millis(100);
+                        waiting.retry_at = crate::mono::now() + Duration::from_millis(100);
                     } else {
                         let waiting = self
                             .will_connects
@@ -4910,7 +4909,7 @@ impl Runtime<'_> {
     }
     #[cfg(test)]
     fn discover_work(&mut self) {
-        self.discover_work_at(Instant::now());
+        self.discover_work_at(crate::mono::now());
     }
     fn discover_work_at(&mut self, now: Instant) {
         if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
@@ -5020,7 +5019,7 @@ impl Runtime<'_> {
                 }),
             )
             .map_err(event_failure)?;
-        let now_ns = self.elapsed_ns(Instant::now());
+        let now_ns = self.elapsed_ns(crate::mono::now());
         if let Some(p) = self.peers.get_mut(&generation) {
             if p.connected || p.pending {
                 return self.close(generation, "second_connect");
@@ -5087,7 +5086,7 @@ impl Runtime<'_> {
                 previous: old.filter(|old| *old != generation),
                 awaiting: false,
                 reported_pending: false,
-                retry_at: Instant::now(),
+                retry_at: crate::mono::now(),
             },
         );
         self.pump_will_connects()?;
@@ -5177,7 +5176,7 @@ impl Runtime<'_> {
             .iter()
             .filter(|(_, pending)| {
                 !pending.awaiting
-                    && pending.retry_at <= Instant::now()
+                    && pending.retry_at <= crate::mono::now()
                     && pending
                         .previous
                         .is_none_or(|old| !self.peers.contains_key(&old))
@@ -5989,7 +5988,7 @@ impl Runtime<'_> {
         Ok(false)
     }
     fn connections(&mut self) -> Result<(), Failure> {
-        self.connections_at(Instant::now())
+        self.connections_at(crate::mono::now())
     }
     fn connections_at(&mut self, now: Instant) -> Result<(), Failure> {
         self.pump_will_connects()?;
@@ -6969,7 +6968,7 @@ impl Runtime<'_> {
                                     },
                                 ));
                                 self.deferred_outgoing_written =
-                                    Some((effect, connection, bytes, Instant::now()));
+                                    Some((effect, connection, bytes, crate::mono::now()));
                                 self.events
                                     .emit(
                                         "outgoing_written_held",
@@ -7004,7 +7003,7 @@ impl Runtime<'_> {
                                 })).map_err(event_failure)?;
                                 self.deferred_ack_used = true;
                                 self.deferred_ack =
-                                    Some((effect, connection, bytes, Instant::now()));
+                                    Some((effect, connection, bytes, crate::mono::now()));
                                 continue;
                             }
                             self.written_complete(effect, connection, bytes)?;
@@ -7155,7 +7154,7 @@ impl Runtime<'_> {
                 ingress_order: deferred.ingress_order,
                 packet: deferred.packet,
             })?;
-        } else if wire && since.elapsed() > Duration::from_millis(500) {
+        } else if wire && crate::mono::since(since) > Duration::from_millis(500) {
             self.close(generation, "wire_progress_deadline")?;
         }
         Ok(())
@@ -7313,7 +7312,7 @@ impl Runtime<'_> {
                         "connection": connection.generation.get().to_string(),
                         "details": {"effect": effect_text(effect), "code": "connection_closed"},
                     })).map_err(event_failure)?;
-                } else if since.elapsed() > Duration::from_secs(30) {
+                } else if crate::mono::since(since) > Duration::from_secs(30) {
                     return Err(Failure::plain("outgoing_written_deadline"));
                 } else if consume_control(&dir.join("release-outgoing-written")) {
                     self.deferred_outgoing_written = None;
@@ -7443,7 +7442,7 @@ impl Runtime<'_> {
         if let Some((effect, connection, bytes, since)) = self.deferred_ack {
             if !self.frames.contains_key(&effect) {
                 self.deferred_ack = None;
-            } else if since.elapsed() > Duration::from_secs(30) {
+            } else if crate::mono::since(since) > Duration::from_secs(30) {
                 return Err(Failure::plain("ack_receipt_deadline"));
             } else if let Some(dir) = &self.hooks.directory {
                 let release = dir.join("release-ack.receipt");

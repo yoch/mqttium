@@ -1086,7 +1086,7 @@ impl Sink<'_, '_> {
                             })
                             .is_ok()
                     {
-                        peer.set_closing(("session_refused", Instant::now()));
+                        peer.set_closing(("session_refused", crate::mono::now()));
                         self.mark_pending_peers.push(generation);
                     } else {
                         self.close.push((generation, "session_refused"));
@@ -1300,7 +1300,7 @@ impl Sink<'_, '_> {
                                 })
                                 .is_ok()
                         {
-                            peer.set_closing((code, Instant::now()));
+                            peer.set_closing((code, crate::mono::now()));
                             self.mark_pending_peers.push(*connection);
                             flushing = true;
                         }

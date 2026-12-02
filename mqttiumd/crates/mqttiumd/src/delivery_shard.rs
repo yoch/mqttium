@@ -1459,7 +1459,7 @@ impl DeliveryShardWorker {
         cancel: Arc<AtomicBool>,
         stop: SyncArc<SyncAtomicBool>,
     ) -> Self {
-        let now = Instant::now();
+        let now = crate::mono::now();
         Self {
             stop,
             #[cfg(test)]
@@ -1527,7 +1527,7 @@ impl DeliveryShardWorker {
     /// Asks for the registration of the shard's receipts, once; returns its
     /// deadline.
     fn begin_registration(&mut self, budget: Duration) -> Instant {
-        let deadline = Instant::now() + budget;
+        let deadline = crate::mono::now() + budget;
         self.control_inputs.push_back(Input::MaintainReceipts);
         deadline
     }
@@ -1542,11 +1542,11 @@ impl DeliveryShardWorker {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(Failure::plain("startup_cancelled"));
         }
-        if Instant::now() >= deadline {
+        if crate::mono::now() >= deadline {
             return Err(Failure::plain("shard_receipt_registration_deadline"));
         }
         self.drain_store_replies()?;
-        self.due_deadlines(Instant::now())?;
+        self.due_deadlines(crate::mono::now())?;
         self.drain_inputs()?;
         self.dispatch()?;
         if !self.owner.collection_ready() {
@@ -1572,7 +1572,7 @@ impl DeliveryShardWorker {
     /// loop waited, the pass returns `Wait` and the caller waits.
     fn pass(&mut self) -> Result<ShardPass, Failure> {
         let before = self.progress;
-        let now = Instant::now();
+        let now = crate::mono::now();
         {
             // The wake-ups this pass gives the reactors are coalesced
             // and given when the guard drops, before any wait.
@@ -2618,8 +2618,7 @@ impl DeliveryShardWorker {
             .collect();
         for token in due {
             let logical = LogicalTime::new(
-                self.started
-                    .elapsed()
+                crate::mono::since(self.started)
                     .as_millis()
                     .try_into()
                     .map_err(|_| Failure::plain("clock_exhausted"))?,
@@ -2649,11 +2648,11 @@ impl DeliveryShardWorker {
             let needs_clock = self.message_clock_needed
                 || self.message_last_time.is_none()
                 || self.owner.has_expiring_messages()
-                || self.last_message_clock_sync.elapsed() >= IDLE_TICK;
+                || crate::mono::since(self.last_message_clock_sync) >= IDLE_TICK;
             if needs_clock {
                 let now = self.message_now()?;
                 self.message_clock_needed = false;
-                self.last_message_clock_sync = Instant::now();
+                self.last_message_clock_sync = crate::mono::now();
                 if !matches!(
                     self.owner.step(
                         Input::MessageClock { now },
@@ -2988,7 +2987,7 @@ impl DeliveryShardWorker {
             return;
         }
         let urgent = self.receipt_pressure_blocked
-            || self.last_maintenance_flush.elapsed() >= IDLE_TICK
+            || crate::mono::since(self.last_maintenance_flush) >= IDLE_TICK
             || self.owner.receipt_status().is_some_and(|(_, span, _)| {
                 span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
             });
@@ -3003,7 +3002,7 @@ impl DeliveryShardWorker {
         {
             self.control_inputs.push_back(Input::MaintainReceipts);
             self.maintenance_needed = false;
-            self.last_maintenance_flush = Instant::now();
+            self.last_maintenance_flush = crate::mono::now();
         }
     }
 }
@@ -3279,7 +3278,7 @@ impl EffectSink for ShardSink<'_> {
                 if self.timers.len() >= self.limits.timers {
                     return refused(effect, SubmitBlock::QueueFull);
                 }
-                let Some(due) = Instant::now().checked_add(Duration::from_millis(after.get()))
+                let Some(due) = crate::mono::now().checked_add(Duration::from_millis(after.get()))
                 else {
                     self.error = Some(Failure::plain("timer_overflow"));
                     return refused(effect, SubmitBlock::Closed);
