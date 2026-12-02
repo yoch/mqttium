@@ -110,9 +110,11 @@ operational and protocol problems surfaced during Lot 13 consolidation:
     replies), so four permanently lost probe replies never pin recovery slots
     or stall unrelated outbox work, while four genuinely unfinished probes held
     at the writer cap admission across late `Persist` replies and 10 s retries.
-    Once a terminal outcome settles an operation, superseded entries for that
-    operation in `lifecycle_inflight` are reclaimed (and any late reply is
-    absorbed as stale). Under sustained writer pressure (or while waiting for
+    The runtime releases any outstanding Persist credit on its own reply or on
+    a terminal reply for the same operation and forwards each well-formed
+    lifecycle reply to the owner, which checks its effect identity, absorbs
+    consistent repetitions and unretained answers, and faults on
+    contradictions for retained effects. Under sustained writer pressure (or while waiting for
     lifecycle room, since `CONNECT_DEADLINE` runs from transport acceptance
     while `open_resolution_delay` runs from writer acceptance), the one-shot
     probe may still miss the 3 s `connect_deadline`, in which case the peer
