@@ -803,6 +803,18 @@ fn four_permanently_lost_probe_replies_do_not_starve_a_fifth_open_or_delivery() 
     });
 }
 
+/// Removes a hook file when dropped, also while a failed assertion unwinds:
+/// a writer held on it is released before the runtime is torn down, so the
+/// failure reported is the assertion, not a writer that never finished.
+#[cfg(feature = "test-hooks")]
+struct RemoveOnDrop(PathBuf);
+#[cfg(feature = "test-hooks")]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// When the writer actually holds four `ResolveAndFence` probes unfinished,
 /// writer admission caps distinct probe effect IDs at `LIFECYCLE_RESOLVE_IN_FLIGHT`
 /// (4) across BOTH late terminal `Persist` replies AND a second retry deadline
@@ -854,6 +866,7 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
             // Hold the writer on ResolveAndFence so all 4 probes stay genuinely
             // unfinished inside the writer / its control queue.
             std::fs::write(&hold_file, b"").unwrap();
+            let hold_guard = RemoveOnDrop(hold_file.clone());
             for due in runtime.timers.values_mut() {
                 *due = Instant::now();
             }
@@ -956,7 +969,8 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
             );
 
             // Release the writer completely and drain all remaining opens.
-            std::fs::remove_file(&hold_file).unwrap();
+            drop(hold_guard);
+            assert!(!hold_file.exists());
             for reply in held_persists.into_values() {
                 relay_control_reply(runtime, reply);
             }
@@ -1035,12 +1049,6 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
                 by_op.insert(operation, reply);
             }
 
-            struct RemoveOnDrop(std::path::PathBuf);
-            impl Drop for RemoveOnDrop {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_file(&self.0);
-                }
-            }
             std::fs::write(&hold_probe, b"").unwrap();
             let hold_guard = RemoveOnDrop(hold_probe.clone());
             for due in runtime.timers.values_mut() {
