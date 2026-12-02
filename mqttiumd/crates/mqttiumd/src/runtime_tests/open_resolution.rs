@@ -1717,3 +1717,138 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
         assert!(core_faults(directory).is_empty());
     });
 }
+
+/// Shutdown hears every lifecycle answer before it calls itself complete.
+/// A late `Persist` answer settles a detach while the writer still
+/// executes its resolution; nothing else is left to do. Shutdown must not
+/// declare completion before that resolution's answer reached the owner:
+/// here the answer contradicts the detach, and the owner stops on it.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_resolution_answered_across_shutdown_reaches_the_owner() {
+    let controls = Directory::new();
+    let hold_file = controls.0.join("hold-lifecycle-resolve");
+    let held_marker = controls.0.join("held-lifecycle-resolve");
+    with_runtime_clock_hooks(
+        128,
+        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        Hooks {
+            directory: Some(controls.0.clone()),
+            pause: vec![],
+        },
+        |runtime, directory| {
+            let (generation, mut client) = peer(runtime);
+            let mut connect = connect_packet(b"detach-across-shutdown");
+            connect.expiry = SessionExpiry::After(60);
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+
+            // The detach's own answer is kept back.
+            runtime.close(generation, "keep_alive").unwrap();
+            let mut held = Vec::new();
+            let deadline = Instant::now() + PATIENCE;
+            while held.is_empty() {
+                assert!(Instant::now() < deadline, "no detach was submitted");
+                runtime.connections().unwrap();
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                drain_barriers_holding_lifecycle(runtime, &mut held);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(held.len(), 1, "one lifecycle answer: the detach's");
+            let answer = held.pop().unwrap();
+            let ControlResponse::Lifecycle {
+                effect: persisted,
+                operation: detach,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            } = answer.clone()
+            else {
+                panic!("the authentic committed detach");
+            };
+
+            // Its resolution is submitted and held inside the writer.
+            std::fs::write(&hold_file, b"").unwrap();
+            let hold_guard = RemoveOnDrop(hold_file.clone());
+            for due in runtime.timers.values_mut() {
+                *due = Instant::now();
+            }
+            while runtime.writer.lifecycle_resolve_pending() == 0 || !held_marker.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the resolution must reach the writer"
+                );
+                runtime.due_deadlines().unwrap();
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(probes_submitted(directory, detach) >= 1);
+            relay_control_reply(runtime, answer);
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            assert!(!runtime.owner.session_status().lifecycle_pending);
+
+            // Every writer answer passes a forwarder, which turns the
+            // resolution's answer into a contradiction, and releases the
+            // writer once shutdown has reached completion or a barrier.
+            let (sender, receiver) = crate::wake::bounded(crate::writer::CONTROL_QUEUE);
+            let original = std::mem::replace(
+                &mut runtime.writer.threaded_mut().control_receiver,
+                receiver,
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let events = directory.join("events.jsonl");
+            let forwarder = {
+                let stop = stop.clone();
+                let hold_file = hold_file.clone();
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        if hold_file.exists()
+                            && std::fs::read_to_string(&events).is_ok_and(|text| {
+                                text.contains("\"shutdown_control_barrier\"")
+                                    || text.contains("\"session_shutdown_completed\"")
+                            })
+                        {
+                            let _ = std::fs::remove_file(&hold_file);
+                        }
+                        while let Ok(response) = original.try_recv() {
+                            let response = match response {
+                                ControlResponse::Lifecycle {
+                                    effect, operation, ..
+                                } if operation == detach && effect != persisted => {
+                                    ControlResponse::Lifecycle {
+                                        effect,
+                                        operation,
+                                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                                            mqttiumd_contract::outcome::RejectReason::Fenced,
+                                        )),
+                                    }
+                                }
+                                other => other,
+                            };
+                            sender.send(response).unwrap();
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    original
+                })
+            };
+            let result = runtime.shutdown_sessions(PATIENCE);
+            stop.store(true, Ordering::Release);
+            runtime.writer.threaded_mut().control_receiver = forwarder.join().unwrap();
+            drop(hold_guard);
+
+            let failure = result.expect_err("the contradiction is heard before completion");
+            assert_eq!(failure.code, "core_fault");
+            let faults = core_faults(directory);
+            assert_eq!(faults.len(), 1, "{faults:?}");
+            assert!(
+                faults[0]["details"]["code"]
+                    .as_str()
+                    .is_some_and(|code| code.starts_with("ContradictoryOutcome")),
+                "{faults:?}"
+            );
+        },
+    );
+}
