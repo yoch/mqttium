@@ -75,12 +75,6 @@ const LIFECYCLE_IN_FLIGHT: usize = 16;
 /// the writer even if a late `Persist` reply settles a flight first (ADR 0071).
 const LIFECYCLE_RESOLVE_IN_FLIGHT: usize = mqttiumd_core::owner::PROMPT_OPEN_RESOLUTIONS;
 
-/// One control-lane lifecycle request awaiting its writer reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LifecycleFlight {
-    operation: OperationId,
-    resolve: bool,
-}
 /// The time a connection has to be established, from its acceptance to
 /// its CONNACK: a connection still pending after it is closed, silently
 /// when no answer for its session open is known.
@@ -943,7 +937,13 @@ struct Runtime<'a> {
     /// Will admissions wait for this set to drain so they never overtake and
     /// invalidate in-flight admissions of unrelated clients.
     inflight_route_ops: ScopedSeqMap<EffectId, ()>,
-    lifecycle_inflight: BTreeMap<EffectId, LifecycleFlight>,
+    /// Admission credit of the control lane: each lifecycle `Persist` the
+    /// writer has not answered, with its operation, at most
+    /// `LIFECYCLE_IN_FLIGHT`. A terminal answer for the operation returns
+    /// the credit even when the `Persist`'s own answer is lost. It is no
+    /// correlation: every lifecycle answer goes to the owner, which judges
+    /// it against the effects it retains (ADR 0071).
+    lifecycle_inflight: BTreeMap<EffectId, OperationId>,
     scratch_lifecycle_ops: Vec<OperationId>,
     /// Lifecycle/Will `ResolveAndFence` effect IDs currently tracked in the
     /// core's outbox: preserved until removed from the outbox so a stale
@@ -4392,50 +4392,44 @@ impl Runtime<'_> {
                 operation,
                 reply,
             } => {
-                if self
-                    .lifecycle_inflight
-                    .get(&effect)
-                    .is_some_and(|flight| flight.operation == operation)
-                {
+                // Admission credit only: the owner, not the runtime, decides
+                // whether an answer is current, late, a repetition or a
+                // contradiction, so every answer reaches it. Each response
+                // adds at most one input: `writer_results` takes no more
+                // responses than the control input lane has room for.
+                if let Some(credited) = self.lifecycle_inflight.get(&effect).copied() {
+                    if credited != operation {
+                        return Err(Failure::plain("lifecycle_result_correlation"));
+                    }
                     self.lifecycle_inflight.remove(&effect);
-                    let terminal =
-                        !matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown));
-                    if terminal {
-                        // A terminal lifecycle outcome settles this operation:
-                        // reclaim every superseded Persist or ResolveAndFence
-                        // entry for it in `lifecycle_inflight`. Writer-side
-                        // recovery credit is tracked independently by
-                        // `StoreHandle::lifecycle_resolve_pending()` until the
-                        // writer finishes executing each probe (ADR 0071).
-                        self.lifecycle_inflight
-                            .retain(|_, entry| entry.operation != operation);
-                    }
-                    if matches!(
-                        reply,
-                        StoreReply::Outcome(StoreOutcome::Committed(
-                            CommitFacts::WillPublished { .. }
-                        ))
-                    ) {
-                        let targets: Vec<_> =
-                            self.sessions.values().map(|session| session.id).collect();
-                        for session in targets {
-                            self.queue_work(session);
-                        }
-                    }
-                    if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
-                        return Err(Failure::plain("core_control_input_budget"));
-                    }
-                    self.control_inputs.push_back(Input::StoreResult {
-                        effect,
-                        operation,
-                        reply,
-                    });
-                } else {
-                    self.events.emit("session_result_ignored", json!({
-                        "operation": crate::events::operation(operation),
-                        "details": {"effect": effect_text(effect), "code": "stale_lifecycle_result"},
-                    })).map_err(event_failure)?;
                 }
+                if !matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown)) {
+                    // A terminal outcome settles the operation: the credit of
+                    // its `Persist` returns even if that answer is lost. The
+                    // writer serves the lane in order, so the `Persist` ran
+                    // before the resolution that answers here.
+                    self.lifecycle_inflight
+                        .retain(|_, credited| *credited != operation);
+                }
+                if matches!(
+                    reply,
+                    StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished { .. }))
+                ) && self.owner.will_operation_is_live(operation)
+                {
+                    let targets: Vec<_> =
+                        self.sessions.values().map(|session| session.id).collect();
+                    for session in targets {
+                        self.queue_work(session);
+                    }
+                }
+                if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
+                    return Err(Failure::plain("core_control_input_budget"));
+                }
+                self.control_inputs.push_back(Input::StoreResult {
+                    effect,
+                    operation,
+                    reply,
+                });
             }
             ControlResponse::MessageExpiryUnknown { now, after } => {
                 if self.message_expiry_request != Some((now, after)) {
@@ -7536,7 +7530,7 @@ struct Sink<'a, 'b> {
     events: &'a Events,
     inflight: &'a mut ScopedSeqMap<EffectId, OperationId>,
     inflight_route_ops: &'a mut ScopedSeqMap<EffectId, ()>,
-    lifecycle_inflight: &'a mut BTreeMap<EffectId, LifecycleFlight>,
+    lifecycle_inflight: &'a mut BTreeMap<EffectId, OperationId>,
     lifecycle_ops: &'a [OperationId],
     outbox_lifecycle_resolves: &'a mut BTreeSet<EffectId>,
     will_operation: Option<OperationId>,

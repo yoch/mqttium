@@ -62,18 +62,11 @@ impl Sink<'_, '_> {
                     reason: SubmitBlock::InFlightLimit,
                 };
             }
-        } else {
-            let persist_in_flight = self
-                .lifecycle_inflight
-                .values()
-                .filter(|entry| !entry.resolve)
-                .count();
-            if persist_in_flight >= LIFECYCLE_IN_FLIGHT {
-                return SubmitResult::NotSubmitted {
-                    effect,
-                    reason: SubmitBlock::InFlightLimit,
-                };
-            }
+        } else if self.lifecycle_inflight.len() >= LIFECYCLE_IN_FLIGHT {
+            return SubmitResult::NotSubmitted {
+                effect,
+                reason: SubmitBlock::InFlightLimit,
+            };
         }
         let id = effect.id();
         let record_submitted = self.events.records("command_submitted");
@@ -88,30 +81,13 @@ impl Sink<'_, '_> {
             Ok(()) => {
                 self.wake_control = true;
                 if is_resolve {
+                    // A resolution holds no runtime entry: its writer credit
+                    // is the writer's own, and the owner correlates its
+                    // answer (ADR 0071).
                     self.outbox_lifecycle_resolves.remove(&id);
-                    // Keep up to `RECENT_RESOLUTIONS` resolve correlations per
-                    // operation (matching `owner::Answers`) without erasing a
-                    // live recent probe's correlation on retry.
-                    let existing_resolves: Vec<EffectId> = self
-                        .lifecycle_inflight
-                        .iter()
-                        .filter(|(_, entry)| entry.resolve && entry.operation == operation_id)
-                        .map(|(eid, _)| *eid)
-                        .collect();
-                    let keep = mqttiumd_core::owner::RECENT_RESOLUTIONS.saturating_sub(1);
-                    if existing_resolves.len() > keep {
-                        for stale_id in &existing_resolves[..existing_resolves.len() - keep] {
-                            self.lifecycle_inflight.remove(stale_id);
-                        }
-                    }
+                } else {
+                    self.lifecycle_inflight.insert(id, operation_id);
                 }
-                self.lifecycle_inflight.insert(
-                    id,
-                    LifecycleFlight {
-                        operation: operation_id,
-                        resolve: is_resolve,
-                    },
-                );
                 if let Some(details) = details
                     && self
                         .events

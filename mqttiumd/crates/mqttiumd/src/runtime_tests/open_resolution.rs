@@ -288,16 +288,8 @@ fn a_burst_of_opens_on_a_failing_medium_stays_bounded() {
             while clients.iter().any(|(g, _)| runtime.peers.contains_key(g)) {
                 assert!(Instant::now() < deadline, "the clients stayed open");
                 pump_timed(runtime);
-                let persist = runtime
-                    .lifecycle_inflight
-                    .values()
-                    .filter(|entry| !entry.resolve)
-                    .count();
-                let resolve = runtime
-                    .lifecycle_inflight
-                    .values()
-                    .filter(|entry| entry.resolve)
-                    .count();
+                let persist = runtime.lifecycle_inflight.len();
+                let resolve = runtime.writer.lifecycle_resolve_pending();
                 most_persist = most_persist.max(persist);
                 most_resolve = most_resolve.max(resolve);
                 thread::sleep(Duration::from_millis(1));
@@ -478,7 +470,7 @@ fn a_will_open_committed_before_its_connect_deadline_publishes_its_will_once() {
         // The open's first deadline submits its prompt resolution; the
         // writer's answer is held until the CONNECT deadline has passed.
         let deadline = Instant::now() + PATIENCE;
-        while runtime.lifecycle_inflight.len() < 2 {
+        while probes_submitted(directory, opening) == 0 {
             assert!(Instant::now() < deadline, "no prompt resolution");
             runtime.due_deadlines().unwrap();
             runtime.connections().unwrap();
@@ -666,14 +658,7 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
                 }
             ));
         }
-        assert_eq!(
-            runtime
-                .lifecycle_inflight
-                .values()
-                .filter(|entry| !entry.resolve)
-                .count(),
-            OPENS
-        );
+        assert_eq!(runtime.lifecycle_inflight.len(), OPENS);
 
         // Reserved recovery slots must reconcile every open and reclaim all 16
         // superseded Persist entries without deadlocking lifecycle_inflight.
@@ -684,12 +669,7 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
         {
             assert!(Instant::now() < deadline, "all 16 opens must reconcile");
             pump_timed(runtime);
-            let resolves = runtime
-                .lifecycle_inflight
-                .values()
-                .filter(|entry| entry.resolve)
-                .count();
-            max_resolves = max_resolves.max(resolves);
+            max_resolves = max_resolves.max(runtime.writer.lifecycle_resolve_pending());
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
@@ -707,18 +687,17 @@ fn sixteen_lost_open_replies_still_reconcile_and_admit_a_seventeenth_open() {
         assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]));
         assert!(runtime.peers[&gen17].connected);
 
-        // Late arrival of the 16 dropped Persist replies is absorbed as stale.
+        // The 16 dropped Persist replies arrive late: each reaches the owner,
+        // agrees with what its resolution established, and changes nothing.
         for reply in lost_replies {
             relay_control_reply(runtime, reply);
         }
         until_timed(runtime, |r| {
-            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
+            !r.owner.session_status().lifecycle_pending
+                && r.lifecycle_inflight.is_empty()
+                && r.control_inputs.is_empty()
         });
-        let ignored = events_of(directory, "session_result_ignored")
-            .into_iter()
-            .filter(|row| row["details"]["code"] == "stale_lifecycle_result")
-            .count();
-        assert_eq!(ignored, OPENS);
+        assert!(core_faults(directory).is_empty());
         let state =
             mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
         assert_eq!(state.sessions.len(), OPENS + 1);
@@ -844,7 +823,7 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
             directory: Some(controls.0.clone()),
             pause: vec![],
         },
-        |runtime, _| {
+        |runtime, directory| {
             let mut clients = Vec::new();
             for n in 0..OPENS {
                 let (generation, client) = peer(runtime);
@@ -891,20 +870,17 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                 runtime.dispatch().unwrap();
                 thread::sleep(Duration::from_millis(1));
             }
-            let initial_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
-                .lifecycle_inflight
-                .iter()
-                .filter(|(_, entry)| entry.resolve)
-                .map(|(effect, entry)| (*effect, entry.operation))
-                .collect();
+            let initial_probes = submitted_resolutions(directory);
             assert_eq!(initial_probes.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
-            let probed_ops: std::collections::BTreeSet<OperationId> =
-                initial_probes.values().copied().collect();
+            let probed_ops: std::collections::BTreeSet<OperationId> = held_persists
+                .keys()
+                .copied()
+                .filter(|op| initial_probes.contains(&crate::events::operation(*op)))
+                .collect();
             assert_eq!(probed_ops.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
 
             // Check 1 (second retry deadline while writer still holds all 4):
-            // firing the 10 s retry timers must NOT admit retries 5..8 or erase
-            // any of the 4 initial probe correlations.
+            // firing the 10 s retry timers must NOT admit retries 5..8.
             for due in runtime.timers.values_mut() {
                 *due = Instant::now();
             }
@@ -915,15 +891,10 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                 runtime.writer.lifecycle_resolve_pending(),
                 LIFECYCLE_RESOLVE_IN_FLIGHT
             );
-            let after_retry_probes: std::collections::BTreeMap<EffectId, OperationId> = runtime
-                .lifecycle_inflight
-                .iter()
-                .filter(|(_, entry)| entry.resolve)
-                .map(|(effect, entry)| (*effect, entry.operation))
-                .collect();
             assert_eq!(
-                after_retry_probes, initial_probes,
-                "10 s retry must not admit extra probes or erase live correlations while writer holds 4"
+                submitted_resolutions(directory),
+                initial_probes,
+                "10 s retry must not admit extra probes while writer holds 4"
             );
 
             // Check 2 (late terminal Persist replies settle the 4 probed opens):
@@ -954,13 +925,11 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                 "fifth open's probe must wait in outbox while writer holds 4"
             );
             assert!(
-                runtime
+                !runtime
                     .lifecycle_inflight
                     .values()
-                    .filter(|entry| entry.resolve)
-                    .count()
-                    == 0,
-                "terminal Persist replies reclaimed superseded entries while writer credit stays 4"
+                    .any(|op| probed_ops.contains(op)),
+                "terminal Persist replies returned their admission credit while writer credit stays 4"
             );
 
             // Check 3 (release 1 probe at writer): freeing one writer slot
@@ -975,16 +944,16 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                 );
                 runtime.drain_inputs().unwrap();
                 runtime.dispatch().unwrap();
-                newly_admitted = runtime
-                    .lifecycle_inflight
-                    .iter()
-                    .filter(|(eid, entry)| entry.resolve && !initial_probes.contains_key(eid))
-                    .map(|(eid, entry)| (*eid, entry.operation))
-                    .collect();
+                newly_admitted = submitted_resolutions(directory).split_off(initial_probes.len());
                 thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(newly_admitted.len(), 1);
-            assert!(!probed_ops.contains(&newly_admitted[0].1));
+            assert!(
+                probed_ops
+                    .iter()
+                    .all(|op| crate::events::operation(*op) != newly_admitted[0]),
+                "the admitted probe resolves an open not probed yet"
+            );
 
             // Release the writer completely and drain all remaining opens.
             std::fs::remove_file(&hold_file).unwrap();
@@ -1087,11 +1056,11 @@ fn stale_lifecycle_probe_stays_off_business_lane_after_finished_ring_eviction() 
                 runtime.dispatch().unwrap();
                 thread::sleep(Duration::from_millis(1));
             }
-            let probed_ops: std::collections::BTreeSet<OperationId> = runtime
-                .lifecycle_inflight
-                .values()
-                .filter(|entry| entry.resolve)
-                .map(|entry| entry.operation)
+            let submitted = submitted_resolutions(directory);
+            let probed_ops: std::collections::BTreeSet<OperationId> = by_op
+                .keys()
+                .copied()
+                .filter(|op| submitted.contains(&crate::events::operation(*op)))
                 .collect();
             assert_eq!(probed_ops.len(), LIFECYCLE_RESOLVE_IN_FLIGHT);
             let unprobed_op = by_op
@@ -1226,7 +1195,7 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
             panic!("the authentic committed Will open");
         };
         let deadline = Instant::now() + PATIENCE;
-        while runtime.lifecycle_inflight.len() < 2 {
+        while probes_submitted(directory, opening) == 0 {
             assert!(Instant::now() < deadline, "no prompt resolution");
             runtime.due_deadlines().unwrap();
             runtime.connections().unwrap();
@@ -1328,6 +1297,17 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
         assert_eq!(intent.spec.payload.as_slice(), b"replacement-will");
         assert_eq!(intent.state, mqttiumd_contract::will::WillState::Armed);
     });
+}
+
+/// The operations of the `ResolveAndFence` commands the runtime submitted,
+/// in their order.
+#[cfg(feature = "test-hooks")]
+fn submitted_resolutions(directory: &Path) -> Vec<serde_json::Value> {
+    events_of(directory, "command_submitted")
+        .into_iter()
+        .filter(|row| row["details"]["action"] == "Resolve")
+        .map(|row| row["operation"].clone())
+        .collect()
 }
 
 /// The `ResolveAndFence` commands the runtime submitted for `operation`.
