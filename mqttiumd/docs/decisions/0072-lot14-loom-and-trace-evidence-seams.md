@@ -165,6 +165,43 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`.
 
+### 6. Deterministic replays (Slice 4)
+
+- **Scope.** A replay runs the threaded runtime's three actors on one test
+  thread in the order of an explicit schedule: the coordinator's served pass
+  (`turn_at` then `after_pass`, with its accepts), `WriterLoop::turn`, and each
+  delivery shard's `SteppedShard::register` until ready, then `pass`. These
+  are the steps the product's threads run. Start-up (boot, recovery,
+  registration, readiness) and the coordinator's stop path
+  (`shutdown_reporting`, `finish_threaded`, which read the stepped actors'
+  recorded exits) are scheduled too. K = 0 and K = 2 are covered. The
+  replays live in `crates/mqttiumd/src/runtime_tests/replay/` under
+  `cfg(all(test, not(loom)))`; their points and mutants are `cfg(test)`
+  thread-locals with no code in `dist`.
+- **What stays real.** The SQLite store and its group commits, the lanes and
+  their `Wake`s (pending bits and their consumption), the reactor threads,
+  the client TCP sockets and the journal. An actor is stepped only when it
+  is enabled (ready, its real wake pending, its time-out reached, or a lane
+  it blocks on holds an item); a schedule waits for a named transport fact
+  by a bounded passive observation and never for the transport in general.
+- **Time.** The monotonic reads of the three actors go through `mono::now()`,
+  `Instant::now()` inlined in the product and a virtual instant of the test
+  thread under `cfg(test)`, frozen before the actors are built and moved only
+  by the schedule. `net`, start-up and shutdown waits, and the reads inside
+  functions holding a `mutants` site keep the real clock.
+- **Format.** `mqttiumd-replay/v1`: a header line (`scenario=`, `k=`,
+  `store=sqlite`), then one action per line, with `#` comments. A failing
+  replay prints the schedule as executed, each line with its outcome after
+  `#`; that text is itself a schedule and is kept as a test. Slice 6 adds
+  `seed=` and `scheduler=` to the header.
+- **Tier.** Runtime-tier evidence (ADR 0044): a replay shows that the product
+  steps, in one chosen order, produce the asserted outcome, and that a named
+  mutant does not. It replaces no real-thread test and no Loom harness.
+- **Exclusions.** No claim on Keep Alive (clients ask for none; reception
+  times are real), on OS scheduling and fairness, lock contention or
+  preemption between two operations of one step, on the check-to-park race
+  of `Wake::wait`, or on the delivery of wake-ups by the kernel.
+
 ## Consequences
 
 - `mqttiumd/Cargo.lock` gains `loom` (and its transitive dependencies) strictly
