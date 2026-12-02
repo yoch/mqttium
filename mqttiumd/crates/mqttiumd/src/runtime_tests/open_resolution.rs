@@ -1742,6 +1742,152 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
     });
 }
 
+/// Serves the runtime until the writer answers the live Will flight with a
+/// reply `wanted` selects, and keeps that answer back: every other control
+/// answer is applied.
+fn withheld_will_answer(
+    runtime: &mut Runtime<'_>,
+    wanted: impl Fn(&StoreReply) -> bool,
+) -> ControlResponse {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        assert!(Instant::now() < deadline, "no Will was answered");
+        business_results(runtime);
+        runtime.connections().unwrap();
+        runtime.discover_work();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
+            match response {
+                ControlResponse::Lifecycle {
+                    operation,
+                    ref reply,
+                    ..
+                } if runtime.owner.will_operation_is_live(operation) && wanted(reply) => {
+                    return response;
+                }
+                other => runtime.apply_control_response(other).unwrap(),
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A committed Will wakes the sessions even when its duplicate is absorbed
+/// in a drain nested in the step that applied it. The authentic
+/// `WillPublished` answer and a copy of it wait in the control lane. The
+/// dispatch that follows the step of the first closes an unrelated
+/// connection whose publication frame is not written yet; that close
+/// drains the inputs again, so the copy is stepped, and absorbed, before
+/// the step of the first is finished. The idle watcher must still receive
+/// the Will, with no further traffic.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
+    with_runtime(128, |runtime, directory| {
+        // The idle watcher, without Keep Alive: it sends nothing more.
+        let (watcher, mut watching) = peer(runtime);
+        runtime
+            .connect(
+                watcher,
+                codec::Connect {
+                    keep_alive: 0,
+                    ..connect_packet(b"idle-watcher")
+                },
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut watching).0, 0x20);
+        let mut subscribe = vec![0, 1, 0, 0, STATUS.len() as u8];
+        subscribe.extend_from_slice(STATUS);
+        subscribe.push(1);
+        runtime.packet(watcher, 0x82, subscribe).unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut watching).0, 0x90);
+
+        // The unrelated connection: a publication to itself whose write
+        // receipt is held, so its frame stays unwritten.
+        let (other, mut other_client) = connected(runtime, b"unrelated");
+        runtime
+            .packet(other, 0x82, vec![0, 1, 0, 0, 1, b'u', 1])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        assert_eq!(read_frame(&mut other_client).0, 0x90);
+        let (_receipts, lane) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
+        let _real = std::mem::replace(
+            &mut runtime.peers.get_mut(&other).unwrap().io.written,
+            lane.into(),
+        );
+        runtime
+            .packet(other, 0x32, vec![0, 1, b'u', 0, 1, 0, b'v'])
+            .unwrap();
+        until(runtime, |r| {
+            r.frames.values().any(|frame| {
+                frame.connection.generation == other && frame.kind == FrameKind::Publish
+            })
+        });
+
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(
+                generation,
+                will_connect(b"nested-will", SessionExpiry::Never),
+            )
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        runtime.close(generation, "keep_alive").unwrap();
+        let published = withheld_will_answer(runtime, |reply| {
+            matches!(
+                reply,
+                StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished { .. }))
+            )
+        });
+        let ControlResponse::Lifecycle {
+            operation: will, ..
+        } = published
+        else {
+            unreachable!("a Lifecycle answer");
+        };
+        until(runtime, |r| {
+            r.control_inputs.is_empty() && r.inflight.is_empty() && r.inputs.is_empty()
+        });
+        assert!(runtime.owner.will_operation_is_live(will));
+
+        // The close the next dispatch carries out.
+        assert!(runtime.peers[&other].closing().is_none());
+        runtime.sink_close.push((other, "protocol_error"));
+        relay_control_reply(runtime, published.clone());
+        relay_control_reply(runtime, published);
+        assert_eq!(runtime.control_inputs.len(), 2, "the answer and its copy");
+        runtime.drain_inputs().unwrap();
+        assert!(!runtime.owner.will_operation_is_live(will));
+        assert!(
+            runtime
+                .peers
+                .get(&other)
+                .is_none_or(|peer| peer.closing().is_some()),
+            "the unrelated connection is closing"
+        );
+        assert!(
+            !runtime
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::StoreResult { .. })),
+            "both answers were stepped"
+        );
+
+        // Served, with no timer and no traffic: only a wake delivers it.
+        let (kind, body) = served_frame(runtime, &mut watching);
+        assert_eq!(kind & 0xf0, 0x30, "the Will is delivered");
+        assert!(
+            body.windows(b"offline-private".len())
+                .any(|w| w == b"offline-private")
+        );
+        assert!(core_faults(directory).is_empty());
+    });
+}
+
 /// Shutdown hears every lifecycle answer before it calls itself complete.
 /// A late `Persist` answer settles a detach while the writer still
 /// executes its resolution; nothing else is left to do. Shutdown must not
