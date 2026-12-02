@@ -7,6 +7,35 @@
 
 use super::*;
 
+/// Runs `f` over every interleaving within the harness's own bounds.
+///
+/// `loom::model` takes its search bounds from the environment
+/// (`loom::model::Builder::new` in Loom 0.7.3): `LOOM_MAX_PERMUTATIONS`,
+/// `LOOM_MAX_DURATION` and `LOOM_MAX_PREEMPTIONS` cut the search short,
+/// `LOOM_CHECKPOINT_FILE` resumes it from a stored path,
+/// `LOOM_CHECKPOINT_INTERVAL` paces the first two checks and the
+/// checkpoint, and `LOOM_MAX_BRANCHES` sizes each execution's path. Every
+/// one of them is set here, whatever the environment says, so no variable,
+/// however it reaches the process, can truncate or resume the exploration.
+/// `max_branches` stays Loom's own default, 1 000: a larger value explores
+/// nothing more, and an execution that exceeds it panics rather than being
+/// skipped. `LOOM_LOG` and `LOOM_LOCATION` only add diagnostics and are left
+/// alone. A value that does not parse still makes `Builder::new` panic,
+/// which fails the harness: a mutant witness expects its own message.
+fn model<F>(f: F)
+where
+    F: Fn() + Sync + Send + 'static,
+{
+    let mut builder = loom::model::Builder::new();
+    builder.max_permutations = None;
+    builder.max_duration = None;
+    builder.preemption_bound = None;
+    builder.checkpoint_file = None;
+    builder.checkpoint_interval = 20_000;
+    builder.max_branches = 1_000;
+    builder.check(f);
+}
+
 fn total_used_bits(lease: &InlineClaimLease) -> u32 {
     lease
         .used_pi
@@ -26,7 +55,7 @@ fn total_used_bits(lease: &InlineClaimLease) -> u32 {
 /// must return `None` and leave `in_flight == 0` with an empty bitmap.
 #[test]
 fn loom_inline_lease_stale_publish_rejected() {
-    loom::model(|| {
+    model(|| {
         let lease = InlineClaimLease::new();
         let seq1 = lease.mark_dirty();
         assert_eq!(seq1, 1);
@@ -59,7 +88,7 @@ fn loom_inline_lease_stale_publish_rejected() {
 #[test]
 #[should_panic(expected = "stale reservation")]
 fn loom_inline_lease_missing_recheck_mutant_fails() {
-    loom::model(|| {
+    model(|| {
         let lease = InlineClaimLease::new();
         let seq1 = lease.mark_dirty();
         assert_eq!(seq1, 1);
@@ -93,7 +122,7 @@ fn loom_inline_lease_concurrent_release_and_reuse() {
     let gen1 = ConnectionGeneration::new(10);
 
     // Sub-model A: cap = 1, PI 1 initially live.
-    loom::model(move || {
+    model(move || {
         let lease = InlineClaimLease::new();
         let seq = lease.mark_dirty();
         let mut used = [0u64; 8];
@@ -128,7 +157,7 @@ fn loom_inline_lease_concurrent_release_and_reuse() {
 
     // Sub-model B: cap = 2, PI 1 initially live, coordinator attempts two
     // reservations concurrently with shard releasing PI 1.
-    loom::model(move || {
+    model(move || {
         let lease = InlineClaimLease::new();
         let seq = lease.mark_dirty();
         let mut used = [0u64; 8];
@@ -179,7 +208,7 @@ fn loom_inline_lease_release_reuse_cap_mutant_fails() {
     let pi1 = OutboundPacketId::new(1).unwrap();
     let gen1 = ConnectionGeneration::new(10);
 
-    loom::model(move || {
+    model(move || {
         let lease = InlineClaimLease::new();
         let seq = lease.mark_dirty();
         let mut used = [0u64; 8];
@@ -218,7 +247,7 @@ fn loom_inline_lease_release_reuse_cap_mutant_fails() {
 #[test]
 fn loom_shard_stop_receive_drains_across_empty_and_budget() {
     // Sub-model A: capacity-1 lane, single message racing first Empty and stop.
-    loom::model(|| {
+    model(|| {
         let (tx, rx) = crate::wake::bounded::<u32>(1);
         let stop = SyncArc::new(SyncAtomicBool::new(false));
         let coord_stop = SyncArc::clone(&stop);
@@ -274,7 +303,7 @@ fn loom_shard_stop_receive_drains_across_empty_and_budget() {
     });
 
     // Sub-model B: capacity-2 lane, drain-budget = 1 across multiple passes.
-    loom::model(|| {
+    model(|| {
         let (tx, rx) = crate::wake::bounded::<u32>(2);
         let stop = SyncArc::new(SyncAtomicBool::new(false));
         let coord_stop = SyncArc::clone(&stop);
@@ -351,7 +380,7 @@ fn loom_shard_stop_receive_drains_across_empty_and_budget() {
 #[test]
 #[should_panic(expected = "message lost across stop")]
 fn loom_shard_stop_missing_redrain_mutant_fails() {
-    loom::model(|| {
+    model(|| {
         let (tx, rx) = crate::wake::bounded::<u32>(1);
         let stop = SyncArc::new(SyncAtomicBool::new(false));
         let coord_stop = SyncArc::clone(&stop);

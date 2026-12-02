@@ -142,17 +142,26 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     requiring exact `1 passed; 0 failed; 0 ignored` and `- should panic ... ok`
     on the three mutant witnesses; run sequentially under the single build slot
     on constrained hosts).
-  - The runner fails closed on exploration overrides: before building anything
-    it exits non-zero, naming each one, when any variable through which Loom
-    0.7.3 bounds, cuts short or resumes its search (`LOOM_MAX_PERMUTATIONS`,
-    `LOOM_MAX_DURATION`, `LOOM_MAX_PREEMPTIONS`, `LOOM_MAX_BRANCHES`,
-    `LOOM_CHECKPOINT_FILE`, `LOOM_CHECKPOINT_INTERVAL`) is set in its
-    environment, even empty, or in the `[env]` table of a Cargo configuration
-    file the build reads. Under such a setting a harness can still report
-    `1 passed` without having explored every interleaving within its stated
-    bounds, so its receipt would not be evidence. The diagnostic variables
-    `LOOM_LOG` and `LOOM_LOCATION` do not change what is explored and are
-    left alone.
+  - Exploration overrides cannot shorten the search. Loom 0.7.3's
+    `loom::model` takes its bounds from the environment: `LOOM_MAX_PERMUTATIONS`,
+    `LOOM_MAX_DURATION` and `LOOM_MAX_PREEMPTIONS` cut it short,
+    `LOOM_CHECKPOINT_FILE` resumes it, `LOOM_CHECKPOINT_INTERVAL` paces those
+    checks and the checkpoint, and `LOOM_MAX_BRANCHES` sizes each execution.
+    No harness calls `loom::model`: each runs through one helper in
+    `delivery_shard/loom_tests.rs` that builds a `loom::model::Builder` and sets
+    every one of these fields in code (no permutation, duration or preemption
+    bound, no checkpoint file, Loom's own default of 1 000 branches, past which
+    an execution panics rather than being skipped), whatever the environment of
+    the test process holds and however it got there (an included Cargo
+    configuration, a target runner, a wrapper). A value that does not parse
+    still makes `Builder::new` panic, which fails the harness: each mutant
+    witness expects its own panic message. The diagnostic variables `LOOM_LOG`
+    and `LOOM_LOCATION` do not change what is explored and are left alone.
+  - As a first line of defence, the runner also refuses to start, naming each
+    one, when such a variable is set in its own environment, even empty, or in
+    the top-level `[env]` table of a Cargo configuration file it finds. That
+    check is not the guarantee: it cannot see an included configuration or a
+    variable a runner sets later; the harnesses' explicit bounds are.
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`.
 
