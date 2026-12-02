@@ -1361,6 +1361,12 @@ impl WriterLoop {
         self.lanes[0].rtx.queued()
     }
 
+    /// Whether the writer has taken `Request::Stop`.
+    #[cfg(test)]
+    pub(crate) fn stopping(&self) -> bool {
+        self.stopping
+    }
+
     /// One pass of the writer's loop. It never blocks on its lanes: where
     /// the loop waited, the pass returns `Wait` and the caller waits.
     pub(crate) fn turn(&mut self) -> WriterTurn {
@@ -2645,7 +2651,7 @@ fn record_undecided(
 thread_local! {
     /// What a test does in `group_responses_into` of its thread at the last
     /// point before the group's store call, given the group's members.
-    static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
+    pub(crate) static BEFORE_GROUP_COMMIT: std::cell::RefCell<Option<GroupCommitSeam>> =
         const { std::cell::RefCell::new(None) };
     /// A defect a test plants in the writer of its thread.
     static WRITER_MUTANT: std::cell::Cell<Option<WriterMutant>> =
@@ -2654,7 +2660,7 @@ thread_local! {
 
 /// What a test does before a group commit (`BEFORE_GROUP_COMMIT`).
 #[cfg(test)]
-type GroupCommitSeam = Box<dyn FnMut(&[Member])>;
+pub(crate) type GroupCommitSeam = Box<dyn FnMut(&[Member])>;
 
 /// Defects a test plants in its thread's writer (`WRITER_MUTANT`).
 #[cfg(test)]
@@ -2701,10 +2707,24 @@ fn before_group_commit(_members: &[Member], _lanes: &mut [OwnerLane]) {}
 
 /// One command of a group, the owner lane that submitted it, and the effect
 /// carrying it.
-struct Member {
+pub(crate) struct Member {
     owner_idx: usize,
     effect: EffectId,
     command: mqttiumd_contract::command::Command,
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+impl Member {
+    /// The index of the owner lane that submitted it: 0 for the
+    /// coordinator, `1 + i` for delivery shard `i`.
+    pub(crate) fn owner_lane(&self) -> usize {
+        self.owner_idx
+    }
+
+    /// Its command's operation.
+    pub(crate) fn operation(&self) -> OperationId {
+        self.command.recipe.get().operation()
+    }
 }
 
 /// Applies the commands in one transaction (record 0045) and routes each

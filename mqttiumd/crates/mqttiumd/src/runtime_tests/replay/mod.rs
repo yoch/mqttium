@@ -44,6 +44,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc;
 
+#[cfg(feature = "test-hooks")]
+mod r2;
 mod selftests;
 
 /// The version line every schedule starts with.
@@ -195,6 +197,11 @@ pub(super) struct World {
     pub(super) writer_loop: Option<WriterLoop>,
     writer_state: State,
     pub(super) writer_exit: Option<Result<(), Failure>>,
+    /// The writer passes run so far, shared with the scenario's seams: the
+    /// number of the pass in progress while it runs.
+    pub(super) writer_turn: Rc<std::cell::Cell<usize>>,
+    /// The pass that took `Request::Stop`.
+    pub(super) writer_stop_turn: Option<usize>,
     pub(super) runtime: Option<Runtime<'static>>,
     coord_phase: CoordPhase,
     coord_state: State,
@@ -202,6 +209,12 @@ pub(super) struct World {
     cursor: Option<mqttiumd_store_api::RecoveryCursor>,
     pub(super) shards: Vec<SteppedShard>,
     shard_states: Vec<State>,
+    /// Keep a second sender of each shard's request and control lanes to
+    /// the writer, as a shard thread left running would hold them
+    /// (`keep-shard-senders`).
+    keep_shard_senders: bool,
+    pub(super) shard_request_senders: Vec<crate::wake::Signalled<crate::writer::Request>>,
+    shard_control_senders: Vec<crate::wake::Signalled<crate::writer::ControlRequest>>,
     /// The shard registrations that sent their readiness.
     announced: Vec<bool>,
     /// The release of the first shard, when the start-up seam holds it.
@@ -256,7 +269,7 @@ pub(super) fn world(dir: &Path, schedule: &str) -> Shared {
         .unwrap_or_default()
         .to_owned();
     let k = header_k(&header).unwrap_or(0);
-    let events = Events::open(&dir.join("events.jsonl")).unwrap();
+    let events = Events::open_at(&dir.join("events.jsonl"), crate::events::Level::Audit).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let session_clock: Arc<dyn SessionClock> =
         Arc::new(crate::session_time::SystemClock::new().unwrap());
@@ -288,6 +301,8 @@ pub(super) fn world(dir: &Path, schedule: &str) -> Shared {
         writer_loop: None,
         writer_state: State::Ready,
         writer_exit: None,
+        writer_turn: Rc::default(),
+        writer_stop_turn: None,
         runtime: None,
         coord_phase: CoordPhase::Boot,
         coord_state: State::Receiving,
@@ -295,6 +310,9 @@ pub(super) fn world(dir: &Path, schedule: &str) -> Shared {
         cursor: None,
         shards: Vec::new(),
         shard_states: Vec::new(),
+        keep_shard_senders: false,
+        shard_request_senders: Vec::new(),
+        shard_control_senders: Vec::new(),
         announced: Vec::new(),
         hold_release: None,
         hold_released: false,
@@ -450,6 +468,13 @@ fn stop_run(world: &Shared, actions: &Actions) -> ActionResult {
 }
 
 impl World {
+    /// Records what a scenario's seam observed, as a comment line of the
+    /// schedule as executed.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn note(&mut self, text: String) {
+        let _ = self.record("", Ok(text));
+    }
+
     /// Records an executed line and its outcome; a failed outcome fails.
     fn record(&mut self, line: &str, outcome: ActionResult) -> Result<(), String> {
         let record = match &outcome {
@@ -539,6 +564,10 @@ impl World {
             ["expect", "connack", client, code] => self.expect_connack(client, code),
             ["expect", "closed", client] => self.expect_closed(client),
             ["expect", "untouched", client] => self.expect_untouched(client),
+            ["keep-shard-senders"] => {
+                self.keep_shard_senders = true;
+                Ok("kept when the shards are built".into())
+            }
             ["hold-first-shard"] => {
                 let (release, hold) = mpsc::channel();
                 crate::delivery_shard::STARTUP_SEAM.with(|seam| {
@@ -676,7 +705,13 @@ impl World {
             });
         }
         let writer_loop = self.writer_loop.as_mut().ok_or("no writer loop")?;
-        Ok(match writer_loop.turn() {
+        let turn_number = self.writer_turn.get() + 1;
+        self.writer_turn.set(turn_number);
+        let turn = writer_loop.turn();
+        if self.writer_stop_turn.is_none() && writer_loop.stopping() {
+            self.writer_stop_turn = Some(turn_number);
+        }
+        Ok(match turn {
             WriterTurn::Again => {
                 self.writer_state = State::Ready;
                 "again".into()
@@ -865,9 +900,18 @@ impl World {
             })
             .collect();
         let shard_limits = runtime.owner.shard_limits().ok_or("no shard limits")?;
+        let handles = runtime.writer.threaded_mut().take_shard_handles();
+        if self.keep_shard_senders {
+            self.shard_request_senders =
+                handles.iter().map(|handle| handle.sender.clone()).collect();
+            self.shard_control_senders = handles
+                .iter()
+                .map(|handle| handle.control_sender.clone())
+                .collect();
+        }
         let built = crate::delivery_shard::ShardPool::stepped(
             outboxes,
-            runtime.writer.threaded_mut().take_shard_handles(),
+            handles,
             shard_limits,
             Limits::BOUNDED,
             runtime.events.clone(),

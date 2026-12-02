@@ -397,6 +397,15 @@ pub(crate) fn stop_wait_pause() {
 
 #[cfg(test)]
 thread_local! {
+    /// A defect a test plants in the shards of its thread: the stop/receive
+    /// decision of the coordinator's lane takes an `Empty` read before it
+    /// observed `stop` as final, without draining the lane again.
+    pub(crate) static SKIP_REDRAIN_ON_STOP: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// A defect a test plants in `ShardPool::request_stop` of its thread:
     /// the shard of this owner is asked to stop and not woken.
     pub(crate) static STOP_WITHOUT_KICK: std::cell::Cell<Option<LogicalOwnerId>> =
@@ -1292,6 +1301,12 @@ impl ShardPool {
     #[cfg(test)]
     pub(crate) fn coordinator_lane_room(&self, shard_idx: usize) -> usize {
         COORD_CHANNEL_CAP.saturating_sub(self.shards[shard_idx].tx.queued())
+    }
+
+    /// A second sender of the coordinator's lane to shard `shard_idx`.
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn coordinator_lane_for_test(&self, shard_idx: usize) -> Signalled<CoordToShard> {
+        self.shards[shard_idx].tx.clone()
     }
 
     /// The cancellation the shards read, as production sets it at stop.
@@ -2276,8 +2291,8 @@ impl DeliveryShardWorker {
                 }
                 after_first_empty(worker.owner.id());
             },
-            #[cfg(all(loom, test))]
-            false,
+            #[cfg(test)]
+            SKIP_REDRAIN_ON_STOP.with(std::cell::Cell::get),
         );
         self.coord_rx = Some(coord_rx);
         if drained? {
@@ -3888,7 +3903,7 @@ fn drain_lane_pass<T, C, E>(
     ctx: &mut C,
     mut on_message: impl FnMut(&mut C, T) -> Result<(), E>,
     #[cfg(all(test, feature = "test-hooks"))] mut after_first_empty: impl FnMut(&mut C),
-    #[cfg(all(loom, test))] skip_redrain_on_stop: bool,
+    #[cfg(test)] skip_redrain_on_stop: bool,
 ) -> Result<bool, E> {
     let mut stop_observed = stop.load(SyncOrdering::Acquire);
     for _ in 0..budget {
@@ -3904,7 +3919,7 @@ fn drain_lane_pass<T, C, E>(
                 #[cfg(all(test, feature = "test-hooks"))]
                 after_first_empty(ctx);
                 if stop.load(SyncOrdering::Acquire) {
-                    #[cfg(all(loom, test))]
+                    #[cfg(test)]
                     if skip_redrain_on_stop {
                         // Missing-recheck mutant (ADR 0072): treats an Empty
                         // observed before `stop` as final without re-draining.
