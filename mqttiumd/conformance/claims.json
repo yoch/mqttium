@@ -3296,10 +3296,10 @@
       },
       "excludes": "Excludes sending another CONNACK in response to a second CONNECT on the established socket, including before an error DISCONNECT or close.",
       "reviewed": {
-        "by": "independent review, wave22-drift",
-        "at": "cb04a51e",
+        "by": "independent review, l14-s4d",
+        "at": "3a8a3f13",
         "witness": "4c815ebfadad931ac8a914c95de6dd65a26059e85f7244c96d8d62ea30fe156f",
-        "mutant": "ee08de19eaa66567826945d020e1b776a676de6d455c3b3d2ccf5f0510936933"
+        "mutant": "d912565c44d79584966eb54cda4f7bac46f64eb0ee9bf53ed259739390409ff5"
       }
     },
     {
