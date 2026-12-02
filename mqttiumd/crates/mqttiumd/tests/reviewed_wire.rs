@@ -1294,11 +1294,107 @@ fn installed_at_grants() -> Vec<(Vec<u8>, u8)> {
 
 #[test]
 fn a_subscribe_of_several_filters_gets_one_suback() {
-    let (suback, after, delivered) = three_filters_installed(V5, b"one-suback");
+    // As `three_filters_installed`, but the deliveries are collected as the
+    // four distinct (topic, QoS) of `installed_at_grants` under one
+    // deadline, in any order: the QoS 0 delivery on `c/m` may overtake the
+    // QoS 2 one on `c/2`. Each is acknowledged as it comes; a further
+    // SUBACK, or a delivery that is not one of the four or is repeated,
+    // ends the collection and fails the assertion.
+    let broker = Broker::start();
+    let mut client = connected(&broker, V5, b"one-suback");
+    let mut bytes = three_filters(V5);
+    bytes.extend_from_slice(&subscribe_request(V5, 10, b"c/m", 0));
+    client.send(&bytes);
+    let (suback, after) = (client.read(), client.read());
+    let expected = installed_at_grants();
+    let mut delivered: Vec<(Vec<u8>, u8)> = Vec::new();
+    let codes = match &suback {
+        Read1::Packet(0x90, body) => body.len() - 3,
+        _ => 0,
+    };
+    if codes == request_filters(&bytes, V5) {
+        let mut publisher = connected(&broker, V5, b"three-filters-publisher");
+        for (index, topic) in [&b"c/0"[..], b"c/1", b"c/2"].into_iter().enumerate() {
+            let id = 20 + index as u16;
+            let mut body = Vec::new();
+            bytes_field(topic, &mut body);
+            body.extend_from_slice(&id.to_be_bytes());
+            body.push(0);
+            body.extend_from_slice(b"x");
+            publisher.send(&packet(0x34, &body));
+            let pubrec = publisher.read();
+            assert!(
+                matches!(&pubrec, Read1::Packet(0x50, b) if b[..2] == id.to_be_bytes()),
+                "conformance-guard: publisher-pubrec ({pubrec:02x?})"
+            );
+            publisher.send(&packet(0x62, &id.to_be_bytes()));
+            let pubcomp = publisher.read();
+            assert!(
+                matches!(&pubcomp, Read1::Packet(0x70, b) if b[..2] == id.to_be_bytes()),
+                "conformance-guard: publisher-pubcomp ({pubcomp:02x?})"
+            );
+        }
+        let mut marker = Vec::new();
+        bytes_field(b"c/m", &mut marker);
+        marker.push(0);
+        marker.extend_from_slice(b"m");
+        publisher.send(&packet(0x30, &marker));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !expected.iter().all(|pair| delivered.contains(pair)) {
+            // Waits for the next packet until the deadline; a packet that
+            // has begun is then read whole.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            client.stream.set_read_timeout(Some(left)).unwrap();
+            let pending = client.stream.peek(&mut [0u8; 1]);
+            client
+                .stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            match pending {
+                Ok(n) if n > 0 => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break;
+                }
+                _ => panic!("conformance-guard: three-filters-delivery (closed: {pending:?})"),
+            }
+            match client.read() {
+                Read1::Packet(first, body) if first >> 4 == 3 => {
+                    let length = usize::from(u16::from_be_bytes([body[0], body[1]]));
+                    let topic = body[2..2 + length].to_vec();
+                    let qos = (first >> 1) & 3;
+                    let id = &body[2 + length..2 + length + 2.min(usize::from(qos) * 2)];
+                    match qos {
+                        1 => client.send(&packet(0x40, id)),
+                        2 => client.send(&packet(0x50, id)),
+                        _ => {}
+                    }
+                    let pair = (topic, qos);
+                    let unexpected = !expected.contains(&pair) || delivered.contains(&pair);
+                    delivered.push(pair);
+                    if unexpected {
+                        break;
+                    }
+                }
+                Read1::Packet(0x62, body) => client.send(&packet(0x70, &body[..2])),
+                // A further SUBACK (a broker that splits its answer):
+                // recorded, so the assertion sees it.
+                Read1::Packet(0x90, _) => {
+                    delivered.push((b"SUBACK".to_vec(), 0));
+                    break;
+                }
+                other => panic!("conformance-guard: three-filters-delivery ({other:02x?})"),
+            }
+        }
+    }
+    let all_four =
+        delivered.len() == expected.len() && expected.iter().all(|pair| delivered.contains(pair));
     assert!(
         suback == Read1::Packet(0x90, vec![0, 9, 0, 0, 1, 2])
             && after == fence_suback(V5)
-            && delivered == installed_at_grants(),
+            && all_four,
         "conformance-assert: one-suback-for-all-filters ({suback:02x?} then {after:02x?}; delivered {delivered:02x?})"
     );
 }
