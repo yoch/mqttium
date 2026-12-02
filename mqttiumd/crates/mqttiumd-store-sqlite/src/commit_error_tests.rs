@@ -511,6 +511,12 @@ fn a_command_whose_durable_commit_returns_an_error_is_reconciled_without_a_secon
         assert!(applied[0].wrote(), "{applied:?}");
         let committed = trio.faulted.store.snapshot().expect("healthy snapshot");
         assert_ne!(committed, before);
+        assert!(
+            COMMIT_FAILED
+                .unknown_cause()
+                .is_some_and(UnknownCause::attempt_may_have_committed),
+            "the cause of a durable commit whose call failed says it may have committed"
+        );
         trio.same_state();
         assert_eq!(trio.image(&format!("after-error-{commits}")), committed);
         trio.reconcile(std::slice::from_ref(command), &applied);

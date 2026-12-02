@@ -519,6 +519,27 @@ impl UnknownCause {
             Self::TransactionLost => "transaction_lost",
         }
     }
+
+    /// Whether this attempt may have made its command durable: a triage
+    /// hint for the operator, never an input of the core or of a wire
+    /// decision. False when the attempt wrote nothing (it failed before or
+    /// without a write: `Begin`, `Read(_)`, `NoReceiptRoom`,
+    /// `RevisionExhausted`, `FailingMedium`); true, conservatively, when
+    /// it failed at or after its commit (`Commit`, `TransactionLost`).
+    /// Like the cause, it describes this attempt only: an operation an
+    /// earlier attempt committed is answered `false` when, for instance,
+    /// the read of its receipt fails.
+    #[must_use]
+    pub const fn attempt_may_have_committed(self) -> bool {
+        match self {
+            Self::FailingMedium
+            | Self::Begin
+            | Self::Read(_)
+            | Self::NoReceiptRoom
+            | Self::RevisionExhausted => false,
+            Self::Commit | Self::TransactionLost => true,
+        }
+    }
 }
 
 /// An outcome established before an application, that the application
@@ -965,5 +986,29 @@ mod tests {
         ];
         let codes: BTreeSet<&str> = causes.iter().map(|cause| cause.code()).collect();
         assert_eq!(codes.len(), causes.len());
+    }
+
+    /// Only a failure at or after the commit may have left the attempt
+    /// durable; every cause found before a write says it did not.
+    #[test]
+    fn only_a_failed_commit_may_have_committed_the_attempt() {
+        let committed: Vec<&str> = [
+            UnknownCause::FailingMedium,
+            UnknownCause::Begin,
+            UnknownCause::Read(ReadError::InvalidData),
+            UnknownCause::Read(ReadError::LimitExceeded),
+            UnknownCause::Read(ReadError::Unavailable),
+            UnknownCause::Read(ReadError::Io),
+            UnknownCause::Read(ReadError::AllocationFailed),
+            UnknownCause::NoReceiptRoom,
+            UnknownCause::RevisionExhausted,
+            UnknownCause::Commit,
+            UnknownCause::TransactionLost,
+        ]
+        .into_iter()
+        .filter(|cause| cause.attempt_may_have_committed())
+        .map(UnknownCause::code)
+        .collect();
+        assert_eq!(committed, ["commit", "transaction_lost"]);
     }
 }
