@@ -41,7 +41,10 @@ fn a_failed_receipt_read_of_a_committed_operation_says_this_attempt_wrote_nothin
         SqliteStore::create(&path, incarnation, limits).expect("created")
     });
     let command = world.admission(1, 7, b"payload", &[world.b]);
-    assert!(world.store.apply(&command).committed_now(), "committed once");
+    assert!(
+        world.store.apply(&command).committed_now(),
+        "committed once"
+    );
     drop(world);
     // The receipt of the committed operation no longer decodes.
     rusqlite::Connection::open(&path)
@@ -55,7 +58,9 @@ fn a_failed_receipt_read_of_a_committed_operation_says_this_attempt_wrote_nothin
         StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
         "{again:?}"
     );
-    let cause = again.unknown_cause().expect("an undecided answer names a cause");
+    let cause = again
+        .unknown_cause()
+        .expect("an undecided answer names a cause");
     assert_eq!(cause, UnknownCause::Read(ReadError::InvalidData));
     assert!(
         !cause.attempt_may_have_committed(),

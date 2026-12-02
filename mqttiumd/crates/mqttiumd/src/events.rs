@@ -99,11 +99,13 @@ const MAX_TALLIES: usize = 96;
 const UNDECIDED_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Why an answer is undecided, as a `store_result_undecided` record names
-/// it: the cause the store gave, or a test hook that withheld the store's
+/// it: the cause the store gave, a resolution the store left undecided
+/// (its answer names no cause), or a test hook that withheld the store's
 /// answer and answered `PendingOrUnknown` in its place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UndecidedCause {
     Store(UnknownCause),
+    Unresolved,
     #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
     Withheld,
 }
@@ -113,7 +115,20 @@ impl UndecidedCause {
     pub(crate) const fn code(self) -> &'static str {
         match self {
             Self::Store(cause) => cause.code(),
+            Self::Unresolved => "resolution_undecided",
             Self::Withheld => "answer_withheld",
+        }
+    }
+
+    /// Whether the attempt that answered may have committed: the store's
+    /// own reading of its cause, and conservatively true when no cause
+    /// says otherwise (a resolution, whose fence may have been written, or
+    /// an answer a test hook withheld, possibly a committed one). An
+    /// operator's hint only: nothing decides on it.
+    pub(crate) const fn attempt_may_have_committed(self) -> bool {
+        match self {
+            Self::Store(cause) => cause.attempt_may_have_committed(),
+            Self::Unresolved | Self::Withheld => true,
         }
     }
 }

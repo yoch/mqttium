@@ -504,6 +504,8 @@ pub enum CommandKind {
     Claim,
     Finish,
     Consume,
+    /// A `ResolveAndFence` of an operation, which carries no recipe.
+    Resolve,
 }
 
 impl CommandKind {
@@ -565,6 +567,7 @@ impl CommandKind {
             Self::Claim => "Claim",
             Self::Finish => "Finish",
             Self::Consume => "Consume",
+            Self::Resolve => "Resolve",
         }
     }
 }
@@ -1745,7 +1748,7 @@ impl DirectWriter {
                             &self.events,
                             &self.cancel,
                             operation,
-                            Some(recipe),
+                            Some(CommandKind::of(recipe)),
                             WITHHELD,
                             false,
                         );
@@ -1791,7 +1794,7 @@ impl DirectWriter {
                 operation,
                 recipe_for_post
                     .as_ref()
-                    .map(mqttiumd_contract::command::FrozenRecipe::get),
+                    .map(|recipe| CommandKind::of(recipe.get())),
                 UndecidedCause::Store(cause),
                 false,
             );
@@ -2320,8 +2323,9 @@ fn record_result(
 const WITHHELD: UndecidedCause = UndecidedCause::Withheld;
 
 /// The ops-level record of an undecided answer: its operation, the kind of
-/// its command when the recipe is still at hand, and why it is undecided.
-/// The answers of one cause and one kind are bounded together
+/// its command when it is still at hand (`Resolve` for a resolution), why
+/// it is undecided and whether that attempt may have committed. The
+/// answers of one cause and one kind are bounded together
 /// (`Events::emit_undecided`).
 #[cold]
 #[inline(never)]
@@ -2329,17 +2333,17 @@ fn record_undecided(
     events: &Events,
     cancel: &AtomicBool,
     id: OperationId,
-    recipe: Option<&Recipe>,
+    kind: Option<CommandKind>,
     cause: UndecidedCause,
     group: bool,
 ) {
-    let kind = recipe.map(CommandKind::of);
     let fields = |suppressed: u64| {
         json!({
             "operation": operation(id),
             "command_kind": kind.map(CommandKind::name),
             "details": {
                 "cause": cause.code(),
+                "attempt_may_have_committed": cause.attempt_may_have_committed(),
                 "group": group,
                 "suppressed": suppressed.to_string(),
             },
@@ -2396,7 +2400,14 @@ fn group_responses_into(
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
             let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
-            record_undecided(events, cancel, id, Some(recipe), code, group);
+            record_undecided(
+                events,
+                cancel,
+                id,
+                Some(CommandKind::of(recipe)),
+                code,
+                group,
+            );
         }
         lanes[member.owner_idx].pending.push_back(Response::Store {
             effect: member.effect,
@@ -2441,7 +2452,14 @@ fn lifecycle_group_responses_into(
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
             let (id, code) = (recipe.operation(), UndecidedCause::Store(cause));
-            record_undecided(events, cancel, id, Some(recipe), code, group);
+            record_undecided(
+                events,
+                cancel,
+                id,
+                Some(CommandKind::of(recipe)),
+                code,
+                group,
+            );
         }
         out.push_back(ControlResponse::Lifecycle {
             effect: *effect,
@@ -2586,7 +2604,7 @@ fn effect_response(
                     events,
                     cancel,
                     id,
-                    Some(recipe),
+                    Some(CommandKind::of(recipe)),
                     UndecidedCause::Store(cause),
                     false,
                 );
@@ -2647,7 +2665,14 @@ fn effect_response(
                     StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown)
                 )
             {
-                record_undecided(events, cancel, id, Some(recipe), WITHHELD, false);
+                record_undecided(
+                    events,
+                    cancel,
+                    id,
+                    Some(CommandKind::of(recipe)),
+                    WITHHELD,
+                    false,
+                );
             }
             Response::Store {
                 effect,
@@ -2658,8 +2683,22 @@ fn effect_response(
         }
         Effect::ResolveAndFence { operation: id } => {
             let reply = StoreReply::Outcome(store.resolve_and_fence(id).outcome);
+            let undecided =
+                StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown);
+            if reply == undecided {
+                let cause = UndecidedCause::Unresolved;
+                record_undecided(events, cancel, id, Some(CommandKind::Resolve), cause, false);
+            }
             #[cfg(feature = "test-hooks")]
-            let reply = hold_business_reply(state, hooks, id, "Resolution", reply, events);
+            let reply = {
+                let decided = reply != undecided;
+                let reply = hold_business_reply(state, hooks, id, "Resolution", reply, events);
+                if decided && reply == undecided {
+                    let kind = Some(CommandKind::Resolve);
+                    record_undecided(events, cancel, id, kind, WITHHELD, false);
+                }
+                reply
+            };
             if events
                 .emit(
                     "store_resolved",
@@ -4209,6 +4248,7 @@ mod tests {
         assert_eq!(row["command_kind"], "SessionOpen");
         assert_eq!(row["details"]["cause"], "failing_medium");
         assert_eq!(row["details"]["group"], false);
+        assert_eq!(row["details"]["attempt_may_have_committed"], false);
         assert_eq!(row["details"].get("wrote"), None);
         assert_eq!(row["details"]["suppressed"], "0");
         let counters = rows
@@ -4222,6 +4262,214 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A store, an ops-level event file and the commands of the tests of
+    /// undecided records below.
+    struct Undecided {
+        dir: PathBuf,
+        store: StoreBackend,
+        events: Events,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+        state: BusinessState,
+        grant: (StoreIncarnation, mqttiumd_contract::ids::RunEpoch),
+    }
+
+    impl Undecided {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "mqttiumd-undecided-{name}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let (store, boot) = bootstrap(&dir.join("store.sqlite")).unwrap();
+            let path = dir.join("events.jsonl");
+            let events = Events::open_at(&path, crate::events::Level::Ops).unwrap();
+            Self {
+                dir,
+                store,
+                events,
+                path,
+                cancel: Arc::new(AtomicBool::new(false)),
+                state: BusinessState::default(),
+                grant: (boot.grant.incarnation(), boot.grant.epoch()),
+            }
+        }
+
+        fn operation(&self, n: u64) -> OperationId {
+            OperationId::new(
+                self.grant.0,
+                self.grant.1,
+                LogicalOwnerId::new(0),
+                mqttiumd_contract::ids::OperationSeq::new(n),
+            )
+        }
+
+        fn request(&self, n: u64, effect: Effect) -> ControlRequest {
+            let id = EffectId {
+                epoch: self.grant.1,
+                owner: LogicalOwnerId::new(0),
+                sequence: EffectSeq::new(n),
+            };
+            ControlRequest::Lifecycle(OwnedEffect::new(id, effect))
+        }
+
+        fn open(&self, n: u64) -> ControlRequest {
+            use mqttiumd_contract::command::{Command, FrozenRecipe};
+            use mqttiumd_contract::session::SessionLifecycle;
+            let client = format!("client-{n}");
+            let command = Command {
+                recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+                    operation: self.operation(n),
+                    action: SessionAction::OpenWillAt {
+                        client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
+                        expected: None,
+                        clean_start: true,
+                        expiry: SessionExpiry::OnDisconnect,
+                        now: 0,
+                        will: None,
+                    },
+                }))
+                .unwrap(),
+                payload: None,
+            };
+            self.request(n, Effect::Persist { command })
+        }
+
+        fn resolve(&self, n: u64) -> ControlRequest {
+            let operation = self.operation(n);
+            self.request(100 + n, Effect::ResolveAndFence { operation })
+        }
+
+        fn answer(&mut self, request: ControlRequest, hooks: &Hooks) -> StoreReply {
+            let response = control_response(
+                &mut self.store,
+                request,
+                &self.events,
+                hooks,
+                &self.cancel,
+                &mut self.state,
+            );
+            let ControlResponse::Lifecycle { reply, .. } = response else {
+                panic!("a lifecycle answer");
+            };
+            reply
+        }
+
+        fn failing(&mut self, failing: bool) {
+            let StoreBackend::Durable(sqlite) = &mut self.store else {
+                panic!("the durable store");
+            };
+            sqlite.set_durability(if failing {
+                mqttiumd_store_api::Durability::Failing
+            } else {
+                mqttiumd_store_api::Durability::Available
+            });
+        }
+
+        /// The `store_result_undecided` records and the `counters` record
+        /// written last.
+        fn records(&self) -> (Vec<serde_json::Value>, Option<serde_json::Value>) {
+            self.events.flush_tallies().unwrap();
+            assert!(!self.events.lost_records());
+            assert!(!self.cancel.load(Ordering::Relaxed));
+            let rows: Vec<serde_json::Value> = std::fs::read_to_string(&self.path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let counters = rows
+                .iter()
+                .rev()
+                .find(|row| row["kind"] == "counters")
+                .cloned();
+            let undecided = rows
+                .into_iter()
+                .filter(|row| row["kind"] == "store_result_undecided")
+                .collect();
+            (undecided, counters)
+        }
+    }
+
+    impl Drop for Undecided {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const UNDECIDED: StoreReply =
+        StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown);
+
+    /// A resolution the store leaves undecided is recorded at the ops
+    /// level under the finite kind `Resolve`, bounded like every other
+    /// undecided answer: a storm of resolutions on a failing medium writes
+    /// one record and counts the others.
+    #[test]
+    fn an_undecided_resolution_is_recorded_under_its_own_bounded_kind() {
+        let mut t = Undecided::new("resolve");
+        let hooks = Hooks::default();
+        t.failing(true);
+        for n in 1..=3 {
+            assert_eq!(t.answer(t.open(n), &hooks), UNDECIDED);
+        }
+        for n in 1..=3 {
+            assert_eq!(t.answer(t.resolve(n), &hooks), UNDECIDED);
+        }
+        t.failing(false);
+        let fenced = t.answer(t.resolve(1), &hooks);
+        assert_eq!(
+            fenced,
+            StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::RejectedCertain(
+                mqttiumd_contract::outcome::RejectReason::Fenced
+            ))
+        );
+        let (rows, counters) = t.records();
+        let resolve: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|row| row["command_kind"] == "Resolve")
+            .collect();
+        assert_eq!(resolve.len(), 1, "the first resolution only: {rows:?}");
+        let row = resolve[0];
+        assert_eq!(row["operation"], operation(t.operation(1)));
+        assert_eq!(row["details"]["cause"], "resolution_undecided");
+        assert_eq!(row["details"]["attempt_may_have_committed"], true);
+        assert_eq!(row["details"]["suppressed"], "0");
+        let opens: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|row| row["command_kind"] == "SessionOpen")
+            .collect();
+        assert_eq!(opens.len(), 1, "{rows:?}");
+        assert_eq!(opens[0]["details"]["attempt_may_have_committed"], false);
+        assert_eq!(
+            counters.expect("the counts of the interval")["details"]["counts"]["store_result_undecided_suppressed"],
+            "4",
+            "two opens and two resolutions counted"
+        );
+    }
+
+    /// A test hook that withholds a committed answer records that the
+    /// attempt may have committed: it did.
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn a_withheld_answer_says_its_attempt_may_have_committed() {
+        let mut t = Undecided::new("withheld");
+        let hooks = Hooks {
+            directory: Some(t.dir.clone()),
+            pause: Vec::new(),
+        };
+        std::fs::write(t.dir.join("hold-session-open-result"), b"").unwrap();
+        assert_eq!(t.answer(t.open(1), &hooks), UNDECIDED);
+        assert_eq!(t.answer(t.resolve(1), &hooks), UNDECIDED);
+        let (rows, _) = t.records();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for (row, kind) in rows.iter().zip(["SessionOpen", "Resolve"]) {
+            assert_eq!(row["command_kind"], kind);
+            assert_eq!(row["operation"], operation(t.operation(1)));
+            assert_eq!(row["details"]["cause"], "answer_withheld");
+            assert_eq!(row["details"]["attempt_may_have_committed"], true);
+        }
     }
 
     #[cfg(feature = "test-hooks")]
