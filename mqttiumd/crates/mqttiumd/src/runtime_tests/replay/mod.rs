@@ -44,6 +44,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc;
 
+mod r1;
 #[cfg(feature = "test-hooks")]
 mod r2;
 mod selftests;
@@ -564,6 +565,7 @@ impl World {
             ["expect", "connack", client, code] => self.expect_connack(client, code),
             ["expect", "closed", client] => self.expect_closed(client),
             ["expect", "untouched", client] => self.expect_untouched(client),
+            ["expect", "written", client] => self.expect_written(client),
             ["keep-shard-senders"] => {
                 self.keep_shard_senders = true;
                 Ok("kept when the shards are built".into())
@@ -1105,6 +1107,26 @@ impl World {
                 .peers
                 .get(&generation)
                 .is_some_and(|peer| peer.io.has_pending_incoming())
+                && runtime.ready_peers.holds(generation.get());
+            let signalled =
+                !matches!(world.coord_state, State::Waiting { .. }) || runtime.wake.is_pending();
+            published && signalled
+        })
+    }
+
+    /// `client`'s transport has published the terminal receipt of a write
+    /// for the coordinator, marked its connection ready and, the
+    /// coordinator waiting, signalled it.
+    fn expect_written(&mut self, client: &str) -> ActionResult {
+        let generation = self.generation(client)?;
+        self.observe(&format!("write receipt of {client}"), |world| {
+            let Some(runtime) = world.runtime.as_ref() else {
+                return false;
+            };
+            let published = runtime
+                .peers
+                .get(&generation)
+                .is_some_and(|peer| peer.io.has_pending_written())
                 && runtime.ready_peers.holds(generation.get());
             let signalled =
                 !matches!(world.coord_state, State::Waiting { .. }) || runtime.wake.is_pending();

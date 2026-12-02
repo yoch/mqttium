@@ -1514,12 +1514,22 @@ impl WriterLoop {
                                 Err(TryRecvError::Disconnected) => break,
                             }
                         }
+                        #[cfg(test)]
+                        let withheld = lifecycle_withheld(&mut lc_batch);
                         lifecycle_group_responses_into(
                             store,
                             &lc_batch,
                             events,
                             cancel,
                             &mut lane.pending_control,
+                        );
+                        #[cfg(test)]
+                        lifecycle_answered(
+                            &lc_batch,
+                            withheld,
+                            &mut lane.pending_control,
+                            events,
+                            cancel,
                         );
                         worker_has_expiring
                             .store(store.has_expiring_publications(), Ordering::Release);
@@ -2704,6 +2714,129 @@ fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
 #[cfg(not(test))]
 #[inline(always)]
 fn before_group_commit(_members: &[Member], _lanes: &mut [OwnerLane]) {}
+
+/// A fault a test plants in the lifecycle group of its thread's writer.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum LifecycleFault {
+    /// The group commits the open and its answer is lost before it is
+    /// published: the owner reads `PendingOrUnknown`.
+    LoseAnswer,
+    /// The open is taken out of the group and not executed: the owner
+    /// reads `PendingOrUnknown`.
+    Withhold,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fault of the next lifecycle group of more than one open of this
+    /// thread's writer that holds the open of this client id.
+    pub(crate) static LIFECYCLE_FAULT: std::cell::RefCell<Option<(LifecycleFault, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The client id of a session open, if `recipe` is one.
+#[cfg(test)]
+fn opened_client(recipe: &Recipe) -> Option<&[u8]> {
+    match recipe {
+        Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
+            SessionAction::Open { client_id, .. }
+            | SessionAction::OpenAt { client_id, .. }
+            | SessionAction::OpenWillAt { client_id, .. } => Some(client_id.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The member of a lifecycle group of more than one that a planted fault
+/// names, the fault taken.
+#[cfg(test)]
+fn lifecycle_fault_in(
+    batch: &[(EffectId, mqttiumd_contract::command::Command)],
+    fault: LifecycleFault,
+) -> Option<usize> {
+    if batch.len() < 2 {
+        return None;
+    }
+    LIFECYCLE_FAULT.with(|planted| {
+        let mut planted = planted.borrow_mut();
+        let (planted_fault, client) = planted.as_ref()?;
+        if *planted_fault != fault {
+            return None;
+        }
+        let index = batch
+            .iter()
+            .position(|(_, command)| opened_client(command.recipe.get()) == Some(client))?;
+        *planted = None;
+        Some(index)
+    })
+}
+
+/// A member a `Withhold` fault takes out of the group before its store
+/// call, with where it stood: it is not executed.
+#[cfg(test)]
+type Withheld = (usize, EffectId, mqttiumd_contract::command::Command);
+
+#[cfg(test)]
+fn lifecycle_withheld(
+    batch: &mut Vec<(EffectId, mqttiumd_contract::command::Command)>,
+) -> Option<Withheld> {
+    let index = lifecycle_fault_in(batch, LifecycleFault::Withhold)?;
+    let (effect, command) = batch.remove(index);
+    Some((index, effect, command))
+}
+
+/// Between a lifecycle group's answers and their publication: the answer
+/// of the member a `LoseAnswer` fault names is lost, and a withheld member
+/// is answered in its place in the group; both read `PendingOrUnknown`
+/// and are recorded undecided, as the direct writer's lost answers are.
+#[cfg(test)]
+fn lifecycle_answered(
+    batch: &[(EffectId, mqttiumd_contract::command::Command)],
+    withheld: Option<Withheld>,
+    out: &mut VecDeque<ControlResponse>,
+    events: &Events,
+    cancel: &AtomicBool,
+) {
+    use mqttiumd_contract::outcome::StoreOutcome;
+    let first = out.len() - batch.len();
+    if let Some((index, effect, command)) = withheld {
+        let recipe = command.recipe.get();
+        record_undecided(
+            events,
+            cancel,
+            recipe.operation(),
+            Some(CommandKind::of(recipe)),
+            WITHHELD,
+            true,
+        );
+        out.insert(
+            first + index,
+            ControlResponse::Lifecycle {
+                effect,
+                operation: recipe.operation(),
+                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+            },
+        );
+        return;
+    }
+    let Some(index) = lifecycle_fault_in(batch, LifecycleFault::LoseAnswer) else {
+        return;
+    };
+    let recipe = batch[index].1.recipe.get();
+    record_undecided(
+        events,
+        cancel,
+        recipe.operation(),
+        Some(CommandKind::of(recipe)),
+        WITHHELD,
+        true,
+    );
+    if let Some(ControlResponse::Lifecycle { reply, .. }) = out.get_mut(first + index) {
+        *reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+    }
+}
 
 /// One command of a group, the owner lane that submitted it, and the effect
 /// carrying it.

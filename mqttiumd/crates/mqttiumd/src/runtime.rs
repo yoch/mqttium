@@ -4486,6 +4486,8 @@ impl Runtime<'_> {
                 operation,
                 reply,
             } => {
+                #[cfg(test)]
+                let reply = undecided_lifecycle_as_refused(reply);
                 // Admission credit only: the owner, not the runtime, decides
                 // whether an answer is current, late, a repetition or a
                 // contradiction, so every answer reaches it. Each response
@@ -7967,6 +7969,27 @@ mod replay;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    /// A defect a test plants in the runtime of its thread: an undecided
+    /// answer of a lifecycle command is applied as a refusal.
+    static UNDECIDED_LIFECYCLE_AS_REFUSED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The answer the runtime of this thread applies, under the planted defect.
+#[cfg(test)]
+fn undecided_lifecycle_as_refused(reply: StoreReply) -> StoreReply {
+    if UNDECIDED_LIFECYCLE_AS_REFUSED.with(std::cell::Cell::get)
+        && reply == StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    {
+        return StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            mqttiumd_contract::outcome::RejectReason::PreconditionFailed,
+        ));
+    }
+    reply
+}
 
 /// One and a half Keep Alive, in milliseconds: the silence after which a
 /// connection is closed (MQTT-3.1.2-22, with the client's value per

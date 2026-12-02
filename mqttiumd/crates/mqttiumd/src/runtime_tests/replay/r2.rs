@@ -257,6 +257,7 @@ fn r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_wor
         world.borrow().fail(&reason);
     }
     let world = world.borrow();
+    eprintln!("--- replay as executed ---\n{}---", world.executed_text());
     assert_eq!(world.outcomes(), R2_OUTCOMES);
     // Both stepped workers' exits, read by the stop path.
     assert!(matches!(world.shard_exit(0), Some(Ok(()))));
