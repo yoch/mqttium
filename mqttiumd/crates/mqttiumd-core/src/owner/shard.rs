@@ -2049,4 +2049,34 @@ mod tests {
             "the delivery enqueued is not absorbed"
         );
     }
+
+    /// An empty in-place step is refused, and describes itself: the hint of
+    /// the absorbed step before it does not survive it.
+    #[test]
+    fn an_empty_step_after_an_absorbed_input_is_not_absorbed() {
+        let (_coord, mut shard1, _shard2) = build_cluster();
+        let mut absorbed = Taking(Vec::new());
+        assert!(matches!(
+            shard1.step_and_dispatch(
+                Input::ObservedPuback {
+                    connection: ConnectionKey {
+                        session: SessionId::new(2),
+                        generation: ConnectionGeneration::new(20),
+                    },
+                    packet_id: OutboundPacketId::new(9).unwrap(),
+                    reason: 0,
+                    target: None,
+                },
+                TURN,
+                &mut absorbed,
+            ),
+            (StepOutcome::Applied { .. }, _)
+        ));
+        assert!(shard1.last_step_absorbed());
+        assert!(matches!(
+            shard1.step_in_place(&mut None, TURN),
+            crate::owner::StepResult::Fatal(CoreFault::ImpossibleInput)
+        ));
+        assert!(!shard1.last_step_absorbed());
+    }
 }

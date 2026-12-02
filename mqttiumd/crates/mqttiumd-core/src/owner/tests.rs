@@ -1708,6 +1708,12 @@ fn product_closed_generation_cannot_receive_a_late_creation_acknowledgement() {
     let mut world = empty_recovered();
     assert!(world.sent(transport_closed(CONN)).is_empty());
     assert!(
+        !world.owner.last_step_absorbed(),
+        "the first close is remembered: not absorbed"
+    );
+    assert!(world.sent(transport_closed(CONN)).is_empty());
+    assert!(world.owner.last_step_absorbed(), "its duplicate is");
+    assert!(
         world
             .sent(established(Some(CONN), PRODUCER, b"new-client", 1, false))
             .is_empty()
