@@ -169,28 +169,76 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
 
 - **Scope.** A replay runs the threaded runtime's three actors on one test
   thread in the order of an explicit schedule: the coordinator's served pass
-  (`turn_at` then `after_pass`, with its accepts), `WriterLoop::turn`, and each
-  delivery shard's `SteppedShard::register` until ready, then `pass`. These
-  are the steps the product's threads run. Start-up (boot, recovery,
-  registration, readiness) and the coordinator's stop path
-  (`shutdown_reporting`, `finish_threaded`, which read the stepped actors'
-  recorded exits) are scheduled too. K = 0 and K = 2 are covered. The
-  replays live in `crates/mqttiumd/src/runtime_tests/replay/` under
-  `cfg(all(test, not(loom)))`; their points and mutants are `cfg(test)`
-  thread-locals with no code in `dist`.
-- **What stays real.** The SQLite store and its group commits, the lanes and
-  their `Wake`s (pending bits and their consumption), the reactor threads,
-  the client TCP sockets and the journal. An actor is stepped only when it
-  is enabled (ready, its real wake pending, its time-out reached, or a lane
-  it blocks on holds an item); a schedule waits for a named transport fact
-  by a bounded passive observation and never for the transport in general.
+  (`turn_at` then `after_pass`, with its accepts; its counters are left
+  out), `WriterLoop::turn`, and each delivery shard's
+  `SteppedShard::register` until ready, then `pass`. These are the steps the
+  product's threads run. K = 0 and K = 2 are covered, on SQLite and on the
+  log store. The replays live in `crates/mqttiumd/src/runtime_tests/replay/`
+  under `cfg(all(test, not(loom)))`; their points and mutants are
+  `cfg(test)` thread-locals with no code in `dist`.
+- **Start-up, as stepped.** The replay builds its runtime with the product's
+  `runtime_on_boot` (each recovered session's revision and each detached
+  session's expiry timer included) and calls the product's start-up
+  functions where the product's thread would block: each recovery page asked
+  and applied by `Recovery::apply` (its bound and its epoch check), then
+  `Recovery::finish`; the collection of closed receipts when the boot asks
+  for it (`closed_collection_reply`, asked again after a 2 ms pause when
+  undecided; no scenario yet has a boot that asks for it); the
+  coordinator's own receipt registration
+  (`Input::MaintainReceipts`, then `registration_pass` until the owner's
+  collection is ready, with a 1 ms pause between passes); the shards'
+  readiness, taken in shard order, each until its own deadline; then
+  `announce_clocks`. Every start-up deadline is read on the virtual clock.
+  Only then does the run listen: before, a client cannot connect; after, a
+  connection waits in the listener's backlog until the acceptor, a step of
+  its own, publishes it, at most four transports the coordinator has not
+  taken. Not stepped: the binding of the listener and the journal's
+  `sqlite_configuration`, `ready` and `will_capabilities` records.
+- **Shutdown, the suffix covered.** `stop-run` covers the shard and writer
+  suffix of the product's stop: the cancel flag, `shutdown_reporting` (which
+  reads the stepped actors' recorded exits), the flush of the tallies, the
+  run's outcome by the product's `run_outcome` (a failure the coordinator
+  recorded comes first), and `finish_threaded`. Not stepped:
+  `Runtime::shutdown_sessions` and the join of the transports, which precede
+  that suffix in `run_inner`; the replay closes every connection without
+  them and takes their results as clean. R2's claims are on that suffix
+  only.
+- **What stays real.** The store (SQLite or the log store) and its group
+  commits, the lanes and their `Wake`s (pending bits and their
+  consumption), the reactor threads, the client TCP sockets and the journal.
+  An actor is stepped only when it is enabled (ready, its real wake pending,
+  its time-out reached, its pause over, or a lane it blocks on holding an
+  item, losing its sender or reaching its deadline).
+- **What a transport expectation observes.** A schedule waits for a named
+  transport fact by a bounded passive observation (it takes nothing, wakes
+  nobody, runs no step and moves no time) and never for the transport in
+  general. `expect incoming <client> <kind>` reads the packets the
+  transport queued for the coordinator, without taking them, and requires
+  one of that packet type; `expect written <client> connack|<bytes>` reads
+  the write receipts queued and requires the receipt of a completed write of
+  that size (a started, unstarted or failed write does not count). Both also
+  require the connection marked ready and, the coordinator waiting, its wake
+  signalled. A transport that ended its publications (a closed connection,
+  which marks its lanes pending) fails them at once. `expect connack` and
+  `expect closed` are client reads: they take bytes from the client's socket,
+  which can return TCP receive credit to the broker's side and change what
+  the transport may write next.
 - **Time.** The monotonic reads of the three actors go through `mono::now()`,
   `Instant::now()` inlined in the product and a virtual instant of the test
   thread under `cfg(test)`, frozen before the actors are built and moved only
-  by the schedule. `net`, start-up and shutdown waits, and the reads inside
-  functions holding a `mutants` site keep the real clock.
+  by the schedule. Every deadline the coordinator arms (`ArmDeadline`) and
+  tests, its closing and submission stamps, and every start-up deadline the
+  replay steps are on that one clock: R1b with three seconds of real time
+  between the freezing of the clock and a client's open executes to the same
+  text, the deadlines armed included.
+  Real: the transport's reception stamps (`net`, `Connection::last_heard`),
+  the waits of the product's own threads, the stop budgets of
+  `shutdown_reporting` and `finish_threaded` (set to the replay's patience,
+  so that a slow commit does not reach them), `shutdown_sessions`, the barrier loop of
+  a `test-hooks` hooks directory, and the bounded passive observations of
+  the replay itself.
 - **Format.** `mqttiumd-replay/v1`: a header line (`scenario=`, `k=`,
-  `store=sqlite`), then one action per line, with `#` comments. A failing
+  `store=sqlite|log`), then one action per line, with `#` comments. A failing
   replay prints the schedule as executed, each line with its outcome after
   `#`; that text is itself a schedule and is kept as a test. Slice 6 adds
   `seed=` and `scheduler=` to the header.
@@ -200,7 +248,10 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
 - **Exclusions.** No claim on Keep Alive (clients ask for none; reception
   times are real), on OS scheduling and fairness, lock contention or
   preemption between two operations of one step, on the check-to-park race
-  of `Wake::wait`, or on the delivery of wake-ups by the kernel.
+  of `Wake::wait`, or on the delivery of wake-ups by the kernel; none on the
+  graceful end of sessions or the join of transports at a stop, nor on the
+  listener's binding and the readiness records; none on the single-owner
+  loop (`--io-threads 0`) or the direct writer.
 
 ## Consequences
 
