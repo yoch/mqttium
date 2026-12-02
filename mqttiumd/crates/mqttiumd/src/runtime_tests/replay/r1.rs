@@ -16,9 +16,11 @@
 //! the control; one that guessed "refused" fails R1 (the mutant below).
 //!
 //! R1b: the coordinator is stepped past A's CONNECT deadline (virtual time)
-//! before the resolution is published. A is closed with no CONNACK, and
-//! the resolution, applied afterwards, reconciles the open: the reopened
-//! store has A's session.
+//! before the resolution is published. A is closed for `connect_deadline`
+//! with no CONNACK, and the resolution, applied afterwards, reconciles the
+//! open: A's session is in the coordinator's live cache before the stop,
+//! and the reopened store has it. The same schedule with real time passing
+//! before A's open executes the same.
 //!
 //! Every client asks for no Keep Alive; nothing here is about Keep Alive.
 use super::*;
@@ -134,8 +136,10 @@ fn r1b_schedule() -> String {
         "r1b-lost-open-answer-past-connect-deadline",
         "fault lose-answer r1-a",
         "
+timers
 advance 3100
 coord
+timers
 expect closed A
 writer
 coord
@@ -272,8 +276,10 @@ coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
 expect written B connack # completed write of the connack of B seen
 expect untouched A # nothing queued or received
+timers # 1 armed, the first due in 10000ms
 advance 3100 # virtual +3100ms
 coord # again
+timers # 1 armed, the first due in 6900ms
 expect closed A # closed, nothing received
 writer # by signal; again
 coord # again
@@ -408,6 +414,31 @@ fn r1_actions(live: &Live) -> Actions {
                         Err("an open is still undecided".into())
                     },
                 )
+            }
+            // The deadlines the coordinator armed, read on the virtual clock.
+            ["timers"] => {
+                let runtime = world.runtime.as_ref()?;
+                let now = crate::mono::now();
+                let next = runtime
+                    .timers
+                    .values()
+                    .min()
+                    .map(|due| due.saturating_duration_since(now).as_millis());
+                Some(Ok(match next {
+                    Some(next) => {
+                        format!("{} armed, the first due in {next}ms", runtime.timers.len())
+                    }
+                    None => "none armed".into(),
+                }))
+            }
+            // The one real sleep of the replays: real time passes, and no
+            // decision of the stepped actors may depend on it.
+            ["real-sleep", ms] => {
+                let Ok(ms) = ms.parse::<u64>() else {
+                    return Some(Err(format!("real-sleep {ms:?}")));
+                };
+                thread::sleep(Duration::from_millis(ms));
+                Some(Ok(format!("{ms}ms of real time passed")))
             }
             // The client's session is in the coordinator's live cache, with
             // the revision the cache keeps for it and the operation that
@@ -607,14 +638,45 @@ fn r1_control_a_withheld_open_is_fenced_and_refused() {
 
 #[test]
 fn r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack() {
+    r1b(&r1b_schedule(), R1B_EXECUTED.trim());
+}
+
+/// R1b with three seconds of real time between the freezing of the virtual
+/// clock and A's open: every deadline the coordinator arms and tests is on
+/// the virtual clock, so the replay executes as R1b does.
+#[test]
+fn r1b_executes_the_same_after_a_real_delay_before_the_open() {
+    const SLEEP: &str = "real-sleep 3000";
+    let schedule = r1b_schedule().replacen(
+        "send A connect r1-a\n",
+        &format!("{SLEEP}\nsend A connect r1-a\n"),
+        1,
+    );
+    let expected = R1B_EXECUTED.trim().replacen(
+        "send A connect r1-a # ",
+        &format!("{SLEEP} # 3000ms of real time passed\nsend A connect r1-a # "),
+        1,
+    );
+    r1b(&schedule, &expected);
+}
+
+/// One run of an R1b schedule, which must execute to `expected`.
+fn r1b(schedule: &str, expected: &str) {
     let dir = Directory::new("r1b");
     let _faults = Faults;
-    let ((result, executed), live) = replay_live(&dir, &r1b_schedule());
+    let ((result, executed), live) = replay_live(&dir, schedule);
     result.unwrap();
-    assert_eq!(executed.trim(), R1B_EXECUTED.trim());
+    assert_eq!(executed.trim(), expected);
     let journal = journal(&dir);
     let lost = lost_open(&journal);
     assert_eq!(resolutions(&journal, &lost), ["committed"]);
+    // A was closed by its CONNECT deadline, before the resolution.
+    let closed: Vec<_> = rows(&journal, "connection_closed")
+        .into_iter()
+        .filter(|row| row["connection"] == "1")
+        .map(|row| row["details"]["code"].clone())
+        .collect();
+    assert_eq!(closed, ["connect_deadline"], "A's close");
     // Before the stop, A's session was live in the coordinator's cache,
     // opened by the lost operation, and its establishment journalled.
     let (session, _, opened_by) = live.borrow().expect("check-live ran");

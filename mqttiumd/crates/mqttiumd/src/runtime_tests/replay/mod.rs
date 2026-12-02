@@ -32,11 +32,12 @@
 //! the replay closes every connection without either.
 //!
 //! The monotonic clock of the actors is the frozen virtual clock of this
-//! thread (`crate::mono`), moved only by the schedule; every deadline of
-//! start-up is read on it too. The session clock is the system's. Still on
-//! the real clock: the instant at which the coordinator arms an owner's
-//! deadline (`ArmDeadline`) and the coordinator's stamps of a closing
-//! connection and of a refused submission's age.
+//! thread (`crate::mono`), moved only by the schedule: every deadline the
+//! coordinator arms (`ArmDeadline`) and tests, its stamps of a closing
+//! connection and of a held submission, and every deadline of start-up are
+//! read on it. Real time passing between two steps changes no decision of
+//! the stepped actors. The session clock is the system's; the transport's
+//! reception stamps are real.
 //!
 //! An actor may be stepped only when it is enabled: ready, or waiting with
 //! its real `Wake` pending or its time-out reached on the virtual clock,

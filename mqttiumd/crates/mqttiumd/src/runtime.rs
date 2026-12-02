@@ -5143,7 +5143,7 @@ impl Runtime<'_> {
                 #[cfg(not(feature = "mutants"))]
                 let kept_open = false;
                 if !kept_open {
-                    peer.set_closing(("session_taken_over", Instant::now()));
+                    peer.set_closing(("session_taken_over", crate::mono::now()));
                 }
                 self.pending_peers.insert(old);
                 #[cfg(feature = "test-hooks")]
@@ -5295,7 +5295,7 @@ impl Runtime<'_> {
                 #[cfg(not(feature = "mutants"))]
                 let kept_open = false;
                 if !kept_open {
-                    peer.set_closing(("not_authorized", Instant::now()));
+                    peer.set_closing(("not_authorized", crate::mono::now()));
                 }
                 self.pending_peers.insert(generation);
                 return Ok(());
@@ -5349,7 +5349,7 @@ impl Runtime<'_> {
                     })
                     .is_ok()
             {
-                p.set_closing((code, Instant::now()));
+                p.set_closing((code, crate::mono::now()));
                 self.pending_peers.insert(generation);
                 return Ok(());
             }
@@ -5398,7 +5398,7 @@ impl Runtime<'_> {
                     })
                     .is_ok()
             {
-                p.set_closing(("second_connect", Instant::now()));
+                p.set_closing(("second_connect", crate::mono::now()));
                 self.pending_peers.insert(generation);
                 return Ok(());
             }
@@ -5485,7 +5485,7 @@ impl Runtime<'_> {
                         #[cfg(not(feature = "mutants"))]
                         let kept_open = false;
                         if !kept_open {
-                            p.set_closing(("packet_refused", Instant::now()));
+                            p.set_closing(("packet_refused", crate::mono::now()));
                         }
                         #[cfg(feature = "mutants")]
                         if !p.connected && first >> 4 == 1 {
@@ -5630,8 +5630,7 @@ impl Runtime<'_> {
             .ok_or_else(|| Failure::plain("generation_missing"))?;
         if p.keep_alive != 0 && p.io.last_heard().is_none() {
             p.last_packet_ns =
-                u64::try_from(Instant::now().saturating_duration_since(started).as_nanos())
-                    .unwrap_or(u64::MAX);
+                u64::try_from(crate::mono::since(started).as_nanos()).unwrap_or(u64::MAX);
         }
         match decoded {
             Packet::TimedPublish { .. } => Err(Failure::plain("timed_publish_not_anchored")),
@@ -5686,7 +5685,7 @@ impl Runtime<'_> {
                             })
                             .is_ok()
                     {
-                        p.set_closing(("packet_refused", Instant::now()));
+                        p.set_closing(("packet_refused", crate::mono::now()));
                         self.pending_peers.insert(generation);
                         return Ok(());
                     }
@@ -5842,7 +5841,7 @@ impl Runtime<'_> {
                         cold.deferred_publish = Some(DeferredPublish {
                             packet,
                             ingress_order,
-                            since: Instant::now(),
+                            since: crate::mono::now(),
                             wire: pending_terminal,
                         });
                         self.pending_peers.insert(generation);
@@ -5870,7 +5869,7 @@ impl Runtime<'_> {
                             })
                             .is_ok()
                     {
-                        p.set_closing(("receive_maximum", Instant::now()));
+                        p.set_closing(("receive_maximum", crate::mono::now()));
                         self.pending_peers.insert(generation);
                         return Ok(());
                     }

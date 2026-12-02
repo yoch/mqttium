@@ -140,7 +140,7 @@ impl Sink<'_, '_> {
                     return;
                 }
                 front.released = true;
-            } else if front.since.elapsed() > Duration::from_secs(30) {
+            } else if crate::mono::since(front.since) > Duration::from_secs(30) {
                 self.error = Some(Failure::plain("hook_deadline"));
                 return;
             } else {
@@ -228,7 +228,7 @@ impl EffectSink for Sink<'_, '_> {
                     self.emission_barriers.push_back(HeldEmission {
                         point: "consume.emission",
                         effect,
-                        since: Instant::now(),
+                        since: crate::mono::now(),
                         released: false,
                     });
                     return accepted.into();
@@ -805,7 +805,7 @@ impl EffectSink for Sink<'_, '_> {
                 if self.timers.len() >= self.limits.timers {
                     return offer.refuse(SubmitBlock::QueueFull);
                 }
-                let Some(due) = Instant::now().checked_add(Duration::from_millis(after.get()))
+                let Some(due) = crate::mono::now().checked_add(Duration::from_millis(after.get()))
                 else {
                     self.error = Some(Failure::plain("timer_overflow"));
                     return offer.refuse(SubmitBlock::Closed);
@@ -861,7 +861,7 @@ impl EffectSink for Sink<'_, '_> {
                     self.emission_barriers.push_back(HeldEmission {
                         point: "publish.emission",
                         effect,
-                        since: Instant::now(),
+                        since: crate::mono::now(),
                         released: false,
                     });
                     return accepted.into();
