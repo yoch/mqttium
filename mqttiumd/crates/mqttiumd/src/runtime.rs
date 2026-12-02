@@ -3062,18 +3062,22 @@ impl Runtime<'_> {
                                 CommitFacts::SubscriptionsChanged { session, .. } => {
                                     ready_work = Some((*session, false));
                                 }
+                                // A lifecycle or Will answer moves work on only
+                                // while its operation is live: a copy stepped
+                                // after the answer that settled it is absorbed.
                                 CommitFacts::WillPublished { .. } => {
-                                    will_progress = true;
+                                    will_progress = self.owner.will_operation_is_live(*operation);
+                                    wakes_business = will_progress;
                                 }
                                 CommitFacts::SessionLifecycle(_) => {
                                     may_change_bindings = true;
                                     if has_outgoing_bindings {
                                         outgoing_binding_prune = OutgoingPrune::Full;
                                     }
-                                    will_progress = matches!(
-                                        self.owner.lifecycle_action_of(*operation),
-                                        Some(SessionAction::EndWill { .. })
-                                    );
+                                    let action = self.owner.lifecycle_action_of(*operation);
+                                    wakes_business = action.is_some();
+                                    will_progress =
+                                        matches!(action, Some(SessionAction::EndWill { .. }));
                                 }
                             },
                             StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => {
@@ -4411,16 +4415,39 @@ impl Runtime<'_> {
                     self.lifecycle_inflight
                         .retain(|_, credited| *credited != operation);
                 }
-                if matches!(
-                    reply,
-                    StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished { .. }))
-                ) && self.owner.will_operation_is_live(operation)
+                let will_published = |reply: &StoreReply| {
+                    matches!(
+                        reply,
+                        StoreReply::Outcome(StoreOutcome::Committed(
+                            CommitFacts::WillPublished { .. }
+                        ))
+                    )
+                };
+                let will_live = self.owner.will_operation_is_live(operation);
+                // The Will's deliveries are committed: wake the sessions once,
+                // on the first committed answer of the live Will flight.
+                if will_live
+                    && will_published(&reply)
+                    && !self.control_inputs.iter().any(|queued| {
+                        matches!(queued, Input::StoreResult { operation: queued_op, reply, .. }
+                            if *queued_op == operation && will_published(reply))
+                    })
                 {
                     let targets: Vec<_> =
                         self.sessions.values().map(|session| session.id).collect();
                     for session in targets {
                         self.queue_work(session);
                     }
+                }
+                if !will_live && !self.owner.lifecycle_operation_is_live(operation) {
+                    // The operation is settled (or unknown): the owner can only
+                    // absorb this answer or fault on it. It is judged at once,
+                    // apart from the input lanes, so that it wakes nothing.
+                    return self.step_settled_lifecycle_answer(Input::StoreResult {
+                        effect,
+                        operation,
+                        reply,
+                    });
                 }
                 if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
                     return Err(Failure::plain("core_control_input_budget"));
@@ -4511,6 +4538,28 @@ impl Runtime<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A lifecycle answer for an operation the owner no longer holds live
+    /// (cold): the owner absorbs it, or stops on a contradiction.
+    #[cold]
+    #[inline(never)]
+    fn step_settled_lifecycle_answer(&mut self, input: Input) -> Result<(), Failure> {
+        let grant = TurnGrant {
+            work_limit: WorkUnits::new(65536),
+        };
+        match self.owner.step(input, grant) {
+            StepOutcome::Applied { .. } => Ok(()),
+            StepOutcome::Fatal(fault) => Err(self.core_fault(fault)),
+            // Handed back intact: it waits in its lane like any other answer.
+            StepOutcome::NeedCapacity { input, .. } | StepOutcome::Exhausted { input, .. } => {
+                if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
+                    return Err(Failure::plain("core_control_input_budget"));
+                }
+                self.control_inputs.push_back(input);
+                Ok(())
+            }
+        }
     }
 
     fn ignore_message_expiry_result(
