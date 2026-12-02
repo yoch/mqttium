@@ -3279,7 +3279,15 @@ fn control_response(
             }
         }
         ControlRequest::Lifecycle(effect) => {
-            match business_response(store, Request::Effect(effect), events, hooks, cancel, state) {
+            #[cfg(feature = "test-hooks")]
+            let failed = fail_lifecycle_medium(store, hooks, effect.effect());
+            let response =
+                business_response(store, Request::Effect(effect), events, hooks, cancel, state);
+            #[cfg(feature = "test-hooks")]
+            if failed && let StoreBackend::Durable(sqlite) = store {
+                sqlite.set_durability(mqttiumd_store_api::Durability::Available);
+            }
+            match response {
                 Response::Store {
                     effect,
                     operation,
@@ -3388,6 +3396,32 @@ fn control_response(
 fn consume_file(path: &Path) -> bool {
     path.exists() && std::fs::remove_file(path).is_ok()
 }
+/// A test run can fail the durable medium under a lifecycle command of a
+/// writer that forms no group (any test run): every one while
+/// `failing-medium` exists, or the next session open once for a
+/// `fail-next-session-open` token, which it consumes. The store then
+/// answers as on a medium that fails: nothing it had to write is written.
+/// True when the medium was failed for this command only.
+#[cfg(feature = "test-hooks")]
+fn fail_lifecycle_medium(store: &mut StoreBackend, hooks: &Hooks, effect: &Effect) -> bool {
+    let Some(directory) = hooks.directory.as_ref() else {
+        return false;
+    };
+    let StoreBackend::Durable(sqlite) = store else {
+        return false;
+    };
+    let opens = matches!(
+        effect,
+        Effect::Persist { command } if CommandKind::of(command.recipe.get()) == CommandKind::SessionOpen
+    );
+    let fail = directory.join("failing-medium").exists()
+        || (opens && consume_file(&directory.join("fail-next-session-open")));
+    if fail {
+        sqlite.set_durability(mqttiumd_store_api::Durability::Failing);
+    }
+    fail
+}
+
 /// A test run can hold the worker before each ordinary command it serves:
 /// while `hold-ordinary` exists the worker marks `held-ordinary` and waits
 /// for a `release-ordinary` token, which it consumes.
