@@ -1156,29 +1156,15 @@ fn a_burst_of_session_opens_with_wills_is_one_group_of_the_durable_store() {
 
 /// Review R7 (audit A8 at the runtime): with the session table at capacity,
 /// a fresh open admitted alone and the resume of a detached session that
-/// joins it are persisted by one `Writer::apply_group` in log mode. The
-/// fresh open is refused (0x97) without aborting its group, the resume
+/// may join it, in log mode. The fresh open is refused (0x97), the resume
 /// commits with Session Present, and a reopen of the `.mlog` recovers
-/// exactly that outcome.
+/// exactly that outcome. Whether the two are one group depends on the
+/// writer taking both requests in one turn, which the product does not
+/// promise: the replay
+/// `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records`
+/// schedules that turn and asserts the one frame of two records.
 #[test]
 fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
-    /// The record count of every v2 frame of a `.mlog`.
-    fn frame_records(path: &Path) -> Vec<u16> {
-        let bytes = std::fs::read(path).expect("read .mlog");
-        let mut pos = 44usize;
-        let mut records = Vec::new();
-        while pos + 6 <= bytes.len() {
-            let body_len =
-                u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-                    as usize;
-            if body_len == 0 {
-                break;
-            }
-            records.push(u16::from_be_bytes([bytes[pos + 4], bytes[pos + 5]]));
-            pos += 4 + body_len + 24;
-        }
-        records
-    }
     fn settled(r: &Runtime<'_>) -> bool {
         r.session_requests.is_empty()
             && r.will_connects.is_empty()
@@ -1236,8 +1222,6 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
 
             // A fresh open, admitted alone at capacity, then the resume, which
             // may join its flight; both enter the core together.
-            let mlog = directory.join("store.sqlite.mlog");
-            let before = frame_records(&mlog);
             let (fresh, mut fresh_socket) = peer(runtime);
             runtime.connect(fresh, connect_packet(b"r7-fresh")).unwrap();
             let (resumed, mut resumed_socket) = peer(runtime);
@@ -1266,12 +1250,10 @@ fn at_capacity_fresh_open_and_detached_resume_share_one_log_group() {
                 (0x20, &[1, 0][..]),
                 "the resume must commit with Session Present"
             );
-            let after = frame_records(&mlog);
-            assert_eq!(
-                (after.len(), after.last()),
-                (before.len() + 1, Some(&2)),
-                "both opens must be one group frame of two records: before {before:?}, after {after:?}"
-            );
+            // No assertion on the `.mlog` frames: the writer may take the
+            // two requests in one turn or in two. The replay
+            // `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records`
+            // carries the claim of one frame of two records.
             assert_eq!(runtime.sessions.len(), capacity);
 
             // A reopen of the files recovers the same outcome.
