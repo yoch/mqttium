@@ -190,7 +190,7 @@ fn a_shard_drains_a_message_enqueued_between_empty_and_stop() {
         let shutdown_thread = thread::spawn(move || shards.shutdown(PATIENCE));
 
         let deadline = Instant::now() + PATIENCE;
-        while !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+        while !stop_flag.load(crate::sync::Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(

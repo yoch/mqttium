@@ -35,5 +35,10 @@ test-hooks = ["mqttiumd-store-sqlite/kill-points", "mqttiumd-store-volatile/log-
 # assertions, so never in a release or dist executable.
 mutants = []
 
-[lints]
-workspace = true
+[target.'cfg(loom)'.dev-dependencies]
+loom = "=0.7.3"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }

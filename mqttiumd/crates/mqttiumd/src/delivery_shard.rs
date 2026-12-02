@@ -13,10 +13,15 @@ use notices::Notices;
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use crate::sync::{
+    Arc as SyncArc, AtomicBool as SyncAtomicBool, AtomicU32 as SyncAtomicU32,
+    AtomicU64 as SyncAtomicU64, Ordering as SyncOrdering,
+};
 
 use mqttiumd_contract::capacity::{BoundedVec, PayloadBytes, WorkUnits};
 use mqttiumd_contract::command::DeliveryCause;
@@ -75,54 +80,72 @@ const BOUNDS: Bounds = Bounds {
 /// `DeliveryShard` (owner of `acked_dirty_seq` and bit release on finish).
 #[repr(align(64))]
 pub(crate) struct InlineClaimLease {
-    dirty_seq: AtomicU64,
-    acked_dirty_seq: AtomicU64,
-    eligible_gen: AtomicU64,
-    in_flight: AtomicU32,
-    preclaim_cap: AtomicU32,
-    used_pi: [AtomicU64; 8],
+    dirty_seq: SyncAtomicU64,
+    acked_dirty_seq: SyncAtomicU64,
+    eligible_gen: SyncAtomicU64,
+    in_flight: SyncAtomicU32,
+    preclaim_cap: SyncAtomicU32,
+    used_pi: [SyncAtomicU64; 8],
 }
 
 impl InlineClaimLease {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            dirty_seq: AtomicU64::new(0),
-            acked_dirty_seq: AtomicU64::new(0),
-            eligible_gen: AtomicU64::new(0),
-            in_flight: AtomicU32::new(0),
-            preclaim_cap: AtomicU32::new(0),
-            used_pi: std::array::from_fn(|_| AtomicU64::new(0)),
+    fn new() -> SyncArc<Self> {
+        SyncArc::new(Self {
+            dirty_seq: SyncAtomicU64::new(0),
+            acked_dirty_seq: SyncAtomicU64::new(0),
+            eligible_gen: SyncAtomicU64::new(0),
+            in_flight: SyncAtomicU32::new(0),
+            preclaim_cap: SyncAtomicU32::new(0),
+            used_pi: std::array::from_fn(|_| SyncAtomicU64::new(0)),
         })
     }
 
     #[inline]
     fn mark_dirty(&self) -> u64 {
-        self.eligible_gen.store(0, Ordering::Release);
-        self.dirty_seq.fetch_add(1, Ordering::Release) + 1
+        self.eligible_gen.store(0, SyncOrdering::Release);
+        self.dirty_seq.fetch_add(1, SyncOrdering::Release) + 1
     }
 
     #[inline]
     fn try_reserve(&self) -> Option<(ConnectionGeneration, OutboundPacketId)> {
-        let dirty = self.dirty_seq.load(Ordering::Relaxed);
-        if dirty == 0 || self.acked_dirty_seq.load(Ordering::Acquire) != dirty {
+        self.try_reserve_inner(
+            #[cfg(all(loom, test))]
+            false,
+        )
+    }
+
+    #[inline]
+    fn try_reserve_inner(
+        &self,
+        #[cfg(all(loom, test))] skip_acked_seq_recheck: bool,
+    ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
+        let dirty = self.dirty_seq.load(SyncOrdering::Relaxed);
+        if dirty == 0 {
             return None;
         }
-        let generation = self.eligible_gen.load(Ordering::Acquire);
+        #[cfg(all(loom, test))]
+        let check_acked = !skip_acked_seq_recheck;
+        #[cfg(not(all(loom, test)))]
+        let check_acked = true;
+        if check_acked && self.acked_dirty_seq.load(SyncOrdering::Acquire) != dirty {
+            return None;
+        }
+        let generation = self.eligible_gen.load(SyncOrdering::Acquire);
         if generation == 0 {
             return None;
         }
-        let cap = self.preclaim_cap.load(Ordering::Relaxed);
-        if self.in_flight.load(Ordering::Acquire) >= cap {
+        let cap = self.preclaim_cap.load(SyncOrdering::Relaxed);
+        if self.in_flight.load(SyncOrdering::Acquire) >= cap {
             return None;
         }
         for (word_idx, word) in self.used_pi.iter().enumerate() {
-            let val = word.load(Ordering::Acquire);
+            let val = word.load(SyncOrdering::Acquire);
             if val != u64::MAX {
                 let bit = val.trailing_ones() as usize;
                 let mask = 1u64 << bit;
-                let prev = word.fetch_or(mask, Ordering::AcqRel);
+                let prev = word.fetch_or(mask, SyncOrdering::AcqRel);
                 if prev & mask == 0 {
-                    self.in_flight.fetch_add(1, Ordering::AcqRel);
+                    self.in_flight.fetch_add(1, SyncOrdering::AcqRel);
                     let candidate = (word_idx * 64 + bit + 1) as u16;
                     return OutboundPacketId::new(candidate)
                         .map(|pi| (ConnectionGeneration::new(generation), pi));
@@ -138,13 +161,16 @@ impl InlineClaimLease {
         if id <= 512 {
             let zb = usize::from(id - 1);
             let mask = !(1u64 << (zb % 64));
-            let prev = self.used_pi[zb / 64].fetch_and(mask, Ordering::Release);
+            let prev = self.used_pi[zb / 64].fetch_and(mask, SyncOrdering::Release);
             if prev & (1u64 << (zb % 64)) != 0 {
                 self.release_in_flight();
             }
         } else {
-            // Above the bitmap nothing records whether this identifier was
-            // counted: the count is lowered, never below zero.
+            // Above the 512-bit bitmap nothing tracks whether this identifier
+            // was counted in `in_flight`; callers must invoke `release_pi`
+            // only for completions whose claim was counted (never for an
+            // arbitrary uncounted >512 identifier while another claim is live).
+            // Saturating subtraction still prevents underflow when already zero.
             self.release_in_flight();
         }
     }
@@ -153,7 +179,9 @@ impl InlineClaimLease {
     fn release_in_flight(&self) {
         let _ = self
             .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            .fetch_update(SyncOrdering::AcqRel, SyncOrdering::Acquire, |n| {
+                n.checked_sub(1)
+            });
     }
 
     /// Invoked exclusively by the owning `DeliveryShard` when Coordinator has
@@ -168,18 +196,19 @@ impl InlineClaimLease {
         acked_seq: u64,
     ) {
         for (slot, bits) in self.used_pi.iter().zip(used_pi) {
-            slot.store(bits, Ordering::Relaxed);
+            slot.store(bits, SyncOrdering::Relaxed);
         }
         self.in_flight.store(
             u32::try_from(in_flight).unwrap_or(u32::MAX),
-            Ordering::Relaxed,
+            SyncOrdering::Relaxed,
         );
         self.preclaim_cap.store(
             u32::try_from(preclaim_cap).unwrap_or(u32::MAX),
-            Ordering::Relaxed,
+            SyncOrdering::Relaxed,
         );
-        self.eligible_gen.store(generation.get(), Ordering::Release);
-        self.acked_dirty_seq.store(acked_seq, Ordering::Release);
+        self.eligible_gen
+            .store(generation.get(), SyncOrdering::Release);
+        self.acked_dirty_seq.store(acked_seq, SyncOrdering::Release);
     }
 }
 
@@ -194,7 +223,7 @@ pub(crate) enum CoordToShard {
         maximum_packet_size: u32,
         version: Version,
         outgoing: OutgoingHandle,
-        lease: Arc<InlineClaimLease>,
+        lease: SyncArc<InlineClaimLease>,
         dirty_seq: u64,
     },
     Detach {
@@ -335,7 +364,7 @@ struct ShardClient {
     /// Asked for by `ShardPool::shutdown`. A flag rather than a message of
     /// the lane, so that a full lane cannot lose it; the shard reads it
     /// when its lane is empty, after every message sent before it.
-    stop: Arc<AtomicBool>,
+    stop: SyncArc<SyncAtomicBool>,
     wake: crate::wake::Wake,
     handle: Option<JoinHandle<Result<(), Failure>>>,
 }
@@ -353,7 +382,7 @@ pub(crate) struct SpawnFailure {
 pub(crate) struct ShardPool {
     shards: Vec<ShardClient>,
     notices: Arc<Notices>,
-    leases: FlatMap<SessionId, Arc<InlineClaimLease>>,
+    leases: FlatMap<SessionId, SyncArc<InlineClaimLease>>,
     pending_dirty_barriers: FlatMap<SessionId, u64>,
     /// Committed inline claims not yet handed to their shard: an inline
     /// admission of their session has an unknown outcome. In the order of
@@ -439,8 +468,8 @@ impl ShardPool {
                 let worker_events = events.clone();
                 let worker_clock = Arc::clone(&clock);
                 let worker_cancel = Arc::clone(&cancel);
-                let stop = Arc::new(AtomicBool::new(false));
-                let worker_stop = Arc::clone(&stop);
+                let stop = SyncArc::new(SyncAtomicBool::new(false));
+                let worker_stop = SyncArc::clone(&stop);
 
                 let Ok(owner) = Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
                 else {
@@ -546,12 +575,12 @@ impl ShardPool {
         ShardIoRoute::new(shard.owner_id, connection, Arc::clone(&shard.inbox))
     }
 
-    fn lease_of(&mut self, session: SessionId) -> Arc<InlineClaimLease> {
+    fn lease_of(&mut self, session: SessionId) -> SyncArc<InlineClaimLease> {
         if let Some(existing) = self.leases.get(&session) {
-            return Arc::clone(existing);
+            return SyncArc::clone(existing);
         }
         let lease = InlineClaimLease::new();
-        self.leases.insert(session, Arc::clone(&lease));
+        self.leases.insert(session, SyncArc::clone(&lease));
         lease
     }
 
@@ -857,10 +886,10 @@ impl ShardPool {
     #[cfg(test)]
     pub(crate) fn lease_is_eligible(&self, session: SessionId) -> bool {
         self.leases.get(&session).is_some_and(|lease| {
-            let dirty = lease.dirty_seq.load(Ordering::Acquire);
+            let dirty = lease.dirty_seq.load(SyncOrdering::Acquire);
             dirty != 0
-                && lease.acked_dirty_seq.load(Ordering::Acquire) == dirty
-                && lease.eligible_gen.load(Ordering::Acquire) != 0
+                && lease.acked_dirty_seq.load(SyncOrdering::Acquire) == dirty
+                && lease.eligible_gen.load(SyncOrdering::Acquire) != 0
         })
     }
 
@@ -876,8 +905,8 @@ impl ShardPool {
     }
 
     #[cfg(all(test, feature = "test-hooks"))]
-    pub(crate) fn stop_flag_for_test(&self, shard_idx: usize) -> Arc<AtomicBool> {
-        Arc::clone(&self.shards[shard_idx].stop)
+    pub(crate) fn stop_flag_for_test(&self, shard_idx: usize) -> SyncArc<SyncAtomicBool> {
+        SyncArc::clone(&self.shards[shard_idx].stop)
     }
 
     /// Whether the lane of the shard took the message, without waiting.
@@ -911,7 +940,7 @@ impl ShardPool {
         budget: Duration,
     ) -> (Result<(), Failure>, Option<Failure>) {
         for shard in &self.shards {
-            shard.stop.store(true, Ordering::Release);
+            shard.stop.store(true, SyncOrdering::Release);
             shard.wake.wake();
         }
         let deadline = Instant::now() + budget;
@@ -987,7 +1016,7 @@ struct ShardSession {
     max_packet: u32,
     receive_maximum: u16,
     outgoing: OutgoingHandle,
-    lease: Arc<InlineClaimLease>,
+    lease: SyncArc<InlineClaimLease>,
     seen_dirty_seq: u64,
     scan_started_dirty_seq: u64,
     published_dirty_seq: u64,
@@ -1036,7 +1065,7 @@ struct DeliveryShardWorker {
     started: Instant,
     progress: u64,
     stopping: bool,
-    stop: Arc<AtomicBool>,
+    stop: SyncArc<SyncAtomicBool>,
     #[cfg(test)]
     wakes_held: bool,
 
@@ -1095,7 +1124,7 @@ impl DeliveryShardWorker {
         clock: Arc<dyn SessionClock>,
         limits: Limits,
         cancel: Arc<AtomicBool>,
-        stop: Arc<AtomicBool>,
+        stop: SyncArc<SyncAtomicBool>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -1773,230 +1802,229 @@ impl DeliveryShardWorker {
     }
 
     fn drain_coord_messages(&mut self) -> Result<(), Failure> {
-        let mut stop_observed = self.stop.load(Ordering::Acquire);
-        for _ in 0..256 {
-            match self.coord_rx.try_recv() {
-                Ok(msg) => {
-                    self.progress = self.progress.wrapping_add(1);
-                    match msg {
-                        CoordToShard::Attach {
-                            session,
-                            revision,
-                            generation,
-                            receive_maximum,
-                            maximum_packet_size,
-                            version,
-                            outgoing,
-                            lease,
-                            dirty_seq,
-                        } => {
-                            let old_gen = self.sessions.get(&session).map(|s| s.generation);
-                            if let Some(old_gen) = old_gen
-                                && old_gen != generation
-                            {
-                                // A resumed connection cannot open until the old
-                                // generation's detach receipt releases the peer.
-                                self.cleanup_generation_state(old_gen);
-                            }
-                            self.owner
-                                .shard_attach_session(
-                                    session,
-                                    revision,
-                                    generation,
-                                    receive_maximum,
-                                    maximum_packet_size,
-                                )
-                                .map_err(|_| Failure::plain("shard_attach_fault"))?;
-                            self.sessions.insert(
-                                session,
-                                ShardSession {
-                                    generation,
-                                    version,
-                                    max_packet: maximum_packet_size,
-                                    receive_maximum,
-                                    outgoing,
-                                    lease,
-                                    seen_dirty_seq: dirty_seq,
-                                    scan_started_dirty_seq: 0,
-                                    published_dirty_seq: 0,
-                                    lease_published: false,
-                                    in_flight_load: None,
-                                    blocked_output: None,
-                                },
-                            );
-                            self.fence_after_message(session, dirty_seq);
-                            self.queue_work(session);
-                        }
-                        CoordToShard::Detach {
-                            connection,
-                            dirty_seq,
-                            completed,
-                        } => {
-                            self.pending_detaches
-                                .insert(connection, (dirty_seq, completed));
-                        }
-                        CoordToShard::Retire { session } => {
-                            if let Some(sess) = self.sessions.remove(&session) {
-                                self.cleanup_generation_state(sess.generation);
-                            }
-                            self.outgoing_bindings
-                                .retain(|(conn, _), _| conn.session != session);
-                            self.owner
-                                .shard_retire_session(session)
-                                .map_err(|_| Failure::plain("shard_retire_fault"))?;
-                            self.inline_fenced.remove(&session);
-                        }
-                        CoordToShard::NotifyDirty {
-                            session,
-                            dirty_seq,
-                            clear_known_through,
-                        } => {
-                            if let Some(sess) = self.sessions.get_mut(&session) {
-                                sess.lease_published = false;
-                                if dirty_seq > 0 {
-                                    sess.seen_dirty_seq = sess.seen_dirty_seq.max(dirty_seq);
-                                } else {
-                                    sess.seen_dirty_seq = 0;
-                                }
-                            }
-                            self.owner.shard_notify_dirty(session, clear_known_through);
-                            self.fence_after_message(session, dirty_seq);
-                            self.queue_work(session);
-                        }
-                        CoordToShard::DirtyBarrier { session, dirty_seq } => {
-                            if let Some(sess) = self.sessions.get_mut(&session) {
-                                sess.lease_published = false;
-                                sess.seen_dirty_seq = sess.seen_dirty_seq.max(dirty_seq);
-                            }
-                            self.owner.shard_notify_dirty(session, false);
-                            self.fence_after_message(session, dirty_seq);
-                            self.queue_work(session);
-                        }
-                        CoordToShard::InlineCommitted {
-                            topic,
-                            payload,
-                            properties,
-                            claims,
-                        } => {
-                            for claim in claims {
-                                self.pending_inline.push_back(PendingInlineItem {
-                                    claim,
-                                    topic: topic.clone(),
-                                    payload: payload.clone(),
-                                    properties: properties.clone(),
-                                });
-                            }
-                        }
-                        CoordToShard::Qos0Deliver {
-                            origin,
-                            topic,
-                            payload,
-                            expiry,
-                            properties,
-                            targets,
-                        } => {
-                            for target in targets {
-                                if self.pending_qos0.len() >= PENDING_QOS0_LIMIT {
-                                    self.shed_qos0(origin, target.target)?;
-                                    continue;
-                                }
-                                self.pending_qos0.push_back(PendingQos0Item {
-                                    origin,
-                                    target: target.target,
-                                    connection: target.connection,
-                                    topic: topic.clone(),
-                                    payload: payload.clone(),
-                                    expiry,
-                                    properties: properties.clone(),
-                                });
-                            }
-                        }
-                        CoordToShard::MessagesExpired { deliveries } => {
-                            if !deliveries.is_empty()
-                                && let Some(bv) =
-                                    BoundedVec::from_slice(&deliveries, deliveries.len())
-                            {
-                                self.message_clock_needed = true;
-                                self.store_inputs
-                                    .push_back(Input::MessagesExpired { deliveries: bv });
-                            }
-                        }
-                        #[cfg(test)]
-                        CoordToShard::Test(test) => match test {
-                            #[cfg(feature = "test-hooks")]
-                            ShardTest::ArmAfterEmpty { reached, release } => {
-                                self.after_empty_barrier = Some((reached, release));
-                            }
-                            ShardTest::ParkQos0BehindNeedCapacity { origin, target } => {
-                                self.force_qos0_need_capacity = true;
-                                self.pending_qos0.push_back(PendingQos0Item {
-                                    origin,
-                                    target,
-                                    connection: None,
-                                    topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
-                                    payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
-                                    expiry: None,
-                                    properties: None,
-                                });
-                            }
-                            ShardTest::ParkInlineBehindNeedCapacity { claim } => {
-                                self.force_inline_need_capacity = true;
-                                self.pending_inline.push_back(PendingInlineItem {
-                                    claim,
-                                    topic: SharedBytes::copy_from(b"inline/parked", 64).unwrap(),
-                                    payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
-                                    properties: None,
-                                });
-                            }
-                            ShardTest::HoldInlineBehindNeedCapacity => {
-                                self.force_inline_need_capacity = true;
-                            }
-                            ShardTest::PendingInline(reply) => {
-                                let _ = reply.send(
-                                    self.pending_inline
-                                        .iter()
-                                        .map(|item| item.claim.packet_id.get())
-                                        .collect(),
-                                );
-                            }
-                            #[cfg(feature = "test-hooks")]
-                            ShardTest::Probe(reply) => {
-                                let _ =
-                                    reply.send(self.store.sender.try_send(Request::Stop).is_ok());
-                            }
-                            other => other.run(),
-                        },
-                    }
-                }
-                Err(TryRecvError::Empty) => {
-                    if stop_observed {
-                        // `stop` was already observed true before this Empty,
-                        // and the coordinator stores `stop` strictly after its
-                        // final message, so nothing sent before stop remains.
-                        self.stopping = true;
-                        break;
-                    }
+        let mut pass = StopDrainPass::start(
+            &self.stop,
+            256,
+            #[cfg(all(loom, test))]
+            false,
+        );
+        loop {
+            match pass.next_step(&self.coord_rx) {
+                StopDrainStep::Message(msg) => self.handle_coord_message(msg)?,
+                StopDrainStep::EmptyBeforeRecheck => {
                     #[cfg(all(test, feature = "test-hooks"))]
                     if let Some((reached, release)) = self.after_empty_barrier.take() {
                         let _ = reached.send(());
                         let _ = release.recv();
                     }
-                    if self.stop.load(Ordering::Acquire) {
-                        // Re-drain the lane after observing `stop` so any
-                        // message enqueued between our first Empty and
-                        // `stop.store(true, Release)` is consumed first.
-                        stop_observed = true;
-                        continue;
+                    if let Some(stopped) = pass.recheck_stop_after_empty(&self.stop) {
+                        if stopped {
+                            self.stopping = true;
+                        }
+                        break;
                     }
-                    break;
                 }
-                Err(TryRecvError::Disconnected) => {
-                    self.stopping = true;
+                StopDrainStep::Done { stopped } => {
+                    if stopped {
+                        self.stopping = true;
+                    }
                     break;
                 }
             }
         }
         self.finish_detaches()
+    }
+
+    fn handle_coord_message(&mut self, msg: CoordToShard) -> Result<(), Failure> {
+        self.progress = self.progress.wrapping_add(1);
+        match msg {
+            CoordToShard::Attach {
+                session,
+                revision,
+                generation,
+                receive_maximum,
+                maximum_packet_size,
+                version,
+                outgoing,
+                lease,
+                dirty_seq,
+            } => {
+                let old_gen = self.sessions.get(&session).map(|s| s.generation);
+                if let Some(old_gen) = old_gen
+                    && old_gen != generation
+                {
+                    // A resumed connection cannot open until the old
+                    // generation's detach receipt releases the peer.
+                    self.cleanup_generation_state(old_gen);
+                }
+                self.owner
+                    .shard_attach_session(
+                        session,
+                        revision,
+                        generation,
+                        receive_maximum,
+                        maximum_packet_size,
+                    )
+                    .map_err(|_| Failure::plain("shard_attach_fault"))?;
+                self.sessions.insert(
+                    session,
+                    ShardSession {
+                        generation,
+                        version,
+                        max_packet: maximum_packet_size,
+                        receive_maximum,
+                        outgoing,
+                        lease,
+                        seen_dirty_seq: dirty_seq,
+                        scan_started_dirty_seq: 0,
+                        published_dirty_seq: 0,
+                        lease_published: false,
+                        in_flight_load: None,
+                        blocked_output: None,
+                    },
+                );
+                self.fence_after_message(session, dirty_seq);
+                self.queue_work(session);
+            }
+            CoordToShard::Detach {
+                connection,
+                dirty_seq,
+                completed,
+            } => {
+                self.pending_detaches
+                    .insert(connection, (dirty_seq, completed));
+            }
+            CoordToShard::Retire { session } => {
+                if let Some(sess) = self.sessions.remove(&session) {
+                    self.cleanup_generation_state(sess.generation);
+                }
+                self.outgoing_bindings
+                    .retain(|(conn, _), _| conn.session != session);
+                self.owner
+                    .shard_retire_session(session)
+                    .map_err(|_| Failure::plain("shard_retire_fault"))?;
+                self.inline_fenced.remove(&session);
+            }
+            CoordToShard::NotifyDirty {
+                session,
+                dirty_seq,
+                clear_known_through,
+            } => {
+                if let Some(sess) = self.sessions.get_mut(&session) {
+                    sess.lease_published = false;
+                    if dirty_seq > 0 {
+                        sess.seen_dirty_seq = sess.seen_dirty_seq.max(dirty_seq);
+                    } else {
+                        sess.seen_dirty_seq = 0;
+                    }
+                }
+                self.owner.shard_notify_dirty(session, clear_known_through);
+                self.fence_after_message(session, dirty_seq);
+                self.queue_work(session);
+            }
+            CoordToShard::DirtyBarrier { session, dirty_seq } => {
+                if let Some(sess) = self.sessions.get_mut(&session) {
+                    sess.lease_published = false;
+                    sess.seen_dirty_seq = sess.seen_dirty_seq.max(dirty_seq);
+                }
+                self.owner.shard_notify_dirty(session, false);
+                self.fence_after_message(session, dirty_seq);
+                self.queue_work(session);
+            }
+            CoordToShard::InlineCommitted {
+                topic,
+                payload,
+                properties,
+                claims,
+            } => {
+                for claim in claims {
+                    self.pending_inline.push_back(PendingInlineItem {
+                        claim,
+                        topic: topic.clone(),
+                        payload: payload.clone(),
+                        properties: properties.clone(),
+                    });
+                }
+            }
+            CoordToShard::Qos0Deliver {
+                origin,
+                topic,
+                payload,
+                expiry,
+                properties,
+                targets,
+            } => {
+                for target in targets {
+                    if self.pending_qos0.len() >= PENDING_QOS0_LIMIT {
+                        self.shed_qos0(origin, target.target)?;
+                        continue;
+                    }
+                    self.pending_qos0.push_back(PendingQos0Item {
+                        origin,
+                        target: target.target,
+                        connection: target.connection,
+                        topic: topic.clone(),
+                        payload: payload.clone(),
+                        expiry,
+                        properties: properties.clone(),
+                    });
+                }
+            }
+            CoordToShard::MessagesExpired { deliveries } => {
+                if !deliveries.is_empty()
+                    && let Some(bv) = BoundedVec::from_slice(&deliveries, deliveries.len())
+                {
+                    self.message_clock_needed = true;
+                    self.store_inputs
+                        .push_back(Input::MessagesExpired { deliveries: bv });
+                }
+            }
+            #[cfg(test)]
+            CoordToShard::Test(test) => match test {
+                #[cfg(feature = "test-hooks")]
+                ShardTest::ArmAfterEmpty { reached, release } => {
+                    self.after_empty_barrier = Some((reached, release));
+                }
+                ShardTest::ParkQos0BehindNeedCapacity { origin, target } => {
+                    self.force_qos0_need_capacity = true;
+                    self.pending_qos0.push_back(PendingQos0Item {
+                        origin,
+                        target,
+                        connection: None,
+                        topic: SharedBytes::copy_from(b"r5/qos0", 64).unwrap(),
+                        payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                        expiry: None,
+                        properties: None,
+                    });
+                }
+                ShardTest::ParkInlineBehindNeedCapacity { claim } => {
+                    self.force_inline_need_capacity = true;
+                    self.pending_inline.push_back(PendingInlineItem {
+                        claim,
+                        topic: SharedBytes::copy_from(b"inline/parked", 64).unwrap(),
+                        payload: SharedBytes::copy_from(b"parked", 64).unwrap(),
+                        properties: None,
+                    });
+                }
+                ShardTest::HoldInlineBehindNeedCapacity => {
+                    self.force_inline_need_capacity = true;
+                }
+                ShardTest::PendingInline(reply) => {
+                    let _ = reply.send(
+                        self.pending_inline
+                            .iter()
+                            .map(|item| item.claim.packet_id.get())
+                            .collect(),
+                    );
+                }
+                #[cfg(feature = "test-hooks")]
+                ShardTest::Probe(reply) => {
+                    let _ = reply.send(self.store.sender.try_send(Request::Stop).is_ok());
+                }
+                other => other.run(),
+            },
+        }
+        Ok(())
     }
 
     fn cleanup_generation_state(&mut self, generation: ConnectionGeneration) {
@@ -3396,7 +3424,109 @@ impl EffectSink for ShardSink<'_> {
     }
 }
 
+/// State of one bounded receive pass over a coordinator lane paired with an
+/// out-of-band `stop` flag (`DeliveryShardWorker::drain_coord_messages`).
+struct StopDrainPass {
+    remaining: usize,
+    stop_observed: bool,
+    #[cfg(all(loom, test))]
+    skip_redrain_on_stop: bool,
+}
+
+enum StopDrainStep<T> {
+    Message(T),
+    EmptyBeforeRecheck,
+    Done { stopped: bool },
+}
+
+impl StopDrainPass {
+    #[inline]
+    fn start(
+        stop: &SyncAtomicBool,
+        budget: usize,
+        #[cfg(all(loom, test))] skip_redrain_on_stop: bool,
+    ) -> Self {
+        Self {
+            remaining: budget,
+            stop_observed: stop.load(SyncOrdering::Acquire),
+            #[cfg(all(loom, test))]
+            skip_redrain_on_stop,
+        }
+    }
+
+    #[inline]
+    fn next_step<T>(&mut self, rx: &crate::wake::LaneReceiver<T>) -> StopDrainStep<T> {
+        if self.remaining == 0 {
+            return StopDrainStep::Done { stopped: false };
+        }
+        self.remaining -= 1;
+        match rx.try_recv() {
+            Ok(msg) => StopDrainStep::Message(msg),
+            Err(TryRecvError::Empty) => {
+                if self.stop_observed {
+                    // `stop` was already observed true before this Empty,
+                    // and the coordinator stores `stop` strictly after its
+                    // final message, so nothing sent before stop remains.
+                    StopDrainStep::Done { stopped: true }
+                } else {
+                    StopDrainStep::EmptyBeforeRecheck
+                }
+            }
+            Err(TryRecvError::Disconnected) => StopDrainStep::Done { stopped: true },
+        }
+    }
+
+    #[inline]
+    fn recheck_stop_after_empty(&mut self, stop: &SyncAtomicBool) -> Option<bool> {
+        if stop.load(SyncOrdering::Acquire) {
+            #[cfg(all(loom, test))]
+            if self.skip_redrain_on_stop {
+                // Missing-recheck mutant (ADR 0072): treats an Empty
+                // observed before `stop` as final without re-draining.
+                return Some(true);
+            }
+            // Re-drain the lane after observing `stop` so any message
+            // enqueued between our first Empty and
+            // `stop.store(true, Release)` is consumed first.
+            self.stop_observed = true;
+            None
+        } else {
+            Some(false)
+        }
+    }
+}
+
+/// Drives [`StopDrainPass`] to completion for a single bounded pass in Loom
+/// harnesses (`delivery_shard::loom_tests`).
+#[cfg(all(loom, test))]
+fn drain_lane_pass<T, C, E>(
+    rx: &crate::wake::LaneReceiver<T>,
+    stop: &SyncAtomicBool,
+    budget: usize,
+    ctx: &mut C,
+    mut on_message: impl FnMut(&mut C, T) -> Result<(), E>,
+    #[cfg(feature = "test-hooks")] mut after_first_empty: impl FnMut(&mut C),
+    skip_redrain_on_stop: bool,
+) -> Result<bool, E> {
+    let mut pass = StopDrainPass::start(stop, budget, skip_redrain_on_stop);
+    loop {
+        match pass.next_step(rx) {
+            StopDrainStep::Message(msg) => on_message(ctx, msg)?,
+            StopDrainStep::EmptyBeforeRecheck => {
+                #[cfg(feature = "test-hooks")]
+                after_first_empty(ctx);
+                if let Some(stopped) = pass.recheck_stop_after_empty(stop) {
+                    return Ok(stopped);
+                }
+            }
+            StopDrainStep::Done { stopped } => return Ok(stopped),
+        }
+    }
+}
+
 #[cfg(test)]
 mod fence_tests;
+#[cfg(all(loom, test))]
+mod loom_tests;
 #[cfg(test)]
 mod notice_tests;

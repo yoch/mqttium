@@ -95,7 +95,7 @@ fn harness(name: &str) -> Harness {
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
         Limits::BOUNDED,
         Arc::default(),
-        Arc::default(),
+        SyncArc::new(SyncAtomicBool::new(false)),
     );
     Harness {
         incarnation,
@@ -303,7 +303,40 @@ fn a_lease_never_counts_fewer_than_no_claim_in_flight() {
     let lease = InlineClaimLease::new();
     lease.release_pi(OutboundPacketId::new(600).unwrap());
     lease.release_pi(OutboundPacketId::new(3).unwrap());
-    assert_eq!(lease.in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 0);
+}
+
+/// Releasing a counted identifier above the 512-bit bitmap (`id > 512`) lowers
+/// `in_flight` by one without disturbing any live in-bitmap claim bit, letting
+/// the freed slot be reused only for a distinct unused identifier.
+#[test]
+fn release_above_bitmap_preserves_other_live_claim_when_counted() {
+    let lease = InlineClaimLease::new();
+    let seq = lease.mark_dirty();
+    let generation = ConnectionGeneration::new(10);
+    let mut used = [0u64; 8];
+    used[0] = 1u64; // PI 1 live inside the bitmap; PI 600 live above it.
+    lease.publish_eligible(generation, 2, 2, used, seq);
+    assert_eq!(lease.try_reserve(), None, "at preclaim_cap=2");
+
+    lease.release_pi(OutboundPacketId::new(600).unwrap());
+    assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 1);
+    assert_eq!(
+        lease.used_pi[0].load(SyncOrdering::Acquire),
+        1u64,
+        "live PI 1 bit must stay reserved"
+    );
+
+    let reserved = lease
+        .try_reserve()
+        .expect("releasing counted PI 600 frees one cap slot");
+    assert_eq!(
+        reserved,
+        (generation, OutboundPacketId::new(2).unwrap()),
+        "next claim must take PI 2, never colliding with live PI 1"
+    );
+    assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 2);
+    assert_eq!(lease.used_pi[0].load(SyncOrdering::Acquire), 0b11);
 }
 
 /// An inline claim the coordinator committed reaches the shard before the
@@ -340,7 +373,7 @@ fn a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim() {
             maximum_packet_size: 1024,
             version: Version::V5,
             outgoing: socket.outgoing_handle(),
-            lease: Arc::clone(&lease),
+            lease: SyncArc::clone(&lease),
             dirty_seq,
         })
         .unwrap();
@@ -440,7 +473,7 @@ fn a_shard_claim_takes_no_identifier_the_coordinator_reserved() {
             maximum_packet_size: 1024,
             version: Version::V5,
             outgoing: socket.outgoing_handle(),
-            lease: Arc::clone(&lease),
+            lease: SyncArc::clone(&lease),
             dirty_seq,
         })
         .unwrap();
@@ -609,7 +642,7 @@ fn a_session_is_read_only_after_the_claims_that_came_before_its_barrier() {
             maximum_packet_size: 1024,
             version: Version::V5,
             outgoing: socket.outgoing_handle(),
-            lease: Arc::clone(&lease),
+            lease: SyncArc::clone(&lease),
             dirty_seq,
         })
         .unwrap();
@@ -730,7 +763,7 @@ fn a_fenced_session_does_not_keep_its_shard_busy() {
             maximum_packet_size: 1024,
             version: Version::V5,
             outgoing: socket.outgoing_handle(),
-            lease: Arc::clone(&lease),
+            lease: SyncArc::clone(&lease),
             dirty_seq,
         })
         .unwrap();
@@ -941,7 +974,7 @@ fn a_claim_committed_just_before_its_detach_is_not_written_to_the_closed_generat
             maximum_packet_size: 1024,
             version: Version::V5,
             outgoing: socket.outgoing_handle(),
-            lease: Arc::clone(&lease),
+            lease: SyncArc::clone(&lease),
             dirty_seq,
         })
         .unwrap();

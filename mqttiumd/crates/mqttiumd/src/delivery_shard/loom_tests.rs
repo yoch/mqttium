@@ -1,0 +1,367 @@
+//! Bounded exhaustive interleaving harnesses under `cfg(all(loom, test))`
+//! (ADR 0072, Lot 14 Slice 3).
+//!
+//! Each harness exercises the production primitive directly within explicitly
+//! stated thread, sequence, capacity, and pass bounds, paired with its own
+//! demonstrated missing-recheck mutant.
+
+use super::*;
+
+fn total_used_bits(lease: &InlineClaimLease) -> u32 {
+    lease
+        .used_pi
+        .iter()
+        .map(|word| word.load(SyncOrdering::Acquire).count_ones())
+        .sum()
+}
+
+/// Harness 1a (`InlineClaimLease` stale publish vs newer dirty sequence).
+///
+/// Bounds: 2 threads (shard + coordinator), 2 dirty sequences (`1`, `2`),
+/// `preclaim_cap = 1`, empty initial bitmap.
+///
+/// A delayed `publish_eligible(..., acked_seq = 1)` from the shard races the
+/// coordinator advancing `dirty_seq` from `1` to `2` via `mark_dirty()` and
+/// immediately calling `try_reserve()`. In every interleaving, `try_reserve()`
+/// must return `None` and leave `in_flight == 0` with an empty bitmap.
+#[test]
+fn loom_inline_lease_stale_publish_rejected() {
+    loom::model(|| {
+        let lease = InlineClaimLease::new();
+        let seq1 = lease.mark_dirty();
+        assert_eq!(seq1, 1);
+
+        let shard_lease = SyncArc::clone(&lease);
+        let shard = loom::thread::spawn(move || {
+            shard_lease.publish_eligible(ConnectionGeneration::new(10), 1, 0, [0; 8], seq1);
+        });
+
+        let seq2 = lease.mark_dirty();
+        assert_eq!(seq2, 2);
+        let reserved = lease.try_reserve();
+        assert_eq!(
+            reserved, None,
+            "stale publish_eligible(acked_seq=1) must never permit reservation after mark_dirty(seq=2)"
+        );
+
+        shard.join().unwrap();
+        assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), 0);
+        assert_eq!(total_used_bits(&lease), 0);
+    });
+}
+
+/// Harness 1b (missing-recheck mutant for `InlineClaimLease`).
+///
+/// Identical bounds to [`loom_inline_lease_stale_publish_rejected`], except
+/// `try_reserve_inner` skips the `acked_dirty_seq == dirty` recheck. Loom must
+/// find the interleaving where the stale `publish_eligible` overwrites
+/// `eligible_gen` after `mark_dirty()` and admits a stale reservation.
+#[test]
+#[should_panic(expected = "stale reservation")]
+fn loom_inline_lease_missing_recheck_mutant_fails() {
+    loom::model(|| {
+        let lease = InlineClaimLease::new();
+        let seq1 = lease.mark_dirty();
+        assert_eq!(seq1, 1);
+
+        let shard_lease = SyncArc::clone(&lease);
+        let shard = loom::thread::spawn(move || {
+            shard_lease.publish_eligible(ConnectionGeneration::new(10), 1, 0, [0; 8], seq1);
+        });
+
+        let seq2 = lease.mark_dirty();
+        assert_eq!(seq2, 2);
+        let reserved = lease.try_reserve_inner(true);
+        assert_eq!(reserved, None, "stale reservation admitted by mutant");
+
+        shard.join().unwrap();
+    });
+}
+
+/// Harness 1c (`InlineClaimLease` concurrent `release_pi` and reuse).
+///
+/// Bounds: 2 threads (shard releasing `PI 1` + coordinator calling
+/// `try_reserve`), checked for both `preclaim_cap = 1` (single slot reuse) and
+/// `preclaim_cap = 2` (two sequential `try_reserve` attempts while `PI 1` is
+/// concurrently released). Checks mutual exclusion (no duplicate live packet
+/// id), bitmap ownership, and exact `in_flight == popcount(used_pi) <= cap`
+/// once both actors finish.
+#[test]
+fn loom_inline_lease_concurrent_release_and_reuse() {
+    let pi1 = OutboundPacketId::new(1).unwrap();
+    let pi2 = OutboundPacketId::new(2).unwrap();
+    let gen1 = ConnectionGeneration::new(10);
+
+    // Sub-model A: cap = 1, PI 1 initially live.
+    loom::model(move || {
+        let lease = InlineClaimLease::new();
+        let seq = lease.mark_dirty();
+        let mut used = [0u64; 8];
+        used[0] = 1u64;
+        lease.publish_eligible(gen1, 1, 1, used, seq);
+
+        let shard_lease = SyncArc::clone(&lease);
+        let shard = loom::thread::spawn(move || {
+            shard_lease.release_pi(pi1);
+        });
+
+        let reserved = lease.try_reserve();
+        shard.join().unwrap();
+
+        let in_flight = lease.in_flight.load(SyncOrdering::Acquire);
+        let bits = total_used_bits(&lease);
+        assert_eq!(bits, in_flight);
+        assert!(in_flight <= 1);
+        match reserved {
+            Some((g, pi)) => {
+                assert_eq!(g, gen1);
+                assert_eq!(pi, pi1);
+                assert_eq!(in_flight, 1);
+                assert_eq!(lease.used_pi[0].load(SyncOrdering::Acquire), 0b1);
+            }
+            None => {
+                assert_eq!(in_flight, 0);
+                assert_eq!(lease.used_pi[0].load(SyncOrdering::Acquire), 0);
+            }
+        }
+    });
+
+    // Sub-model B: cap = 2, PI 1 initially live, coordinator attempts two
+    // reservations concurrently with shard releasing PI 1.
+    loom::model(move || {
+        let lease = InlineClaimLease::new();
+        let seq = lease.mark_dirty();
+        let mut used = [0u64; 8];
+        used[0] = 1u64;
+        lease.publish_eligible(gen1, 2, 1, used, seq);
+
+        let shard_lease = SyncArc::clone(&lease);
+        let shard = loom::thread::spawn(move || {
+            shard_lease.release_pi(pi1);
+        });
+
+        let r1 = lease.try_reserve();
+        let r2 = lease.try_reserve();
+        shard.join().unwrap();
+
+        let (g1, id1) = r1.expect("cap=2 with 1 initial in_flight must allow first claim");
+        assert_eq!(g1, gen1);
+        assert!(id1 == pi1 || id1 == pi2);
+
+        let mut expected_mask = 1u64 << (id1.get() - 1);
+        let mut expected_count = 1u32;
+        if let Some((g2, id2)) = r2 {
+            assert_eq!(g2, gen1);
+            assert_ne!(id2, id1, "live packet identifier must never be duplicated");
+            assert!(id2 == pi1 || id2 == pi2);
+            expected_mask |= 1u64 << (id2.get() - 1);
+            expected_count = 2;
+        }
+
+        assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), expected_count);
+        assert_eq!(total_used_bits(&lease), expected_count);
+        assert_eq!(lease.used_pi[0].load(SyncOrdering::Acquire), expected_mask);
+    });
+}
+
+/// Harness 2a (shard stop/receive decision across `wake::bounded` `has_items`
+/// fast path and drain-budget boundary).
+///
+/// Exercises the production `crate::wake::bounded` (`has_items` Acquire/Release
+/// fast path) together with production `drain_lane_pass`:
+/// - Sub-model A: 2 threads, capacity-1 lane, 1 message + `stop.store(true,
+///   Release)`, `budget = 4`. Any pass returning `stopped = true` must have
+///   already consumed the message; otherwise subsequent passes drain it before
+///   stopping.
+/// - Sub-model B: 2 threads, capacity-2 lane, 2 messages + `stop.store(true,
+///   Release)`, `budget = 1`. Exhausting the drain budget across multiple
+///   passes must never stop prematurely or lose the second message.
+#[test]
+fn loom_shard_stop_receive_drains_across_empty_and_budget() {
+    // Sub-model A: capacity-1 lane, single message racing first Empty and stop.
+    loom::model(|| {
+        let (tx, rx) = crate::wake::bounded::<u32>(1);
+        let stop = SyncArc::new(SyncAtomicBool::new(false));
+        let coord_stop = SyncArc::clone(&stop);
+
+        let coord = loom::thread::spawn(move || {
+            tx.try_send(42).unwrap();
+            coord_stop.store(true, SyncOrdering::Release);
+            tx
+        });
+
+        let mut received = Vec::new();
+        let mut stopped = drain_lane_pass(
+            &rx,
+            &stop,
+            4,
+            &mut received,
+            |out, msg| -> Result<(), ()> {
+                out.push(msg);
+                Ok(())
+            },
+            #[cfg(feature = "test-hooks")]
+            |_| {},
+            false,
+        )
+        .unwrap();
+
+        let _tx = coord.join().unwrap();
+
+        // Only continue draining if the concurrent pass did NOT already decide
+        // to stop; a buggy early stop leaves `received` incomplete.
+        for _ in 0..3 {
+            if stopped {
+                break;
+            }
+            stopped = drain_lane_pass(
+                &rx,
+                &stop,
+                4,
+                &mut received,
+                |out, msg| -> Result<(), ()> {
+                    out.push(msg);
+                    Ok(())
+                },
+                #[cfg(feature = "test-hooks")]
+                |_| {},
+                false,
+            )
+            .unwrap();
+        }
+
+        assert!(stopped, "shard must observe stop once coordinator finishes");
+        assert_eq!(received, vec![42]);
+    });
+
+    // Sub-model B: capacity-2 lane, drain-budget = 1 across multiple passes.
+    loom::model(|| {
+        let (tx, rx) = crate::wake::bounded::<u32>(2);
+        let stop = SyncArc::new(SyncAtomicBool::new(false));
+        let coord_stop = SyncArc::clone(&stop);
+
+        let coord = loom::thread::spawn(move || {
+            tx.try_send(1).unwrap();
+            tx.try_send(2).unwrap();
+            coord_stop.store(true, SyncOrdering::Release);
+            tx
+        });
+
+        let mut received = Vec::new();
+        let mut stopped = false;
+        let mut passes = 0usize;
+        for _ in 0..2 {
+            if stopped {
+                break;
+            }
+            passes += 1;
+            stopped = drain_lane_pass(
+                &rx,
+                &stop,
+                1,
+                &mut received,
+                |out, msg| -> Result<(), ()> {
+                    out.push(msg);
+                    Ok(())
+                },
+                #[cfg(feature = "test-hooks")]
+                |_| {},
+                false,
+            )
+            .unwrap();
+        }
+
+        let _tx = coord.join().unwrap();
+
+        for _ in 0..4 {
+            if stopped {
+                break;
+            }
+            passes += 1;
+            stopped = drain_lane_pass(
+                &rx,
+                &stop,
+                1,
+                &mut received,
+                |out, msg| -> Result<(), ()> {
+                    out.push(msg);
+                    Ok(())
+                },
+                #[cfg(feature = "test-hooks")]
+                |_| {},
+                false,
+            )
+            .unwrap();
+        }
+
+        assert!(stopped, "shard must stop once both messages drain");
+        assert_eq!(received, vec![1, 2]);
+        assert!(
+            passes >= 3,
+            "budget=1 with two messages requires at least 3 passes before Empty after stop"
+        );
+    });
+}
+
+/// Harness 2b (missing-recheck `EmptyBeforeStop` mutant for shard stop/receive).
+///
+/// Bounds: 2 threads, capacity-1 lane, 1 message + `stop.store(true, Release)`,
+/// `budget = 4`, with `skip_redrain_on_stop = true`. Loom must find the
+/// interleaving where `Empty` is observed before `try_send` and `stop`, then
+/// the mutant stops without re-draining and drops message `42`.
+#[test]
+#[should_panic(expected = "message lost across stop")]
+fn loom_shard_stop_missing_redrain_mutant_fails() {
+    loom::model(|| {
+        let (tx, rx) = crate::wake::bounded::<u32>(1);
+        let stop = SyncArc::new(SyncAtomicBool::new(false));
+        let coord_stop = SyncArc::clone(&stop);
+
+        let coord = loom::thread::spawn(move || {
+            tx.try_send(42).unwrap();
+            coord_stop.store(true, SyncOrdering::Release);
+            tx
+        });
+
+        let mut received = Vec::new();
+        let mut stopped = drain_lane_pass(
+            &rx,
+            &stop,
+            4,
+            &mut received,
+            |out, msg| -> Result<(), ()> {
+                out.push(msg);
+                Ok(())
+            },
+            #[cfg(feature = "test-hooks")]
+            |_| {},
+            true,
+        )
+        .unwrap();
+
+        let _tx = coord.join().unwrap();
+
+        for _ in 0..3 {
+            if stopped {
+                break;
+            }
+            stopped = drain_lane_pass(
+                &rx,
+                &stop,
+                4,
+                &mut received,
+                |out, msg| -> Result<(), ()> {
+                    out.push(msg);
+                    Ok(())
+                },
+                #[cfg(feature = "test-hooks")]
+                |_| {},
+                true,
+            )
+            .unwrap();
+        }
+
+        assert!(stopped);
+        assert_eq!(received, vec![42], "message lost across stop");
+    });
+}

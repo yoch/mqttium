@@ -16,6 +16,11 @@ use std::sync::mpsc::{RecvTimeoutError, SendError, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::sync::{
+    Arc as LaneArc, AtomicBool as LaneAtomicBool, Condvar as LaneCondvar, Mutex as LaneMutex,
+    Ordering as LaneOrdering,
+};
+
 #[derive(Clone, Debug, Default)]
 pub struct Wake(Arc<Inner>);
 
@@ -183,16 +188,16 @@ struct LaneInner<T> {
 struct LaneShared<T> {
     /// Set whenever `queue` is non-empty or all senders have dropped.
     /// Allows `try_recv` to return `Empty` without touching the mutex.
-    has_items: AtomicBool,
-    inner: Mutex<LaneInner<T>>,
-    not_full: Condvar,
-    not_empty: Condvar,
+    has_items: LaneAtomicBool,
+    inner: LaneMutex<LaneInner<T>>,
+    not_full: LaneCondvar,
+    not_empty: LaneCondvar,
 }
 
 /// Bounded sender without `std::sync::mpmc`'s per-message `SyncWaker` overhead.
 #[derive(Debug)]
 pub struct LaneSender<T> {
-    shared: Arc<LaneShared<T>>,
+    shared: LaneArc<LaneShared<T>>,
 }
 
 impl<T> Clone for LaneSender<T> {
@@ -201,7 +206,7 @@ impl<T> Clone for LaneSender<T> {
             inner.senders += 1;
         }
         Self {
-            shared: Arc::clone(&self.shared),
+            shared: LaneArc::clone(&self.shared),
         }
     }
 }
@@ -211,7 +216,7 @@ impl<T> Drop for LaneSender<T> {
         if let Ok(mut inner) = self.shared.inner.lock() {
             inner.senders = inner.senders.saturating_sub(1);
             if inner.senders == 0 {
-                self.shared.has_items.store(true, Ordering::Release);
+                self.shared.has_items.store(true, LaneOrdering::Release);
                 if inner.recv_waiters > 0 {
                     self.shared.not_empty.notify_all();
                 }
@@ -233,7 +238,7 @@ impl<T> LaneSender<T> {
             return Err(TrySendError::Full(value));
         }
         inner.queue.push_back(value);
-        self.shared.has_items.store(true, Ordering::Release);
+        self.shared.has_items.store(true, LaneOrdering::Release);
         let notify = inner.recv_waiters > 0;
         drop(inner);
         if notify {
@@ -258,7 +263,7 @@ impl<T> LaneSender<T> {
             return Err(SendError(value));
         }
         inner.queue.push_back(value);
-        self.shared.has_items.store(true, Ordering::Release);
+        self.shared.has_items.store(true, LaneOrdering::Release);
         let notify = inner.recv_waiters > 0;
         drop(inner);
         if notify {
@@ -291,7 +296,7 @@ impl<T> LaneSender<T> {
                 inner.queue.push_back(item);
             }
         }
-        self.shared.has_items.store(true, Ordering::Release);
+        self.shared.has_items.store(true, LaneOrdering::Release);
         let notify = inner.recv_waiters > 0;
         drop(inner);
         if notify {
@@ -304,7 +309,7 @@ impl<T> LaneSender<T> {
 /// Receiving half paired with [`LaneSender`] or [`Signalled`].
 #[derive(Debug)]
 pub struct LaneReceiver<T> {
-    shared: Arc<LaneShared<T>>,
+    shared: LaneArc<LaneShared<T>>,
 }
 
 impl<T> Drop for LaneReceiver<T> {
@@ -322,7 +327,7 @@ impl<T> Drop for LaneReceiver<T> {
 impl<T> LaneReceiver<T> {
     #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
-        if !self.shared.has_items.load(Ordering::Acquire) {
+        if !self.shared.has_items.load(LaneOrdering::Acquire) {
             return Err(TryRecvError::Empty);
         }
         let Ok(mut inner) = self.shared.inner.lock() else {
@@ -330,7 +335,7 @@ impl<T> LaneReceiver<T> {
         };
         if let Some(value) = inner.queue.pop_front() {
             let more = !inner.queue.is_empty() || inner.senders == 0;
-            self.shared.has_items.store(more, Ordering::Release);
+            self.shared.has_items.store(more, LaneOrdering::Release);
             let notify = inner.send_waiters > 0;
             drop(inner);
             if notify {
@@ -340,7 +345,7 @@ impl<T> LaneReceiver<T> {
         } else if inner.senders == 0 {
             Err(TryRecvError::Disconnected)
         } else {
-            self.shared.has_items.store(false, Ordering::Release);
+            self.shared.has_items.store(false, LaneOrdering::Release);
             Err(TryRecvError::Empty)
         }
     }
@@ -349,7 +354,7 @@ impl<T> LaneReceiver<T> {
     /// Returns `(taken, disconnected_and_empty)`.
     #[inline]
     pub fn drain_into(&self, out: &mut Vec<T>, limit: usize) -> (usize, bool) {
-        if limit == 0 || !self.shared.has_items.load(Ordering::Acquire) {
+        if limit == 0 || !self.shared.has_items.load(LaneOrdering::Acquire) {
             return (0, false);
         }
         let Ok(mut inner) = self.shared.inner.lock() else {
@@ -359,7 +364,7 @@ impl<T> LaneReceiver<T> {
         if take == 0 {
             let disconnected = inner.senders == 0;
             if !disconnected {
-                self.shared.has_items.store(false, Ordering::Release);
+                self.shared.has_items.store(false, LaneOrdering::Release);
             }
             return (0, disconnected);
         }
@@ -370,7 +375,7 @@ impl<T> LaneReceiver<T> {
             }
         }
         let more = !inner.queue.is_empty() || inner.senders == 0;
-        self.shared.has_items.store(more, Ordering::Release);
+        self.shared.has_items.store(more, LaneOrdering::Release);
         let notify = inner.send_waiters > 0;
         drop(inner);
         if notify {
@@ -383,7 +388,7 @@ impl<T> LaneReceiver<T> {
     /// Returns `(taken, disconnected_and_empty)`.
     #[inline]
     pub fn drain_into_deque(&self, out: &mut VecDeque<T>, limit: usize) -> (usize, bool) {
-        if limit == 0 || !self.shared.has_items.load(Ordering::Acquire) {
+        if limit == 0 || !self.shared.has_items.load(LaneOrdering::Acquire) {
             return (0, false);
         }
         let Ok(mut inner) = self.shared.inner.lock() else {
@@ -393,7 +398,7 @@ impl<T> LaneReceiver<T> {
         if take == 0 {
             let disconnected = inner.senders == 0;
             if !disconnected {
-                self.shared.has_items.store(false, Ordering::Release);
+                self.shared.has_items.store(false, LaneOrdering::Release);
             }
             return (0, disconnected);
         }
@@ -404,7 +409,7 @@ impl<T> LaneReceiver<T> {
             }
         }
         let more = !inner.queue.is_empty() || inner.senders == 0;
-        self.shared.has_items.store(more, Ordering::Release);
+        self.shared.has_items.store(more, LaneOrdering::Release);
         let notify = inner.send_waiters > 0;
         drop(inner);
         if notify {
@@ -416,7 +421,7 @@ impl<T> LaneReceiver<T> {
     /// A handle that closes this lane to its senders from another thread.
     pub fn closer(&self) -> LaneCloser<T> {
         LaneCloser {
-            shared: Arc::clone(&self.shared),
+            shared: LaneArc::clone(&self.shared),
         }
     }
 
@@ -427,40 +432,51 @@ impl<T> LaneReceiver<T> {
 
     /// Blocks up to `timeout` waiting for the next item (used by tests).
     pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
-        let deadline = Instant::now().checked_add(timeout);
-        let Ok(mut inner) = self.shared.inner.lock() else {
-            return Err(RecvTimeoutError::Disconnected);
-        };
-        loop {
-            if let Some(value) = inner.queue.pop_front() {
-                let more = !inner.queue.is_empty() || inner.senders == 0;
-                self.shared.has_items.store(more, Ordering::Release);
-                let notify = inner.send_waiters > 0;
-                drop(inner);
-                if notify {
-                    self.shared.not_full.notify_one();
-                }
-                return Ok(value);
-            }
-            if inner.senders == 0 {
+        #[cfg(all(loom, test))]
+        {
+            let _ = timeout;
+            unimplemented!(
+                "LaneReceiver::recv_timeout uses wall-clock time and is not exercised under cfg(loom)"
+            )
+        }
+        #[cfg(not(all(loom, test)))]
+        {
+            let deadline = Instant::now().checked_add(timeout);
+            let Ok(mut inner) = self.shared.inner.lock() else {
                 return Err(RecvTimeoutError::Disconnected);
-            }
-            let remaining = match deadline {
-                Some(d) => d.saturating_duration_since(Instant::now()),
-                None => timeout,
             };
-            if remaining.is_zero() {
-                return Err(RecvTimeoutError::Timeout);
-            }
-            inner.recv_waiters += 1;
-            let (guard, timed_out) = match self.shared.not_empty.wait_timeout(inner, remaining) {
-                Ok((g, res)) => (g, res.timed_out()),
-                Err(_) => return Err(RecvTimeoutError::Disconnected),
-            };
-            inner = guard;
-            inner.recv_waiters -= 1;
-            if timed_out && inner.queue.is_empty() && inner.senders > 0 {
-                return Err(RecvTimeoutError::Timeout);
+            loop {
+                if let Some(value) = inner.queue.pop_front() {
+                    let more = !inner.queue.is_empty() || inner.senders == 0;
+                    self.shared.has_items.store(more, LaneOrdering::Release);
+                    let notify = inner.send_waiters > 0;
+                    drop(inner);
+                    if notify {
+                        self.shared.not_full.notify_one();
+                    }
+                    return Ok(value);
+                }
+                if inner.senders == 0 {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                let remaining = match deadline {
+                    Some(d) => d.saturating_duration_since(Instant::now()),
+                    None => timeout,
+                };
+                if remaining.is_zero() {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                inner.recv_waiters += 1;
+                let (guard, timed_out) = match self.shared.not_empty.wait_timeout(inner, remaining)
+                {
+                    Ok((g, res)) => (g, res.timed_out()),
+                    Err(_) => return Err(RecvTimeoutError::Disconnected),
+                };
+                inner = guard;
+                inner.recv_waiters -= 1;
+                if timed_out && inner.queue.is_empty() && inner.senders > 0 {
+                    return Err(RecvTimeoutError::Timeout);
+                }
             }
         }
     }
@@ -472,7 +488,7 @@ impl<T> LaneReceiver<T> {
 /// refused. What the lane already holds stays for the receiver.
 #[derive(Debug)]
 pub struct LaneCloser<T> {
-    shared: Arc<LaneShared<T>>,
+    shared: LaneArc<LaneShared<T>>,
 }
 
 impl<T> LaneCloser<T> {
@@ -489,9 +505,9 @@ impl<T> LaneCloser<T> {
 /// A bounded FIFO lane without per-message `mpsc` waker overhead.
 #[must_use]
 pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
-    let shared = Arc::new(LaneShared {
-        has_items: AtomicBool::new(false),
-        inner: Mutex::new(LaneInner {
+    let shared = LaneArc::new(LaneShared {
+        has_items: LaneAtomicBool::new(false),
+        inner: LaneMutex::new(LaneInner {
             queue: VecDeque::new(),
             capacity: slots,
             senders: 1,
@@ -500,12 +516,12 @@ pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
             send_waiters: 0,
             recv_waiters: 0,
         }),
-        not_full: Condvar::new(),
-        not_empty: Condvar::new(),
+        not_full: LaneCondvar::new(),
+        not_empty: LaneCondvar::new(),
     });
     (
         LaneSender {
-            shared: Arc::clone(&shared),
+            shared: LaneArc::clone(&shared),
         },
         LaneReceiver { shared },
     )

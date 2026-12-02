@@ -18,3 +18,4 @@ pub mod writer;
 mod receiving;
 mod retained_output;
 pub mod security;
+pub(crate) mod sync;
