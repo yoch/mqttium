@@ -361,6 +361,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(test, feature = "test-hooks"))]
+thread_local! {
+    /// What a test does, without blocking, in a shard pass of its thread
+    /// at the first `Empty` of the coordinator's lane, right before the
+    /// shard reads its `stop` flag: after the barrier of
+    /// `ShardTest::ArmAfterEmpty`, if one is armed.
+    pub(crate) static AFTER_FIRST_EMPTY: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the action of `AFTER_FIRST_EMPTY`, if a test set one.
+#[cfg(all(test, feature = "test-hooks"))]
+fn after_first_empty() {
+    AFTER_FIRST_EMPTY.with(|point| {
+        if let Some(action) = point.borrow_mut().as_mut() {
+            action();
+        }
+    });
+}
+
 /// Rare notices sent from a `DeliveryShard` worker back to the Coordinator.
 pub(crate) enum ShardToCoord {
     CloseConnection {
@@ -389,6 +409,211 @@ struct ShardClient {
 pub(crate) struct SpawnFailure {
     pub(crate) failure: Failure,
     pub(crate) started: Option<Box<ShardPool>>,
+}
+
+/// What a delivery shard's thread starts from.
+pub(crate) struct ShardStart {
+    owner: Owner,
+    store_handle: ShardStoreHandle,
+    coord_rx: crate::wake::LaneReceiver<CoordToShard>,
+    inbox: Arc<ShardInbox>,
+    notices: Arc<Notices>,
+    events: Events,
+    clock: Arc<dyn SessionClock>,
+    limits: Limits,
+    cancel: Arc<AtomicBool>,
+    stop: SyncArc<SyncAtomicBool>,
+    ready_tx: mpsc::SyncSender<Result<(), Failure>>,
+    /// The first shard waits on it before it registers (`STARTUP_SEAM`).
+    #[cfg(test)]
+    hold: Option<mpsc::Receiver<()>>,
+}
+
+impl ShardStart {
+    /// The shard thread's body.
+    fn run(self) -> Result<(), Failure> {
+        let ShardStart {
+            owner,
+            store_handle,
+            coord_rx,
+            inbox,
+            notices,
+            events,
+            clock,
+            limits,
+            cancel,
+            stop,
+            ready_tx,
+            #[cfg(test)]
+            hold,
+        } = self;
+        #[cfg(test)]
+        if let Some(hold) = hold {
+            let _ = hold.recv();
+        }
+        let mut worker = DeliveryShardWorker::new(
+            owner,
+            store_handle,
+            coord_rx,
+            inbox,
+            Arc::clone(&notices),
+            events,
+            clock,
+            limits,
+            cancel,
+            stop,
+        );
+        match worker.register_receipts(Duration::from_secs(30)) {
+            Ok(()) => {
+                let _ = ready_tx.send(Ok(()));
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err.clone()));
+                return Err(err);
+            }
+        }
+        // A panic leaves the worker's state unknown: nothing of it
+        // is used again, and the coordinator stops the broker as
+        // for any fault of a shard.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run_loop()))
+            .unwrap_or_else(|_| Err(Failure::plain("delivery_shard_panicked")));
+        if let Err(err) = &res {
+            notices.publish(ShardToCoord::Fatal(err.clone()));
+        }
+        res
+    }
+}
+
+/// Where a stepped shard's registration stands (`SteppedShard::register`).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Registration {
+    /// The startup seam holds the shard before it registers.
+    Held,
+    /// Not registered yet: wait on the shard's wake this long, then step.
+    Wait(Duration),
+    /// Registered, and its readiness sent as the thread sends it.
+    Ready,
+}
+
+/// A delivery shard of `ShardPool::stepped`: what its thread does, run one
+/// step at a time by the test. Its exit result is the one the thread would
+/// return; on exit the worker, and with it every lane endpoint it holds, is
+/// dropped, as the thread drops it.
+#[cfg(test)]
+pub(crate) struct SteppedShard {
+    start: Option<ShardStart>,
+    worker: Option<DeliveryShardWorker>,
+    ready_tx: Option<mpsc::SyncSender<Result<(), Failure>>>,
+    /// The readiness the pool waits on in `spawn`.
+    pub(crate) ready: mpsc::Receiver<Result<(), Failure>>,
+    deadline: Option<Instant>,
+    notices: Arc<Notices>,
+    /// The shard's wake, on which its thread waits.
+    pub(crate) wake: Wake,
+    exit: Option<Result<(), Failure>>,
+}
+
+#[cfg(test)]
+impl SteppedShard {
+    fn new(start: ShardStart, ready: mpsc::Receiver<Result<(), Failure>>) -> Self {
+        Self {
+            notices: Arc::clone(&start.notices),
+            wake: start.store_handle.wake.clone(),
+            start: Some(start),
+            worker: None,
+            ready_tx: None,
+            ready,
+            deadline: None,
+            exit: None,
+        }
+    }
+
+    /// One step of the thread's start-up: the hold of the startup seam,
+    /// the worker's construction with the one registration request, then
+    /// one `register_step`. A failure ends the shard as it ends the thread.
+    pub(crate) fn register(&mut self) -> Result<Registration, Failure> {
+        if let Some(start) = self.start.as_mut() {
+            if let Some(hold) = &start.hold
+                && matches!(hold.try_recv(), Err(TryRecvError::Empty))
+            {
+                return Ok(Registration::Held);
+            }
+            let ShardStart {
+                owner,
+                store_handle,
+                coord_rx,
+                inbox,
+                notices,
+                events,
+                clock,
+                limits,
+                cancel,
+                stop,
+                ready_tx,
+                hold: _,
+            } = self.start.take().expect("a shard not started");
+            let mut worker = DeliveryShardWorker::new(
+                owner,
+                store_handle,
+                coord_rx,
+                inbox,
+                notices,
+                events,
+                clock,
+                limits,
+                cancel,
+                stop,
+            );
+            self.deadline = Some(worker.begin_registration(Duration::from_secs(30)));
+            self.worker = Some(worker);
+            self.ready_tx = Some(ready_tx);
+        }
+        let (Some(worker), Some(deadline)) = (self.worker.as_mut(), self.deadline) else {
+            panic!("a shard that registers has started and not exited");
+        };
+        let ready_tx = self.ready_tx.as_ref().expect("registering");
+        match worker.register_step(deadline) {
+            Ok(Some(wait)) => Ok(Registration::Wait(wait)),
+            Ok(None) => {
+                let _ = ready_tx.send(Ok(()));
+                Ok(Registration::Ready)
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err.clone()));
+                self.finish(Err(err.clone()));
+                Err(err)
+            }
+        }
+    }
+
+    /// One pass of the registered shard, as its thread runs it: a panic is
+    /// its failure, and a failure is reported to the coordinator.
+    pub(crate) fn pass(&mut self) -> Result<ShardPass, Failure> {
+        let worker = self.worker.as_mut().expect("a running shard");
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.pass()))
+            .unwrap_or_else(|_| Err(Failure::plain("delivery_shard_panicked")));
+        match &res {
+            Ok(ShardPass::Exit) => self.finish(Ok(())),
+            Err(err) => {
+                self.notices.publish(ShardToCoord::Fatal(err.clone()));
+                self.finish(Err(err.clone()));
+            }
+            Ok(_) => {}
+        }
+        res
+    }
+
+    fn finish(&mut self, result: Result<(), Failure>) {
+        self.worker = None;
+        self.ready_tx = None;
+        self.exit = Some(result);
+    }
+
+    /// What the shard's thread returned, once it exited.
+    pub(crate) fn exit(&self) -> Option<&Result<(), Failure>> {
+        self.exit.as_ref()
+    }
 }
 
 /// What one pass of a delivery shard's loop asks of whoever runs it.
@@ -441,6 +666,85 @@ impl ShardPool {
         coord_wake: Wake,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, SpawnFailure> {
+        Self::start(
+            outboxes,
+            store_handles,
+            shard_limits,
+            limits,
+            events,
+            clock,
+            coord_wake,
+            cancel,
+            |idx, start, ready_rx| {
+                thread::Builder::new()
+                    .name(format!("mqtt-deliv-{idx}"))
+                    .spawn(move || -> Result<(), Failure> { start.run() })
+                    .map(|handle| (Some(handle), Some(ready_rx)))
+                    .map_err(|_| ())
+            },
+        )
+    }
+
+    /// The pool `spawn` builds, without its threads: each shard comes back
+    /// as a `SteppedShard` the caller registers and runs one step at a time.
+    /// A failed start returns the shards it had started with its failure.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn stepped(
+        outboxes: Vec<Outbox>,
+        store_handles: Vec<ShardStoreHandle>,
+        shard_limits: ShardLimits,
+        limits: Limits,
+        events: Events,
+        clock: Arc<dyn SessionClock>,
+        coord_wake: Wake,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Self, Vec<SteppedShard>), (SpawnFailure, Vec<SteppedShard>)> {
+        let mut stepped = Vec::new();
+        let started = Self::start(
+            outboxes,
+            store_handles,
+            shard_limits,
+            limits,
+            events,
+            clock,
+            coord_wake,
+            cancel,
+            |_, start, ready_rx| {
+                stepped.push(SteppedShard::new(start, ready_rx));
+                Ok((None, None))
+            },
+        );
+        match started {
+            Ok(pool) => Ok((pool, stepped)),
+            Err(failure) => Err((failure, stepped)),
+        }
+    }
+
+    /// Builds every shard and has `launch` start it; waits for the
+    /// registration of the shards whose readiness `launch` hands back.
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        outboxes: Vec<Outbox>,
+        store_handles: Vec<ShardStoreHandle>,
+        shard_limits: ShardLimits,
+        limits: Limits,
+        events: Events,
+        clock: Arc<dyn SessionClock>,
+        coord_wake: Wake,
+        cancel: Arc<AtomicBool>,
+        mut launch: impl FnMut(
+            usize,
+            ShardStart,
+            mpsc::Receiver<Result<(), Failure>>,
+        ) -> Result<
+            (
+                Option<JoinHandle<Result<(), Failure>>>,
+                Option<mpsc::Receiver<Result<(), Failure>>>,
+            ),
+            (),
+        >,
+    ) -> Result<Self, SpawnFailure> {
         if outboxes.len() != store_handles.len() || outboxes.is_empty() {
             return Err(SpawnFailure {
                 failure: Failure::plain("shard_pool_mismatch"),
@@ -487,76 +791,48 @@ impl ShardPool {
                 let (coord_tx, coord_rx) = crate::wake::signalled(COORD_CHANNEL_CAP, &shard_wake);
                 let inbox =
                     ShardInbox::new(shard_wake.clone(), crate::writer::QUEUE, limits.frames);
-                let inbox_worker = Arc::clone(&inbox);
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-                let worker_notices = Arc::clone(&notices);
-                let panic_notices = Arc::clone(&notices);
-                let worker_events = events.clone();
-                let worker_clock = Arc::clone(&clock);
-                let worker_cancel = Arc::clone(&cancel);
                 let stop = SyncArc::new(SyncAtomicBool::new(false));
-                let worker_stop = SyncArc::clone(&stop);
 
                 let Ok(owner) = Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
                 else {
                     break 'start Err(Failure::plain("shard_owner_creation"));
                 };
 
-                let builder = thread::Builder::new().name(format!("mqtt-deliv-{idx}"));
-                let spawned = if fail_spawn {
-                    Err(std::io::Error::other("a test failed this spawn"))
-                } else {
-                    builder.spawn(move || -> Result<(), Failure> {
-                        #[cfg(test)]
-                        if let Some(hold) = hold {
-                            let _ = hold.recv();
-                        }
-                        let mut worker = DeliveryShardWorker::new(
-                            owner,
-                            store_handle,
-                            coord_rx,
-                            inbox_worker,
-                            worker_notices,
-                            worker_events,
-                            worker_clock,
-                            limits,
-                            worker_cancel,
-                            worker_stop,
-                        );
-                        match worker.register_receipts(Duration::from_secs(30)) {
-                            Ok(()) => {
-                                let _ = ready_tx.send(Ok(()));
-                            }
-                            Err(err) => {
-                                let _ = ready_tx.send(Err(err.clone()));
-                                return Err(err);
-                            }
-                        }
-                        // A panic leaves the worker's state unknown: nothing of it
-                        // is used again, and the coordinator stops the broker as
-                        // for any fault of a shard.
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            worker.run_loop()
-                        }))
-                        .unwrap_or_else(|_| Err(Failure::plain("delivery_shard_panicked")));
-                        if let Err(err) = &res {
-                            panic_notices.publish(ShardToCoord::Fatal(err.clone()));
-                        }
-                        res
-                    })
+                let start = ShardStart {
+                    owner,
+                    store_handle,
+                    coord_rx,
+                    inbox: Arc::clone(&inbox),
+                    notices: Arc::clone(&notices),
+                    events: events.clone(),
+                    clock: Arc::clone(&clock),
+                    limits,
+                    cancel: Arc::clone(&cancel),
+                    stop: SyncArc::clone(&stop),
+                    ready_tx,
+                    #[cfg(test)]
+                    hold,
                 };
-                let Ok(handle) = spawned else {
+                let spawned = if fail_spawn {
+                    Err(())
+                } else {
+                    launch(idx, start, ready_rx)
+                };
+                let Ok((handle, ready_rx)) = spawned else {
                     break 'start Err(Failure::plain("shard_spawn"));
                 };
 
-                ready_rxs.push(ready_rx);
+                if let Some(ready_rx) = ready_rx {
+                    ready_rxs.push(ready_rx);
+                }
                 shards.push(ShardClient {
                     owner_id,
                     tx: coord_tx,
                     inbox,
                     stop,
                     wake: shard_wake,
-                    handle: Some(handle),
+                    handle,
                 });
             }
 
@@ -951,6 +1227,15 @@ impl ShardPool {
         Ok(())
     }
 
+    /// Asks every delivery shard to stop: a shard stops once its lane is
+    /// empty, after every message sent before this call.
+    pub(crate) fn request_stop(&self) {
+        for shard in &self.shards {
+            shard.stop.store(true, SyncOrdering::Release);
+            shard.wake.wake();
+        }
+    }
+
     /// Clean ordered shutdown: stops every delivery shard and joins its thread
     /// so all in-flight shard store commands drain before the `Writer` stops.
     #[cfg(test)]
@@ -965,10 +1250,7 @@ impl ShardPool {
         mut self,
         budget: Duration,
     ) -> (Result<(), Failure>, Option<Failure>) {
-        for shard in &self.shards {
-            shard.stop.store(true, SyncOrdering::Release);
-            shard.wake.wake();
-        }
+        self.request_stop();
         let deadline = Instant::now() + budget;
         let mut first_err = None;
         let mut left_running = false;
@@ -1877,6 +2159,7 @@ impl DeliveryShardWorker {
                     let _ = reached.send(());
                     let _ = release.recv();
                 }
+                after_first_empty();
             },
             #[cfg(all(loom, test))]
             false,
@@ -3533,3 +3816,5 @@ mod fence_tests;
 mod loom_tests;
 #[cfg(test)]
 mod notice_tests;
+#[cfg(test)]
+mod stepped_tests;

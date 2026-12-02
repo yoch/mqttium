@@ -1,0 +1,331 @@
+//! Delivery shards and their writer driven one step at a time on the test
+//! thread (`ShardPool::stepped`, `Writer::stepped`): registration, passes
+//! and stops are explicit steps, and nothing here waits for an actor that
+//! runs on this thread.
+use super::*;
+use crate::session_time::SystemClock;
+use crate::writer::{Hooks, StorageMode, Writer, WriterLoop, WriterTurn};
+use mqttiumd_contract::effects::OwnerAuthority;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// A stepped writer on a durable SQLite store with two shard lanes, the
+/// stepped pool of its two shards, and the writer's wait state.
+struct Stepped {
+    dir: PathBuf,
+    /// Held so that the coordinator's lanes to the writer stay connected.
+    _writer: Writer,
+    writer_loop: WriterLoop,
+    /// The last writer pass returned `Wait`: the next one runs on the
+    /// return from that wait, which consumes a pending signal.
+    writer_waiting: bool,
+    pool: Rc<ShardPool>,
+    shards: Vec<SteppedShard>,
+}
+
+/// What `ShardPool::stepped` returned, with the writer it was built on.
+type Built = (
+    PathBuf,
+    Writer,
+    WriterLoop,
+    Result<(ShardPool, Vec<SteppedShard>), (SpawnFailure, Vec<SteppedShard>)>,
+);
+
+/// A booted stepped writer with two shard lanes and the stepped pool of
+/// its two shards.
+fn build(name: &str) -> Built {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-stepped-shards-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let events = Events::open(&dir.join("events.jsonl")).unwrap();
+    let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (mut writer, start) = Writer::stepped(
+        dir.join("store.sqlite"),
+        events.clone(),
+        Hooks::default(),
+        Arc::clone(&cancel),
+        Arc::clone(&clock),
+        None,
+        false,
+        StorageMode::Durable,
+        2,
+    )
+    .unwrap();
+    let writer_loop = start.boot().expect("the store opens");
+    let boot = writer.boot.try_recv().unwrap().unwrap();
+    let mut authority =
+        OwnerAuthority::from_grant(boot.grant, NonZeroU32::new(3).unwrap()).unwrap();
+    let outboxes = (1..=2)
+        .map(|owner| {
+            authority
+                .create_outbox(
+                    LogicalOwnerId::new(owner),
+                    NonZeroUsize::new(128).unwrap(),
+                    NonZeroU32::new(64).unwrap(),
+                )
+                .unwrap()
+        })
+        .collect();
+    let built = ShardPool::stepped(
+        outboxes,
+        writer.take_shard_handles(),
+        ShardLimits {
+            max_targets: 2,
+            max_topic_bytes: 32,
+            max_payload_bytes: PayloadBytes::new(1024),
+        },
+        Limits::BOUNDED,
+        events,
+        clock,
+        Wake::new(),
+        cancel,
+    );
+    (dir, writer, writer_loop, built)
+}
+
+impl Stepped {
+    fn new(name: &str) -> Self {
+        let (dir, writer, writer_loop, built) = build(name);
+        let (pool, shards) =
+            built.unwrap_or_else(|(failure, _)| panic!("stepped shards: {:?}", failure.failure));
+        Self {
+            dir,
+            _writer: writer,
+            writer_loop,
+            writer_waiting: false,
+            pool: Rc::new(pool),
+            shards,
+        }
+    }
+
+    /// One writer pass.
+    fn writer_turn(&mut self) -> WriterTurn {
+        if self.writer_waiting {
+            self.writer_loop.requests().take();
+        }
+        let turn = self.writer_loop.turn();
+        self.writer_waiting = matches!(turn, WriterTurn::Wait { .. });
+        turn
+    }
+
+    /// Registration steps of both shards, a writer pass between rounds,
+    /// until both shards are registered. Returns the waits the shards
+    /// asked for and the writer passes run.
+    fn register(&mut self) -> (Vec<Duration>, usize) {
+        let mut waits = Vec::new();
+        let mut ready = [false, false];
+        let mut writer_passes = 0;
+        for _ in 0..64 {
+            for (index, shard) in self.shards.iter_mut().enumerate() {
+                if ready[index] {
+                    continue;
+                }
+                match shard.register().expect("registration") {
+                    Registration::Held => panic!("no startup seam holds shard {index}"),
+                    Registration::Wait(wait) => waits.push(wait),
+                    Registration::Ready => ready[index] = true,
+                }
+            }
+            if ready == [true, true] {
+                return (waits, writer_passes);
+            }
+            self.writer_turn();
+            writer_passes += 1;
+        }
+        panic!("the shards did not register within 64 rounds: {ready:?}");
+    }
+}
+
+impl Drop for Stepped {
+    fn drop(&mut self) {
+        #[cfg(feature = "test-hooks")]
+        AFTER_FIRST_EMPTY.with(|point| point.borrow_mut().take());
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Shard registration runs one step at a time between writer passes on
+/// the same thread: a shard that is not registered yet asks for its 2 ms
+/// wait, the writer answers in its own pass, and each shard then sends
+/// its readiness as its thread does.
+#[test]
+fn stepped_shards_register_between_stepped_writer_passes() {
+    let mut stepped = Stepped::new("register");
+    for shard in &stepped.shards {
+        assert!(
+            matches!(shard.ready.try_recv(), Err(TryRecvError::Empty)),
+            "no readiness before registration"
+        );
+    }
+    let (waits, writer_passes) = stepped.register();
+    assert!(
+        writer_passes >= 1,
+        "the writer ran between registration steps"
+    );
+    assert!(!waits.is_empty(), "a shard waited for its registration");
+    assert!(
+        waits.iter().all(|&wait| wait == Duration::from_millis(2)),
+        "{waits:?}"
+    );
+    for shard in &stepped.shards {
+        assert!(matches!(shard.ready.try_recv(), Ok(Ok(()))));
+        assert!(shard.exit().is_none());
+    }
+}
+
+/// A registered shard with nothing to do waits for its idle tick; asked
+/// to stop with an empty lane, it exits, its exit result is the thread's
+/// `Ok`, and its end of the coordinator's lane is gone.
+#[test]
+fn a_stepped_shard_waits_its_idle_tick_and_exits_after_stop() {
+    let mut stepped = Stepped::new("stop");
+    stepped.register();
+    for index in 0..2 {
+        // The pass reads its clock between `before` and `after`; it waits
+        // `min(IDLE_TICK, due - now)` for its next timer (`idle_wait`).
+        let mut waited = None;
+        for _ in 0..8 {
+            let before = Instant::now();
+            let pass = stepped.shards[index].pass().unwrap();
+            let after = Instant::now();
+            if let ShardPass::Wait(wait) = pass {
+                waited = Some((wait, before, after));
+                break;
+            }
+        }
+        let (wait, before, after) = waited.expect("an idle shard waits");
+        let timer = stepped.shards[index]
+            .worker
+            .as_ref()
+            .unwrap()
+            .next_timer_due;
+        let bound = |now: Instant| {
+            timer
+                .map_or(IDLE_TICK, |due| due.saturating_duration_since(now))
+                .min(IDLE_TICK)
+        };
+        assert!(
+            bound(after) <= wait && wait <= bound(before),
+            "shard {index} waited {wait:?}, timer {timer:?}, bounds {:?}..{:?}",
+            bound(after),
+            bound(before)
+        );
+    }
+    stepped.pool.request_stop();
+    for index in 0..2 {
+        assert!(
+            stepped.shards[index].wake.take(),
+            "the stop request signals shard {index}"
+        );
+        let mut passes = 0;
+        while stepped.shards[index].exit().is_none() {
+            assert!(passes < 4, "shard {index} did not exit after stop");
+            stepped.shards[index].pass().unwrap();
+            passes += 1;
+        }
+        assert!(matches!(stepped.shards[index].exit(), Some(Ok(()))));
+        assert!(
+            matches!(
+                stepped.pool.shards[index]
+                    .tx
+                    .try_send(CoordToShard::Test(ShardTest::Nothing)),
+                Err(TrySendError::Disconnected(_))
+            ),
+            "the exited shard dropped its end of the coordinator's lane"
+        );
+    }
+}
+
+/// At the first `Empty` of the coordinator's lane, the coordinator's
+/// last message and then its stop arrive. The shard handles the message
+/// before it exits, in the same pass or a later one.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_message_and_a_stop_arriving_at_the_first_empty_are_both_seen() {
+    let mut stepped = Stepped::new("after-empty");
+    stepped.register();
+    let marked = Arc::new(AtomicBool::new(false));
+    let (pool, flag) = (Rc::clone(&stepped.pool), Arc::clone(&marked));
+    let reached = Rc::new(std::cell::Cell::new(false));
+    let point_reached = Rc::clone(&reached);
+    AFTER_FIRST_EMPTY.with(|point| {
+        *point.borrow_mut() = Some(Box::new(move || {
+            if point_reached.replace(true) {
+                return;
+            }
+            let shard = &pool.shards[0];
+            assert!(
+                shard
+                    .tx
+                    .try_send(CoordToShard::Test(ShardTest::Mark(Arc::clone(&flag))))
+                    .is_ok()
+            );
+            shard.stop.store(true, SyncOrdering::Release);
+            shard.wake.wake();
+        }));
+    });
+    let mut passes = Vec::new();
+    while stepped.shards[0].exit().is_none() {
+        assert!(passes.len() < 4, "shard 0 did not exit: {passes:?}");
+        let pass = stepped.shards[0].pass().unwrap();
+        passes.push((pass, marked.load(Ordering::Acquire)));
+    }
+    eprintln!("passes of shard 0 (pass, marked after it): {passes:?}");
+    assert!(reached.get(), "the point was reached");
+    let (last, marked_at_exit) = *passes.last().unwrap();
+    assert_eq!(last, ShardPass::Exit);
+    assert!(
+        marked_at_exit,
+        "the message sent before stop ran before the exit: {passes:?}"
+    );
+    assert!(matches!(stepped.shards[0].exit(), Some(Ok(()))));
+}
+
+/// The startup seam acts on a stepped pool as on a spawned one: the first
+/// shard is held until released, and a failed spawn returns the shards it
+/// had started with its failure.
+#[test]
+fn a_stepped_pool_keeps_the_startup_seam() {
+    let (release, hold) = mpsc::channel();
+    STARTUP_SEAM.with(|seam| {
+        *seam.borrow_mut() = Some(StartupSeam {
+            fail_spawn_at: usize::MAX,
+            hold_first: Some(hold),
+        });
+    });
+    let mut stepped = Stepped::new("held");
+    for _ in 0..2 {
+        assert!(matches!(
+            stepped.shards[0].register(),
+            Ok(Registration::Held)
+        ));
+    }
+    release.send(()).unwrap();
+    stepped.register();
+
+    STARTUP_SEAM.with(|seam| {
+        *seam.borrow_mut() = Some(StartupSeam {
+            fail_spawn_at: 1,
+            hold_first: None,
+        });
+    });
+    let (dir, _writer, _writer_loop, built) = build("fail-spawn");
+    let Err((failure, started)) = built else {
+        panic!("the second shard's spawn fails");
+    };
+    assert_eq!(failure.failure.code, "shard_spawn");
+    assert_eq!(started.len(), 1, "the first shard was started");
+    assert!(
+        failure.started.is_some_and(|pool| pool.shards.len() == 1),
+        "the failure keeps the pool of the started shard"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

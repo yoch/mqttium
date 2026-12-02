@@ -1212,7 +1212,7 @@ impl WriterStart {
 
     /// The thread's start-up: opens the store and offers the boot to the
     /// owner. `None` where the thread ends there, its result `Ok(())`.
-    fn boot(self) -> Option<WriterLoop> {
+    pub(crate) fn boot(self) -> Option<WriterLoop> {
         let WriterStart {
             path,
             clock,
@@ -1322,9 +1322,15 @@ pub(crate) struct WriterLoop {
 }
 
 impl WriterLoop {
+    /// The wake every request lane signals, on which the writer waits.
+    #[cfg(test)]
+    pub(crate) fn requests(&self) -> &crate::wake::Wake {
+        &self.requests
+    }
+
     /// One pass of the writer's loop. It never blocks on its lanes: where
     /// the loop waited, the pass returns `Wait` and the caller waits.
-    fn turn(&mut self) -> WriterTurn {
+    pub(crate) fn turn(&mut self) -> WriterTurn {
         let WriterLoop {
             store,
             lanes,
