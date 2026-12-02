@@ -329,3 +329,195 @@ fn a_stepped_pool_keeps_the_startup_seam() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Ends the process if the step it guards blocks the test thread: a
+/// stepped actor that blocks cannot be released by another one, since
+/// every actor runs on this thread.
+struct Watchdog(Option<mpsc::Sender<()>>);
+
+impl Watchdog {
+    fn arm(what: &'static str) -> Self {
+        let (done, armed) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                armed.recv_timeout(Duration::from_secs(60))
+            {
+                eprintln!("watchdog: {what} blocked the test thread");
+                std::process::abort();
+            }
+        });
+        Self(Some(done))
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+/// What one shard's registration took (`Stepped::register_each`).
+#[derive(Debug, Default)]
+struct ShardRegistration {
+    waits: Vec<Duration>,
+    writer_passes: usize,
+}
+
+impl Stepped {
+    /// The registration of each shard, counted for that shard: before the
+    /// first writer pass each shard asks for its 2 ms wait with nothing on
+    /// its readiness channel; then a writer pass precedes each round, and
+    /// a shard that says `Ready` has its owner's collection ready.
+    fn register_each(&mut self) -> [ShardRegistration; 2] {
+        let mut taken: [ShardRegistration; 2] = Default::default();
+        for (index, shard) in self.shards.iter_mut().enumerate() {
+            assert_eq!(
+                shard.register().expect("registration"),
+                Registration::Wait(Duration::from_millis(2)),
+                "shard {index} waits before the writer ran"
+            );
+            assert!(
+                matches!(shard.ready.try_recv(), Err(TryRecvError::Empty)),
+                "shard {index} announced nothing before the writer ran"
+            );
+            taken[index].waits.push(Duration::from_millis(2));
+        }
+        let mut ready = [false, false];
+        for _ in 0..64 {
+            self.writer_turn();
+            for (index, shard) in self.shards.iter_mut().enumerate() {
+                if ready[index] {
+                    continue;
+                }
+                taken[index].writer_passes += 1;
+                match shard.register().expect("registration") {
+                    Registration::Held => panic!("no startup seam holds shard {index}"),
+                    Registration::Wait(wait) => taken[index].waits.push(wait),
+                    Registration::Ready => {
+                        assert!(
+                            shard.worker.as_ref().unwrap().owner.collection_ready(),
+                            "shard {index} is ready with its owner's collection"
+                        );
+                        ready[index] = true;
+                    }
+                }
+            }
+            if ready == [true, true] {
+                return taken;
+            }
+        }
+        panic!("the shards did not register within 64 writer passes: {ready:?}");
+    }
+
+    /// Passes each shard until it waits with no signal pending, consuming a
+    /// signal where its thread's wait would: the shard is then asleep.
+    fn quiet_waits(&mut self) {
+        for (index, shard) in self.shards.iter_mut().enumerate() {
+            let mut asleep = false;
+            for _ in 0..16 {
+                match shard.pass().unwrap() {
+                    ShardPass::Wait(_) if !shard.wake.take() => {
+                        asleep = true;
+                        break;
+                    }
+                    ShardPass::Wait(_) | ShardPass::Again => {}
+                    ShardPass::Exit => panic!("shard {index} exited unasked"),
+                }
+            }
+            assert!(asleep, "shard {index} did not fall asleep");
+        }
+        for (index, shard) in self.shards.iter().enumerate() {
+            assert!(!shard.wake.is_pending(), "shard {index} sleeps unsignalled");
+        }
+    }
+}
+
+/// Registration is a one-way phase, counted per shard: each shard first
+/// waits with nothing announced, refuses a pass while it registers, waits
+/// for at least one writer pass, and announces its readiness once; another
+/// `register` then returns `Ready` at once and sends nothing more.
+#[test]
+fn registration_is_one_phase_per_shard_and_announced_once() {
+    let mut stepped = Stepped::new("one-phase");
+    for (index, shard) in stepped.shards.iter_mut().enumerate() {
+        let refused = shard.pass().expect_err("no pass while registering");
+        assert_eq!(refused.code, "stepped_shard_registering", "shard {index}");
+        assert!(shard.exit().is_none(), "a refused pass ends nothing");
+    }
+    let taken = stepped.register_each();
+    for (index, registration) in taken.iter().enumerate() {
+        assert!(
+            registration.writer_passes >= 1,
+            "shard {index}: {registration:?}"
+        );
+        assert!(
+            registration
+                .waits
+                .iter()
+                .all(|&wait| wait == Duration::from_millis(2)),
+            "shard {index}: {registration:?}"
+        );
+    }
+    let watchdog = Watchdog::arm("a repeated registration");
+    for (index, shard) in stepped.shards.iter_mut().enumerate() {
+        assert_eq!(
+            shard.register().unwrap(),
+            Registration::Ready,
+            "shard {index}"
+        );
+    }
+    drop(watchdog);
+    for (index, shard) in stepped.shards.iter().enumerate() {
+        assert!(
+            matches!(shard.ready.try_recv(), Ok(Ok(()))),
+            "shard {index}"
+        );
+        assert!(
+            matches!(shard.ready.try_recv(), Err(TryRecvError::Empty)),
+            "shard {index} announced its readiness once"
+        );
+    }
+    for shard in &mut stepped.shards {
+        assert!(shard.pass().is_ok(), "a registered shard passes");
+    }
+}
+
+/// With both shards asleep and no signal pending, `request_stop` signals
+/// each of them before any pass runs; `None` names no shard left asleep.
+fn stop_kicks(stepped: &mut Stepped) -> Option<usize> {
+    stepped.register_each();
+    stepped.quiet_waits();
+    stepped.pool.request_stop();
+    (0..2).find(|&index| !stepped.shards[index].wake.is_pending())
+}
+
+/// A stop request wakes each sleeping shard, which then exits `Ok` on the
+/// return from its wait.
+#[test]
+fn a_stop_request_wakes_each_sleeping_shard() {
+    let mut stepped = Stepped::new("stop-kick");
+    assert_eq!(stop_kicks(&mut stepped), None, "both shards are signalled");
+    for index in 0..2 {
+        assert!(stepped.shards[index].wake.take());
+        let mut passes = 0;
+        while stepped.shards[index].exit().is_none() {
+            assert!(passes < 4, "shard {index} did not exit after stop");
+            stepped.shards[index].pass().unwrap();
+            passes += 1;
+        }
+        assert!(matches!(stepped.shards[index].exit(), Some(Ok(()))));
+    }
+}
+
+/// The witness above catches a stop request that sets a shard's flag
+/// without waking it, for either shard, before another pass runs.
+#[test]
+fn a_stop_request_that_wakes_one_shard_only_is_caught() {
+    for (owner, asleep) in [(1, 0), (2, 1)] {
+        let mut stepped = Stepped::new("stop-no-kick");
+        STOP_WITHOUT_KICK.with(|planted| planted.set(Some(LogicalOwnerId::new(owner))));
+        let found = stop_kicks(&mut stepped);
+        STOP_WITHOUT_KICK.with(|planted| planted.set(None));
+        assert_eq!(found, Some(asleep), "owner {owner}");
+    }
+}

@@ -361,6 +361,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A defect a test plants in `ShardPool::request_stop` of its thread:
+    /// the shard of this owner is asked to stop and not woken.
+    pub(crate) static STOP_WITHOUT_KICK: std::cell::Cell<Option<LogicalOwnerId>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[cfg(all(test, feature = "test-hooks"))]
 thread_local! {
     /// What a test does, without blocking, in a shard pass of its thread
@@ -511,6 +519,8 @@ pub(crate) struct SteppedShard {
     notices: Arc<Notices>,
     /// The shard's wake, on which its thread waits.
     pub(crate) wake: Wake,
+    /// Its readiness was sent: registration is over, once and for all.
+    registered: bool,
     exit: Option<Result<(), Failure>>,
 }
 
@@ -525,6 +535,7 @@ impl SteppedShard {
             ready_tx: None,
             ready,
             deadline: None,
+            registered: false,
             exit: None,
         }
     }
@@ -532,7 +543,12 @@ impl SteppedShard {
     /// One step of the thread's start-up: the hold of the startup seam,
     /// the worker's construction with the one registration request, then
     /// one `register_step`. A failure ends the shard as it ends the thread.
+    /// Registration is one phase: once the readiness is sent, another call
+    /// returns `Ready` and sends nothing.
     pub(crate) fn register(&mut self) -> Result<Registration, Failure> {
+        if self.registered {
+            return Ok(Registration::Ready);
+        }
         if let Some(start) = self.start.as_mut() {
             if let Some(hold) = &start.hold
                 && matches!(hold.try_recv(), Err(TryRecvError::Empty))
@@ -577,6 +593,7 @@ impl SteppedShard {
             Ok(Some(wait)) => Ok(Registration::Wait(wait)),
             Ok(None) => {
                 let _ = ready_tx.send(Ok(()));
+                self.registered = true;
                 Ok(Registration::Ready)
             }
             Err(err) => {
@@ -588,8 +605,12 @@ impl SteppedShard {
     }
 
     /// One pass of the registered shard, as its thread runs it: a panic is
-    /// its failure, and a failure is reported to the coordinator.
+    /// its failure, and a failure is reported to the coordinator. A shard
+    /// whose readiness is not sent yet refuses it and is left as it was.
     pub(crate) fn pass(&mut self) -> Result<ShardPass, Failure> {
+        if !self.registered {
+            return Err(Failure::plain("stepped_shard_registering"));
+        }
         let worker = self.worker.as_mut().expect("a running shard");
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.pass()))
             .unwrap_or_else(|_| Err(Failure::plain("delivery_shard_panicked")));
@@ -1232,6 +1253,10 @@ impl ShardPool {
     pub(crate) fn request_stop(&self) {
         for shard in &self.shards {
             shard.stop.store(true, SyncOrdering::Release);
+            #[cfg(test)]
+            if STOP_WITHOUT_KICK.with(std::cell::Cell::get) == Some(shard.owner_id) {
+                continue;
+            }
             shard.wake.wake();
         }
     }
