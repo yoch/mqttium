@@ -142,6 +142,17 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     requiring exact `1 passed; 0 failed; 0 ignored` and `- should panic ... ok`
     on the three mutant witnesses; run sequentially under the single build slot
     on constrained hosts).
+  - The runner fails closed on exploration overrides: before building anything
+    it exits non-zero, naming each one, when any variable through which Loom
+    0.7.3 bounds, cuts short or resumes its search (`LOOM_MAX_PERMUTATIONS`,
+    `LOOM_MAX_DURATION`, `LOOM_MAX_PREEMPTIONS`, `LOOM_MAX_BRANCHES`,
+    `LOOM_CHECKPOINT_FILE`, `LOOM_CHECKPOINT_INTERVAL`) is set in its
+    environment, even empty, or in the `[env]` table of a Cargo configuration
+    file the build reads. Under such a setting a harness can still report
+    `1 passed` without having explored every interleaving within its stated
+    bounds, so its receipt would not be evidence. The diagnostic variables
+    `LOOM_LOG` and `LOOM_LOCATION` do not change what is explored and are
+    left alone.
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`.
 

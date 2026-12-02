@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Run and verify the mqttiumd Loom harness suite (ADR 0072).
 
-Enforces three fail-closed checks:
+Enforces four fail-closed checks:
+0. No Loom exploration override is set: Loom 0.7.3 reads the variables in
+   ``EXPLORATION_OVERRIDES`` to bound, cut short or resume its search, and a
+   harness run under any of them can still report one passing test without
+   having explored every interleaving. The runner refuses to start while one
+   is present in its environment or in a Cargo configuration ``[env]`` table.
 1. Non-test compilation under ``cfg(loom)`` must fail with the compile_error!
    guard in ``crates/mqttiumd/src/sync.rs``.
 2. The compiled test binary's ``--list`` inventory for
@@ -19,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 HARNESSES: tuple[tuple[str, bool], ...] = (
@@ -30,11 +36,60 @@ HARNESSES: tuple[tuple[str, bool], ...] = (
     ("delivery_shard::loom_tests::loom_shard_stop_missing_redrain_mutant_fails", True),
 )
 
+# Every variable of Loom 0.7.3 (`loom::model::Builder::new`) that bounds,
+# truncates or resumes the exploration. `LOOM_LOG` and `LOOM_LOCATION` only
+# add diagnostics and are left alone.
+EXPLORATION_OVERRIDES: tuple[str, ...] = (
+    "LOOM_MAX_PERMUTATIONS",
+    "LOOM_MAX_DURATION",
+    "LOOM_MAX_PREEMPTIONS",
+    "LOOM_MAX_BRANCHES",
+    "LOOM_CHECKPOINT_FILE",
+    "LOOM_CHECKPOINT_INTERVAL",
+)
+
 GUARD_MESSAGE = "`cfg(loom)` is test-only and forbidden in non-test builds (ADR 0072)"
 SUMMARY_RE = re.compile(
     r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out;",
     re.MULTILINE,
 )
+
+
+def cargo_config_files(workspace: Path) -> list[Path]:
+    """The Cargo configuration files a build in `workspace` reads."""
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    bases = [directory / ".cargo" for directory in (workspace, *workspace.parents)]
+    bases.append(cargo_home)
+    return [
+        base / name
+        for base in bases
+        for name in ("config.toml", "config")
+        if (base / name).is_file()
+    ]
+
+
+def exploration_overrides(environ: dict[str, str], workspace: Path) -> list[str]:
+    """Each Loom exploration override that would reach the harnesses."""
+    found = [f"{name} (environment)" for name in EXPLORATION_OVERRIDES if name in environ]
+    for path in cargo_config_files(workspace):
+        try:
+            table = tomllib.loads(path.read_text(encoding="utf-8")).get("env", {})
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            found.append(f"unreadable Cargo configuration {path}: {error}")
+            continue
+        found.extend(f"{name} ({path} [env])" for name in EXPLORATION_OVERRIDES if name in table)
+    return found
+
+
+def refuse_exploration_overrides(environ: dict[str, str], workspace: Path) -> None:
+    found = exploration_overrides(environ, workspace)
+    if found:
+        raise SystemExit(
+            "FAIL: Loom exploration overrides would bound, cut short or resume the "
+            "search, so a passing harness would not prove an exhaustive one; unset "
+            "them and run again:\n  " + "\n  ".join(found)
+        )
+    print("OK  no Loom exploration override is set")
 
 
 def loom_env() -> dict[str, str]:
@@ -151,6 +206,7 @@ def run_harness(workspace: Path, env: dict[str, str], name: str, should_panic: b
 
 def main() -> int:
     workspace = Path(__file__).resolve().parent.parent
+    refuse_exploration_overrides(dict(os.environ), workspace)
     env = loom_env()
     check_non_test_guard(workspace, env)
     check_manifest(workspace, env)
