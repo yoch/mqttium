@@ -88,6 +88,16 @@ pub(crate) struct InlineClaimLease {
     used_pi: [SyncAtomicU64; 8],
 }
 
+#[cfg(all(loom, test))]
+#[derive(Clone, Copy)]
+enum ReserveMutant {
+    None,
+    /// Skips the `acked_dirty_seq == dirty` recheck (Harness 1b).
+    SkipAckedSeqRecheck,
+    /// Skips the `in_flight >= cap` check (Harness 1d).
+    SkipInFlightCapCheck,
+}
+
 impl InlineClaimLease {
     fn new() -> SyncArc<Self> {
         SyncArc::new(Self {
@@ -110,21 +120,21 @@ impl InlineClaimLease {
     fn try_reserve(&self) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         self.try_reserve_inner(
             #[cfg(all(loom, test))]
-            false,
+            ReserveMutant::None,
         )
     }
 
     #[inline]
     fn try_reserve_inner(
         &self,
-        #[cfg(all(loom, test))] skip_acked_seq_recheck: bool,
+        #[cfg(all(loom, test))] mutant: ReserveMutant,
     ) -> Option<(ConnectionGeneration, OutboundPacketId)> {
         let dirty = self.dirty_seq.load(SyncOrdering::Relaxed);
         if dirty == 0 {
             return None;
         }
         #[cfg(all(loom, test))]
-        let check_acked = !skip_acked_seq_recheck;
+        let check_acked = !matches!(mutant, ReserveMutant::SkipAckedSeqRecheck);
         #[cfg(not(all(loom, test)))]
         let check_acked = true;
         if check_acked && self.acked_dirty_seq.load(SyncOrdering::Acquire) != dirty {
@@ -135,7 +145,11 @@ impl InlineClaimLease {
             return None;
         }
         let cap = self.preclaim_cap.load(SyncOrdering::Relaxed);
-        if self.in_flight.load(SyncOrdering::Acquire) >= cap {
+        #[cfg(all(loom, test))]
+        let check_cap = !matches!(mutant, ReserveMutant::SkipInFlightCapCheck);
+        #[cfg(not(all(loom, test)))]
+        let check_cap = true;
+        if check_cap && self.in_flight.load(SyncOrdering::Acquire) >= cap {
             return None;
         }
         for (word_idx, word) in self.used_pi.iter().enumerate() {
@@ -1055,7 +1069,7 @@ struct PendingQos0Item {
 struct DeliveryShardWorker {
     owner: Owner,
     store: ShardStoreHandle,
-    coord_rx: crate::wake::LaneReceiver<CoordToShard>,
+    coord_rx: Option<crate::wake::LaneReceiver<CoordToShard>>,
     io_inbox: Arc<ShardInbox>,
     notices: Arc<Notices>,
     events: Events,
@@ -1133,7 +1147,7 @@ impl DeliveryShardWorker {
             wakes_held: false,
             owner,
             store,
-            coord_rx,
+            coord_rx: Some(coord_rx),
             io_inbox,
             notices,
             events,
@@ -1802,35 +1816,30 @@ impl DeliveryShardWorker {
     }
 
     fn drain_coord_messages(&mut self) -> Result<(), Failure> {
-        let mut pass = StopDrainPass::start(
-            &self.stop,
+        let coord_rx = self
+            .coord_rx
+            .take()
+            .expect("coord_rx present during shard drain");
+        let stop = SyncArc::clone(&self.stop);
+        let drained = drain_lane_pass(
+            &coord_rx,
+            &stop,
             256,
+            self,
+            Self::handle_coord_message,
+            #[cfg(all(test, feature = "test-hooks"))]
+            |worker| {
+                if let Some((reached, release)) = worker.after_empty_barrier.take() {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+            },
             #[cfg(all(loom, test))]
             false,
         );
-        loop {
-            match pass.next_step(&self.coord_rx) {
-                StopDrainStep::Message(msg) => self.handle_coord_message(msg)?,
-                StopDrainStep::EmptyBeforeRecheck => {
-                    #[cfg(all(test, feature = "test-hooks"))]
-                    if let Some((reached, release)) = self.after_empty_barrier.take() {
-                        let _ = reached.send(());
-                        let _ = release.recv();
-                    }
-                    if let Some(stopped) = pass.recheck_stop_after_empty(&self.stop) {
-                        if stopped {
-                            self.stopping = true;
-                        }
-                        break;
-                    }
-                }
-                StopDrainStep::Done { stopped } => {
-                    if stopped {
-                        self.stopping = true;
-                    }
-                    break;
-                }
-            }
+        self.coord_rx = Some(coord_rx);
+        if drained? {
+            self.stopping = true;
         }
         self.finish_detaches()
     }
@@ -3424,104 +3433,54 @@ impl EffectSink for ShardSink<'_> {
     }
 }
 
-/// State of one bounded receive pass over a coordinator lane paired with an
-/// out-of-band `stop` flag (`DeliveryShardWorker::drain_coord_messages`).
-struct StopDrainPass {
-    remaining: usize,
-    stop_observed: bool,
-    #[cfg(all(loom, test))]
-    skip_redrain_on_stop: bool,
-}
-
-enum StopDrainStep<T> {
-    Message(T),
-    EmptyBeforeRecheck,
-    Done { stopped: bool },
-}
-
-impl StopDrainPass {
-    #[inline]
-    fn start(
-        stop: &SyncAtomicBool,
-        budget: usize,
-        #[cfg(all(loom, test))] skip_redrain_on_stop: bool,
-    ) -> Self {
-        Self {
-            remaining: budget,
-            stop_observed: stop.load(SyncOrdering::Acquire),
-            #[cfg(all(loom, test))]
-            skip_redrain_on_stop,
-        }
-    }
-
-    #[inline]
-    fn next_step<T>(&mut self, rx: &crate::wake::LaneReceiver<T>) -> StopDrainStep<T> {
-        if self.remaining == 0 {
-            return StopDrainStep::Done { stopped: false };
-        }
-        self.remaining -= 1;
-        match rx.try_recv() {
-            Ok(msg) => StopDrainStep::Message(msg),
-            Err(TryRecvError::Empty) => {
-                if self.stop_observed {
-                    // `stop` was already observed true before this Empty,
-                    // and the coordinator stores `stop` strictly after its
-                    // final message, so nothing sent before stop remains.
-                    StopDrainStep::Done { stopped: true }
-                } else {
-                    StopDrainStep::EmptyBeforeRecheck
-                }
-            }
-            Err(TryRecvError::Disconnected) => StopDrainStep::Done { stopped: true },
-        }
-    }
-
-    #[inline]
-    fn recheck_stop_after_empty(&mut self, stop: &SyncAtomicBool) -> Option<bool> {
-        if stop.load(SyncOrdering::Acquire) {
-            #[cfg(all(loom, test))]
-            if self.skip_redrain_on_stop {
-                // Missing-recheck mutant (ADR 0072): treats an Empty
-                // observed before `stop` as final without re-draining.
-                return Some(true);
-            }
-            // Re-drain the lane after observing `stop` so any message
-            // enqueued between our first Empty and
-            // `stop.store(true, Release)` is consumed first.
-            self.stop_observed = true;
-            None
-        } else {
-            Some(false)
-        }
-    }
-}
-
-/// Drives [`StopDrainPass`] to completion for a single bounded pass in Loom
-/// harnesses (`delivery_shard::loom_tests`).
-#[cfg(all(loom, test))]
+/// Executes one bounded receive pass over a coordinator lane paired with an
+/// out-of-band `stop` flag (`DeliveryShardWorker::drain_coord_messages` and
+/// `delivery_shard::loom_tests`).
+///
+/// Returns `Ok(true)` only when the lane is disconnected or observed `Empty`
+/// after `stop` was already observed `true`, ensuring every message enqueued
+/// before `stop.store(true, Release)` is drained before the shard exits.
 fn drain_lane_pass<T, C, E>(
     rx: &crate::wake::LaneReceiver<T>,
     stop: &SyncAtomicBool,
     budget: usize,
     ctx: &mut C,
     mut on_message: impl FnMut(&mut C, T) -> Result<(), E>,
-    #[cfg(feature = "test-hooks")] mut after_first_empty: impl FnMut(&mut C),
-    skip_redrain_on_stop: bool,
+    #[cfg(all(test, feature = "test-hooks"))] mut after_first_empty: impl FnMut(&mut C),
+    #[cfg(all(loom, test))] skip_redrain_on_stop: bool,
 ) -> Result<bool, E> {
-    let mut pass = StopDrainPass::start(stop, budget, skip_redrain_on_stop);
-    loop {
-        match pass.next_step(rx) {
-            StopDrainStep::Message(msg) => on_message(ctx, msg)?,
-            StopDrainStep::EmptyBeforeRecheck => {
-                #[cfg(feature = "test-hooks")]
-                after_first_empty(ctx);
-                if let Some(stopped) = pass.recheck_stop_after_empty(stop) {
-                    return Ok(stopped);
+    let mut stop_observed = stop.load(SyncOrdering::Acquire);
+    for _ in 0..budget {
+        match rx.try_recv() {
+            Ok(msg) => on_message(ctx, msg)?,
+            Err(TryRecvError::Empty) => {
+                if stop_observed {
+                    // `stop` was already observed true before this Empty,
+                    // and the coordinator stores `stop` strictly after its
+                    // final message, so nothing sent before stop remains.
+                    return Ok(true);
                 }
+                #[cfg(all(test, feature = "test-hooks"))]
+                after_first_empty(ctx);
+                if stop.load(SyncOrdering::Acquire) {
+                    #[cfg(all(loom, test))]
+                    if skip_redrain_on_stop {
+                        // Missing-recheck mutant (ADR 0072): treats an Empty
+                        // observed before `stop` as final without re-draining.
+                        return Ok(true);
+                    }
+                    // Re-drain the lane after observing `stop` so any message
+                    // enqueued between our first Empty and
+                    // `stop.store(true, Release)` is consumed first.
+                    stop_observed = true;
+                    continue;
+                }
+                return Ok(false);
             }
-            StopDrainStep::Done { stopped } => return Ok(stopped),
+            Err(TryRecvError::Disconnected) => return Ok(true),
         }
     }
+    Ok(false)
 }
 
 #[cfg(test)]

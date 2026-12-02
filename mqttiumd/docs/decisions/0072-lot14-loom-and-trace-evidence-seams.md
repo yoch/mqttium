@@ -61,29 +61,41 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
 ### 3. Loom harness acceptance and limits
 
 - Every named production Loom harness must:
-  1. execute explicitly (verified with `--exact` / named harness invocation so
-     a filter can never pass vacuously with 0 executed tests) and pass on the
-     production primitive within stated bounds; and
+  1. execute explicitly via `--exact` **and** have its execution receipt checked
+     for exact `1 passed; 0 failed; 0 ignored` (because `cargo test --exact`
+     still exits 0 on a misspelled name with `0 passed`) alongside a manifest
+     check against `--list`; and
   2. include its own demonstrated **missing-recheck mutant** (selected only
-     under `#[cfg(all(loom, test))]`) that reliably violates the invariant under
-     Loom (per `L14-concurrency-guarantees.md` Slice 3).
+     under `#[cfg(all(loom, test))]`, verified as `- should panic ... ok`) that
+     reliably violates the invariant under Loom (per
+     `L14-concurrency-guarantees.md` Slice 3).
 - In accordance with Loom's documented memory-model limitations, an
   ordering-only weakening (such as `SeqCst` -> `Acquire`/`Release`) does not
   count as harness validation; each harness explicitly records its bounds and
   does not claim full-broker race freedom or kernel wake-up guarantees.
-- First harnesses (Slice 3):
-  1. `InlineClaimLease` (`crates/mqttiumd/src/delivery_shard.rs`): two actors
+- First harnesses (Slice 3, in
+  `crates/mqttiumd/src/delivery_shard/loom_tests.rs`):
+  1. `InlineClaimLease` stale publish vs newer dirty sequence
+     (`loom_inline_lease_stale_publish_rejected`, paired with missing
+     `acked_dirty_seq == dirty` recheck mutant
+     `loom_inline_lease_missing_recheck_mutant_fails`): two actors
      (coordinator and shard), two dirty sequences, `preclaim_cap = 1`, delayed
-     `publish_eligible` for the older sequence racing `mark_dirty()` (missing
-     `acked_dirty_seq == dirty` recheck mutant must admit a stale reservation),
-     plus concurrent `release_pi` and identifier reuse checking ownership and
-     `in_flight` count after both actors finish.
-  2. Shard stop/receive re-check decision (`drain_coord_messages` in
-     `crates/mqttiumd/src/delivery_shard.rs` and the `has_items` fast path at
-     `crates/mqttiumd/src/wake.rs`): capacity-1 lane, enqueue between first
-     `Empty` and `stop.store(true, Release)`, consumption required before exit,
-     drain-budget boundary across two passes, and missing-recheck
-     `EmptyBeforeStop` mutant caught by Loom.
+     `publish_eligible` for the older sequence racing `mark_dirty()`.
+  2. `InlineClaimLease` concurrent `release_pi` and identifier reuse
+     (`loom_inline_lease_concurrent_release_and_reuse`, paired with missing
+     `in_flight >= cap` check mutant
+     `loom_inline_lease_release_reuse_cap_mutant_fails`): two actors, checked
+     for `preclaim_cap = 1` and `preclaim_cap = 2` with `PI 1` initially live,
+     verifying mutual exclusion, bitmap ownership, and exact `in_flight` count.
+  3. Shard stop/receive re-check decision
+     (`loom_shard_stop_receive_drains_across_empty_and_budget`, paired with
+     missing-recheck `EmptyBeforeStop` mutant
+     `loom_shard_stop_missing_redrain_mutant_fails`): exercises the shared
+     production `drain_lane_pass` called by
+     `DeliveryShardWorker::drain_coord_messages` and the `has_items` fast path
+     at `crates/mqttiumd/src/wake.rs` across a capacity-1 lane (enqueue between
+     first `Empty` and `stop.store(true, Release)`) and a capacity-2 lane with
+     `budget = 1` across multiple passes.
 
 ### 4. Trace format versioning and model mapping (Slice 5)
 
@@ -119,11 +131,17 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   alongside TLA+ models (`mqttiumd/models/`) and runtime socket/thread tests.
 - They do not replace real Linux TCP/TLS, `mio::Poll`, or real-thread tests,
   nor do they alter the Core tier (`contracts/`, `tests/oracle/`, Kani proofs).
-- Execution commands (invoking named harnesses explicitly, never relying on a
-  wildcard filter that can pass with zero tests):
-  - Loom harnesses:
-    `RUSTFLAGS="--cfg loom" cargo test -p mqttiumd --lib --locked -- --exact <harness_test_name>`
-    (run sequentially under the single build slot on constrained hosts).
+- Execution commands (invoking named harnesses explicitly and verifying each
+  execution receipt reports `1 passed; 0 failed; 0 ignored`, never relying on a
+  bare exit code or wildcard filter that can pass with zero tests):
+  - Loom suite and non-test guard:
+    `python3 mqttiumd/tools/run_loom.py` (which verifies the non-test
+    `cfg(loom)` `compile_error!` guard, matches `--list` against the manifest
+    of all six harnesses, and runs each with
+    `RUSTFLAGS="--cfg loom" cargo test -p mqttiumd --lib --locked -- --exact <harness_test_name>`,
+    requiring exact `1 passed; 0 failed; 0 ignored` and `- should panic ... ok`
+    on the three mutant witnesses; run sequentially under the single build slot
+    on constrained hosts).
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`.
 

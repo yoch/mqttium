@@ -71,7 +71,7 @@ fn loom_inline_lease_missing_recheck_mutant_fails() {
 
         let seq2 = lease.mark_dirty();
         assert_eq!(seq2, 2);
-        let reserved = lease.try_reserve_inner(true);
+        let reserved = lease.try_reserve_inner(ReserveMutant::SkipAckedSeqRecheck);
         assert_eq!(reserved, None, "stale reservation admitted by mutant");
 
         shard.join().unwrap();
@@ -161,6 +161,45 @@ fn loom_inline_lease_concurrent_release_and_reuse() {
         assert_eq!(lease.in_flight.load(SyncOrdering::Acquire), expected_count);
         assert_eq!(total_used_bits(&lease), expected_count);
         assert_eq!(lease.used_pi[0].load(SyncOrdering::Acquire), expected_mask);
+    });
+}
+
+/// Harness 1d (missing-recheck `in_flight >= cap` mutant for concurrent
+/// `release_pi` and reuse).
+///
+/// Identical setup to Sub-model A of
+/// [`loom_inline_lease_concurrent_release_and_reuse`] (`preclaim_cap = 1`,
+/// `PI 1` initially live, shard concurrently releasing `PI 1`), except
+/// `try_reserve_inner` skips the `in_flight >= cap` check. Loom must find the
+/// interleaving where `try_reserve_inner` runs while `PI 1` is still live and
+/// admits `PI 2`, exceeding `cap = 1`.
+#[test]
+#[should_panic(expected = "cap=1 exceeded")]
+fn loom_inline_lease_release_reuse_cap_mutant_fails() {
+    let pi1 = OutboundPacketId::new(1).unwrap();
+    let gen1 = ConnectionGeneration::new(10);
+
+    loom::model(move || {
+        let lease = InlineClaimLease::new();
+        let seq = lease.mark_dirty();
+        let mut used = [0u64; 8];
+        used[0] = 1u64;
+        lease.publish_eligible(gen1, 1, 1, used, seq);
+
+        let shard_lease = SyncArc::clone(&lease);
+        let shard = loom::thread::spawn(move || {
+            shard_lease.release_pi(pi1);
+        });
+
+        let reserved = lease.try_reserve_inner(ReserveMutant::SkipInFlightCapCheck);
+        shard.join().unwrap();
+
+        if let Some((_, pi)) = reserved {
+            assert_eq!(
+                pi, pi1,
+                "cap=1 exceeded: admitted {pi:?} while PI 1 was still live"
+            );
+        }
     });
 }
 
