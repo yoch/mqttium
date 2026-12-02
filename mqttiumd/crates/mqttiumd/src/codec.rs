@@ -1277,8 +1277,12 @@ pub fn session_refusal(reason: u8) -> Result<Vec<u8>, Error> {
     session_refusal_for(Version::V5, reason)
 }
 
+/// The CONNACK that refuses a session open: 0x88 (Server unavailable) for
+/// an open proved fenced, 0x97 for session capacity, 0x80 for any other
+/// lifecycle rejection, and the refusals of authentication. MQTT 3.1.1
+/// maps every one of them outside `0x84..=0x87` to return code 3.
 pub fn session_refusal_for(version: Version, reason: u8) -> Result<Vec<u8>, Error> {
-    if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x89 | 0x97) {
+    if !matches!(reason, 0x80 | 0x82 | 0x83 | 0x87 | 0x88 | 0x89 | 0x97) {
         return Err(protocol("InvalidConnackRefusal"));
     }
     Ok(match version {
@@ -1316,7 +1320,9 @@ fn legacy_connack_refusal(reason: u8) -> Vec<u8> {
         0x85 => 2, // Identifier rejected.
         0x86 => 4, // Bad username or password.
         0x87 => 5, // Not authorized.
-        _ => 3,    // Server unavailable.
+        // Server unavailable: 0x88 itself, and every refusal MQTT 3.1.1
+        // has no code of its own for (0x80, 0x97 among them).
+        _ => 3,
     };
     #[cfg(feature = "mutants")]
     if crate::mutant::active(crate::mutant::Mutant::LegacyRefusalSessionPresent) {
@@ -3535,6 +3541,26 @@ mod tests {
         assert!(session_refusal(0).is_err());
         assert!(session_refusal(0x92).is_err());
         assert_eq!(disconnect_reason(0x82), [0xe0, 2, 0x82, 0]);
+    }
+
+    /// A session open proved fenced is refused with Server unavailable:
+    /// 0x88 in MQTT 5.0, return code 3 in MQTT 3.1.1, Session Present 0 in
+    /// both. A capacity refusal keeps 0x97 and any other lifecycle
+    /// rejection 0x80; MQTT 3.1.1 has only return code 3 for them all.
+    #[test]
+    fn a_fenced_open_is_refused_as_server_unavailable_in_both_versions() {
+        for (reason, legacy) in [(0x88, 3), (0x97, 3), (0x80, 3)] {
+            assert_eq!(
+                session_refusal_for(Version::V5, reason).unwrap(),
+                [0x20, 3, 0, reason, 0],
+                "{reason:#04x}"
+            );
+            assert_eq!(
+                session_refusal_for(Version::V311, reason).unwrap(),
+                [0x20, 2, 0, legacy],
+                "{reason:#04x}"
+            );
+        }
     }
 
     #[test]
