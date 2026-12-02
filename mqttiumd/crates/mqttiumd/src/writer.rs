@@ -995,6 +995,71 @@ impl Writer {
         storage_mode: StorageMode,
         extra_owners: usize,
     ) -> Result<Self, Failure> {
+        let (mut writer, start) = Self::unspawned(
+            path,
+            events,
+            hooks,
+            cancel,
+            clock,
+            policy,
+            require_existing,
+            storage_mode,
+            extra_owners,
+        )?;
+        let handle = thread::Builder::new()
+            .name(match storage_mode {
+                StorageMode::Durable => "sqlite-writer".into(),
+                StorageMode::Log => "log-writer".into(),
+                StorageMode::Volatile { .. } => "volatile-writer".into(),
+            })
+            .spawn(move || -> Result<(), Failure> { start.run() })
+            .map_err(|_| Failure::plain("writer_spawn"))?;
+        writer.handle = Some(handle);
+        Ok(writer)
+    }
+
+    /// The writer `spawn_bound` builds, without its thread: the caller runs
+    /// the thread's start-up (`WriterStart::boot`) and each pass of its loop
+    /// (`WriterLoop::turn`) itself, one step at a time.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stepped(
+        path: PathBuf,
+        events: Events,
+        hooks: Hooks,
+        cancel: Arc<AtomicBool>,
+        clock: Arc<dyn SessionClock>,
+        policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+        require_existing: bool,
+        storage_mode: StorageMode,
+        extra_owners: usize,
+    ) -> Result<(Self, WriterStart), Failure> {
+        Self::unspawned(
+            path,
+            events,
+            hooks,
+            cancel,
+            clock,
+            policy,
+            require_existing,
+            storage_mode,
+            extra_owners,
+        )
+    }
+
+    /// The owners' side of the writer and what its thread starts from.
+    #[allow(clippy::too_many_arguments)]
+    fn unspawned(
+        path: PathBuf,
+        events: Events,
+        hooks: Hooks,
+        cancel: Arc<AtomicBool>,
+        clock: Arc<dyn SessionClock>,
+        policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+        require_existing: bool,
+        storage_mode: StorageMode,
+        extra_owners: usize,
+    ) -> Result<(Self, WriterStart), Failure> {
         let _ = &hooks;
         if !hooks.supports_store(storage_mode) {
             return Err(Failure::plain("volatile_test_hooks_unsupported"));
@@ -1062,83 +1127,37 @@ impl Writer {
                 has_expiring: Arc::clone(&has_expiring),
             });
         }
-
-        let handle = thread::Builder::new()
-            .name(match storage_mode {
-                StorageMode::Durable => "sqlite-writer".into(),
-                StorageMode::Log => "log-writer".into(),
-                StorageMode::Volatile { .. } => "volatile-writer".into(),
-            })
-            .spawn(move || -> Result<(), Failure> {
-                let (store, boot) =
-                    match bootstrap_bound(&path, clock, policy, require_existing, storage_mode) {
-                        Ok(value) => value,
-                        Err(error) => {
-                            let _ = btx.send(Err(error));
-                            return Ok(());
-                        }
-                    };
-                worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
-                if btx.send(Ok(boot)).is_err() {
-                    return Ok(());
-                }
-                // Barriers and one-shot controls of a test run address one
-                // command at a time: no group is formed while they exist.
-                let group = if hooks.directory.is_some() {
-                    1
-                } else if matches!(
-                    storage_mode,
-                    StorageMode::Log | StorageMode::Volatile { .. }
-                ) {
-                    QUEUE.min(mqttiumd_store_volatile::LOG_MAX_GROUP)
-                } else {
-                    GROUP
-                };
-                let mut writer = WriterLoop {
-                    store,
-                    lanes,
-                    requests,
-                    events,
-                    hooks,
-                    cancel,
-                    worker_has_expiring,
-                    worker_resolve_pending,
-                    idle,
-                    group,
-                    stopping: false,
-                    stop_result: Ok(()),
-                    state: BusinessState::default(),
-                    members: Vec::with_capacity(group),
-                    deferred_reads: Vec::new(),
-                    rx_buf: VecDeque::new(),
-                    shard_rr: 0,
-                    #[cfg(feature = "test-hooks")]
-                    duplicate_control: None,
-                };
-                loop {
-                    match writer.turn() {
-                        WriterTurn::Again => {}
-                        WriterTurn::Wait { timeout, .. } => {
-                            writer.requests.wait(timeout);
-                        }
-                        WriterTurn::Exit(result) => return result,
-                    }
-                }
-            })
-            .map_err(|_| Failure::plain("writer_spawn"))?;
-        Ok(Self {
-            sender: tx,
-            receiver: rrx,
-            control_sender: ctx,
-            control_receiver: ccrx,
-            boot: brx,
-            wake,
-            has_expiring,
-            lifecycle_resolve_pending,
-            shard_handles,
-            shard_closers,
-            handle: Some(handle),
-        })
+        Ok((
+            Self {
+                sender: tx,
+                receiver: rrx,
+                control_sender: ctx,
+                control_receiver: ccrx,
+                boot: brx,
+                wake,
+                has_expiring,
+                lifecycle_resolve_pending,
+                shard_handles,
+                shard_closers,
+                handle: None,
+            },
+            WriterStart {
+                path,
+                clock,
+                policy,
+                require_existing,
+                storage_mode,
+                btx,
+                lanes,
+                requests,
+                events,
+                hooks,
+                cancel,
+                worker_has_expiring,
+                worker_resolve_pending,
+                idle,
+            },
+        ))
     }
     pub fn is_finished(&self) -> bool {
         self.handle.as_ref().is_none_or(|h| h.is_finished())
@@ -1155,6 +1174,109 @@ impl Writer {
     }
 }
 
+/// What the writer thread starts from: its start-up parameters and the
+/// writer's side of every lane.
+pub(crate) struct WriterStart {
+    path: PathBuf,
+    clock: Arc<dyn SessionClock>,
+    policy: Option<mqttiumd_store_sqlite::StoragePolicy>,
+    require_existing: bool,
+    storage_mode: StorageMode,
+    btx: mpsc::SyncSender<Result<Boot, Failure>>,
+    lanes: Vec<OwnerLane>,
+    requests: crate::wake::Wake,
+    events: Events,
+    hooks: Hooks,
+    cancel: Arc<AtomicBool>,
+    worker_has_expiring: Arc<AtomicBool>,
+    worker_resolve_pending: Arc<AtomicUsize>,
+    idle: Duration,
+}
+
+impl WriterStart {
+    /// The writer thread's body.
+    fn run(self) -> Result<(), Failure> {
+        let Some(mut writer) = self.boot() else {
+            return Ok(());
+        };
+        loop {
+            match writer.turn() {
+                WriterTurn::Again => {}
+                WriterTurn::Wait { timeout, .. } => {
+                    writer.requests.wait(timeout);
+                }
+                WriterTurn::Exit(result) => return result,
+            }
+        }
+    }
+
+    /// The thread's start-up: opens the store and offers the boot to the
+    /// owner. `None` where the thread ends there, its result `Ok(())`.
+    fn boot(self) -> Option<WriterLoop> {
+        let WriterStart {
+            path,
+            clock,
+            policy,
+            require_existing,
+            storage_mode,
+            btx,
+            lanes,
+            requests,
+            events,
+            hooks,
+            cancel,
+            worker_has_expiring,
+            worker_resolve_pending,
+            idle,
+        } = self;
+        let (store, boot) =
+            match bootstrap_bound(&path, clock, policy, require_existing, storage_mode) {
+                Ok(value) => value,
+                Err(error) => {
+                    let _ = btx.send(Err(error));
+                    return None;
+                }
+            };
+        worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+        if btx.send(Ok(boot)).is_err() {
+            return None;
+        }
+        // Barriers and one-shot controls of a test run address one
+        // command at a time: no group is formed while they exist.
+        let group = if hooks.directory.is_some() {
+            1
+        } else if matches!(
+            storage_mode,
+            StorageMode::Log | StorageMode::Volatile { .. }
+        ) {
+            QUEUE.min(mqttiumd_store_volatile::LOG_MAX_GROUP)
+        } else {
+            GROUP
+        };
+        Some(WriterLoop {
+            store,
+            lanes,
+            requests,
+            events,
+            hooks,
+            cancel,
+            worker_has_expiring,
+            worker_resolve_pending,
+            idle,
+            group,
+            stopping: false,
+            stop_result: Ok(()),
+            state: BusinessState::default(),
+            members: Vec::with_capacity(group),
+            deferred_reads: Vec::new(),
+            rx_buf: VecDeque::new(),
+            shard_rr: 0,
+            #[cfg(feature = "test-hooks")]
+            duplicate_control: None,
+        })
+    }
+}
+
 /// What one pass of the writer's loop asks of whoever runs it.
 pub(crate) enum WriterTurn {
     /// Run the next pass at once.
@@ -1164,7 +1286,10 @@ pub(crate) enum WriterTurn {
     /// pass is retried on the short timer.
     Wait {
         timeout: Duration,
-        #[expect(dead_code, reason = "the thread waits the same way either way")]
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "the thread waits the same way either way")
+        )]
         stalled: bool,
     },
     /// The writer stopped with this result; no pass follows.
@@ -5800,3 +5925,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod stepped_tests;
