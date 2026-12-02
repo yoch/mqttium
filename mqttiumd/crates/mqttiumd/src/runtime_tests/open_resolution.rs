@@ -1355,6 +1355,23 @@ fn next_held_answer(runtime: &mut Runtime<'_>, held: &mut Vec<ControlResponse>) 
     held[before].clone()
 }
 
+/// `relay_control_reply` that hands back what collecting the answer
+/// returned instead of unwrapping it.
+fn relayed_control_reply(
+    runtime: &mut Runtime<'_>,
+    response: ControlResponse,
+) -> Result<(), crate::writer::Failure> {
+    let (sender, receiver) = crate::wake::bounded(crate::writer::CONTROL_QUEUE);
+    let original = std::mem::replace(
+        &mut runtime.writer.threaded_mut().control_receiver,
+        receiver,
+    );
+    sender.send(response).unwrap();
+    let result = runtime.writer_results();
+    runtime.writer.threaded_mut().control_receiver = original;
+    result
+}
+
 /// The `core_fault` rows of the event file.
 fn core_faults(directory: &Path) -> Vec<serde_json::Value> {
     events_of(directory, "core_fault")
@@ -1469,7 +1486,7 @@ fn a_late_resolution_contradicting_a_committed_open_stops_the_owner() {
         assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]), "CONNACK 0x00");
         assert!(core_faults(directory).is_empty());
 
-        relay_control_reply(
+        let failure = relayed_control_reply(
             runtime,
             ControlResponse::Lifecycle {
                 effect: probe,
@@ -1478,10 +1495,9 @@ fn a_late_resolution_contradicting_a_committed_open_stops_the_owner() {
                     mqttiumd_contract::outcome::RejectReason::Fenced,
                 )),
             },
-        );
-        let failure = runtime
-            .drain_inputs()
-            .expect_err("a contradictory late answer stops the owner");
+        )
+        .and_then(|()| runtime.drain_inputs())
+        .expect_err("a contradictory late answer stops the owner");
         assert_eq!(failure.code, "core_fault");
         let faults = core_faults(directory);
         assert_eq!(faults.len(), 1, "{faults:?}");
@@ -1541,5 +1557,163 @@ fn identical_late_answers_of_a_committed_open_change_nothing() {
         assert!(runtime.peers[&generation].connected);
         assert!(core_faults(directory).is_empty());
         assert_eq!(probes_submitted(directory, operation), 1);
+    });
+}
+
+/// Collects the writer's answers on its ordinary lane (Will pages
+/// included) while its control lane answers wait for the caller.
+fn business_results(runtime: &mut Runtime<'_>) {
+    let (_sender, receiver) = crate::wake::bounded(crate::writer::CONTROL_QUEUE);
+    let control = std::mem::replace(
+        &mut runtime.writer.threaded_mut().control_receiver,
+        receiver,
+    );
+    let result = runtime.writer_results();
+    runtime.writer.threaded_mut().control_receiver = control;
+    result.unwrap();
+}
+
+/// The ordinary inputs waking a session's work.
+fn work_wakes(runtime: &Runtime<'_>) -> usize {
+    runtime
+        .inputs
+        .iter()
+        .filter(|input| matches!(input, Input::WorkAvailable { .. }))
+        .count()
+}
+
+/// A late answer of a settled open is judged by the owner and moves
+/// nothing: with a capacity waiter, it is no credit progress, retries no
+/// deferred packet and wakes no session's work. Only a transition the
+/// owner applies may do that.
+#[test]
+fn a_late_answer_of_a_settled_open_is_no_credit_progress() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"late-credit"))
+            .unwrap();
+        let answer = next_control_reply(runtime);
+        let ControlResponse::Lifecycle {
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            ..
+        } = answer.clone()
+        else {
+            panic!("the authentic committed open");
+        };
+        let mut held = Vec::new();
+        let probe_answer = next_held_answer(runtime, &mut held);
+        relay_control_reply(runtime, answer);
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(runtime.owner.is_finished_operation(operation));
+        let (kind, body) = read_frame(&mut client);
+        assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]), "CONNACK 0x00");
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending
+                && r.lifecycle_inflight.is_empty()
+                && r.control_inputs.is_empty()
+                && r.peers[&generation].connected
+        });
+
+        // A waiter whose wait a returned credit would restart.
+        runtime.capacity_waiters += 1;
+        let before = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a past instant");
+        runtime.credit_progress = before;
+        let wakes = work_wakes(runtime);
+        relay_control_reply(runtime, probe_answer);
+        assert_eq!(work_wakes(runtime), wakes, "no session woken");
+        runtime.drain_inputs().unwrap();
+        runtime.capacity_waiters -= 1;
+        assert_eq!(runtime.credit_progress, before, "no credit progress");
+        assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+        assert!(core_faults(directory).is_empty());
+    });
+}
+
+/// A late copy of the answer that published a Will is absorbed and moves
+/// no Will work: the Will cursor stays where it is (no discovery asked
+/// for, no Will page read), no session is woken, and with a capacity
+/// waiter it is no credit progress.
+#[test]
+fn a_late_answer_of_a_published_will_moves_no_will_work() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, will_connect(b"late-will", SessionExpiry::Never))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        runtime.close(generation, "keep_alive").unwrap();
+        // The Will flight's own answer is kept back.
+        let mut late = None;
+        let deadline = Instant::now() + PATIENCE;
+        while late.is_none() {
+            assert!(Instant::now() < deadline, "no Will was published");
+            business_results(runtime);
+            runtime.connections().unwrap();
+            runtime.discover_work();
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            while let Ok(response) = runtime.writer.threaded_mut().control_receiver.try_recv() {
+                match response {
+                    ControlResponse::Lifecycle {
+                        reply:
+                            StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::WillPublished {
+                                ..
+                            })),
+                        ..
+                    } if late.is_none() => late = Some(response),
+                    other => runtime.apply_control_response(other).unwrap(),
+                }
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let late = late.unwrap();
+        let ControlResponse::Lifecycle {
+            operation: will, ..
+        } = &late
+        else {
+            unreachable!("matched above");
+        };
+        let will = *will;
+        assert!(runtime.owner.will_operation_is_live(will));
+        // Its resolution publishes it from the receipt and settles it.
+        for due in runtime.timers.values_mut() {
+            *due = Instant::now();
+        }
+        until_timed(runtime, |r| !r.owner.will_operation_is_live(will));
+        until_timed(runtime, |r| {
+            r.control_inputs.is_empty()
+                && r.will_reads.is_none()
+                && !r.owner.will_status().admission_pending
+                && !r.owner.session_status().lifecycle_pending
+        });
+
+        runtime.capacity_waiters += 1;
+        let before = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a past instant");
+        runtime.credit_progress = before;
+        let wakes = work_wakes(runtime);
+        let status = runtime.owner.will_status();
+        relay_control_reply(runtime, late);
+        assert_eq!(work_wakes(runtime), wakes, "no session woken");
+        runtime.drain_inputs().unwrap();
+        runtime.capacity_waiters -= 1;
+        assert!(
+            !runtime
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::DiscoverWills)),
+            "no Will discovery asked for"
+        );
+        assert!(runtime.will_reads.is_none(), "no Will page read");
+        assert_eq!(runtime.owner.will_status(), status);
+        assert_eq!(runtime.credit_progress, before, "no credit progress");
+        assert!(core_faults(directory).is_empty());
     });
 }
