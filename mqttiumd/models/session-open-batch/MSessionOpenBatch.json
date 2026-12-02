@@ -8,7 +8,8 @@
   "tests": [
     "mqttiumd/crates/mqttiumd-core/src/owner/sessions.rs",
     "mqttiumd/crates/mqttiumd/src/runtime_tests.rs",
-    "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs"
+    "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/log_group.rs"
   ],
   "replays": [
     {
@@ -28,6 +29,10 @@
       "test": "at_capacity_fresh_open_and_detached_resume_share_one_log_group"
     },
     {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/replay/log_group.rs",
+      "test": "a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records"
+    },
+    {
       "file": "mqttiumd/crates/mqttiumd-store-sqlite/src/commit_error_tests.rs",
       "test": "a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts"
     },
@@ -36,7 +41,7 @@
       "test": "a_mixed_batch_answered_unknown_is_resolved_from_each_receipt"
     }
   ],
-  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, burst_of_distinct_session_opens_batches_into_fewer_log_commits, and at_capacity_fresh_open_and_detached_resume_share_one_log_group (real Writer::apply_group of a mixed at-capacity batch in log mode, and its reopen). The Lot 14 additions are replayed in two halves on the real components, not as one run: the SQLite store (a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts: the mixed group durable while answered unknown, resolved from its receipts, before and after a reopen) and the core owner (a_mixed_batch_answered_unknown_is_resolved_from_each_receipt: the same answers and receipts). No runtime test injects a logged-commit error: the product's kill hook cannot make COMMIT fail, and with test hooks the writer forms groups of one. GroupRollback has no deterministic replay; the mutants ResolveRefuses and ResolveCommits are refuted in the model only (the code resolves from the reply of resolve_and_fence and guesses nothing).",
+  "not_replayed": "All safety invariants, multi-open batching reachability (including mixed at-capacity refusal + detached resume in one batch), and mutant counterexamples are replayed by concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives, mixed_capacity_batch_refuses_fresh_open_and_commits_detached_resume, burst_of_distinct_session_opens_batches_into_fewer_log_commits, a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records (a deterministic replay: the real Writer::apply_group commits the mixed at-capacity batch as one log frame of two records), and at_capacity_fresh_open_and_detached_resume_share_one_log_group (real threads: the refusal and the resume on the wire, and their reopen, whether or not the writer groups them). The Lot 14 additions are replayed in two halves on the real components, not as one run: the SQLite store (a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts: the mixed group durable while answered unknown, resolved from its receipts, before and after a reopen) and the core owner (a_mixed_batch_answered_unknown_is_resolved_from_each_receipt: the same answers and receipts). No runtime test injects a logged-commit error: the product's kill hook cannot make COMMIT fail, and with test hooks the writer forms groups of one. GroupRollback has no deterministic replay; the mutants ResolveRefuses and ResolveCommits are refuted in the model only (the code resolves from the reply of resolve_and_fence and guesses nothing).",
   "configs": [
     {
       "config": "MSessionOpenBatch-safety.cfg",
