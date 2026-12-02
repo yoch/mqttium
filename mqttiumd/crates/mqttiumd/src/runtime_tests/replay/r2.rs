@@ -8,10 +8,16 @@
 //! `ShardPool::shutdown_reporting` reads each stepped shard's recorded
 //! exit, and `finish_threaded` closes both shards' request lanes, offers
 //! `Stop` and waits for the writer's recorded exit. Between the two closes
-//! a shard thread left running offers work on each lane: the closed one
-//! refuses it, the open one takes it. The writer must commit what it took
-//! before it takes `Stop`, commit nothing of a shard after, and publish
-//! `Stopped` before it exits.
+//! a shard thread left running offers work on each lane: the closed ones
+//! (requests and controls) refuse it, the open one takes it. The writer
+//! must commit what it took before it takes `Stop`, commit nothing of a
+//! shard after, and publish `Stopped` before it exits. The order of the
+//! commit and of `Stop` is read in one sequence of the writer's steps: the
+//! return of the store call of each group and the taking of `Stop`.
+//!
+//! R2 covers the shard and writer suffix of the coordinator's stop path
+//! only: the graceful end of the sessions and the join of the transports
+//! that precede it in `run_inner` are not stepped (see the module).
 //!
 //! What R2 does not cover: a shard left running past the stop deadline
 //! (`two_shard_stop`, real threads and time), the race of `Empty` and the
@@ -19,7 +25,7 @@
 //! between_empty_and_stop`) and its exhaustive check (Loom).
 use super::*;
 use crate::delivery_shard::{AFTER_FIRST_EMPTY, CoordToShard, SKIP_REDRAIN_ON_STOP, ShardTest};
-use crate::writer::{BEFORE_GROUP_COMMIT, Member, Request};
+use crate::writer::{ControlRequest, Request, STOP_BEFORE_COMMIT, WRITER_STEPS, WriterStep};
 use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
 use mqttiumd_contract::effects::{Effect, OwnedEffect};
 use mqttiumd_contract::ids::EffectId;
@@ -36,6 +42,11 @@ writer
 writer
 keep-shard-senders
 coord
+coord
+writer
+advance 1
+coord
+advance 1
 coord
 shard 0
 shard 1
@@ -57,7 +68,7 @@ poll
 
 /// What R2 does, step by step: the comment lines are what the seams of
 /// the lane closes saw.
-const R2_OUTCOMES: [&str; 26] = [
+const R2_OUTCOMES: [&str; 31] = [
     "writer # boot offered",
     "coord # booted",
     "coord # recovery asked",
@@ -65,34 +76,48 @@ const R2_OUTCOMES: [&str; 26] = [
     "writer # wait 100ms",
     "keep-shard-senders # kept when the shards are built",
     "coord # recovered",
-    "coord # 2 shards built",
+    "coord # registration asked; registering; pause 1ms",
+    "writer # by signal; wait 100ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registered; 2 shards built",
     "shard 0 # registering; wait 2ms",
     "shard 1 # registering; wait 2ms",
     "writer # by signal; wait 100ms",
     "shard 0 # by signal; registered; readiness sent",
     "shard 1 # by signal; registered; readiness sent",
-    "coord # shards ready",
-    "coord # wait 20ms",
+    "coord # shards ready; listening",
+    "coord # again",
     "arm-marker-at-first-empty 0 # armed",
     "shard 0 # exit ok",
     "check-marked-before-exit 0 # the marker ran before the exit",
     "stop-run # stop path exit ok",
     "shard 1 # exit ok",
     "poll # the stop wait polls again",
-    " # lanes of shard 0 closed: shard 0 refused, shard 1 took a session open",
-    " # lanes of shard 1 closed: shard 1 refused",
+    " # lanes of shard 0 closed: shard 0 refused a request and a control, shard 1 took a session open",
+    " # lanes of shard 1 closed: shard 1 refused a request and a control",
     "writer # by signal; again",
     "writer # exit ok; 1 unread by the coordinator",
     "poll # the stop wait polls again",
 ];
 
+/// One step of the writer, in the order the writer took it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Step {
+    /// The store call of a group returned success, in this pass: each
+    /// member's owner lane and operation.
+    Committed(usize, Vec<(usize, OperationId)>),
+    /// The coordinator's `Stop` was taken in this pass.
+    StopTaken(usize),
+}
+
 /// What the seams of one run of R2 saw.
 #[derive(Default)]
 struct Seen {
     marked: Arc<AtomicBool>,
-    /// Each group the writer committed: the pass, then each member's
-    /// owner lane and operation.
-    groups: Vec<(usize, Vec<(usize, OperationId)>)>,
+    /// The writer's steps, in one sequence.
+    steps: Vec<Step>,
     /// The run's incarnation and epoch, for the session open a shard
     /// thread left running offers.
     grant: Option<(StoreIncarnation, RunEpoch)>,
@@ -140,14 +165,33 @@ fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>) -> Actions {
             let offer = |shard: usize, request: Request| {
                 world.shard_request_senders[shard].try_send(request).is_ok()
             };
+            // A control request, offered on a shard's control lane.
+            let control = |shard: usize| {
+                world.shard_control_senders[shard]
+                    .try_send(ControlRequest::WillBarrier {
+                        connection: ConnectionGeneration::new(1),
+                        client: SharedBytes::copy_from(b"r2-late", crate::writer::MAX_CLIENT)
+                            .unwrap(),
+                    })
+                    .is_ok()
+            };
             let grant = seam_seen.borrow().grant.expect("taken at the marker");
             let request = || late_open(grant, 1).0;
+            let closed_text = |request_refused: bool, control_refused: bool| match (
+                request_refused,
+                control_refused,
+            ) {
+                (true, true) => "refused a request and a control",
+                (false, true) => "TOOK a request, refused a control",
+                (true, false) => "refused a request, TOOK a control",
+                (false, false) => "TOOK a request and a control",
+            };
             let note = if closed == 0 {
-                let refused = !offer(0, request());
+                let refused = (!offer(0, request()), !control(0));
                 let took = offer(1, request());
                 format!(
                     "lanes of shard 0 closed: shard 0 {}, shard 1 {}",
-                    if refused { "refused" } else { "TOOK" },
+                    closed_text(refused.0, refused.1),
                     if took {
                         "took a session open"
                     } else {
@@ -155,26 +199,30 @@ fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>) -> Actions {
                     },
                 )
             } else {
-                let refused = !offer(1, request());
+                let refused = (!offer(1, request()), !control(1));
                 format!(
                     "lanes of shard 1 closed: shard 1 {}",
-                    if refused { "refused" } else { "TOOK" },
+                    closed_text(refused.0, refused.1),
                 )
             };
             drop(world);
             seam_world.borrow_mut().note(note);
         }));
     });
-    let (commit_turn, commit_seen) = (Rc::clone(&world.borrow().writer_turn), Rc::clone(seen));
-    BEFORE_GROUP_COMMIT.with(|seam| {
-        *seam.borrow_mut() = Some(Box::new(move |members: &[Member]| {
-            commit_seen.borrow_mut().groups.push((
-                commit_turn.get(),
-                members
-                    .iter()
-                    .map(|member| (member.owner_lane(), member.operation()))
-                    .collect(),
-            ));
+    let (step_turn, step_seen) = (Rc::clone(&world.borrow().writer_turn), Rc::clone(seen));
+    WRITER_STEPS.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(move |step: WriterStep<'_>| {
+            let step = match step {
+                WriterStep::Committed(members) => Step::Committed(
+                    step_turn.get(),
+                    members
+                        .iter()
+                        .map(|member| (member.owner_lane(), member.operation()))
+                        .collect(),
+                ),
+                WriterStep::StopTaken => Step::StopTaken(step_turn.get()),
+            };
+            step_seen.borrow_mut().steps.push(step);
         }));
     });
     let seen = Rc::clone(seen);
@@ -231,28 +279,71 @@ struct Seams;
 impl Drop for Seams {
     fn drop(&mut self) {
         crate::writer::BETWEEN_SHARD_LANE_CLOSES.with(|seam| seam.borrow_mut().take());
-        BEFORE_GROUP_COMMIT.with(|seam| seam.borrow_mut().take());
+        WRITER_STEPS.with(|seam| seam.borrow_mut().take());
         AFTER_FIRST_EMPTY.with(|point| point.borrow_mut().take());
         SKIP_REDRAIN_ON_STOP.with(|planted| planted.set(false));
+        STOP_BEFORE_COMMIT.with(|planted| planted.set(false));
     }
 }
 
-/// One run of R2; with `skip_redrain`, the shards take an `Empty` read
-/// before `stop` as final.
-fn r2(skip_redrain: bool) -> (Directory, Shared, Rc<RefCell<Seen>>, Result<(), String>) {
+/// A defect planted in a run of R2.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Defect {
+    None,
+    /// The shards take an `Empty` read before `stop` as final.
+    SkipRedrain,
+    /// The writer handles `Stop` before the commit of its pass.
+    StopBeforeCommit,
+}
+
+/// One run of R2 with `defect`.
+fn r2(defect: Defect) -> (Directory, Shared, Rc<RefCell<Seen>>, Result<(), String>) {
     let dir = Directory::new("r2");
     let world = world(&dir.0, R2);
     let seen: Rc<RefCell<Seen>> = Rc::default();
     let actions = r2_actions(&world, &seen);
     let _seams = Seams;
-    SKIP_REDRAIN_ON_STOP.with(|planted| planted.set(skip_redrain));
+    SKIP_REDRAIN_ON_STOP.with(|planted| planted.set(defect == Defect::SkipRedrain));
+    STOP_BEFORE_COMMIT.with(|planted| planted.set(defect == Defect::StopBeforeCommit));
     let result = try_run(&world, R2, &actions);
     (dir, world, seen, result)
 }
 
+/// The writer committed the session open shard 1's lane took between the
+/// closes, alone, and its store call returned before the writer took
+/// `Stop`; nothing was committed after `Stop`.
+fn committed_before_stop(steps: &[Step], late: OperationId) -> Result<(), String> {
+    let commit = steps
+        .iter()
+        .position(|step| matches!(step, Step::Committed(_, members) if members.iter().any(|(_, operation)| *operation == late)))
+        .ok_or_else(|| format!("the accepted session open was not committed: {steps:?}"))?;
+    let Step::Committed(_, members) = &steps[commit] else {
+        unreachable!();
+    };
+    if members.as_slice() != [(2, late)] {
+        return Err(format!("not alone, from shard 1's lane: {steps:?}"));
+    }
+    let stop = steps
+        .iter()
+        .position(|step| matches!(step, Step::StopTaken(_)))
+        .ok_or_else(|| format!("the writer took no Stop: {steps:?}"))?;
+    if commit > stop {
+        return Err(format!(
+            "the accepted open's commit returned after Stop was taken: {steps:?}"
+        ));
+    }
+    if steps[stop + 1..]
+        .iter()
+        .any(|step| matches!(step, Step::Committed(..)))
+    {
+        return Err(format!("a group committed after Stop: {steps:?}"));
+    }
+    Ok(())
+}
+
 #[test]
 fn r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_work() {
-    let (dir, world, seen, result) = r2(false);
+    let (dir, world, seen, result) = r2(Defect::None);
     if let Err(reason) = result {
         world.borrow().fail(&reason);
     }
@@ -263,28 +354,20 @@ fn r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_wor
     assert!(matches!(world.shard_exit(0), Some(Ok(()))));
     assert!(matches!(world.shard_exit(1), Some(Ok(()))));
     assert!(matches!(world.stop_result, Some(Ok(()))), "a clean stop");
-    // The work shard 1's lane took between the closes was committed by a
-    // pass no later than the one that took Stop, and no pass after it
-    // committed anything.
+    // The work shard 1's lane took between the closes was committed, and
+    // its store call returned before the writer took Stop, in the same pass
+    // here; nothing was committed after.
     let stop_turn = world.writer_stop_turn.expect("the writer took Stop");
     let seen = seen.borrow();
     let (_, late) = &late_open(seen.grant.unwrap(), 1);
-    let late_group = seen
-        .groups
-        .iter()
-        .find(|(_, members)| members.iter().any(|(_, operation)| operation == late))
-        .unwrap_or_else(|| {
-            panic!(
-                "the accepted session open was not committed: groups {:?}, Stop in pass {stop_turn}",
-                seen.groups
-            )
-        });
-    assert_eq!(late_group.1, [(2, *late)], "alone, from shard 1's lane");
-    assert!(late_group.0 <= stop_turn, "{:?} after Stop", seen.groups);
-    assert!(
-        seen.groups.iter().all(|(turn, _)| *turn <= stop_turn),
-        "a group committed after Stop: {:?}",
-        seen.groups
+    committed_before_stop(&seen.steps, *late).unwrap();
+    assert_eq!(
+        seen.steps,
+        [
+            Step::Committed(stop_turn, vec![(2, *late)]),
+            Step::StopTaken(stop_turn)
+        ],
+        "one pass commits the open, then takes Stop"
     );
     // Stopped was published before the writer exited: the exit's pass found
     // it unread, and the coordinator consumed it.
@@ -329,7 +412,7 @@ fn r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_wor
 /// final exits without the message sent before the stop. R2 fails.
 #[test]
 fn r2_fails_without_the_redrain_after_the_stop_load() {
-    let (_dir, world, _seen, result) = r2(true);
+    let (_dir, world, _seen, result) = r2(Defect::SkipRedrain);
     let refused = result.expect_err("the mutant passes R2");
     eprintln!(
         "R2 under the mutant: {refused}\n{}",
@@ -337,6 +420,46 @@ fn r2_fails_without_the_redrain_after_the_stop_load() {
     );
     assert!(
         refused.contains("shard 0 exited before the marker sent before its stop ran"),
+        "{refused}"
+    );
+}
+
+/// The broken writer: in the pass that forms the group of the accepted
+/// open and takes `Stop`, it handles `Stop` first. The open is still
+/// committed in that pass and durably, so the order is all that tells it
+/// apart, and R2 fails on it.
+#[test]
+fn r2_fails_when_the_writer_takes_stop_before_the_commit_of_its_pass() {
+    let (dir, world, seen, result) = r2(Defect::StopBeforeCommit);
+    if let Err(reason) = result {
+        world.borrow().fail(&reason);
+    }
+    let world = world.borrow();
+    eprintln!("--- replay as executed ---\n{}---", world.executed_text());
+    let stop_turn = world.writer_stop_turn.expect("the writer took Stop");
+    let seen = seen.borrow();
+    let (_, late) = late_open(seen.grant.unwrap(), 1);
+    // What a check of passes alone would accept: the commit in the pass of
+    // Stop, durable.
+    assert_eq!(
+        seen.steps,
+        [
+            Step::StopTaken(stop_turn),
+            Step::Committed(stop_turn, vec![(2, late)])
+        ]
+    );
+    let journal = std::fs::read_to_string(dir.0.join("events.jsonl")).unwrap();
+    assert!(journal.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|row| {
+            row["kind"] == "store_result"
+                && row["operation"] == crate::events::operation(late)
+                && row["details"]["committed_now"] == true
+        })
+    }));
+    let refused = committed_before_stop(&seen.steps, late).unwrap_err();
+    eprintln!("R2 under the broken writer: {refused}");
+    assert!(
+        refused.starts_with("the accepted open's commit returned after Stop was taken"),
         "{refused}"
     );
 }

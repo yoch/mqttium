@@ -5,9 +5,12 @@
 //! sender.
 use super::*;
 
-/// The writer opens the store, the coordinator recovers from it, then the
-/// coordinator's first passes: the publication of the recovery page left
-/// its signal pending, so the second pass resumes by signal.
+/// The writer opens the store, the coordinator recovers from it and
+/// registers its own receipts: its first registration pass asks, the
+/// writer answers, a later pass applies the answer, and the next finds the
+/// owner's collection ready and listens. Then its first served passes:
+/// the answer of its registration left its wake signalled (its pauses
+/// were not waits on it), so its first wait returns by signal.
 const START_UP: &str = "
 mqttiumd-replay/v1 scenario=start-up k=0 store=sqlite
 writer
@@ -17,17 +20,31 @@ writer
 writer
 coord
 coord
+writer
+advance 1
+coord
+advance 1
+coord
+coord
+coord
 coord
 ";
 
 /// What `START_UP` does, step by step.
-const START_UP_OUTCOMES: [&str; 8] = [
+const START_UP_OUTCOMES: [&str; 15] = [
     "writer # boot offered",
     "coord # booted",
     "coord # recovery asked",
     "writer # again",
     "writer # wait 100ms",
     "coord # recovered",
+    "coord # registration asked; registering; pause 1ms",
+    "writer # by signal; wait 100ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registered; listening",
+    "coord # again",
     "coord # wait 20ms",
     "coord # by signal; wait 20ms",
 ];
@@ -103,13 +120,10 @@ fn an_actor_is_enabled_at_its_time_out_and_not_just_before() {
     assert!(world.enabled(Actor::Coord), "at expiry");
     let outcome = world.step(Actor::Coord).unwrap();
     assert!(outcome.starts_with("by time-out; "), "{outcome}");
-    // The writer waits 100 ms from its last pass, 20 ms ago, and the
-    // publication's kick of its request lane was consumed... by nothing:
-    // its wake is still pending from the recovery request.
-    assert!(world.enabled(Actor::Writer));
-    let outcome = world.step(Actor::Writer).unwrap();
-    assert_eq!(outcome, "by signal; wait 100ms");
-    world.clock.advance(Duration::from_millis(99));
+    // The writer waits 100 ms from its last pass, during the coordinator's
+    // registration: 2 ms and 20 ms ago.
+    assert!(!world.enabled(Actor::Writer), "78 ms to go");
+    world.clock.advance(Duration::from_millis(77));
     assert!(!world.enabled(Actor::Writer), "1 ms to go");
     world.clock.advance(Duration::from_millis(1));
     assert!(world.enabled(Actor::Writer), "at expiry");
@@ -144,13 +158,17 @@ fn enqueue_actions() -> Actions {
 #[test]
 fn a_quiet_enqueue_leaves_the_writer_asleep_and_its_kick_enables_it() {
     let dir = Directory::new("quiet");
-    let schedule = format!("{START_UP}writer\nquiet-enqueue\n");
+    let schedule = format!("{START_UP}quiet-enqueue\n");
     let world = world(&dir.0, &schedule);
     try_run(&world, &schedule, &enqueue_actions()).unwrap();
     {
         let world = world.borrow();
         assert_eq!(
-            world.outcomes()[8],
+            world
+                .outcomes()
+                .iter()
+                .rfind(|outcome| outcome.starts_with("writer"))
+                .unwrap(),
             "writer # by signal; wait 100ms",
             "the writer took its last signal and sleeps"
         );
@@ -225,6 +243,11 @@ writer
 writer
 coord
 coord
+writer
+advance 1
+coord
+advance 1
+coord
 shard 0
 shard 1
 writer
@@ -242,21 +265,26 @@ poll
 ";
 
 /// What `K2_START_AND_STOP` does, step by step.
-const K2_START_AND_STOP_OUTCOMES: [&str; 21] = [
+const K2_START_AND_STOP_OUTCOMES: [&str; 26] = [
     "writer # boot offered",
     "coord # booted",
     "coord # recovery asked",
     "writer # again",
     "writer # wait 100ms",
     "coord # recovered",
-    "coord # 2 shards built",
+    "coord # registration asked; registering; pause 1ms",
+    "writer # by signal; wait 100ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registered; 2 shards built",
     "shard 0 # registering; wait 2ms",
     "shard 1 # registering; wait 2ms",
     "writer # by signal; wait 100ms",
     "shard 0 # by signal; registered; readiness sent",
     "shard 1 # by signal; registered; readiness sent",
-    "coord # shards ready",
-    "coord # wait 20ms",
+    "coord # shards ready; listening",
+    "coord # again",
     "stop-run # stop path exit ok",
     "shard 0 # exit ok",
     "shard 1 # exit ok",
@@ -283,5 +311,400 @@ fn shards_start_and_stop_on_the_coordinators_real_stop_path() {
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .any(|row| row["kind"] == "stopped"),
         "a clean stop is journalled"
+    );
+}
+
+/// The start-up up to the coordinator's first registration pass: it asked
+/// the writer to register its receipts and pauses.
+const TO_REGISTRATION: &str = "
+mqttiumd-replay/v1 scenario=held-registration k=0 store=sqlite
+writer
+coord
+coord
+writer
+writer
+coord
+coord
+";
+
+/// The scenario actions of the start-up witnesses: what the coordinator's
+/// registration stands at.
+fn registration_actions() -> Actions {
+    Rc::new(RefCell::new(|world: &mut World, words: &[&str]| {
+        let runtime = world.runtime.as_ref()?;
+        match words {
+            ["check-unregistered"] => Some(
+                if world.coord_phase == CoordPhase::Register
+                    && !runtime.owner.collection_ready()
+                    && threaded(runtime).control_sender.queued() == 1
+                {
+                    Ok("registering, its request unanswered on the writer's lane".into())
+                } else {
+                    Err(format!(
+                        "{:?}, ready {}, {} queued",
+                        world.coord_phase,
+                        runtime.owner.collection_ready(),
+                        threaded(runtime).control_sender.queued()
+                    ))
+                },
+            ),
+            _ => None,
+        }
+    }))
+}
+
+/// With the answer to its own receipt registration held (the writer is not
+/// stepped), the coordinator passes again and again and never listens: no
+/// client can connect. Once the writer answers, it listens.
+#[test]
+fn the_coordinator_does_not_listen_before_its_registration_is_answered() {
+    let dir = Directory::new("held-registration");
+    let world = world(&dir.0, TO_REGISTRATION);
+    try_run(&world, TO_REGISTRATION, &registration_actions()).unwrap();
+    let held = "
+mqttiumd-replay/v1 scenario=held-registration k=0 store=sqlite
+advance 1
+coord
+advance 1
+coord
+advance 1000
+coord
+check-unregistered
+";
+    try_run(&world, held, &registration_actions()).unwrap();
+    let refused = "mqttiumd-replay/v1 scenario=held-registration k=0 store=sqlite\nconnect A\n";
+    let refused = try_run(&world, refused, &registration_actions()).unwrap_err();
+    assert_eq!(
+        refused,
+        "A cannot connect: the run does not listen (Register)"
+    );
+    let answered = "
+mqttiumd-replay/v1 scenario=held-registration k=0 store=sqlite
+writer
+advance 1
+coord
+advance 1
+coord
+connect A
+acceptor
+";
+    try_run(&world, answered, &registration_actions()).unwrap();
+    assert_eq!(
+        world.borrow().outcomes(),
+        HELD_REGISTRATION_OUTCOMES,
+        "{}",
+        world.borrow().executed_text()
+    );
+}
+
+/// What the held registration does, step by step.
+const HELD_REGISTRATION_OUTCOMES: [&str; 22] = [
+    "writer # boot offered",
+    "coord # booted",
+    "coord # recovery asked",
+    "writer # again",
+    "writer # wait 100ms",
+    "coord # recovered",
+    "coord # registration asked; registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1000 # virtual +1000ms",
+    "coord # registering; pause 1ms",
+    "check-unregistered # registering, its request unanswered on the writer's lane",
+    "connect A # FAILED: A cannot connect: the run does not listen (Register)",
+    "writer # by signal; wait 100ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registered; listening",
+    "connect A # connected; in the listener's backlog",
+    "acceptor # took A",
+];
+
+/// A client opens a session that expires 600 s after it detaches, and
+/// detaches by DISCONNECT; the run stops.
+const DETACH: &str = "
+connect C
+acceptor
+coord
+send C connect r1-c expiry 600
+expect incoming C connect
+coord
+writer
+coord
+writer
+coord
+expect connack C 0x00
+send C disconnect
+expect incoming C disconnect
+coord
+writer
+coord
+expect closed C
+stop-run
+writer
+writer
+poll
+";
+
+/// The scenario actions of the reopen witness: the revision and the
+/// expiry timer of the session of a client id in the reopened runtime,
+/// against the store's row.
+fn reopen_actions(seen: &Rc<RefCell<Vec<String>>>) -> Actions {
+    let seen = Rc::clone(seen);
+    Rc::new(RefCell::new(
+        move |world: &mut World, words: &[&str]| match words {
+            ["check-recovered", client] => {
+                let runtime = world.runtime.as_ref()?;
+                let session = runtime.sessions.get(client.as_bytes())?;
+                let revision = runtime.session_revisions.get(&session.id).copied();
+                let timer = runtime
+                    .expiry_timers
+                    .get(&session.id)
+                    .map(|timer| (timer.detached, timer.guard.opened_by));
+                seen.borrow_mut().push(format!(
+                    "{client}: session {} revision {revision:?} timer {timer:?}",
+                    session.id.get()
+                ));
+                Some(Ok(format!("{client}'s session read")))
+            }
+            _ => None,
+        },
+    ))
+}
+
+/// On reopen, the runtime the replay builds holds each recovered session's
+/// revision and each detached session's expiry timer, as the store has
+/// them: those of `runtime_on_boot`, which `run_inner` builds.
+#[test]
+fn a_reopened_runtime_holds_the_recovered_revision_and_expiry_timer() {
+    let dir = Directory::new("reopen-state");
+    let first = format!("{START_UP}{DETACH}");
+    let world1 = world(&dir.0, &first);
+    run(&world1, &first, &no_actions());
+    drop(world1);
+    let stored = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.0.join("store.sqlite"))
+        .unwrap()
+        .sessions;
+    let (id, row) = stored
+        .iter()
+        .find(|(_, row)| row.client_id.as_slice() == b"r1-c")
+        .expect("C's session is stored");
+    let detached = row.detached.expect("C's session is detached");
+    assert!(detached.deadline.is_some(), "it expires: {detached:?}");
+    let second = format!("{START_UP}check-recovered r1-c\n");
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let world2 = world(&dir.0, &second);
+    run(&world2, &second, &reopen_actions(&seen));
+    assert_eq!(
+        *seen.borrow(),
+        [format!(
+            "r1-c: session {} revision {:?} timer {:?}",
+            id.get(),
+            Some(row.revision),
+            Some((detached, row.opened_by))
+        )]
+    );
+}
+
+/// The coordinator's scenario action of the next test: its thread ends
+/// with a failure, which the run's outcome records.
+fn failing_actions() -> Actions {
+    Rc::new(RefCell::new(
+        |world: &mut World, words: &[&str]| match words {
+            ["coord-fails", code] => {
+                let code: &'static str = match *code {
+                    "injected_failure" => "injected_failure",
+                    _ => return Some(Err(format!("unknown failure {code}"))),
+                };
+                Some(world.coord_fails(Failure::plain(code)))
+            }
+            _ => None,
+        },
+    ))
+}
+
+/// The coordinator fails while serving; then the shards and the writer
+/// stop cleanly. The stop path reports the coordinator's failure, not a
+/// clean stop, as `run_outcome` and `finish_threaded` do in `run_inner`.
+#[test]
+fn a_coordinator_failure_outlives_clean_worker_exits() {
+    let dir = Directory::new("coordinator-failure");
+    let schedule =
+        K2_START_AND_STOP.replace("stop-run\n", "coord-fails injected_failure\nstop-run\n");
+    let world = world(&dir.0, &schedule);
+    try_run(&world, &schedule, &failing_actions()).unwrap();
+    let world = world.borrow();
+    assert!(matches!(world.shard_exit(0), Some(Ok(()))));
+    assert!(matches!(world.shard_exit(1), Some(Ok(()))));
+    assert!(
+        matches!(world.writer_exit, Some(Ok(()))),
+        "the writer stopped cleanly"
+    );
+    assert!(
+        matches!(&world.stop_result, Some(Err(failure)) if failure.code == "injected_failure"),
+        "{}",
+        world.executed_text()
+    );
+    assert!(
+        world
+            .outcomes()
+            .contains(&"stop-run # stop path exit err injected_failure".to_owned()),
+        "{}",
+        world.executed_text()
+    );
+    let journal = std::fs::read_to_string(dir.0.join("events.jsonl")).unwrap();
+    assert!(
+        journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .any(|row| row["kind"] == "startup_or_runtime_refused"
+                && row["details"]["code"] == "injected_failure"),
+        "the failure is journalled"
+    );
+}
+
+/// The scenario action of the next test: a started write, published to
+/// the coordinator as the transport publishes a write receipt.
+fn started_actions() -> Actions {
+    Rc::new(RefCell::new(
+        |world: &mut World, words: &[&str]| match words {
+            ["publish-started", client] => {
+                let generation = match world.generation(client) {
+                    Ok(generation) => generation,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                let runtime = world.runtime.as_ref()?;
+                let io = &runtime.peers.get(&generation)?.io;
+                io.publish_written_for_test(net::Written::Started { correlation: None });
+                // What the expectation read before it named the write: a
+                // pending receipt of a ready connection.
+                Some(
+                    if io.has_pending_written() && runtime.ready_peers.holds(generation.get()) {
+                        Ok("a started write published".into())
+                    } else {
+                        Err("the receipt is not pending".into())
+                    },
+                )
+            }
+            _ => None,
+        },
+    ))
+}
+
+/// A started write is not a completed one: `expect written` does not
+/// take its receipt, though the lane holds a receipt and the connection
+/// is ready.
+#[test]
+fn a_started_write_does_not_satisfy_expect_written() {
+    let dir = Directory::new("started-write");
+    let schedule = format!(
+        "{START_UP}connect B\nacceptor\ncoord\npublish-started B\npatience 300\nexpect written B 5\n"
+    );
+    let world = world(&dir.0, &schedule);
+    let refused = try_run(&world, &schedule, &started_actions()).unwrap_err();
+    assert_eq!(
+        refused,
+        "completed write of 5 bytes of B did not happen within 300ms"
+    );
+}
+
+/// A transport that closes with no completed write publishes its end, and
+/// with it the pending bits: `expect written` and `expect incoming` fail
+/// at once, as what they name can no longer come.
+#[test]
+fn a_closed_transport_fails_named_expectations_at_once() {
+    for (expectation, reason) in [
+        (
+            "expect written C 5",
+            "completed write of 5 bytes of C can no longer come",
+        ),
+        (
+            "expect incoming C connect",
+            "connect of C can no longer come",
+        ),
+    ] {
+        let dir = Directory::new("closed-transport");
+        let schedule = format!("{START_UP}connect C\nacceptor\ncoord\nclose C\n{expectation}\n");
+        let world = world(&dir.0, &schedule);
+        let started = Instant::now();
+        let refused = try_run(&world, &schedule, &no_actions()).unwrap_err();
+        assert_eq!(refused, reason);
+        assert!(started.elapsed() < PATIENCE, "it did not wait for the fact");
+    }
+}
+
+/// The acceptor runs only once the run listens, and holds at most four
+/// transports the coordinator has not taken.
+#[test]
+fn the_acceptor_publishes_only_while_listening_and_four_at_most() {
+    let dir = Directory::new("acceptor");
+    let early = "mqttiumd-replay/v1 scenario=acceptor k=0 store=sqlite\nacceptor\n";
+    let world1 = world(&dir.0, early);
+    let refused = try_run(&world1, early, &no_actions()).unwrap_err();
+    assert_eq!(refused, "choice not enabled: the acceptor does not run");
+    drop(world1);
+    let dir = Directory::new("acceptor");
+    let schedule = format!(
+        "{START_UP}connect A\nconnect B\nconnect C\nconnect D\nconnect E\n\
+         acceptor\nacceptor\nacceptor\nacceptor\n"
+    );
+    let world = world(&dir.0, &schedule);
+    try_run(&world, &schedule, &no_actions()).unwrap();
+    let more = "mqttiumd-replay/v1 scenario=acceptor k=0 store=sqlite\nacceptor\n";
+    let refused = try_run(&world, more, &no_actions()).unwrap_err();
+    assert_eq!(refused, "choice not enabled: the acceptor's lane holds 4");
+    let more = "mqttiumd-replay/v1 scenario=acceptor k=0 store=sqlite\ncoord\nacceptor\n";
+    try_run(&world, more, &no_actions()).unwrap();
+    let outcomes = world.borrow().outcomes();
+    assert_eq!(
+        &outcomes[outcomes.len() - 2..],
+        [
+            "coord # by signal; accepted A as 1; accepted B as 2; accepted C as 3; accepted D as 4; again",
+            "acceptor # took E",
+        ]
+    );
+}
+
+/// Two shards are built; shard 0 fails its registration while shard 1 is
+/// never scheduled. The coordinator, awaiting the readiness in shard order,
+/// takes shard 0's failure: a later shard held does not hide it.
+#[test]
+fn an_earlier_shard_failure_is_taken_while_a_later_shard_is_held() {
+    let dir = Directory::new("shard-failure");
+    let schedule = "
+mqttiumd-replay/v1 scenario=shard-failure k=2 store=sqlite
+writer
+coord
+coord
+writer
+writer
+coord
+coord
+writer
+advance 1
+coord
+advance 1
+coord
+shard 0
+advance 30000
+shard 0
+coord
+";
+    let world = world(&dir.0, schedule);
+    try_run(&world, schedule, &no_actions()).unwrap();
+    let world = world.borrow();
+    let outcomes = world.outcomes();
+    assert_eq!(
+        &outcomes[outcomes.len() - 3..],
+        [
+            "advance 30000 # virtual +30000ms",
+            "shard 0 # by time-out; exit err shard_receipt_registration_deadline",
+            "coord # exit err shard_receipt_registration_deadline",
+        ],
+        "{}",
+        world.executed_text()
     );
 }

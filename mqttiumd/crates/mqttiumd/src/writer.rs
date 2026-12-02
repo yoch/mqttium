@@ -1821,6 +1821,19 @@ impl WriterLoop {
                 hold_ordinary(hooks);
             }
             idle_turn = members.is_empty() && deferred_reads.is_empty() && other.is_none();
+            #[cfg(test)]
+            if STOP_BEFORE_COMMIT.with(std::cell::Cell::get)
+                && !members.is_empty()
+                && matches!(other, Some((0, Err(Request::Stop))))
+            {
+                // The planted defect: the coordinator's Stop is handled
+                // before the commit of the group formed in the same pass.
+                other = None;
+                *stop_result = store.maybe_snapshot(events, true);
+                lanes[0].pending.push_back(Response::Stopped);
+                *stopping = true;
+                writer_step(WriterStep::StopTaken);
+            }
             if !members.is_empty() {
                 group_responses_into(store, members, events, cancel, lanes);
                 members.clear();
@@ -1836,6 +1849,7 @@ impl WriterLoop {
                         *stop_result = store.maybe_snapshot(events, true);
                         lanes[0].pending.push_back(Response::Stopped);
                         *stopping = true;
+                        writer_step(WriterStep::StopTaken);
                     } else {
                         lanes[owner_idx].pending.push_back(Response::Stopped);
                     }
@@ -2715,6 +2729,45 @@ fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
 #[inline(always)]
 fn before_group_commit(_members: &[Member], _lanes: &mut [OwnerLane]) {}
 
+/// What a writer pass did, in the order it did it, for a test's seam
+/// (`WRITER_STEPS`).
+#[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
+pub(crate) enum WriterStep<'a> {
+    /// The store call of a group returned success: its commit is done.
+    Committed(&'a [Member]),
+    /// The coordinator's `Stop` was taken: `Stopped` is queued.
+    StopTaken,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does at each step of `WriterStep` of its thread's
+    /// writer, all in one sequence.
+    pub(crate) static WRITER_STEPS: std::cell::RefCell<Option<WriterStepSeam>> =
+        const { std::cell::RefCell::new(None) };
+    /// A defect a test plants in its thread's writer: a pass that forms a
+    /// group and takes the coordinator's `Stop` handles `Stop` first.
+    pub(crate) static STOP_BEFORE_COMMIT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// What a test does at each writer step (`WRITER_STEPS`).
+#[cfg(test)]
+pub(crate) type WriterStepSeam = Box<dyn FnMut(WriterStep<'_>)>;
+
+#[cfg(test)]
+fn writer_step(step: WriterStep<'_>) {
+    WRITER_STEPS.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam(step);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn writer_step(_step: WriterStep<'_>) {}
+
 /// A fault a test plants in the lifecycle group of its thread's writer.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2880,7 +2933,10 @@ fn group_responses_into(
     }
     before_group_commit(members, lanes);
     let (applied, group) = match store.apply_group(&commands) {
-        Ok(applied) => (applied, count > 1),
+        Ok(applied) => {
+            writer_step(WriterStep::Committed(members));
+            (applied, count > 1)
+        }
         // The caller bounds a group; an oversized one is applied in turn.
         Err(_) => (
             commands

@@ -24,14 +24,21 @@
 use super::*;
 use crate::writer::{LIFECYCLE_FAULT, LifecycleFault};
 
-/// The writer boots, the coordinator recovers, then waits with its wake
-/// clear.
+/// The writer boots, the coordinator recovers and registers its receipts
+/// (the writer answers between two of its passes), listens, then waits
+/// with its wake clear.
 const START: &str = "
 writer
 coord
 coord
 writer
 writer
+coord
+coord
+writer
+advance 1
+coord
+advance 1
 coord
 coord
 coord
@@ -43,19 +50,21 @@ coord
 const OPENS: &str = "
 connect A
 connect B
+acceptor
+acceptor
 coord
 send A connect r1-a
-expect incoming A
+expect incoming A connect
 coord
 send B connect r1-b
-expect incoming B
+expect incoming B connect
 coord
 writer
 coord
 writer
 coord
 expect connack B 0x00
-expect written B
+expect written B connack
 expect untouched A
 ";
 
@@ -118,7 +127,8 @@ check-reconciled
     )
 }
 
-/// R1b: A's CONNECT deadline passes before the resolution is published.
+/// R1b: A's CONNECT deadline passes before the resolution is published;
+/// the resolution, applied, puts A's session in the coordinator's cache.
 fn r1b_schedule() -> String {
     schedule(
         "r1b-lost-open-answer-past-connect-deadline",
@@ -130,6 +140,7 @@ expect closed A
 writer
 coord
 check-reconciled
+check-live r1-a
 ",
         STOP,
     )
@@ -145,15 +156,22 @@ writer
 writer
 coord
 coord
+writer
+advance 1
+coord
+advance 1
+coord
 coord
 connect A
 connect B
+acceptor
+acceptor
 coord
 send A connect r1-a
-expect incoming A
+expect incoming A connect
 coord
 send B connect r1-b
-expect incoming B
+expect incoming B connect
 coord
 writer
 coord
@@ -178,24 +196,32 @@ coord # recovery asked
 writer # again
 writer # wait 100ms
 coord # recovered
+coord # registration asked; registering; pause 1ms
+writer # by signal; wait 100ms
+advance 1 # virtual +1ms
+coord # registering; pause 1ms
+advance 1 # virtual +1ms
+coord # registered; listening
+coord # again
 coord # wait 20ms
-coord # by signal; wait 20ms
 fault lose-answer r1-a # planted
-connect A # accepted by the acceptor
-connect B # accepted by the acceptor
+connect A # connected; in the listener's backlog
+connect B # connected; in the listener's backlog
+acceptor # took A
+acceptor # took B
 coord # by signal; accepted A as 1; accepted B as 2; again
 send A connect r1-a # 24 bytes written
-expect incoming A # incoming of A seen
+expect incoming A connect # connect of A seen
 coord # again
 send B connect r1-b # 24 bytes written
-expect incoming B # incoming of B seen
+expect incoming B connect # connect of B seen
 coord # again
 writer # by signal; wait 100ms
 coord # again
 writer # by signal; wait 100ms
 coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
-expect written B # write receipt of B seen
+expect written B connack # completed write of the connack of B seen
 expect untouched A # nothing queued or received
 writer # by signal; wait 100ms
 coord # again
@@ -219,24 +245,32 @@ coord # recovery asked
 writer # again
 writer # wait 100ms
 coord # recovered
+coord # registration asked; registering; pause 1ms
+writer # by signal; wait 100ms
+advance 1 # virtual +1ms
+coord # registering; pause 1ms
+advance 1 # virtual +1ms
+coord # registered; listening
+coord # again
 coord # wait 20ms
-coord # by signal; wait 20ms
 fault lose-answer r1-a # planted
-connect A # accepted by the acceptor
-connect B # accepted by the acceptor
+connect A # connected; in the listener's backlog
+connect B # connected; in the listener's backlog
+acceptor # took A
+acceptor # took B
 coord # by signal; accepted A as 1; accepted B as 2; again
 send A connect r1-a # 24 bytes written
-expect incoming A # incoming of A seen
+expect incoming A connect # connect of A seen
 coord # again
 send B connect r1-b # 24 bytes written
-expect incoming B # incoming of B seen
+expect incoming B connect # connect of B seen
 coord # again
 writer # by signal; wait 100ms
 coord # again
 writer # by signal; wait 100ms
 coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
-expect written B # write receipt of B seen
+expect written B connack # completed write of the connack of B seen
 expect untouched A # nothing queued or received
 advance 3100 # virtual +3100ms
 coord # again
@@ -244,6 +278,7 @@ expect closed A # closed, nothing received
 writer # by signal; again
 coord # again
 check-reconciled # no open left undecided
+check-live r1-a # session of r1-a live at revision 1
 stop-run # stop path exit ok
 writer # again
 writer # exit ok; 2 unread by the coordinator
@@ -261,24 +296,32 @@ coord # recovery asked
 writer # again
 writer # wait 100ms
 coord # recovered
+coord # registration asked; registering; pause 1ms
+writer # by signal; wait 100ms
+advance 1 # virtual +1ms
+coord # registering; pause 1ms
+advance 1 # virtual +1ms
+coord # registered; listening
+coord # again
 coord # wait 20ms
-coord # by signal; wait 20ms
 fault withhold r1-a # planted
-connect A # accepted by the acceptor
-connect B # accepted by the acceptor
+connect A # connected; in the listener's backlog
+connect B # connected; in the listener's backlog
+acceptor # took A
+acceptor # took B
 coord # by signal; accepted A as 1; accepted B as 2; again
 send A connect r1-a # 24 bytes written
-expect incoming A # incoming of A seen
+expect incoming A connect # connect of A seen
 coord # again
 send B connect r1-b # 24 bytes written
-expect incoming B # incoming of B seen
+expect incoming B connect # connect of B seen
 coord # again
 writer # by signal; wait 100ms
 coord # again
 writer # by signal; wait 100ms
 coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
-expect written B # write receipt of B seen
+expect written B connack # completed write of the connack of B seen
 expect untouched A # nothing queued or received
 writer # by signal; wait 100ms
 coord # again
@@ -302,16 +345,23 @@ coord # recovery asked
 writer # again
 writer # wait 100ms
 coord # recovered
-coord # wait 20ms
-coord # by signal; wait 20ms
-connect A # accepted by the acceptor
-connect B # accepted by the acceptor
-coord # by signal; accepted A as 1; accepted B as 2; again
+coord # registration asked; registering; pause 1ms
+writer # by signal; wait 100ms
+advance 1 # virtual +1ms
+coord # registering; pause 1ms
+advance 1 # virtual +1ms
+coord # registered; listening
+coord # again
+connect A # connected; in the listener's backlog
+connect B # connected; in the listener's backlog
+acceptor # took A
+acceptor # took B
+coord # accepted A as 1; accepted B as 2; again
 send A connect r1-a # 24 bytes written
-expect incoming A # incoming of A seen
+expect incoming A connect # connect of A seen
 coord # again
 send B connect r1-b # 24 bytes written
-expect incoming B # incoming of B seen
+expect incoming B connect # connect of B seen
 coord # again
 writer # by signal; wait 100ms
 coord # again
@@ -327,9 +377,14 @@ expect closed A # closed, nothing received
 expect closed B # closed, nothing received
 ";
 
-fn r1_actions() -> Actions {
+/// What `check-live` read of a session in the coordinator's cache: its id,
+/// its revision there and the operation that opened it.
+type Live = Rc<RefCell<Option<(SessionId, Revision, OperationId)>>>;
+
+fn r1_actions(live: &Live) -> Actions {
+    let live = Rc::clone(live);
     Rc::new(RefCell::new(
-        |world: &mut World, words: &[&str]| match words {
+        move |world: &mut World, words: &[&str]| match words {
             ["fault", fault, client] => {
                 let fault = match *fault {
                     "lose-answer" => LifecycleFault::LoseAnswer,
@@ -354,6 +409,28 @@ fn r1_actions() -> Actions {
                     },
                 )
             }
+            // The client's session is in the coordinator's live cache, with
+            // the revision the cache keeps for it and the operation that
+            // opened it.
+            ["check-live", client] => {
+                let runtime = world.runtime.as_ref()?;
+                let Some(session) = runtime.sessions.get(client.as_bytes()) else {
+                    return Some(Err(format!("no live session of {client}")));
+                };
+                let Some(opened_by) = session.opened_by else {
+                    return Some(Err(format!("the live session of {client} has no opener")));
+                };
+                if runtime.session_revisions.get(&session.id) != Some(&session.revision)
+                    || !runtime.session_ids.contains(&session.id)
+                {
+                    return Some(Err(format!("the cache of {client}'s session is torn")));
+                }
+                *live.borrow_mut() = Some((session.id, session.revision, opened_by));
+                Some(Ok(format!(
+                    "session of {client} live at revision {}",
+                    session.revision.get()
+                )))
+            }
             _ => None,
         },
     ))
@@ -366,16 +443,37 @@ impl Drop for Faults {
     fn drop(&mut self) {
         LIFECYCLE_FAULT.with(|planted| planted.borrow_mut().take());
         super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(false));
+        super::SUPPRESS_CLOSED_SESSION_CHANGE.with(|planted| planted.set(false));
     }
 }
 
 /// One run of `schedule` on `dir`, then its schedule as executed.
 fn replay(dir: &Directory, schedule: &str) -> (Result<(), String>, String) {
+    replay_live(dir, schedule).0
+}
+
+/// `replay`, with what `check-live` read.
+fn replay_live(dir: &Directory, schedule: &str) -> ((Result<(), String>, String), Live) {
     let world = world(&dir.0, schedule);
-    let result = try_run(&world, schedule, &r1_actions());
+    let live = Live::default();
+    let result = try_run(&world, schedule, &r1_actions(&live));
     let executed = world.borrow().executed_text();
     eprintln!("--- replay as executed ---\n{executed}---");
-    (result, executed)
+    ((result, executed), live)
+}
+
+/// The first failed line of a schedule as executed.
+fn first_failure(executed: &str) -> Option<&str> {
+    executed.lines().find(|line| line.contains(" # FAILED: "))
+}
+
+/// The R1 mutant is killed where it must be: A's premature refusal is the
+/// first failure, read at the observation that precedes A's resolution.
+fn killed_at_premature_refusal(executed: &str) -> Result<(), String> {
+    match first_failure(executed) {
+        Some("expect untouched A # FAILED: a frame was queued for A") => Ok(()),
+        other => Err(format!("not killed at A's premature refusal: {other:?}")),
+    }
 }
 
 /// The journal of `dir`.
@@ -511,12 +609,26 @@ fn r1_control_a_withheld_open_is_fenced_and_refused() {
 fn r1b_an_open_resolved_after_its_connect_deadline_is_reconciled_without_a_connack() {
     let dir = Directory::new("r1b");
     let _faults = Faults;
-    let (result, executed) = replay(&dir, &r1b_schedule());
+    let ((result, executed), live) = replay_live(&dir, &r1b_schedule());
     result.unwrap();
     assert_eq!(executed.trim(), R1B_EXECUTED.trim());
     let journal = journal(&dir);
     let lost = lost_open(&journal);
     assert_eq!(resolutions(&journal, &lost), ["committed"]);
+    // Before the stop, A's session was live in the coordinator's cache,
+    // opened by the lost operation, and its establishment journalled.
+    let (session, _, opened_by) = live.borrow().expect("check-live ran");
+    assert_eq!(crate::events::operation(opened_by), lost);
+    let established: Vec<_> = rows(&journal, "session_established")
+        .into_iter()
+        .filter(|row| row["operation"] == lost)
+        .collect();
+    assert_eq!(established.len(), 1, "{established:?}");
+    assert_eq!(
+        established[0]["details"]["session"],
+        session.get().to_string()
+    );
+    assert_eq!(established[0]["details"]["source"], "lifecycle_commit");
     assert_eq!(
         connacks(&executed),
         ["expect connack B 0x00 # CONNACK 0x00 session present 0"],
@@ -540,6 +652,41 @@ fn r1_fails_when_an_undecided_open_is_taken_as_refused() {
     let (result, executed) = replay(&dir, &r1_schedule());
     let refused = result.expect_err("the mutant passes R1");
     eprintln!("R1 under the mutant: {refused}\n{executed}");
+    killed_at_premature_refusal(&executed).unwrap();
+}
+
+/// The kill of the R1 mutant names its place: another first failure, a
+/// socket time-out for one, is no kill.
+#[test]
+fn the_r1_mutant_kill_is_not_any_failure() {
+    let premature = "coord # again\nexpect untouched A # FAILED: a frame was queued for A\n";
+    killed_at_premature_refusal(premature).unwrap();
+    for other in [
+        "expect connack B 0x00 # FAILED: no frame: Resource temporarily unavailable (os error 11)\n",
+        "expect incoming A connect # FAILED: connect of A did not happen within 30s\n",
+        "expect connack B 0x00 # FAILED: no frame: timed out\n\
+         expect untouched A # FAILED: a frame was queued for A\n",
+        "coord # again\n",
+    ] {
+        assert!(killed_at_premature_refusal(other).is_err(), "{other}");
+    }
+}
+
+/// The mutant of the live reconciliation: a coordinator that drops the
+/// session change of A's resolved open, whose connection is closed, fails
+/// R1b before the stop, although the store holds A's session.
+#[test]
+fn r1b_fails_when_the_session_change_of_a_closed_connection_is_dropped() {
+    let dir = Directory::new("r1b-mutant");
+    let _faults = Faults;
+    super::SUPPRESS_CLOSED_SESSION_CHANGE.with(|planted| planted.set(true));
+    let (result, executed) = replay(&dir, &r1b_schedule());
+    let refused = result.expect_err("the mutant passes R1b");
+    eprintln!("R1b under the mutant: {refused}\n{executed}");
+    assert_eq!(
+        first_failure(&executed),
+        Some("check-live r1-a # FAILED: no live session of r1-a")
+    );
 }
 
 /// A schedule as executed is itself a schedule: replayed, the kept text of

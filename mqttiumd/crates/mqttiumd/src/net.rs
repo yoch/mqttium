@@ -2419,6 +2419,55 @@ impl Connection {
         self.core.to_core.lock().unwrap().incoming.len()
     }
 
+    /// The first byte of each packet the transport has queued for the
+    /// coordinator, in order, read under its lock: nothing is taken.
+    #[cfg(test)]
+    pub(crate) fn queued_packet_firsts(&self) -> Vec<u8> {
+        let state = self.core.to_core.lock().unwrap();
+        state
+            .incoming
+            .iter()
+            .filter_map(|incoming| match incoming {
+                Incoming::Packet { first, .. } => Some(*first),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The byte count of each completed write whose receipt the transport
+    /// has queued for the coordinator, in order: started, unstarted and
+    /// failed writes are not among them. Nothing is taken.
+    #[cfg(test)]
+    pub(crate) fn queued_complete_writes(&self) -> Vec<usize> {
+        let state = self.core.to_core.lock().unwrap();
+        state
+            .written
+            .iter()
+            .filter_map(|written| match written {
+                Written::Complete { bytes, .. } => Some(*bytes),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether the transport has ended its publications to the coordinator:
+    /// no packet or write receipt can be queued any more.
+    #[cfg(test)]
+    pub(crate) fn publications_ended(&self) -> bool {
+        let state = self.core.to_core.lock().unwrap();
+        state.alive & (ALIVE_IN_TX | ALIVE_WRITTEN_TX) == 0
+    }
+
+    /// Publishes `written` to the coordinator as the transport publishes a
+    /// write receipt: queued, the lane marked pending, the connection
+    /// marked ready and the coordinator signalled.
+    #[cfg(test)]
+    pub(crate) fn publish_written_for_test(&self, written: Written) {
+        self.core.to_core.lock().unwrap().written.push_back(written);
+        self.core.written_pending.store(true, Ordering::Release);
+        self.core.mark_active();
+    }
+
     /// Scripts the next TLS `recv` calls of this transport.
     #[cfg(test)]
     pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {

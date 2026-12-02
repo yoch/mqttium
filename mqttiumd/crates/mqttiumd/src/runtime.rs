@@ -2427,6 +2427,12 @@ impl Runtime<'_> {
             client_id,
             change,
         } = accepted;
+        #[cfg(test)]
+        if SUPPRESS_CLOSED_SESSION_CHANGE.with(std::cell::Cell::get)
+            && connection.is_some_and(|generation| !self.peers.contains_key(&generation))
+        {
+            return Ok(());
+        }
         if let Some(previous) = self.last_session_change {
             if previous.incarnation() != changed_by.incarnation()
                 || previous.epoch() != changed_by.epoch()
@@ -7975,6 +7981,11 @@ thread_local! {
     /// A defect a test plants in the runtime of its thread: an undecided
     /// answer of a lifecycle command is applied as a refusal.
     static UNDECIDED_LIFECYCLE_AS_REFUSED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// A defect a test plants in the runtime of its thread: the session
+    /// change of a lifecycle command whose connection is closed is dropped
+    /// by the coordinator, after the owner applied it.
+    static SUPPRESS_CLOSED_SESSION_CHANGE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
