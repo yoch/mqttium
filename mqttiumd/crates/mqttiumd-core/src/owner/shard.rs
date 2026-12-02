@@ -1963,4 +1963,89 @@ mod tests {
         shard1.pubsub.assert_indices_kept();
         shard2.pubsub.assert_indices_kept();
     }
+
+    /// The absorption hint describes the last step only: a QoS 0 delivery
+    /// a shard enqueues after an input it absorbed is not absorbed.
+    #[test]
+    fn a_shard_qos0_step_after_an_absorbed_input_is_not_absorbed() {
+        let (mut coord, mut shard1, _shard2) = build_cluster();
+        let mut oracle = TestOracle::new();
+        let mut sink = Taking(Vec::new());
+        let (out, _) = coord.step_and_dispatch_with_oracle(
+            Input::Packet {
+                connection: ConnectionGeneration::new(10),
+                ingress_order: 2,
+                packet: InboundPacket::Publish {
+                    qos: Qos::AtMostOnce,
+                    dup: false,
+                    retain: false,
+                    packet_id: None,
+                    topic: bytes(b"t/a"),
+                    payload: bytes(b"fire-and-forget"),
+                    expiry: None,
+                    properties: None,
+                },
+            },
+            TURN,
+            &mut sink,
+            &mut oracle,
+        );
+        assert!(matches!(out, StepOutcome::Applied { .. }));
+        let batch = coord.take_last_delegated_qos0().unwrap();
+        let target = batch
+            .targets
+            .iter()
+            .find(|t| t.target == SessionId::new(2))
+            .copied()
+            .unwrap();
+
+        // A PUBACK of no delivery: absorbed.
+        let mut absorbed = Taking(Vec::new());
+        assert!(matches!(
+            shard1.step_and_dispatch(
+                Input::ObservedPuback {
+                    connection: ConnectionKey {
+                        session: SessionId::new(2),
+                        generation: ConnectionGeneration::new(20),
+                    },
+                    packet_id: OutboundPacketId::new(9).unwrap(),
+                    reason: 0,
+                    target: None,
+                },
+                TURN,
+                &mut absorbed,
+            ),
+            (StepOutcome::Applied { .. }, _)
+        ));
+        assert!(absorbed.0.is_empty());
+        assert!(shard1.last_step_absorbed(), "the PUBACK is absorbed");
+
+        let mut enqueued = Taking(Vec::new());
+        assert_eq!(
+            shard1.step_shard_qos0(
+                batch.origin,
+                target.target,
+                target.connection,
+                batch.topic.clone(),
+                batch.payload.clone(),
+                batch.expiry,
+                batch.properties.clone(),
+                Some(&mut enqueued),
+            ),
+            ShardStepOutcome::Applied {
+                accepted: 1,
+                emitted: false,
+            }
+        );
+        assert!(
+            enqueued
+                .0
+                .iter()
+                .any(|e| matches!(e.effect(), Effect::Continue { .. }))
+        );
+        assert!(
+            !shard1.last_step_absorbed(),
+            "the delivery enqueued is not absorbed"
+        );
+    }
 }
