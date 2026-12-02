@@ -97,3 +97,160 @@ fn a_stepped_writer_reports_a_failed_start_up_through_its_boot() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A booted stepped writer whose first pass found nothing and waits.
+fn booted(dir: &Path, extra_owners: usize) -> (Writer, WriterLoop, Boot) {
+    let (writer, start) = stepped(dir, false, extra_owners);
+    let mut writer_loop = start.boot().expect("the store opens");
+    let boot = writer.boot.try_recv().unwrap().unwrap();
+    assert!(matches!(
+        writer_loop.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    (writer, writer_loop, boot)
+}
+
+/// Stop takes two passes: the pass that takes Stop queues `Stopped` and
+/// asks for another pass; the next one publishes `Stopped` and only then
+/// returns the writer's result.
+#[test]
+fn the_writer_publishes_stopped_before_it_exits() {
+    let dir = directory("two-pass-stop");
+    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    assert!(writer.sender.try_send(Request::Stop).is_ok());
+    assert!(writer_loop.requests.take());
+    assert!(
+        matches!(writer_loop.turn(), WriterTurn::Again),
+        "the pass that takes Stop does not exit"
+    );
+    assert!(
+        matches!(writer.receiver.try_recv(), Err(TryRecvError::Empty)),
+        "Stopped is not published by the pass that took Stop"
+    );
+    assert!(
+        matches!(writer_loop.turn(), WriterTurn::Exit(Ok(()))),
+        "the next pass exits"
+    );
+    assert!(
+        matches!(writer.receiver.try_recv(), Ok(Response::Stopped)),
+        "Stopped was published when the writer exited"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What makes a waiting writer runnable, read on the real `Wake`: an
+/// enqueue that does not signal leaves it asleep, the later signal wakes
+/// it, and an idle writer sleeps for the product's idle time-out.
+#[test]
+fn a_quiet_enqueue_leaves_the_writer_asleep_until_its_kick() {
+    let dir = directory("quiet-kick");
+    let (writer, start) = stepped(&dir, false, 0);
+    let mut writer_loop = start.boot().expect("the store opens");
+    let _boot = writer.boot.try_recv().unwrap().unwrap();
+    let idle = match writer_loop.turn() {
+        WriterTurn::Wait {
+            timeout,
+            stalled: false,
+        } => timeout,
+        _ => panic!("an idle writer waits"),
+    };
+    assert_eq!(idle, writer_loop.idle);
+    assert_eq!(
+        idle,
+        Duration::from_millis(100),
+        "the idle time-out without a hooks directory"
+    );
+    assert!(!writer_loop.requests.is_pending());
+
+    assert!(
+        writer
+            .sender
+            .try_send_quiet(Request::Recovery(None))
+            .is_ok()
+    );
+    assert!(
+        !writer_loop.requests.is_pending(),
+        "a quiet enqueue alone leaves the writer asleep"
+    );
+    writer.sender.wake();
+    assert!(
+        writer_loop.requests.is_pending(),
+        "the kick makes the writer runnable"
+    );
+    // Consumed on the return from the wait, as `Wake::wait` consumes it.
+    assert!(writer_loop.requests.take());
+    assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+    assert!(matches!(
+        writer_loop.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    assert!(matches!(
+        writer.receiver.try_recv(),
+        Ok(Response::Recovery(Ok(_)))
+    ));
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A reply the owner has no room for is retried on the 1 ms timer: the
+/// writer waits `stalled` with no signal pending, so only the time-out
+/// runs it again, and that pass publishes once the owner made room.
+#[test]
+fn a_full_reply_lane_is_retried_on_the_short_timer_without_a_kick() {
+    let dir = directory("stalled");
+    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    // Fill the owner's control reply lane.
+    for _ in 0..CONTROL_QUEUE {
+        assert!(
+            writer
+                .control_sender
+                .try_send(ControlRequest::Barrier)
+                .is_ok()
+        );
+    }
+    assert!(writer_loop.requests.take());
+    assert!(matches!(
+        writer_loop.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    // One answer more than the lane holds.
+    assert!(
+        writer
+            .control_sender
+            .try_send(ControlRequest::Barrier)
+            .is_ok()
+    );
+    assert!(writer_loop.requests.take());
+    assert!(
+        matches!(writer_loop.turn(), WriterTurn::Again),
+        "an answer left unpublished asks for another pass"
+    );
+    assert_eq!(
+        match writer_loop.turn() {
+            WriterTurn::Wait { timeout, stalled } => Some((timeout, stalled)),
+            _ => None,
+        },
+        Some((Duration::from_millis(1), true)),
+        "a full reply lane is retried on the 1 ms timer"
+    );
+    assert!(
+        !writer_loop.requests.is_pending(),
+        "nothing signals the stalled writer: its time-out runs it"
+    );
+    // The owner makes room; reading signals nobody.
+    assert!(matches!(
+        writer.control_receiver.try_recv(),
+        Ok(ControlResponse::Barrier)
+    ));
+    assert!(!writer_loop.requests.is_pending());
+    assert!(matches!(
+        writer_loop.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    let mut answers = 1;
+    while let Ok(ControlResponse::Barrier) = writer.control_receiver.try_recv() {
+        answers += 1;
+    }
+    assert_eq!(answers, CONTROL_QUEUE + 1, "every barrier answered once");
+    let _ = std::fs::remove_dir_all(dir);
+}
