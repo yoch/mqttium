@@ -391,6 +391,18 @@ pub(crate) struct SpawnFailure {
     pub(crate) started: Option<Box<ShardPool>>,
 }
 
+/// What one pass of a delivery shard's loop asks of whoever runs it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShardPass {
+    /// Run the next pass at once.
+    Again,
+    /// Wait on the shard's wake for a signal or this long, then run the
+    /// next pass.
+    Wait(Duration),
+    /// The shard stopped; no pass follows.
+    Exit,
+}
+
 /// Coordinator-side handle managing `K` resident `DeliveryShard` workers and
 /// implementing `InlineClaimOracle` for `Owner::step_and_dispatch_with_oracle`.
 pub(crate) struct ShardPool {
@@ -1198,100 +1210,132 @@ impl DeliveryShardWorker {
     }
 
     fn register_receipts(&mut self, budget: Duration) -> Result<(), Failure> {
-        let deadline = Instant::now() + budget;
-        self.control_inputs.push_back(Input::MaintainReceipts);
-        while !self.owner.collection_ready() {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(Failure::plain("startup_cancelled"));
-            }
-            if Instant::now() >= deadline {
-                return Err(Failure::plain("shard_receipt_registration_deadline"));
-            }
-            self.drain_store_replies()?;
-            self.due_deadlines(Instant::now())?;
-            self.drain_inputs()?;
-            self.dispatch()?;
-            if !self.owner.collection_ready() {
-                self.store.wake.wait(Duration::from_millis(2));
-            }
+        let deadline = self.begin_registration(budget);
+        while let Some(wait) = self.register_step(deadline)? {
+            self.store.wake.wait(wait);
         }
         Ok(())
     }
 
+    /// Asks for the registration of the shard's receipts, once; returns its
+    /// deadline.
+    fn begin_registration(&mut self, budget: Duration) -> Instant {
+        let deadline = Instant::now() + budget;
+        self.control_inputs.push_back(Input::MaintainReceipts);
+        deadline
+    }
+
+    /// One step of `register_receipts`: `None` once the shard's receipts
+    /// are registered, or how long to wait on the shard's wake before the
+    /// next step.
+    fn register_step(&mut self, deadline: Instant) -> Result<Option<Duration>, Failure> {
+        if self.owner.collection_ready() {
+            return Ok(None);
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Failure::plain("startup_cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::plain("shard_receipt_registration_deadline"));
+        }
+        self.drain_store_replies()?;
+        self.due_deadlines(Instant::now())?;
+        self.drain_inputs()?;
+        self.dispatch()?;
+        if !self.owner.collection_ready() {
+            return Ok(Some(Duration::from_millis(2)));
+        }
+        Ok(None)
+    }
+
     fn run_loop(&mut self) -> Result<(), Failure> {
         loop {
-            let before = self.progress;
-            let now = Instant::now();
-            {
-                // The wake-ups this pass gives the reactors are coalesced
-                // and given when the guard drops, before any wait.
-                let _wakes = net::hold_wakes();
-                #[cfg(test)]
-                {
-                    self.wakes_held = true;
+            match self.pass()? {
+                ShardPass::Again => {}
+                ShardPass::Wait(wait) => {
+                    self.store.wake.wait(wait);
                 }
-                self.drain_store_replies()?;
-                if !self.owner.outbox_is_empty() {
-                    self.dispatch()?;
-                }
-                self.drain_io_events()?;
-                self.drain_inputs()?;
-                self.drain_coord_messages()?;
-                self.drain_pending_inline()?;
-                self.drain_pending_qos0()?;
-                self.due_deadlines(now)?;
-                self.drain_inputs()?;
-                self.dispatch()?;
-                self.schedule_maintenance();
-            }
-            #[cfg(test)]
-            {
-                self.wakes_held = false;
-            }
-
-            if self.stopping {
-                if self.inflight.is_empty()
-                    && self.work_reads.is_empty()
-                    && self.control_inputs.is_empty()
-                    && self.owner.outbox_is_empty()
-                    && self.retained_output.is_empty()
-                    && self.pending_inline.is_empty()
-                    && self.pending_qos0.is_empty()
-                {
-                    return Ok(());
-                }
-                // A cancelled stop still sheds every parked QoS 0 delivery
-                // with its entry: one pass sheds at most its drain budget.
-                if self.cancel.load(Ordering::Relaxed)
-                    && self.inflight.is_empty()
-                    && self.pending_qos0.is_empty()
-                {
-                    return Ok(());
-                }
-            }
-
-            if self.progress == before {
-                let wait = if !self.owner.outbox_is_empty()
-                    || !self.retained_output.is_empty()
-                    || !self.pending_inline.is_empty()
-                    || !self.pending_qos0.is_empty()
-                    || self.stopping
-                {
-                    BACKPRESSURE_TICK
-                } else {
-                    self.idle_wait(now)
-                };
-                // A hold kept through the wait would suppress the kicks of
-                // every producer that holds nothing (record 0044, model
-                // reactor-wake).
-                #[cfg(test)]
-                assert!(
-                    !self.wakes_held,
-                    "a delivery shard waits while it holds the reactors' wake-ups"
-                );
-                self.store.wake.wait(wait);
+                ShardPass::Exit => return Ok(()),
             }
         }
+    }
+
+    /// One pass of the shard's loop: its phases in their fixed order, then
+    /// the stop decision and the wait decision. It never waits: where the
+    /// loop waited, the pass returns `Wait` and the caller waits.
+    fn pass(&mut self) -> Result<ShardPass, Failure> {
+        let before = self.progress;
+        let now = Instant::now();
+        {
+            // The wake-ups this pass gives the reactors are coalesced
+            // and given when the guard drops, before any wait.
+            let _wakes = net::hold_wakes();
+            #[cfg(test)]
+            {
+                self.wakes_held = true;
+            }
+            self.drain_store_replies()?;
+            if !self.owner.outbox_is_empty() {
+                self.dispatch()?;
+            }
+            self.drain_io_events()?;
+            self.drain_inputs()?;
+            self.drain_coord_messages()?;
+            self.drain_pending_inline()?;
+            self.drain_pending_qos0()?;
+            self.due_deadlines(now)?;
+            self.drain_inputs()?;
+            self.dispatch()?;
+            self.schedule_maintenance();
+        }
+        #[cfg(test)]
+        {
+            self.wakes_held = false;
+        }
+
+        if self.stopping {
+            if self.inflight.is_empty()
+                && self.work_reads.is_empty()
+                && self.control_inputs.is_empty()
+                && self.owner.outbox_is_empty()
+                && self.retained_output.is_empty()
+                && self.pending_inline.is_empty()
+                && self.pending_qos0.is_empty()
+            {
+                return Ok(ShardPass::Exit);
+            }
+            // A cancelled stop still sheds every parked QoS 0 delivery
+            // with its entry: one pass sheds at most its drain budget.
+            if self.cancel.load(Ordering::Relaxed)
+                && self.inflight.is_empty()
+                && self.pending_qos0.is_empty()
+            {
+                return Ok(ShardPass::Exit);
+            }
+        }
+
+        if self.progress == before {
+            let wait = if !self.owner.outbox_is_empty()
+                || !self.retained_output.is_empty()
+                || !self.pending_inline.is_empty()
+                || !self.pending_qos0.is_empty()
+                || self.stopping
+            {
+                BACKPRESSURE_TICK
+            } else {
+                self.idle_wait(now)
+            };
+            // A hold kept through the wait would suppress the kicks of
+            // every producer that holds nothing (record 0044, model
+            // reactor-wake).
+            #[cfg(test)]
+            assert!(
+                !self.wakes_held,
+                "a delivery shard waits while it holds the reactors' wake-ups"
+            );
+            return Ok(ShardPass::Wait(wait));
+        }
+        Ok(ShardPass::Again)
     }
 
     fn idle_wait(&self, now: Instant) -> Duration {
