@@ -284,34 +284,111 @@ enum Seen {
     AfterPass(usize),
 }
 
-/// An answer an owner received: when, which owner, which operation, and
-/// whether it says the operation committed.
-type Answer = (Seen, usize, OperationId, bool);
+/// An answer an owner received.
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    /// The observation that saw it; observations are numbered in order.
+    event: usize,
+    seen: Seen,
+    owner: usize,
+    operation: OperationId,
+    committed: bool,
+}
 
 /// Each group's members, owner and operation, in member order.
 type Groups = Vec<Vec<(usize, OperationId)>>;
 
-/// Reads every answer the owners can see now.
-fn read_answers(
-    writer: &Writer,
-    shards: &[ShardStoreHandle],
-    seen: Seen,
-    answers: &RefCell<Vec<Answer>>,
-) {
-    let receivers = std::iter::once(&writer.receiver).chain(shards.iter().map(|s| &s.receiver));
-    for (owner, receiver) in receivers.enumerate() {
-        while let Ok(response) = receiver.try_recv() {
-            let Response::Store {
-                operation, reply, ..
-            } = response
-            else {
-                panic!("owner {owner} received an answer that is not a store answer");
-            };
-            let committed = matches!(reply, StoreReply::Outcome(StoreOutcome::Committed(_)));
-            answers
-                .borrow_mut()
-                .push((seen, owner, operation, committed));
+/// Everything the test observed, in one numbering of observations.
+#[derive(Clone, Default)]
+struct Observed {
+    next_event: usize,
+    /// The event of each group's pre-commit observation.
+    commits: Vec<usize>,
+    /// The event of the observation after each pass.
+    passes: Vec<usize>,
+    formed: Groups,
+    answers: Vec<Answer>,
+}
+
+impl Observed {
+    /// Numbers a new observation and reads every answer the owners can
+    /// see now under it.
+    fn observe(&mut self, writer: &Writer, shards: &[ShardStoreHandle], seen: Seen) -> usize {
+        let event = self.next_event;
+        self.next_event += 1;
+        let receivers = std::iter::once(&writer.receiver).chain(shards.iter().map(|s| &s.receiver));
+        for (owner, receiver) in receivers.enumerate() {
+            while let Ok(response) = receiver.try_recv() {
+                let Response::Store {
+                    operation, reply, ..
+                } = response
+                else {
+                    panic!("owner {owner} received an answer that is not a store answer");
+                };
+                let committed = matches!(reply, StoreReply::Outcome(StoreOutcome::Committed(_)));
+                self.answers.push(Answer {
+                    event,
+                    seen,
+                    owner,
+                    operation,
+                    committed,
+                });
+            }
         }
+        event
+    }
+
+    /// What contradicts "every answer is seen after its own group's
+    /// pre-commit observation, once, committed, in its owner's order".
+    fn violations(&self, submitted: &[Vec<OperationId>]) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let mut answers = self.answers.clone();
+        answers.sort_by_key(|answer| answer.event);
+        for answer in &answers {
+            let Answer {
+                event,
+                seen,
+                owner: by,
+                operation,
+                committed,
+            } = *answer;
+            let member = self.formed.iter().enumerate().find_map(|(group, members)| {
+                members
+                    .iter()
+                    .find(|(_, op)| *op == operation)
+                    .map(|&(owner, _)| (group, owner))
+            });
+            match member {
+                None => wrong.push(format!(
+                    "owner {by} saw an answer for {operation:?}, of no group, {seen:?}"
+                )),
+                Some((group, owner)) if event <= self.commits[group] => wrong.push(format!(
+                    "owner {by} saw an answer for {operation:?} of group {group} \
+                     (owner {owner}) {seen:?}, event {event}, not after the group's \
+                     pre-commit observation, event {}",
+                    self.commits[group]
+                )),
+                Some(_) => {}
+            }
+            if !committed {
+                wrong.push(format!(
+                    "owner {by} received {operation:?} {seen:?} as not committed"
+                ));
+            }
+        }
+        for (owner, submitted) in submitted.iter().enumerate() {
+            let received: Vec<OperationId> = answers
+                .iter()
+                .filter(|answer| answer.owner == owner)
+                .map(|answer| answer.operation)
+                .collect();
+            if &received != submitted {
+                wrong.push(format!(
+                    "owner {owner} received {received:?}, submitted {submitted:?}"
+                ));
+            }
+        }
+        wrong
     }
 }
 
@@ -322,12 +399,12 @@ struct GroupRun {
     shards: Rc<Vec<ShardStoreHandle>>,
     writer_loop: WriterLoop,
     boot: Boot,
-    /// Each group's members, owner and operation, in member order.
-    formed: Rc<RefCell<Groups>>,
-    answers: Rc<RefCell<Vec<Answer>>>,
+    observed: Rc<RefCell<Observed>>,
     /// Each owner's operations, in the order it submitted them.
     submitted: [Vec<OperationId>; 3],
-    passes: usize,
+    /// The last pass returned `Wait`: the next one runs on the return from
+    /// that wait, which consumes a pending signal, as `Wake::wait` does.
+    waiting: bool,
 }
 
 impl GroupRun {
@@ -340,25 +417,21 @@ impl GroupRun {
         assert_eq!(writer_loop.group, GROUP, "the durable store's group");
         let shards = Rc::new(writer.take_shard_handles());
         let writer = Rc::new(writer);
-        let formed: Rc<RefCell<Groups>> = Rc::default();
-        let answers: Rc<RefCell<Vec<Answer>>> = Rc::default();
+        let observed: Rc<RefCell<Observed>> = Rc::default();
         let (seam_writer, seam_shards) = (Rc::clone(&writer), Rc::clone(&shards));
-        let (seam_formed, seam_answers) = (Rc::clone(&formed), Rc::clone(&answers));
+        let seam_observed = Rc::clone(&observed);
         BEFORE_GROUP_COMMIT.with(|seam| {
             *seam.borrow_mut() = Some(Box::new(move |members: &[Member]| {
-                let index = seam_formed.borrow().len();
-                seam_formed.borrow_mut().push(
+                let mut observed = seam_observed.borrow_mut();
+                let index = observed.formed.len();
+                observed.formed.push(
                     members
                         .iter()
                         .map(|m| (m.owner_idx, m.command.recipe.get().operation()))
                         .collect(),
                 );
-                read_answers(
-                    &seam_writer,
-                    &seam_shards,
-                    Seen::BeforeCommit(index),
-                    &seam_answers,
-                );
+                let event = observed.observe(&seam_writer, &seam_shards, Seen::BeforeCommit(index));
+                observed.commits.push(event);
             }));
         });
         WRITER_MUTANT.with(|planted| planted.set(mutant));
@@ -368,10 +441,9 @@ impl GroupRun {
             shards,
             writer_loop,
             boot,
-            formed,
-            answers,
+            observed,
             submitted: Default::default(),
-            passes: 0,
+            waiting: false,
         }
     }
 
@@ -422,24 +494,26 @@ impl GroupRun {
         operations
     }
 
-    /// One writer pass, then the answers the owners can see after it.
+    /// One writer pass, then the answers the owners can see after it. A
+    /// signal is consumed only on the return from a wait, never between
+    /// two passes that asked for no wait.
     fn turn(&mut self) -> WriterTurn {
-        self.writer_loop.requests.take();
+        if self.waiting {
+            self.writer_loop.requests.take();
+        }
         let turn = self.writer_loop.turn();
-        self.passes += 1;
-        read_answers(
-            &self.writer,
-            &self.shards,
-            Seen::AfterPass(self.passes),
-            &self.answers,
-        );
+        self.waiting = matches!(turn, WriterTurn::Wait { .. });
+        let mut observed = self.observed.borrow_mut();
+        let pass = observed.passes.len() + 1;
+        let event = observed.observe(&self.writer, &self.shards, Seen::AfterPass(pass));
+        observed.passes.push(event);
         turn
     }
 
     /// Whether each operation of `group` is established as committed.
     fn established(&self, group: usize) -> Vec<String> {
         let mut wrong = Vec::new();
-        for &(_, operation) in &self.formed.borrow()[group] {
+        for &(_, operation) in &self.observed.borrow().formed[group] {
             match self.writer_loop.store.established(operation) {
                 Ok(Some(StoreOutcome::Committed(_))) => {}
                 other => wrong.push(format!(
@@ -450,45 +524,8 @@ impl GroupRun {
         wrong
     }
 
-    /// What contradicts "no answer before its commit, every answer once,
-    /// committed, in its owner's order".
     fn answer_violations(&self) -> Vec<String> {
-        let mut wrong = Vec::new();
-        let answers = self.answers.borrow();
-        for (group, members) in self.formed.borrow().iter().enumerate() {
-            for &(owner, operation) in members {
-                for &(seen, by, answered, _) in answers.iter() {
-                    if answered == operation
-                        && matches!(seen, Seen::BeforeCommit(at) if at <= group)
-                    {
-                        wrong.push(format!(
-                            "owner {by} saw an answer for {operation:?} of group {group} \
-                             (owner {owner}) {seen:?}"
-                        ));
-                    }
-                }
-            }
-        }
-        for (owner, submitted) in self.submitted.iter().enumerate() {
-            let received: Vec<OperationId> = answers
-                .iter()
-                .filter(|(_, by, _, _)| *by == owner)
-                .map(|&(_, _, operation, _)| operation)
-                .collect();
-            if &received != submitted {
-                wrong.push(format!(
-                    "owner {owner} received {received:?}, submitted {submitted:?}"
-                ));
-            }
-            for &(seen, by, operation, committed) in answers.iter() {
-                if by == owner && !committed {
-                    wrong.push(format!(
-                        "owner {owner} received {operation:?} {seen:?} as not committed"
-                    ));
-                }
-            }
-        }
-        wrong
+        self.observed.borrow().violations(&self.submitted)
     }
 }
 
@@ -536,10 +573,10 @@ fn two_groups_and_their_answers(mutant: Option<WriterMutant>) -> Vec<String> {
         ],
         vec![(2, b2[0]), (1, a2[0]), (0, c2[0])],
     ];
-    if *run.formed.borrow() != expected {
+    if run.observed.borrow().formed != expected {
         wrong.push(format!(
             "groups {:?}, expected {expected:?}",
-            run.formed.borrow()
+            run.observed.borrow().formed
         ));
     }
     wrong.extend(run.answer_violations());
@@ -569,9 +606,9 @@ fn r3_sees_an_answer_published_before_its_commit() {
 /// Both shard lanes could fill the group alone and the coordinator queued
 /// more than its reserve: the group takes the shard budget from the
 /// shards, alternating, then exactly the reserve from the coordinator;
-/// the next pass takes the rest, starting at the other shard.
-#[test]
-fn r3_saturated_shard_lanes_leave_the_coordinator_its_reserve() {
+/// the next pass takes the rest, starting at the other shard. Returns the
+/// run, its two groups checked.
+fn saturated_shard_lanes() -> GroupRun {
     let mut run = GroupRun::new("r3-reserve", None);
     let group = run.writer_loop.group;
     // The writer's split of a group between shard lanes and coordinator.
@@ -595,13 +632,87 @@ fn r3_saturated_shard_lanes_leave_the_coordinator_its_reserve() {
         .flat_map(|i| [(2, b[i]), (1, a[i])])
         .collect();
     second.extend(c[reserve..].iter().map(|&op| (0, op)));
-    let formed = run.formed.borrow().clone();
+    let formed = run.observed.borrow().formed.clone();
     assert_eq!(formed.len(), 2, "two groups");
     assert_eq!(formed[0].len(), group, "the first group is full");
     assert_eq!(formed[0], first, "shard budget, then the reserve");
     assert_eq!(formed[1], second, "the rest, from the other shard");
+    run
+}
+
+#[test]
+fn r3_saturated_shard_lanes_leave_the_coordinator_its_reserve() {
+    let run = saturated_shard_lanes();
     let mut wrong = run.established(0);
     wrong.extend(run.established(1));
     wrong.extend(run.answer_violations());
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The oracle refuses an answer seen between passes before its own
+/// group's commit. The record of the run above is altered: the first
+/// answer of group two, with its owner's group-one answers before it, is
+/// moved to the observation after pass 1, so every answer is still
+/// unique, committed and in its owner's order, and only its timing is
+/// wrong.
+#[test]
+fn r3_oracle_refuses_an_answer_seen_between_passes_before_its_commit() {
+    let run = saturated_shard_lanes();
+    let observed = run.observed.borrow().clone();
+    assert!(
+        observed.violations(&run.submitted).is_empty(),
+        "the record as observed is accepted"
+    );
+    let mut forged = observed.clone();
+    forged.answers.sort_by_key(|answer| answer.event);
+    let second: Vec<OperationId> = forged.formed[1].iter().map(|&(_, op)| op).collect();
+    let early = forged
+        .answers
+        .iter()
+        .position(|answer| second.contains(&answer.operation))
+        .expect("group two was answered");
+    let (owner, operation) = (forged.answers[early].owner, forged.answers[early].operation);
+    let after_first_pass = forged.passes[0];
+    assert!(after_first_pass < forged.commits[1]);
+    for (index, answer) in forged.answers.iter_mut().enumerate() {
+        if answer.owner == owner && index <= early {
+            answer.event = after_first_pass;
+            answer.seen = Seen::AfterPass(1);
+        }
+    }
+    let wrong = forged.violations(&run.submitted);
+    eprintln!("forged: {wrong:#?}");
+    assert_eq!(wrong.len(), 1, "only the timing is wrong: {wrong:#?}");
+    assert!(
+        wrong[0].contains(&format!("{operation:?} of group 1"))
+            && wrong[0].contains("AfterPass(1)"),
+        "{wrong:#?}"
+    );
+}
+
+/// A signal raised between two passes that asked for no wait stays
+/// pending until the writer's next wait, which therefore returns at once.
+#[test]
+fn r3_a_kick_between_two_ready_passes_survives_until_the_first_wait() {
+    let mut run = GroupRun::new("r3-kick", None);
+    assert!(matches!(
+        run.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    run.submit(0, 1);
+    assert!(matches!(run.turn(), WriterTurn::Again));
+    assert!(
+        !run.writer_loop.requests.is_pending(),
+        "the return from the wait consumed the submission's signal"
+    );
+    run.writer.sender.wake();
+    assert!(matches!(
+        run.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    assert!(
+        run.writer_loop.requests.is_pending(),
+        "the kick is still pending at the first wait"
+    );
+    assert!(run.answer_violations().is_empty());
 }
