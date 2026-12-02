@@ -1329,3 +1329,229 @@ fn a_same_client_id_reconnect_during_will_open_reconciliation_keeps_replacement_
         assert_eq!(intent.state, mqttiumd_contract::will::WillState::Armed);
     });
 }
+
+/// The `ResolveAndFence` commands the runtime submitted for `operation`.
+fn probes_submitted(directory: &Path, operation: OperationId) -> usize {
+    let id = crate::events::operation(operation);
+    events_of(directory, "command_submitted")
+        .iter()
+        .filter(|row| row["details"]["action"] == "Resolve" && row["operation"] == id)
+        .count()
+}
+
+/// Fires the deadlines of the owner once and serves its inputs, without
+/// its connections, until the writer answers one more lifecycle command.
+/// The answer is kept in `held` and returned; nothing applies it.
+fn next_held_answer(runtime: &mut Runtime<'_>, held: &mut Vec<ControlResponse>) -> ControlResponse {
+    let before = held.len();
+    let deadline = Instant::now() + PATIENCE;
+    while runtime.timers.is_empty() {
+        assert!(Instant::now() < deadline, "no deadline armed");
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Once: the deadline the resolution arms must not fire as well.
+    for due in runtime.timers.values_mut() {
+        *due = Instant::now();
+    }
+    while held.len() == before {
+        assert!(Instant::now() < deadline, "no resolution was answered");
+        runtime.due_deadlines().unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        drain_barriers_holding_lifecycle(runtime, held);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(held.len(), before + 1, "one answer per resolution");
+    held[before].clone()
+}
+
+/// The `core_fault` rows of the event file.
+fn core_faults(directory: &Path) -> Vec<serde_json::Value> {
+    events_of(directory, "core_fault")
+}
+
+/// An open whose answer is lost and whose every resolution is answered
+/// only after two newer ones were submitted is still resolved. The owner
+/// retains its latest resolutions and its landmarks, the resolutions whose
+/// rank is a power of two (`owner::Answers`, invariant I3); the runtime
+/// keeps none of them and hands every answer to the owner, which judges
+/// it. The answer of the first resolution, a landmark, arrives after the
+/// third was submitted and resolves the open; the later answers and the
+/// lost one change nothing.
+#[test]
+fn an_open_whose_resolutions_are_answered_two_late_is_still_resolved() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"two-late"))
+            .unwrap();
+        let lost = next_control_reply(runtime);
+        let ControlResponse::Lifecycle {
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            ..
+        } = lost.clone()
+        else {
+            panic!("the authentic committed open");
+        };
+        let mut held = Vec::new();
+        let mut resolutions = 0usize;
+        while runtime.owner.lifecycle_operation_is_live(operation) && resolutions < 8 {
+            let answer = next_held_answer(runtime, &mut held);
+            assert!(
+                matches!(
+                    answer,
+                    ControlResponse::Lifecycle {
+                        operation: answered,
+                        reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+                        ..
+                    } if answered == operation
+                ),
+                "a resolution of the committed open answers from its receipt"
+            );
+            resolutions += 1;
+            if resolutions >= 3 {
+                relay_control_reply(runtime, held[resolutions - 3].clone());
+                runtime.drain_inputs().unwrap();
+                runtime.dispatch().unwrap();
+            }
+        }
+        assert!(
+            !runtime.owner.lifecycle_operation_is_live(operation),
+            "the open stayed unresolved after {resolutions} resolutions, each answered two later"
+        );
+        assert_eq!(resolutions, 3, "the first answer, a landmark, resolves it");
+        assert_eq!(probes_submitted(directory, operation), 3);
+        // Connections were not served: the client is still pending, and
+        // gets its acknowledgement.
+        let (kind, body) = read_frame(&mut client);
+        assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]), "CONNACK 0x00");
+        for answer in held.drain(1..) {
+            relay_control_reply(runtime, answer);
+        }
+        relay_control_reply(runtime, lost);
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending && r.lifecycle_inflight.is_empty()
+        });
+        assert!(stays_silent(runtime, &mut client), "a CONNACK once");
+        assert!(runtime.peers[&generation].connected);
+        assert!(core_faults(directory).is_empty());
+        assert_eq!(probes_submitted(directory, operation), 3);
+    });
+}
+
+/// A late answer that contradicts the outcome the owner applied is a
+/// fault, not a stale answer to drop: the open commits on its own answer,
+/// then the answer of its resolution, already submitted, says the open
+/// was fenced. The runtime hands it to the owner, which stops on
+/// `ContradictoryOutcome` (invariant I4).
+#[test]
+fn a_late_resolution_contradicting_a_committed_open_stops_the_owner() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"contradicted"))
+            .unwrap();
+        let answer = next_control_reply(runtime);
+        let ControlResponse::Lifecycle {
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            ..
+        } = answer.clone()
+        else {
+            panic!("the authentic committed open");
+        };
+        let mut held = Vec::new();
+        let ControlResponse::Lifecycle {
+            effect: probe,
+            operation: probed,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+        } = next_held_answer(runtime, &mut held)
+        else {
+            panic!("the resolution answers from the receipt");
+        };
+        assert_eq!(probed, operation);
+        relay_control_reply(runtime, answer);
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(runtime.owner.is_finished_operation(operation));
+        let (kind, body) = read_frame(&mut client);
+        assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]), "CONNACK 0x00");
+        assert!(core_faults(directory).is_empty());
+
+        relay_control_reply(
+            runtime,
+            ControlResponse::Lifecycle {
+                effect: probe,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                    mqttiumd_contract::outcome::RejectReason::Fenced,
+                )),
+            },
+        );
+        let failure = runtime
+            .drain_inputs()
+            .expect_err("a contradictory late answer stops the owner");
+        assert_eq!(failure.code, "core_fault");
+        let faults = core_faults(directory);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(
+            faults[0]["details"]["code"]
+                .as_str()
+                .is_some_and(|code| code.starts_with("ContradictoryOutcome")),
+            "{faults:?}"
+        );
+    });
+}
+
+/// An identical late answer is absorbed: the answer of a resolution that
+/// agrees with the committed open, then a second copy of the open's own
+/// answer, reach the owner and change nothing. No fault, no second
+/// CONNACK, the same owner state.
+#[test]
+fn identical_late_answers_of_a_committed_open_change_nothing() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(b"duplicated"))
+            .unwrap();
+        let answer = next_control_reply(runtime);
+        let ControlResponse::Lifecycle {
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(_)),
+            ..
+        } = answer.clone()
+        else {
+            panic!("the authentic committed open");
+        };
+        let mut held = Vec::new();
+        let probe_answer = next_held_answer(runtime, &mut held);
+        relay_control_reply(runtime, answer.clone());
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(runtime.owner.is_finished_operation(operation));
+        let (kind, body) = read_frame(&mut client);
+        assert_eq!((kind, &body[..2]), (0x20, &[0u8, 0][..]), "CONNACK 0x00");
+        until_timed(runtime, |r| {
+            !r.owner.session_status().lifecycle_pending
+                && r.lifecycle_inflight.is_empty()
+                && r.peers[&generation].connected
+        });
+        let status = runtime.owner.session_status();
+        let sessions = runtime.sessions.len();
+
+        relay_control_reply(runtime, probe_answer);
+        relay_control_reply(runtime, answer);
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        assert!(stays_silent(runtime, &mut client), "a CONNACK once");
+        assert_eq!(runtime.owner.session_status(), status);
+        assert_eq!(runtime.sessions.len(), sessions);
+        assert!(runtime.lifecycle_inflight.is_empty());
+        assert!(runtime.peers[&generation].connected);
+        assert!(core_faults(directory).is_empty());
+        assert_eq!(probes_submitted(directory, operation), 1);
+    });
+}
