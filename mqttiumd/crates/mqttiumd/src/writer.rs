@@ -1070,7 +1070,7 @@ impl Writer {
                 StorageMode::Volatile { .. } => "volatile-writer".into(),
             })
             .spawn(move || -> Result<(), Failure> {
-                let (mut store, boot) =
+                let (store, boot) =
                     match bootstrap_bound(&path, clock, policy, require_existing, storage_mode) {
                         Ok(value) => value,
                         Err(error) => {
@@ -1094,531 +1094,34 @@ impl Writer {
                 } else {
                     GROUP
                 };
-                let mut stopping = false;
-                let mut stop_result: Result<(), Failure> = Ok(());
-                let mut state = BusinessState::default();
-                let mut members: Vec<Member> = Vec::with_capacity(group);
-                let mut deferred_reads: Vec<(usize, EffectId, Effect)> = Vec::new();
-                let mut rx_buf: VecDeque<Request> = VecDeque::new();
-                let mut shard_rr: usize = 0;
-                #[cfg(feature = "test-hooks")]
-                let mut duplicate_control: Option<ControlResponse> = None;
+                let mut writer = WriterLoop {
+                    store,
+                    lanes,
+                    requests,
+                    events,
+                    hooks,
+                    cancel,
+                    worker_has_expiring,
+                    worker_resolve_pending,
+                    idle,
+                    group,
+                    stopping: false,
+                    stop_result: Ok(()),
+                    state: BusinessState::default(),
+                    members: Vec::with_capacity(group),
+                    deferred_reads: Vec::new(),
+                    rx_buf: VecDeque::new(),
+                    shard_rr: 0,
+                    #[cfg(feature = "test-hooks")]
+                    duplicate_control: None,
+                };
                 loop {
-                    #[cfg(feature = "test-hooks")]
-                    if replay_controls(&mut store, &state, &hooks, &events).is_err() {
-                        cancel.store(true, Ordering::Relaxed);
-                    }
-                    // A reply lane an owner has not drained is retried on a
-                    // short timer; nothing else in this loop waits on a timer.
-                    let mut stalled = false;
-                    let mut any_control_pending = false;
-                    let mut idle_turn = true;
-                    for (idx, lane) in lanes.iter_mut().enumerate() {
-                        let mut woke = false;
-                        while let Some(reply) = lane.pending_control.pop_front() {
-                            match lane.cctx.try_send(reply) {
-                                Ok(()) => woke = true,
-                                Err(TrySendError::Full(reply)) => {
-                                    stalled = true;
-                                    lane.pending_control.push_front(reply);
-                                    break;
-                                }
-                                Err(TrySendError::Disconnected(_)) => {
-                                    if idx == 0 {
-                                        return if stopping {
-                                            stop_result
-                                        } else {
-                                            store.maybe_snapshot(&events, true)
-                                        };
-                                    }
-                                    lane.closed = true;
-                                    lane.pending_control.clear();
-                                    break;
-                                }
-                            }
+                    match writer.turn() {
+                        WriterTurn::Again => {}
+                        WriterTurn::Wait { timeout, .. } => {
+                            writer.requests.wait(timeout);
                         }
-                        // Replies leave in the order of their owner's requests,
-                        // transferred in one batch lock per owner.
-                        if !lane.pending.is_empty() {
-                            match lane.rtx.try_send_drain(&mut lane.pending) {
-                                Some(moved) => {
-                                    if moved > 0 {
-                                        woke = true;
-                                    }
-                                    if !lane.pending.is_empty() {
-                                        stalled = true;
-                                    }
-                                }
-                                None => {
-                                    if idx == 0 {
-                                        return if stopping {
-                                            stop_result
-                                        } else {
-                                            store.maybe_snapshot(&events, true)
-                                        };
-                                    }
-                                    lane.closed = true;
-                                    lane.pending.clear();
-                                }
-                            }
-                        }
-                        if woke {
-                            lane.wake.wake();
-                        }
-                        if !lane.pending_control.is_empty() {
-                            any_control_pending = true;
-                        }
-                    }
-                    if stopping && lanes[0].pending.is_empty() {
-                        return stop_result;
-                    }
-                    // Even a completely unread ordinary result lane cannot prevent
-                    // a reserved receipt closure from committing and replying.
-                    #[cfg(feature = "test-hooks")]
-                    if lanes[0].pending_control.is_empty()
-                        && let Some(dup) = duplicate_control.take()
-                    {
-                        lanes[0].pending_control.push_back(dup);
-                    }
-                    // The reserved lane does not wait for the business lane:
-                    // every control request queued now is served in this pass
-                    // and its answer handed over at once. Consecutive
-                    // ControlRequest::Lifecycle(Persist) items on owner 0
-                    // batch into one atomic store.apply_group transaction
-                    // (reserve R4 / MSessionOpenBatch). An answer the owner
-                    // has no room for waits in `pending_control` and stops the
-                    // lane until the next pass.
-                    for (idx, lane) in lanes.iter_mut().enumerate() {
-                        for _ in 0..CONTROL_QUEUE {
-                            if lane.closed || !lane.pending_control.is_empty() {
-                                break;
-                            }
-                            let next_req = if let Some(staged) = lane.staged_control.take() {
-                                Ok(staged)
-                            } else {
-                                lane.crx.try_recv()
-                            };
-                            match next_req {
-                                Ok(ControlRequest::Lifecycle(effect))
-                                    if idx == 0
-                                        && group > 1
-                                        && matches!(effect.effect(), Effect::Persist { .. }) =>
-                                {
-                                    let mut lc_batch: Vec<(
-                                        EffectId,
-                                        mqttiumd_contract::command::Command,
-                                    )> = Vec::new();
-                                    if let (eid, Effect::Persist { command }) = effect.into_parts()
-                                    {
-                                        lc_batch.push((eid, command));
-                                    }
-                                    while lc_batch.len() < group.min(CONTROL_QUEUE) {
-                                        match lane.crx.try_recv() {
-                                            Ok(ControlRequest::Lifecycle(more))
-                                                if matches!(
-                                                    more.effect(),
-                                                    Effect::Persist { .. }
-                                                ) =>
-                                            {
-                                                if let (eid, Effect::Persist { command }) =
-                                                    more.into_parts()
-                                                {
-                                                    lc_batch.push((eid, command));
-                                                }
-                                            }
-                                            Ok(other_req) => {
-                                                lane.staged_control = Some(other_req);
-                                                break;
-                                            }
-                                            Err(TryRecvError::Empty) => break,
-                                            Err(TryRecvError::Disconnected) => break,
-                                        }
-                                    }
-                                    lifecycle_group_responses_into(
-                                        &mut store,
-                                        &lc_batch,
-                                        &events,
-                                        &cancel,
-                                        &mut lane.pending_control,
-                                    );
-                                    worker_has_expiring.store(
-                                        store.has_expiring_publications(),
-                                        Ordering::Release,
-                                    );
-                                    let mut woke = false;
-                                    while let Some(reply) = lane.pending_control.pop_front() {
-                                        match lane.cctx.try_send(reply) {
-                                            Ok(()) => woke = true,
-                                            Err(TrySendError::Full(reply)) => {
-                                                lane.pending_control.push_front(reply);
-                                                any_control_pending = true;
-                                                break;
-                                            }
-                                            Err(TrySendError::Disconnected(_)) => {
-                                                return if stopping {
-                                                    stop_result
-                                                } else {
-                                                    store.maybe_snapshot(&events, true)
-                                                };
-                                            }
-                                        }
-                                    }
-                                    if woke {
-                                        lane.wake.wake();
-                                    }
-                                }
-                                Ok(request) => {
-                                    let _resolve_done = (idx == 0
-                                        && matches!(
-                                            &request,
-                                            ControlRequest::Lifecycle(e)
-                                                if matches!(
-                                                    e.effect(),
-                                                    Effect::ResolveAndFence { .. }
-                                                )
-                                        ))
-                                    .then(|| ResolveCreditRelease {
-                                        pending: &worker_resolve_pending,
-                                        wake: &lane.wake,
-                                    });
-                                    let reply = control_response(
-                                        &mut store, request, &events, &hooks, &cancel, &mut state,
-                                    );
-                                    drop(_resolve_done);
-                                    worker_has_expiring.store(
-                                        store.has_expiring_publications(),
-                                        Ordering::Release,
-                                    );
-                                    #[cfg(feature = "test-hooks")]
-                                    if idx == 0 {
-                                        if let ControlResponse::Collected {
-                                            collection,
-                                            result: Ok(ReceiptCollectionReply::Applied { .. }),
-                                            ..
-                                        } = &reply
-                                            && hooks.directory.as_ref().is_some_and(|d| {
-                                                consume_file(&d.join("duplicate-close-result"))
-                                            })
-                                        {
-                                            let _ = events.emit(
-                                                "receipt_collection_result_duplicated",
-                                                json!({
-                                                    "command_kind": "ReceiptCollection",
-                                                    "details": collection_details(*collection),
-                                                }),
-                                            );
-                                            duplicate_control = Some(reply.clone());
-                                        }
-                                        if let ControlResponse::MessageExpiry {
-                                            now,
-                                            after,
-                                            result: Ok(_),
-                                            ..
-                                        } = &reply
-                                            && hooks.directory.as_ref().is_some_and(|d| {
-                                                consume_file(
-                                                    &d.join("duplicate-next-message-expire-result"),
-                                                )
-                                            })
-                                        {
-                                            let _ = events.emit(
-                                                "message_expiry_result_duplicated",
-                                                json!({
-                                                    "details": message_expiry_details(*now,*after),
-                                                }),
-                                            );
-                                            duplicate_control = Some(reply.clone());
-                                        }
-                                    }
-                                    match lane.cctx.try_send(reply) {
-                                        Ok(()) => lane.wake.wake(),
-                                        Err(TrySendError::Full(reply)) => {
-                                            lane.pending_control.push_back(reply);
-                                            any_control_pending = true;
-                                        }
-                                        Err(TrySendError::Disconnected(_)) => {
-                                            if idx == 0 {
-                                                return if stopping {
-                                                    stop_result
-                                                } else {
-                                                    store.maybe_snapshot(&events, true)
-                                                };
-                                            }
-                                            lane.closed = true;
-                                        }
-                                    }
-                                }
-                                Err(TryRecvError::Empty) => break,
-                                Err(TryRecvError::Disconnected) => {
-                                    if idx == 0 {
-                                        return if stopping {
-                                            stop_result
-                                        } else {
-                                            store.maybe_snapshot(&events, true)
-                                        };
-                                    }
-                                    lane.closed = true;
-                                }
-                            }
-                        }
-                        if lane.staged_control.is_some() {
-                            any_control_pending = true;
-                        }
-                    }
-                    if !stopping && (lanes.len() > 1 || lanes[0].pending.is_empty()) {
-                        // Consecutive Persist commands across all owners commit
-                        // as one group transaction. Read-only LoadWork requests
-                        // run immediately after the group commit so they see all
-                        // newly committed rows without shattering the batch.
-                        members.clear();
-                        deferred_reads.clear();
-                        type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
-                        let mut other: Option<NonGroupItem> = None;
-                        let mut coord_closed = false;
-                        let lane_count = lanes.len();
-                        if lane_count == 1 {
-                            if rx_buf.len() < group {
-                                let want = group - rx_buf.len();
-                                let (_, disconnected) =
-                                    lanes[0].rx.drain_into_deque(&mut rx_buf, want);
-                                if disconnected && rx_buf.is_empty() {
-                                    coord_closed = true;
-                                }
-                            }
-                            while members.len() < group && deferred_reads.len() < group {
-                                let Some(request) = rx_buf.pop_front() else {
-                                    let (taken, disconnected) = lanes[0]
-                                        .rx
-                                        .drain_into_deque(&mut rx_buf, group - members.len());
-                                    if taken == 0 {
-                                        if disconnected {
-                                            coord_closed = true;
-                                        }
-                                        break;
-                                    }
-                                    continue;
-                                };
-                                match request {
-                                    Request::Effect(effect) => match effect.into_parts() {
-                                        (effect, Effect::Persist { command }) if group > 1 => {
-                                            members.push(Member {
-                                                owner_idx: 0,
-                                                effect,
-                                                command,
-                                            });
-                                        }
-                                        (effect, work @ Effect::LoadWork { .. })
-                                            if group > 1 && !members.is_empty() =>
-                                        {
-                                            deferred_reads.push((0, effect, work));
-                                        }
-                                        (effect, work) => {
-                                            other = Some((0, Ok((effect, work))));
-                                            break;
-                                        }
-                                    },
-                                    request => {
-                                        other = Some((0, Err(request)));
-                                        break;
-                                    }
-                                }
-                            }
-                        } else {
-                            // Drain-first multi-owner scheduling: delivery shards
-                            // (`1..lane_count`) release store references and
-                            // Receive Maximum slots (`FinishDelivery`), whereas
-                            // Coordinator (`0`) allocates `1..N` references per
-                            // admission. Drain shards first up to `shard_budget`,
-                            // reserve `coord_reserve` slots for Coordinator so
-                            // publishers never starve, then backfill any unused
-                            // slots from shards.
-                            let shard_count = lane_count - 1;
-                            let coord_reserve = (group / 8).clamp(8, 64).min(group);
-                            let shard_budget = group.saturating_sub(coord_reserve);
-                            let drain_shards =
-                                |lanes: &mut [OwnerLane],
-                                 members: &mut Vec<Member>,
-                                 deferred_reads: &mut Vec<(usize, EffectId, Effect)>,
-                                 other: &mut Option<NonGroupItem>,
-                                 limit: usize,
-                                 start: usize| {
-                                    while members.len() < limit
-                                        && deferred_reads.len() < group
-                                        && other.is_none()
-                                    {
-                                        let mut made_progress = false;
-                                        for step in 0..shard_count {
-                                            if members.len() >= limit
-                                                || deferred_reads.len() >= group
-                                                || other.is_some()
-                                            {
-                                                break;
-                                            }
-                                            let idx = 1 + ((start + step) % shard_count);
-                                            if lanes[idx].closed || !lanes[idx].pending.is_empty() {
-                                                continue;
-                                            }
-                                            match lanes[idx].rx.try_recv() {
-                                                Ok(Request::Effect(effect)) => {
-                                                    made_progress = true;
-                                                    match effect.into_parts() {
-                                                        (effect, Effect::Persist { command })
-                                                            if group > 1 =>
-                                                        {
-                                                            members.push(Member {
-                                                                owner_idx: idx,
-                                                                effect,
-                                                                command,
-                                                            });
-                                                        }
-                                                        (
-                                                            effect,
-                                                            work @ Effect::LoadWork { .. },
-                                                        ) if group > 1 => {
-                                                            deferred_reads
-                                                                .push((idx, effect, work));
-                                                        }
-                                                        (effect, work) => {
-                                                            *other =
-                                                                Some((idx, Ok((effect, work))));
-                                                            break;
-                                                        }
-                                                    }
-                                                }
-                                                Ok(request) => {
-                                                    made_progress = true;
-                                                    *other = Some((idx, Err(request)));
-                                                    break;
-                                                }
-                                                Err(TryRecvError::Empty) => {}
-                                                Err(TryRecvError::Disconnected) => {
-                                                    lanes[idx].closed = true;
-                                                }
-                                            }
-                                        }
-                                        if !made_progress {
-                                            break;
-                                        }
-                                    }
-                                };
-                            drain_shards(
-                                &mut lanes,
-                                &mut members,
-                                &mut deferred_reads,
-                                &mut other,
-                                shard_budget,
-                                shard_rr,
-                            );
-                            while lanes[0].pending.is_empty()
-                                && members.len() < group
-                                && deferred_reads.len() < group
-                                && other.is_none()
-                            {
-                                match lanes[0].rx.try_recv() {
-                                    Ok(Request::Effect(effect)) => match effect.into_parts() {
-                                        (effect, Effect::Persist { command }) if group > 1 => {
-                                            members.push(Member {
-                                                owner_idx: 0,
-                                                effect,
-                                                command,
-                                            });
-                                        }
-                                        (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
-                                            deferred_reads.push((0, effect, work));
-                                        }
-                                        (effect, work) => {
-                                            other = Some((0, Ok((effect, work))));
-                                            break;
-                                        }
-                                    },
-                                    Ok(request) => {
-                                        other = Some((0, Err(request)));
-                                        break;
-                                    }
-                                    Err(TryRecvError::Empty) => break,
-                                    Err(TryRecvError::Disconnected) => {
-                                        coord_closed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !coord_closed && members.len() < group && other.is_none() {
-                                drain_shards(
-                                    &mut lanes,
-                                    &mut members,
-                                    &mut deferred_reads,
-                                    &mut other,
-                                    group,
-                                    shard_rr,
-                                );
-                            }
-                            shard_rr = (shard_rr + 1) % shard_count;
-                        }
-                        #[cfg(feature = "test-hooks")]
-                        if !members.is_empty() || !deferred_reads.is_empty() || other.is_some() {
-                            hold_ordinary(&hooks);
-                        }
-                        idle_turn =
-                            members.is_empty() && deferred_reads.is_empty() && other.is_none();
-                        if !members.is_empty() {
-                            group_responses_into(
-                                &mut store, &members, &events, &cancel, &mut lanes,
-                            );
-                            members.clear();
-                            worker_has_expiring
-                                .store(store.has_expiring_publications(), Ordering::Release);
-                        }
-                        for (owner_idx, effect, work) in deferred_reads.drain(..) {
-                            let resp = effect_response(
-                                &mut store, effect, work, &events, &hooks, &cancel, &mut state,
-                            );
-                            lanes[owner_idx].pending.push_back(resp);
-                        }
-                        match other {
-                            Some((owner_idx, Err(Request::Stop))) => {
-                                if owner_idx == 0 {
-                                    stop_result = store.maybe_snapshot(&events, true);
-                                    lanes[0].pending.push_back(Response::Stopped);
-                                    stopping = true;
-                                } else {
-                                    lanes[owner_idx].pending.push_back(Response::Stopped);
-                                }
-                            }
-                            Some((owner_idx, Err(request))) => {
-                                let resp = business_response(
-                                    &mut store, request, &events, &hooks, &cancel, &mut state,
-                                );
-                                lanes[owner_idx].pending.push_back(resp);
-                                worker_has_expiring
-                                    .store(store.has_expiring_publications(), Ordering::Release);
-                            }
-                            Some((owner_idx, Ok((effect, work)))) => {
-                                let resp = effect_response(
-                                    &mut store, effect, work, &events, &hooks, &cancel, &mut state,
-                                );
-                                lanes[owner_idx].pending.push_back(resp);
-                                worker_has_expiring
-                                    .store(store.has_expiring_publications(), Ordering::Release);
-                            }
-                            None => {}
-                        }
-                        if !stopping {
-                            let _ = store.maybe_snapshot(&events, false);
-                        }
-                        if coord_closed && lanes[0].pending.is_empty() {
-                            return store.maybe_snapshot(&events, true);
-                        }
-                        // All request lanes signal `requests`. Any reply produced
-                        // in this turn is published on the next loop pass before waiting.
-                        if idle_turn && !coord_closed && !any_control_pending && !stalled {
-                            requests.wait(idle);
-                        }
-                    }
-                    if stalled && idle_turn {
-                        // Wake immediately if another unblocked owner submits a
-                        // request, while still retrying the stalled reply lane
-                        // within 1 ms (D8).
-                        requests.wait(Duration::from_millis(1));
+                        WriterTurn::Exit(result) => return result,
                     }
                 }
             })
@@ -1649,6 +1152,551 @@ impl Writer {
         } else {
             Err(Failure::plain("writer_not_finished"))
         }
+    }
+}
+
+/// What one pass of the writer's loop asks of whoever runs it.
+pub(crate) enum WriterTurn {
+    /// Run the next pass at once.
+    Again,
+    /// Wait on `WriterLoop::requests` for a signal or `timeout`, then run
+    /// the next pass. `stalled`: an owner's reply lane is full and the
+    /// pass is retried on the short timer.
+    Wait {
+        timeout: Duration,
+        #[expect(dead_code, reason = "the thread waits the same way either way")]
+        stalled: bool,
+    },
+    /// The writer stopped with this result; no pass follows.
+    Exit(Result<(), Failure>),
+}
+
+/// The writer thread's state from one pass of its loop to the next: what the
+/// thread owned once its store was open.
+pub(crate) struct WriterLoop {
+    store: StoreBackend,
+    lanes: Vec<OwnerLane>,
+    /// Signalled by every request lane; the writer waits on it.
+    requests: crate::wake::Wake,
+    events: Events,
+    hooks: Hooks,
+    cancel: Arc<AtomicBool>,
+    worker_has_expiring: Arc<AtomicBool>,
+    worker_resolve_pending: Arc<AtomicUsize>,
+    idle: Duration,
+    group: usize,
+    stopping: bool,
+    stop_result: Result<(), Failure>,
+    state: BusinessState,
+    members: Vec<Member>,
+    deferred_reads: Vec<(usize, EffectId, Effect)>,
+    rx_buf: VecDeque<Request>,
+    shard_rr: usize,
+    #[cfg(feature = "test-hooks")]
+    duplicate_control: Option<ControlResponse>,
+}
+
+impl WriterLoop {
+    /// One pass of the writer's loop. It never blocks on its lanes: where
+    /// the loop waited, the pass returns `Wait` and the caller waits.
+    fn turn(&mut self) -> WriterTurn {
+        let WriterLoop {
+            store,
+            lanes,
+            events,
+            hooks,
+            cancel,
+            worker_has_expiring,
+            worker_resolve_pending,
+            idle,
+            group,
+            stopping,
+            stop_result,
+            state,
+            members,
+            deferred_reads,
+            rx_buf,
+            shard_rr,
+            #[cfg(feature = "test-hooks")]
+            duplicate_control,
+            ..
+        } = self;
+        let (idle, group) = (*idle, *group);
+        #[cfg(feature = "test-hooks")]
+        if replay_controls(store, state, hooks, events).is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        // A reply lane an owner has not drained is retried on a
+        // short timer; nothing else in this loop waits on a timer.
+        let mut stalled = false;
+        let mut any_control_pending = false;
+        let mut idle_turn = true;
+        for (idx, lane) in lanes.iter_mut().enumerate() {
+            let mut woke = false;
+            while let Some(reply) = lane.pending_control.pop_front() {
+                match lane.cctx.try_send(reply) {
+                    Ok(()) => woke = true,
+                    Err(TrySendError::Full(reply)) => {
+                        stalled = true;
+                        lane.pending_control.push_front(reply);
+                        break;
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        if idx == 0 {
+                            return WriterTurn::Exit(if *stopping {
+                                std::mem::replace(stop_result, Ok(()))
+                            } else {
+                                store.maybe_snapshot(events, true)
+                            });
+                        }
+                        lane.closed = true;
+                        lane.pending_control.clear();
+                        break;
+                    }
+                }
+            }
+            // Replies leave in the order of their owner's requests,
+            // transferred in one batch lock per owner.
+            if !lane.pending.is_empty() {
+                match lane.rtx.try_send_drain(&mut lane.pending) {
+                    Some(moved) => {
+                        if moved > 0 {
+                            woke = true;
+                        }
+                        if !lane.pending.is_empty() {
+                            stalled = true;
+                        }
+                    }
+                    None => {
+                        if idx == 0 {
+                            return WriterTurn::Exit(if *stopping {
+                                std::mem::replace(stop_result, Ok(()))
+                            } else {
+                                store.maybe_snapshot(events, true)
+                            });
+                        }
+                        lane.closed = true;
+                        lane.pending.clear();
+                    }
+                }
+            }
+            if woke {
+                lane.wake.wake();
+            }
+            if !lane.pending_control.is_empty() {
+                any_control_pending = true;
+            }
+        }
+        if *stopping && lanes[0].pending.is_empty() {
+            return WriterTurn::Exit(std::mem::replace(stop_result, Ok(())));
+        }
+        // Even a completely unread ordinary result lane cannot prevent
+        // a reserved receipt closure from committing and replying.
+        #[cfg(feature = "test-hooks")]
+        if lanes[0].pending_control.is_empty()
+            && let Some(dup) = duplicate_control.take()
+        {
+            lanes[0].pending_control.push_back(dup);
+        }
+        // The reserved lane does not wait for the business lane:
+        // every control request queued now is served in this pass
+        // and its answer handed over at once. Consecutive
+        // ControlRequest::Lifecycle(Persist) items on owner 0
+        // batch into one atomic store.apply_group transaction
+        // (reserve R4 / MSessionOpenBatch). An answer the owner
+        // has no room for waits in `pending_control` and stops the
+        // lane until the next pass.
+        for (idx, lane) in lanes.iter_mut().enumerate() {
+            for _ in 0..CONTROL_QUEUE {
+                if lane.closed || !lane.pending_control.is_empty() {
+                    break;
+                }
+                let next_req = if let Some(staged) = lane.staged_control.take() {
+                    Ok(staged)
+                } else {
+                    lane.crx.try_recv()
+                };
+                match next_req {
+                    Ok(ControlRequest::Lifecycle(effect))
+                        if idx == 0
+                            && group > 1
+                            && matches!(effect.effect(), Effect::Persist { .. }) =>
+                    {
+                        let mut lc_batch: Vec<(EffectId, mqttiumd_contract::command::Command)> =
+                            Vec::new();
+                        if let (eid, Effect::Persist { command }) = effect.into_parts() {
+                            lc_batch.push((eid, command));
+                        }
+                        while lc_batch.len() < group.min(CONTROL_QUEUE) {
+                            match lane.crx.try_recv() {
+                                Ok(ControlRequest::Lifecycle(more))
+                                    if matches!(more.effect(), Effect::Persist { .. }) =>
+                                {
+                                    if let (eid, Effect::Persist { command }) = more.into_parts() {
+                                        lc_batch.push((eid, command));
+                                    }
+                                }
+                                Ok(other_req) => {
+                                    lane.staged_control = Some(other_req);
+                                    break;
+                                }
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => break,
+                            }
+                        }
+                        lifecycle_group_responses_into(
+                            store,
+                            &lc_batch,
+                            events,
+                            cancel,
+                            &mut lane.pending_control,
+                        );
+                        worker_has_expiring
+                            .store(store.has_expiring_publications(), Ordering::Release);
+                        let mut woke = false;
+                        while let Some(reply) = lane.pending_control.pop_front() {
+                            match lane.cctx.try_send(reply) {
+                                Ok(()) => woke = true,
+                                Err(TrySendError::Full(reply)) => {
+                                    lane.pending_control.push_front(reply);
+                                    any_control_pending = true;
+                                    break;
+                                }
+                                Err(TrySendError::Disconnected(_)) => {
+                                    return WriterTurn::Exit(if *stopping {
+                                        std::mem::replace(stop_result, Ok(()))
+                                    } else {
+                                        store.maybe_snapshot(events, true)
+                                    });
+                                }
+                            }
+                        }
+                        if woke {
+                            lane.wake.wake();
+                        }
+                    }
+                    Ok(request) => {
+                        let _resolve_done = (idx == 0
+                            && matches!(
+                                &request,
+                                ControlRequest::Lifecycle(e)
+                                    if matches!(
+                                        e.effect(),
+                                        Effect::ResolveAndFence { .. }
+                                    )
+                            ))
+                        .then(|| ResolveCreditRelease {
+                            pending: worker_resolve_pending,
+                            wake: &lane.wake,
+                        });
+                        let reply = control_response(store, request, events, hooks, cancel, state);
+                        drop(_resolve_done);
+                        worker_has_expiring
+                            .store(store.has_expiring_publications(), Ordering::Release);
+                        #[cfg(feature = "test-hooks")]
+                        if idx == 0 {
+                            if let ControlResponse::Collected {
+                                collection,
+                                result: Ok(ReceiptCollectionReply::Applied { .. }),
+                                ..
+                            } = &reply
+                                && hooks.directory.as_ref().is_some_and(|d| {
+                                    consume_file(&d.join("duplicate-close-result"))
+                                })
+                            {
+                                let _ = events.emit(
+                                    "receipt_collection_result_duplicated",
+                                    json!({
+                                        "command_kind": "ReceiptCollection",
+                                        "details": collection_details(*collection),
+                                    }),
+                                );
+                                *duplicate_control = Some(reply.clone());
+                            }
+                            if let ControlResponse::MessageExpiry {
+                                now,
+                                after,
+                                result: Ok(_),
+                                ..
+                            } = &reply
+                                && hooks.directory.as_ref().is_some_and(|d| {
+                                    consume_file(&d.join("duplicate-next-message-expire-result"))
+                                })
+                            {
+                                let _ = events.emit(
+                                    "message_expiry_result_duplicated",
+                                    json!({
+                                        "details": message_expiry_details(*now,*after),
+                                    }),
+                                );
+                                *duplicate_control = Some(reply.clone());
+                            }
+                        }
+                        match lane.cctx.try_send(reply) {
+                            Ok(()) => lane.wake.wake(),
+                            Err(TrySendError::Full(reply)) => {
+                                lane.pending_control.push_back(reply);
+                                any_control_pending = true;
+                            }
+                            Err(TrySendError::Disconnected(_)) => {
+                                if idx == 0 {
+                                    return WriterTurn::Exit(if *stopping {
+                                        std::mem::replace(stop_result, Ok(()))
+                                    } else {
+                                        store.maybe_snapshot(events, true)
+                                    });
+                                }
+                                lane.closed = true;
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        if idx == 0 {
+                            return WriterTurn::Exit(if *stopping {
+                                std::mem::replace(stop_result, Ok(()))
+                            } else {
+                                store.maybe_snapshot(events, true)
+                            });
+                        }
+                        lane.closed = true;
+                    }
+                }
+            }
+            if lane.staged_control.is_some() {
+                any_control_pending = true;
+            }
+        }
+        if !*stopping && (lanes.len() > 1 || lanes[0].pending.is_empty()) {
+            // Consecutive Persist commands across all owners commit
+            // as one group transaction. Read-only LoadWork requests
+            // run immediately after the group commit so they see all
+            // newly committed rows without shattering the batch.
+            members.clear();
+            deferred_reads.clear();
+            type NonGroupItem = (usize, Result<(EffectId, Effect), Request>);
+            let mut other: Option<NonGroupItem> = None;
+            let mut coord_closed = false;
+            let lane_count = lanes.len();
+            if lane_count == 1 {
+                if rx_buf.len() < group {
+                    let want = group - rx_buf.len();
+                    let (_, disconnected) = lanes[0].rx.drain_into_deque(rx_buf, want);
+                    if disconnected && rx_buf.is_empty() {
+                        coord_closed = true;
+                    }
+                }
+                while members.len() < group && deferred_reads.len() < group {
+                    let Some(request) = rx_buf.pop_front() else {
+                        let (taken, disconnected) =
+                            lanes[0].rx.drain_into_deque(rx_buf, group - members.len());
+                        if taken == 0 {
+                            if disconnected {
+                                coord_closed = true;
+                            }
+                            break;
+                        }
+                        continue;
+                    };
+                    match request {
+                        Request::Effect(effect) => match effect.into_parts() {
+                            (effect, Effect::Persist { command }) if group > 1 => {
+                                members.push(Member {
+                                    owner_idx: 0,
+                                    effect,
+                                    command,
+                                });
+                            }
+                            (effect, work @ Effect::LoadWork { .. })
+                                if group > 1 && !members.is_empty() =>
+                            {
+                                deferred_reads.push((0, effect, work));
+                            }
+                            (effect, work) => {
+                                other = Some((0, Ok((effect, work))));
+                                break;
+                            }
+                        },
+                        request => {
+                            other = Some((0, Err(request)));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // Drain-first multi-owner scheduling: delivery shards
+                // (`1..lane_count`) release store references and
+                // Receive Maximum slots (`FinishDelivery`), whereas
+                // Coordinator (`0`) allocates `1..N` references per
+                // admission. Drain shards first up to `shard_budget`,
+                // reserve `coord_reserve` slots for Coordinator so
+                // publishers never starve, then backfill any unused
+                // slots from shards.
+                let shard_count = lane_count - 1;
+                let coord_reserve = (group / 8).clamp(8, 64).min(group);
+                let shard_budget = group.saturating_sub(coord_reserve);
+                let drain_shards = |lanes: &mut [OwnerLane],
+                                    members: &mut Vec<Member>,
+                                    deferred_reads: &mut Vec<(usize, EffectId, Effect)>,
+                                    other: &mut Option<NonGroupItem>,
+                                    limit: usize,
+                                    start: usize| {
+                    while members.len() < limit && deferred_reads.len() < group && other.is_none() {
+                        let mut made_progress = false;
+                        for step in 0..shard_count {
+                            if members.len() >= limit
+                                || deferred_reads.len() >= group
+                                || other.is_some()
+                            {
+                                break;
+                            }
+                            let idx = 1 + ((start + step) % shard_count);
+                            if lanes[idx].closed || !lanes[idx].pending.is_empty() {
+                                continue;
+                            }
+                            match lanes[idx].rx.try_recv() {
+                                Ok(Request::Effect(effect)) => {
+                                    made_progress = true;
+                                    match effect.into_parts() {
+                                        (effect, Effect::Persist { command }) if group > 1 => {
+                                            members.push(Member {
+                                                owner_idx: idx,
+                                                effect,
+                                                command,
+                                            });
+                                        }
+                                        (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
+                                            deferred_reads.push((idx, effect, work));
+                                        }
+                                        (effect, work) => {
+                                            *other = Some((idx, Ok((effect, work))));
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(request) => {
+                                    made_progress = true;
+                                    *other = Some((idx, Err(request)));
+                                    break;
+                                }
+                                Err(TryRecvError::Empty) => {}
+                                Err(TryRecvError::Disconnected) => {
+                                    lanes[idx].closed = true;
+                                }
+                            }
+                        }
+                        if !made_progress {
+                            break;
+                        }
+                    }
+                };
+                drain_shards(
+                    lanes,
+                    members,
+                    deferred_reads,
+                    &mut other,
+                    shard_budget,
+                    *shard_rr,
+                );
+                while lanes[0].pending.is_empty()
+                    && members.len() < group
+                    && deferred_reads.len() < group
+                    && other.is_none()
+                {
+                    match lanes[0].rx.try_recv() {
+                        Ok(Request::Effect(effect)) => match effect.into_parts() {
+                            (effect, Effect::Persist { command }) if group > 1 => {
+                                members.push(Member {
+                                    owner_idx: 0,
+                                    effect,
+                                    command,
+                                });
+                            }
+                            (effect, work @ Effect::LoadWork { .. }) if group > 1 => {
+                                deferred_reads.push((0, effect, work));
+                            }
+                            (effect, work) => {
+                                other = Some((0, Ok((effect, work))));
+                                break;
+                            }
+                        },
+                        Ok(request) => {
+                            other = Some((0, Err(request)));
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            coord_closed = true;
+                            break;
+                        }
+                    }
+                }
+                if !coord_closed && members.len() < group && other.is_none() {
+                    drain_shards(lanes, members, deferred_reads, &mut other, group, *shard_rr);
+                }
+                *shard_rr = (*shard_rr + 1) % shard_count;
+            }
+            #[cfg(feature = "test-hooks")]
+            if !members.is_empty() || !deferred_reads.is_empty() || other.is_some() {
+                hold_ordinary(hooks);
+            }
+            idle_turn = members.is_empty() && deferred_reads.is_empty() && other.is_none();
+            if !members.is_empty() {
+                group_responses_into(store, members, events, cancel, lanes);
+                members.clear();
+                worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+            }
+            for (owner_idx, effect, work) in deferred_reads.drain(..) {
+                let resp = effect_response(store, effect, work, events, hooks, cancel, state);
+                lanes[owner_idx].pending.push_back(resp);
+            }
+            match other {
+                Some((owner_idx, Err(Request::Stop))) => {
+                    if owner_idx == 0 {
+                        *stop_result = store.maybe_snapshot(events, true);
+                        lanes[0].pending.push_back(Response::Stopped);
+                        *stopping = true;
+                    } else {
+                        lanes[owner_idx].pending.push_back(Response::Stopped);
+                    }
+                }
+                Some((owner_idx, Err(request))) => {
+                    let resp = business_response(store, request, events, hooks, cancel, state);
+                    lanes[owner_idx].pending.push_back(resp);
+                    worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+                }
+                Some((owner_idx, Ok((effect, work)))) => {
+                    let resp = effect_response(store, effect, work, events, hooks, cancel, state);
+                    lanes[owner_idx].pending.push_back(resp);
+                    worker_has_expiring.store(store.has_expiring_publications(), Ordering::Release);
+                }
+                None => {}
+            }
+            if !*stopping {
+                let _ = store.maybe_snapshot(events, false);
+            }
+            if coord_closed && lanes[0].pending.is_empty() {
+                return WriterTurn::Exit(store.maybe_snapshot(events, true));
+            }
+            // All request lanes signal `requests`. Any reply produced
+            // in this turn is published on the next loop pass before waiting.
+            if idle_turn && !coord_closed && !any_control_pending && !stalled {
+                return WriterTurn::Wait {
+                    timeout: idle,
+                    stalled: false,
+                };
+            }
+        }
+        if stalled && idle_turn {
+            // Wake immediately if another unblocked owner submits a
+            // request, while still retrying the stalled reply lane
+            // within 1 ms (D8).
+            return WriterTurn::Wait {
+                timeout: Duration::from_millis(1),
+                stalled: true,
+            };
+        }
+        WriterTurn::Again
     }
 }
 
