@@ -1410,9 +1410,10 @@ impl World {
             .backlog
             .pop_front()
             .ok_or("choice not enabled: the backlog is empty")?;
-        runtime.wake.wake();
         let outcome = format!("took {client}");
+        // Sent first, then signalled, as `Acceptor::spawn` does.
         self.accepted.push_back((client, stream));
+        runtime.wake.wake();
         Ok(outcome)
     }
 
