@@ -2124,7 +2124,27 @@ impl Owner {
     /// Whether the last applied transition absorbed its input: it applied
     /// `Change::Nothing` and emitted no effect, as for a result the owner
     /// judged stale, repeated or no longer retained. Nothing waits on such
-    /// a step.
+    /// a step. `false` claims nothing: a step that cannot prove it absorbed
+    /// its input, or that was not applied, reads `false`.
+    ///
+    /// Every step of the owner (`step*`, `step_shard_inline_committed`,
+    /// `step_shard_qos0`) resets it first, so it describes only the most
+    /// recent step: a caller reads it before anything that can step this
+    /// owner again (ADR 0073).
+    ///
+    /// ```
+    /// use mqttiumd_core::contract::effects::Input;
+    /// use mqttiumd_core::contract::step::{StepOutcome, TurnGrant};
+    /// use mqttiumd_core::owner::Owner;
+    ///
+    /// /// Whether the step of `input` may have moved on work that waits.
+    /// fn moved_on(owner: &mut Owner, input: Input, grant: TurnGrant) -> bool {
+    ///     let outcome = owner.step(input, grant);
+    ///     // Read at once, before anything can step the owner again.
+    ///     let absorbed = owner.last_step_absorbed();
+    ///     matches!(outcome, StepOutcome::Applied { .. }) && !absorbed
+    /// }
+    /// ```
     #[must_use]
     pub fn last_step_absorbed(&self) -> bool {
         self.last_step_absorbed

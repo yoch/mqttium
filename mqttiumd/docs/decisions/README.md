@@ -87,6 +87,7 @@ its source; a test fails when the register and the records drift apart.
 | [0070](0070-effect-offer-and-refusal-identity.md) | Accepted | Lifetime-invariant `EffectOffer` with crate-private constructor, run-time `EffectId` check in `EffectOffer::submit_with`, and public `OwnedEffect::new` | Contract, core, lab, runtime |
 | [0071](0071-undecided-store-answers-and-session-open-resolution.md) | Accepted | Typed `Applied`/`Settled`/`UnknownCause` invariants, operator-only `attempt_may_have_committed`, and one budgeted prompt `ResolveAndFence` probe (`0x00` / `0x88` / `0x03` / silent fallback) for undecided session opens | Store API, stores, core, runtime |
 | [0072](0072-lot14-loom-and-trace-evidence-seams.md) | Proposed | Lot 14 test-only `cfg(loom)` and `model-trace` seams excluded from `dist`/`release` and pure crates, NDJSON `mqttiumd-trace/v1` schema versioning, and ADR 0044 Runtime-tier placement | Runtime (`mqttiumd`) |
+| [0073](0073-owner-step-absorption-hint.md) | Proposed | `Owner::last_step_absorbed`: true only for an applied `Change::Nothing` with no effect, reset by every step entry, read before anything can step the owner again; undecided self-transitions are absorbed | Core, runtime |
 
 What each record leaves open is tracked in
 [`../reception/open-conditions.md`](../reception/open-conditions.md).
