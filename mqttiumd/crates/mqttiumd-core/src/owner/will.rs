@@ -307,6 +307,13 @@ impl Owner {
                 Verdict::Transition(CommandPhase::RejectedCertain),
                 StoreOutcome::RejectedCertain(_),
             ) => (CommandPhase::RejectedCertain, None, true),
+            // Undecided again: the phase stays and no deadline or
+            // resolution changes, so the answer is absorbed.
+            (Verdict::Transition(CommandPhase::Indeterminate), _)
+                if flight.in_flight.phase == CommandPhase::Indeterminate =>
+            {
+                return Ok(Some(super::Change::Nothing));
+            }
             (Verdict::Transition(CommandPhase::Indeterminate), _) => {
                 return Ok(Some(changed(Change::Await {
                     phase: CommandPhase::Indeterminate,

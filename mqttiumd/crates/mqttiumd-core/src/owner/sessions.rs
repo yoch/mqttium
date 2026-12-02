@@ -883,12 +883,19 @@ impl Owner {
                     .map(Some)
             }
             (Verdict::Transition(CommandPhase::Indeterminate), _) => {
+                let prompt = (flight.prompt == Prompt::Probing(effect)).then_some(Prompt::Spent);
+                // Undecided again, with no prompt to spend: the phase stays
+                // and no deadline, resolution or prompt changes, so the
+                // answer is absorbed.
+                if prompt.is_none() && flight.in_flight.phase == CommandPhase::Indeterminate {
+                    return Ok(Some(super::Change::Nothing));
+                }
                 Ok(Some(changed(Change::Await {
                     operation,
                     phase: CommandPhase::Indeterminate,
                     deadline: None,
                     resolution: None,
-                    prompt: (flight.prompt == Prompt::Probing(effect)).then_some(Prompt::Spent),
+                    prompt,
                 })))
             }
             _ => Err(IMPOSSIBLE),
