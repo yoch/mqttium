@@ -2297,6 +2297,7 @@ impl Runtime<'_> {
         // count of barrier answers, and whether it is still valid.
         let mut barrier: Option<(u64, bool)> = None;
         let mut barriers_sent = self.control_barriers_answered;
+        let mut peers_reported = false;
         loop {
             self.writer_results()?;
             if self.shards.is_some() {
@@ -2307,8 +2308,11 @@ impl Runtime<'_> {
             self.drain_inputs()?;
             self.dispatch()?;
             let status = self.owner.session_status();
-            let complete = (self.shards.is_none() || self.peers.is_empty())
-                && !status.lifecycle_pending
+            // A peer still in the table has not finished its close: its
+            // session end (a DISCONNECT's expiry override included) is
+            // queued only when it does. In every mode, plain, TLS or
+            // sharded, completion waits for it.
+            let settled = !status.lifecycle_pending
                 && status.retired_flights == 0
                 && self.sessions.values().all(|session| {
                     session.expiry == SessionExpiry::Never
@@ -2330,6 +2334,16 @@ impl Runtime<'_> {
                 && self.frames.is_empty()
                 && self.timers.is_empty()
                 && self.owner.outbox().is_empty();
+            if settled && !self.peers.is_empty() && !peers_reported {
+                peers_reported = true;
+                self.events
+                    .emit(
+                        "shutdown_peers_retiring",
+                        json!({"details": {"peers": self.peers.len()}}),
+                    )
+                    .map_err(event_failure)?;
+            }
+            let complete = settled && self.peers.is_empty();
             let answered =
                 barrier.is_some_and(|(target, _)| self.control_barriers_answered >= target);
             let mut barrier_holds = false;
@@ -2386,6 +2400,7 @@ impl Runtime<'_> {
                         "in_flight": self.inflight.len()+self.lifecycle_inflight.len(),
                         "closing_inputs": self.closing_inputs.len(),
                         "control_barrier_pending": barrier.is_some(),
+                        "peers": self.peers.len(),
                     },
                 });
                 if let Some((pending, _)) = self.owner.lifecycle_dispatch() {
