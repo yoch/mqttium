@@ -26,15 +26,17 @@ in the initial `EffectOffer` API:
 
 ## Decision
 
-1. **Lifetime-invariant, crate-private offer and decision tokens**:
-   - `EffectOffer<'a>`, `OfferAccepted<'a>`, and `OfferRefused<'a>` carry
-     `PhantomData<fn(&'a ()) -> &'a ()>` (invariant in `'a`).
+1. **Lifetime-invariant offer and decision tokens with restricted construction**:
+   - `EffectOffer<'a>`, `OfferAccepted<'a>`, and `OfferRefused<'a>` are public
+     types that carry `PhantomData<fn(&'a ()) -> &'a ()>` (invariant in `'a`).
    - `EffectOffer::new` is `pub(crate)` in `mqttiumd-contract`; `OfferAccepted`
      and `OfferRefused` have private fields and can be built only by
      `EffectOffer`'s terminal methods (`accept`, `accept_mut`, `refuse`,
      `submit_with`).
-   - External code cannot forge an offer or decision token, nor substitute a
-     decision from another offer or lifetime.
+   - Slot binding holds through three properties working together: private
+     construction, at most one offer passed to each `EffectSink::offer` call,
+     and lifetime invariance in `'a` — so external code cannot forge an offer
+     or decision token or substitute a decision from another lifetime.
 2. **Checked by-value bridge (`EffectOffer::submit_with`)**:
    - `submit_with` copies `offered = effect.id()` before invoking the adapter
      closure.

@@ -53,24 +53,29 @@ operational and protocol problems surfaced during Lot 13 consolidation:
   - Settled replies never require a write.
   - Read errors and receipt-room exhaustion precede medium failures; SQLite
     begins a group transaction (`Begin`) before recognizing members inside that
-    transaction and may roll back staging reads/writes on `Read(_)`.
+    transaction and distinguishes a group abandoned before commit from a failed
+    commit (`group.rs`: failed metadata staging rolls back and returns
+    `Read(_)`; a declared failing medium returns `FailingMedium`; an actual
+    `COMMIT` error returns `Commit`, and `TransactionLost` covers a group whose
+    transaction state was lost).
   - `RevisionExhausted` precedes `FailingMedium`.
   - A batch or command that needs no write keeps its own answers on both a
     declared failing medium and an injected WAL frame write failure (never
     masked by `UnknownCause::Commit`).
-  - When a batch genuinely requires a write and fails to commit, every member
-    answers `Commit` (or `TransactionLost` for an SQLite group).
-- **Operator-only triage helper**: `UnknownCause` exposes
+  - When a batch genuinely requires a write and fails at commit, every member
+    answers `Commit` (or `TransactionLost` if the SQLite transaction was lost).
+- **Operator-only triage helper (pending implementation on `dev/lot14`)**:
+  `UnknownCause` will expose
   `pub const fn attempt_may_have_committed(self) -> bool` returning `false` for
   `Begin`, `Read(_)`, `NoReceiptRoom`, `RevisionExhausted`, and `FailingMedium`,
   and `true` conservatively for `Commit` and `TransactionLost`. The bounded
   `Level::Ops` event `store_result_undecided` (keyed by finite typed command
-  kind and cause) carries `attempt_may_have_committed` (conservatively `true`
+  kind and cause) will carry `attempt_may_have_committed` (conservatively `true`
   when a test hook withholds an answer). `mqttiumd-core` does not inspect
   `UnknownCause` or this helper; wire decisions never depend on attempt-local
   diagnostics.
 
-### 2. Undecided session opens (Option III with fallback I)
+### 2. Undecided session opens (Option III with fallback I — pending implementation on `dev/lot14`)
 
 - **No speculative refusal while `Indeterminate`**: The broker never transmits
   `CONNACK 0x88` (MQTT 5.0) or `0x03` (MQTT 3.1.1) while a session open's
@@ -90,7 +95,10 @@ operational and protocol problems surfaced during Lot 13 consolidation:
   - Prompt probes are admitted under a shared bounded writer budget (accounting
     for SQLite `resolve_and_fence` opening `BEGIN IMMEDIATE` even on
     `FailingMedium`, where one failed batch of 16 opens can otherwise fan out
-    to 16 individual transactions).
+    to 16 individual transactions). Under sustained writer pressure, the
+    one-shot probe may still miss the 3 s `connect_deadline`, in which case the
+    peer falls back cleanly to silent close while reconciliation completes in
+    background.
   - Any subsequent unresolved attempts retain the 10 s `resolution_delay`
     backoff, and undecided resolve answers are logged under the bounded
     `store_result_undecided` event with kind `resolve`.
@@ -107,19 +115,24 @@ operational and protocol problems surfaced during Lot 13 consolidation:
   - Still undecided, or `connect_deadline` expires first -> **silent close**
     (fallback I) while the core finishes background reconciliation of the
     original operation.
-- **Committed Will after abnormal pre-CONNACK close**: Consistent with
-  [ADR 0059](0059-disconnect-durability-boundary.md) and `MQTT-3.1.2-8`, the
-  commit is the durability boundary. If an open with a Will committed before
-  the originating socket closed abnormally without receiving CONNACK, the core
-  suppresses the late CONNACK and the runtime submits `EndSessionWill` guarded
-  by `opened_by = changed_by`, publishing that attachment's Will once without
+- **Committed Will across abnormal pre-CONNACK close (both orderings)**:
+  Consistent with [ADR 0059](0059-disconnect-durability-boundary.md) and
+  `MQTT-3.1.2-8`, the commit is the durability boundary regardless of whether
+  the queued open commits **before** or **after** its originating socket closes
+  abnormally without receiving CONNACK. In both orderings, the core suppresses
+  the late CONNACK and the runtime submits `EndSessionWill` guarded by
+  `opened_by = changed_by`, publishing that attachment's Will once without
   affecting any replacement attachment.
 
 ### 3. Deferred candidate: non-executed outcome class (Option IV)
 
-On a persistent storage outage (`FailingMedium`, `NoReceiptRoom`,
-`RevisionExhausted`), `ResolveAndFence` requires a receipt slot and durable
-write and therefore remains undecided, leaving clients with silent close at 3 s.
+On a persistent storage outage where no receipt exists yet, writing a new fence
+receipt in `ResolveAndFence` requires receipt capacity and a durable write
+(`FailingMedium`, `NoReceiptRoom`, `RevisionExhausted`) and therefore remains
+undecided, leaving clients with silent close at 3 s. (Note: `resolve_and_fence`
+checks any existing receipt first — e.g. `mqttiumd-store-sqlite/src/lib.rs` —
+so a previously committed open can still resolve from its receipt even when
+receipt capacity is exhausted.)
 Adding a third `StoreOutcome` class (*certainly not executed, not recorded*) to
 return immediate `0x88` / `0x03` without a fence write is **deferred as a proof
 candidate for Lot 14 Slice 2** (`MSessionOpenBatch`). It may be reopened only if
@@ -131,25 +144,27 @@ over Option III + I.
 
 ## Verification
 
-- `Applied` / `Settled` / `UnknownCause` invariants and precedence:
+- **Implemented and verified at `c09f12c6` (`Applied` / `Settled` / `UnknownCause`):**
   - Compile-fail doctests in `crates/mqttiumd-store-api/src/lib.rs`.
   - Cross-store differential precedence tests in
     `crates/mqttiumd-store-volatile/tests/undecided_precedence.rs` and
     injected WAL frame-failure test in
     `crates/mqttiumd-store-volatile/src/log.rs`.
+- **Pending implementation and verification on `dev/lot14`:**
   - Per-store tests for `UnknownCause::attempt_may_have_committed` (pinning a
     failed receipt read on a previously committed operation, a durable commit
     whose call returned an error, and conservative `true` for withheld answers).
-- Session open resolution & Will boundary (implemented on `dev/lot14`):
   - Codec tests admitting MQTT 5.0 `0x88` and pinning MQTT 3.1.1 `0x03` for
     `Fenced`.
   - Core and runtime tests for the one-shot prompt `ResolveAndFence` (both
     triggers, `0x00` on committed open, `0x88` / `0x03` on fenced open, silent
-    close when still undecided, and shared writer budget under a storm).
-  - Mixed-group race test: committed-but-unanswered Will open racing the 3 s
-    deadline against a subscriber and a same-`ClientID` reconnect, verifying
-    one Will publication for the old attachment, the replacement Will intact,
-    and no late CONNACK on the replacement socket.
+    close when still undecided or past 3 s under pressure, and shared writer
+    budget under a storm).
+  - Mixed-group race witnesses covering **both orderings** (open committed
+    before close and queued open committed after close) against a subscriber
+    and a same-`ClientID` reconnect, verifying one Will admission for the old
+    attachment, its late CONNACK suppressed, and the replacement attachment and
+    Will intact.
 
 ## Consequences
 
