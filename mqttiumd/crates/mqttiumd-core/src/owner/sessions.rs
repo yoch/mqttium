@@ -26,17 +26,26 @@ pub const MAX_CONCURRENT_SESSION_OPENS: usize = 16;
 /// (ADR 0071). A failed group of opens would otherwise ask the store for as
 /// many resolutions at once, each a write transaction of its own on a
 /// medium that is failing. An open whose prompt resolution finds them all
-/// unanswered has none: it is resolved after the resolution delay.
+/// unanswered keeps its permission and tries again after the open
+/// resolution delay: in a transient failure every open of the group still
+/// gets its answer, a few at a time. While no place frees, the retries
+/// emit no resolution: one deadline per waiting open per open delay, and at
+/// most [`MAX_CONCURRENT_SESSION_OPENS`] opens wait. A prompt resolution
+/// left unanswered frees its place at the next deadline of its open, after
+/// the full resolution delay.
 pub const PROMPT_OPEN_RESOLUTIONS: usize = 4;
 
 /// The one prompt resolution a session open may have (ADR 0071): either
 /// its first deadline, which falls after the open resolution delay, or an
-/// undecided answer, whichever comes first, spends it.
+/// undecided answer, whichever comes first, spends it when a place among
+/// the [`PROMPT_OPEN_RESOLUTIONS`] is free; otherwise the open keeps it and
+/// tries again at its next deadline, after the open resolution delay.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Prompt {
     /// Not an open: every resolution waits the resolution delay.
     Never,
-    /// An open neither trigger has reached.
+    /// An open whose prompt resolution is still to come: no trigger
+    /// reached it yet, or none found a free place.
     Allowed,
     /// The prompt `ResolveAndFence`, still unanswered: it counts against
     /// [`PROMPT_OPEN_RESOLUTIONS`].
@@ -885,13 +894,14 @@ impl Owner {
             _ => Err(IMPOSSIBLE),
         }
     }
-    /// Spends the prompt resolution of an open: a `ResolveAndFence` if
-    /// fewer than [`PROMPT_OPEN_RESOLUTIONS`] are unanswered, none
-    /// otherwise, and in both cases a deadline after the full resolution
-    /// delay in place of the one armed, so a deadline already armed can no
-    /// longer resolve it promptly. The writer serves the lifecycle
-    /// commands of the owner in order: the resolution cannot overtake the
-    /// open it resolves.
+    /// Spends the prompt resolution of an open when fewer than
+    /// [`PROMPT_OPEN_RESOLUTIONS`] are unanswered: a `ResolveAndFence`, and
+    /// a deadline after the full resolution delay. Otherwise the open keeps
+    /// its permission and gets a deadline after the open resolution delay,
+    /// at which it tries again. Either deadline replaces the one armed, so
+    /// an earlier deadline resolves nothing. The writer serves the
+    /// lifecycle commands of the owner in order: the resolution cannot
+    /// overtake the open it resolves.
     fn plan_prompt_resolution(
         &self,
         flight: &Flight,
@@ -904,13 +914,13 @@ impl Owner {
             .iter()
             .filter(|f| matches!(f.prompt, Prompt::Probing(_)))
             .count();
-        let (resolution, prompt) = if probing < PROMPT_OPEN_RESOLUTIONS {
+        let (resolution, prompt, delay) = if probing < PROMPT_OPEN_RESOLUTIONS {
             let effect = draft.emit(|| Effect::ResolveAndFence { operation })?;
-            (Some(effect), Prompt::Probing(effect))
+            (Some(effect), Prompt::Probing(effect), self.resolution_delay)
         } else {
-            (None, Prompt::Spent)
+            (None, Prompt::Allowed, self.open_resolution_delay)
         };
-        let deadline = self.arm_deadline(draft)?;
+        let deadline = self.arm_deadline_after(delay, draft)?;
         Ok(changed(Change::Await {
             operation,
             phase,
@@ -3433,63 +3443,145 @@ mod tests {
             }
         }
 
-        /// A group of opens answered undecided together, as a failed group
-        /// commit answers them, asks for at most
-        /// `PROMPT_OPEN_RESOLUTIONS` prompt resolutions; the others, and
-        /// every deadline armed first, wait the full delay.
-        #[test]
-        fn a_failed_group_of_opens_asks_for_a_bounded_number_of_prompt_resolutions() {
-            let mut owner = prompt_world(32);
+        /// Sixteen opens in flight, each answered undecided as a failed
+        /// group commit answers them, and the prompt resolutions those
+        /// answers asked for, with the deadline each open armed.
+        fn failed_group(owner: &mut Owner) -> (Vec<Flight>, Vec<(EffectId, OperationId)>) {
             let opens = u64::try_from(MAX_CONCURRENT_SESSION_OPENS).unwrap();
             for connection in 1..=opens {
-                open(&mut owner, connection, connection.to_string().as_bytes());
+                open(owner, connection, connection.to_string().as_bytes());
             }
             assert_eq!(owner.lifecycle_count(), MAX_CONCURRENT_SESSION_OPENS);
             let flights: Vec<Flight> = owner.lifecycle.to_vec();
             let mut prompt = Vec::new();
             for flight in &flights {
                 let out = reply(
-                    &mut owner,
+                    owner,
                     flight.in_flight.answers.persist_id(),
                     flight.command.operation,
                     StoreOutcome::PendingOrUnknown,
                 );
-                prompt.extend(resolutions(&out));
-                assert_eq!(armed(&out), [DELAY], "each open waits the full delay");
+                let probes = resolutions(&out);
+                // A probing open waits the full delay; one that found no
+                // place tries again after the open delay.
+                let expected = if probes.is_empty() { OPEN_DELAY } else { DELAY };
+                assert_eq!(armed(&out), [expected]);
+                prompt.extend(probes);
+                assert!(probing(owner) <= PROMPT_OPEN_RESOLUTIONS);
             }
             assert_eq!(prompt.len(), PROMPT_OPEN_RESOLUTIONS);
             for flight in &flights {
                 let token = flight.in_flight.deadline().expect("armed");
-                assert!(deadline(&mut owner, token).is_empty(), "stale");
+                assert!(deadline(owner, token).is_empty(), "stale");
             }
-            // The answers of the prompt resolutions free their places, but
-            // the opens that found none have spent their permission.
-            for (effect, operation) in &prompt {
-                let out = reply(
-                    &mut owner,
-                    *effect,
-                    *operation,
-                    StoreOutcome::PendingOrUnknown,
-                );
-                assert!(out.is_empty(), "{out:?}");
+            (flights, prompt)
+        }
+        fn probing(owner: &Owner) -> usize {
+            owner
+                .lifecycle
+                .iter()
+                .filter(|f| matches!(f.prompt, Prompt::Probing(_)))
+                .count()
+        }
+        /// Fires the deadline each waiting open (`Allowed`) holds now, and
+        /// returns the prompt resolutions it emitted.
+        fn waiting_deadlines(owner: &mut Owner) -> Vec<(EffectId, OperationId)> {
+            let waiting: Vec<DeadlineToken> = owner
+                .lifecycle
+                .iter()
+                .filter(|f| f.prompt == Prompt::Allowed)
+                .map(|f| f.in_flight.deadline().expect("armed"))
+                .collect();
+            let mut probes = Vec::new();
+            for token in waiting {
+                let out = deadline(owner, token);
+                let emitted = resolutions(&out);
+                let expected = if emitted.is_empty() {
+                    OPEN_DELAY
+                } else {
+                    DELAY
+                };
+                assert_eq!(armed(&out), [expected]);
+                probes.extend(emitted);
+                assert!(probing(owner) <= PROMPT_OPEN_RESOLUTIONS);
             }
-            assert!(
+            probes
+        }
+
+        /// A transient failure of a group of sixteen opens: four prompt
+        /// resolutions at once, the others as their answers free places,
+        /// at the open delay. Every open gets exactly one, none is lost,
+        /// never more than `PROMPT_OPEN_RESOLUTIONS` are unanswered, and
+        /// all are answered within four open delays.
+        #[test]
+        fn a_failed_group_of_opens_gets_every_prompt_resolution_a_few_at_a_time() {
+            let mut owner = prompt_world(32);
+            let (flights, mut pending) = failed_group(&mut owner);
+            let mut per_open = BTreeMap::<OperationId, usize>::new();
+            let mut rounds = 0;
+            while !pending.is_empty() {
+                rounds += 1;
+                for (effect, operation) in core::mem::take(&mut pending) {
+                    *per_open.entry(operation).or_default() += 1;
+                    let fenced = reply(
+                        &mut owner,
+                        effect,
+                        operation,
+                        StoreOutcome::RejectedCertain(RejectReason::Fenced),
+                    );
+                    assert_eq!(refusal(&fenced), Some(0x88));
+                }
+                pending = waiting_deadlines(&mut owner);
+            }
+            assert_eq!(
+                rounds,
+                MAX_CONCURRENT_SESSION_OPENS / PROMPT_OPEN_RESOLUTIONS
+            );
+            assert_eq!(owner.lifecycle_count(), 0, "every open answered");
+            assert_eq!(per_open.len(), flights.len());
+            assert!(per_open.values().all(|count| *count == 1), "{per_open:?}");
+        }
+
+        /// The prompt resolutions stay unanswered: the waiting opens try
+        /// again at each open delay and emit nothing while no place frees.
+        /// The full delay frees the four places (their opens resolved again
+        /// as every later time); the waiting opens then get theirs.
+        #[test]
+        fn opens_wait_for_a_place_while_the_prompt_resolutions_stay_unanswered() {
+            let mut owner = prompt_world(32);
+            let (_, first) = failed_group(&mut owner);
+            for _ in 0..3 {
+                assert!(waiting_deadlines(&mut owner).is_empty());
+            }
+            let waiting = MAX_CONCURRENT_SESSION_OPENS - PROMPT_OPEN_RESOLUTIONS;
+            let allowed = || {
                 owner
                     .lifecycle
                     .iter()
-                    .all(|flight| flight.prompt == Prompt::Spent)
-            );
-            let mut later = 0;
-            for flight in flights {
-                let token = flight_of(&owner, flight.connection.get())
-                    .in_flight
-                    .deadline()
+                    .filter(|f| f.prompt == Prompt::Allowed)
+                    .count()
+            };
+            assert_eq!(allowed(), waiting);
+            for (_, operation) in &first {
+                let token = owner
+                    .lifecycle
+                    .iter()
+                    .find(|f| f.in_flight.operation == *operation)
+                    .and_then(|f| f.in_flight.deadline())
                     .expect("armed");
-                later += resolutions(&deadline(&mut owner, token)).len();
+                let retry = deadline(&mut owner, token);
+                assert_eq!(resolutions(&retry).len(), 1, "a later resolution");
+                assert_eq!(armed(&retry), [DELAY]);
             }
-            assert_eq!(
-                later, MAX_CONCURRENT_SESSION_OPENS,
-                "one each after the delay"
+            assert_eq!(probing(&owner), 0, "the places are free");
+            let second = waiting_deadlines(&mut owner);
+            assert_eq!(second.len(), PROMPT_OPEN_RESOLUTIONS);
+            assert!(second.iter().all(|probe| !first.contains(probe)));
+            assert!(
+                second
+                    .iter()
+                    .all(|(_, op)| first.iter().all(|(_, earlier)| earlier != op)),
+                "an open gets one prompt resolution"
             );
         }
 
