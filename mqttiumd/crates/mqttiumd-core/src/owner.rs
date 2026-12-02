@@ -1236,6 +1236,10 @@ pub struct Owner {
     /// Conservative hint: false only when the last applied transition provably
     /// could not make new outbound pub/sub work ready for its target session.
     last_step_may_unblock_work: bool,
+    /// Set when the last applied transition was `Change::Nothing` and
+    /// emitted no effect: its input (a stale, repeated or unretained
+    /// result, for one) was absorbed.
+    last_step_absorbed: bool,
     /// If the last applied `PublicationAdmitted` / `RejectedCertain` resolved
     /// one or more inline claims (or unclaimed targets) that may still have
     /// ready work, holds the first target inline and any additional targets in
@@ -1486,6 +1490,7 @@ impl Owner {
             pending_admissions: 0,
             last_observed_puback_ignored: false,
             last_step_may_unblock_work: true,
+            last_step_absorbed: false,
             last_inline_ready_target: None,
             last_inline_ready_extra: alloc::vec::Vec::new(),
             session_qos2_exchanges: usize::try_from(config.session_qos2_exchanges.get())
@@ -2116,6 +2121,15 @@ impl Owner {
         self.last_step_may_unblock_work
     }
 
+    /// Whether the last applied transition absorbed its input: it applied
+    /// `Change::Nothing` and emitted no effect, as for a result the owner
+    /// judged stale, repeated or no longer retained. Nothing waits on such
+    /// a step.
+    #[must_use]
+    pub fn last_step_absorbed(&self) -> bool {
+        self.last_step_absorbed
+    }
+
     /// First target session of an inline-claimed admission whose resolution may
     /// have left ready work to re-arm.
     #[must_use]
@@ -2279,6 +2293,7 @@ impl Owner {
         };
         self.last_observed_puback_ignored = false;
         self.last_step_may_unblock_work = true;
+        self.last_step_absorbed = false;
         self.last_inline_ready_target = None;
         if !self.last_inline_ready_extra.is_empty() {
             self.last_inline_ready_extra.clear();
@@ -2452,6 +2467,7 @@ impl Owner {
         let mut accepted = 0;
         let effect_count = draft.effects.count;
         if effect_count > 0 {
+            self.last_step_absorbed = false;
             if let Some(sink) = direct_sink {
                 match self
                     .outbox
@@ -4652,6 +4668,7 @@ impl Owner {
             Change::Will(change) => self.apply_will(*change)?,
             Change::Nothing => {
                 self.last_step_may_unblock_work = false;
+                self.last_step_absorbed = true;
             }
             Change::MessageClock(now) => {
                 self.message_now = Some(now);

@@ -639,6 +639,7 @@ impl Owner {
     ) -> ShardStepOutcome {
         self.last_observed_puback_ignored = false;
         self.last_step_may_unblock_work = true;
+        self.last_step_absorbed = false;
         self.last_inline_ready_target = None;
         if !self.last_inline_ready_extra.is_empty() {
             self.last_inline_ready_extra.clear();
