@@ -8984,7 +8984,13 @@ fn a_queued_refusal_survives_past_connect_deadline_until_flushed() {
         let mut eof = [0u8; 1];
         refused_client.set_read_timeout(Some(PATIENCE)).unwrap();
         until(runtime, |r| !r.peers.contains_key(&refused));
-        assert_eq!(refused_client.read(&mut eof).unwrap_or(0), 0);
+        // An orderly end only: the client sent nothing on the socket, so
+        // nothing unread can turn the close into a reset, and a timeout is
+        // no end of stream.
+        match refused_client.read(&mut eof) {
+            Ok(0) => {}
+            other => panic!("end of stream after the refusal, got {other:?}"),
+        }
     });
 }
 
@@ -9023,11 +9029,13 @@ fn overlapping_takeovers_preserve_incumbent_disconnect_0x8e() {
         until(runtime, |r| !r.peers.contains_key(&incumbent));
         inc_client.set_read_timeout(Some(PATIENCE)).unwrap();
         let mut extra = [0u8; 1];
-        assert_eq!(
-            inc_client.read(&mut extra).unwrap_or(0),
-            0,
-            "exactly one DISCONNECT 0x8e before EOF"
-        );
+        // An orderly end only: the incumbent's client sent nothing on the
+        // socket, so nothing unread can turn the close into a reset, and a
+        // timeout is no end of stream.
+        match inc_client.read(&mut extra) {
+            Ok(0) => {}
+            other => panic!("exactly one DISCONNECT 0x8e before EOF, got {other:?}"),
+        }
     });
 }
 
