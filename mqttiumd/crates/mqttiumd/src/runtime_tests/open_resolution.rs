@@ -1888,6 +1888,91 @@ fn a_will_wake_survives_a_nested_drain_that_absorbs_its_duplicate() {
     });
 }
 
+/// A repeated undecided answer of a Will that is already undecided changes
+/// nothing, so it moves no work: with a publication really waiting for
+/// the one exchange credit (held by a write receipt), the second copy is
+/// no credit progress and retries no deferred packet. The answer is the
+/// writer's own: the store's answer to the Will's publication withheld.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_repeated_undecided_answer_of_a_will_is_no_credit_progress() {
+    let controls = Directory::new();
+    with_runtime_clock_hooks(
+        1,
+        Arc::new(crate::session_time::SystemClock::new().unwrap()),
+        Hooks {
+            directory: Some(controls.0.clone()),
+            pause: vec![],
+        },
+        |runtime, directory| {
+            let (publisher, _publishing) = connected(runtime, b"undecided-waiter");
+            let (_receipts, lane) = std::sync::mpsc::sync_channel(net::WRITTEN_SLOTS);
+            let _real = std::mem::replace(
+                &mut runtime.peers.get_mut(&publisher).unwrap().io.written,
+                lane.into(),
+            );
+            for id in 1..=2u8 {
+                runtime
+                    .packet(publisher, 0x32, vec![0, 1, b't', 0, id, 0, b'v'])
+                    .unwrap();
+            }
+            until(runtime, |r| {
+                business_packets(&r.deferred_inputs, publisher) == 1
+                    && r.capacity_waiters == 1
+                    && r.inflight.is_empty()
+            });
+
+            let (generation, mut client) = peer(runtime);
+            runtime
+                .connect(
+                    generation,
+                    will_connect(b"undecided-will", SessionExpiry::Never),
+                )
+                .unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            std::fs::write(controls.0.join("drop-next-will-admission-result"), b"").unwrap();
+            runtime.close(generation, "keep_alive").unwrap();
+            let undecided = withheld_will_answer(runtime, |reply| {
+                matches!(reply, StoreReply::Outcome(StoreOutcome::PendingOrUnknown))
+            });
+            let ControlResponse::Lifecycle {
+                operation: will, ..
+            } = undecided
+            else {
+                unreachable!("a Lifecycle answer");
+            };
+
+            // The first copy makes the Will undecided.
+            relay_control_reply(runtime, undecided.clone());
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            until(runtime, |r| {
+                r.control_inputs.is_empty() && r.deferred_retries == 0 && r.inflight.is_empty()
+            });
+            assert!(runtime.owner.will_operation_is_live(will));
+            assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
+            assert_eq!(runtime.capacity_waiters, 1);
+            // Any later credit progress reads a later clock.
+            thread::sleep(Duration::from_millis(2));
+            let credit = runtime.credit_progress;
+            let status = runtime.owner.will_status();
+            let dispatch = runtime.owner.will_dispatch();
+
+            relay_control_reply(runtime, undecided);
+            runtime.drain_inputs().unwrap();
+            assert!(runtime.owner.will_operation_is_live(will));
+            assert_eq!(runtime.owner.will_status(), status);
+            assert_eq!(runtime.owner.will_dispatch(), dispatch);
+            assert_eq!(runtime.credit_progress, credit, "no credit progress");
+            assert_eq!(runtime.deferred_retries, 0, "no deferred packet retried");
+            assert_eq!(business_packets(&runtime.deferred_inputs, publisher), 1);
+            assert_eq!(runtime.capacity_waiters, 1);
+            assert!(core_faults(directory).is_empty());
+        },
+    );
+}
+
 /// Shutdown hears every lifecycle answer before it calls itself complete.
 /// A late `Persist` answer settles a detach while the writer still
 /// executes its resolution; nothing else is left to do. Shutdown must not

@@ -668,6 +668,33 @@ mod tests {
             1
         );
     }
+    /// An undecided answer of a Will already undecided is a self-transition
+    /// that changes no deadline and no resolution: it is absorbed.
+    #[test]
+    fn a_repeated_undecided_will_answer_is_absorbed() {
+        let mut owner = world();
+        let effects = page(&mut owner, &intent(9));
+        let (effect, operation, _) = submitted(&effects);
+        let undecided = || Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        };
+        assert!(apply(&mut owner, undecided()).is_empty());
+        assert!(!owner.last_step_absorbed(), "the Will becomes undecided");
+        let flight = owner.wills.flight.clone();
+        assert_eq!(
+            flight.as_ref().map(|f| f.in_flight.phase),
+            Some(CommandPhase::Indeterminate)
+        );
+        let dispatch = owner.will_dispatch();
+        assert!(apply(&mut owner, undecided()).is_empty());
+        assert!(owner.last_step_absorbed(), "the copy changes nothing");
+        assert!(!owner.last_step_may_unblock_work());
+        assert_eq!(owner.wills.flight, flight);
+        assert_eq!(owner.will_dispatch(), dispatch);
+        assert!(owner.will_operation_is_live(operation));
+    }
     #[test]
     fn an_old_page_cannot_create_a_second_admission_after_its_result() {
         let mut owner = world();

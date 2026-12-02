@@ -3424,6 +3424,59 @@ mod tests {
             assert_eq!(owner.lifecycle_count(), 1, "reconciled in the background");
         }
 
+        /// An undecided answer of an open already undecided, that spends
+        /// no prompt, is a self-transition changing no deadline, no
+        /// resolution and no prompt: it is absorbed. The undecided answer
+        /// of the prompt resolution itself still spends the prompt.
+        #[test]
+        fn a_repeated_undecided_open_answer_is_absorbed() {
+            let mut owner = prompt_world(2);
+            open(&mut owner, 1, b"repeated");
+            let flight = flight_of(&owner, 1).clone();
+            let operation = flight.command.operation;
+            let persist = flight.in_flight.answers.persist_id();
+            let probe = reply(
+                &mut owner,
+                persist,
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            let [(effect, _)] = resolutions(&probe)[..] else {
+                panic!("one prompt resolution: {probe:?}");
+            };
+            assert!(!owner.last_step_absorbed());
+            let undecided = flight_of(&owner, 1).clone();
+            let again = reply(
+                &mut owner,
+                persist,
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            assert!(again.is_empty(), "{again:?}");
+            assert!(owner.last_step_absorbed(), "the copy changes nothing");
+            assert!(!owner.last_step_may_unblock_work());
+            assert_eq!(flight_of(&owner, 1), &undecided);
+
+            let spent = reply(
+                &mut owner,
+                effect,
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            assert!(spent.is_empty(), "{spent:?}");
+            assert!(!owner.last_step_absorbed(), "the prompt is spent");
+            assert_eq!(flight_of(&owner, 1).prompt, Prompt::Spent);
+            let spent_flight = flight_of(&owner, 1).clone();
+            reply(
+                &mut owner,
+                effect,
+                operation,
+                StoreOutcome::PendingOrUnknown,
+            );
+            assert!(owner.last_step_absorbed(), "a spent prompt is spent once");
+            assert_eq!(flight_of(&owner, 1), &spent_flight);
+        }
+
         /// A fenced open is refused as Server unavailable, a capacity
         /// refusal keeps 0x97 and any other lifecycle rejection 0x80.
         #[test]
