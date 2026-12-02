@@ -757,3 +757,161 @@ coord
         world.executed_text()
     );
 }
+
+/// The kinds of the journal's records, in order.
+fn journal_kinds(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|row| row["kind"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Whether the journal records the run refused for `code`.
+fn journals_refusal(dir: &Path, code: &str) -> bool {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|row| row["kind"] == "startup_or_runtime_refused" && row["details"]["code"] == code)
+}
+
+/// The coordinator waits for the writer's first recovery page, which the
+/// writer, never stepped, does not publish. The cancel flag is set 15 ms
+/// into the wait: as `startup_reply` checks it every 10 ms, the
+/// coordinator returns at the 20 ms poll, not before and not at the
+/// wait's 10 s deadline, and fails with `startup_cancelled`, which the
+/// stop path journals; no clock was announced.
+#[test]
+fn a_cancel_during_a_start_up_wait_is_seen_at_the_next_poll() {
+    let dir = Directory::new("cancel-recovery");
+    let schedule = "
+mqttiumd-replay/v1 scenario=cancel-recovery k=0 store=sqlite
+writer
+coord
+coord
+advance 15
+cancel
+";
+    let world = world(&dir.0, schedule);
+    try_run(&world, schedule, &no_actions()).unwrap();
+    {
+        let world = world.borrow();
+        assert!(!world.enabled(Actor::Coord), "5 ms to the next poll");
+        world.clock.advance(Duration::from_millis(4));
+        assert!(!world.enabled(Actor::Coord), "1 ms to the next poll");
+        world.clock.advance(Duration::from_millis(1));
+        assert!(world.enabled(Actor::Coord), "at the 20 ms poll");
+    }
+    let rest = "
+mqttiumd-replay/v1 scenario=cancel-recovery k=0 store=sqlite
+coord
+stop-run
+writer
+writer
+writer
+poll
+";
+    try_run(&world, rest, &no_actions()).unwrap();
+    let world = world.borrow();
+    let outcomes = world.outcomes();
+    assert_eq!(
+        outcomes[3..],
+        [
+            "advance 15 # virtual +15ms",
+            "cancel # cancel set",
+            "coord # at a poll, cancelled; exit err startup_cancelled",
+            "stop-run # stop path exit err startup_cancelled",
+            "writer # again",
+            "writer # again",
+            "writer # exit ok; 2 unread by the coordinator",
+            "poll # the stop wait polls again",
+        ],
+        "{}",
+        world.executed_text()
+    );
+    assert!(
+        matches!(&world.stop_result, Some(Err(failure)) if failure.code == "startup_cancelled")
+    );
+    assert!(journals_refusal(&dir.0, "startup_cancelled"));
+    let kinds = journal_kinds(&dir.0);
+    assert!(
+        !kinds
+            .iter()
+            .any(|kind| kind == "message_expiry_clock" || kind == "receipt_policy"),
+        "{kinds:?}"
+    );
+}
+
+/// The cancel flag is set once the coordinator's registration is
+/// answered and applied: as in `run_inner`, the clocks and the receipt
+/// policy are announced, then the check before the listener's binding
+/// fails with `startup_cancelled`, which the stop path journals after
+/// them. No client can connect.
+#[test]
+fn a_cancel_after_the_registration_is_seen_after_the_clocks_are_announced() {
+    let dir = Directory::new("cancel-registered");
+    let schedule = "
+mqttiumd-replay/v1 scenario=cancel-registered k=0 store=sqlite
+writer
+coord
+coord
+writer
+writer
+coord
+coord
+writer
+advance 1
+coord
+cancel
+advance 1
+coord
+connect A
+";
+    let world = world(&dir.0, schedule);
+    let refused = try_run(&world, schedule, &no_actions()).unwrap_err();
+    assert_eq!(refused, "A cannot connect: the run does not listen (Register)");
+    let rest = "
+mqttiumd-replay/v1 scenario=cancel-registered k=0 store=sqlite
+stop-run
+writer
+writer
+poll
+";
+    try_run(&world, rest, &no_actions()).unwrap();
+    let world = world.borrow();
+    let outcomes = world.outcomes();
+    assert_eq!(
+        outcomes[9..],
+        [
+            "coord # registering; pause 1ms",
+            "cancel # cancel set",
+            "advance 1 # virtual +1ms",
+            "coord # registered; exit err startup_cancelled",
+            "connect A # FAILED: A cannot connect: the run does not listen (Register)",
+            "stop-run # stop path exit err startup_cancelled",
+            "writer # by signal; again",
+            "writer # exit ok; 1 unread by the coordinator",
+            "poll # the stop wait polls again",
+        ],
+        "{}",
+        world.executed_text()
+    );
+    assert!(
+        matches!(&world.stop_result, Some(Err(failure)) if failure.code == "startup_cancelled")
+    );
+    let kinds = journal_kinds(&dir.0);
+    let at = |wanted: &str| kinds.iter().position(|kind| kind == wanted);
+    let refused = kinds
+        .iter()
+        .position(|kind| kind == "startup_or_runtime_refused")
+        .expect("the cancellation is journalled");
+    assert!(journals_refusal(&dir.0, "startup_cancelled"));
+    for announced in ["message_expiry_clock", "receipt_policy"] {
+        assert!(
+            at(announced).is_some_and(|at| at < refused),
+            "{announced} precedes the refusal: {kinds:?}"
+        );
+    }
+}

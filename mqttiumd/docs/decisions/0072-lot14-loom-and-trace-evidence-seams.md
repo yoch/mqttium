@@ -207,8 +207,10 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   commits, the lanes and their `Wake`s (pending bits and their
   consumption), the reactor threads, the client TCP sockets and the journal.
   An actor is stepped only when it is enabled (ready, its real wake pending,
-  its time-out reached, its pause over, or a lane it blocks on holding an
-  item, losing its sender or reaching its deadline).
+  its time-out reached, its pause over, a lane it blocks on holding an
+  item, losing its sender or reaching its deadline, or, the coordinator
+  waiting for the writer's answer at start-up, the first of its 10 ms
+  polls after the cancel flag was set).
 - **What a transport expectation observes.** A schedule waits for a named
   transport fact by a bounded passive observation (it takes nothing, wakes
   nobody, runs no step and moves no time) and never for the transport in

@@ -16,10 +16,14 @@
 //! receipt registration (`Input::MaintainReceipts`, then
 //! `registration_pass` until the owner's collection is ready, a pause of
 //! 1 ms between passes), then the shards and their readiness, taken in
-//! shard order, each with its own deadline, then `announce_clocks`. Only
+//! shard order, each with its own deadline, then `announce_clocks`, then
+//! the check of the cancel flag that precedes the listener's binding. Only
 //! then does the run listen: a client can connect, and the acceptor
 //! publishes at most four accepted transports, as the product's lane
-//! holds. The served loop is `turn_at` then `after_pass`, as
+//! holds. A wait for the writer's answer to a recovery page or a
+//! collection returns every 10 ms of the virtual clock to check the cancel
+//! flag, as `startup_reply` does; `cancel` sets it as the stop signal
+//! would. The served loop is `turn_at` then `after_pass`, as
 //! `runtime/start.rs` calls them; the replay leaves out its counters. Not
 //! stepped: the binding of the listener and the readiness records of the
 //! journal (`sqlite_configuration`, `ready`, `will_capabilities`).
@@ -104,6 +108,10 @@ const COLLECTION_WAIT: Duration = Duration::from_secs(10);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(30);
 const SHARD_READY_WAIT: Duration = Duration::from_secs(30);
 
+/// The longest a start-up wait for the writer's answer (`startup_reply`)
+/// blocks before it checks the cancel flag again.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
 /// The product's acceptor publishes at most this many accepted transports
 /// the coordinator has not taken (`Acceptor::spawn`).
 const ACCEPTED_SLOTS: usize = 4;
@@ -142,8 +150,13 @@ enum State {
     /// Paused, with nothing to wake it, until `until`.
     Sleeping { until: Instant },
     /// Blocked receiving on a lane until `deadline` (the coordinator's
-    /// start-up waits).
-    Receiving { deadline: Instant },
+    /// start-up waits). A wait that `startup_reply` makes (`polls`, the
+    /// instant it began) returns every `CANCEL_POLL` to check the cancel
+    /// flag.
+    Receiving {
+        deadline: Instant,
+        polls: Option<Instant>,
+    },
     /// Held by the start-up seam before it registers.
     Held,
     /// Ended; it has no step any more.
@@ -307,6 +320,9 @@ pub(super) struct World {
     /// The bound of a passive wait for a transport fact.
     pub(super) patience: Duration,
     pub(super) clients: BTreeMap<String, Client>,
+    /// The instant of the virtual clock at which the schedule set the
+    /// cancel flag during start-up (`cancel`).
+    cancelled_at: Option<Instant>,
     /// The lines of the schedule not executed yet.
     pending: VecDeque<String>,
     executed: Vec<Executed>,
@@ -400,6 +416,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         coord_phase: CoordPhase::Boot,
         coord_state: State::Receiving {
             deadline: boot_deadline,
+            polls: None,
         },
         coord_exit: None,
         recovery: super::start::Recovery::default(),
@@ -420,6 +437,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         accepted: VecDeque::new(),
         patience: PATIENCE,
         clients: BTreeMap::new(),
+        cancelled_at: None,
         pending: VecDeque::new(),
         executed: Vec::new(),
         stop_result: None,
@@ -710,6 +728,12 @@ impl World {
             ["expect", "closed", client] => self.expect_closed(client),
             ["expect", "untouched", client] => self.expect_untouched(client),
             ["expect", "written", client, kind] => self.expect_written(client, kind),
+            ["cancel"] => {
+                // As the stop signal sets it while the coordinator starts.
+                self.cancel.store(true, Ordering::Relaxed);
+                self.cancelled_at = Some(crate::mono::now());
+                Ok("cancel set".into())
+            }
             ["keep-shard-senders"] => {
                 self.keep_shard_senders = true;
                 Ok("kept when the shards are built".into())
@@ -751,8 +775,32 @@ impl World {
                 self.wake_of(actor).is_some_and(Wake::is_pending) || crate::mono::now() >= until
             }
             State::Sleeping { until } => crate::mono::now() >= until,
-            State::Receiving { deadline } => self.can_receive() || crate::mono::now() >= deadline,
+            State::Receiving { deadline, polls } => {
+                self.can_receive()
+                    || crate::mono::now() >= deadline
+                    || self.cancel_seen(polls, deadline)
+            }
         }
+    }
+
+    /// Whether a start-up wait that began at `polls` has returned to see
+    /// the cancel flag: at its first poll, every `CANCEL_POLL` from its
+    /// start and at its deadline, at or after the flag was set.
+    fn cancel_seen(&self, polls: Option<Instant>, deadline: Instant) -> bool {
+        let Some(since) = polls else {
+            return false;
+        };
+        if !self.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let set = self.cancelled_at.unwrap_or(since);
+        let after = set.saturating_duration_since(since).as_nanos();
+        let poll = CANCEL_POLL.as_nanos();
+        let polls_before = u32::try_from(after.div_ceil(poll)).unwrap_or(u32::MAX);
+        let seen_at = since
+            .checked_add(CANCEL_POLL.saturating_mul(polls_before))
+            .map_or(deadline, |at| at.min(deadline));
+        crate::mono::now() >= seen_at
     }
 
     fn state(&self, actor: Actor) -> State {
@@ -811,7 +859,13 @@ impl World {
                 }
             }
             State::Held => "released; ".into(),
-            State::Receiving { .. } if !self.can_receive() => "at its deadline; ".into(),
+            State::Receiving { deadline, .. } if !self.can_receive() => {
+                if crate::mono::now() >= deadline {
+                    "at its deadline; ".into()
+                } else {
+                    "at a poll, cancelled; ".into()
+                }
+            }
             _ => String::new(),
         }
     }
@@ -1013,8 +1067,10 @@ impl World {
             Err(failure) => return self.coord_fails(failure),
         }
         self.coord_phase = CoordPhase::Recovered;
+        let now = crate::mono::now();
         self.coord_state = State::Receiving {
-            deadline: crate::mono::now() + BOOT_WAIT,
+            deadline: now + BOOT_WAIT,
+            polls: Some(now),
         };
         Ok("recovery asked".into())
     }
@@ -1094,7 +1150,10 @@ impl World {
             Err(failure) => return self.coord_fails(failure),
         }
         self.coord_phase = CoordPhase::Collected;
-        self.coord_state = State::Receiving { deadline };
+        self.coord_state = State::Receiving {
+            deadline,
+            polls: Some(crate::mono::now()),
+        };
         Ok("closed receipts asked".into())
     }
 
@@ -1175,13 +1234,15 @@ impl World {
         Ok(outcome)
     }
 
-    /// The clocks and the receipt policy announced, then the run listens:
-    /// a client can connect and the acceptor runs.
+    /// The clocks and the receipt policy announced, then the cancel flag
+    /// checked before the listener is bound, then the run listens: a client
+    /// can connect and the acceptor runs. As in `run_inner`, a cancel set
+    /// after the registration does not suppress the announcements.
     fn coord_listens(&mut self) -> ActionResult {
         let runtime = self.runtime.as_mut().ok_or("no runtime")?;
-        let announced = super::start::check_startup_cancel(&self.cancel).and_then(|()| {
+        let announced =
             super::start::announce_clocks(runtime, &self.events, self.limits, self.collect_closed)
-        });
+                .and_then(|()| super::start::check_startup_cancel(&self.cancel));
         if let Err(failure) = announced {
             return self.coord_fails(failure);
         }
@@ -1244,6 +1305,7 @@ impl World {
         self.next_ready = 0;
         self.coord_state = State::Receiving {
             deadline: crate::mono::now() + SHARD_READY_WAIT,
+            polls: None,
         };
         Ok(format!("{} shards built", self.k))
     }
@@ -1259,7 +1321,7 @@ impl World {
     /// in order is taken; the first failure, a lost sender or a passed
     /// deadline ends the coordinator. Once all are taken, the run listens.
     fn coord_shards_ready(&mut self) -> ActionResult {
-        let State::Receiving { mut deadline } = self.coord_state else {
+        let State::Receiving { mut deadline, .. } = self.coord_state else {
             return Err("the coordinator awaits no readiness".into());
         };
         let mut taken = Vec::new();
@@ -1279,7 +1341,10 @@ impl World {
                     return self.coord_fails(Failure::plain("shard_startup_deadline"));
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.coord_state = State::Receiving { deadline };
+                    self.coord_state = State::Receiving {
+                        deadline,
+                        polls: None,
+                    };
                     return Ok(format!("readiness of shard {} taken", taken.join(", ")));
                 }
             }
@@ -1623,7 +1688,7 @@ fn describe(state: State) -> String {
     match state {
         State::Waiting { until } => format!("waiting, {}ms to go", to_go(until)),
         State::Sleeping { until } => format!("paused, {}ms to go", to_go(until)),
-        State::Receiving { deadline } => {
+        State::Receiving { deadline, .. } => {
             format!("receiving, its deadline {}ms away", to_go(deadline))
         }
         other => format!("{other:?}"),
