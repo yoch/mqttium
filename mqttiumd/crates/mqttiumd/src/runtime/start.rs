@@ -244,7 +244,7 @@ pub(super) fn finish_threaded(
             steps.reach(events, "writer_stop_accepted");
         }
         drain(writer, &mut steps);
-        thread::sleep(Duration::from_millis(2));
+        crate::delivery_shard::stop_wait_pause();
     }
     #[cfg(test)]
     if let Some(seam) = AT_WRITER_DEADLINE.with(|seam| seam.borrow_mut().take()) {

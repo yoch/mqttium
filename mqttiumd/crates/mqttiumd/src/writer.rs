@@ -875,6 +875,10 @@ pub struct Writer {
     /// (`Self::close_shard_lanes`).
     shard_closers: Vec<ShardLaneCloser>,
     handle: Option<JoinHandle<Result<(), Failure>>>,
+    /// A stepped writer's exit, recorded where its thread would return it:
+    /// such a writer has finished once it is recorded.
+    #[cfg(test)]
+    stepped: Option<crate::delivery_shard::SteppedExit>,
 }
 
 #[cfg(test)]
@@ -1034,7 +1038,7 @@ impl Writer {
         storage_mode: StorageMode,
         extra_owners: usize,
     ) -> Result<(Self, WriterStart), Failure> {
-        Self::unspawned(
+        let (mut writer, start) = Self::unspawned(
             path,
             events,
             hooks,
@@ -1044,7 +1048,16 @@ impl Writer {
             require_existing,
             storage_mode,
             extra_owners,
-        )
+        )?;
+        writer.stepped = Some(Arc::default());
+        Ok((writer, start))
+    }
+
+    /// Where the caller of a stepped writer records the result of its
+    /// last step's `WriterTurn::Exit`, as the thread returns it.
+    #[cfg(test)]
+    pub(crate) fn stepped_exit_cell(&self) -> crate::delivery_shard::SteppedExit {
+        Arc::clone(self.stepped.as_ref().expect("a stepped writer"))
     }
 
     /// The owners' side of the writer and what its thread starts from.
@@ -1140,6 +1153,8 @@ impl Writer {
                 shard_handles,
                 shard_closers,
                 handle: None,
+                #[cfg(test)]
+                stepped: None,
             },
             WriterStart {
                 path,
@@ -1160,9 +1175,21 @@ impl Writer {
         ))
     }
     pub fn is_finished(&self) -> bool {
+        #[cfg(test)]
+        if let Some(exit) = &self.stepped {
+            return exit.lock().unwrap().is_some();
+        }
         self.handle.as_ref().is_none_or(|h| h.is_finished())
     }
     pub fn join_finished(&mut self) -> Result<(), Failure> {
+        #[cfg(test)]
+        if let Some(exit) = &self.stepped {
+            return exit
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Err(Failure::plain("writer_not_finished")));
+        }
         if self.is_finished() {
             if let Some(h) = self.handle.take() {
                 h.join().map_err(|_| Failure::plain("writer_panicked"))??;
@@ -1326,6 +1353,12 @@ impl WriterLoop {
     #[cfg(test)]
     pub(crate) fn requests(&self) -> &crate::wake::Wake {
         &self.requests
+    }
+
+    /// The replies published to the coordinator that it has not read.
+    #[cfg(test)]
+    pub(crate) fn coordinator_replies_queued(&self) -> usize {
+        self.lanes[0].rtx.queued()
     }
 
     /// One pass of the writer's loop. It never blocks on its lanes: where

@@ -2210,6 +2210,12 @@ impl ReadyQueue {
         }
     }
 
+    /// Whether the connection `id` is queued as ready, without taking it.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, id: u64) -> bool {
+        self.queue.lock().is_ok_and(|queue| queue.contains(&id))
+    }
+
     pub(crate) fn drain_into(&self, out: &mut Vec<u64>) {
         if !self.has_pending.load(Ordering::Acquire) {
             return;
@@ -2397,6 +2403,14 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn socket_reads(&self) -> usize {
         self.core.socket_reads.load(Ordering::Relaxed)
+    }
+
+    /// Whether nothing was ever handed to this transport for writing: no
+    /// frame queued and none taken by the reactor.
+    #[cfg(test)]
+    pub(crate) fn outgoing_untouched(&self) -> bool {
+        let outgoing = self.core.outgoing.lock().unwrap();
+        outgoing.queue.is_empty() && outgoing.sent_seen == 0
     }
 
     /// Packets the transport has queued for the coordinator.

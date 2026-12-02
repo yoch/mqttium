@@ -363,6 +363,40 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    /// What a test runs in place of one 2 ms sleep of a stop wait of its
+    /// thread (`stop_wait_pause`): a replay steps its actors there.
+    pub(crate) static STOP_WAIT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One poll interval of a stop wait: the coordinator waiting for a shard
+/// or the writer to finish sleeps 2 ms between two checks.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn stop_wait_pause() {
+    thread::sleep(Duration::from_millis(2));
+}
+
+/// One poll interval of a stop wait, or what a test runs in its place.
+#[cfg(test)]
+pub(crate) fn stop_wait_pause() {
+    let seam = STOP_WAIT.with(|seam| seam.borrow_mut().take());
+    match seam {
+        Some(mut seam) => {
+            seam();
+            STOP_WAIT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(seam);
+                }
+            });
+        }
+        None => thread::sleep(Duration::from_millis(2)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
     /// A defect a test plants in `ShardPool::request_stop` of its thread:
     /// the shard of this owner is asked to stop and not woken.
     pub(crate) static STOP_WITHOUT_KICK: std::cell::Cell<Option<LogicalOwnerId>> =
@@ -374,16 +408,24 @@ thread_local! {
     /// What a test does, without blocking, in a shard pass of its thread
     /// at the first `Empty` of the coordinator's lane, right before the
     /// shard reads its `stop` flag: after the barrier of
-    /// `ShardTest::ArmAfterEmpty`, if one is armed.
-    pub(crate) static AFTER_FIRST_EMPTY: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+    /// `ShardTest::ArmAfterEmpty`, if one is armed. Only the pass of the
+    /// shard of the given owner runs it.
+    pub(crate) static AFTER_FIRST_EMPTY: std::cell::RefCell<Option<AfterFirstEmpty>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Runs the action of `AFTER_FIRST_EMPTY`, if a test set one.
+/// The shard whose first `Empty` runs the action, and the action
+/// (`AFTER_FIRST_EMPTY`).
 #[cfg(all(test, feature = "test-hooks"))]
-fn after_first_empty() {
+pub(crate) type AfterFirstEmpty = (LogicalOwnerId, Box<dyn FnMut()>);
+
+/// Runs the action of `AFTER_FIRST_EMPTY` if a test set one for `owner`.
+#[cfg(all(test, feature = "test-hooks"))]
+fn after_first_empty(owner: LogicalOwnerId) {
     AFTER_FIRST_EMPTY.with(|point| {
-        if let Some(action) = point.borrow_mut().as_mut() {
+        if let Some((scoped, action)) = point.borrow_mut().as_mut()
+            && *scoped == owner
+        {
             action();
         }
     });
@@ -409,7 +451,15 @@ struct ShardClient {
     stop: SyncArc<SyncAtomicBool>,
     wake: crate::wake::Wake,
     handle: Option<JoinHandle<Result<(), Failure>>>,
+    /// A stepped shard's exit, recorded where its thread would return it.
+    #[cfg(test)]
+    exit: SteppedExit,
 }
+
+/// Where a shard or writer run by a test, without its thread, records the
+/// result its thread would have returned.
+#[cfg(test)]
+pub(crate) type SteppedExit = Arc<std::sync::Mutex<Option<Result<(), Failure>>>>;
 
 /// A failed [`ShardPool::spawn`]: its failure, and the pool of the shards
 /// it had started, which the caller stops and joins like any pool
@@ -435,6 +485,9 @@ pub(crate) struct ShardStart {
     /// The first shard waits on it before it registers (`STARTUP_SEAM`).
     #[cfg(test)]
     hold: Option<mpsc::Receiver<()>>,
+    /// Where a stepped shard records its exit for the pool.
+    #[cfg(test)]
+    exit: SteppedExit,
 }
 
 impl ShardStart {
@@ -454,6 +507,8 @@ impl ShardStart {
             ready_tx,
             #[cfg(test)]
             hold,
+            #[cfg(test)]
+                exit: _,
         } = self;
         #[cfg(test)]
         if let Some(hold) = hold {
@@ -522,12 +577,15 @@ pub(crate) struct SteppedShard {
     /// Its readiness was sent: registration is over, once and for all.
     registered: bool,
     exit: Option<Result<(), Failure>>,
+    /// Its pool's copy of `exit`, read by `ShardPool::shutdown_reporting`.
+    exit_cell: SteppedExit,
 }
 
 #[cfg(test)]
 impl SteppedShard {
     fn new(start: ShardStart, ready: mpsc::Receiver<Result<(), Failure>>) -> Self {
         Self {
+            exit_cell: Arc::clone(&start.exit),
             notices: Arc::clone(&start.notices),
             wake: start.store_handle.wake.clone(),
             start: Some(start),
@@ -568,6 +626,7 @@ impl SteppedShard {
                 stop,
                 ready_tx,
                 hold: _,
+                exit: _,
             } = self.start.take().expect("a shard not started");
             let mut worker = DeliveryShardWorker::new(
                 owner,
@@ -628,6 +687,7 @@ impl SteppedShard {
     fn finish(&mut self, result: Result<(), Failure>) {
         self.worker = None;
         self.ready_tx = None;
+        *self.exit_cell.lock().unwrap() = Some(result.clone());
         self.exit = Some(result);
     }
 
@@ -814,6 +874,8 @@ impl ShardPool {
                     ShardInbox::new(shard_wake.clone(), crate::writer::QUEUE, limits.frames);
                 let (ready_tx, ready_rx) = mpsc::sync_channel(1);
                 let stop = SyncArc::new(SyncAtomicBool::new(false));
+                #[cfg(test)]
+                let exit: SteppedExit = Arc::default();
 
                 let Ok(owner) = Owner::new_delivery_shard(shard_owner_config, outbox, shard_limits)
                 else {
@@ -834,6 +896,8 @@ impl ShardPool {
                     ready_tx,
                     #[cfg(test)]
                     hold,
+                    #[cfg(test)]
+                    exit: Arc::clone(&exit),
                 };
                 let spawned = if fail_spawn {
                     Err(())
@@ -854,6 +918,8 @@ impl ShardPool {
                     stop,
                     wake: shard_wake,
                     handle,
+                    #[cfg(test)]
+                    exit,
                 });
             }
 
@@ -1221,6 +1287,13 @@ impl ShardPool {
         self.send_to(shard_idx, CoordToShard::Test(test));
     }
 
+    /// Room left in the coordinator's lane to shard `shard_idx`, read
+    /// without taking anything.
+    #[cfg(test)]
+    pub(crate) fn coordinator_lane_room(&self, shard_idx: usize) -> usize {
+        COORD_CHANNEL_CAP.saturating_sub(self.shards[shard_idx].tx.queued())
+    }
+
     /// The cancellation the shards read, as production sets it at stop.
     #[cfg(test)]
     pub(crate) fn cancel_for_test(&self) -> Arc<AtomicBool> {
@@ -1280,6 +1353,23 @@ impl ShardPool {
         let mut first_err = None;
         let mut left_running = false;
         for shard in &mut self.shards {
+            // A stepped shard has no thread: the exit it recorded is what
+            // its join would return.
+            #[cfg(test)]
+            if shard.handle.is_none() {
+                let exit = Arc::clone(&shard.exit);
+                while exit.lock().unwrap().is_none() && Instant::now() < deadline {
+                    stop_wait_pause();
+                }
+                match exit.lock().unwrap().take() {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        first_err.get_or_insert(err);
+                    }
+                    None => left_running = true,
+                }
+                continue;
+            }
             if let Some(handle) = shard.handle.take() {
                 while !handle.is_finished() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(2));
@@ -2184,7 +2274,7 @@ impl DeliveryShardWorker {
                     let _ = reached.send(());
                     let _ = release.recv();
                 }
-                after_first_empty();
+                after_first_empty(worker.owner.id());
             },
             #[cfg(all(loom, test))]
             false,

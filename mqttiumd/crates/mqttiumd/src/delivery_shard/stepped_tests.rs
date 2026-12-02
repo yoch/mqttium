@@ -257,20 +257,23 @@ fn a_message_and_a_stop_arriving_at_the_first_empty_are_both_seen() {
     let reached = Rc::new(std::cell::Cell::new(false));
     let point_reached = Rc::clone(&reached);
     AFTER_FIRST_EMPTY.with(|point| {
-        *point.borrow_mut() = Some(Box::new(move || {
-            if point_reached.replace(true) {
-                return;
-            }
-            let shard = &pool.shards[0];
-            assert!(
-                shard
-                    .tx
-                    .try_send(CoordToShard::Test(ShardTest::Mark(Arc::clone(&flag))))
-                    .is_ok()
-            );
-            shard.stop.store(true, SyncOrdering::Release);
-            shard.wake.wake();
-        }));
+        *point.borrow_mut() = Some((
+            LogicalOwnerId::new(1),
+            Box::new(move || {
+                if point_reached.replace(true) {
+                    return;
+                }
+                let shard = &pool.shards[0];
+                assert!(
+                    shard
+                        .tx
+                        .try_send(CoordToShard::Test(ShardTest::Mark(Arc::clone(&flag))))
+                        .is_ok()
+                );
+                shard.stop.store(true, SyncOrdering::Release);
+                shard.wake.wake();
+            }),
+        ));
     });
     let mut passes = Vec::new();
     while stepped.shards[0].exit().is_none() {

@@ -7961,6 +7961,9 @@ mod sink;
 mod start;
 pub use start::run;
 
+#[cfg(all(test, not(loom)))]
+#[path = "runtime_tests/replay/mod.rs"]
+mod replay;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;

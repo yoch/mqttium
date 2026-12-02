@@ -570,6 +570,49 @@ impl<T> Signalled<T> {
     }
 }
 
+/// What a lane holds, read under its lock: nothing is taken or signalled.
+#[cfg(test)]
+fn queued_in<T>(shared: &LaneShared<T>) -> usize {
+    shared.inner.lock().map_or(0, |inner| inner.queue.len())
+}
+
+#[cfg(test)]
+impl<T> LaneReceiver<T> {
+    /// Whether a blocking receive would return now: the lane holds an item
+    /// or has no sender left. Nothing is taken.
+    pub(crate) fn ready_to_receive(&self) -> bool {
+        self.shared.has_items.load(LaneOrdering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl<T> LaneSender<T> {
+    /// What the lane holds, without taking it.
+    pub(crate) fn queued(&self) -> usize {
+        queued_in(&self.shared)
+    }
+}
+
+#[cfg(test)]
+impl<T> Signalled<T> {
+    /// What the lane holds, without taking it.
+    pub(crate) fn queued(&self) -> usize {
+        self.sender.queued()
+    }
+}
+
+/// A second sender of the same lane, signalling the same consumer: what a
+/// test keeps of a producer that outlives the one it copies.
+#[cfg(test)]
+impl<T> Clone for Signalled<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+}
+
 /// A bounded lane whose consumer waits on `wake`.
 #[must_use]
 pub fn signalled<T>(slots: usize, wake: &Wake) -> (Signalled<T>, LaneReceiver<T>) {
