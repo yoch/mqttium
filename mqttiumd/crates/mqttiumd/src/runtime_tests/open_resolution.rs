@@ -1745,6 +1745,7 @@ fn a_late_answer_of_a_published_will_moves_no_will_work() {
 /// Serves the runtime until the writer answers the live Will flight with a
 /// reply `wanted` selects, and keeps that answer back: every other control
 /// answer is applied.
+#[cfg(feature = "test-hooks")]
 fn withheld_will_answer(
     runtime: &mut Runtime<'_>,
     wanted: impl Fn(&StoreReply) -> bool,
