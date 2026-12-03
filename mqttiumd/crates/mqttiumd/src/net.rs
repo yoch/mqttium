@@ -1025,6 +1025,9 @@ pub(super) struct ConnCore {
     changed: Condvar,
     #[cfg(test)]
     pause_progress: AtomicBool,
+    /// A test holds the task's reading of the socket (`hold_input_for_test`).
+    #[cfg(test)]
+    input_held: AtomicBool,
     #[cfg(test)]
     progress_waiting: AtomicBool,
     /// `recv` calls on the socket, counted for the tests of the read turn.
@@ -1431,6 +1434,8 @@ impl ConnCore {
             changed: Condvar::new(),
             #[cfg(test)]
             pause_progress: AtomicBool::new(false),
+            #[cfg(test)]
+            input_held: AtomicBool::new(false),
             #[cfg(test)]
             progress_waiting: AtomicBool::new(false),
             #[cfg(test)]
@@ -3334,13 +3339,6 @@ impl Connection {
         (packets, writes, ended)
     }
 
-    /// Asks the reactor for one more run of this transport's task and
-    /// waits, at most `patience`, until a run that began after the request
-    /// has ended idle with no frame queued for writing, or the task has
-    /// finished. Settled, everything handed to the transport before the call
-    /// was written and reported, and every byte its reactor had seen read
-    /// and published. A run with nothing to do changes nothing: the
-    /// reactor makes such runs on its own. `Err`: what was still moving.
     /// The acknowledgements this transport routed to its shard and the
     /// shard has not taken.
     #[cfg(test)]
@@ -3351,37 +3349,43 @@ impl Connection {
             .map_or(0, |route| route.acks.pending.load(Ordering::Acquire))
     }
 
+    /// Waits, at most `patience`, until this transport rests or has
+    /// finished: no run of its task asked for, queued or in progress, the
+    /// last one ended idle, and no frame waits in its output queue unless
+    /// a test holds it there. It asks nothing of the reactor, drains no
+    /// lane and wakes nobody: a frame left queued with no run asked for
+    /// keeps it from resting, as it keeps the peer from reading it.
     #[cfg(test)]
-    pub(crate) fn settle_for_test(&self, patience: Duration) -> Result<usize, String> {
+    pub(crate) fn settle_for_test(&self, patience: Duration) -> Result<(), String> {
         let started = Instant::now();
-        let mut requests = 0usize;
         loop {
             if self.core.link.is_finished() {
-                return Ok(requests);
+                return Ok(());
             }
-            let (before, _) = self.core.link.settled_runs();
-            self.core.link.notify();
-            requests += 1;
-            loop {
-                if self.core.link.is_finished() {
-                    return Ok(requests);
+            if self.core.link.rests() {
+                let outgoing = self.core.outgoing.lock().unwrap();
+                if outgoing.queue.is_empty() || outgoing.held.is_some() {
+                    return Ok(());
                 }
-                let (runs, idle) = self.core.link.settled_runs();
-                if runs > before {
-                    let queued = self.core.outgoing.lock().unwrap().queue.len();
-                    if idle && queued == 0 {
-                        return Ok(requests);
-                    }
-                    break;
-                }
-                if started.elapsed() > patience {
-                    return Err(format!("no run of the transport within {patience:?}"));
-                }
-                std::thread::sleep(Duration::from_micros(100));
             }
             if started.elapsed() > patience {
-                return Err(format!("the transport still moved after {patience:?}"));
+                let queued = self.core.outgoing.lock().unwrap().queue.len();
+                return Err(format!(
+                    "the transport did not rest within {patience:?} ({queued} frames queued)"
+                ));
             }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Holds this transport's reading of its socket while `hold`: what the
+    /// peer sends stays in the kernel. Released, the task is asked to run,
+    /// as the readiness it did not serve would run it.
+    #[cfg(test)]
+    pub(crate) fn hold_input_for_test(&self, hold: bool) {
+        self.core.input_held.store(hold, Ordering::SeqCst);
+        if !hold {
+            self.core.link.notify();
         }
     }
 
@@ -5196,7 +5200,13 @@ impl Driven for Task {
                 return Err(code);
             }
         }
-        progress |= self.input_turn(scratch)?;
+        #[cfg(test)]
+        let input_held = self.core.input_held.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let input_held = false;
+        if !input_held {
+            progress |= self.input_turn(scratch)?;
+        }
         let stalled = self.stalled.as_ref().is_some_and(|s| !s.is_empty());
         Ok(Turn {
             progress,
@@ -5284,9 +5294,12 @@ thread_local! {
     /// while reported written.
     pub(crate) static LOSE_NEXT_QOS1_PUBLISH: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// A defect a test plants in the same transports: every PUBLISH is
+    /// written with its DUP flag cleared, a redelivery included.
+    pub(crate) static CLEAR_DUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The planted `LOSE_NEXT_QOS1_PUBLISH`, taken once.
+/// The planted `LOSE_NEXT_QOS1_PUBLISH`, taken once, and `CLEAR_DUP`.
 #[cfg(test)]
 fn lose_qos1_publish(mut frame: Write) -> Write {
     let qos1_publish = frame
@@ -5296,6 +5309,10 @@ fn lose_qos1_publish(mut frame: Write) -> Write {
     if qos1_publish && LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.replace(false)) {
         frame.bytes = FrameBytes::from(vec![0xd0, 0x00]);
         frame.payload = None;
+    }
+    let publish = frame.bytes.first().is_some_and(|first| first >> 4 == 3);
+    if publish && CLEAR_DUP.with(std::cell::Cell::get) {
+        frame.bytes[0] &= !0x08;
     }
     frame
 }

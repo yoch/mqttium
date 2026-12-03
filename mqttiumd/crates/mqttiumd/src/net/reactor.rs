@@ -133,21 +133,29 @@ pub(crate) struct Link {
     dirty: AtomicBool,
     owed: AtomicBool,
     finished: AtomicBool,
-    /// The runs of the task completed so far, and whether the last one
-    /// ended with nothing left to do (`Link::settled_runs`).
+    /// The runs of the task completed so far, whether one is queued or in
+    /// progress, and whether the last one ended with nothing left to do
+    /// (`Link::settled_runs`). Written by the reactor's thread only.
     #[cfg(test)]
     runs: AtomicU64,
 }
 
 impl Link {
-    /// The runs of the task the reactor completed, and whether the last
-    /// one ended idle: its last turn moved nothing, held no deadline and
-    /// left the task out of the ready line. Bit 0 is the idleness, the
-    /// rest the count.
+    /// Whether the task rests: no run asked for (`dirty`), none queued
+    /// or in progress, and the last one ended idle (its last turn moved
+    /// nothing, held no deadline and left the task out of the ready line).
+    /// Read without asking anything of the reactor.
     #[cfg(test)]
-    pub(crate) fn settled_runs(&self) -> (u64, bool) {
+    pub(crate) fn rests(&self) -> bool {
         let runs = self.runs.load(Ordering::SeqCst);
-        (runs >> 1, runs & 1 == 1)
+        !self.dirty.load(Ordering::SeqCst) && runs & 0b11 == 0b01
+    }
+
+    /// The reactor queued a run of the task, or is about to: set before it
+    /// clears `dirty`, so that `rests` never sees a gap.
+    #[cfg(test)]
+    fn mark_busy(&self) {
+        self.runs.fetch_or(0b10, Ordering::SeqCst);
     }
 
     /// Whether both tasks run on one reactor thread.
@@ -593,11 +601,17 @@ fn apply_message(
                 return true;
             }
             let packed = (u64::from(generation) << 32) | (slot as u64);
+            #[cfg(test)]
+            entry.link.mark_busy();
             entry.link.slot_gen.store(packed, Ordering::SeqCst);
             slots[slot] = Some(entry);
             ready.push_back(slot);
         }
         Message::Run(link) => {
+            #[cfg(test)]
+            if link.slot_gen.load(Ordering::SeqCst) != UNREGISTERED_GEN {
+                link.mark_busy();
+            }
             link.dirty.store(false, Ordering::SeqCst);
             let packed = link.slot_gen.load(Ordering::SeqCst);
             if packed != UNREGISTERED_GEN {
@@ -618,6 +632,8 @@ fn apply_message(
                 && let Some(Some(entry)) = slots.get_mut(raw_slot)
                 && entry.generation == generation
             {
+                #[cfg(test)]
+                entry.link.mark_busy();
                 entry.link.dirty.store(false, Ordering::SeqCst);
                 if !entry.queued {
                     entry.queued = true;
@@ -816,9 +832,13 @@ impl Loop {
             // Only this thread runs the task: a load and a store suffice.
             #[cfg(test)]
             {
-                let runs = (entry.link.runs.load(Ordering::SeqCst) >> 1) + 1;
+                let runs = (entry.link.runs.load(Ordering::SeqCst) >> 2) + 1;
+                let busy = u64::from(entry.queued) << 1;
                 let idle = u64::from(idle && !entry.queued);
-                entry.link.runs.store(runs << 1 | idle, Ordering::SeqCst);
+                entry
+                    .link
+                    .runs
+                    .store(runs << 2 | busy | idle, Ordering::SeqCst);
             }
             if entry.queued {
                 self.ready.push_back(slot);
@@ -896,6 +916,8 @@ impl Loop {
                         .task
                         .readable(event.is_read_closed() || event.is_error());
                 }
+                #[cfg(test)]
+                entry.link.mark_busy();
                 if !entry.queued {
                     entry.queued = true;
                     self.ready.push_back(slot);
@@ -909,6 +931,8 @@ impl Loop {
                     && entry.waiting
                     && !entry.queued
                 {
+                    #[cfg(test)]
+                    entry.link.mark_busy();
                     entry.queued = true;
                     self.ready.push_back(slot);
                 }
