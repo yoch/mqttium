@@ -128,11 +128,12 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   order the steps took, and the check follows that order. A recording of
   actors on several threads will need explicit synchronisation edges
   between the threads' buffers; none exists yet.
-- One family is checked: `shard-stop` (`models/shard-stop/README.md`,
-  "Trace check", states its scope, linearisation points, stutters and
-  observations). Its checker is `models/check_trace.py` with the trace
-  specification `models/shard-stop/trace/MShardStopTrace.tla`; the traces
-  are recorded from replay R2. What TLC establishes for it is one claim:
+- Two families are checked, by one checker, `models/check_trace.py`, each
+  with its trace specification under `models/<family>/trace/` and its
+  design in the README of its model ("Trace check": scope, linearisation
+  points, stutters, observations). The first is `shard-stop`
+  (`models/shard-stop/trace/MShardStopTrace.tla`); its traces are recorded
+  from replay R2. What TLC establishes for it is one claim:
   R2's recorded clean stop, in its recorded order, is an execution of
   MShardStop consistent with every recorded observation the check compares
   (all but the shards' cancel flag, recorded as a diagnostic: the model has
@@ -141,7 +142,20 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   writer joined, `stopped` written, the outcome clean), witnessing every
   mandatory action; and R2 under the planted missing re-drain, and R2
   whose `stopped` record fails to be written, are not executions of the
-  model. Nothing about another schedule, run or branch.
+  model. The second is `session-open-batch`
+  (`models/session-open-batch/trace/MSessionOpenBatchTrace.tla`); its
+  traces are recorded from replay R1 and its refused control. What TLC
+  establishes for it: R1's run (an open of a group of two whose answer is
+  lost, resolved from its durable receipt) and the control's (an open
+  withheld from its group, fenced and refused), each in its recorded
+  order, are executions of MSessionOpenBatch consistent with every
+  recorded observation the check compares (the durable receipt read from
+  the store apart from the reply the owner stepped), the safety invariants
+  and the observed settled state, witnessing their mandatory actions; and
+  R1 under the runtime that applies an undecided answer as a refusal is
+  not an execution of the model. To follow R1, the model was extended:
+  under `Faults`, any subset of a group's answers may be lost, not only
+  all or none. Nothing about another schedule, run or branch.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory
@@ -190,11 +204,13 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     variable a runner sets later; the harnesses' explicit bounds are.
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`:
-    `python -B models/check_trace.py --record` records R2 again, requires
-    each fixture's verdict (the run `accepted`, the planted missing re-drain
-    and the failed `stopped` record `model-refused`) and the traces
-    identical to the kept ones, and rewrites them under `--update` only
-    once every verdict holds; `python -B models/test_check_trace.py` is the
+    `python -B models/check_trace.py --record` records R2 and R1 again,
+    requires each fixture's verdict (R2 `accepted`, its planted missing
+    re-drain and its failed `stopped` record `model-refused`; R1 and its
+    refused control `accepted`, R1 under the runtime that applies an
+    undecided answer as a refusal `model-refused`) and the traces identical
+    to the kept ones, and rewrites them under `--update` only once every
+    verdict holds; `python -B models/test_check_trace.py` is the
     checker's selftests. The verdicts are distinct: `malformed` (refused
     before TLC), `model-refused` (no execution in the recorded order, or a
     safety invariant violated, TLC run without coverage), `coverage-refused`

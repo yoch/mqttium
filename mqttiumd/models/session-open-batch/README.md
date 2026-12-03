@@ -16,6 +16,15 @@ certainly refused. Before Lot 14, `ResolveIndeterminate` always refused;
 that is now the mutant `ResolveRefuses`, and guessing the other way is
 `ResolveCommits`: both admit a wrong outcome.
 
+Lot 14, slice 5, let a group's answers be lost one by one: under `Faults`,
+any subset of the members is answered (`CommitGroup(batch, answered)`),
+as replay R1 loses the answer of one open of a group of two; all or none
+is a special case, and every configuration keeps its outcome. The actions
+are written as parameterised operators (`SubmitBatchOpenOf(c)`,
+`CommitGroup`, `TimeoutAndResolveOf(f)`, `ResolveIndeterminateOf(f)`,
+`ApplyResultOf(f)`) whose existential closures are the actions of `Next`,
+so that the trace check below can take the step a record names.
+
 ## Questions
 
 - Does concurrent opening ever exceed `Capacity` or cause an unexpected
@@ -63,7 +72,104 @@ From `mqttiumd/`:
 ```bash
 python models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/session-open-batch
+python -B models/test_check_trace.py           # the trace checker's selftests
+python -B models/check_trace.py --record       # record R1's traces again and judge them
 ```
+
+## Trace check
+
+Lot 14, slice 5 (ADR 0072 §4), the second family of `models/check_trace.py`
+after `shard-stop`, with the same mechanism: records emitted under the
+test-only feature `model-trace` (`src/model_trace.rs`), one thread, the
+recorded order followed, two TLC runs (legality without coverage, then
+coverage) on the trace specification `trace/MSessionOpenBatchTrace.tla`,
+five verdicts.
+
+**What it establishes, and only that.** The recorded run of replay R1
+(`runtime_tests/replay/r1.rs`, K = 0 on SQLite: two fresh opens committed
+in one writer group, the answer of A's lost, A resolved from its receipt)
+and the recorded run of its refused control (A withheld from the group,
+never executed, fenced and refused), each in the order its steps were
+recorded, are executions of MSessionOpenBatch that consume every record,
+match every observation listed below, keep the model's safety invariants
+(`KnowledgeMatchesDecision` among them) and end settled in the observed
+state (no flight; the owner's and the store's sessions as read), and each
+witnesses its mandatory actions. R1 under the runtime mutant that applies
+an undecided answer as a refusal (`UNDECIDED_LIFECYCLE_AS_REFUSED`) is
+refused by the model itself, with coverage disabled: the owner applies a
+refusal of an open whose durable receipt, read from the store, is a
+commit. Nothing is established about another schedule, run or branch.
+
+`--record` runs `r1_records_a_trace_of_the_session_open_batch_family`,
+`r1_records_the_trace_of_the_refused_control` and
+`r1_records_the_trace_of_an_undecided_open_taken_as_refused`, requires each
+fixture's planted defect and verdict (`accepted`, `accepted`,
+`model-refused`) and the traces identical to the kept `trace/*.ndjson`.
+
+**Scope and initial state.** Two clients (`r1-a`, `r1-b`), the product's
+capacity (`writer::SESSIONS`, 4096) and the owner's
+`MAX_CONCURRENT_SESSION_OPENS` (16), SQLite, from the replay's
+`trace-begin` (the coordinator listening, the store fresh: `Init`) to its
+`trace-settled` (no open left undecided, read before the stop). TLC runs
+with `Faults = TRUE` and no mutation. The header names the run (`replay`,
+`fault`: `lose-answer` or `withhold`, `planted`: `none` or
+`undecided-as-refused`) and must be one of the three kept runs.
+
+**Identities.** An operation is recorded as
+`<incarnation>:<owner>:<epoch>:<sequence>`, the store's random incarnation
+numbered in order of appearance on the recording thread; a client by its
+client id. The checker numbers both in order of first appearance; a
+submission takes `next_op`, and every other record is matched to the
+flight of its operation's number: an operation never submitted, or one
+of another incarnation, matches no flight.
+
+**Records and their linearisation points.**
+
+| Record | Actor | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `SubmitOpen` | coordinator | `Sink::submit_lifecycle`, the Persist of a session open taken by the control lane | `SubmitBatchOpenOf(c)`; only a fresh batch-safe open (a resume or an exclusive open is refused, not accepted) | operation, client, `creates` (the recipe names no expected session), `member` (the coordinator's session cache), `sessions` (its size), `capacity`, `close_followup` (no Will, expiry on disconnect) |
+| `GroupCommit` | writer | `lifecycle_group_responses_into` once the store answered the group (and `control_response` for an open served alone) | `CommitGroup(batch, answered)` of exactly the flights named; which were answered is chosen by TLC and decided by the owner's later records | the members in lane order (required in submission order), each member's durable receipt read from the store after the commit (`DurableStore::established`), the store's sessions (`snapshot`) |
+| `Withheld` | writer | `lifecycle_answered` (the test fault `withhold`) | a stutter: the flight undecided and unanswered | operation, its receipt read from the store (none) |
+| `OwnerResult` | coordinator | `Runtime::drain_inputs`, the owner's step of a store result of an open it holds, applied | a known reply: `ApplyResultOf(f)`, the reply equal to the owner's knowledge in the model; unknown: a stutter, the flight unanswered | operation, the reply the owner stepped (after the runtime received it), whether the operation is still in flight, the owner's session count (`session_status`) |
+| `ResolveAsk` | coordinator | `Sink::submit_lifecycle`, a `ResolveAndFence` taken by the control lane | `TimeoutAndResolveOf(f)`, only after that operation's answer was read unknown | operation |
+| `Resolve` | writer | `control_response`, a lifecycle `ResolveAndFence` answered | `ResolveIndeterminateOf(f)` | operation, its receipt before and after (read from the store), the outcome replied, the store's sessions |
+| `Settled` | coordinator | the replay's `trace-settled`, the last record | a stutter: no flight left | the owner's sessions (the coordinator's cache) and count, whether an open is pending, the store's sessions read from its file on a read-only connection (`SqliteStore::inspect`) |
+
+The durable receipt and the delivered reply are read apart, from the
+store and where the owner steps it, and compared with the model
+separately: the receipt with the flight's `durable`, the reply with the
+owner's `stage`. Causes: the writer answers each member of a group, each
+resolution and each withheld open; the owner steps a result only when an
+answer of that operation is pending, and every answer is stepped by the
+end. The two stutters are the only ones. `SubmitOther` (another lifecycle
+command) and `GroupCommitOther` (a commit of another command, or of opens
+not in one transaction) are emitted but refused as unsupported.
+
+**Mandatory actions.** R1: `SubmitBatchOpen`, `GroupCommitBatch`, a group
+of two (`BatchOfTwo`), a committed member whose answer did not come
+(`CommitUnanswered`), `TimeoutAndResolve`, a resolution from a receipt
+(`ResolveFromReceipt`), `ApplyCommitted`. The control: `SubmitBatchOpen`,
+`GroupCommitBatch`, `TimeoutAndResolve`, a resolution by a fence
+(`ResolveFence`), `ApplyCommitted`, `ApplyRefused`.
+
+`models/test_check_trace.py` (class `SessionOpenBatch`) shows, on R1 and
+on the control, every observation of every record deleted (refused before
+TLC) and corrupted to another value of its type (refused by the model),
+every record dropped (refused by the model, the last as truncated), an
+answer stepped before the writer gave it, a resolution before it was
+asked, a reply applied before the commit, two records exchanged in the
+emission order only, truncated traces, operations never submitted or of
+another incarnation, a third client, every value of the header's scope
+changed or of another JSON type, two runs mixed, a resume, unsupported
+labels, the planted run refused by the model without coverage, R1 with
+A's answer delivered and R1 named as the control refused for coverage
+only, and a timed-out TLC inconclusive.
+
+**Not covered.** Exclusive opens, resumes, takeovers, closes, detaches
+and expiries; `GroupRollback` (no replay); a resolution asked at a
+deadline (R1b) and the log store's mixed group (`log_group.rs`); the
+CONNACK sent to the client (the replay asserts it, the trace does not);
+real-thread runs.
 
 ## Correspondence
 
@@ -72,7 +178,7 @@ python ../tools/formal/run_tlc.py --models-dir models/session-open-batch
 | `SubmitBatchOpen` | `Owner::plan_session_open` (batchable fresh/non-destructive open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `SubmitExclusiveOpen` | `Owner::plan_session_open` (exclusive takeover / destructive clean-start / at-capacity open) | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `SubmitExclusiveClose` | `Owner::plan_session_end`, `Owner::plan_session_detach`, `Owner::plan_session_expire` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
-| `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `StoreBackend::apply_group`; unanswered: `SqliteStore::apply_group` answering `PendingOrUnknown` for a durable commit | `burst_of_distinct_session_opens_batches_into_fewer_log_commits`, `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records` (mixed at-capacity group, a replay), `at_capacity_fresh_open_and_detached_resume_share_one_log_group` (its wire answers and reopen), `a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts` (unanswered) |
+| `GroupCommitBatch` | `writer.rs` batching consecutive `ControlRequest::Lifecycle(Persist)` via `StoreBackend::apply_group`; unanswered: `SqliteStore::apply_group` answering `PendingOrUnknown` for a durable commit, or one member's answer lost (replay R1) | `burst_of_distinct_session_opens_batches_into_fewer_log_commits`, `a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_records` (mixed at-capacity group, a replay), `at_capacity_fresh_open_and_detached_resume_share_one_log_group` (its wire answers and reopen), `a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its_receipts` (unanswered), `r1_a_lost_open_answer_of_a_group_is_resolved_from_its_own_receipt` (one answer lost, a replay) |
 | `GroupRollback` | `SqliteStore::apply_group` whose transaction rolls back, every member answered `PendingOrUnknown` | none deterministic (sidecar, `not_replayed`) |
 | `CommitExclusive` | `writer.rs` `control_response` single exclusive lifecycle commit | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives` |
 | `TimeoutAndResolve` | `Owner::plan_session_deadline` emitting `ResolveAndFence` | `concurrent_distinct_opens_pipeline_and_serialize_conflicts_and_exclusives`, `a_mixed_batch_answered_unknown_is_resolved_from_each_receipt` |
