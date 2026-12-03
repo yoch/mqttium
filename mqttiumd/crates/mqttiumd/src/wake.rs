@@ -500,6 +500,11 @@ impl<T> LaneCloser<T> {
             }
         }
     }
+
+    /// Whether the lane refuses its senders (`model-trace` records).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.inner.lock().is_ok_and(|inner| inner.closed)
+    }
 }
 
 /// A bounded FIFO lane without per-message `mpsc` waker overhead.

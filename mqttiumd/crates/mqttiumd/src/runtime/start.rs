@@ -200,6 +200,16 @@ impl StopSteps {
     }
 }
 
+/// The coordinator's record of a step of the writer's stop, with the
+/// closed shard lanes counted on the lanes.
+fn trace_writer_step(action: &'static str, writer: &Writer) -> crate::model_trace::Record {
+    crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        action,
+        json!({ "closed": writer.closed_shard_lanes() }),
+    )
+}
+
 /// The end of a run on the writer thread: the writer is stopped after the
 /// work it accepted, joined, and `stopped` is journalled only for a clean
 /// release.
@@ -221,6 +231,7 @@ pub(super) fn finish_threaded(
         steps.reach(events, "shards_joined");
     }
     steps.reach(events, "writer_stop_requested");
+    crate::model_trace::emit(|| Some(trace_writer_step("WriterRequestStop", writer)));
     // Closed before Stop can be accepted: a shard's submission either
     // precedes Stop in the writer's lanes or is refused.
     writer.close_shard_lanes();
@@ -235,6 +246,16 @@ pub(super) fn finish_threaded(
         while let Ok(response) = writer.receiver.try_recv() {
             if matches!(response, Response::Stopped) {
                 steps.reach(events, "writer_stop_consumed");
+                crate::model_trace::emit(|| {
+                    Some(
+                        crate::model_trace::Record::new(
+                            crate::model_trace::Actor::Coord,
+                            "StoppedRead",
+                            json!({}),
+                        )
+                        .recv(crate::model_trace::Cause::Named("writer-stopped".into())),
+                    )
+                });
             }
         }
         while writer.control_receiver.try_recv().is_ok() {}
@@ -242,6 +263,12 @@ pub(super) fn finish_threaded(
     while Instant::now() < deadline && !writer.is_finished() {
         if !steps.accepted && writer.sender.try_send(Request::Stop).is_ok() {
             steps.reach(events, "writer_stop_accepted");
+            crate::model_trace::emit(|| {
+                Some(
+                    trace_writer_step("WriterAcceptStop", writer)
+                        .send(crate::model_trace::Cause::Named("writer-stop".into())),
+                )
+            });
         }
         drain(writer, &mut steps);
         crate::delivery_shard::stop_wait_pause();
@@ -251,6 +278,13 @@ pub(super) fn finish_threaded(
         seam(writer);
     }
     if !writer.is_finished() {
+        crate::model_trace::emit(|| {
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Coord,
+                "CoordWriterIncomplete",
+                json!({ "code": "writer_deadline" }),
+            ))
+        });
         let _ = events.emit(
             "shutdown_incomplete",
             json!({"details":{"code":"writer_deadline","accepted_outcome":"unknown"}}),
@@ -258,6 +292,13 @@ pub(super) fn finish_threaded(
         return Err(Failure::plain("writer_shutdown_deadline"));
     }
     let writer_result = writer.join_finished();
+    crate::model_trace::emit(|| {
+        Some(crate::model_trace::Record::new(
+            crate::model_trace::Actor::Coord,
+            "WriterJoin",
+            json!({ "result": if writer_result.is_ok() { "ok" } else { "err" } }),
+        ))
+    });
     // The answer to Stop may still be in the lane of the writer that ended:
     // read once it is joined, so every reply it published is seen, even
     // one published after the last read of the loop.
@@ -268,6 +309,14 @@ pub(super) fn finish_threaded(
     let writer_result = writer_result
         .and(events.flush_tallies().map_err(event_failure))
         .and(journal_complete(events));
+    crate::model_trace::emit(|| {
+        let clean = writer_result.is_ok() && steps.clean();
+        Some(crate::model_trace::Record::new(
+            crate::model_trace::Actor::Coord,
+            "CoordReport",
+            json!({ "outcome": if clean { "clean" } else { "incomplete" } }),
+        ))
+    });
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     } else if steps.clean() {

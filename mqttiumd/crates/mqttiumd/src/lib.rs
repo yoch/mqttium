@@ -6,6 +6,7 @@ pub mod config;
 pub mod delivery_shard;
 
 pub mod events;
+pub(crate) mod model_trace;
 pub(crate) mod mono;
 #[cfg(feature = "mutants")]
 pub mod mutant;

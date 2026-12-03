@@ -34,6 +34,10 @@ test-hooks = ["mqttiumd-store-sqlite/kill-points", "mqttiumd-store-volatile/log-
 # MQTTIUMD_MUTANT (src/mutant.rs). Test-only: refused without debug
 # assertions, so never in a release or dist executable.
 mutants = []
+# Records of the runtime's steps for the trace checks of the TLA+ models
+# (src/model_trace.rs, ADR 0072). Test-only: refused without debug
+# assertions, so never in a release or dist executable.
+model-trace = []
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "=0.7.3"

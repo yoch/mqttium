@@ -62,7 +62,7 @@ use crate::writer::{
 /// Maximum configurable resident delivery shards (`--delivery-shards 0..=16`).
 pub const MAX_DELIVERY_SHARDS: usize = 16;
 
-const COORD_CHANNEL_CAP: usize = 4_096;
+pub(crate) const COORD_CHANNEL_CAP: usize = 4_096;
 /// Deliveries of delegated QoS 0 a shard keeps while its core cannot take
 /// them: what one full lane of the coordinator brings.
 const PENDING_QOS0_LIMIT: usize = COORD_CHANNEL_CAP;
@@ -983,9 +983,13 @@ impl ShardPool {
     }
 
     fn send_to(&mut self, shard_idx: usize, msg: CoordToShard) {
-        if self.shards[shard_idx].tx.send(msg).is_err() && self.last_fatal.is_none() {
+        let sent = self.shards[shard_idx].tx.send(msg).is_ok();
+        if !sent && self.last_fatal.is_none() {
             self.last_fatal = Some(Failure::plain("delivery_shard_disconnected"));
         }
+        crate::model_trace::emit(|| {
+            sent.then(|| trace_coord_send(self.shards[shard_idx].owner_id))
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1341,6 +1345,12 @@ impl ShardPool {
     pub(crate) fn request_stop(&self) {
         for shard in &self.shards {
             shard.stop.store(true, SyncOrdering::Release);
+            crate::model_trace::emit(|| {
+                Some(trace_coord_request_stop(
+                    shard.owner_id,
+                    shard.stop.load(SyncOrdering::Acquire),
+                ))
+            });
             #[cfg(test)]
             if STOP_WITHOUT_KICK.with(std::cell::Cell::get) == Some(shard.owner_id) {
                 continue;
@@ -1376,7 +1386,9 @@ impl ShardPool {
                 while exit.lock().unwrap().is_none() && Instant::now() < deadline {
                     stop_wait_pause();
                 }
-                match exit.lock().unwrap().take() {
+                let taken = exit.lock().unwrap().take();
+                crate::model_trace::emit(|| trace_coord_join(shard.owner_id, taken.as_ref()));
+                match taken {
                     Some(Ok(())) => {}
                     Some(Err(err)) => {
                         first_err.get_or_insert(err);
@@ -1390,7 +1402,15 @@ impl ShardPool {
                     thread::sleep(Duration::from_millis(2));
                 }
                 if handle.is_finished() {
-                    match handle.join() {
+                    let joined = handle.join();
+                    crate::model_trace::emit(|| {
+                        let exit = match &joined {
+                            Ok(exit) => exit.clone(),
+                            Err(_) => Err(Failure::plain("shard_panicked")),
+                        };
+                        trace_coord_join(shard.owner_id, Some(&exit))
+                    });
+                    match joined {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
                             first_err.get_or_insert(err);
@@ -1404,6 +1424,13 @@ impl ShardPool {
                 }
             }
         }
+        crate::model_trace::emit(|| {
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Coord,
+                "CoordJoinsDone",
+                serde_json::json!({ "left_running": left_running }),
+            ))
+        });
         // A worker left running dominates: its thread may still hold work,
         // whatever another worker returned. Otherwise a joined worker
         // returns the original fault, even if sending to its closed input
@@ -1714,6 +1741,7 @@ impl DeliveryShardWorker {
                 && self.pending_inline.is_empty()
                 && self.pending_qos0.is_empty()
             {
+                crate::model_trace::emit(|| Some(self.trace_exit(false)));
                 return Ok(ShardPass::Exit);
             }
             // A cancelled stop still sheds every parked QoS 0 delivery
@@ -1722,6 +1750,7 @@ impl DeliveryShardWorker {
                 && self.inflight.is_empty()
                 && self.pending_qos0.is_empty()
             {
+                crate::model_trace::emit(|| Some(self.trace_exit(true)));
                 return Ok(ShardPass::Exit);
             }
         }
@@ -2293,12 +2322,63 @@ impl DeliveryShardWorker {
             },
             #[cfg(test)]
             SKIP_REDRAIN_ON_STOP.with(std::cell::Cell::get),
+            #[cfg(feature = "model-trace")]
+            Self::trace_lane_point,
         );
         self.coord_rx = Some(coord_rx);
         if drained? {
             self.stopping = true;
+            crate::model_trace::emit(|| Some(self.trace_record("ShardStopping", None)));
         }
         self.finish_detaches()
+    }
+
+    /// The record of this shard's step `action`, with what the shard holds
+    /// right after it (`models/shard-stop/README.md`, "Trace check").
+    fn trace_record(&self, action: &'static str, stop: Option<bool>) -> crate::model_trace::Record {
+        let owner = self.owner.id().get();
+        let mut obs = serde_json::json!({
+            "inflight": self.inflight.len(),
+            "stopping": self.stopping,
+        });
+        if let Some(stop) = stop {
+            obs["stop"] = stop.into();
+        }
+        crate::model_trace::Record::new(crate::model_trace::Actor::Shard(owner), action, obs)
+            .shard(owner)
+    }
+
+    /// Records one point of `drain_lane_pass` on the coordinator's lane.
+    #[cfg(feature = "model-trace")]
+    fn trace_lane_point(&mut self, point: LanePoint) {
+        let owner = self.owner.id().get();
+        crate::model_trace::emit(|| {
+            Some(match point {
+                LanePoint::StopLoadEntry(stop) => self.trace_record("StopLoadEntry", Some(stop)),
+                LanePoint::Empty => self.trace_record("LaneEmpty", None),
+                LanePoint::StopLoad(stop) => self.trace_record("StopLoad", Some(stop)),
+                LanePoint::Received => self
+                    .trace_record("LaneRecv", None)
+                    .recv(crate::model_trace::Cause::Lane(owner)),
+                LanePoint::Disconnected => self.trace_record("LaneDisconnected", None),
+            })
+        });
+    }
+
+    /// The record of the shard's exit, with its terminal debts.
+    fn trace_exit(&self, cancelled: bool) -> crate::model_trace::Record {
+        let owner = self.owner.id().get();
+        let mut record = self.trace_record("ShardExitOk", None);
+        record.obs["cancelled"] = cancelled.into();
+        record.obs["debts"] = serde_json::json!({
+            "work_reads": self.work_reads.len(),
+            "control_inputs": self.control_inputs.len(),
+            "outbox_empty": self.owner.outbox_is_empty(),
+            "retained_output_empty": self.retained_output.is_empty(),
+            "pending_inline": self.pending_inline.len(),
+            "pending_qos0": self.pending_qos0.len(),
+        });
+        record.send(crate::model_trace::Cause::Named(format!("exit{owner}")))
     }
 
     fn handle_coord_message(&mut self, msg: CoordToShard) -> Result<(), Failure> {
@@ -3896,6 +3976,7 @@ impl EffectSink for ShardSink<'_> {
 /// Returns `Ok(true)` only when the lane is disconnected or observed `Empty`
 /// after `stop` was already observed `true`, ensuring every message enqueued
 /// before `stop.store(true, Release)` is drained before the shard exits.
+#[cfg_attr(feature = "model-trace", allow(clippy::too_many_arguments))]
 fn drain_lane_pass<T, C, E>(
     rx: &crate::wake::LaneReceiver<T>,
     stop: &SyncAtomicBool,
@@ -3904,12 +3985,21 @@ fn drain_lane_pass<T, C, E>(
     mut on_message: impl FnMut(&mut C, T) -> Result<(), E>,
     #[cfg(all(test, feature = "test-hooks"))] mut after_first_empty: impl FnMut(&mut C),
     #[cfg(test)] skip_redrain_on_stop: bool,
+    #[cfg(feature = "model-trace")] mut on_point: impl FnMut(&mut C, LanePoint),
 ) -> Result<bool, E> {
     let mut stop_observed = stop.load(SyncOrdering::Acquire);
+    #[cfg(feature = "model-trace")]
+    on_point(ctx, LanePoint::StopLoadEntry(stop_observed));
     for _ in 0..budget {
         match rx.try_recv() {
-            Ok(msg) => on_message(ctx, msg)?,
+            Ok(msg) => {
+                on_message(ctx, msg)?;
+                #[cfg(feature = "model-trace")]
+                on_point(ctx, LanePoint::Received);
+            }
             Err(TryRecvError::Empty) => {
+                #[cfg(feature = "model-trace")]
+                on_point(ctx, LanePoint::Empty);
                 if stop_observed {
                     // `stop` was already observed true before this Empty,
                     // and the coordinator stores `stop` strictly after its
@@ -3918,7 +4008,10 @@ fn drain_lane_pass<T, C, E>(
                 }
                 #[cfg(all(test, feature = "test-hooks"))]
                 after_first_empty(ctx);
-                if stop.load(SyncOrdering::Acquire) {
+                let stopped = stop.load(SyncOrdering::Acquire);
+                #[cfg(feature = "model-trace")]
+                on_point(ctx, LanePoint::StopLoad(stopped));
+                if stopped {
                     #[cfg(test)]
                     if skip_redrain_on_stop {
                         // Missing-recheck mutant (ADR 0072): treats an Empty
@@ -3933,10 +4026,79 @@ fn drain_lane_pass<T, C, E>(
                 }
                 return Ok(false);
             }
-            Err(TryRecvError::Disconnected) => return Ok(true),
+            Err(TryRecvError::Disconnected) => {
+                #[cfg(feature = "model-trace")]
+                on_point(ctx, LanePoint::Disconnected);
+                return Ok(true);
+            }
         }
     }
     Ok(false)
+}
+
+/// A point of `drain_lane_pass` that a trace records (`model-trace`).
+#[cfg(feature = "model-trace")]
+#[derive(Clone, Copy, Debug)]
+enum LanePoint {
+    /// The load of `stop` on entry, and its value.
+    StopLoadEntry(bool),
+    /// A message was taken and handled.
+    Received,
+    /// `try_recv` returned `Empty`.
+    Empty,
+    /// The load of `stop` after an `Empty`, and its value.
+    StopLoad(bool),
+    /// `try_recv` returned `Disconnected`.
+    Disconnected,
+}
+
+/// The coordinator's record of a message sent on the lane of `owner`'s
+/// shard (`ShardPool::send_to`; R2's seam, which stands in for it).
+pub(crate) fn trace_coord_send(owner: LogicalOwnerId) -> crate::model_trace::Record {
+    let owner = owner.get();
+    crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        "CoordSend",
+        serde_json::json!({}),
+    )
+    .shard(owner)
+    .send(crate::model_trace::Cause::Lane(owner))
+}
+
+/// The coordinator's record of its store of `owner`'s `stop`, with the
+/// flag read back (`ShardPool::request_stop`; R2's seam).
+pub(crate) fn trace_coord_request_stop(
+    owner: LogicalOwnerId,
+    stop: bool,
+) -> crate::model_trace::Record {
+    crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        "CoordRequestStop",
+        serde_json::json!({ "stop": stop }),
+    )
+    .shard(owner.get())
+}
+
+/// The coordinator's record of its join of `owner`'s shard, if the shard's
+/// exit was read (`ShardPool::shutdown_reporting`).
+fn trace_coord_join(
+    owner: LogicalOwnerId,
+    exit: Option<&Result<(), Failure>>,
+) -> Option<crate::model_trace::Record> {
+    let exit = match exit? {
+        Ok(()) => "ok",
+        Err(_) => "err",
+    };
+    let owner = owner.get();
+    Some(
+        crate::model_trace::Record::new(
+            crate::model_trace::Actor::Coord,
+            "CoordJoin",
+            serde_json::json!({ "exit": exit }),
+        )
+        .shard(owner)
+        .recv(crate::model_trace::Cause::Named(format!("exit{owner}"))),
+    )
 }
 
 #[cfg(test)]

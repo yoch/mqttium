@@ -156,8 +156,19 @@ fn late_open(grant: (StoreIncarnation, RunEpoch), shard: usize) -> (Request, Ope
     (request, operation)
 }
 
-/// The scenario's actions and seams, on `world`.
-fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>) -> Actions {
+/// The scenario's actions and seams, on `world`. Without `late_offers`, no
+/// shard lane is offered anything between the closes.
+fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>, late_offers: bool) -> Actions {
+    if late_offers {
+        late_offers_between_closes(world, seen);
+    }
+    writer_steps(world, seen);
+    r2_scenario(seen)
+}
+
+/// Between the closes of the shard lanes, a shard thread left running
+/// offers work on each lane.
+fn late_offers_between_closes(world: &Shared, seen: &Rc<RefCell<Seen>>) {
     let (seam_world, seam_seen) = (Rc::clone(world), Rc::clone(seen));
     crate::writer::BETWEEN_SHARD_LANE_CLOSES.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move |closed: usize| {
@@ -209,6 +220,10 @@ fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>) -> Actions {
             seam_world.borrow_mut().note(note);
         }));
     });
+}
+
+/// The writer's steps, in one sequence.
+fn writer_steps(world: &Shared, seen: &Rc<RefCell<Seen>>) {
     let (step_turn, step_seen) = (Rc::clone(&world.borrow().writer_turn), Rc::clone(seen));
     WRITER_STEPS.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move |step: WriterStep<'_>| {
@@ -225,9 +240,18 @@ fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>) -> Actions {
             step_seen.borrow_mut().steps.push(step);
         }));
     });
+}
+
+/// The scenario's own actions.
+fn r2_scenario(seen: &Rc<RefCell<Seen>>) -> Actions {
     let seen = Rc::clone(seen);
     Rc::new(RefCell::new(
         move |world: &mut World, words: &[&str]| match words {
+            #[cfg(feature = "model-trace")]
+            ["trace-begin"] => {
+                crate::model_trace::begin();
+                Some(Ok("recording".into()))
+            }
             ["arm-marker-at-first-empty", "0"] => {
                 let runtime = world.runtime.as_ref()?;
                 let pool = runtime.shards.as_ref()?;
@@ -251,7 +275,17 @@ fn r2_actions(world: &Shared, seen: &Rc<RefCell<Seen>>) -> Actions {
                                 ))))
                                 .is_ok()
                             );
+                            let owner = LogicalOwnerId::new(1);
+                            crate::model_trace::emit(|| {
+                                Some(crate::delivery_shard::trace_coord_send(owner))
+                            });
                             stop.store(true, std::sync::atomic::Ordering::Release);
+                            crate::model_trace::emit(|| {
+                                Some(crate::delivery_shard::trace_coord_request_stop(
+                                    owner,
+                                    stop.load(std::sync::atomic::Ordering::Acquire),
+                                ))
+                            });
                             lane.wake();
                         }),
                     ));
@@ -298,14 +332,23 @@ enum Defect {
 
 /// One run of R2 with `defect`.
 fn r2(defect: Defect) -> (Directory, Shared, Rc<RefCell<Seen>>, Result<(), String>) {
+    r2_run(defect, R2, true)
+}
+
+/// One run of `schedule`, R2 or a variant of it, with `defect`.
+fn r2_run(
+    defect: Defect,
+    schedule: &str,
+    late_offers: bool,
+) -> (Directory, Shared, Rc<RefCell<Seen>>, Result<(), String>) {
     let dir = Directory::new("r2");
-    let world = world(&dir.0, R2);
+    let world = world(&dir.0, schedule);
     let seen: Rc<RefCell<Seen>> = Rc::default();
-    let actions = r2_actions(&world, &seen);
+    let actions = r2_actions(&world, &seen, late_offers);
     let _seams = Seams;
     SKIP_REDRAIN_ON_STOP.with(|planted| planted.set(defect == Defect::SkipRedrain));
     STOP_BEFORE_COMMIT.with(|planted| planted.set(defect == Defect::StopBeforeCommit));
-    let result = try_run(&world, R2, &actions);
+    let result = try_run(&world, schedule, &actions);
     (dir, world, seen, result)
 }
 
@@ -462,4 +505,165 @@ fn r2_fails_when_the_writer_takes_stop_before_the_commit_of_its_pass() {
         refused.starts_with("the accepted open's commit returned after Stop was taken"),
         "{refused}"
     );
+}
+
+/// R2 recorded for the trace check of `models/shard-stop` (ADR 0072 §4):
+/// the recording starts once both shards are registered and the
+/// coordinator listens, the model's initial state. Nothing is offered on a
+/// shard lane between the closes: a shard that exited and still submits is
+/// no behaviour of the product, and the model refuses it.
+#[cfg(feature = "model-trace")]
+const R2_TRACE: &str = "
+mqttiumd-replay/v1 scenario=r2-shard-stop-trace k=2 store=sqlite
+writer
+coord
+coord
+writer
+writer
+keep-shard-senders
+coord
+coord
+writer
+advance 1
+coord
+advance 1
+coord
+shard 0
+shard 1
+writer
+shard 0
+shard 1
+coord
+trace-begin
+coord
+arm-marker-at-first-empty 0
+shard 0
+check-marked-before-exit 0
+stop-run
+shard 1
+poll
+writer
+writer
+poll
+";
+
+/// What the recorded run does, step by step.
+#[cfg(feature = "model-trace")]
+const R2_TRACE_OUTCOMES: [&str; 30] = [
+    "writer # boot offered",
+    "coord # booted",
+    "coord # recovery asked",
+    "writer # again",
+    "writer # wait 100ms",
+    "keep-shard-senders # kept when the shards are built",
+    "coord # recovered",
+    "coord # registration asked; registering; pause 1ms",
+    "writer # by signal; wait 100ms",
+    "advance 1 # virtual +1ms",
+    "coord # registering; pause 1ms",
+    "advance 1 # virtual +1ms",
+    "coord # registered; 2 shards built",
+    "shard 0 # registering; wait 2ms",
+    "shard 1 # registering; wait 2ms",
+    "writer # by signal; wait 100ms",
+    "shard 0 # by signal; registered; readiness sent",
+    "shard 1 # by signal; registered; readiness sent",
+    "coord # shards ready; listening",
+    "trace-begin # recording",
+    "coord # again",
+    "arm-marker-at-first-empty 0 # armed",
+    "shard 0 # exit ok",
+    "check-marked-before-exit 0 # the marker ran before the exit",
+    "stop-run # stop path exit ok",
+    "shard 1 # exit ok",
+    "poll # the stop wait polls again",
+    "writer # by signal; again",
+    "writer # exit ok; 1 unread by the coordinator",
+    "poll # the stop wait polls again",
+];
+
+/// The header of a trace of the family `shard-stop` recorded from R2.
+#[cfg(feature = "model-trace")]
+fn trace_header(planted: &str) -> String {
+    serde_json::json!({
+        "schema": crate::model_trace::SCHEMA,
+        "family": "shard-stop",
+        "scope": {
+            "shards": [1, 2],
+            "lane_cap": crate::delivery_shard::COORD_CHANNEL_CAP,
+            "max_sent": 2,
+            "replay": "r2-shard-stop-trace",
+            "planted": planted,
+            "from": "both shards registered, the coordinator listening",
+            "to": "finish_threaded decided the outcome",
+        },
+    })
+    .to_string()
+}
+
+/// Runs `schedule` with `defect`, recording, and returns the trace's lines;
+/// writes them to `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
+#[cfg(feature = "model-trace")]
+fn recorded(defect: Defect, schedule: &str, name: &str) -> (Shared, Vec<String>) {
+    let (_dir, world, _seen, result) = r2_run(defect, schedule, false);
+    let records = crate::model_trace::finish();
+    if let Err(reason) = result {
+        world.borrow().fail(&reason);
+    }
+    eprintln!(
+        "--- replay as executed ---\n{}---",
+        world.borrow().executed_text()
+    );
+    let planted = match defect {
+        Defect::None => "none",
+        Defect::SkipRedrain => "skip-redrain",
+        Defect::StopBeforeCommit => "stop-before-commit",
+    };
+    let mut lines = vec![trace_header(planted)];
+    lines.extend(records);
+    if let Some(dir) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+        let path = std::path::Path::new(&dir).join(name);
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        eprintln!("trace written to {}", path.display());
+    }
+    (world, lines)
+}
+
+/// The actors of a recorded trace, from its records.
+#[cfg(feature = "model-trace")]
+fn trace_actors(lines: &[String]) -> std::collections::BTreeSet<String> {
+    lines[1..]
+        .iter()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["actor"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[cfg(feature = "model-trace")]
+#[test]
+fn r2_records_a_trace_of_the_shard_stop_family() {
+    let (world, lines) = recorded(Defect::None, R2_TRACE, "r2.ndjson");
+    let world = world.borrow();
+    assert_eq!(world.outcomes(), R2_TRACE_OUTCOMES);
+    assert!(matches!(world.stop_result, Some(Ok(()))), "a clean stop");
+    assert_eq!(
+        trace_actors(&lines),
+        ["coord", "shard1", "shard2", "writer"]
+            .map(String::from)
+            .into(),
+    );
+}
+
+/// The planted missing re-drain, recorded without the step that stops R2
+/// on it: the trace of a wrong behaviour, which the checker must refuse.
+#[cfg(feature = "model-trace")]
+#[test]
+fn r2_records_the_trace_of_a_shard_that_skips_its_redrain() {
+    let schedule = R2_TRACE.replace("check-marked-before-exit 0\n", "");
+    let (world, _lines) = recorded(Defect::SkipRedrain, &schedule, "r2-skip-redrain.ndjson");
+    let world = world.borrow();
+    assert!(matches!(world.shard_exit(0), Some(Ok(()))));
+    assert!(matches!(world.stop_result, Some(Ok(()))), "a clean stop");
 }

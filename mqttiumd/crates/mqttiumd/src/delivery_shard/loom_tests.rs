@@ -271,6 +271,8 @@ fn loom_shard_stop_receive_drains_across_empty_and_budget() {
             #[cfg(feature = "test-hooks")]
             |_| {},
             false,
+            #[cfg(feature = "model-trace")]
+            |_, _| {},
         )
         .unwrap();
 
@@ -294,6 +296,8 @@ fn loom_shard_stop_receive_drains_across_empty_and_budget() {
                 #[cfg(feature = "test-hooks")]
                 |_| {},
                 false,
+                #[cfg(feature = "model-trace")]
+                |_, _| {},
             )
             .unwrap();
         }
@@ -335,6 +339,8 @@ fn loom_shard_stop_receive_drains_across_empty_and_budget() {
                 #[cfg(feature = "test-hooks")]
                 |_| {},
                 false,
+                #[cfg(feature = "model-trace")]
+                |_, _| {},
             )
             .unwrap();
         }
@@ -358,6 +364,8 @@ fn loom_shard_stop_receive_drains_across_empty_and_budget() {
                 #[cfg(feature = "test-hooks")]
                 |_| {},
                 false,
+                #[cfg(feature = "model-trace")]
+                |_, _| {},
             )
             .unwrap();
         }
@@ -404,6 +412,8 @@ fn loom_shard_stop_missing_redrain_mutant_fails() {
             #[cfg(feature = "test-hooks")]
             |_| {},
             true,
+            #[cfg(feature = "model-trace")]
+            |_, _| {},
         )
         .unwrap();
 
@@ -425,6 +435,8 @@ fn loom_shard_stop_missing_redrain_mutant_fails() {
                 #[cfg(feature = "test-hooks")]
                 |_| {},
                 true,
+                #[cfg(feature = "model-trace")]
+                |_, _| {},
             )
             .unwrap();
         }

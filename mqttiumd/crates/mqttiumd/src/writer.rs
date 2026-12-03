@@ -977,9 +977,38 @@ impl Writer {
     pub(crate) fn close_shard_lanes(&self) {
         for (index, lanes) in self.shard_closers.iter().enumerate() {
             lanes.requests.close();
+            self.trace_close(index, "request");
             lanes.controls.close();
+            self.trace_close(index, "control");
             between_shard_lane_closes(index);
         }
+    }
+
+    /// The coordinator's record of the close of the lane of `kind` of the
+    /// shard at `index`, whose owner is `index + 1` (the owner lane 0 is the
+    /// coordinator's), with the closed shard lanes counted on the lanes.
+    fn trace_close(&self, index: usize, kind: &'static str) {
+        crate::model_trace::emit(|| {
+            Some(
+                crate::model_trace::Record::new(
+                    crate::model_trace::Actor::Coord,
+                    "CloseLane",
+                    serde_json::json!({ "closed": self.closed_shard_lanes() }),
+                )
+                .shard(index as u64 + 1)
+                .kind(kind),
+            )
+        });
+    }
+
+    /// How many shard lanes refuse their senders (`model-trace` records).
+    pub(crate) fn closed_shard_lanes(&self) -> usize {
+        self.shard_closers
+            .iter()
+            .map(|lanes| {
+                usize::from(lanes.requests.is_closed()) + usize::from(lanes.controls.is_closed())
+            })
+            .sum()
     }
 
     /// Takes the dedicated `ShardStoreHandle`s created for `extra_owners`.
@@ -1842,6 +1871,7 @@ impl WriterLoop {
                 *stop_result = store.maybe_snapshot(events, true);
                 lanes[0].pending.push_back(Response::Stopped);
                 *stopping = true;
+                crate::model_trace::emit(|| Some(trace_stop_taken()));
                 writer_step(WriterStep::StopTaken);
             }
             if !members.is_empty() {
@@ -1859,6 +1889,7 @@ impl WriterLoop {
                         *stop_result = store.maybe_snapshot(events, true);
                         lanes[0].pending.push_back(Response::Stopped);
                         *stopping = true;
+                        crate::model_trace::emit(|| Some(trace_stop_taken()));
                         writer_step(WriterStep::StopTaken);
                     } else {
                         lanes[owner_idx].pending.push_back(Response::Stopped);
@@ -2738,6 +2769,19 @@ fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
 #[cfg(not(test))]
 #[inline(always)]
 fn before_group_commit(_members: &[Member], _lanes: &mut [OwnerLane]) {}
+
+/// The writer's record of its taking of the coordinator's `Stop`: it
+/// receives `writer-stop` and sends `writer-stopped` (queued for the
+/// coordinator in the same step).
+fn trace_stop_taken() -> crate::model_trace::Record {
+    crate::model_trace::Record::new(
+        crate::model_trace::Actor::Writer,
+        "WriterConsumeStop",
+        serde_json::json!({}),
+    )
+    .recv(crate::model_trace::Cause::Named("writer-stop".into()))
+    .send(crate::model_trace::Cause::Named("writer-stopped".into()))
+}
 
 /// What a writer pass did, in the order it did it, for a test's seam
 /// (`WRITER_STEPS`).

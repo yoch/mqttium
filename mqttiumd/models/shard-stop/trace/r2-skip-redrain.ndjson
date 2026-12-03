@@ -1,0 +1,27 @@
+{"family":"shard-stop","schema":"mqttiumd-trace/v1","scope":{"from":"both shards registered, the coordinator listening","lane_cap":4096,"max_sent":2,"planted":"skip-redrain","replay":"r2-shard-stop-trace","shards":[1,2],"to":"finish_threaded decided the outcome"}}
+{"action":"StopLoadEntry","actor":"shard1","obs":{"inflight":0,"stop":false,"stopping":false},"seq":0,"shard":1}
+{"action":"LaneEmpty","actor":"shard1","obs":{"inflight":0,"stopping":false},"seq":1,"shard":1}
+{"action":"CoordSend","actor":"coord","obs":{},"send":"lane1:1","seq":0,"shard":1}
+{"action":"CoordRequestStop","actor":"coord","obs":{"stop":true},"seq":1,"shard":1}
+{"action":"StopLoad","actor":"shard1","obs":{"inflight":0,"stop":true,"stopping":false},"seq":2,"shard":1}
+{"action":"ShardStopping","actor":"shard1","obs":{"inflight":0,"stopping":true},"seq":3,"shard":1}
+{"action":"ShardExitOk","actor":"shard1","obs":{"cancelled":false,"debts":{"control_inputs":0,"outbox_empty":true,"pending_inline":0,"pending_qos0":0,"retained_output_empty":true,"work_reads":0},"inflight":0,"stopping":true},"send":"exit1","seq":4,"shard":1}
+{"action":"CoordRequestStop","actor":"coord","obs":{"stop":true},"seq":2,"shard":1}
+{"action":"CoordRequestStop","actor":"coord","obs":{"stop":true},"seq":3,"shard":2}
+{"action":"CoordJoin","actor":"coord","obs":{"exit":"ok"},"recv":"exit1","seq":4,"shard":1}
+{"action":"StopLoadEntry","actor":"shard2","obs":{"inflight":0,"stop":true,"stopping":false},"seq":0,"shard":2}
+{"action":"LaneEmpty","actor":"shard2","obs":{"inflight":0,"stopping":false},"seq":1,"shard":2}
+{"action":"ShardStopping","actor":"shard2","obs":{"inflight":0,"stopping":true},"seq":2,"shard":2}
+{"action":"ShardExitOk","actor":"shard2","obs":{"cancelled":false,"debts":{"control_inputs":0,"outbox_empty":true,"pending_inline":0,"pending_qos0":0,"retained_output_empty":true,"work_reads":0},"inflight":0,"stopping":true},"send":"exit2","seq":3,"shard":2}
+{"action":"CoordJoin","actor":"coord","obs":{"exit":"ok"},"recv":"exit2","seq":5,"shard":2}
+{"action":"CoordJoinsDone","actor":"coord","obs":{"left_running":false},"seq":6}
+{"action":"WriterRequestStop","actor":"coord","obs":{"closed":0},"seq":7}
+{"action":"CloseLane","actor":"coord","kind":"request","obs":{"closed":1},"seq":8,"shard":1}
+{"action":"CloseLane","actor":"coord","kind":"control","obs":{"closed":2},"seq":9,"shard":1}
+{"action":"CloseLane","actor":"coord","kind":"request","obs":{"closed":3},"seq":10,"shard":2}
+{"action":"CloseLane","actor":"coord","kind":"control","obs":{"closed":4},"seq":11,"shard":2}
+{"action":"WriterAcceptStop","actor":"coord","obs":{"closed":4},"send":"writer-stop","seq":12}
+{"action":"WriterConsumeStop","actor":"writer","obs":{},"recv":"writer-stop","send":"writer-stopped","seq":0}
+{"action":"WriterJoin","actor":"coord","obs":{"result":"ok"},"seq":13}
+{"action":"StoppedRead","actor":"coord","obs":{},"recv":"writer-stopped","seq":14}
+{"action":"CoordReport","actor":"coord","obs":{"outcome":"clean"},"seq":15}
