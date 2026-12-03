@@ -10702,6 +10702,9 @@ mod immediate_reply;
 mod open_resolution;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
+#[cfg(feature = "model-trace")]
+#[path = "runtime_tests/sharded_detach.rs"]
+mod sharded_detach;
 #[path = "runtime_tests/sharded_faults.rs"]
 mod sharded_faults;
 #[path = "runtime_tests/sharded_lease.rs"]

@@ -92,6 +92,12 @@ pub(crate) trait Driven: Send {
     fn trace_run(&self) -> u64 {
         0
     }
+    /// `model-trace`: the connection, if it is recorded for a lifecycle
+    /// family (`shard-detach`).
+    #[cfg(feature = "model-trace")]
+    fn family_core(&self) -> Option<std::sync::Arc<super::ConnCore>> {
+        None
+    }
     /// The planted defect of the `transport-credit` trace check.
     #[cfg(test)]
     fn planted_finished_first(&self) -> bool {
@@ -464,6 +470,13 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
     let task = entry.task;
     #[cfg(feature = "model-trace")]
     let run = task.trace_run();
+    // The coordinator's `closing` as this thread read it before the task
+    // ended: a read of `true` follows the coordinator's store.
+    #[cfg(feature = "model-trace")]
+    let family = task.family_core().map(|core| {
+        let closing = core.is_closing();
+        (core, closing)
+    });
     #[cfg(test)]
     let planted = task.planted_finished_first();
     #[cfg(test)]
@@ -484,6 +497,10 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
             finished_record(run);
         }
         if run != 0 {
+            crate::model_trace::hand_over();
+        }
+        if let Some((core, closing)) = family {
+            core.trace_retired(closing);
             crate::model_trace::hand_over();
         }
     }

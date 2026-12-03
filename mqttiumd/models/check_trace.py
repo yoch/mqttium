@@ -1246,6 +1246,7 @@ for _module in (
     "trace_disconnect_queue",
     "trace_transport_credit",
     "trace_inline_lease",
+    "trace_shard_detach",
 ):
     _imported = importlib.import_module(_module)
     _family, _kept, _recorded, _tests = _imported.register(sys.modules[__name__])

@@ -357,6 +357,15 @@ pub(crate) enum ShardTest {
     Probe(mpsc::SyncSender<bool>),
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
+    /// Say the shard reached this message, then wait as `Pause` does.
+    Hold {
+        reached: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
+    /// The planted defect of the `shard-detach` trace check (the model's
+    /// IgnoreFinishInFlight): from now on `finish_detaches` completes a
+    /// detach while a FinishDelivery of its generation is in flight.
+    IgnoreFinishInFlight,
 }
 
 #[cfg(test)]
@@ -365,6 +374,10 @@ impl ShardTest {
         match self {
             Self::Panic => panic!("a test asked this delivery shard to panic"),
             Self::Pause(release) => {
+                let _ = release.recv();
+            }
+            Self::Hold { reached, release } => {
+                let _ = reached.send(());
                 let _ = release.recv();
             }
             #[cfg(feature = "test-hooks")]
@@ -377,6 +390,7 @@ impl ShardTest {
             Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::HoldInlineBehindNeedCapacity => unreachable!("handled by worker"),
             Self::PendingInline(_) => unreachable!("handled by worker"),
+            Self::IgnoreFinishInFlight => unreachable!("handled by worker"),
             #[cfg(feature = "test-hooks")]
             Self::Probe(_) => unreachable!("handled by worker"),
             Self::Nothing => {}
@@ -789,6 +803,14 @@ pub(crate) struct ShardPool {
     /// before it stops the shards.
     #[cfg(test)]
     cancel: Arc<AtomicBool>,
+    /// `model-trace`: the handle of each attached generation and the
+    /// detach completion of each session, which the records of
+    /// `shard-detach` read where the coordinator sends a detach or an
+    /// attach.
+    #[cfg(feature = "model-trace")]
+    traced_handles: std::collections::HashMap<ConnectionGeneration, OutgoingHandle>,
+    #[cfg(feature = "model-trace")]
+    traced_detaches: std::collections::HashMap<SessionId, Arc<AtomicBool>>,
 }
 
 /// A committed inline claim the coordinator holds back.
@@ -1013,6 +1035,10 @@ impl ShardPool {
             lease_trace,
             #[cfg(feature = "model-trace")]
             lease_reply: None,
+            #[cfg(feature = "model-trace")]
+            traced_handles: std::collections::HashMap::new(),
+            #[cfg(feature = "model-trace")]
+            traced_detaches: std::collections::HashMap::new(),
             #[cfg(test)]
             cancel,
         };
@@ -1151,6 +1177,8 @@ impl ShardPool {
         outgoing: OutgoingHandle,
         pending_inline_count: usize,
     ) {
+        #[cfg(feature = "model-trace")]
+        self.trace_attach_request(session, generation, &outgoing);
         self.notices.attach(generation);
         let lease = self.lease_of(session);
         let seq = lease.mark_dirty();
@@ -1208,6 +1236,8 @@ impl ShardPool {
                 completed: Arc::clone(&completed),
             },
         );
+        #[cfg(feature = "model-trace")]
+        self.trace_detach_sent(session, generation, &completed);
         completed
     }
 
@@ -1477,6 +1507,12 @@ impl ShardPool {
     #[cfg(test)]
     pub(crate) fn send_for_test(&mut self, shard_idx: usize, test: ShardTest) {
         self.send_to(shard_idx, CoordToShard::Test(test));
+    }
+
+    /// The owner of shard `shard_idx`.
+    #[cfg(test)]
+    pub(crate) fn owner_for_test(&self, shard_idx: usize) -> LogicalOwnerId {
+        self.shards[shard_idx].owner_id
     }
 
     /// Room left in the coordinator's lane to shard `shard_idx`, read
@@ -1800,6 +1836,9 @@ struct DeliveryShardWorker {
     force_qos0_need_capacity: bool,
     #[cfg(test)]
     force_inline_need_capacity: bool,
+    /// `ShardTest::IgnoreFinishInFlight`.
+    #[cfg(test)]
+    planted_ignore_finish: bool,
     #[cfg(all(test, feature = "test-hooks"))]
     after_empty_barrier: Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>,
 }
@@ -1866,6 +1905,8 @@ impl DeliveryShardWorker {
             force_qos0_need_capacity: false,
             #[cfg(test)]
             force_inline_need_capacity: false,
+            #[cfg(test)]
+            planted_ignore_finish: false,
             #[cfg(all(test, feature = "test-hooks"))]
             after_empty_barrier: None,
         }
@@ -2334,7 +2375,18 @@ impl DeliveryShardWorker {
                     written,
                     ..
                 } => {
+                    #[cfg(feature = "model-trace")]
+                    let traced = match &written {
+                        Written::Started { correlation }
+                        | Written::NotStarted { correlation, .. }
+                        | Written::Complete { correlation, .. }
+                        | Written::Failed { correlation, .. } => *correlation,
+                    };
                     self.handle_written(generation, written)?;
+                    #[cfg(feature = "model-trace")]
+                    if let Some((effect, key)) = traced {
+                        self.trace_written(effect, key);
+                    }
                 }
             }
         }
@@ -2519,6 +2571,8 @@ impl DeliveryShardWorker {
             let terminal_pending = self.terminal_by_conn.contains_key(&key);
             if !io_pending && !terminal_pending {
                 let progress = self.owner.shard_ack_progress(key);
+                #[cfg(test)]
+                let progress = self.planted_progress(progress);
                 if progress != ShardAckProgress::Waiting {
                     actionable.push((key, progress));
                 }
@@ -2532,9 +2586,14 @@ impl DeliveryShardWorker {
             // An earlier detach of this pass may have taken the places the
             // drops of this generation's held QoS 0 deliveries need: the
             // fence is read again against the box as it is now.
-            if self.owner.shard_ack_progress(key) == ShardAckProgress::Waiting {
+            let again = self.owner.shard_ack_progress(key);
+            #[cfg(test)]
+            let again = self.planted_progress(again);
+            if again == ShardAckProgress::Waiting {
                 continue;
             }
+            #[cfg(feature = "model-trace")]
+            let traced = self.detach_observed(key);
             let (dirty_seq, completed) =
                 self.pending_detaches.remove(&key).expect("selected fence");
             self.cleanup_generation_state(key.generation);
@@ -2549,6 +2608,17 @@ impl DeliveryShardWorker {
                 sess.in_flight_load = None;
             }
             completed.store(true, Ordering::Release);
+            #[cfg(feature = "model-trace")]
+            if let Some(observed) = traced {
+                self.trace_shard(key.session, || {
+                    crate::model_trace::Record::new(
+                        crate::model_trace::Actor::Thread,
+                        "Detached",
+                        observed,
+                    )
+                    .send(crate::model_trace::Cause::Named("detached".to_owned()))
+                });
+            }
             self.notices.wake_coordinator();
             self.progress = self.progress.wrapping_add(1);
         }
@@ -2696,6 +2766,8 @@ impl DeliveryShardWorker {
                 );
                 self.fence_after_message(session, dirty_seq);
                 self.queue_work(session);
+                #[cfg(feature = "model-trace")]
+                self.trace_attached(session, generation);
             }
             CoordToShard::Detach {
                 connection,
@@ -2704,6 +2776,25 @@ impl DeliveryShardWorker {
             } => {
                 self.pending_detaches
                     .insert(connection, (dirty_seq, completed));
+                #[cfg(feature = "model-trace")]
+                self.trace_shard(connection.session, || {
+                    let (queued, indexed) = self.terminals(connection);
+                    let acks = self
+                        .sessions
+                        .get(&connection.session)
+                        .map_or(0, |sess| sess.outgoing.pending_shard_acks());
+                    crate::model_trace::Record::new(
+                        crate::model_trace::Actor::Thread,
+                        "DetachTaken",
+                        serde_json::json!({
+                            "conn": conn_text(connection),
+                            "acks": acks,
+                            "queued": queued,
+                            "indexed": indexed,
+                        }),
+                    )
+                    .recv(crate::model_trace::Cause::Named("detach".to_owned()))
+                });
             }
             CoordToShard::Retire { session } => {
                 if let Some(sess) = self.sessions.remove(&session) {
@@ -2819,6 +2910,9 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::HoldInlineBehindNeedCapacity => {
                     self.force_inline_need_capacity = true;
+                }
+                ShardTest::IgnoreFinishInFlight => {
+                    self.planted_ignore_finish = true;
                 }
                 ShardTest::PendingInline(reply) => {
                     let _ = reply.send(
@@ -3277,6 +3371,8 @@ impl DeliveryShardWorker {
                 close_notices: &mut close_notices,
                 error: None,
             };
+            #[cfg(feature = "model-trace")]
+            let traced = DetachStep::of(&input);
             // A frame dispatched at once still goes behind a replay that
             // waits for its connection.
             let (outcome, _accepted) = self.owner.step_and_dispatch(
@@ -3296,6 +3392,15 @@ impl DeliveryShardWorker {
 
             match outcome {
                 StepOutcome::Applied { .. } => {
+                    // The ACK's credit is given back here, as at the end
+                    // of this step, before the step is recorded.
+                    #[cfg(feature = "model-trace")]
+                    {
+                        drop(ack_credit.take());
+                        if let Some(step) = traced {
+                            self.trace_step(step);
+                        }
+                    }
                     self.progress = self.progress.wrapping_add(1);
                     if is_receipt_collected {
                         self.receipt_pressure_blocked = false;
@@ -4410,6 +4515,294 @@ fn trace_coord_join(
         .shard(owner)
         .recv(crate::model_trace::Cause::Named(format!("exit{owner}"))),
     )
+}
+
+/// `model-trace`: a connection as a record of `shard-detach` names it,
+/// `<session>:<generation>`.
+#[cfg(feature = "model-trace")]
+fn conn_text(key: ConnectionKey) -> String {
+    format!("{}:{}", key.session.get(), key.generation.get())
+}
+
+/// `model-trace`: an input of the shard whose application `shard-detach`
+/// records.
+#[cfg(feature = "model-trace")]
+#[derive(Clone, Copy)]
+enum DetachStep {
+    /// A PUBACK of the connection: the model's ShardDrainIoAck.
+    Ack(ConnectionKey, u16),
+    /// A terminal write report of the connection: ShardStepTerminal.
+    Terminal(ConnectionKey, EffectId),
+    /// The commit of a delivery's finish: ShardFinishCommit.
+    Finish(SessionId, u16),
+}
+
+#[cfg(feature = "model-trace")]
+impl DetachStep {
+    fn of(input: &Input) -> Option<Self> {
+        match input {
+            Input::ObservedPuback {
+                connection,
+                packet_id,
+                ..
+            } => Some(Self::Ack(*connection, packet_id.get())),
+            Input::FrameResult {
+                effect, connection, ..
+            }
+            | Input::Qos0EmitRefused {
+                effect, connection, ..
+            } => Some(Self::Terminal(*connection, *effect)),
+            Input::StoreResult {
+                reply:
+                    StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
+                        target,
+                        packet_id,
+                        ..
+                    })),
+                ..
+            } => Some(Self::Finish(*target, packet_id.get())),
+            _ => None,
+        }
+    }
+}
+
+/// `model-trace`: the records of `shard-detach` on the shard's thread
+/// (`models/shard-detach/README.md`, "Trace check").
+#[cfg(feature = "model-trace")]
+impl DeliveryShardWorker {
+    /// Records `record` if the connection `session` is attached through
+    /// is recorded for `shard-detach`.
+    fn trace_shard(&self, session: SessionId, record: impl FnOnce() -> crate::model_trace::Record) {
+        if let Some(sess) = self.sessions.get(&session) {
+            sess.outgoing.trace_family("detach", "shard1", record);
+        }
+    }
+
+    /// The terminal inputs of `key` in the FIFO, and its count in the
+    /// per-connection index.
+    fn terminals(&self, key: ConnectionKey) -> (usize, usize) {
+        let queued = self
+            .terminal_inputs
+            .iter()
+            .filter(|input| terminal_conn(input) == Some(key))
+            .count();
+        (
+            queued,
+            self.terminal_by_conn.get(&key).copied().unwrap_or(0),
+        )
+    }
+
+    /// Whether the fence of `key` waits for a delivery's finish or release
+    /// (`Owner::shard_ack_progress`).
+    fn finishing(&self, key: ConnectionKey) -> bool {
+        self.owner.shard_ack_progress(key) == ShardAckProgress::Waiting
+    }
+
+    fn record(action: &'static str, obs: serde_json::Value) -> crate::model_trace::Record {
+        crate::model_trace::Record::new(crate::model_trace::Actor::Thread, action, obs)
+    }
+
+    /// A write report of `effect` handled: its terminal input queued.
+    fn trace_written(&self, effect: EffectId, key: ConnectionKey) {
+        self.trace_shard(key.session, || {
+            let (queued, indexed) = self.terminals(key);
+            let frame = crate::model_trace::effect(effect);
+            Self::record(
+                "WrittenTaken",
+                serde_json::json!({
+                    "conn": conn_text(key),
+                    "frame": frame,
+                    "queued": queued,
+                    "indexed": indexed,
+                }),
+            )
+            .recv(crate::model_trace::Cause::Named(format!("written:{frame}")))
+        });
+    }
+
+    /// An input of `step` applied by the owner.
+    fn trace_step(&self, step: DetachStep) {
+        match step {
+            DetachStep::Ack(key, packet_id) => self.trace_shard(key.session, || {
+                let acks = self
+                    .sessions
+                    .get(&key.session)
+                    .map_or(0, |sess| sess.outgoing.pending_shard_acks());
+                Self::record(
+                    "AckStep",
+                    serde_json::json!({
+                        "conn": conn_text(key),
+                        "packet_id": packet_id,
+                        "acks": acks,
+                        "finishing": self.finishing(key),
+                    }),
+                )
+                .recv(crate::model_trace::Cause::Named(format!("ack:{packet_id}")))
+            }),
+            DetachStep::Terminal(key, effect) => self.trace_shard(key.session, || {
+                let (queued, indexed) = self.terminals(key);
+                Self::record(
+                    "Terminal",
+                    serde_json::json!({
+                        "conn": conn_text(key),
+                        "frame": crate::model_trace::effect(effect),
+                        "queued": queued,
+                        "indexed": indexed,
+                    }),
+                )
+            }),
+            DetachStep::Finish(session, packet_id) => {
+                let Some(generation) = self.sessions.get(&session).map(|sess| sess.generation)
+                else {
+                    return;
+                };
+                let key = ConnectionKey {
+                    session,
+                    generation,
+                };
+                self.trace_shard(session, || {
+                    Self::record(
+                        "FinishCommit",
+                        serde_json::json!({
+                            "conn": conn_text(key),
+                            "packet_id": packet_id,
+                            "finishing": self.finishing(key),
+                        }),
+                    )
+                });
+            }
+        }
+    }
+
+    /// What the fence of `key` reads at its decision, if `key` is
+    /// recorded: the I/O events in flight, its terminal inputs, and
+    /// whether a finish is in flight.
+    fn detach_observed(&self, key: ConnectionKey) -> Option<serde_json::Value> {
+        let sess = self.sessions.get(&key.session)?;
+        if !sess.outgoing.traced("detach") {
+            return None;
+        }
+        let (queued, indexed) = self.terminals(key);
+        Some(serde_json::json!({
+            "conn": conn_text(key),
+            "acks": sess.outgoing.pending_shard_acks(),
+            "written": sess.outgoing.pending_shard_written(),
+            "queued": queued,
+            "indexed": indexed,
+            "finishing": self.finishing(key),
+        }))
+    }
+
+    /// The attach of `generation` applied: the end of a `shard-detach`
+    /// run, with what the shard holds then. The thread hands its records
+    /// over.
+    fn trace_attached(&self, session: SessionId, generation: ConnectionGeneration) {
+        let Some(sess) = self.sessions.get(&session) else {
+            return;
+        };
+        if !sess.outgoing.traced("detach") {
+            return;
+        }
+        sess.outgoing.trace_family("detach", "shard1", || {
+            Self::record(
+                "Attached",
+                serde_json::json!({
+                    "conn": conn_text(ConnectionKey { session, generation }),
+                    "bound": self.owner.connection_of(session).map_or(0, |live| live.get()),
+                    "detaches": self.pending_detaches.len(),
+                    "terminal": self.terminal_inputs.len(),
+                    "inflight": self.inflight.len(),
+                }),
+            )
+            .recv(crate::model_trace::Cause::Named("attach".to_owned()))
+        });
+        crate::model_trace::hand_over();
+    }
+}
+
+#[cfg(test)]
+impl DeliveryShardWorker {
+    /// The planted defect of `shard-detach`: a finish in flight read as
+    /// settled.
+    fn planted_progress(&self, progress: ShardAckProgress) -> ShardAckProgress {
+        if self.planted_ignore_finish && progress == ShardAckProgress::Waiting {
+            ShardAckProgress::Settled
+        } else {
+            progress
+        }
+    }
+}
+
+/// `model-trace`: the coordinator's records of `shard-detach`.
+#[cfg(feature = "model-trace")]
+impl ShardPool {
+    /// The attach of `generation` is sent: a record if it is recorded,
+    /// with the completion of the session's previous detach loaded here.
+    fn trace_attach_request(
+        &mut self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        outgoing: &OutgoingHandle,
+    ) {
+        self.traced_handles.insert(generation, outgoing.clone());
+        if !outgoing.traced("detach") {
+            return;
+        }
+        let detached = self
+            .traced_detaches
+            .get(&session)
+            .is_some_and(|completed| completed.load(Ordering::Acquire));
+        outgoing.trace_family("detach", "coord", || {
+            let record = crate::model_trace::Record::new(
+                crate::model_trace::Actor::Thread,
+                "AttachRequest",
+                serde_json::json!({
+                    "conn": conn_text(ConnectionKey { session, generation }),
+                    "detached": detached,
+                }),
+            )
+            .send(crate::model_trace::Cause::Named("attach".to_owned()));
+            if detached {
+                record.recv(crate::model_trace::Cause::Named("detached".to_owned()))
+            } else {
+                record
+            }
+        });
+    }
+
+    /// The detach of `generation` was sent: a record if it is recorded,
+    /// with the task's `finished` loaded here.
+    fn trace_detach_sent(
+        &mut self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+        completed: &Arc<AtomicBool>,
+    ) {
+        let Some(handle) = self.traced_handles.remove(&generation) else {
+            return;
+        };
+        if !handle.traced("detach") {
+            return;
+        }
+        self.traced_detaches.insert(session, Arc::clone(completed));
+        let finished = handle.link_finished();
+        handle.trace_family("detach", "coord", || {
+            let record = crate::model_trace::Record::new(
+                crate::model_trace::Actor::Thread,
+                "SendDetach",
+                serde_json::json!({
+                    "conn": conn_text(ConnectionKey { session, generation }),
+                    "finished": finished,
+                }),
+            )
+            .send(crate::model_trace::Cause::Named("detach".to_owned()));
+            if finished {
+                record.recv(crate::model_trace::Cause::Named("finished".to_owned()))
+            } else {
+                record
+            }
+        });
+    }
 }
 
 #[cfg(test)]

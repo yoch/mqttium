@@ -219,6 +219,17 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   is credited only because that reservation read the room full and the
   run without it is accepted. Nothing about stored admissions, dirty
   messages, reads of the store, held claims or unknown answers.
+- `shard-detach` (`models/shard-detach/trace/MShardDetachTrace.tla`, its
+  code in `models/trace_shard_detach.py`) is recorded on real threads
+  (`runtime::tests::sharded_detach`): the test thread as the coordinator,
+  the subscriber's task on its reactor thread and the delivery shard on
+  its own, each product thread installing its own recorder. What TLC
+  establishes for it: the recorded detach of a generation whose PUBACK the
+  held shard had not stepped has an interleaving that is an execution of
+  MShardDetach, extended (`Unpublished`) for the task's publication of the
+  ACK and the write report before it ends, under every recorded
+  observation; and the run whose shard reads a finish in flight as settled
+  is not an execution of the model.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory

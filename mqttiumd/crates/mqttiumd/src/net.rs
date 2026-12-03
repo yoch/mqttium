@@ -816,6 +816,45 @@ pub struct OutgoingHandle {
     core: Arc<ConnCore>,
 }
 
+#[cfg(feature = "model-trace")]
+impl OutgoingHandle {
+    /// Whether this connection is recorded for the lifecycle family of
+    /// `component`.
+    pub(crate) fn traced(&self, component: &str) -> bool {
+        self.core.traced(component)
+    }
+
+    /// `ConnCore::trace_family`.
+    pub(crate) fn trace_family(
+        &self,
+        component: &'static str,
+        thread: &'static str,
+        record: impl FnOnce() -> crate::model_trace::Record,
+    ) {
+        self.core.trace_family(component, thread, record);
+    }
+
+    /// The task published its terminal facts and left its reactor, as a
+    /// load of `Link::finished` by the caller.
+    pub(crate) fn link_finished(&self) -> bool {
+        self.core.link.is_finished()
+    }
+
+    /// Records this connection's steps for the lifecycle family of
+    /// `component` (`detach`, `takeover`) in the run `run`.
+    #[cfg(test)]
+    pub(crate) fn record_family(&self, run: u64, component: &str) {
+        let family = FAMILY_COMPONENTS
+            .iter()
+            .position(|known| *known == component)
+            .expect("a lifecycle family");
+        self.core
+            .family
+            .store(u8::try_from(family).unwrap(), Ordering::Relaxed);
+        self.core.family_run.store(run, Ordering::Relaxed);
+    }
+}
+
 impl OutgoingHandle {
     /// Queues a frame of the shard, after every SUBACK the coordinator owes
     /// this connection: until then the frame is refused as `Full`, and the
@@ -917,10 +956,126 @@ pub(super) struct ConnCore {
     /// publishes its terminal facts.
     #[cfg(test)]
     pub(super) planted_finished_first: AtomicBool,
+    /// `model-trace`: the run of a lifecycle family (`shard-detach`,
+    /// `takeover`) this connection's steps are recorded for, 0 for none,
+    /// and the component of that family (`FAMILY_COMPONENTS`).
+    #[cfg(feature = "model-trace")]
+    family_run: AtomicU64,
+    #[cfg(feature = "model-trace")]
+    family: AtomicU8,
 }
+
+/// `model-trace`: the components of the lifecycle families a connection
+/// may be recorded for, by `ConnCore::family`.
+#[cfg(feature = "model-trace")]
+const FAMILY_COMPONENTS: [&str; 3] = ["", "detach", "takeover"];
 
 #[cfg(feature = "model-trace")]
 impl ConnCore {
+    /// Whether this connection is recorded for the lifecycle family of
+    /// `component`.
+    pub(crate) fn traced(&self, component: &str) -> bool {
+        self.family_run.load(Ordering::Relaxed) != 0
+            && FAMILY_COMPONENTS[usize::from(self.family.load(Ordering::Relaxed))] == component
+    }
+
+    /// Records a step of this connection for the lifecycle family of
+    /// `component`, if it is recorded for it, on `thread`.
+    pub(crate) fn trace_family(
+        &self,
+        component: &'static str,
+        thread: &'static str,
+        record: impl FnOnce() -> crate::model_trace::Record,
+    ) {
+        if self.traced(component) {
+            crate::model_trace::emit_product(
+                self.family_run.load(Ordering::Relaxed),
+                component,
+                thread,
+                record,
+            );
+        }
+    }
+
+    /// This connection as a record of `shard-detach` names it,
+    /// `<session>:<generation>` of its route to its shard.
+    fn family_conn(&self) -> String {
+        self.shard_route.get().map_or_else(
+            || "none".to_owned(),
+            |route| {
+                format!(
+                    "{}:{}",
+                    route.connection.session.get(),
+                    route.connection.generation.get()
+                )
+            },
+        )
+    }
+
+    /// The records of the events this task is about to publish into its
+    /// shard's inbox (`shard-detach`), each the cause its shard receives:
+    /// built before the push, emitted after it.
+    fn trace_shard_events(&self, events: &[ShardIoEvent]) -> Vec<crate::model_trace::Record> {
+        if !self.traced("detach") {
+            return Vec::new();
+        }
+        let Some(route) = self.shard_route.get() else {
+            return Vec::new();
+        };
+        let conn = self.family_conn();
+        events
+            .iter()
+            .map(|event| match event {
+                ShardIoEvent::AckPacket { body, .. } => {
+                    let pid = body
+                        .as_slice()
+                        .get(..2)
+                        .map_or(0, |id| u16::from_be_bytes([id[0], id[1]]));
+                    credit_record(
+                        "IoAck",
+                        serde_json::json!({
+                            "conn": conn,
+                            "packet_id": pid,
+                            "acks": route.acks.pending.load(Ordering::Acquire),
+                        }),
+                    )
+                    .send(crate::model_trace::Cause::Named(format!("ack:{pid}")))
+                }
+                ShardIoEvent::Written { written, .. } => {
+                    let frame = written_effect(written)
+                        .map_or_else(|| "none".to_owned(), crate::model_trace::effect);
+                    credit_record(
+                        "IoWritten",
+                        serde_json::json!({
+                            "conn": conn,
+                            "frame": frame,
+                            "written": route.written_pending.load(Ordering::Acquire),
+                        }),
+                    )
+                    .send(crate::model_trace::Cause::Named(format!("written:{frame}")))
+                    .recv(crate::model_trace::Cause::Named(format!("queued:{frame}")))
+                }
+            })
+            .collect()
+    }
+
+    /// `retire` set `finished` (`shard-detach`): the task's end, after
+    /// the coordinator's `closing` this thread read before it ended.
+    pub(super) fn trace_retired(&self, closing: bool) {
+        self.trace_family("detach", "io", || {
+            let record = credit_record(
+                "IoFinish",
+                serde_json::json!({ "conn": self.family_conn(), "closing": closing }),
+            )
+            .send(crate::model_trace::Cause::Named("finished".to_owned()));
+            if closing {
+                record.recv(crate::model_trace::Cause::Named("closing".to_owned()))
+            } else {
+                record
+            }
+        });
+    }
+
     /// Records a step of this connection, if it is recorded, on `thread`
     /// (`core` or `task`).
     fn trace(&self, thread: &'static str, record: impl FnOnce() -> crate::model_trace::Record) {
@@ -1058,6 +1213,10 @@ impl ConnCore {
             trace_run: AtomicU64::new(0),
             #[cfg(test)]
             planted_finished_first: AtomicBool::new(false),
+            #[cfg(feature = "model-trace")]
+            family_run: AtomicU64::new(0),
+            #[cfg(feature = "model-trace")]
+            family: AtomicU8::new(0),
         })
     }
 
@@ -1073,7 +1232,19 @@ impl ConnCore {
 
     #[inline]
     pub(super) fn mark_closing(&self) {
+        #[cfg(feature = "model-trace")]
+        let first = !self.closing.load(Ordering::Relaxed);
         self.closing.store(true, Ordering::Release);
+        #[cfg(feature = "model-trace")]
+        if first {
+            self.trace_family("detach", "coord", || {
+                credit_record(
+                    "MarkClosing",
+                    serde_json::json!({ "conn": self.family_conn() }),
+                )
+                .send(crate::model_trace::Cause::Named("closing".to_owned()))
+            });
+        }
     }
 
     #[inline]
@@ -1213,6 +1384,10 @@ impl ConnCore {
         }
         #[cfg(feature = "model-trace")]
         let credit_frame = frame_id(frame.correlation);
+        #[cfg(feature = "model-trace")]
+        let family_frame = frame
+            .correlation
+            .map(|(effect, _)| crate::model_trace::effect(effect));
         state.enqueue(frame);
         // The planted defect of the trace check of `MDisconnectQueue`
         // (`mut-no-seal`): admission stays open after a DISCONNECT.
@@ -1222,6 +1397,17 @@ impl ConnCore {
         }
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_queue_record(traced, "Admit", state.queue.len()));
+        #[cfg(feature = "model-trace")]
+        if producer == Producer::Shard {
+            self.trace_family("detach", "shard1", || {
+                let frame = family_frame.unwrap_or_else(|| "none".to_owned());
+                credit_record(
+                    "Write",
+                    serde_json::json!({ "conn": self.family_conn(), "frame": frame }),
+                )
+                .send(crate::model_trace::Cause::Named(format!("queued:{frame}")))
+            });
+        }
         #[cfg(feature = "model-trace")]
         self.trace("core", || {
             let queued = state.queue.len();
@@ -1494,7 +1680,13 @@ impl ConnCore {
                 }
             }
             if !shard_acks.is_empty() {
+                #[cfg(feature = "model-trace")]
+                let traced = self.trace_shard_events(&shard_acks);
                 route.inbox.push_batch(&mut shard_acks);
+                #[cfg(feature = "model-trace")]
+                for record in traced {
+                    self.trace_family("detach", "io", || record);
+                }
             }
         }
         if let Some(st) = stalled.as_mut()
@@ -1605,7 +1797,13 @@ impl ConnCore {
                 }
             }
             if !shard_written.is_empty() {
+                #[cfg(feature = "model-trace")]
+                let traced = self.trace_shard_events(&shard_written);
                 route.inbox.push_batch(&mut shard_written);
+                #[cfg(feature = "model-trace")]
+                for record in traced {
+                    self.trace_family("detach", "io", || record);
+                }
                 shard_moved = true;
             }
         }
@@ -2178,7 +2376,13 @@ impl ConnCore {
                     ));
                 }
                 drop(remaining);
+                #[cfg(feature = "model-trace")]
+                let traced = self.trace_shard_events(&shard_failed);
                 route.inbox.push_batch(&mut shard_failed);
+                #[cfg(feature = "model-trace")]
+                for record in traced {
+                    self.trace_family("detach", "io", || record);
+                }
             }
             if state.alive & ALIVE_IN_RX != 0 && self.incoming_room(&state) > 0 {
                 state.incoming.push_back(Incoming::Closed { code });
@@ -4504,6 +4708,11 @@ impl Driven for Task {
     #[cfg(feature = "model-trace")]
     fn trace_run(&self) -> u64 {
         self.core.trace_run.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "model-trace")]
+    fn family_core(&self) -> Option<Arc<ConnCore>> {
+        (self.core.family_run.load(Ordering::Relaxed) != 0).then(|| Arc::clone(&self.core))
     }
 
     #[cfg(test)]

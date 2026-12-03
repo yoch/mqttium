@@ -223,6 +223,8 @@ mod recording {
         match component {
             "credit" => &["credit"],
             "lease" => &["lease"],
+            "detach" => &["detach"],
+            "takeover" => &["takeover"],
             _ => &[],
         }
     }
