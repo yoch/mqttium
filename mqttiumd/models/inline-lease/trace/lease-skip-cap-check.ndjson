@@ -1,0 +1,24 @@
+{"family":"inline-lease","schema":"mqttiumd-trace/v1","scope":{"cap":2,"from":"the subscriber's lease published with no row, its shard's lane drained","order":"real threads: per-thread order and synchronisation edges","planted":"skip-cap-check","publications":3,"receive_maximum":1,"run":"lease-inline-claims","shards":[1,2],"to":"every publication read and acknowledged, the lease holding no identifier"}}
+{"action":"Start","actor":"coord","obs":{"acked":2,"dirty":2,"eligible":true,"inflight":0,"used":[]},"ord":1,"seq":0,"sync":[],"thread":"coord"}
+{"action":"Admit","actor":"coord","obs":{"acked":2,"dirty":2,"pid":1},"ord":2,"seq":1,"sync":[],"thread":"coord"}
+{"action":"Admit","actor":"coord","obs":{"acked":2,"dirty":2,"pid":2},"ord":3,"seq":2,"sync":[],"thread":"coord"}
+{"action":"Admit","actor":"coord","obs":{"acked":2,"dirty":2,"pid":3},"ord":4,"seq":3,"sync":[],"thread":"coord"}
+{"action":"Reply","actor":"coord","obs":{"batch":"9892449436177577054:0:1:4","claims":[["9892449436177577054:0:1:4",1]],"op":"9892449436177577054:0:1:4","outcome":"committed"},"ord":5,"seq":4,"sync":[],"thread":"coord"}
+{"action":"Send","actor":"coord","obs":{"claims":[["9892449436177577054:0:1:4",1]],"mine":true,"msg":"InlineCommitted"},"ord":6,"send":"lane2:1","seq":5,"shard":2,"sync":[],"thread":"coord"}
+{"action":"Reply","actor":"coord","obs":{"batch":"9892449436177577054:0:1:5","claims":[["9892449436177577054:0:1:5",2]],"op":"9892449436177577054:0:1:5","outcome":"committed"},"ord":7,"seq":6,"sync":[],"thread":"coord"}
+{"action":"Send","actor":"coord","obs":{"claims":[["9892449436177577054:0:1:5",2]],"mine":true,"msg":"InlineCommitted"},"ord":8,"send":"lane2:2","seq":7,"shard":2,"sync":[],"thread":"coord"}
+{"action":"Reply","actor":"coord","obs":{"batch":"9892449436177577054:0:1:6","claims":[["9892449436177577054:0:1:6",3]],"op":"9892449436177577054:0:1:6","outcome":"committed"},"ord":9,"seq":8,"sync":[],"thread":"coord"}
+{"action":"Send","actor":"coord","obs":{"claims":[["9892449436177577054:0:1:6",3]],"mine":true,"msg":"InlineCommitted"},"ord":10,"send":"lane2:3","seq":9,"shard":2,"sync":[],"thread":"coord"}
+{"action":"End","actor":"coord","obs":{"acked":2,"dirty":2,"eligible":true,"inflight":0,"received":[1,2,3],"used":[]},"ord":11,"seq":10,"sync":[],"thread":"coord"}
+{"action":"Recv","actor":"dshard","obs":{"claims":[["9892449436177577054:0:1:4",1]],"mine":true,"msg":"InlineCommitted"},"ord":1,"recv":"lane2:1","seq":0,"shard":2,"sync":[],"thread":"dshard"}
+{"action":"Apply","actor":"dshard","obs":{"claim":"9892449436177577054:0:1:4","pid":1},"ord":2,"seq":1,"sync":[],"thread":"dshard"}
+{"action":"Emit","actor":"dshard","obs":{"pid":1},"ord":3,"seq":2,"sync":[],"thread":"dshard"}
+{"action":"Recv","actor":"dshard","obs":{"claims":[["9892449436177577054:0:1:5",2]],"mine":true,"msg":"InlineCommitted"},"ord":4,"recv":"lane2:2","seq":3,"shard":2,"sync":[],"thread":"dshard"}
+{"action":"Apply","actor":"dshard","obs":{"claim":"9892449436177577054:0:1:5","pid":2},"ord":5,"seq":4,"sync":[],"thread":"dshard"}
+{"action":"Recv","actor":"dshard","obs":{"claims":[["9892449436177577054:0:1:6",3]],"mine":true,"msg":"InlineCommitted"},"ord":6,"recv":"lane2:3","seq":5,"shard":2,"sync":[],"thread":"dshard"}
+{"action":"Apply","actor":"dshard","obs":{"claim":"9892449436177577054:0:1:6","pid":3},"ord":7,"seq":6,"sync":[],"thread":"dshard"}
+{"action":"Ack","actor":"dshard","obs":{"pid":1,"released":true},"ord":8,"seq":7,"sync":[],"thread":"dshard"}
+{"action":"Emit","actor":"dshard","obs":{"pid":2},"ord":9,"seq":8,"sync":[],"thread":"dshard"}
+{"action":"Ack","actor":"dshard","obs":{"pid":2,"released":true},"ord":10,"seq":9,"sync":[],"thread":"dshard"}
+{"action":"Emit","actor":"dshard","obs":{"pid":3},"ord":11,"seq":10,"sync":[],"thread":"dshard"}
+{"action":"Ack","actor":"dshard","obs":{"pid":3,"released":true},"ord":12,"seq":11,"sync":[],"thread":"dshard"}

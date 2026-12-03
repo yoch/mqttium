@@ -2990,6 +2990,10 @@ impl Runtime<'_> {
                 let traced_input = self.selection_trace.is_some().then(|| format!("{input:?}"));
                 #[cfg(feature = "model-trace")]
                 let traced_result = trace_open_result(&self.owner, input);
+                #[cfg(feature = "model-trace")]
+                if let Some(shards) = self.shards.as_mut() {
+                    shards.lease_reply = trace_lease_reply(input);
+                }
                 let mut finish: Option<(OperationId, DeliveryId)> = None;
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
@@ -3888,7 +3892,12 @@ impl Runtime<'_> {
     #[cold]
     #[inline(never)]
     fn shard_post_step(&mut self, was_rejected_certain: bool) {
-        if let Some(batch) = self.owner.take_last_delegated_committed() {
+        let committed = self.owner.take_last_delegated_committed();
+        #[cfg(feature = "model-trace")]
+        if let Some(shards) = self.shards.as_mut() {
+            shards.trace_lease_reply(committed.as_ref());
+        }
+        if let Some(batch) = committed {
             let mut targets_to_check: Vec<SessionId> =
                 batch.claims.iter().map(|c| c.target).collect();
             targets_to_check.sort_unstable();
@@ -7990,6 +7999,28 @@ thread_local! {
     /// by the coordinator, after the owner applied it.
     static SUPPRESS_CLOSED_SESSION_CHANGE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// `model-trace`: the reply of the store a step of the coordinator
+/// applies, as the `inline-lease` family records it: its operation and
+/// `committed` (an admission's), `rejected`, `unknown` or `other`.
+#[cfg(feature = "model-trace")]
+fn trace_lease_reply(input: &Input) -> Option<(OperationId, &'static str)> {
+    let Input::StoreResult {
+        operation, reply, ..
+    } = input
+    else {
+        return None;
+    };
+    let kind = match reply {
+        StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::PublicationAdmitted {
+            ..
+        })) => "committed",
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "rejected",
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
+        _ => "other",
+    };
+    Some((*operation, kind))
 }
 
 /// The operation and the reply of a store result the owner is about to

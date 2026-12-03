@@ -393,7 +393,7 @@ mod recording {
                 .is_some_and(|recorder| recorder.components.contains(&component))
         });
         if wanted {
-            emit(|| Some(record()));
+            push(|| Some(record()));
         }
     }
 
@@ -409,8 +409,22 @@ mod recording {
         }
     }
 
-    /// Records what `record` builds, if this thread has a recorder.
+    /// Records what `record` builds, if this thread has a recorder of a
+    /// deterministic replay ([`begin`]): a recorder of a run on real
+    /// threads records its components only ([`emit_in`]).
     pub(crate) fn emit(record: impl FnOnce() -> Option<Record>) {
+        let replay = RECORDER.with(|recorder| {
+            recorder
+                .borrow()
+                .as_ref()
+                .is_some_and(|recorder| recorder.thread.is_none())
+        });
+        if replay {
+            push(record);
+        }
+    }
+
+    fn push(record: impl FnOnce() -> Option<Record>) {
         RECORDER.with(|recorder| {
             let mut recorder = recorder.borrow_mut();
             let Some(recorder) = recorder.as_mut() else {

@@ -202,6 +202,18 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   extended for the whole frames `Task::finish` retires Complete, under
   every recorded observation; and the run whose `retire` sets `finished`
   before the facts is not an execution of the model.
+- `inline-lease` (`models/inline-lease/trace/MInlineLeaseTrace.tla`, its
+  code in `models/trace_inline_lease.py`) is recorded on real threads
+  (`runtime::tests::sharded_lease::lease_trace`): the test thread as the
+  coordinator and the subscriber's delivery shard on its own thread,
+  which records for the run its pool names and hands its buffer over at
+  its exit; the store's application of an admission is a hidden step.
+  What TLC establishes for it: two publications admitted with inline
+  claims, from a published lease with no row to their acknowledgements,
+  have an interleaving that is an execution of MInlineLease under every
+  recorded observation; and the run whose reservation skips the room check
+  is not an execution of the model. Nothing about stored admissions, dirty
+  messages, reads of the store, held claims or unknown answers.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory

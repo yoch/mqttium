@@ -1106,6 +1106,7 @@ from test_trace_reactor_wake import ReactorWake  # noqa: E402, F401
 from test_trace_group_commit import GroupCommit  # noqa: E402, F401
 from test_trace_disconnect_queue import DisconnectQueue  # noqa: E402, F401
 from test_trace_transport_credit import TransportCredit  # noqa: E402, F401
+from test_trace_inline_lease import InlineLease  # noqa: E402, F401
 
 if __name__ == "__main__":
     unittest.main()

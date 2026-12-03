@@ -177,3 +177,106 @@ and `Owner::shard_fence_scans` with
 | `Ack` | the shard's finish of a delivery, `InlineClaimLease::release_pi` | `a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes` |
 | `TryPublish` | `DeliveryShardWorker::try_publish_lease`, `InlineClaimLease::publish_eligible` | `a_published_lease_keeps_the_identifier_of_a_waiting_committed_claim` |
 | `Done` | none: the run is over | none |
+
+## Trace check
+
+Lot 14, slice 5 (ADR 0072 §4). A run on real threads is recorded under the
+test-only feature `model-trace` and judged against MInlineLease (the
+repair: `HoldBehind`, `ScanGate`, `NotifyAfterStep`, `PublishWaits`;
+Mutation `none`) by `models/check_trace.py` (the family's code is
+`models/trace_inline_lease.py`) and `trace/MInlineLeaseTrace.tla`.
+
+**What it establishes, and only that.** The recorded run of
+`runtime::tests::sharded_lease::lease_trace::lease_records_a_trace_of_the_inline_lease_family`
+has an interleaving of its two threads, within their orders and edges, that
+is an execution of MInlineLease with N 2, Ids 1..4, Cap 2, no unknown
+answer and no replay, from the state after Attach, Recv, Scan and
+TryPublish with no row, that consumes every record, matches every
+observation below, keeps the model's six invariants and ends in `Terminal`
+with the lease eligible and holding no identifier, witnessing both inline
+admissions with the identifiers the lease gave, the replies, each claim's
+send and receipt, its application, its emission and the acknowledgement
+that gives its identifier back. The run whose reservation skips the room
+check (`SKIP_CAP_CHECK`, `cfg(test)`, Loom's `SkipInFlightCapCheck`), N 3,
+is refused by the model without coverage, at its third `Admit`: the model
+stores that publication; the same run with a room of three is accepted
+(a selftest). Nothing is established about stored admissions, dirty
+messages and barriers, reads of the store, held claims, unknown answers and
+resolutions, rollbacks, the subscription replay, more than one session,
+publisher or shard, or any other schedule.
+
+**The run.** Two delivery shards, durable SQLite. The subscriber connects
+with Receive Maximum 1 (a lease room of 2) and subscribes at QoS 1; the
+test serves the runtime, without sleeping, until the shard publishes its
+lease, then drains the shard's lane with a `ShardTest::PendingInline`
+round trip, so that both sides of the lane count from its first message
+of the run. Then it names the run and the session in the pool's
+`LeaseTrace`, records `Start`, hands N QoS 1 PUBLISH packets of the
+publisher to the coordinator and admits them in one `drain_inputs` pass,
+and serves the runtime while it polls the subscriber's socket, without
+sleeping, acknowledging each PUBLISH, until it read N and the lease's
+`in_flight` reads 0; it records `End` and clears the run.
+
+**Collection.** The test thread is the coordinator and installs its
+recorder (`model_trace::begin_thread`, component `lease`). The pool owns
+the run's `LeaseTrace` (the run id and the traced session) and hands it to
+each of its shard threads, which install a recorder for themselves on
+their first record of the run (`model_trace::emit_product`) and hand their
+buffers over at their exit, when the runtime is shut down. No global names
+the run. Plain `model_trace::emit` no longer records on a thread whose
+recorder is a real-thread one: a site of another family on the same path
+(`trace_coord_send`, the shard-stop sites) adds nothing to this run. Edges:
+the lane, `lane<owner>:<n>` (the coordinator's n-th send to the traced
+shard, the shard's n-th receipt); and an `Admit` that read an acknowledged
+sequence other than the start's follows the one `Publish` of that sequence
+(none in the kept runs). No order between the threads is read from
+anything else. The store's application of an admission (`StoreApply`) is
+not recorded: it is a hidden step, and its outcome is observed where the
+coordinator steps the reply.
+
+**Records.** Operations are `<incarnation>:<owner>:<epoch>:<sequence>`,
+checked canonical and of one store incarnation and epoch. Publications are
+numbered by the order of the admissions; a claim is tied to its
+publication by the identifier its `Reply` names, each identifier claimed
+once, each operation replied once; lease sequences are renumbered from the
+start's (`d - start + 1`), which keeps their order.
+
+| Record | Thread | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Start` | coord | the test, once the lane is drained | the initial state | the lease's `dirty_seq`, `acked_dirty_seq`, eligibility, `in_flight` and bitmap |
+| `Admit` | coord | `ShardPool::try_reserve` (`InlineClaimOracle`), after `InlineClaimLease::try_reserve` granted | `Admit`, inline branch | the identifier claimed; `dirty_seq` and `acked_dirty_seq` as the reservation read them |
+| `Reply` | coord | `Runtime::shard_post_step`, the reply captured in `drain_inputs` before the step that applied it | `Reply` | the operation, the outcome, the batch's operation, the session's claims |
+| `Send` | coord | `ShardPool::send_to` to the traced shard, once sent | `CoordSend`; another session's message is a stutter | the message's kind, whether it concerns the session, its claims |
+| `Recv` | dshard | `DeliveryShardWorker::handle_coord_message`, on entry | `Recv`; another session's message is a stutter | as `Send` |
+| `Apply` | dshard | `drain_pending_inline`: before the first thing the step emits, or after the step applied | `ApplyInline` | the claim, its identifier |
+| `Emit` | dshard | `ShardSink::offer`, a PUBLISH the connection took | `Emit` | the identifier |
+| `Ack` | dshard | the shard's `drain_inputs`, the step that finished a delivery | `Ack` | the identifier, whether the lease was published (it is then given back) |
+| `Publish` | dshard | `try_publish_lease`, after `publish_eligible` | `TryPublish` | the acknowledged sequence, `in_flight`, the identifiers |
+| `End` | coord | the test, after the subscriber read and acknowledged every publication and `in_flight` reads 0 | terminal: the state, `Terminal` | the lease's atomics, the payloads the subscriber read, in order |
+
+`Unreserved`, `MarkIneligible`, `Rollback` (the coordinator's stored
+admission, its mark, a claim given back) and `ApplyUndone` (a claim's step
+that emitted and was not applied, which no model step does) are recorded
+and refused as outside the scope; so are a reply that is not an
+admission's commit with one inline claim, and a message other than
+`InlineCommitted` that concerns the session.
+
+**Not covered.** `StoreApply` (hidden); the order between an `Ack`'s
+`fetch_and` and an `Admit`'s `fetch_or` on one word of the bitmap, which
+only that word's modification order fixes: it is left to TLC's search. A
+publication of the acknowledged sequence with a bitmap missing a live
+identifier, followed by a second reservation of it, is refused by TLC's
+search (no interleaving gives the model's `used` the recorded claim), not
+by an edge. The model has no Receive Maximum window: the shard's steps of
+two different rows commute in it (an emission of the second row before
+the acknowledgement of the first, a claim received before the previous
+one is emitted), so the check does not establish the window's order. The
+scan, dirty messages and barriers, held claims, unknown answers, the
+replay and more than one session are outside the scope.
+
+**Fixtures.** `trace/lease.ndjson` (accepted) and
+`trace/lease-skip-cap-check.ndjson` (refused by the model without
+coverage), recorded by `python -B models/check_trace.py --record` (tests
+`lease_records_*`). A run on real threads is not the same text each time
+(the store's incarnation is random): a fresh recording is judged by its
+verdict. Selftests: `models/test_trace_inline_lease.py`.

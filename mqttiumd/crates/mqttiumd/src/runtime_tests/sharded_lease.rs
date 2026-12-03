@@ -336,3 +336,230 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
         assert_eq!(read_frame(&mut publishing), (0x40, vec![0, 8]));
     });
 }
+
+/// The runs of the trace family `inline-lease` (`models/inline-lease`,
+/// "Trace check"): a subscriber with Receive Maximum 1, whose lease has
+/// room for two claims, on its delivery shard's thread; a publisher whose
+/// publications the coordinator, on the test thread, admits in one pass,
+/// each claimed inline. Recorded from the published lease with no row to
+/// the subscriber's acknowledgement of every publication, the lease
+/// holding no identifier. The driver never sleeps: it turns the runtime
+/// and polls the subscriber's socket.
+#[cfg(feature = "model-trace")]
+mod lease_trace {
+    use super::*;
+    use crate::delivery_shard::lease_trace::identifiers;
+    use crate::delivery_shard::{SKIP_CAP_CHECK, ShardTest};
+    use crate::model_trace::{Actor, Record, begin_thread, emit_in, finish_thread, handed};
+
+    /// Turns the runtime until `done` holds, without sleeping.
+    fn serve_until(runtime: &mut Runtime<'_>, done: impl Fn(&Runtime<'_>) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(runtime) {
+            assert!(Instant::now() < deadline, "the runtime never got there");
+            pump(runtime);
+        }
+    }
+
+    fn lease(runtime: &Runtime<'_>, session: SessionId) -> (u64, u64, u64, u32, [u64; 8]) {
+        runtime
+            .shards
+            .as_ref()
+            .unwrap()
+            .lease_snapshot(session)
+            .unwrap()
+    }
+
+    fn header(publications: u8, planted: &str) -> String {
+        serde_json::json!({
+            "schema": crate::model_trace::SCHEMA,
+            "family": "inline-lease",
+            "scope": {
+                "receive_maximum": 1,
+                "cap": 2,
+                "shards": [1, 2],
+                "run": "lease-inline-claims",
+                "publications": publications,
+                "planted": planted,
+                "from": "the subscriber's lease published with no row, its shard's lane drained",
+                "to": "every publication read and acknowledged, the lease holding no identifier",
+                "order": "real threads: per-thread order and synchronisation edges",
+            },
+        })
+        .to_string()
+    }
+
+    /// Reads what the subscriber was sent, if anything, acknowledging a
+    /// PUBLISH; never waits for a first byte.
+    fn poll_read(subscribed: &mut TcpStream, read: &mut Vec<u8>) {
+        let mut first = [0u8; 1];
+        subscribed.set_nonblocking(true).unwrap();
+        let ready = matches!(subscribed.peek(&mut first), Ok(n) if n > 0);
+        subscribed.set_nonblocking(false).unwrap();
+        if ready {
+            let (kind, body) = read_frame(subscribed);
+            assert_eq!(kind & 0xf0, 0x30, "the subscriber was sent something else");
+            read.push(*body.last().unwrap());
+            subscribed.write_all(&[0x40, 2, body[3], body[4]]).unwrap();
+        }
+    }
+
+    fn recorded(run: u64, publications: u8, planted: bool, name: &str) -> (Vec<u8>, Vec<String>) {
+        let mut lines = vec![header(
+            publications,
+            if planted { "skip-cap-check" } else { "none" },
+        )];
+        sharded(Hooks::default(), |runtime, _| {
+            let (subscriber, mut subscribed) = peer(runtime);
+            runtime
+                .connect(
+                    subscriber,
+                    codec::Connect {
+                        receive_maximum: 1,
+                        ..connect_packet(b"lease-subscriber")
+                    },
+                )
+                .unwrap();
+            serve_until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut subscribed).0, 0x20);
+            let (publisher, mut publishing) = peer(runtime);
+            runtime
+                .connect(publisher, connect_packet(b"lease-publisher"))
+                .unwrap();
+            serve_until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut publishing).0, 0x20);
+            runtime
+                .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+                .unwrap();
+            assert_eq!(
+                served_frame(runtime, &mut subscribed),
+                (0x90, vec![0, 1, 0, 1])
+            );
+            let session = runtime.peers[&subscriber].session.unwrap();
+            serve_until(runtime, |r| {
+                r.shards.as_ref().unwrap().lease_is_eligible(session)
+            });
+            // Every message sent to the shard so far is handled once it
+            // answers this one: the lanes' counts start together.
+            let pool = runtime.shards.as_mut().unwrap();
+            let (reply, waiting) = std::sync::mpsc::sync_channel(1);
+            pool.send_for_test(pool.shard_index(session), ShardTest::PendingInline(reply));
+            assert!(waiting.recv_timeout(PATIENCE).unwrap().is_empty());
+            pool.lease_trace
+                .session
+                .store(session.get(), Ordering::Release);
+            pool.lease_trace.run.store(run, Ordering::Release);
+            begin_thread("coord", &["lease"]);
+            let (dirty, acked, generation, in_flight, used) = lease(runtime, session);
+            emit_in("lease", || {
+                Record::new(
+                    Actor::Coord,
+                    "Start",
+                    serde_json::json!({
+                        "dirty": dirty,
+                        "acked": acked,
+                        "eligible": generation != 0,
+                        "inflight": in_flight,
+                        "used": identifiers(&used),
+                    }),
+                )
+            });
+            SKIP_CAP_CHECK.with(|skip| skip.set(planted));
+            for id in 1..=publications {
+                runtime
+                    .packet(publisher, 0x32, publication(id, id))
+                    .unwrap();
+            }
+            runtime.drain_inputs().unwrap();
+            runtime.dispatch().unwrap();
+            SKIP_CAP_CHECK.with(|skip| skip.set(false));
+            let mut read = Vec::new();
+            let deadline = Instant::now() + PATIENCE;
+            loop {
+                pump(runtime);
+                poll_read(&mut subscribed, &mut read);
+                if read.len() == usize::from(publications) && lease(runtime, session).3 == 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "read {read:?}");
+            }
+            let (dirty, acked, generation, in_flight, used) = lease(runtime, session);
+            emit_in("lease", || {
+                Record::new(
+                    Actor::Coord,
+                    "End",
+                    serde_json::json!({
+                        "dirty": dirty,
+                        "acked": acked,
+                        "eligible": generation != 0,
+                        "inflight": in_flight,
+                        "used": identifiers(&used),
+                        "received": read,
+                    }),
+                )
+            });
+            runtime
+                .shards
+                .as_ref()
+                .unwrap()
+                .lease_trace
+                .run
+                .store(0, Ordering::Release);
+            lines.extend(finish_thread());
+        });
+        // The shards were joined: each handed its buffer over at its exit.
+        for buffer in handed(run) {
+            lines.extend(buffer);
+        }
+        if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+            let path = Path::new(&out).join(name);
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            eprintln!("trace written to {}", path.display());
+        }
+        let received = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|row| row["action"] == "End")
+            .map(|row| {
+                row["obs"]["received"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|value| u8::try_from(value.as_u64().unwrap()).unwrap())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (received, lines)
+    }
+
+    fn actions(lines: &[String], thread: &str) -> Vec<String> {
+        lines[1..]
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["thread"] == thread)
+            .map(|row| row["action"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn lease_records_a_trace_of_the_inline_lease_family() {
+        let (received, lines) = recorded(11, 2, false, "lease.ndjson");
+        assert_eq!(received, [1, 2]);
+        assert_eq!(
+            actions(&lines, "coord"),
+            [
+                "Start", "Admit", "Admit", "Reply", "Send", "Reply", "Send", "End"
+            ]
+        );
+    }
+
+    #[test]
+    fn lease_records_the_planted_claim_beyond_the_room() {
+        let (received, lines) = recorded(12, 3, true, "lease-skip-cap-check.ndjson");
+        assert_eq!(received, [1, 2, 3]);
+        assert_eq!(
+            actions(&lines, "coord")[..4],
+            ["Start", "Admit", "Admit", "Admit"]
+        );
+    }
+}
