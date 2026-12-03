@@ -353,15 +353,15 @@ TaskSealFails ==
 (***************************************************************************)
 
 \* Task::finish, `Active::retire_written`: of a write of several frames
-\* the socket took in part, the frames whose every byte left are reported
-\* Complete, in order, before the failures of the rest; they join the
-\* pending receipts. Some bytes left only if the write started, and not
-\* every frame of it, or the write would have been reported Complete. A
-\* single frame is never retired here.
+\* that started, the frames whose every byte left are reported Complete,
+\* in order, before the failures of the rest; they join the pending
+\* receipts. Every frame of it may have left: `write_attempt` checks the
+\* write's budget after the socket took its last byte and ends the task
+\* with `write_timeout` then. A single frame is never retired here.
 FinishRetire ==
     /\ tpc = "finRetire"
     /\ \E k \in 0..(IF phase = "started" /\ Len(active) >= 2
-                     THEN Len(active) - 1 ELSE 0) :
+                     THEN Len(active) ELSE 0) :
           /\ reports' = reports \o ReceiptsFor(SubSeq(active, 1, k), "Complete")
           /\ Produced(SubSeq(active, 1, k))
           /\ active' = SubSeq(active, k + 1, Len(active))

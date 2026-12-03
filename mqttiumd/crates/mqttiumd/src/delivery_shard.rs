@@ -4718,7 +4718,7 @@ impl DeliveryShardWorker {
             )
             .recv(crate::model_trace::Cause::Named("attach".to_owned()))
         });
-        crate::model_trace::hand_over();
+        crate::model_trace::hand_over(sess.outgoing.family_run());
     }
 }
 

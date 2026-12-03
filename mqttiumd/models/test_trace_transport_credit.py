@@ -72,6 +72,15 @@ def find(records: list[dict], actor: str, action: str, nth: int = 0) -> dict:
     return [row for row in of(records, actor) if row["action"] == action][nth]
 
 
+def past_checks(change: Callable[[dict, list[dict]], None], text: str = CREDIT):
+    """The kept trace parsed, then changed: what TLC gets of a trace the
+    checks made before TLC would refuse (the run's own claims)."""
+    trace = check_trace.parse(text)
+    records = [row for rows_of in trace.actors.values() for row in rows_of]
+    change(trace.scope, records)
+    return trace
+
+
 A, B = "1:1:1@1:1", "1:1:2@1:1"
 
 
@@ -92,6 +101,8 @@ def corrupted(key: str, value):
         return [[value[0][0], "Failed"], *value[1:]]
     if key == "code":
         return "cancelled"
+    if key == "sizes":
+        return [value[0] + 1, *value[1:]]
     raise AssertionError(f"no corruption of {key}")
 
 
@@ -124,6 +135,10 @@ class TransportCredit(unittest.TestCase):
         _, records = rows()
         self.assertEqual(find(records, "task", "Retire")["obs"]["frames"], [A])
         self.assertEqual(find(records, "task", "End")["obs"]["code"], "write_timeout")
+        # Every byte of the first frame left, and part of the second.
+        peer = find(records, "core", "FinishClose")["obs"]["peer"]
+        self.assertTrue(2 < peer < 16002, peer)
+        self.assertEqual(find(records, "task", "Retire")["obs"]["offset"], peer)
         self.assertEqual(
             find(records, "task", "Publish")["obs"]["published"], [[A, "Complete"], [B, "Failed"]]
         )
@@ -148,13 +163,18 @@ class TransportCredit(unittest.TestCase):
         self.assertEqual(verdict.kind, "accepted", verdict.account)
 
     def test_a_legal_run_without_a_retired_prefix_lacks_coverage(self):
-        # The task ends before any frame of its write is whole: both fail.
+        # The task ends before any frame of its write is whole, one byte of
+        # it gone: both fail. Not this run's claim, so past its checks.
         def none_whole(_, records):
             find(records, "task", "Retire")["obs"]["frames"] = []
+            find(records, "task", "Retire")["obs"]["offset"] = 1
+            find(records, "core", "FinishClose")["obs"]["peer"] = 1
             find(records, "task", "Publish")["obs"]["published"] = [[A, "Failed"], [B, "Failed"]]
             find(records, "core", "Collect")["obs"]["receipt"] = [A, "Failed"]
 
-        self.assertEqual(self.verdict(edited(none_whole)).kind, "coverage-refused")
+        self.malformed(edited(none_whole), "the peer read 1 bytes")
+        verdict = check_trace.model_check(past_checks(none_whole))
+        self.assertEqual(verdict.kind, "coverage-refused", verdict.account)
 
     # Every observation of every record.
 
@@ -181,6 +201,10 @@ class TransportCredit(unittest.TestCase):
                     changed = edited(corrupt)
                     if record["action"] == "Submit" and key == "frame":
                         self.malformed(changed, "not in the scope's order")
+                    elif key == "code":
+                        self.malformed(changed, "not the write's write_timeout")
+                    elif key == "taken":
+                        self.malformed(changed, "of a drain that took")
                     else:
                         self.refused_by_model(changed)
 
@@ -218,6 +242,75 @@ class TransportCredit(unittest.TestCase):
         self.malformed(CREDIT[: len(CREDIT) // 2], "not JSON")
         self.malformed(lines[0] + "\n", "no record")
 
+    # The bytes that left, the end's guard, the seal, the drain.
+
+    def test_a_frame_retired_with_a_byte_short_is_refused(self):
+        # The socket took one byte of the two-byte first frame, and the
+        # retirement says that frame Complete.
+        def one_byte(_, records):
+            find(records, "task", "Retire")["obs"]["offset"] = 1
+            find(records, "core", "FinishClose")["obs"]["peer"] = 1
+
+        self.malformed(edited(one_byte), "the peer read 1 bytes")
+        verdict = check_trace.model_check(past_checks(one_byte))
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
+
+        # The task's offset alone, or the peer's count alone, changed.
+        for actor, action, key in (("task", "Retire", "offset"), ("core", "FinishClose", "peer")):
+            with self.subTest(observation=f"{action}.{key}"):
+
+                def other(_, records, actor=actor, action=action, key=key):
+                    find(records, actor, action)["obs"][key] += 1
+
+                self.refused_by_model(edited(other))
+
+    def test_a_write_whose_every_byte_left_retires_every_frame(self):
+        # The socket took the last byte as the write's budget ran out: every
+        # frame is retired Complete. Legal for the model, not this run.
+        def whole(_, records):
+            find(records, "task", "Retire")["obs"]["frames"] = [A, B]
+            find(records, "task", "Retire")["obs"]["offset"] = 16002
+            find(records, "core", "FinishClose")["obs"]["peer"] = 16002
+            find(records, "task", "Publish")["obs"]["published"] = [[A, "Complete"], [B, "Complete"]]
+            find(records, "core", "Collect", 1)["obs"]["receipt"] = [B, "Complete"]
+
+        self.malformed(edited(whole), "the peer read 16002 bytes")
+        verdict = check_trace.model_check(past_checks(whole))
+        self.assertEqual(verdict.kind, "accepted", verdict.account)
+
+        # A byte short, the second frame is not whole.
+        def short(scope, records):
+            whole(scope, records)
+            find(records, "task", "Retire")["obs"]["offset"] = 16001
+            find(records, "core", "FinishClose")["obs"]["peer"] = 16001
+
+        verdict = check_trace.model_check(past_checks(short))
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
+
+    def test_a_receipt_lane_timeout_is_not_the_writes(self):
+        def lane(_, records):
+            find(records, "task", "End")["obs"]["code"] = "write_result_queue_full"
+
+        self.malformed(edited(lane), "not the write's write_timeout")
+        # The model: no receipt the lane refused is pending, the peer is
+        # there, so the receipt guard cannot have ended the task.
+        verdict = check_trace.model_check(past_checks(lane))
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
+
+    def test_a_seal_that_leaves_admission_open_is_refused_by_the_model(self):
+        def open_(_, records):
+            find(records, "task", "Seal")["obs"]["accepting"] = True
+
+        self.refused_by_model(edited(open_))
+
+    def test_a_drain_split_over_two_sections_is_refused(self):
+        # The two receipts one drain took under one guard, the second said
+        # to be in the next section.
+        def split(_, records):
+            find(records, "core", "Collect", 1)["sync"] = ["rl:3"]
+
+        self.malformed(edited(split), "of a drain that took")
+
     # The three bad traces of the family's map.
 
     def test_a_partial_write_completing_its_unwritten_frame_is_refused_by_the_model(self):
@@ -233,8 +326,11 @@ class TransportCredit(unittest.TestCase):
             publish = find(records, "task", "Publish")
             publish["obs"]["published"].append([B, "Started"])
             collect = find(records, "core", "Collect", 1)
-            extra = {**collect, "obs": {"receipt": [B, "Started"]}}
+            extra = {**collect, "obs": {"receipt": [B, "Started"], "taken": 3}}
             records.insert(records.index(collect) + 1, extra)
+            for row in of(records, "core"):
+                if row["action"] == "Collect":
+                    row["obs"]["taken"] = 3
             renumbered(records)
 
         self.refused_by_model(edited(late_start))
@@ -246,6 +342,7 @@ class TransportCredit(unittest.TestCase):
             for row in list(of(records, "core")):
                 if row["action"] == "Collect":
                     records.remove(row)
+            find(records, "core", "Ended")["sync"] = ["rl:2"]
             renumbered(records)
 
         self.refused_by_model(edited(swept))
@@ -328,6 +425,32 @@ class TransportCredit(unittest.TestCase):
                     )
 
                 self.malformed(edited(change), "header")
+
+    def test_a_planted_verdict_is_credited_only_for_its_early_flag(self):
+        # The planted recording with a wrong retirement too is refused by
+        # the model, but not only for its Flag: with the Flag after the
+        # publication it is still refused.
+        recorded = next(
+            fixtures for kept, fixtures in check_trace.ALL_RECORDED if kept == CREDIT_DIR
+        )
+
+        def wrong_retire(_, records):
+            find(records, "task", "Retire")["obs"]["frames"] = []
+
+        with tempfile.TemporaryDirectory() as fresh, contextlib.redirect_stdout(io.StringIO()):
+            (Path(fresh) / "credit.ndjson").write_text(CREDIT)
+            (Path(fresh) / "credit-finished-first.ndjson").write_text(
+                edited(wrong_retire, CREDIT_PLANTED)
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                status = check_trace.judge_all_recorded(
+                    Path(fresh), ((CREDIT_DIR, recorded),), update=False
+                )
+            self.assertEqual(status, 1)
+            (Path(fresh) / "credit-finished-first.ndjson").write_text(CREDIT_PLANTED)
+            self.assertEqual(
+                check_trace.judge_all_recorded(Path(fresh), ((CREDIT_DIR, recorded),), False), 0
+            )
 
     def test_a_fixture_substituted_for_another_is_refused(self):
         recorded = next(

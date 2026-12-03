@@ -1325,6 +1325,11 @@ def judge_all_recorded(
     return 1 if failures else 0
 
 
+# The recording run, its build included, ends within this many seconds;
+# each recording test has its own deadline too.
+RECORDING_DEADLINE = 3 * 3600
+
+
 def record(update: bool) -> int:
     """Record R2, R1 and their planted defects again, judge them, compare."""
     with tempfile.TemporaryDirectory(prefix="mqttiumd-trace-record-") as out:
@@ -1343,7 +1348,15 @@ def record(update: bool) -> int:
             "--test-threads",
             "1",
         ]
-        done = subprocess.run(command, cwd=MQTTIUMD, env=env, check=False)  # nosec B603
+        try:
+            done = subprocess.run(  # nosec B603
+                command, cwd=MQTTIUMD, env=env, check=False, timeout=RECORDING_DEADLINE
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"the recording tests did not end within {RECORDING_DEADLINE} s", file=sys.stderr
+            )
+            return 1
         if done.returncode != 0:
             print("the recording tests failed", file=sys.stderr)
             return 1

@@ -131,6 +131,12 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    /// Whether both tasks run on one reactor thread.
+    #[cfg(all(test, feature = "model-trace"))]
+    pub(crate) fn same_reactor(&self, other: &Link) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Asks the reactor to run the task. Idempotent until it runs.
     #[inline]
     pub fn notify(self: &Arc<Self>) {
@@ -497,11 +503,11 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
             finished_record(run);
         }
         if run != 0 {
-            crate::model_trace::hand_over();
+            crate::model_trace::hand_over(run);
         }
         if let Some((core, closing)) = family {
             core.trace_retired(closing);
-            crate::model_trace::hand_over();
+            core.hand_over_family();
         }
     }
     // The terminal facts were published before the flag; the core reads

@@ -138,10 +138,11 @@ pub(crate) use recording::SCHEMA;
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
 pub(crate) use recording::{begin, begin_family, finish, incarnation};
 #[cfg(all(test, feature = "model-trace"))]
-pub(crate) use recording::{begin_thread, finish_thread, handed};
+pub(crate) use recording::{begin_thread, finish_thread, handed, holding};
 #[cfg(feature = "model-trace")]
 pub(crate) use recording::{
-    binding, effect, emit, emit_in, emit_product, hand_over, operation, recording, records,
+    binding, effect, emit, emit_in, emit_product, hand_over, hand_over_thread, operation,
+    recording, records,
 };
 
 #[cfg(feature = "model-trace")]
@@ -174,6 +175,56 @@ mod recording {
         handover: Option<u64>,
     }
 
+    impl Recorder {
+        /// Appends `record`, numbered on this recorder.
+        fn push(&mut self, record: Record) {
+            let actor = actor_name(record.actor, self.thread.as_ref());
+            let seq = self.seq.entry(actor.clone()).or_insert(0);
+            let mut line = serde_json::json!({
+                "actor": actor,
+                "seq": *seq,
+                "action": record.action,
+                "obs": record.obs,
+            });
+            *seq += 1;
+            self.emitted += 1;
+            line["ord"] = self.emitted.into();
+            let name = |cause: Cause, counts: &mut BTreeMap<u64, u64>| match cause {
+                Cause::Lane(owner) => {
+                    let count = counts.entry(owner).or_insert(0);
+                    *count += 1;
+                    format!("lane{owner}:{count}")
+                }
+                Cause::Named(name) => name,
+            };
+            if let Some(owner) = record.shard {
+                line["shard"] = owner.into();
+            }
+            if let Some(kind) = record.kind {
+                line["kind"] = kind.into();
+            }
+            if let Some(cause) = record.send {
+                line["send"] = name(cause, &mut self.lane_sent).into();
+            }
+            if let Some(cause) = record.recv {
+                line["recv"] = name(cause, &mut self.lane_received).into();
+            }
+            if let Some(thread) = &self.thread {
+                let mut sync = record.sync;
+                HOLDING.with(|held| {
+                    for section in held.borrow().iter() {
+                        if !sync.contains(section) {
+                            sync.push(section.clone());
+                        }
+                    }
+                });
+                line["thread"] = thread.clone().into();
+                line["sync"] = sync.into();
+            }
+            self.lines.push(line.to_string());
+        }
+    }
+
     /// The buffers product threads handed over, by run. Locked once per
     /// hand-over, never on the emission path.
     static HANDED: std::sync::Mutex<Vec<(u64, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
@@ -193,10 +244,14 @@ mod recording {
 
     /// Records what `record` builds on a product thread the test does not
     /// own, for the run `run` (0: not recorded, nothing is done). A thread
-    /// with no recorder installs one for itself, named `thread`, that
-    /// records `component` only and hands its buffer over to `run` at
-    /// [`hand_over`] or at the thread's exit. A thread that has a recorder
-    /// records as [`emit_in`] does.
+    /// that has a recorder of its own ([`begin_thread`]) records as
+    /// [`emit_in`] does. Otherwise the thread keeps one recorder per run
+    /// and recorded thread name, installed at its first record, named
+    /// `thread`, recording `component` only: the records of two runs, or of
+    /// two recorded threads of one run, on one thread (two connections of
+    /// one reactor) are never in one buffer, each numbered on its own, and
+    /// each buffer is handed over to its run at [`hand_over`] of that run,
+    /// [`hand_over_thread`] of that run and name, or at the thread's exit.
     pub(crate) fn emit_product(
         run: u64,
         component: &'static str,
@@ -206,17 +261,23 @@ mod recording {
         if run == 0 {
             return;
         }
-        RECORDER.with(|recorder| {
-            let mut recorder = recorder.borrow_mut();
-            if recorder.is_none() {
+        if RECORDER.with(|recorder| recorder.borrow().is_some()) {
+            emit_in(component, record);
+            return;
+        }
+        PRODUCT.with(|product| {
+            let mut product = product.borrow_mut();
+            let recorder = product.entry((run, thread)).or_insert_with(|| {
                 let mut installed = Recorder::default();
                 installed.thread = Some(thread.to_owned());
                 installed.components = product_components(component);
                 installed.handover = Some(run);
-                *recorder = Some(installed);
+                installed
+            });
+            if recorder.components.contains(&component) {
+                recorder.push(record());
             }
         });
-        emit_in(component, record);
     }
 
     fn product_components(component: &'static str) -> &'static [&'static str] {
@@ -229,16 +290,35 @@ mod recording {
         }
     }
 
-    /// A product thread's defined flush point: its recorder, if it
-    /// installed one itself, hands its buffer over and is removed.
-    pub(crate) fn hand_over() {
-        let recorder = RECORDER.with(|recorder| {
-            let mut recorder = recorder.borrow_mut();
-            if recorder.as_ref().is_some_and(|r| r.handover.is_some()) {
-                recorder.take()
-            } else {
-                None
-            }
+    /// A product thread's defined flush point for the run `run`: the
+    /// recorder it installed for that run ([`emit_product`]), if any, hands
+    /// its buffer over and is removed. The other runs' recorders stay.
+    pub(crate) fn hand_over(run: u64) {
+        let recorders: Vec<Recorder> = PRODUCT.with(|product| {
+            let mut product = product.borrow_mut();
+            let keys: Vec<_> = product
+                .keys()
+                .filter(|(of, _)| *of == run)
+                .copied()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| product.remove(&key))
+                .collect()
+        });
+        drop(recorders);
+    }
+
+    /// [`hand_over`] of the recorder of run `run` named `thread` only: a
+    /// connection of a run that another connection of it shares a thread
+    /// with hands its own buffer over.
+    pub(crate) fn hand_over_thread(run: u64, thread: &str) {
+        let recorder = PRODUCT.with(|product| {
+            let mut product = product.borrow_mut();
+            let key = product
+                .keys()
+                .find(|(of, name)| *of == run && *name == thread)
+                .copied();
+            key.and_then(|key| product.remove(&key))
         });
         drop(recorder);
     }
@@ -258,6 +338,13 @@ mod recording {
 
     thread_local! {
         static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+        /// The recorders a product thread installed for itself, by run
+        /// ([`emit_product`]).
+        static PRODUCT: RefCell<BTreeMap<(u64, &'static str), Recorder>> =
+            const { RefCell::new(BTreeMap::new()) };
+        /// The lock sections this thread holds across the steps it records
+        /// ([`holding`]): each record of a run on real threads names them.
+        static HOLDING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// The store incarnations the records of this thread named, in
         /// order of appearance. Apart from the recorder: a record is built
         /// while the recorder is borrowed.
@@ -373,6 +460,18 @@ mod recording {
         });
     }
 
+    /// A thread that holds a lock across steps of the product, as a test
+    /// does to fix a schedule: from `Some(section)` on, every record of
+    /// this thread ran in that section of the lock too, until `None`.
+    #[cfg(test)]
+    pub(crate) fn holding(section: Option<String>) {
+        HOLDING.with(|held| {
+            let mut held = held.borrow_mut();
+            held.clear();
+            held.extend(section);
+        });
+    }
+
     /// Removes this thread's recorder and returns its records in the order
     /// this thread emitted them: the hand-over of a thread's buffer.
     #[cfg(test)]
@@ -445,42 +544,7 @@ mod recording {
             let Some(record) = record() else {
                 return;
             };
-            let actor = actor_name(record.actor, recorder.thread.as_ref());
-            let seq = recorder.seq.entry(actor.clone()).or_insert(0);
-            let mut line = serde_json::json!({
-                "actor": actor,
-                "seq": *seq,
-                "action": record.action,
-                "obs": record.obs,
-            });
-            *seq += 1;
-            recorder.emitted += 1;
-            line["ord"] = recorder.emitted.into();
-            let name = |cause: Cause, counts: &mut BTreeMap<u64, u64>| match cause {
-                Cause::Lane(owner) => {
-                    let count = counts.entry(owner).or_insert(0);
-                    *count += 1;
-                    format!("lane{owner}:{count}")
-                }
-                Cause::Named(name) => name,
-            };
-            if let Some(owner) = record.shard {
-                line["shard"] = owner.into();
-            }
-            if let Some(kind) = record.kind {
-                line["kind"] = kind.into();
-            }
-            if let Some(cause) = record.send {
-                line["send"] = name(cause, &mut recorder.lane_sent).into();
-            }
-            if let Some(cause) = record.recv {
-                line["recv"] = name(cause, &mut recorder.lane_received).into();
-            }
-            if let Some(thread) = &recorder.thread {
-                line["thread"] = thread.clone().into();
-                line["sync"] = record.sync.into();
-            }
-            recorder.lines.push(line.to_string());
+            recorder.push(record);
         });
     }
 }

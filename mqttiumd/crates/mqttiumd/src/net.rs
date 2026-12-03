@@ -830,6 +830,11 @@ impl OutgoingHandle {
         self.core.traced(component)
     }
 
+    /// `ConnCore::family_run`.
+    pub(crate) fn family_run(&self) -> u64 {
+        self.core.family_run()
+    }
+
     /// `ConnCore::trace_family`.
     pub(crate) fn trace_family(
         &self,
@@ -1133,6 +1138,18 @@ impl ConnCore {
 
     /// `retire` set `finished` (`shard-detach`): the task's end, after
     /// the coordinator's `closing` this thread read before it ended.
+    /// Hands over this connection's recorder of its lifecycle family on
+    /// this thread (its role's name), not another connection's of the run.
+    pub(super) fn hand_over_family(&self) {
+        crate::model_trace::hand_over_thread(self.family_run.load(Ordering::Relaxed), self.role());
+    }
+
+    /// The run this connection is recorded for in a lifecycle family, 0
+    /// for none.
+    pub(crate) fn family_run(&self) -> u64 {
+        self.family_run.load(Ordering::Relaxed)
+    }
+
     pub(super) fn trace_retired(&self, closing: bool) {
         self.trace_family("takeover", self.role(), || {
             credit_record("Flag", serde_json::json!({ "conn": self.role() })).send(
@@ -1514,6 +1531,8 @@ impl ConnCore {
         #[cfg(feature = "model-trace")]
         let credit_frame = frame_id(frame.correlation);
         #[cfg(feature = "model-trace")]
+        let credit_bytes = frame.total_len();
+        #[cfg(feature = "model-trace")]
         let family_frame = frame
             .correlation
             .map(|(effect, _)| crate::model_trace::effect(effect));
@@ -1556,7 +1575,11 @@ impl ConnCore {
             let queued = state.queue.len();
             credit_record(
                 "Submit",
-                serde_json::json!({ "frame": credit_frame, "queued": queued }),
+                serde_json::json!({
+                    "frame": credit_frame,
+                    "queued": queued,
+                    "bytes": credit_bytes,
+                }),
             )
             .sync(state.section())
         });
@@ -1672,10 +1695,11 @@ impl ConnCore {
                 .iter()
                 .map(|frame| frame_id(frame.correlation))
                 .collect();
+            let sizes: Vec<usize> = out.iter().map(Write::total_len).collect();
             let queued = state.queue.len();
             credit_record(
                 "Take",
-                serde_json::json!({ "frames": frames, "queued": queued }),
+                serde_json::json!({ "frames": frames, "queued": queued, "sizes": sizes }),
             )
             .sync(state.section())
         });
@@ -2166,7 +2190,7 @@ impl ConnCore {
                 self.trace("core", || {
                     credit_record(
                         "Collect",
-                        serde_json::json!({ "receipt": receipt_entry(receipt) }),
+                        serde_json::json!({ "receipt": receipt_entry(receipt), "taken": taken }),
                     )
                     .sync(section.clone())
                 });
@@ -2184,6 +2208,14 @@ impl ConnCore {
         let more = !state.written.is_empty();
         self.written_pending
             .store(more || !tx_alive, Ordering::Release);
+        // The lane read empty and closed: the core learns the task ended.
+        #[cfg(feature = "model-trace")]
+        if taken == 0 && !tx_alive && self.trace_run.load(Ordering::Relaxed) != 0 {
+            let section = state.section();
+            self.trace("core", || {
+                credit_record("Ended", serde_json::json!({})).sync(section)
+            });
+        }
         drop(state);
         if taken > 0 {
             #[cfg(test)]
@@ -2464,8 +2496,11 @@ impl ConnCore {
                 #[cfg(feature = "model-trace")]
                 self.trace("task", || {
                     let frames: Vec<String> = queued.iter().map(|c| frame_id(*c)).collect();
-                    credit_record("Seal", serde_json::json!({ "frames": frames }))
-                        .sync(out.section())
+                    credit_record(
+                        "Seal",
+                        serde_json::json!({ "frames": frames, "accepting": out.accepting_frames }),
+                    )
+                    .sync(out.section())
                 });
                 #[cfg(feature = "model-trace")]
                 self.trace_family("takeover", self.role(), || {
@@ -4872,6 +4907,8 @@ impl Driven for Task {
         task.core.stop(code);
         #[cfg(feature = "model-trace")]
         let mut retired: Vec<String> = Vec::new();
+        #[cfg(feature = "model-trace")]
+        let offset = task.active.as_ref().map_or(0, |act| act.offset);
         let active = match task.active.take() {
             Some(mut act) if !act.batch.is_empty() => {
                 // The whole frames of a batch the socket took in part are
@@ -4902,7 +4939,10 @@ impl Driven for Task {
         };
         #[cfg(feature = "model-trace")]
         task.core.trace("task", || {
-            credit_record("Retire", serde_json::json!({ "frames": retired }))
+            credit_record(
+                "Retire",
+                serde_json::json!({ "frames": retired, "offset": offset }),
+            )
         });
         task.core.finish_task(task.stalled, code, active);
     }
@@ -6391,6 +6431,69 @@ mod tests {
         .to_string()
     }
 
+    /// A resumed coalesced write whose last byte the socket takes as the
+    /// write's budget runs out: the clock check after the write ends the
+    /// task with `write_timeout`, every byte gone, and `Task::finish`
+    /// retires every frame of the write Complete (`retire_written`), none
+    /// Failed. The socket's write returns once the budget it was given has
+    /// passed on the monotonic clock, so the check after it sees the
+    /// deadline whatever the scheduling; an attempt whose budget ran out
+    /// before it wrote is made again.
+    #[test]
+    fn a_coalesced_write_whose_last_byte_meets_its_deadline_retires_every_frame() {
+        let clock = SystemClock::new().unwrap();
+        let cancelled = AtomicBool::new(false);
+        for _ in 0..1000 {
+            let mut active = Active::new(Write {
+                correlation: None,
+                bytes: FrameBytes::from(vec![0x30; 5]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::None,
+            });
+            active.batch = vec![
+                (correlation(1), WriteReport::Complete, 2),
+                (correlation(2), WriteReport::Complete, 3),
+            ];
+            // The first byte left in an earlier turn.
+            active.offset = 1;
+            active.deadline = Instant::now() + Duration::from_millis(1);
+            let mut taken = 0usize;
+            let mut write = |head: &[u8], tail: &[u8], budget: Duration| {
+                let called = Instant::now();
+                while called.elapsed() < budget {
+                    std::hint::spin_loop();
+                }
+                taken = head.len() + tail.len();
+                Ok(taken)
+            };
+            let result = write_attempt(&mut active, &cancelled, &clock, &mut write, &mut || true);
+            if taken == 0 {
+                assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
+                continue;
+            }
+            assert_eq!(taken, 4);
+            assert_eq!(result, Err(WriteFailure::Failed("write_timeout")));
+            assert_eq!(active.offset, active.frame.total_len());
+            let mut reports = Vec::new();
+            active.retire_written(&mut reports);
+            assert!(
+                active.batch.is_empty(),
+                "no frame of the write is left to fail"
+            );
+            let retired: Vec<_> = reports
+                .iter()
+                .map(|report| match report {
+                    Report::Written(Written::Complete { correlation, .. }) => *correlation,
+                    _ => panic!("not a completion"),
+                })
+                .collect();
+            assert_eq!(retired, [correlation(1), correlation(2)]);
+            return;
+        }
+        panic!("no attempt wrote before its budget ran out");
+    }
+
     /// Q1's frames and the correlation each was submitted with.
     #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
     fn q1_submitted() -> [(&'static str, Option<(EffectId, ConnectionKey)>); 3] {
@@ -7243,6 +7346,7 @@ mod tests {
                 "family": "transport-credit",
                 "scope": {
                     "frames": ["1:1:1@1:1", "1:1:2@1:1"],
+                    "sizes": [2, 16_000],
                     "out_slots": OUTPUT_SLOTS,
                     "written_cap": WRITTEN_SLOTS,
                     "burst": BURST,
@@ -7261,7 +7365,22 @@ mod tests {
         }
 
         fn recorded(run: u64, planted: bool, name: &str) -> (Vec<Written>, Vec<String>) {
-            let (server, _peer) = small_pair();
+            recorded_with(run, planted, name, 16_000, true, Duration::from_secs(60))
+                .unwrap_or_else(|failure| panic!("{failure}"))
+        }
+
+        /// The run, its second frame of `second` bytes, on a socket at its
+        /// minimum buffers (`small`) or an ordinary one, within `budget`.
+        fn recorded_with(
+            run: u64,
+            planted: bool,
+            name: &str,
+            second: usize,
+            small: bool,
+            budget: Duration,
+        ) -> Result<(Vec<Written>, Vec<String>), String> {
+            let deadline = Instant::now() + budget;
+            let (server, mut peer) = if small { small_pair() } else { socket_pair() };
             let wake = Wake::new();
             let connection =
                 spawn_with_wake(server, Arc::new(SystemClock::new().unwrap()), wake.clone())
@@ -7274,11 +7393,36 @@ mod tests {
             begin_thread("core", &["credit"]);
             connection.hold_output(true);
             connection.try_send_outgoing(frame(1, 2)).unwrap();
-            connection.try_send_outgoing(frame(2, 16_000)).unwrap();
+            connection.try_send_outgoing(frame(2, second)).unwrap();
             connection.hold_output(false);
             let mut receipts = Vec::new();
-            while connection.drain_written(&mut receipts, 8) != DrainStatus::Disconnected {
-                wake.wait(Duration::from_secs(10));
+            // One deadline for the whole run: past it, the fixture fails
+            // with what it observed so far.
+            let failed = |what: &str, receipts: &[Written]| {
+                let _ = finish_thread();
+                format!(
+                    "{what} within {budget:?}: receipts {:?}, finished {}, terminal {:?}",
+                    kinds(receipts),
+                    connection.is_finished(),
+                    connection.terminal_reason(),
+                )
+            };
+            let left = || deadline.saturating_duration_since(Instant::now());
+            loop {
+                let before = receipts.len();
+                if connection.drain_written(&mut receipts, 8) == DrainStatus::Disconnected {
+                    break;
+                }
+                // A drain that took receipts may leave the lane's end for
+                // the next one, its signal already consumed: wait only
+                // after a drain that found nothing.
+                if receipts.len() > before {
+                    continue;
+                }
+                if left().is_zero() {
+                    return Err(failed("the receipt lane did not close", &receipts));
+                }
+                wake.wait(left());
             }
             // `retire` hands the task's buffer over before it signals.
             let task = loop {
@@ -7286,14 +7430,47 @@ mod tests {
                 if !task.is_empty() {
                     break task;
                 }
-                assert!(wake.wait(Duration::from_secs(10)), "the task never retired");
+                if left().is_zero() {
+                    return Err(failed("the task's records were not handed over", &receipts));
+                }
+                wake.wait(left());
             };
             let finished = connection.is_finished();
+            // The peer, which read nothing during the run, reads every byte
+            // the socket took, to the end the task's shutdown left.
+            // Its receive buffer, at its minimum during the run, is made
+            // large first: the window it then announces lets the rest come
+            // without the sender's zero-window probes.
+            socket2::SockRef::from(&peer)
+                .set_recv_buffer_size(1 << 20)
+                .unwrap();
+            let mut received = 0usize;
+            let mut buffer = [0u8; 4096];
+            loop {
+                if left().is_zero() {
+                    return Err(failed(
+                        &format!("the peer did not read to the end ({received} bytes read)"),
+                        &receipts,
+                    ));
+                }
+                peer.set_read_timeout(Some(left())).unwrap();
+                match peer.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => received += count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        return Err(failed(
+                            &format!("the peer's read failed ({error})"),
+                            &receipts,
+                        ));
+                    }
+                }
+            }
             emit_in("credit", || {
                 Record::new(
                     Actor::Thread,
                     "FinishClose",
-                    serde_json::json!({ "finished": finished }),
+                    serde_json::json!({ "finished": finished, "peer": received }),
                 )
                 .recv(Cause::Named("finished".to_owned()))
             });
@@ -7307,7 +7484,7 @@ mod tests {
                 std::fs::write(&path, lines.join("\n") + "\n").unwrap();
                 eprintln!("trace written to {}", path.display());
             }
-            (receipts, lines)
+            Ok((receipts, lines))
         }
 
         fn actions(lines: &[String], thread: &str) -> Vec<String> {
@@ -7337,7 +7514,14 @@ mod tests {
             assert_eq!(kinds(&receipts), ["Complete", "Failed"]);
             assert_eq!(
                 actions(&lines, "core"),
-                ["Submit", "Submit", "Collect", "Collect", "FinishClose"]
+                [
+                    "Submit",
+                    "Submit",
+                    "Collect",
+                    "Collect",
+                    "Ended",
+                    "FinishClose"
+                ]
             );
             assert_eq!(
                 actions(&lines, "task"),
@@ -7353,6 +7537,183 @@ mod tests {
                 actions(&lines, "task"),
                 ["Take", "Start", "Flag", "End", "Retire", "Seal", "Publish"]
             );
+        }
+
+        /// A socket that takes the whole write ends nothing: the fixture
+        /// gives up at its one deadline and says what it saw.
+        #[test]
+        fn credit_fixture_gives_up_at_its_deadline() {
+            let failure = recorded_with(
+                3,
+                false,
+                "credit-never-ends.ndjson",
+                100,
+                false,
+                Duration::from_secs(2),
+            )
+            .expect_err("a write the socket took whole does not end the task");
+            assert!(
+                failure.contains("[\"Complete\", \"Complete\"]"),
+                "{failure}"
+            );
+            assert!(failure.contains("finished false"), "{failure}");
+            let _ = finish_thread();
+        }
+
+        fn frame_of(session: u64, sequence: u64, len: usize) -> Write {
+            let (effect, _) = correlation(sequence).unwrap();
+            Write {
+                correlation: Some((
+                    effect,
+                    ConnectionKey {
+                        session: SessionId::new(session),
+                        generation: ConnectionGeneration::new(1),
+                    },
+                )),
+                bytes: FrameBytes::from(vec![0x30; len]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::Complete,
+            }
+        }
+
+        fn receipt(connection: &Connection, wake: &Wake, deadline: Instant) -> Written {
+            let mut out = Vec::new();
+            loop {
+                connection.drain_written(&mut out, 8);
+                if let Some(written) = out.pop() {
+                    return written;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "no receipt before the deadline");
+                wake.wait(left);
+            }
+        }
+
+        fn handed_until(run: u64, wake: &Wake, deadline: Instant) -> Vec<serde_json::Value> {
+            loop {
+                let buffers = handed(run);
+                if !buffers.is_empty() {
+                    return buffers
+                        .into_iter()
+                        .flatten()
+                        .map(|line| serde_json::from_str(&line).unwrap())
+                        .collect();
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "run {run}'s records were never handed over"
+                );
+                wake.wait(left);
+            }
+        }
+
+        /// Every frame a record names, as `<epoch>:<owner>:<sequence>@<session>:<generation>`.
+        fn named_frames(row: &serde_json::Value) -> Vec<String> {
+            let obs = &row["obs"];
+            let mut names: Vec<String> = Vec::new();
+            for key in ["frame", "frames", "published"] {
+                match &obs[key] {
+                    serde_json::Value::String(name) => names.push(name.clone()),
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            match item {
+                                serde_json::Value::String(name) => names.push(name.clone()),
+                                serde_json::Value::Array(pair) => {
+                                    names.push(pair[0].as_str().unwrap().to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            names
+        }
+
+        /// Two recorded connections on one reactor thread, the second
+        /// retired before the first: each run's records are handed over to
+        /// that run alone, numbered from 1 on their own.
+        #[test]
+        fn credit_hands_two_runs_of_one_reactor_over_apart() {
+            let wake = Wake::new();
+            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let mut opened: Vec<(Connection, TcpStream)> = Vec::new();
+            let (first, second) = loop {
+                let (server, peer) = socket_pair();
+                let connection = spawn_with_wake(server, clock.clone(), wake.clone()).unwrap();
+                if let Some(index) = opened
+                    .iter()
+                    .position(|(other, _)| other.core.link.same_reactor(&connection.core.link))
+                {
+                    break (opened.swap_remove(index), (connection, peer));
+                }
+                opened.push((connection, peer));
+                assert!(opened.len() <= 256, "no two connections on one reactor");
+            };
+            for (connection, _) in &opened {
+                connection.close();
+            }
+            let ((a, _a_peer), (b, _b_peer)) = (first, second);
+            let (run_a, run_b) = (101, 102);
+            a.core.trace_run.store(run_a, Ordering::Relaxed);
+            b.core.trace_run.store(run_b, Ordering::Relaxed);
+            // The test thread records nothing of either connection.
+            begin_thread("core", &[]);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            a.try_send_outgoing(frame_of(1, 1, 4)).unwrap();
+            assert!(matches!(
+                receipt(&a, &wake, deadline),
+                Written::Complete { .. }
+            ));
+            b.try_send_outgoing(frame_of(2, 1, 4)).unwrap();
+            assert!(matches!(
+                receipt(&b, &wake, deadline),
+                Written::Complete { .. }
+            ));
+            b.close();
+            let records_b = handed_until(run_b, &wake, deadline);
+            a.try_send_outgoing(frame_of(1, 2, 4)).unwrap();
+            assert!(matches!(
+                receipt(&a, &wake, deadline),
+                Written::Complete { .. }
+            ));
+            a.close();
+            let records_a = handed_until(run_a, &wake, deadline);
+            let _ = finish_thread();
+            for (records, session, run) in
+                [(&records_a, "@1:1", run_a), (&records_b, "@2:1", run_b)]
+            {
+                let ords: Vec<u64> = records
+                    .iter()
+                    .map(|row| row["ord"].as_u64().unwrap())
+                    .collect();
+                let expected: Vec<u64> = (1..=records.len() as u64).collect();
+                assert_eq!(ords, expected, "run {run}: {records:?}");
+                for row in records.iter() {
+                    for name in named_frames(row) {
+                        assert!(
+                            name.ends_with(session),
+                            "run {run} names {name}: {records:?}"
+                        );
+                    }
+                }
+                let actions: Vec<&str> = records
+                    .iter()
+                    .map(|row| row["action"].as_str().unwrap())
+                    .collect();
+                assert!(
+                    actions.contains(&"Take") && actions.ends_with(&["Flag"]),
+                    "run {run}: {actions:?}"
+                );
+            }
+            let takes = records_a
+                .iter()
+                .filter(|row| row["action"] == "Take")
+                .count();
+            assert_eq!(takes, 2, "run {run_a}: {records_a:?}");
         }
     }
 }
