@@ -37,13 +37,20 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     --profile dist`) and ordinary `cargo test --workspace` compile standard
     `std::sync` primitives directly with zero runtime overhead and no `loom`
     linkage.
-  - When Slice 5 adds the trace emitter, it is gated behind an opt-in
-    test-only Cargo feature `model-trace` (absent from `default`) guarded by
-    `#[cfg(not(debug_assertions))] compile_error!(...)` as a secondary check,
-    **and** excluded unconditionally in distribution build recipes (`--profile
-    dist` is built with default features only, verifying the exact build
-    configuration / feature flags of the distributed artifact so overriding
-    `debug_assertions` in `dist` can never admit `model-trace` or `mutants`).
+  - The trace emitter (Slice 5, `crates/mqttiumd/src/model_trace.rs`) is
+    gated behind an opt-in test-only Cargo feature `model-trace` (absent from
+    `default`) guarded by `#[cfg(not(debug_assertions))] compile_error!(...)`
+    as a secondary check, **and** excluded unconditionally in distribution
+    build recipes (`--profile dist` is built with default features only,
+    verifying the exact build configuration / feature flags of the
+    distributed artifact so overriding `debug_assertions` in `dist` can never
+    admit `model-trace` or `mutants`). Without the feature, `emit` is an
+    `#[inline(always)]` no-op that never calls the closure building the
+    record, and the emitter's own state (its `drain_lane_pass` callback, its
+    recorder) is compiled only with the feature: the `.text` section of the
+    `dist` executable is byte-identical with and without the emission sites.
+    The recorder keeps one buffer per thread; only the deterministic replays
+    (`test-hooks`) install one.
 
 ### 2. Pure crates remain untouched
 
@@ -116,6 +123,12 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
 - Records preserve per-actor local sequence numbers and explicit send/receive
   causality identifiers rather than relying on a single global mutex that
   distorts scheduling.
+- One family is checked: `shard-stop` (`models/shard-stop/README.md`,
+  "Trace check", states its scope, linearisation points, stutters and
+  observations). Its checker is `models/check_trace.py` with the trace
+  specification `models/shard-stop/trace/MShardStopTrace.tla`; the trace is
+  recorded from replay R2. Records carry no global order: TLC explores every
+  interleaving of the per-actor sequences that respects the causes.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory
@@ -163,7 +176,12 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     check is not the guarantee: it cannot see an included configuration or a
     variable a runner sets later; the harnesses' explicit bounds are.
   - Trace checks (Slice 5): run against `--features model-trace` traces and
-    validated via TLC alongside `models/check_models.py`.
+    validated via TLC alongside `models/check_models.py`:
+    `python -B models/check_trace.py --record` records R2 again, requires the
+    run accepted, its planted missing re-drain refused and both identical to
+    the kept traces; `python -B models/test_check_trace.py` is the checker's
+    selftests. Accepted means TLC reports exactly `TraceNotAccepted`
+    violated; any other result is a refusal.
 
 ### 6. Deterministic replays (Slice 4)
 
