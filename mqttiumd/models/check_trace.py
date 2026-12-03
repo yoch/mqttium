@@ -31,9 +31,11 @@ A trace gets one of five verdicts:
     actor and after each cause, a cause received that no other actor sent
     or sent twice, no terminal record or more than one; for shard-stop, lane messages not
     numbered 1, 2, ... on each side, more messages than the scope bounds,
-    or no record of a shard of the scope; for session-open-batch, an
-    operation of another store incarnation than the run's, more clients
-    than the scope or more operations than the model.
+    a shard named by anything but an integer of the scope, or no record of
+    a shard of the scope; for session-open-batch, an operation or session
+    id that is not a canonical 64-bit integer, an operation of another
+    store incarnation, epoch or owner than the run's, a client that is not
+    one of the scope's, or more operations than the model.
 ``model-refused``
     TLC ran to its end on the family's trace specification (for example
     ``MShardStopTrace.tla``) without coverage and found no legal execution
@@ -224,12 +226,15 @@ def _shard_stop_obs(family: Family, where: str, action: str, obs: dict) -> None:
                 else:
                     _count(f"{here}.{debt}", amount)
         elif key == "joined":
-            if not isinstance(value, list) or any(item not in shards for item in value):
+            if not isinstance(value, list) or any(
+                type(item) is not int or item not in shards for item in value
+            ):
                 raise Malformed(f"{here}: {value!r}")
         elif key == "closed":
             if not isinstance(value, list) or any(
                 not isinstance(item, list)
                 or len(item) != 2
+                or type(item[0]) is not int
                 or item[0] not in shards
                 or item[1] not in ("request", "control")
                 for item in value
@@ -451,13 +456,19 @@ def _identity(where: str, value) -> str:
     return value
 
 
-_OPERATION = re.compile(r"([1-9][0-9]*):([0-9]+):([0-9]+):([0-9]+)")
+# Canonical decimal integers: no sign, no leading zero, at most u64.
+_CANONICAL = r"(?:0|[1-9][0-9]{0,19})"
+_POSITIVE = r"[1-9][0-9]{0,19}"
+_OPERATION = re.compile(rf"({_POSITIVE}):({_CANONICAL}):({_POSITIVE}):({_POSITIVE})")
+_U64 = 2**64 - 1
 
 
 def _operation(where: str, value) -> str:
-    """``<incarnation>:<owner>:<epoch>:<sequence>``, the incarnation numbered
-    on the recording thread."""
-    if not isinstance(value, str) or not _OPERATION.fullmatch(value):
+    """``<incarnation>:<owner>:<epoch>:<sequence>``, each a canonical
+    integer of at most 64 bits, the incarnation numbered on the recording
+    thread: one operation has one spelling."""
+    found = _OPERATION.fullmatch(value) if isinstance(value, str) else None
+    if not found or any(int(part) > _U64 for part in found.groups()):
         raise Malformed(f"{where}: not an operation: {value!r}")
     return value
 
@@ -471,7 +482,11 @@ def _bindings(where: str, value) -> list:
         raise Malformed(f"{where}: not a list of bindings: {value!r}")
     for client, session, opener in value:
         _identity(where, client)
-        if not isinstance(session, str) or not session.isdigit():
+        if (
+            not isinstance(session, str)
+            or not re.fullmatch(_POSITIVE, session)
+            or int(session) > _U64
+        ):
             raise Malformed(f"{where}: not a session id: {session!r}")
         if opener != "none":
             _operation(where, opener)
@@ -491,7 +506,7 @@ def _sob_obs(family: Family, where: str, action: str, obs: dict) -> None:
             _identity(here, value)
         elif key in ("creates", "member", "close_followup", "live", "pending"):
             _bool(here, value)
-        elif key in ("sessions", "capacity", "incarnation"):
+        elif key in ("sessions", "capacity", "incarnation", "epoch"):
             _count(here, value)
         elif key == "members":
             if not isinstance(value, list) or not value:
@@ -532,42 +547,52 @@ def _sob_operations(obs: dict) -> list[str]:
 
 
 def _sob_numbering(trace: Trace) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
-    """Operations, clients and sessions numbered in order of first
-    appearance."""
+    """Operations and sessions numbered in order of first appearance,
+    clients in the scope's order (each recorded client was checked to be
+    one of them)."""
     ops: dict[str, int] = {}
-    clients: dict[str, int] = {}
+    clients = {client: number for number, client in enumerate(trace.scope["clients"], 1)}
     sessions: dict[str, int] = {}
     rows = sorted((row for rows in trace.actors.values() for row in rows), key=lambda r: r["ord"])
     for row in rows:
         obs = row["obs"]
         for op in _sob_operations(obs):
             ops.setdefault(op, len(ops) + 1)
-        named = [obs["client"]] if "client" in obs else []
-        bindings = obs.get("store", []) + obs.get("owner", [])
-        for client in named + [binding[0] for binding in bindings]:
-            clients.setdefault(client, len(clients) + 1)
-        for binding in bindings:
+        for binding in obs.get("store", []) + obs.get("owner", []):
             sessions.setdefault(binding[1], len(sessions) + 1)
-    # The client the fault names is one of the scope's, recorded or not.
-    clients.setdefault(trace.scope["fault_client"], len(clients) + 1)
     return ops, clients, sessions
 
 
 def _sob_trace(trace: Trace) -> None:
-    # Every operation is one of the run's store: its incarnation is the one
-    # the store reported, checked before operations are numbered.
-    settled = trace.actors[trace.family.terminal_actor][-1]["obs"]["incarnation"]
+    # Every operation is one of the run: of the store's incarnation and its
+    # last opened epoch, which the store reported, and of the scope's owner;
+    # every client one of the scope's. Checked before anything is numbered.
+    settled = trace.actors[trace.family.terminal_actor][-1]["obs"]
+    run = (settled["incarnation"], trace.scope["owner"], settled["epoch"])
     for rows in trace.actors.values():
         for row in rows:
-            for op in _sob_operations(row["obs"]):
-                if int(op.split(":")[0]) != settled:
+            obs = row["obs"]
+            for op in _sob_operations(obs):
+                incarnation, owner, epoch, _ = (int(part) for part in op.split(":"))
+                if incarnation != run[0]:
                     raise Malformed(
                         f"{row['action']}: operation {op} of another store incarnation "
-                        f"than the run's ({settled})"
+                        f"than the run's ({run[0]})"
                     )
-    ops, clients, _ = _sob_numbering(trace)
-    if len(clients) > trace.scope["clients"]:
-        raise Malformed(f"{len(clients)} clients, beyond the scope")
+                if (owner, epoch) != run[1:]:
+                    raise Malformed(
+                        f"{row['action']}: operation {op} of another owner or epoch than "
+                        f"the run's ({run[1]}, {run[2]})"
+                    )
+            named = [obs["client"]] if "client" in obs else []
+            named += [binding[0] for binding in obs.get("store", []) + obs.get("owner", [])]
+            for client in named:
+                if client not in trace.scope["clients"]:
+                    raise Malformed(
+                        f"{row['action']}: client {client!r} beyond the scope's "
+                        f"{trace.scope['clients']}"
+                    )
+    ops, _, _ = _sob_numbering(trace)
     if len(ops) > _MAX_OPS:
         raise Malformed(f"{len(ops)} operations, beyond the model's")
 
@@ -623,7 +648,7 @@ def _sob_data(trace: Trace, coverage: bool) -> str:
 def _sob_constants(trace: Trace) -> str:
     scope = trace.scope
     return (
-        f"    MaxClients = {scope['clients']}\n"
+        f"    MaxClients = {len(scope['clients'])}\n"
         f"    Capacity = {scope['capacity']}\n"
         f"    MaxConcurrent = {scope['max_concurrent']}\n"
         "    Faults = TRUE\n"
@@ -663,7 +688,8 @@ SESSION_OPEN_BATCH = Family(
     model="MSessionOpenBatch",
     trace_module="MSessionOpenBatchTrace",
     scope={
-        "clients": 2,
+        "clients": ["r1-a", "r1-b"],
+        "owner": 0,
         "capacity": 4096,
         "max_concurrent": 16,
         "store": "sqlite",
@@ -691,12 +717,14 @@ SESSION_OPEN_BATCH = Family(
         "OwnerResult": _label("coord", "op reply live sessions"),
         "Withheld": _label("writer", "op receipt"),
         "Answer": _label("writer", "op reply"),
-        "Settled": _label("coord", "owner sessions pending store incarnation"),
+        "Settled": _label("coord", "owner sessions pending store incarnation epoch"),
+        "GroupTaken": _label("writer", "members"),
     },
     unsupported={
         "SubmitOther": "a lifecycle command other than a session open is not in the scope",
         "GroupCommitOther": "a commit of another command, or not one transaction, "
         "is not in the scope",
+        "GroupTakenOther": "a group of another command than session opens is not in the scope",
     },
     terminal="Settled",
     terminal_actor="coord",
@@ -814,7 +842,9 @@ def _check_record(family: Family, where: str, row: dict) -> None:
         raise Malformed(f"{where}: {action} is a record of {label.actor}, not {actor!r}")
     _count(f"{where}: seq", row["seq"])
     _count(f"{where}: ord", row["ord"])
-    if label.shard and row["shard"] not in family.scope["shards"]:
+    if label.shard and (
+        type(row["shard"]) is not int or row["shard"] not in family.scope["shards"]
+    ):
         raise Malformed(f"{where}: shard {row['shard']!r} outside the scope")
     if label.kind and row["kind"] not in ("request", "control"):
         raise Malformed(f"{where}: lane kind {row['kind']!r}")

@@ -301,7 +301,7 @@ def corrupted(key: str, value, record: dict, records: list[dict]):
         return other_of(value, ops)
     if key == "client":
         return other_of(value, clients)
-    if key in ("sessions", "capacity", "incarnation"):
+    if key in ("sessions", "capacity", "incarnation", "epoch"):
         return value + 1
     if key == "members":
         return list(reversed(value)) if len(value) > 1 else [other_of(value[0], ops)]
@@ -374,18 +374,23 @@ class SessionOpenBatch(unittest.TestCase):
         first = next(row for row in planted if row["action"] == "OwnerResult")
         self.assertEqual(first["obs"]["reply"], "refused")
         self.assertEqual(first["obs"]["op"], planted[0]["obs"]["op"])
-        self.assertEqual(planted[2]["obs"]["receipts"][0], "committed")
+        group = next(row for row in planted if row["action"] == "GroupCommit")
+        self.assertEqual(group["obs"]["receipts"][0], "committed")
         # The writer handed A's answer as unknown, as in R1.
-        self.assertEqual(planted[3]["obs"], r1[3]["obs"])
+        answer = next(row for row in planted if row["action"] == "Answer")
+        self.assertEqual(answer["obs"], {"op": planted[0]["obs"]["op"], "reply": "unknown"})
 
     def test_a_legal_run_without_the_lost_answer_lacks_coverage(self):
         # A's answer arrives: no resolution. Legal, but R1's race is not
         # exercised.
         def answered(_, records):
             a_op = records[0]["obs"]["op"]
+            answers = [r for r in records if r["action"] == "Answer" and r["obs"]["op"] == a_op]
+            answers[0]["obs"]["reply"] = "committed"
+            records.remove(answers[1])
             for row in [r for r in records if r["obs"].get("op") == a_op]:
                 if row["action"] == "Answer":
-                    row["obs"]["reply"] = "committed"
+                    continue
                 elif row["action"] in ("ResolveAsk", "Resolve", "OwnerResult") and (
                     row["action"] != "OwnerResult" or row["obs"]["reply"] == "unknown"
                 ):
@@ -429,6 +434,9 @@ class SessionOpenBatch(unittest.TestCase):
                         if key == "incarnation":
                             # Every operation is then of another store.
                             self.malformed(edited(text, corrupt), "another store incarnation")
+                        elif key == "epoch":
+                            # Every operation is then of another epoch.
+                            self.malformed(edited(text, corrupt), "another owner or epoch")
                         else:
                             self.refused_by_model(edited(text, corrupt))
 
@@ -487,10 +495,10 @@ class SessionOpenBatch(unittest.TestCase):
 
     def test_the_recorded_order_is_followed(self):
         # Two records of two actors exchanged in the emission order only,
-        # each actor's sequence kept: the writer commits a group of B's open
+        # each actor's sequence kept: the writer takes a group of B's open
         # before the owner submitted it.
         def exchanged(_, records):
-            group = next(r for r in records if r["action"] == "GroupCommit")
+            group = next(r for r in records if r["action"] == "GroupTaken")
             submit = records[1]
             self.assertEqual(group["ord"], submit["ord"] + 1)
             group["ord"], submit["ord"] = submit["ord"], group["ord"]
@@ -536,7 +544,12 @@ class SessionOpenBatch(unittest.TestCase):
         header, _ = rows(R1)
         for key, value in header["scope"].items():
             with self.subTest(key=key):
-                other = value + 1 if isinstance(value, int) else value + "-other"
+                if isinstance(value, int):
+                    other = value + 1
+                elif isinstance(value, list):
+                    other = [*value, "r1-c"]
+                else:
+                    other = value + "-other"
 
                 def change(header, _, key=key, other=other):
                     header["scope"][key] = other
@@ -738,6 +751,96 @@ class ThirdAudit(unittest.TestCase):
             renumbered(records)
 
         self.assertEqual(self.verdict(changed(twice)), "malformed")
+
+
+class FourthAudit(unittest.TestCase):
+    """The traces the audit of dc51fc9c found wrongly judged, each refused
+    now."""
+
+    def verdict(self, text: str) -> str:
+        return check_trace.judge(text).kind
+
+    def test_s5d_1_a_withheld_before_the_other_was_submitted_is_refused(self):
+        # The control, A withheld, answered and sent for resolution before
+        # B was submitted (the original ordinals 1,4,5,7,8,2,3,6,9,10,11,12).
+        def early(_, records):
+            a_op, b_op = records[0]["obs"]["op"], records[1]["obs"]["op"]
+
+            def first(action, op=None, reply=None):
+                return next(
+                    r
+                    for r in records
+                    if r["action"] == action
+                    and (op is None or r["obs"].get("op") == op)
+                    and (reply is None or r["obs"].get("reply") == reply)
+                )
+
+            order = [records[0]]
+            order += [r for r in records if r["action"] == "GroupTaken"]
+            order += [
+                first("Withheld"),
+                first("Answer", a_op),
+                first("OwnerResult", a_op, "unknown"),
+                first("ResolveAsk"),
+                records[1],
+                first("GroupCommit"),
+                first("Answer", b_op),
+            ]
+            rest = [r for r in records if all(r is not o for o in order)]
+            records[:] = order + rest
+            renumbered(records)
+
+        self.assertEqual(self.verdict(edited(R1_CONTROL, early)), "model-refused")
+
+    def test_s5d_2_the_writer_answers_out_of_the_group_order_are_refused(self):
+        # R1, the two writer Answer records exchanged, the owner's untouched.
+        def exchanged(_, records):
+            answers = [i for i, r in enumerate(records) if r["action"] == "Answer"][:2]
+            first, second = answers
+            records[first], records[second] = records[second], records[first]
+            renumbered(records)
+
+        self.assertEqual(self.verdict(edited(R1, exchanged)), "model-refused")
+
+    def test_s5d_3_an_operation_of_another_owner_is_refused(self):
+        text = R1.replace('"1:0:1:2"', '"1:1:1:2"')
+        self.assertNotEqual(text, R1)
+        self.assertEqual(self.verdict(text), "malformed")
+
+    def test_s5d_3_a_non_canonical_operation_is_refused(self):
+        text = R1.replace('"1:0:1:2"', '"1:0:1:02"')
+        self.assertNotEqual(text, R1)
+        self.assertEqual(self.verdict(text), "malformed")
+
+    def test_s5d_3_a_non_canonical_session_is_refused(self):
+        def aliased(_, records):
+            for row in records:
+                for key in ("store", "owner"):
+                    for binding in row["obs"].get(key, []):
+                        if binding[1] == "2":
+                            binding[1] = "01"
+
+        text = edited(R1, aliased)
+        self.assertNotEqual(text, R1)
+        self.assertEqual(self.verdict(text), "malformed")
+
+    def test_s5d_4_another_second_client_is_refused(self):
+        text = R1.replace('"r1-b"', '"r1-c"')
+        self.assertNotEqual(text, R1)
+        self.assertEqual(self.verdict(text), "malformed")
+
+    def test_s5d_5_a_shard_named_by_a_boolean_is_refused(self):
+        def boolean(_, records):
+            row = find(records, "shard1", "StopLoad")
+            row["shard"] = True
+
+        self.assertEqual(self.verdict(changed(boolean)), "malformed")
+
+    def test_s5d_5_a_joined_shard_named_by_a_boolean_is_refused(self):
+        def boolean(_, records):
+            find(records, "coord", "CoordJoinsDone")["obs"]["joined"][0] = True
+
+        self.assertEqual(self.verdict(changed(boolean)), "malformed")
 
 
 def verdict_of(text: str) -> str:

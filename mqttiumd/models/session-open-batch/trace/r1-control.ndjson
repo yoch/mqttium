@@ -1,13 +1,15 @@
-{"family":"session-open-batch","schema":"mqttiumd-trace/v1","scope":{"capacity":4096,"clients":2,"fault":"withhold","fault_client":"r1-a","from":"the coordinator listening, the store fresh","max_concurrent":16,"order":"one thread: emission order","planted":"none","replay":"r1-withheld-open","store":"sqlite","to":"no open left undecided"}}
+{"family":"session-open-batch","schema":"mqttiumd-trace/v1","scope":{"capacity":4096,"clients":["r1-a","r1-b"],"fault":"withhold","fault_client":"r1-a","from":"the coordinator listening, the store fresh","max_concurrent":16,"order":"one thread: emission order","owner":0,"planted":"none","replay":"r1-withheld-open","store":"sqlite","to":"no open left undecided"}}
 {"action":"SubmitOpen","actor":"coord","obs":{"capacity":4096,"client":"r1-a","close_followup":false,"creates":true,"member":false,"op":"1:0:1:1","sessions":0},"ord":1,"seq":0}
 {"action":"SubmitOpen","actor":"coord","obs":{"capacity":4096,"client":"r1-b","close_followup":false,"creates":true,"member":false,"op":"1:0:1:2","sessions":0},"ord":2,"seq":1}
-{"action":"GroupCommit","actor":"writer","obs":{"members":["1:0:1:2"],"receipts":["committed"],"store":[["r1-b","1","1:0:1:2"]]},"ord":3,"seq":0}
-{"action":"Withheld","actor":"writer","obs":{"op":"1:0:1:1","receipt":"none"},"ord":4,"seq":1}
-{"action":"Answer","actor":"writer","obs":{"op":"1:0:1:1","reply":"unknown"},"ord":5,"seq":2}
-{"action":"Answer","actor":"writer","obs":{"op":"1:0:1:2","reply":"committed"},"ord":6,"seq":3}
-{"action":"OwnerResult","actor":"coord","obs":{"live":true,"op":"1:0:1:1","reply":"unknown","sessions":0},"ord":7,"seq":2}
-{"action":"ResolveAsk","actor":"coord","obs":{"op":"1:0:1:1"},"ord":8,"seq":3}
-{"action":"OwnerResult","actor":"coord","obs":{"live":false,"op":"1:0:1:2","reply":"committed","sessions":1},"ord":9,"seq":4}
-{"action":"Resolve","actor":"writer","obs":{"after":"fenced","before":"none","op":"1:0:1:1","outcome":"fenced","store":[["r1-b","1","1:0:1:2"]]},"ord":10,"seq":4}
-{"action":"OwnerResult","actor":"coord","obs":{"live":false,"op":"1:0:1:1","reply":"refused","sessions":1},"ord":11,"seq":5}
-{"action":"Settled","actor":"coord","obs":{"incarnation":1,"owner":[["r1-b","1","1:0:1:2"]],"pending":false,"sessions":1,"store":[["r1-b","1","1:0:1:2"]]},"ord":12,"seq":6}
+{"action":"GroupTaken","actor":"writer","obs":{"members":["1:0:1:1","1:0:1:2"]},"ord":3,"seq":0}
+{"action":"GroupCommit","actor":"writer","obs":{"members":["1:0:1:2"],"receipts":["committed"],"store":[["r1-b","1","1:0:1:2"]]},"ord":4,"seq":1}
+{"action":"Withheld","actor":"writer","obs":{"op":"1:0:1:1","receipt":"none"},"ord":5,"seq":2}
+{"action":"Answer","actor":"writer","obs":{"op":"1:0:1:1","reply":"unknown"},"ord":6,"seq":3}
+{"action":"Answer","actor":"writer","obs":{"op":"1:0:1:2","reply":"committed"},"ord":7,"seq":4}
+{"action":"OwnerResult","actor":"coord","obs":{"live":true,"op":"1:0:1:1","reply":"unknown","sessions":0},"ord":8,"seq":2}
+{"action":"ResolveAsk","actor":"coord","obs":{"op":"1:0:1:1"},"ord":9,"seq":3}
+{"action":"OwnerResult","actor":"coord","obs":{"live":false,"op":"1:0:1:2","reply":"committed","sessions":1},"ord":10,"seq":4}
+{"action":"Resolve","actor":"writer","obs":{"after":"fenced","before":"none","op":"1:0:1:1","outcome":"fenced","store":[["r1-b","1","1:0:1:2"]]},"ord":11,"seq":5}
+{"action":"Answer","actor":"writer","obs":{"op":"1:0:1:1","reply":"refused"},"ord":12,"seq":6}
+{"action":"OwnerResult","actor":"coord","obs":{"live":false,"op":"1:0:1:1","reply":"refused","sessions":1},"ord":13,"seq":5}
+{"action":"Settled","actor":"coord","obs":{"epoch":1,"incarnation":1,"owner":[["r1-b","1","1:0:1:2"]],"pending":false,"sessions":1,"store":[["r1-b","1","1:0:1:2"]]},"ord":14,"seq":6}

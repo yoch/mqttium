@@ -24,11 +24,14 @@
 (* reports `TraceNotAccepted` violated. The model's safety invariants are *)
 (* checked on the way.                                                     *)
 (*                                                                         *)
-(* Causes: an operation submitted is decided in one group or withheld,     *)
-(* once; then its first answer is handed to the owner once (Answer, as the *)
-(* writer hands it: unknown only for the client the fault names); each     *)
-(* resolution gives one more answer. The owner steps a result only when an *)
-(* answer of it is pending, and every answer is stepped by the end.        *)
+(* Causes: the writer takes submitted opens for one store call            *)
+(* (GroupTaken, before a test fault takes one out); each is then decided  *)
+(* in that group's commit or withheld from it, once; its first answer is  *)
+(* taken by the owner's lane once, in the order the writer took the opens *)
+(* (Answer, as handed over: unknown only for the client the fault names); *)
+(* each resolution served gives one more Answer. The owner steps a result *)
+(* only when an answer of it is pending, and every answer is stepped by    *)
+(* the end.                                                                *)
 (*                                                                         *)
 (* Sessions: each binding is <<client, session, opening operation>>. The   *)
 (* store's bindings name the operation the group committed for the client, *)
@@ -36,8 +39,9 @@
 (* both the same, and a client keeps the session id it was first seen with.*)
 (*                                                                         *)
 (* Stutters (no model state changes; each checks its observation):         *)
-(* - Answer: the first answer handed to the owner, checked against the    *)
-(*   model (above);                                                        *)
+(* - GroupTaken: the opens the writer took, all submitted;                *)
+(* - Answer: an answer the owner's lane took, checked against the model    *)
+(*   (above);                                                              *)
 (* - Withheld: the writer answered an open it took out of its group        *)
 (*   without executing it; the store holds no receipt of it;               *)
 (* - OwnerResult reading PendingOrUnknown: the owner has no answer of the  *)
@@ -65,8 +69,14 @@ VARIABLES
     unknownRead, \* Operations whose answer the owner read as unknown and
                  \* has not asked to resolve yet
     initial,     \* Per operation, its first answer: "none" (not
-                 \* submitted), "submitted", "decided" (in a group),
-                 \* "withheld", "answered" (handed to the owner)
+                 \* submitted), "submitted", "taken" (by the writer, in a
+                 \* group), "decided" (committed or refused in it),
+                 \* "withheld" (taken out of it), "answered" (handed to the
+                 \* owner)
+    lastTaken,   \* The operations of the group the writer took last
+    answerQueue, \* The first answers the writer owes, in the order it took
+                 \* the operations
+    resolutionServed,  \* Per operation: resolutions served, not handed yet
     initialPending,    \* Per operation: its first answer handed to the
                        \* owner and not stepped yet (0 or 1)
     resolutionPending, \* Per operation: resolution answers not stepped yet
@@ -75,8 +85,9 @@ VARIABLES
     ownerOpener,   \* Per client: the operation whose commit the owner applied
     sessionOf      \* Per client: the session id first seen bound to it (0)
 
-traceVars == << cursor, consumed, witnessed, unknownRead, initial, initialPending,
-                resolutionPending, durableOpener, ownerOpener, sessionOf >>
+traceVars == << cursor, consumed, witnessed, unknownRead, initial, lastTaken, answerQueue,
+                resolutionServed, initialPending, resolutionPending, durableOpener,
+                ownerOpener, sessionOf >>
 
 B(x) == IF x THEN 1 ELSE 0
 
@@ -119,26 +130,44 @@ Step(r) ==
              /\ Cardinality(owner_sessions) = r.sessions
              /\ SubmitBatchOpenOf(r.client)
              /\ FlightAfter(r.op).client = r.client
+      [] r.label = "GroupTaken" ->
+             \* The writer takes submitted opens, in submission order, for one
+             \* store call; a test fault may then take one out (Withheld).
+             /\ Ordered(r.members)
+             /\ \A i \in 1..Len(r.members) :
+                    /\ initial[r.members[i]] = "submitted"
+                    /\ HasFlight(r.members[i])
+             /\ \A o \in lastTaken : initial[o] # "taken"
+             /\ UNCHANGED vars
       [] r.label = "GroupCommit" ->
              /\ Len(r.members) = Len(r.receipts)
              /\ Ordered(r.members)
              /\ Cardinality(Batch(r)) = Len(r.members)
-             /\ \A i \in 1..Len(r.members) : initial[r.members[i]] = "submitted"
+             /\ \A i \in 1..Len(r.members) :
+                    /\ r.members[i] \in lastTaken
+                    /\ initial[r.members[i]] = "taken"
              /\ \E answered \in SUBSET Batch(r) : CommitGroup(Batch(r), answered)
              /\ \A i \in 1..Len(r.members) : FlightAfter(r.members[i]).durable = r.receipts[i]
              \* Its bindings are checked once durableOpener' is set (TraceNext).
       [] r.label = "Answer" ->
-             \* The first answer of an operation decided in a group or
-             \* withheld, as the writer hands it to the owner: unknown only
-             \* for the client the fault names, and then unanswered in the
-             \* model; known, the owner's knowledge in the model.
+             \* An answer the owner's lane took from the writer. The first of
+             \* an operation decided in a group or withheld, in the order the
+             \* writer took them: unknown only for the client the fault
+             \* names, and then unanswered in the model; known, the owner's
+             \* knowledge in the model. Otherwise a resolution's, served.
              /\ HasFlight(r.op)
-             /\ initial[r.op] \in {"decided", "withheld"}
              /\ LET f == FlightOf(r.op) IN
-                IF r.reply = "unknown"
-                THEN /\ f.stage = "Submitted"
-                     /\ f.client = FaultClient
-                ELSE Reply(f.stage) = r.reply
+                IF initial[r.op] \in {"decided", "withheld"}
+                THEN /\ answerQueue # << >>
+                     /\ Head(answerQueue) = r.op
+                     /\ IF r.reply = "unknown"
+                        THEN /\ f.stage = "Submitted"
+                             /\ f.client = FaultClient
+                        ELSE Reply(f.stage) = r.reply
+                ELSE /\ initial[r.op] = "answered"
+                     /\ resolutionServed[r.op] > 0
+                     /\ r.reply # "unknown"
+                     /\ Reply(f.stage) = r.reply
              /\ UNCHANGED vars
       [] r.label = "OwnerResult" ->
              /\ HasFlight(r.op)
@@ -168,7 +197,8 @@ Step(r) ==
                 /\ Bound(r.store, store_sessions, durableOpener)
       [] r.label = "Withheld" ->
              /\ HasFlight(r.op)
-             /\ initial[r.op] = "submitted"
+             /\ r.op \in lastTaken
+             /\ initial[r.op] = "taken"
              /\ FlightOf(r.op).durable = r.receipt
              /\ FlightOf(r.op).stage = "Submitted"
              /\ UNCHANGED vars
@@ -210,6 +240,9 @@ TraceInit ==
     /\ witnessed = {}
     /\ unknownRead = {}
     /\ initial = [o \in Ops |-> "none"]
+    /\ lastTaken = {}
+    /\ answerQueue = << >>
+    /\ resolutionServed = [o \in Ops |-> 0]
     /\ initialPending = [o \in Ops |-> 0]
     /\ resolutionPending = [o \in Ops |-> 0]
     /\ durableOpener = [c \in Clients |-> 0]
@@ -242,19 +275,31 @@ TraceNext ==
                    [] OTHER -> unknownRead
            /\ initial' =
                  CASE r.label = "SubmitOpen" -> [initial EXCEPT ![r.op] = "submitted"]
+                   [] r.label = "GroupTaken" ->
+                          [o \in Ops |-> IF o \in SetOf(r.members) THEN "taken" ELSE initial[o]]
                    [] r.label = "GroupCommit" ->
                           [o \in Ops |-> IF o \in SetOf(r.members) THEN "decided" ELSE initial[o]]
                    [] r.label = "Withheld" -> [initial EXCEPT ![r.op] = "withheld"]
                    [] r.label = "Answer" -> [initial EXCEPT ![r.op] = "answered"]
                    [] OTHER -> initial
-           /\ CASE r.label = "Answer" ->
+           /\ lastTaken' = IF r.label = "GroupTaken" THEN SetOf(r.members) ELSE lastTaken
+           /\ answerQueue' =
+                 CASE r.label = "GroupTaken" -> answerQueue \o r.members
+                   [] r.label = "Answer" /\ initial[r.op] \in {"decided", "withheld"} ->
+                          Tail(answerQueue)
+                   [] OTHER -> answerQueue
+           /\ CASE r.label = "Answer" /\ initial[r.op] \in {"decided", "withheld"} ->
                      /\ initialPending' = [initialPending EXCEPT ![r.op] = 1]
-                     /\ UNCHANGED resolutionPending
-                 [] r.label = "Resolve" ->
+                     /\ UNCHANGED << resolutionPending, resolutionServed >>
+                 [] r.label = "Answer" ->
+                     /\ resolutionServed' = [resolutionServed EXCEPT ![r.op] = @ - 1]
                      /\ resolutionPending' = [resolutionPending EXCEPT ![r.op] = @ + 1]
                      /\ UNCHANGED initialPending
-                 [] r.label = "OwnerResult" -> StepAnswer(r)
-                 [] OTHER -> UNCHANGED << initialPending, resolutionPending >>
+                 [] r.label = "Resolve" ->
+                     /\ resolutionServed' = [resolutionServed EXCEPT ![r.op] = @ + 1]
+                     /\ UNCHANGED << initialPending, resolutionPending >>
+                 [] r.label = "OwnerResult" -> StepAnswer(r) /\ UNCHANGED resolutionServed
+                 [] OTHER -> UNCHANGED << initialPending, resolutionPending, resolutionServed >>
            /\ durableOpener' =
                  IF r.label = "GroupCommit"
                  THEN [c \in Clients |->
@@ -291,8 +336,10 @@ Accepted ==
     /\ \A a \in Actors : cursor[a] = Len(Recs[a])
     /\ flights = {}
     /\ unknownRead = {}
+    /\ answerQueue = << >>
     /\ \A o \in Ops :
            /\ initial[o] \in {"none", "answered"}
+           /\ resolutionServed[o] = 0
            /\ initialPending[o] = 0
            /\ resolutionPending[o] = 0
     /\ Coverage => Mandatory \subseteq witnessed
