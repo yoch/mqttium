@@ -1580,6 +1580,15 @@ impl WriterLoop {
                         );
                         worker_has_expiring
                             .store(store.has_expiring_publications(), Ordering::Release);
+                        #[cfg(feature = "model-trace")]
+                        for answer in &lane.pending_control {
+                            if let ControlResponse::Lifecycle {
+                                operation, reply, ..
+                            } = answer
+                            {
+                                crate::model_trace::emit(|| Some(trace_answer(*operation, reply)));
+                            }
+                        }
                         let mut woke = false;
                         while let Some(reply) = lane.pending_control.pop_front() {
                             match lane.cctx.try_send(reply) {
@@ -3131,20 +3140,25 @@ fn trace_receipt(store: &StoreBackend, operation: OperationId) -> &'static str {
     }
 }
 
-/// The client ids of the sessions the store holds, read from its durable
-/// state, sorted.
+/// The sessions the store holds, read from its durable state: each its
+/// client, its id and the operation that opened it, sorted by client.
+#[cfg(feature = "model-trace")]
+pub(crate) fn trace_store_bindings(state: &mqttiumd_store_api::DurableState) -> serde_json::Value {
+    let mut bindings: Vec<serde_json::Value> = state
+        .sessions
+        .iter()
+        .map(|(id, session)| {
+            crate::model_trace::binding(&session.client_id, *id, session.opened_by)
+        })
+        .collect();
+    bindings.sort_by(|a, b| a[0].as_str().cmp(&b[0].as_str()));
+    json!(bindings)
+}
+
 #[cfg(feature = "model-trace")]
 fn trace_store_clients(store: &StoreBackend) -> serde_json::Value {
     match store.snapshot() {
-        Ok(state) => {
-            let mut clients: Vec<String> = state
-                .sessions
-                .values()
-                .map(|session| String::from_utf8_lossy(&session.client_id).into_owned())
-                .collect();
-            clients.sort();
-            json!(clients)
-        }
+        Ok(state) => trace_store_bindings(&state),
         Err(error) => json!(error.code()),
     }
 }
@@ -3201,6 +3215,7 @@ fn trace_lifecycle_commit(
 /// whether it is a session open), or a resolution with the receipt the
 /// store held before it.
 #[cfg(feature = "model-trace")]
+#[derive(Clone, Copy)]
 enum TracedLifecycle {
     Persist(OperationId, bool),
     Resolve(OperationId, &'static str),
@@ -3222,6 +3237,21 @@ fn trace_lifecycle_request(store: &StoreBackend, effect: &Effect) -> Option<Trac
         )),
         _ => None,
     }
+}
+
+/// The record of an answer of a lifecycle command the writer hands to the
+/// owner's lane (`Answer`), as it hands it: a lost answer reads unknown.
+#[cfg(feature = "model-trace")]
+fn trace_answer(operation: OperationId, reply: &StoreReply) -> crate::model_trace::Record {
+    use mqttiumd_contract::outcome::StoreOutcome;
+    let reply = match reply {
+        StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "refused",
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
+        _ => "other",
+    };
+    let obs = json!({"op": crate::model_trace::operation(operation), "reply": reply});
+    crate::model_trace::Record::new(crate::model_trace::Actor::Writer, "Answer", obs)
 }
 
 /// The record of a lifecycle request the writer served alone: a commit of
@@ -4091,6 +4121,13 @@ fn control_response(
                 business_response(store, Request::Effect(effect), events, hooks, cancel, state);
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| trace_lifecycle_served(store, traced, &response));
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| match (traced, &response) {
+                (Some(TracedLifecycle::Persist(operation, _)), Response::Store { reply, .. }) => {
+                    Some(trace_answer(operation, reply))
+                }
+                _ => None,
+            });
             #[cfg(feature = "test-hooks")]
             if failed && let StoreBackend::Durable(sqlite) = store {
                 sqlite.set_durability(mqttiumd_store_api::Durability::Available);

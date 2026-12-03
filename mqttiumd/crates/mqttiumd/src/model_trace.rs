@@ -108,9 +108,9 @@ impl Record {
 pub(crate) fn emit(_record: impl FnOnce() -> Option<Record>) {}
 
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
-pub(crate) use recording::{SCHEMA, begin, finish};
+pub(crate) use recording::{SCHEMA, begin, finish, incarnation};
 #[cfg(feature = "model-trace")]
-pub(crate) use recording::{emit, operation};
+pub(crate) use recording::{binding, emit, operation};
 
 #[cfg(feature = "model-trace")]
 mod recording {
@@ -157,23 +157,43 @@ mod recording {
     /// operations stay distinct, and a recorded run is the same text each
     /// time.
     pub(crate) fn operation(id: mqttiumd_contract::ids::OperationId) -> String {
-        let incarnation = id.incarnation().get();
-        let number = INCARNATIONS.with(|seen| {
-            let mut seen = seen.borrow_mut();
-            match seen.iter().position(|known| *known == incarnation) {
-                Some(index) => index + 1,
-                None => {
-                    seen.push(incarnation);
-                    seen.len()
-                }
-            }
-        });
         format!(
-            "{number}:{}:{}:{}",
+            "{}:{}:{}:{}",
+            incarnation(id.incarnation().get()),
             id.owner().get(),
             id.epoch().get(),
             id.sequence().get()
         )
+    }
+
+    /// A store incarnation's number on this thread, as `operation` names
+    /// it: the incarnation of a store, recorded beside the operations, is
+    /// compared with theirs.
+    pub(crate) fn incarnation(raw: u64) -> usize {
+        INCARNATIONS.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            match seen.iter().position(|known| *known == raw) {
+                Some(index) => index + 1,
+                None => {
+                    seen.push(raw);
+                    seen.len()
+                }
+            }
+        })
+    }
+
+    /// A session bound to a client, in a record: `[client, session,
+    /// opening operation]` (`"none"` without one).
+    pub(crate) fn binding(
+        client: &[u8],
+        session: mqttiumd_contract::ids::SessionId,
+        opened_by: Option<mqttiumd_contract::ids::OperationId>,
+    ) -> serde_json::Value {
+        serde_json::json!([
+            String::from_utf8_lossy(client),
+            session.get().to_string(),
+            opened_by.map_or_else(|| "none".to_owned(), operation),
+        ])
     }
 
     /// Removes this thread's recorder and returns its records, one JSON

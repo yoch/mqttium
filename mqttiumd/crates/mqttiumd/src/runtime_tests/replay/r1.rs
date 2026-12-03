@@ -780,10 +780,11 @@ fn traced(schedule: &str, fault: &str) -> String {
 type Records = Rc<RefCell<Vec<String>>>;
 
 /// R1's actions and the two of the recording: `trace-begin`, and
-/// `trace-settled`, which records the owner's sessions (the coordinator's
-/// cache and the owner's count), whether an open is still undecided, and
-/// the sessions the store holds, read from its file on a connection of its
-/// own, then takes the records of this thread.
+/// `trace-settled`, which records the owner's sessions (each client's
+/// session in the coordinator's cache, and the owner's count), whether an
+/// open is still undecided, and the sessions the store holds and its
+/// incarnation, read from its file on a connection of its own, then takes
+/// the records of this thread.
 #[cfg(feature = "model-trace")]
 fn r1_trace_actions(live: &Live, store: std::path::PathBuf, records: &Records) -> Actions {
     let inner = r1_actions(live);
@@ -796,28 +797,32 @@ fn r1_trace_actions(live: &Live, store: std::path::PathBuf, records: &Records) -
             }
             ["trace-settled"] => {
                 let runtime = world.runtime.as_ref()?;
-                let mut owner: Vec<String> = runtime
+                // Each client's session as the coordinator binds it: its id
+                // and the operation that opened it.
+                let owner: Vec<serde_json::Value> = runtime
                     .sessions
-                    .keys()
-                    .map(|client| String::from_utf8_lossy(client.as_slice()).into_owned())
+                    .iter()
+                    .map(|(client, session)| {
+                        crate::model_trace::binding(
+                            client.as_slice(),
+                            session.id,
+                            session.opened_by,
+                        )
+                    })
                     .collect();
-                owner.sort();
-                let mut stored: Vec<String> =
-                    match mqttiumd_store_sqlite::SqliteStore::inspect(&store) {
-                        Ok(state) => state
-                            .sessions
-                            .values()
-                            .map(|session| String::from_utf8_lossy(&session.client_id).into_owned())
-                            .collect(),
-                        Err(error) => return Some(Err(format!("store unreadable: {error:?}"))),
-                    };
-                stored.sort();
+                let state = match mqttiumd_store_sqlite::SqliteStore::inspect(&store) {
+                    Ok(state) => state,
+                    Err(error) => return Some(Err(format!("store unreadable: {error:?}"))),
+                };
                 let obs = serde_json::json!({
                     "owner": owner,
                     "sessions": runtime.owner.session_status().sessions,
                     "pending": runtime.owner.session_status().lifecycle_pending
                         || !runtime.lifecycle_inflight.is_empty(),
-                    "store": stored,
+                    "store": crate::writer::trace_store_bindings(&state),
+                    "incarnation": crate::model_trace::incarnation(
+                        state.ledger.incarnation().get()
+                    ),
                 });
                 crate::model_trace::emit(|| {
                     Some(crate::model_trace::Record::new(
@@ -849,6 +854,8 @@ fn trace_header(scenario: &str, fault: &str, planted: &str) -> String {
             "store": "sqlite",
             "replay": scenario,
             "fault": fault,
+            // The client whose answer the fault loses or withholds.
+            "fault_client": "r1-a",
             "planted": planted,
             "from": "the coordinator listening, the store fresh",
             "to": "no open left undecided",
