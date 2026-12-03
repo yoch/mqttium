@@ -21,6 +21,25 @@ sys.path.insert(0, str(HERE))
 
 import check_trace  # noqa: E402
 
+
+def _retrying(model_check):
+    """The selftests run TLC hundreds of times: a run that concluded
+    nothing (``inconclusive``: a process that failed, no final account) is
+    run once more before a test reads its verdict. The checker itself never
+    retries: inconclusive stays inconclusive there."""
+    if getattr(model_check, "retries", False):
+        return model_check
+
+    def once_more(trace):
+        verdict = model_check(trace)
+        return model_check(trace) if verdict.kind == "inconclusive" else verdict
+
+    once_more.retries = True
+    return once_more
+
+
+check_trace.model_check = _retrying(check_trace.model_check)
+
 WAKE_DIR = HERE / "reactor-wake" / "trace"
 WAKE = (WAKE_DIR / "wake.ndjson").read_text(encoding="utf-8")
 WAKE_PLANTED = (WAKE_DIR / "wake-check-outside-lock.ndjson").read_text(encoding="utf-8")

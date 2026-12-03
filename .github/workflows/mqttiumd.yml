@@ -196,6 +196,9 @@ jobs:
           python -B models/check_trace.py models/reactor-wake/trace/wake.ndjson
           python -B models/check_trace.py --expect model-refused \
             models/reactor-wake/trace/wake-check-outside-lock.ndjson
+          python -B models/check_trace.py models/transport-credit/trace/credit.ndjson
+          python -B models/check_trace.py --expect model-refused \
+            models/transport-credit/trace/credit-finished-first.ndjson
       - name: Model-check every directory of models
         run: |
           set -euo pipefail

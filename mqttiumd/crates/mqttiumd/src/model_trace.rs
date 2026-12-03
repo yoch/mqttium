@@ -138,9 +138,11 @@ pub(crate) use recording::SCHEMA;
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
 pub(crate) use recording::{begin, begin_family, finish, incarnation};
 #[cfg(all(test, feature = "model-trace"))]
-pub(crate) use recording::{begin_thread, finish_thread};
+pub(crate) use recording::{begin_thread, finish_thread, handed};
 #[cfg(feature = "model-trace")]
-pub(crate) use recording::{binding, effect, emit, emit_in, operation, recording};
+pub(crate) use recording::{
+    binding, effect, emit, emit_in, emit_product, hand_over, operation, recording,
+};
 
 #[cfg(feature = "model-trace")]
 mod recording {
@@ -167,6 +169,89 @@ mod recording {
         /// carry, and the components it records ([`begin_thread`]).
         thread: Option<String>,
         components: &'static [&'static str],
+        /// A recorder a product thread installed for itself
+        /// ([`emit_product`]): the run its buffer is handed over to.
+        handover: Option<u64>,
+    }
+
+    /// The buffers product threads handed over, by run. Locked once per
+    /// hand-over, never on the emission path.
+    static HANDED: std::sync::Mutex<Vec<(u64, Vec<String>)>> = std::sync::Mutex::new(Vec::new());
+
+    impl Drop for Recorder {
+        /// A product thread's recorder hands its buffer over when it is
+        /// removed ([`hand_over`]) or when its thread exits.
+        fn drop(&mut self) {
+            if let Some(run) = self.handover
+                && !self.lines.is_empty()
+                && let Ok(mut handed) = HANDED.lock()
+            {
+                handed.push((run, std::mem::take(&mut self.lines)));
+            }
+        }
+    }
+
+    /// Records what `record` builds on a product thread the test does not
+    /// own, for the run `run` (0: not recorded, nothing is done). A thread
+    /// with no recorder installs one for itself, named `thread`, that
+    /// records `component` only and hands its buffer over to `run` at
+    /// [`hand_over`] or at the thread's exit. A thread that has a recorder
+    /// records as [`emit_in`] does.
+    pub(crate) fn emit_product(
+        run: u64,
+        component: &'static str,
+        thread: &'static str,
+        record: impl FnOnce() -> Record,
+    ) {
+        if run == 0 {
+            return;
+        }
+        RECORDER.with(|recorder| {
+            let mut recorder = recorder.borrow_mut();
+            if recorder.is_none() {
+                let mut installed = Recorder::default();
+                installed.thread = Some(thread.to_owned());
+                installed.components = product_components(component);
+                installed.handover = Some(run);
+                *recorder = Some(installed);
+            }
+        });
+        emit_in(component, record);
+    }
+
+    fn product_components(component: &'static str) -> &'static [&'static str] {
+        match component {
+            "credit" => &["credit"],
+            "lease" => &["lease"],
+            _ => &[],
+        }
+    }
+
+    /// A product thread's defined flush point: its recorder, if it
+    /// installed one itself, hands its buffer over and is removed.
+    pub(crate) fn hand_over() {
+        let recorder = RECORDER.with(|recorder| {
+            let mut recorder = recorder.borrow_mut();
+            if recorder.as_ref().is_some_and(|r| r.handover.is_some()) {
+                recorder.take()
+            } else {
+                None
+            }
+        });
+        drop(recorder);
+    }
+
+    /// The buffers handed over to `run`, removed.
+    #[cfg(test)]
+    pub(crate) fn handed(run: u64) -> Vec<Vec<String>> {
+        let Ok(mut handed) = HANDED.lock() else {
+            return Vec::new();
+        };
+        let (mine, others) = std::mem::take(&mut *handed)
+            .into_iter()
+            .partition(|(of, _)| *of == run);
+        *handed = others;
+        mine.into_iter().map(|(_, lines)| lines).collect()
     }
 
     thread_local! {
@@ -265,7 +350,7 @@ mod recording {
         FAMILY.with(|family| family.set(None));
         RECORDER
             .with(|recorder| recorder.borrow_mut().take())
-            .map(|recorder| recorder.lines)
+            .map(|mut recorder| std::mem::take(&mut recorder.lines))
             .unwrap_or_default()
     }
 
@@ -279,11 +364,10 @@ mod recording {
     #[cfg(test)]
     pub(crate) fn begin_thread(thread: &str, components: &'static [&'static str]) {
         RECORDER.with(|recorder| {
-            *recorder.borrow_mut() = Some(Recorder {
-                thread: Some(thread.to_owned()),
-                components,
-                ..Recorder::default()
-            });
+            let mut installed = Recorder::default();
+            installed.thread = Some(thread.to_owned());
+            installed.components = components;
+            *recorder.borrow_mut() = Some(installed);
         });
     }
 
@@ -293,7 +377,7 @@ mod recording {
     pub(crate) fn finish_thread() -> Vec<String> {
         RECORDER
             .with(|recorder| recorder.borrow_mut().take())
-            .map(|recorder| recorder.lines)
+            .map(|mut recorder| std::mem::take(&mut recorder.lines))
             .unwrap_or_default()
     }
 

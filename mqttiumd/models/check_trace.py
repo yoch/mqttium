@@ -1083,9 +1083,14 @@ def config(trace: Trace) -> str:
 
 def run_tlc_process(java: str, jar: Path, directory: Path, module: str) -> TlcRun:
     """Run TLC once on ``module`` in ``directory``."""
+    # TLC writes its standard modules into java.io.tmpdir before it parses
+    # them: a run of its own, not the shared /tmp, so that another TLC
+    # process cannot rewrite them under it.
+    (directory / "tmp").mkdir(exist_ok=True)
     command = [
         java,
         "-XX:+UseParallelGC",
+        f"-Djava.io.tmpdir={directory / 'tmp'}",
         "-cp",
         str(jar),
         "tlc2.TLC",
@@ -1225,7 +1230,12 @@ RECORDING_TESTS = ("r2_records", "r1_records")
 # Families kept in their own modules: each registers its family, its kept
 # traces and the tests that record them.
 sys.path.insert(0, str(MODELS))
-for _module in ("trace_reactor_wake", "trace_group_commit", "trace_disconnect_queue"):
+for _module in (
+    "trace_reactor_wake",
+    "trace_group_commit",
+    "trace_disconnect_queue",
+    "trace_transport_credit",
+):
     _imported = importlib.import_module(_module)
     _family, _kept, _recorded, _tests = _imported.register(sys.modules[__name__])
     # A module names its family when that is not its model's directory.

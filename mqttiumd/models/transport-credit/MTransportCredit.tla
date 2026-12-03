@@ -27,7 +27,9 @@
 (*     no frame is taken while one is there; the frames already in         *)
 (*     progress go on;                                                     *)
 (*   - one write may carry several frames that have no expiry              *)
-(*     (`ConnCore::pop_outgoing_batch`): they complete or fail together;   *)
+(*     (`ConnCore::pop_outgoing_batch`): they complete together, and when *)
+(*     the task ends during the write, the frames whose every byte left    *)
+(*     are Complete and the rest Failed (`Active::retire_written`);        *)
 (*   - a receipt refused for RESULT_WAIT ends the task                     *)
 (*     ("write_result_queue_full"), as a write that exceeds WRITE_TIMEOUT  *)
 (*     does.                                                               *)
@@ -92,7 +94,7 @@ VARIABLES
     accepting,  \* OutgoingState::accepting_frames
     out,        \* OutgoingState::queue
     written,    \* ToCoreState::written
-    tpc,        \* the task: "run", "finSeal", "finPublish", "finFlag", "done"
+    tpc,        \* the task: "run", "finRetire", "finSeal", "finPublish", "finFlag", "done"
     active,     \* the frames in progress: one write, in queue order
     phase,      \* of the frames in progress: "new", "started", "written"
     reports,    \* receipts not in the lane yet, oldest first
@@ -314,7 +316,7 @@ TaskFlush ==
 \* The task ends: `turn` returned an error and the reactor retires it.
 \* FinishedFirst sets `Link::finished` before the terminal facts.
 End ==
-    /\ tpc' = "finSeal"
+    /\ tpc' = "finRetire"
     /\ finished' = (Mutation = "FinishedFirst")
     /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, active, phase, reports,
                    stalledN, writable, histVars>>
@@ -341,14 +343,31 @@ TaskTransportError == tpc = "run" /\ End
 TaskSealFails ==
     /\ tpc = "run" /\ active # <<>> /\ phase = "new"
     /\ active' = IF Mutation = "DropUnsealedFrame" THEN <<>> ELSE active
-    /\ tpc' = "finSeal"
+    /\ tpc' = "finRetire"
     /\ finished' = (Mutation = "FinishedFirst")
     /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, phase, reports,
                    stalledN, writable, histVars>>
 
 (***************************************************************************)
-(* ConnCore::finish_task and retire.                                       *)
+(* Task::finish, ConnCore::finish_task and retire.                         *)
 (***************************************************************************)
+
+\* Task::finish, `Active::retire_written`: of a write of several frames
+\* the socket took in part, the frames whose every byte left are reported
+\* Complete, in order, before the failures of the rest; they join the
+\* pending receipts. Some bytes left only if the write started, and not
+\* every frame of it, or the write would have been reported Complete. A
+\* single frame is never retired here.
+FinishRetire ==
+    /\ tpc = "finRetire"
+    /\ \E k \in 0..(IF phase = "started" /\ Len(active) >= 2
+                     THEN Len(active) - 1 ELSE 0) :
+          /\ reports' = reports \o ReceiptsFor(SubSeq(active, 1, k), "Complete")
+          /\ Produced(SubSeq(active, 1, k))
+          /\ active' = SubSeq(active, k + 1, Len(active))
+    /\ tpc' = "finSeal"
+    /\ UNCHANGED <<coreVars, cancelled, accepting, out, written, phase, stalledN,
+                   finished, writable, hFact, hLateStart, hAfterEnd, hRefused>>
 
 \* Under the output lock: the queue accepts nothing more and its frames
 \* join the frames in progress, after them. NoSealAtFinish leaves the
@@ -415,6 +434,7 @@ Next ==
     \/ TaskDeadline
     \/ TaskTransportError
     \/ TaskSealFails
+    \/ FinishRetire
     \/ FinishSeal
     \/ FinishPublish
     \/ FinishFlag
@@ -433,7 +453,7 @@ FairSpec ==
     /\ WF_vars(TaskTake) /\ WF_vars(TaskStart) /\ WF_vars(TaskComplete)
     /\ WF_vars(TaskRelease) /\ WF_vars(TaskFlush)
     /\ WF_vars(TaskCancelled) /\ WF_vars(TaskDeadline)
-    /\ WF_vars(FinishSeal) /\ WF_vars(FinishPublish) /\ WF_vars(FinishFlag)
+    /\ WF_vars(FinishRetire) /\ WF_vars(FinishSeal) /\ WF_vars(FinishPublish) /\ WF_vars(FinishFlag)
     /\ WF_vars(CoreCollect) /\ WF_vars(CoreObserveEnd) /\ WF_vars(CoreFinishClose)
 
 (***************************************************************************)
@@ -450,7 +470,7 @@ TypeOK ==
     /\ out \in Seq(Frames) /\ active \in Seq(Frames)
     /\ written \in Seq(Receipts) /\ reports \in Seq(Receipts)
     /\ stalledN \in 0..Len(reports)
-    /\ tpc \in {"run", "finSeal", "finPublish", "finFlag", "done"}
+    /\ tpc \in {"run", "finRetire", "finSeal", "finPublish", "finFlag", "done"}
     /\ phase \in {"new", "started", "written"}
     /\ hProduced \in [Frames -> 0..2]
     /\ hFact \in [Frames -> Terminals \cup {"none"}]

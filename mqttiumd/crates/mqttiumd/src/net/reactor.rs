@@ -87,6 +87,29 @@ pub(crate) trait Driven: Send {
     fn readable(&mut self, _closed: bool) {}
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
+    /// `model-trace`: the run the task's steps are recorded for, 0 for none.
+    #[cfg(feature = "model-trace")]
+    fn trace_run(&self) -> u64 {
+        0
+    }
+    /// The planted defect of the `transport-credit` trace check.
+    #[cfg(test)]
+    fn planted_finished_first(&self) -> bool {
+        false
+    }
+}
+
+/// `model-trace`: `retire` set `finished`, which the core's load sees.
+#[cfg(feature = "model-trace")]
+fn finished_record(run: u64) {
+    crate::model_trace::emit_product(run, "credit", "task", || {
+        crate::model_trace::Record::new(
+            crate::model_trace::Actor::Thread,
+            "Flag",
+            serde_json::json!({}),
+        )
+        .send(crate::model_trace::Cause::Named("finished".to_owned()))
+    });
 }
 
 /// The core's handle on one registered task.
@@ -439,8 +462,31 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
         .slot_gen
         .store(UNREGISTERED_GEN, Ordering::SeqCst);
     let task = entry.task;
+    #[cfg(feature = "model-trace")]
+    let run = task.trace_run();
+    #[cfg(test)]
+    let planted = task.planted_finished_first();
+    #[cfg(test)]
+    if planted {
+        entry.link.finished.store(true, Ordering::SeqCst);
+        #[cfg(feature = "model-trace")]
+        finished_record(run);
+    }
     let _ = catch_unwind(AssertUnwindSafe(move || task.finish(code)));
     entry.link.finished.store(true, Ordering::SeqCst);
+    #[cfg(feature = "model-trace")]
+    {
+        #[cfg(test)]
+        let early = planted;
+        #[cfg(not(test))]
+        let early = false;
+        if !early {
+            finished_record(run);
+        }
+        if run != 0 {
+            crate::model_trace::hand_over();
+        }
+    }
     // The terminal facts were published before the flag; the core reads
     // the flag outside any lane.
     entry.link.wake.wake();

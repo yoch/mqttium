@@ -193,6 +193,15 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   Q1 is an execution of MDisconnectQueue with the DISCONNECT sealing
   admission and last on the wire, and Q1 under a test mutant that leaves
   admission open is not. Nothing about another schedule, run or branch.
+- `transport-credit` (`models/transport-credit/trace/MTransportCreditTrace.tla`)
+  is recorded on real threads (`net::tests::credit_trace`): the test
+  thread as the core and the connection's task on its reactor thread,
+  which installs its own recorder and hands its buffer over at `retire`.
+  What TLC establishes for it: the recorded partial write ended by its
+  budget has an interleaving that is an execution of MTransportCredit,
+  extended for the whole frames `Task::finish` retires Complete, under
+  every recorded observation; and the run whose `retire` sets `finished`
+  before the facts is not an execution of the model.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory

@@ -46,7 +46,10 @@ counter, and the model has none:
 - what the lane refuses stays in `StalledState::reports`, and no frame is
   taken while a receipt is there;
 - one write may carry up to `MAX_COALESCE_FRAMES` frames that have no
-  expiry (`ConnCore::pop_outgoing_batch`): they complete or fail together;
+  expiry (`ConnCore::pop_outgoing_batch`): they complete together; when
+  the plain task ends while the socket took the write in part, the frames
+  whose every byte left are reported Complete and the rest Failed
+  (`Active::retire_written`, the model's `FinishRetire`);
 - a receipt refused for `RESULT_WAIT`, like a write that exceeds
   `WRITE_TIMEOUT`, ends the task.
 
@@ -183,6 +186,98 @@ with another frame waiting, and one frame written while another failed.
 | `mut-take-while-pending` | A frame is taken while a receipt the lane refused is pending. | `ReportsBounded` |
 | `mut-flush-newest-first` | `flush_reports` offers the newest pending receipt first. | `StartedBeforeTerminal` |
 
+## Trace check
+
+Lot 14, slice 5 (ADR 0072 §4). A run on real threads is recorded under the
+test-only feature `model-trace` and judged against MTransportCredit
+(Mutation `none`) by `models/check_trace.py` (the family's code is
+`models/trace_transport_credit.py`) and `trace/MTransportCreditTrace.tla`.
+
+**What it establishes, and only that.** The recorded run of
+`net::tests::credit_trace::credit_records_a_trace_of_the_transport_credit_family`
+has an interleaving of its two threads, within their orders and edges,
+that is an execution of MTransportCredit with NumFrames 2, OutSlots 256,
+WrittenCap 522, Burst 64, Coalesce 32, Writable `any` and Preserve, that
+consumes every record, matches every observation below, keeps the model's
+ten safety invariants and ends with the task gone and the peer removed,
+witnessing a write of two frames, its first bytes, the deadline that ends
+the task, the retirement of the whole first frame (`FinishRetire`), the
+seal, the publication, the flag, the core's reads and its close. The run
+whose `retire` sets `finished` before the task publishes its facts
+(`planted_finished_first`, `cfg(test)`, the model's FinishedFirst) is
+refused by the model without coverage, at its `Flag`. Nothing is
+established about TLS, delivery shards, wire progress, a receipt lane that
+refuses, the runtime's own core (`Runtime::frames`, `collect_written`,
+`finish_close`) or any other schedule.
+
+**The run.** Plain TCP, the server's send buffer and the peer's receive
+buffer at their minimum, the peer reading nothing. The test thread is the
+core: it holds the output (`hold_output`), submits a frame of 2 bytes and
+one of 16,000, releases them, so that the task takes both as one write,
+then reads the receipts until the lane is closed and reads `finished`. The
+socket takes the write in part (every byte of the first frame, part of the
+second); the write's budget (`WRITE_TIMEOUT`) ends the task; `Task::finish`
+retires the first frame Complete and `finish_task` fails the second. The
+core's frame table is the test's, not `Runtime::frames`: `CoreCollect` and
+`CoreFinishClose` are recorded where the core reads the lane and where it
+reads `finished`, and the table they update is the model's.
+
+**Collection.** The core's thread installs its recorder
+(`model_trace::begin_thread`). The task's reactor thread is the
+product's: it installs a recorder for itself on its first record of a
+recorded connection (`model_trace::emit_product`, the connection's
+`trace_run`) and hands its buffer over at `retire`, after `finished` is
+set (`model_trace::hand_over`; a recorder still installed when its thread
+exits hands it over then). Nothing is locked on the emission path; the
+hand-over takes one lock. Edges: the sections of the output lock (`ol`,
+`OutgoingState::sections`) and of the lock of the lanes towards the core
+(`rl`, `ToCoreState::sections`), counted under those locks, and
+`finished`, sent by the task's `Flag` and received by the core's read of
+it. No order between the threads is read from anything else; the socket's
+writability is a hidden step (`SocketChanges`).
+
+**Records.** Frames are named `<epoch>:<owner>:<sequence>@<session>:<generation>`,
+checked canonical and of the scope's connection, numbered by the scope's
+list, which must be their order of submission.
+
+| Record | Thread | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Submit` | core | `ConnCore::try_send`, after the enqueue, under the output lock | `CoreSubmit` (the next frame) | the frame, the queue's length |
+| `Take` | task | `ConnCore::pop_outgoing_batch_locked`, under the output lock | `TaskTake` | the frames taken, the queue's length |
+| `Start` | task | `output_turn`: the first bytes of a single or coalesced write, or `write_attempt`'s `started` | `TaskStart` | the frames, whether Started was queued |
+| `Complete` | task | `output_turn`, before the completions of a whole write | `TaskComplete` | the frames |
+| `NotStarted` | task | `output_turn`, `WriteFailure::NotStarted` | `TaskNotStarted` | the frame |
+| `Flush` | task | `ConnCore::flush_reports`, each holding of the lanes' lock | `TaskFlush` | the receipts published, wire progress, the receipts held back |
+| `End` | task | `Task::finish`, first | `TaskCancelled`, `TaskDeadline`, `TaskSealFails` or `TaskTransportError`, by the code | the code |
+| `Retire` | task | `Task::finish`, after `Active::retire_written` | `FinishRetire` | the frames retired Complete |
+| `Seal` | task | `ConnCore::finish_task`, under the output lock | `FinishSeal` | the frames left in the queue |
+| `Publish` | task | `ConnCore::finish_task`, under the lanes' lock | `FinishPublish` | the receipts published, wire progress |
+| `Flag` | task | `retire` (`net/reactor.rs`), after `finished` is set | `FinishFlag` | sends `finished` |
+| `Collect` | core | `ConnCore::drain_written`, each receipt taken | `CoreCollect` | the receipt |
+| `FinishClose` | core | the test, after the lane closed and the task's buffer was handed over (terminal) | `CoreFinishClose` | `finished` as read; receives `finished` |
+
+**Fixtures and selftests.** Not the same text each time: `--record` runs
+`credit_records_a_trace_of_the_transport_credit_family` and
+`credit_records_the_planted_finished_flag_before_the_facts` and requires
+each fresh recording, by its file name, to be of its run and to get its
+verdict (`accepted`, `model-refused`); the kept `trace/credit.ndjson` and
+`trace/credit-finished-first.ndjson` serve the selftests
+(`models/test_trace_transport_credit.py`): every observation deleted or
+corrupted, every record dropped, every step exchanged with its next, a
+cut trace, every scope value, the map's three bad traces (a partial write
+completing its unwritten frame, a Started after its frame's terminal
+receipt, a close under Preserve before the published completion was
+read), a missing edge, an edge to no record, a cycle, a record claimed by
+two threads, identity edits, fixtures substituted, the planted refusal
+tied to its early flag, and a legal run that retires no frame refused
+for coverage only.
+
+**Not covered.** TLS (`net/tls.rs`), delivery shards (`MShardAckRoute`),
+read-behind and the QoS 0 window (`flow-pressure`), wire progress, a
+receipt lane that refuses (`Flush` with receipts held back is recorded
+but no run exercises it), expiry and Started, cancellation by the core,
+the runtime's frame table and close.
+
 ## Correspondence
 
 | Model action | Code | Replay |
@@ -202,6 +297,7 @@ with another frame waiting, and one frame written while another failed.
 | `TaskDeadline` | `Active::deadline` in `write_attempt` and `Encoded::deadline` in the TLS task; `StalledState::stalled_since` against `RESULT_WAIT` in `flush_reports` | `nonreading_peer_expires_one_absolute_write_budget` (`net.rs`) for the write; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_a_full_lane_drops_its_facts` (`net.rs`) for the receipt, with the start of the wait set by the test |
 | `TaskTransportError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
 | `TaskSealFails` | `WriteFailure::Failed` of `prepare_expiry` in `write_attempt`, the frame staying in `Task::active`; `next_write` in `net/tls.rs`, which keeps the frames in `Machine::unsealed` when `prepare_expiry` or `frame_ciphertext` fails | `a_frame_that_cannot_start_fails_once_and_the_frame_before_it_keeps_its_completion` (`net.rs`) for the plain task; no test makes a TLS frame fail to seal |
+| `FinishRetire` | `Task::finish`, `Active::retire_written`: the whole frames of a write the socket took in part, before `finish_task`; the TLS task retires none | `a_failed_write_after_a_partial_batch_reports_its_whole_frames_written` (`net.rs`); the trace check (`trace/`) |
 | `FinishSeal`, `FinishPublish` | `ConnCore::finish_task`, called by `Driven::finish` of both tasks | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame`; `a_receipt_refused_for_the_whole_wait_ends_the_task_and_a_full_lane_drops_its_facts` for a lane with no room (`reach-refused-at-end`) |
 | `FinishFlag` | `retire` in `net/reactor.rs`: `finished.store(true)` after `task.finish(code)` | `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
 | `SocketChanges` | The peer reads or does not | `nonreading_peer_expires_one_absolute_write_budget` |

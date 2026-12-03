@@ -1,0 +1,13 @@
+{"family":"transport-credit","schema":"mqttiumd-trace/v1","scope":{"burst":64,"coalesce":32,"frames":["1:1:1@1:1","1:1:2@1:1"],"from":"a fresh plain connection, its output held, before the core's first frame","order":"real threads: per-thread order and synchronisation edges","out_slots":256,"planted":"none","preserve":true,"run":"credit-partial-write-timeout","to":"the core read the task's end and every receipt","transport":"tcp","writable":"any","written_cap":522}}
+{"action":"Submit","actor":"core","obs":{"frame":"1:1:1@1:1","queued":1},"ord":1,"seq":0,"sync":["ol:1"],"thread":"core"}
+{"action":"Submit","actor":"core","obs":{"frame":"1:1:2@1:1","queued":2},"ord":2,"seq":1,"sync":["ol:2"],"thread":"core"}
+{"action":"Collect","actor":"core","obs":{"receipt":["1:1:1@1:1","Complete"]},"ord":3,"seq":2,"sync":["rl:2"],"thread":"core"}
+{"action":"Collect","actor":"core","obs":{"receipt":["1:1:2@1:1","Failed"]},"ord":4,"seq":3,"sync":["rl:2"],"thread":"core"}
+{"action":"FinishClose","actor":"core","obs":{"finished":true},"ord":5,"recv":"finished","seq":4,"sync":[],"thread":"core"}
+{"action":"Take","actor":"task","obs":{"frames":["1:1:1@1:1","1:1:2@1:1"],"queued":0},"ord":1,"seq":0,"sync":["ol:3"],"thread":"task"}
+{"action":"Start","actor":"task","obs":{"frames":["1:1:1@1:1","1:1:2@1:1"],"timed":false},"ord":2,"seq":1,"sync":[],"thread":"task"}
+{"action":"End","actor":"task","obs":{"code":"write_timeout"},"ord":3,"seq":2,"sync":[],"thread":"task"}
+{"action":"Retire","actor":"task","obs":{"frames":["1:1:1@1:1"]},"ord":4,"seq":3,"sync":[],"thread":"task"}
+{"action":"Seal","actor":"task","obs":{"frames":[]},"ord":5,"seq":4,"sync":["ol:4"],"thread":"task"}
+{"action":"Publish","actor":"task","obs":{"progress":false,"published":[["1:1:1@1:1","Complete"],["1:1:2@1:1","Failed"]]},"ord":6,"seq":5,"sync":["rl:1"],"thread":"task"}
+{"action":"Flag","actor":"task","obs":{},"ord":7,"send":"finished","seq":6,"sync":[],"thread":"task"}

@@ -413,6 +413,42 @@ const ALIVE_PROG_TX: u8 = 1 << 5;
 const ALIVE_ALL: u8 =
     ALIVE_IN_RX | ALIVE_IN_TX | ALIVE_WRITTEN_RX | ALIVE_WRITTEN_TX | ALIVE_PROG_RX | ALIVE_PROG_TX;
 
+/// `model-trace`: a frame's identity in a record of the family
+/// `transport-credit`, `<epoch>:<owner>:<sequence>@<session>:<generation>`.
+#[cfg(feature = "model-trace")]
+fn frame_id(correlation: Option<(EffectId, ConnectionKey)>) -> String {
+    correlation.map_or_else(
+        || "none".to_owned(),
+        |(effect, key)| {
+            format!(
+                "{}:{}:{}@{}:{}",
+                effect.epoch.get(),
+                effect.owner.get(),
+                effect.sequence.get(),
+                key.session.get(),
+                key.generation.get()
+            )
+        },
+    )
+}
+
+/// `model-trace`: a receipt in a record, `[frame, kind]`.
+#[cfg(feature = "model-trace")]
+fn receipt_entry(written: &Written) -> serde_json::Value {
+    let (correlation, kind) = match written {
+        Written::Started { correlation } => (*correlation, "Started"),
+        Written::NotStarted { correlation, .. } => (*correlation, "NotStarted"),
+        Written::Complete { correlation, .. } => (*correlation, "Complete"),
+        Written::Failed { correlation, .. } => (*correlation, "Failed"),
+    };
+    serde_json::json!([frame_id(correlation), kind])
+}
+
+#[cfg(feature = "model-trace")]
+fn credit_record(action: &'static str, obs: serde_json::Value) -> crate::model_trace::Record {
+    crate::model_trace::Record::new(crate::model_trace::Actor::Thread, action, obs)
+}
+
 struct ToCoreState {
     incoming: VecDeque<Incoming>,
     written: VecDeque<Written>,
@@ -430,6 +466,18 @@ struct ToCoreState {
     /// Saturating count of drained write receipts; while `< 3` an empty
     /// written queue frees its backing buffer immediately.
     written_seen: u8,
+    /// `model-trace`: the holdings of this lock its recorded holders
+    /// counted (a section `rl:<n>` of a record).
+    #[cfg(feature = "model-trace")]
+    sections: u64,
+}
+
+#[cfg(feature = "model-trace")]
+impl ToCoreState {
+    fn section(&mut self) -> String {
+        self.sections += 1;
+        format!("rl:{}", self.sections)
+    }
 }
 
 #[cfg(test)]
@@ -454,6 +502,18 @@ struct OutgoingState {
     /// owner emits after that commit follow its SUBACK. The input lane of a
     /// connection bounds it far below its saturation.
     subacks_owed: u16,
+    /// `model-trace`: the holdings of this lock its recorded holders
+    /// counted (a section `ol:<n>` of a record).
+    #[cfg(feature = "model-trace")]
+    sections: u64,
+}
+
+#[cfg(feature = "model-trace")]
+impl OutgoingState {
+    fn section(&mut self) -> String {
+        self.sections += 1;
+        format!("ol:{}", self.sections)
+    }
 }
 
 /// Who queues a frame on a connection, for the order of a SUBACK.
@@ -848,6 +908,29 @@ pub(super) struct ConnCore {
     /// socket's, for the tests of the read turn.
     #[cfg(test)]
     scripted_reads: Mutex<VecDeque<ScriptedRead>>,
+    /// `model-trace`: the run this connection's steps are recorded for
+    /// (`transport-credit`), 0 for none.
+    #[cfg(feature = "model-trace")]
+    pub(super) trace_run: AtomicU64,
+    /// The planted defect of the `transport-credit` trace check (the
+    /// model's FinishedFirst): `retire` sets `finished` before the task
+    /// publishes its terminal facts.
+    #[cfg(test)]
+    pub(super) planted_finished_first: AtomicBool,
+}
+
+#[cfg(feature = "model-trace")]
+impl ConnCore {
+    /// Records a step of this connection, if it is recorded, on `thread`
+    /// (`core` or `task`).
+    fn trace(&self, thread: &'static str, record: impl FnOnce() -> crate::model_trace::Record) {
+        crate::model_trace::emit_product(
+            self.trace_run.load(Ordering::Relaxed),
+            "credit",
+            thread,
+            record,
+        );
+    }
 }
 
 /// One scripted TLS `recv` (`ConnCore::scripted_reads`).
@@ -947,6 +1030,8 @@ impl ConnCore {
                 alive: ALIVE_ALL,
                 incoming_seen: 0,
                 written_seen: 0,
+                #[cfg(feature = "model-trace")]
+                sections: 0,
             }),
             outgoing: Mutex::new(OutgoingState {
                 #[cfg(test)]
@@ -956,6 +1041,8 @@ impl ConnCore {
                 accepting_frames: true,
                 sent_seen: 0,
                 subacks_owed: 0,
+                #[cfg(feature = "model-trace")]
+                sections: 0,
             }),
             #[cfg(test)]
             changed: Condvar::new(),
@@ -967,6 +1054,10 @@ impl ConnCore {
             socket_reads: AtomicUsize::new(0),
             #[cfg(test)]
             scripted_reads: Mutex::new(VecDeque::new()),
+            #[cfg(feature = "model-trace")]
+            trace_run: AtomicU64::new(0),
+            #[cfg(test)]
+            planted_finished_first: AtomicBool::new(false),
         })
     }
 
@@ -1120,6 +1211,8 @@ impl ConnCore {
             });
             return Err(TrySendError::Full(frame));
         }
+        #[cfg(feature = "model-trace")]
+        let credit_frame = frame_id(frame.correlation);
         state.enqueue(frame);
         // The planted defect of the trace check of `MDisconnectQueue`
         // (`mut-no-seal`): admission stays open after a DISCONNECT.
@@ -1129,6 +1222,15 @@ impl ConnCore {
         }
         #[cfg(feature = "model-trace")]
         crate::model_trace::emit(|| trace_queue_record(traced, "Admit", state.queue.len()));
+        #[cfg(feature = "model-trace")]
+        self.trace("core", || {
+            let queued = state.queue.len();
+            credit_record(
+                "Submit",
+                serde_json::json!({ "frame": credit_frame, "queued": queued }),
+            )
+            .sync(state.section())
+        });
         self.outgoing_pending.store(true, Ordering::Release);
         let mut wake_shard = false;
         if producer == Producer::CoordinatorSuback {
@@ -1235,6 +1337,19 @@ impl ConnCore {
                 }
             }
         }
+        #[cfg(feature = "model-trace")]
+        self.trace("task", || {
+            let frames: Vec<String> = out
+                .iter()
+                .map(|frame| frame_id(frame.correlation))
+                .collect();
+            let queued = state.queue.len();
+            credit_record(
+                "Take",
+                serde_json::json!({ "frames": frames, "queued": queued }),
+            )
+            .sync(state.section())
+        });
         state.sent_seen = state.sent_seen.saturating_add(out.len().min(8) as u8);
         if state.queue.is_empty() {
             if state.sent_seen < 3 {
@@ -1509,6 +1624,8 @@ impl ConnCore {
             let mut pushed_written = false;
             let mut pushed_progress = false;
             full_code = None;
+            #[cfg(feature = "model-trace")]
+            let mut published: Vec<serde_json::Value> = Vec::new();
             // Older receipts lead. A retained input packet is independent of
             // this stream and must never hide the current write's receipts.
             while let Some(report) = stalled
@@ -1529,6 +1646,8 @@ impl ConnCore {
                             full_code = Some("write_result_queue_full");
                             break;
                         }
+                        #[cfg(feature = "model-trace")]
+                        published.push(receipt_entry(&w));
                         state.written.push_back(w);
                         pushed_written = true;
                     }
@@ -1553,6 +1672,19 @@ impl ConnCore {
                     }
                 }
             }
+            #[cfg(feature = "model-trace")]
+            self.trace("task", || {
+                let held = stalled.as_ref().map_or(0, |st| st.reports.len()) + fresh.len();
+                credit_record(
+                    "Flush",
+                    serde_json::json!({
+                        "published": published,
+                        "progress": pushed_progress,
+                        "held": held,
+                    }),
+                )
+                .sync(state.section())
+            });
             if pushed_written {
                 self.written_pending.store(true, Ordering::Release);
             }
@@ -1664,6 +1796,19 @@ impl ConnCore {
         {
             out.push(item);
             taken += 1;
+        }
+        #[cfg(feature = "model-trace")]
+        if taken > 0 && self.trace_run.load(Ordering::Relaxed) != 0 {
+            let section = state.section();
+            for receipt in &out[out.len() - taken..] {
+                self.trace("core", || {
+                    credit_record(
+                        "Collect",
+                        serde_json::json!({ "receipt": receipt_entry(receipt) }),
+                    )
+                    .sync(section.clone())
+                });
+            }
         }
         state.written_seen = state.written_seen.saturating_add(taken.min(8) as u8);
         if state.written.is_empty() {
@@ -1953,11 +2098,22 @@ impl ConnCore {
         let queued: Vec<Option<(EffectId, ConnectionKey)>> = match self.outgoing.lock() {
             Ok(mut out) => {
                 out.accepting_frames = false;
-                out.queue.drain(..).map(|f| f.correlation).collect()
+                let queued: Vec<_> = out.queue.drain(..).map(|f| f.correlation).collect();
+                #[cfg(feature = "model-trace")]
+                self.trace("task", || {
+                    let frames: Vec<String> = queued.iter().map(|c| frame_id(*c)).collect();
+                    credit_record("Seal", serde_json::json!({ "frames": frames }))
+                        .sync(out.section())
+                });
+                queued
             }
             Err(_) => Vec::new(),
         };
         if let Ok(mut state) = self.to_core.lock() {
+            #[cfg(feature = "model-trace")]
+            let mut published: Vec<serde_json::Value> = Vec::new();
+            #[cfg(feature = "model-trace")]
+            let mut progress = false;
             if let Some(st) = stalled {
                 for report in st.reports {
                     match report {
@@ -1967,12 +2123,18 @@ impl ConnCore {
                             {
                                 break;
                             }
+                            #[cfg(feature = "model-trace")]
+                            published.push(receipt_entry(&w));
                             state.written.push_back(w);
                         }
                         Report::Progress(p) => {
                             let len = state.wire_progress.as_deref().map_or(0, VecDeque::len);
                             if state.alive & ALIVE_PROG_RX == 0 || len >= WIRE_PROGRESS_SLOTS {
                                 break;
+                            }
+                            #[cfg(feature = "model-trace")]
+                            {
+                                progress = true;
                             }
                             state
                                 .wire_progress
@@ -1998,6 +2160,8 @@ impl ConnCore {
                 if state.alive & ALIVE_WRITTEN_RX == 0 || state.written.len() >= WRITTEN_SLOTS {
                     continue;
                 }
+                #[cfg(feature = "model-trace")]
+                published.push(serde_json::json!([frame_id(correlation), "Failed"]));
                 state
                     .written
                     .push_back(Written::Failed { correlation, code });
@@ -2023,6 +2187,14 @@ impl ConnCore {
             self.in_pending.store(true, Ordering::Release);
             self.written_pending.store(true, Ordering::Release);
             self.progress_pending.store(true, Ordering::Release);
+            #[cfg(feature = "model-trace")]
+            self.trace("task", || {
+                credit_record(
+                    "Publish",
+                    serde_json::json!({ "published": published, "progress": progress }),
+                )
+                .sync(state.section())
+            });
         }
         #[cfg(test)]
         self.changed.notify_all();
@@ -3593,6 +3765,16 @@ impl Active {
         }
     }
 
+    /// `model-trace`: the frames of this write.
+    #[cfg(feature = "model-trace")]
+    fn frames(&self) -> Vec<String> {
+        if self.batch.is_empty() {
+            vec![frame_id(self.frame.correlation)]
+        } else {
+            self.batch.iter().map(|(c, _, _)| frame_id(*c)).collect()
+        }
+    }
+
     fn correlations(self) -> Vec<Option<(EffectId, ConnectionKey)>> {
         if self.batch.is_empty() {
             vec![self.frame.correlation]
@@ -3816,6 +3998,21 @@ impl Task {
                         if let Ok(count) = &write_res {
                             reactor::note_bytes(*count);
                         }
+                        #[cfg(feature = "model-trace")]
+                        if let Ok(count) = &write_res
+                            && *count > 0
+                            && *count <= total
+                        {
+                            self.core.trace("task", || {
+                                credit_record(
+                                    "Start",
+                                    serde_json::json!({
+                                        "frames": [frame_id(frame.correlation)],
+                                        "timed": false,
+                                    }),
+                                )
+                            });
+                        }
                         match write_res {
                             Ok(count) if count == total => {
                                 progressed = true;
@@ -3831,6 +4028,13 @@ impl Task {
                                     self.active = Some(Box::new(act));
                                     break;
                                 }
+                                #[cfg(feature = "model-trace")]
+                                self.core.trace("task", || {
+                                    credit_record(
+                                        "Complete",
+                                        serde_json::json!({ "frames": [frame_id(frame.correlation)] }),
+                                    )
+                                });
                                 Self::push_completion(
                                     &mut scratch.reports_batch,
                                     frame.correlation,
@@ -3910,6 +4114,28 @@ impl Task {
                     if let Ok(count) = &coalesced {
                         reactor::note_bytes(*count);
                     }
+                    #[cfg(feature = "model-trace")]
+                    if let Ok(count) = &coalesced
+                        && *count > 0
+                        && *count <= total
+                    {
+                        let frames: Vec<String> = scratch
+                            .write_batch
+                            .iter()
+                            .map(|frame| frame_id(frame.correlation))
+                            .collect();
+                        self.core.trace("task", || {
+                            credit_record(
+                                "Start",
+                                serde_json::json!({ "frames": frames, "timed": false }),
+                            )
+                        });
+                        if *count == total {
+                            self.core.trace("task", || {
+                                credit_record("Complete", serde_json::json!({ "frames": frames }))
+                            });
+                        }
+                    }
                     match coalesced {
                         Ok(count) if count == total => {
                             progressed = true;
@@ -3977,6 +4203,10 @@ impl Task {
                 let correlation = active.frame.correlation;
                 let reports_start = active.frame.expiry.is_some() && correlation.is_some();
                 let stream = &self.core.stream;
+                #[cfg(feature = "model-trace")]
+                let core = &self.core;
+                #[cfg(feature = "model-trace")]
+                let frames = active.frames();
                 let reports_out = &mut scratch.reports_batch;
                 let attempt = write_attempt(
                     active,
@@ -3997,6 +4227,13 @@ impl Task {
                         if reports_start {
                             reports_out.push(Report::Written(Written::Started { correlation }));
                         }
+                        #[cfg(feature = "model-trace")]
+                        core.trace("task", || {
+                            credit_record(
+                                "Start",
+                                serde_json::json!({ "frames": frames, "timed": reports_start }),
+                            )
+                        });
                         true
                     },
                 );
@@ -4012,6 +4249,13 @@ impl Task {
                     }
                     Ok(Attempt::Blocked) => break,
                     Err(WriteFailure::NotStarted(reason)) => {
+                        #[cfg(feature = "model-trace")]
+                        self.core.trace("task", || {
+                            credit_record(
+                                "NotStarted",
+                                serde_json::json!({ "frames": [frame_id(correlation)] }),
+                            )
+                        });
                         scratch
                             .reports_batch
                             .push(Report::Written(Written::NotStarted {
@@ -4028,6 +4272,8 @@ impl Task {
                 }
             }
             let active = self.active.as_ref().expect("frame written above");
+            #[cfg(feature = "model-trace")]
+            let frames = active.frames();
             if active.batch.is_empty() {
                 let (correlation, report, bytes) = (
                     active.frame.correlation,
@@ -4044,9 +4290,17 @@ impl Task {
                         break;
                     }
                 }
+                #[cfg(feature = "model-trace")]
+                self.core.trace("task", || {
+                    credit_record("Complete", serde_json::json!({ "frames": frames }))
+                });
                 Self::push_completion(&mut scratch.reports_batch, correlation, report, bytes);
                 self.active = None;
             } else {
+                #[cfg(feature = "model-trace")]
+                self.core.trace("task", || {
+                    credit_record("Complete", serde_json::json!({ "frames": frames }))
+                });
                 let completed = self.active.take().expect("active batch");
                 for (correlation, report, bytes) in completed.batch {
                     Self::push_completion(&mut scratch.reports_batch, correlation, report, bytes);
@@ -4205,13 +4459,26 @@ impl Driven for Task {
 
     fn finish(self: Box<Self>, code: &'static str) {
         let mut task = *self;
+        #[cfg(feature = "model-trace")]
+        task.core.trace("task", || {
+            credit_record("End", serde_json::json!({ "code": code }))
+        });
         task.core.stop(code);
+        #[cfg(feature = "model-trace")]
+        let mut retired: Vec<String> = Vec::new();
         let active = match task.active.take() {
             Some(mut act) if !act.batch.is_empty() => {
                 // The whole frames of a batch the socket took in part are
                 // reported written, before the failures of the rest.
                 let mut written = Vec::new();
                 act.retire_written(&mut written);
+                #[cfg(feature = "model-trace")]
+                retired.extend(written.iter().filter_map(|report| match report {
+                    Report::Written(Written::Complete { correlation, .. }) => {
+                        Some(frame_id(*correlation))
+                    }
+                    _ => None,
+                }));
                 if !written.is_empty() {
                     task.stalled
                         .get_or_insert_with(Default::default)
@@ -4227,7 +4494,21 @@ impl Driven for Task {
             Some(act) => act.correlations(),
             None => Vec::new(),
         };
+        #[cfg(feature = "model-trace")]
+        task.core.trace("task", || {
+            credit_record("Retire", serde_json::json!({ "frames": retired }))
+        });
         task.core.finish_task(task.stalled, code, active);
+    }
+
+    #[cfg(feature = "model-trace")]
+    fn trace_run(&self) -> u64 {
+        self.core.trace_run.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn planted_finished_first(&self) -> bool {
+        self.core.planted_finished_first.load(Ordering::Relaxed)
     }
 }
 
@@ -6389,5 +6670,166 @@ mod tests {
             woken,
             "draining a saturated socket did not signal the waiting delivery shard (D7)"
         );
+    }
+
+    /// A run on real threads recorded for the trace check of
+    /// MTransportCredit (`models/transport-credit/README.md`, "Trace
+    /// check"): the test thread is the core, the connection's task runs on
+    /// its reactor thread, which records for itself and hands its buffer
+    /// over at `retire`. The core submits two frames held back so that the
+    /// task takes them as one write; the socket, its buffers at their
+    /// minimum and its peer reading nothing, takes that write in part:
+    /// every byte of the first frame and part of the second. The write's
+    /// budget ends the task: the first frame is Complete, the second Failed.
+    #[cfg(feature = "model-trace")]
+    mod credit_trace {
+        use super::*;
+        use crate::model_trace::{
+            Actor, Cause, Record, begin_thread, emit_in, finish_thread, handed,
+        };
+
+        /// A socket whose send buffer and whose peer's receive buffer are
+        /// at their minimum: a write of a few kilobytes is taken in part.
+        fn small_pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            peer.set_recv_buffer_size(1).unwrap();
+            peer.connect(&listener.local_addr().unwrap().into())
+                .unwrap();
+            let (server, _) = listener.accept().unwrap();
+            socket2::SockRef::from(&server)
+                .set_send_buffer_size(1)
+                .unwrap();
+            (server, peer.into())
+        }
+
+        fn frame(sequence: u64, len: usize) -> Write {
+            Write {
+                correlation: correlation(sequence),
+                bytes: FrameBytes::from(vec![0x30; len]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::Complete,
+            }
+        }
+
+        fn header(planted: &str) -> String {
+            serde_json::json!({
+                "schema": crate::model_trace::SCHEMA,
+                "family": "transport-credit",
+                "scope": {
+                    "frames": ["1:1:1@1:1", "1:1:2@1:1"],
+                    "out_slots": OUTPUT_SLOTS,
+                    "written_cap": WRITTEN_SLOTS,
+                    "burst": BURST,
+                    "coalesce": MAX_COALESCE_FRAMES,
+                    "writable": "any",
+                    "preserve": true,
+                    "transport": "tcp",
+                    "run": "credit-partial-write-timeout",
+                    "planted": planted,
+                    "from": "a fresh plain connection, its output held, before the core's first frame",
+                    "to": "the core read the task's end and every receipt",
+                    "order": "real threads: per-thread order and synchronisation edges",
+                },
+            })
+            .to_string()
+        }
+
+        fn recorded(run: u64, planted: bool, name: &str) -> (Vec<Written>, Vec<String>) {
+            let (server, _peer) = small_pair();
+            let wake = Wake::new();
+            let connection =
+                spawn_with_wake(server, Arc::new(SystemClock::new().unwrap()), wake.clone())
+                    .unwrap();
+            connection.core.trace_run.store(run, Ordering::Relaxed);
+            connection
+                .core
+                .planted_finished_first
+                .store(planted, Ordering::Relaxed);
+            begin_thread("core", &["credit"]);
+            connection.hold_output(true);
+            connection.try_send_outgoing(frame(1, 2)).unwrap();
+            connection.try_send_outgoing(frame(2, 16_000)).unwrap();
+            connection.hold_output(false);
+            let mut receipts = Vec::new();
+            while connection.drain_written(&mut receipts, 8) != DrainStatus::Disconnected {
+                wake.wait(Duration::from_secs(10));
+            }
+            // `retire` hands the task's buffer over before it signals.
+            let task = loop {
+                let task = handed(run);
+                if !task.is_empty() {
+                    break task;
+                }
+                assert!(wake.wait(Duration::from_secs(10)), "the task never retired");
+            };
+            let finished = connection.is_finished();
+            emit_in("credit", || {
+                Record::new(
+                    Actor::Thread,
+                    "FinishClose",
+                    serde_json::json!({ "finished": finished }),
+                )
+                .recv(Cause::Named("finished".to_owned()))
+            });
+            let mut lines = vec![header(if planted { "finished-first" } else { "none" })];
+            lines.extend(finish_thread());
+            for buffer in task {
+                lines.extend(buffer);
+            }
+            if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+                let path = std::path::Path::new(&out).join(name);
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+                eprintln!("trace written to {}", path.display());
+            }
+            (receipts, lines)
+        }
+
+        fn actions(lines: &[String], thread: &str) -> Vec<String> {
+            lines[1..]
+                .iter()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["thread"] == thread)
+                .map(|row| row["action"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        fn kinds(receipts: &[Written]) -> Vec<&'static str> {
+            receipts
+                .iter()
+                .map(|receipt| match receipt {
+                    Written::Complete { .. } => "Complete",
+                    Written::Failed { .. } => "Failed",
+                    Written::Started { .. } => "Started",
+                    Written::NotStarted { .. } => "NotStarted",
+                })
+                .collect()
+        }
+
+        #[test]
+        fn credit_records_a_trace_of_the_transport_credit_family() {
+            let (receipts, lines) = recorded(1, false, "credit.ndjson");
+            assert_eq!(kinds(&receipts), ["Complete", "Failed"]);
+            assert_eq!(
+                actions(&lines, "core"),
+                ["Submit", "Submit", "Collect", "Collect", "FinishClose"]
+            );
+            assert_eq!(
+                actions(&lines, "task"),
+                ["Take", "Start", "End", "Retire", "Seal", "Publish", "Flag"]
+            );
+        }
+
+        #[test]
+        fn credit_records_the_planted_finished_flag_before_the_facts() {
+            let (receipts, lines) = recorded(2, true, "credit-finished-first.ndjson");
+            assert_eq!(kinds(&receipts), ["Complete", "Failed"]);
+            assert_eq!(
+                actions(&lines, "task"),
+                ["Take", "Start", "Flag", "End", "Retire", "Seal", "Publish"]
+            );
+        }
     }
 }

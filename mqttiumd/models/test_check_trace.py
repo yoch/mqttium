@@ -29,6 +29,25 @@ sys.path.insert(0, str(HERE))
 
 import check_trace  # noqa: E402
 
+
+def _retrying(model_check):
+    """The selftests run TLC hundreds of times: a run that concluded
+    nothing (``inconclusive``: a process that failed, no final account) is
+    run once more before a test reads its verdict. The checker itself never
+    retries: inconclusive stays inconclusive there."""
+    if getattr(model_check, "retries", False):
+        return model_check
+
+    def once_more(trace):
+        verdict = model_check(trace)
+        return model_check(trace) if verdict.kind == "inconclusive" else verdict
+
+    once_more.retries = True
+    return once_more
+
+
+check_trace.model_check = _retrying(check_trace.model_check)
+
 TRACE_DIR = HERE / "shard-stop" / "trace"
 RECORDED = (TRACE_DIR / "r2.ndjson").read_text(encoding="utf-8")
 
@@ -1086,6 +1105,7 @@ class Inconclusive(unittest.TestCase):
 from test_trace_reactor_wake import ReactorWake  # noqa: E402, F401
 from test_trace_group_commit import GroupCommit  # noqa: E402, F401
 from test_trace_disconnect_queue import DisconnectQueue  # noqa: E402, F401
+from test_trace_transport_credit import TransportCredit  # noqa: E402, F401
 
 if __name__ == "__main__":
     unittest.main()
