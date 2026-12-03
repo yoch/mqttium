@@ -761,3 +761,219 @@ fn r1_kept_as_executed_replays_to_itself() {
     result.unwrap();
     assert_eq!(executed.trim(), R1_EXECUTED.trim());
 }
+
+/// R1 with the trace of `models/session-open-batch` recorded (ADR 0072 §4):
+/// from the coordinator listening on a fresh store, the model's initial
+/// state, to the opens settled. `trace-begin` precedes the fault, and
+/// `trace-settled` records the terminal state and ends the recording.
+#[cfg(feature = "model-trace")]
+fn traced(schedule: &str, fault: &str) -> String {
+    let fault = format!("fault {fault} r1-a\n");
+    assert_eq!(schedule.matches(&fault).count(), 1, "{schedule}");
+    schedule
+        .replacen(&fault, &format!("trace-begin\n{fault}"), 1)
+        .replacen("check-reconciled\n", "check-reconciled\ntrace-settled\n", 1)
+}
+
+/// The records of a recording, kept when `trace-settled` ends it.
+#[cfg(feature = "model-trace")]
+type Records = Rc<RefCell<Vec<String>>>;
+
+/// R1's actions and the two of the recording: `trace-begin`, and
+/// `trace-settled`, which records the owner's sessions (the coordinator's
+/// cache and the owner's count), whether an open is still undecided, and
+/// the sessions the store holds, read from its file on a connection of its
+/// own, then takes the records of this thread.
+#[cfg(feature = "model-trace")]
+fn r1_trace_actions(live: &Live, store: std::path::PathBuf, records: &Records) -> Actions {
+    let inner = r1_actions(live);
+    let records = Rc::clone(records);
+    Rc::new(RefCell::new(
+        move |world: &mut World, words: &[&str]| match words {
+            ["trace-begin"] => {
+                crate::model_trace::begin();
+                Some(Ok("recording".into()))
+            }
+            ["trace-settled"] => {
+                let runtime = world.runtime.as_ref()?;
+                let mut owner: Vec<String> = runtime
+                    .sessions
+                    .keys()
+                    .map(|client| String::from_utf8_lossy(client.as_slice()).into_owned())
+                    .collect();
+                owner.sort();
+                let mut stored: Vec<String> =
+                    match mqttiumd_store_sqlite::SqliteStore::inspect(&store) {
+                        Ok(state) => state
+                            .sessions
+                            .values()
+                            .map(|session| String::from_utf8_lossy(&session.client_id).into_owned())
+                            .collect(),
+                        Err(error) => return Some(Err(format!("store unreadable: {error:?}"))),
+                    };
+                stored.sort();
+                let obs = serde_json::json!({
+                    "owner": owner,
+                    "sessions": runtime.owner.session_status().sessions,
+                    "pending": runtime.owner.session_status().lifecycle_pending
+                        || !runtime.lifecycle_inflight.is_empty(),
+                    "store": stored,
+                });
+                crate::model_trace::emit(|| {
+                    Some(crate::model_trace::Record::new(
+                        crate::model_trace::Actor::Coord,
+                        "Settled",
+                        obs,
+                    ))
+                });
+                *records.borrow_mut() = crate::model_trace::finish();
+                Some(Ok("settled; recording ended".into()))
+            }
+            _ => (inner.borrow_mut())(world, words),
+        },
+    ))
+}
+
+/// The header of a trace of the family `session-open-batch` recorded from
+/// R1 or its control.
+#[cfg(feature = "model-trace")]
+fn trace_header(scenario: &str, fault: &str, planted: &str) -> String {
+    serde_json::json!({
+        "schema": crate::model_trace::SCHEMA,
+        "family": "session-open-batch",
+        "scope": {
+            "clients": 2,
+            "capacity": crate::writer::SESSIONS,
+            // The owner's MAX_CONCURRENT_SESSION_OPENS.
+            "max_concurrent": 16,
+            "store": "sqlite",
+            "replay": scenario,
+            "fault": fault,
+            "planted": planted,
+            "from": "the coordinator listening, the store fresh",
+            "to": "no open left undecided",
+            "order": "one thread: emission order",
+        },
+    })
+    .to_string()
+}
+
+/// Runs `schedule` recording, and returns the run's result, its schedule as
+/// executed and the trace's lines; writes them to
+/// `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
+#[cfg(feature = "model-trace")]
+fn r1_recorded(
+    schedule: &str,
+    scenario: &str,
+    fault: &str,
+    planted: &str,
+    name: &str,
+) -> (Result<(), String>, String, Vec<String>) {
+    let dir = Directory::new("r1-trace");
+    let _faults = Faults;
+    if planted == "undecided-as-refused" {
+        super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(true));
+    }
+    let world = world(&dir.0, schedule);
+    let records = Records::default();
+    let actions = r1_trace_actions(&Live::default(), dir.0.join("store.sqlite"), &records);
+    let result = try_run(&world, schedule, &actions);
+    // A run that failed before `trace-settled` leaves its records here.
+    let rest = crate::model_trace::finish();
+    let executed = world.borrow().executed_text();
+    eprintln!("--- replay as executed ---\n{executed}---");
+    let mut lines = vec![trace_header(scenario, fault, planted)];
+    lines.extend(records.take());
+    lines.extend(rest);
+    if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+        let path = std::path::Path::new(&out).join(name);
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        eprintln!("trace written to {}", path.display());
+    }
+    (result, executed, lines)
+}
+
+/// The actions of a recorded trace, in emission order.
+#[cfg(feature = "model-trace")]
+fn trace_actions(lines: &[String]) -> Vec<String> {
+    lines[1..]
+        .iter()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["action"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[cfg(feature = "model-trace")]
+#[test]
+fn r1_records_a_trace_of_the_session_open_batch_family() {
+    let schedule = traced(&r1_schedule(), "lose-answer");
+    let (result, executed, lines) = r1_recorded(
+        &schedule,
+        "r1-lost-open-answer",
+        "lose-answer",
+        "none",
+        "r1.ndjson",
+    );
+    result.unwrap();
+    assert!(executed.contains("expect connack A 0x00 # CONNACK 0x00 session present 0"));
+    assert!(executed.contains("trace-settled # settled; recording ended"));
+    assert_eq!(
+        trace_actions(&lines).last().map(String::as_str),
+        Some("Settled")
+    );
+}
+
+#[cfg(feature = "model-trace")]
+#[test]
+fn r1_records_the_trace_of_the_refused_control() {
+    let schedule = traced(&control_schedule(), "withhold");
+    let (result, executed, lines) = r1_recorded(
+        &schedule,
+        "r1-withheld-open",
+        "withhold",
+        "none",
+        "r1-control.ndjson",
+    );
+    result.unwrap();
+    assert!(executed.contains("expect connack A 0x88 # CONNACK 0x88 session present 0"));
+    assert_eq!(
+        trace_actions(&lines).last().map(String::as_str),
+        Some("Settled")
+    );
+}
+
+/// The R1 mutant, recorded without the step that stops R1 on it: the
+/// runtime applies A's undecided answer as a refusal, and A is refused
+/// although the store committed its open. The checker must refuse it.
+#[cfg(feature = "model-trace")]
+#[test]
+fn r1_records_the_trace_of_an_undecided_open_taken_as_refused() {
+    let schedule = traced(
+        &schedule(
+            "r1-lost-open-answer",
+            "fault lose-answer r1-a",
+            "
+check-reconciled
+",
+            STOP,
+        )
+        .replacen("expect untouched A\n", "expect connack A 0x80\n", 1),
+        "lose-answer",
+    );
+    let (result, executed, lines) = r1_recorded(
+        &schedule,
+        "r1-lost-open-answer",
+        "lose-answer",
+        "undecided-as-refused",
+        "r1-undecided-as-refused.ndjson",
+    );
+    result.unwrap();
+    // The open was refused (0x80, Unspecified error) although it committed.
+    assert!(executed.contains("expect connack A 0x80 # CONNACK 0x80 session present 0"));
+    assert_eq!(
+        trace_actions(&lines).last().map(String::as_str),
+        Some("Settled")
+    );
+}
