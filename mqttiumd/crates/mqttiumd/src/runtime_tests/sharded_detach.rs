@@ -38,14 +38,9 @@ fn shard_barrier(runtime: &mut Runtime<'_>) {
     replied.recv_timeout(PATIENCE).unwrap();
 }
 
-fn header(planted: bool, scope: &serde_json::Value) -> String {
+fn header(planted: &str, scope: &serde_json::Value) -> String {
     let mut scope = scope.clone();
-    scope["planted"] = (if planted {
-        "ignore-finish-inflight"
-    } else {
-        "none"
-    })
-    .into();
+    scope["planted"] = planted.into();
     serde_json::json!({
         "schema": crate::model_trace::SCHEMA,
         "family": "shard-detach",
@@ -64,13 +59,20 @@ fn is_attached(line: &str) -> bool {
 /// the coordinator sends the detach; the shard, released, takes the
 /// detach before the acknowledgement, completes it once the finish of
 /// the delivery committed, and the client's next connection is attached.
-fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
+///
+/// `planted`: `none`, or the defect the run carries:
+/// `ignore-finish-inflight` (the shard completes the detach while the
+/// finish is in flight), `detach-before-finished` (the coordinator reads
+/// the task finished once it is closing, and the task sets `finished`
+/// right after the detach is enqueued), `removed-before-detached` (the
+/// coordinator reads the detach complete at once and removes the peer).
+fn recorded(run: u64, planted: &str, name: &str) -> Vec<String> {
     let mut lines = Vec::new();
     with_runtime_layout(
         128,
         TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
         Hooks::default(),
-        |runtime, _| {
+        |runtime, directory| {
             let (first, mut subscribed) = connected(runtime, CLIENT);
             let (publisher, mut publishing) = connected(runtime, b"detach-pub");
             runtime
@@ -83,7 +85,7 @@ fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
             let session = runtime.peers[&first].session.unwrap();
             // The shard applied the first connection's attach.
             shard_barrier(runtime);
-            if planted {
+            if planted == "ignore-finish-inflight" {
                 runtime
                     .shards
                     .as_mut()
@@ -91,10 +93,9 @@ fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
                     .send_for_test(0, ShardTest::IgnoreFinishInFlight);
             }
             begin_thread("coord", &["detach"]);
-            runtime.peers[&first]
-                .io
-                .outgoing_handle()
-                .record_family(run, "detach", "io");
+            let traced = runtime.peers[&first].io.outgoing_handle();
+            traced.record_family(run, "detach", "io");
+            traced.trace_store(directory.join("store.sqlite"));
             runtime
                 .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, 7])
                 .unwrap();
@@ -112,19 +113,53 @@ fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
                 },
             );
             at_hold.recv_timeout(PATIENCE).unwrap();
+            match planted {
+                "detach-before-finished" => {
+                    let task = runtime.peers[&first].io.outgoing_handle();
+                    let (reached, release_task) = task.plant_finished_early();
+                    let wake = runtime.wake.clone();
+                    runtime
+                        .shards
+                        .as_mut()
+                        .unwrap()
+                        .after_detach_enqueued(Box::new(move || {
+                            // The task sets `finished` right after the
+                            // enqueue of the detach.
+                            reached.recv_timeout(PATIENCE).unwrap();
+                            release_task.send(()).unwrap();
+                            let deadline = Instant::now() + PATIENCE;
+                            while !task.link_finished() {
+                                assert!(Instant::now() < deadline, "the task never finished");
+                                wake.wait(Duration::from_millis(20));
+                            }
+                        }));
+                }
+                "removed-before-detached" => {
+                    runtime.shards.as_mut().unwrap().plant_detach_completed();
+                }
+                _ => {}
+            }
             // The PUBACK reaches the shard's inbox before the DISCONNECT
             // reaches the coordinator: the task reads them in this order.
             subscribed
                 .write_all(&[0x40, 2, packet_id[0], packet_id[1], 0xe0, 0])
                 .unwrap();
             served_until(runtime, |r| {
-                r.peers
-                    .get(&first)
-                    .and_then(|peer| peer.cold.as_ref())
-                    .is_some_and(|cold| cold.shard_detached.is_some())
+                r.peers.get(&first).is_none_or(|peer| {
+                    peer.cold
+                        .as_ref()
+                        .is_some_and(|cold| cold.shard_detached.is_some())
+                })
             });
             release.send(()).unwrap();
             served_until(runtime, |r| !r.peers.contains_key(&first));
+            // The shard completed the detach before the next connection.
+            served_until(runtime, |r| {
+                r.shards
+                    .as_ref()
+                    .unwrap()
+                    .detach_completed_for_test(session)
+            });
             let (second, mut resumed) = peer(runtime);
             let handle = runtime.peers[&second].io.outgoing_handle();
             handle.record_family(run, "detach", "io");
@@ -203,10 +238,16 @@ fn detach_steps(lines: &[String]) -> Vec<String> {
 
 #[test]
 fn detach_records_a_trace_of_the_shard_detach_family() {
-    let lines = recorded(0x5d01, false, "detach.ndjson");
+    let lines = recorded(0x5d01, "none", "detach.ndjson");
     assert_eq!(
         actions(&lines, "coord"),
-        ["MarkClosing", "SendDetach", "AttachRequest"]
+        [
+            "IncomingTaken",
+            "MarkClosing",
+            "SendDetach",
+            "PeerRemoved",
+            "AttachRequest"
+        ]
     );
     assert_eq!(
         actions(&lines, "shard1").first().map(String::as_str),
@@ -230,7 +271,11 @@ fn detach_records_a_trace_of_the_shard_detach_family() {
 
 #[test]
 fn detach_records_the_planted_detach_before_the_finish_commits() {
-    let lines = recorded(0x5d02, true, "detach-ignore-finish-inflight.ndjson");
+    let lines = recorded(
+        0x5d02,
+        "ignore-finish-inflight",
+        "detach-ignore-finish-inflight.ndjson",
+    );
     assert_eq!(
         detach_steps(&lines),
         [
@@ -241,4 +286,34 @@ fn detach_records_the_planted_detach_before_the_finish_commits() {
             "Attached"
         ]
     );
+}
+
+#[test]
+fn detach_records_the_planted_detach_before_the_task_finished() {
+    let lines = recorded(
+        0x5d03,
+        "detach-before-finished",
+        "detach-before-finished.ndjson",
+    );
+    assert!(observed(&lines, "SendDetach", "finished") == serde_json::json!(false));
+}
+
+#[test]
+fn detach_records_the_planted_removal_before_the_detach_completed() {
+    let lines = recorded(
+        0x5d04,
+        "removed-before-detached",
+        "detach-removed-before-detached.ndjson",
+    );
+    assert!(observed(&lines, "PeerRemoved", "detached") == serde_json::json!(false));
+}
+
+/// The observation `key` of the record `action`.
+fn observed(lines: &[String], action: &str, key: &str) -> serde_json::Value {
+    lines[1..]
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["action"] == action)
+        .unwrap()["obs"][key]
+        .clone()
 }

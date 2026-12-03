@@ -6,8 +6,10 @@ Registered by ``check_trace.py``; its design is in
 coordinator (``coord``), the subscriber's first connection on its reactor
 thread (``io``) and the delivery shard on its own (``shard``); each
 product thread records for itself and hands its buffer over. Records are
-ordered across threads only by the causes they name: each a store and a
-load, or a push and a take, of the product.
+ordered across threads only by the causes they name, each a store and a
+load, or a push and a take, of the product, and by the sections of the
+connection's lock of its lanes towards the coordinator (``rd``) in which
+the task pushed the DISCONNECT and the coordinator took it.
 """
 
 from __future__ import annotations
@@ -37,12 +39,24 @@ MANDATORY = frozenset(
         "ShardStepTerminal",
         "ShardFinishCommit",
         "ShardFinishDetach",
+        "CoordRemovePeer",
         "CoordAttachGen2",
         "DetachWhileAckPending",
+        "DisconnectAfterAck",
     }
 )
+# The records whose cause is named only when the flag they loaded was set.
+_OPTIONAL = {"SendDetach": "finished", "PeerRemoved": "detached", "IoFinish": "closing"}
+# The records in one section of the lock of the lanes towards the
+# coordinator: the DISCONNECT pushed by the task and taken by the
+# coordinator.
+_LANES = frozenset({"IoIncoming", "IncomingTaken"})
+_PLANTED = ("none", "ignore-finish-inflight", "detach-before-finished", "removed-before-detached")
 # The records that name the next generation; every other names the first.
 _NEXT = frozenset({"AttachRequest", "Attached"})
+
+
+_RECV = frozenset({"recv"})
 
 
 def register(ct: ModuleType):
@@ -71,7 +85,7 @@ def register(ct: ModuleType):
                     raise Malformed(f"{here}: not the scope's packet identifier: {value!r}")
             elif key in ("acks", "written", "queued", "indexed", "detaches", "terminal", "inflight"):
                 ct._count(here, value)
-            elif key in ("finished", "closing", "detached", "finishing"):
+            elif key in ("finished", "closing", "detached", "finishing", "retired"):
                 ct._bool(here, value)
             elif key == "bound":
                 ct._count(here, value)
@@ -100,6 +114,18 @@ def register(ct: ModuleType):
                     cause = row.get("send") if row["action"] == "Write" else row.get("recv")
                     if cause != f"queued:{obs['frame']}":
                         raise Malformed(f"{actor}: {row['action']} names {cause!r}")
+                # A load names its cause exactly when it read the flag set.
+                if row["action"] in _OPTIONAL and ("recv" in row) != obs[_OPTIONAL[row["action"]]]:
+                    raise Malformed(f"{actor}: {row['action']} names a cause iff it read it")
+                # Exactly one section of the lanes' lock where one is taken.
+                locks = [section.split(":")[0] for section in row["sync"]]
+                if locks != (["rd"] if row["action"] in _LANES else []):
+                    raise Malformed(f"{actor}: {row['action']} in {row['sync']}, not its lock")
+        # The DISCONNECT pushed once and taken once.
+        for action in _LANES:
+            count = sum(row["action"] == action for rows in trace.actors.values() for row in rows)
+            if count != 1:
+                raise Malformed(f"{count} records {action}, not one")
         # One frame: the delivery's PUBLISH, written once.
         if len(frames) != 1:
             raise Malformed(f"frames {sorted(frames)}: not the one delivery's frame")
@@ -129,6 +155,7 @@ def register(ct: ModuleType):
             "detaches": obs.get("detaches", -1),
             "terminal": obs.get("terminal", -1),
             "inflight": obs.get("inflight", -1),
+            "retired": flag("retired"),
         }
         return "[" + ", ".join(f"{key} |-> {ct._tla(value)}" for key, value in fields.items()) + "]"
 
@@ -159,14 +186,21 @@ def register(ct: ModuleType):
             "to": "the shard applied the attach of the client's next connection",
             "order": ct.REAL_THREADS,
         },
-        variants=tuple({"planted": planted} for planted in ("none", "ignore-finish-inflight")),
+        variants=tuple({"planted": planted} for planted in _PLANTED),
         labels={
+            "IncomingTaken": label(COORD, "conn", sync=frozenset({"rd"})),
             "MarkClosing": label(COORD, "conn", send="closing"),
-            "SendDetach": label(COORD, "conn finished", recv="finished", send="detach"),
-            "AttachRequest": label(COORD, "conn detached", recv="detached", send="attach"),
+            "SendDetach": label(
+                COORD, "conn finished", recv="finished", send="detach", optional=_RECV
+            ),
+            "PeerRemoved": label(COORD, "conn detached", recv="detached", optional=_RECV),
+            "AttachRequest": label(COORD, "conn detached", send="attach"),
             "IoAck": label(IO, "conn packet_id acks", send=_ACK),
+            "IoIncoming": label(IO, "conn", sync=frozenset({"rd"})),
             "IoWritten": label(IO, "conn frame written", send=_WRITTEN, recv=_QUEUED),
-            "IoFinish": label(IO, "conn closing", recv="closing", send="finished"),
+            "IoFinish": label(
+                IO, "conn closing", recv="closing", send="finished", optional=_RECV
+            ),
             "Write": label(SHARD, "conn frame", send=_QUEUED),
             "WrittenTaken": label(SHARD, "conn frame queued indexed", recv=_WRITTEN),
             "Terminal": label(SHARD, "conn frame queued indexed"),
@@ -174,7 +208,7 @@ def register(ct: ModuleType):
             "FinishCommit": label(SHARD, "conn packet_id finishing"),
             "DetachTaken": label(SHARD, "conn acks queued indexed", recv="detach"),
             "Detached": label(
-                SHARD, "conn acks written queued indexed finishing", send="detached"
+                SHARD, "conn acks written queued indexed finishing retired", send="detached"
             ),
             "Attached": label(SHARD, "conn bound detaches terminal inflight", recv="attach"),
         },
@@ -188,6 +222,7 @@ def register(ct: ModuleType):
             "TerminalIndexExact",
             "NoDetachWithPendingWork",
             "NoOverlapWithNextGen",
+            "NoRemovalBeforeDetach",
             "TerminalConsistent",
         ),
         check_obs=check_obs,
@@ -195,15 +230,20 @@ def register(ct: ModuleType):
         data=data,
         constants=constants,
     )
+    run = "detach-held-shard"
     recorded = {
         "detach.ndjson": ct.Fixture(
-            "shard-detach", {"run": "detach-held-shard", "planted": "none"}, "accepted", stable=False
+            "shard-detach", {"run": run, "planted": "none"}, "accepted", stable=False
         ),
-        "detach-ignore-finish-inflight.ndjson": ct.Fixture(
-            "shard-detach",
-            {"run": "detach-held-shard", "planted": "ignore-finish-inflight"},
-            "model-refused",
-            stable=False,
-        ),
+        **{
+            name: ct.Fixture(
+                "shard-detach", {"run": run, "planted": planted}, "model-refused", stable=False
+            )
+            for name, planted in (
+                ("detach-ignore-finish-inflight.ndjson", "ignore-finish-inflight"),
+                ("detach-before-finished.ndjson", "detach-before-finished"),
+                ("detach-removed-before-detached.ndjson", "removed-before-detached"),
+            )
+        },
     }
     return family, family.directory / "trace", recorded, ("sharded_detach",)

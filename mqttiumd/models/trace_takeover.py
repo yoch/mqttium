@@ -9,7 +9,9 @@ buffer over at ``retire``. Records are ordered across threads only by the
 sections of each connection's output lock (``ol``, ``on``) and lanes' lock
 (``rl``, ``rn``), by ``cancel:<role>``, stored by the core and read by the
 task, and by ``finished:<role>``, stored by ``retire`` and read by the
-core.
+core's retiring pass. Two runs: every frame held in its queue
+(``takeover-held-output``), and the old task writing a frame when the
+takeover closes it (``takeover-write-in-progress``).
 """
 
 from __future__ import annotations
@@ -20,7 +22,19 @@ from types import ModuleType
 CORE = "core"
 ROLES = ("old", "new")
 _TASK = re.compile("old|new")
-_TASK_LABELS = frozenset({"End", "Seal", "Publish", "Flag"})
+_TASK_LABELS = frozenset({"End", "Take", "Check", "Write", "Report", "Seal", "Publish", "Flag"})
+# The lock a protected record runs in, one section of it: 0 the output, 1
+# the lanes towards the core.
+_LOCK_OF = {
+    "Submit": 0,
+    "Take": 0,
+    "Seal": 0,
+    "Drain": 1,
+    "StopRecord": 1,
+    "End": 1,
+    "Report": 1,
+    "Publish": 1,
+}
 _KINDS = ("Complete", "Failed")
 # <epoch>:<owner>:<sequence>@<session>:<generation>, canonical integers.
 _N = r"(?:0|[1-9][0-9]{0,19})"
@@ -46,11 +60,29 @@ MANDATORY = frozenset(
         "OwnerFrameResult",
         "OwnerClosed",
         "OwnerOpen",
+        "CoreSeeFinished",
         "TaskCancelled",
         "TaskSeal",
         "TaskFinish",
+        "TaskFlag",
     }
 )
+# The run whose old task writes: its writes witnessed too.
+WRITE_RUN = "takeover-write-in-progress"
+WRITES = frozenset({"TaskTake", "TaskCheck", "TaskWrite", "TaskReport", "CancelledMidWrite"})
+_RUNS = {
+    "takeover-held-output": {
+        "num_old": 1,
+        "num_new": 2,
+        "from": "the old connection subscribed, its output held, before the publication",
+    },
+    WRITE_RUN: {
+        "num_old": 2,
+        "num_new": 3,
+        "from": "the old connection subscribed on minimal socket buffers, its client reading "
+        "nothing, before the publications",
+    },
+}
 
 
 def register(ct: ModuleType):
@@ -80,7 +112,7 @@ def register(ct: ModuleType):
                 continue
             if key == "frame":
                 frame(family, here, value, conn)
-            elif key == "frames":
+            elif key in ("frames", "failed"):
                 if not isinstance(value, list):
                     raise Malformed(f"{here}: {value!r}")
                 for item in value:
@@ -101,9 +133,9 @@ def register(ct: ModuleType):
             elif key == "bound":
                 if value not in _BOUND:
                     raise Malformed(f"{here}: {value!r}")
-            elif key in ("queued", "failed", "peers", "inputs"):
+            elif key in ("queued", "peers", "inputs"):
                 ct._count(here, value)
-            elif key in ("shut", "present", "old_present", "finished"):
+            elif key in ("shut", "old_present", "finished", "inserted", "seen"):
                 ct._bool(here, value)
             elif key == "code":
                 if not isinstance(value, str) or not re.fullmatch(r"[a-z_]+", value):
@@ -129,6 +161,14 @@ def register(ct: ModuleType):
                     lock = section.split(":")[0]
                     if lock not in (output, lanes):
                         raise Malformed(f"{actor}: {action} in {section}, not a lock of its connection")
+                # A protected step in exactly one section of its lock.
+                locks = [section.split(":")[0] for section in row["sync"]]
+                if action in _LOCK_OF and locks != [(output, lanes)[_LOCK_OF[action]]]:
+                    raise Malformed(f"{actor}: {action} in {row['sync']}, not one section of its lock")
+                # A task names the core's cancellation exactly when it ended
+                # on reading it.
+                if action == "End" and ("recv" in row) != (obs["code"] == "cancelled"):
+                    raise Malformed(f"{actor}: End {obs['code']} names {row.get('recv')!r}")
         # The frames are numbered in their order of submission, the old
         # connection's first: each submitted once, as many as the scope's.
         scope = trace.scope
@@ -147,30 +187,36 @@ def register(ct: ModuleType):
             for row in rows:
                 obs = row["obs"]
                 named = [obs["frame"]] if "frame" in obs else list(obs.get("frames", []))
+                named += list(obs.get("failed", []))
                 named += [item[0] for item in ([obs["receipt"]] if "receipt" in obs else [])]
                 named += [item[0] for item in obs.get("published", [])]
                 named += [item[0] for item in obs.get("receipts", [])]
                 for name in named:
                     if name not in frames:
                         raise Malformed(f"{actor}: {row['action']} names {name}, never submitted")
-        # The core applies a receipt it took from the lane: each Collect
-        # names the next receipt of its connection's Drains, in order; a
-        # receipt taken and not applied is skipped (a plain close drops
-        # what follows a Failed).
-        drained: dict[str, list] = {role: [] for role in ROLES}
+        # The core applies the receipts it took from the lane in order: each
+        # Collect the next receipt of its connection's last Drain; a Drain
+        # only once the one before was applied whole; what follows an
+        # applied Failed of that Drain is dropped (a plain close), and
+        # nothing is taken after it.
+        taken: dict[str, list] = {role: [] for role in ROLES}
+        cut = dict.fromkeys(ROLES, False)
         for row in trace.actors[CORE]:
             obs = row["obs"]
             if row["action"] == "Drain":
-                drained[obs["conn"]].extend(obs["receipts"])
+                if taken[obs["conn"]] or cut[obs["conn"]]:
+                    raise Malformed(f"core: Drain of {obs['conn']} before its last take was applied")
+                taken[obs["conn"]] = list(obs["receipts"])
             elif row["action"] == "Collect":
-                left = drained[obs["conn"]]
-                if obs["receipt"] not in left:
-                    raise Malformed(f"core: Collect of {obs['receipt']}, not a receipt taken")
-                del left[: left.index(obs["receipt"]) + 1]
-        # Each task's end is read by the core: one `Finished` per role.
+                left = taken[obs["conn"]]
+                if cut[obs["conn"]] or not left or left[0] != obs["receipt"]:
+                    raise Malformed(f"core: Collect of {obs['receipt']}, not the next receipt taken")
+                left.pop(0)
+                cut[obs["conn"]] = obs["receipt"][1] == "Failed"
+        # The core's load of a task's end is recorded once at most.
         finished = [row["obs"]["conn"] for row in trace.actors[CORE] if row["action"] == "Finished"]
-        if sorted(finished) != sorted(ROLES):
-            raise Malformed(f"the core read the end of {finished}, not of both tasks")
+        if len(set(finished)) != len(finished):
+            raise Malformed(f"the core read the end of {finished}: one load each")
         trace.scope = {**scope, "_frames": frames}
 
     def record(row: dict, after: dict, frames: list[str]) -> str:
@@ -194,8 +240,9 @@ def register(ct: ModuleType):
             "published": tuple((number(item[0]), item[1]) for item in obs.get("published", [])),
             "receipts": tuple((number(item[0]), item[1]) for item in obs.get("receipts", [])),
             "shut": flag("shut"),
-            "present": flag("present"),
-            "failed": obs.get("failed", -1),
+            "inserted": flag("inserted"),
+            "seen": flag("seen"),
+            "failed": tuple(number(item) for item in obs.get("failed", [])),
             "oldPresent": flag("old_present"),
             "kind": obs.get("kind", ""),
             "bound": _BOUND.get(obs.get("bound", ""), -1),
@@ -236,37 +283,47 @@ def register(ct: ModuleType):
             "session": "1",
             "owner": 0,
             "generations": [1, 3],
-            "num_old": 1,
-            "num_new": 2,
             "out_slots": 256,
             "written_cap": 522,
             "preserve": True,
             "deferred": False,
             "version": "3.1.1",
             "transport": "tcp",
-            "run": "takeover-held-output",
-            "from": "the old connection subscribed, its output held, before the publication",
             "to": "the core read both tasks' end and the settled state",
             "order": ct.REAL_THREADS,
         },
-        variants=tuple({"planted": planted} for planted in ("none", "record-before-shutdown")),
+        variants=(
+            {"run": "takeover-held-output", **_RUNS["takeover-held-output"], "planted": "none"},
+            {
+                "run": "takeover-held-output",
+                **_RUNS["takeover-held-output"],
+                "planted": "record-before-shutdown",
+            },
+            {"run": WRITE_RUN, **_RUNS[WRITE_RUN], "planted": "none"},
+        ),
         labels={
             "Submit": label(CORE, "conn frame queued", sync=output),
             "NewConnect": label(CORE, "conn"),
-            "BeginClose": label(CORE, "conn"),
+            "BeginClose": label(CORE, "conn code"),
             "StopCancel": label(CORE, "conn", send=_CANCEL),
             "StopShut": label(CORE, "conn shut"),
-            "StopRecord": label(CORE, "conn"),
+            "StopRecord": label(CORE, "conn inserted", sync=lanes),
             "Drain": label(CORE, "conn receipts", sync=lanes),
             "Collect": label(CORE, "conn receipt"),
-            "FinishClose": label(CORE, "conn present failed"),
+            "FinishClose": label(CORE, "conn failed seen"),
             "OpenNew": label(CORE, "conn old_present"),
             "OwnerFrame": label(CORE, "conn frame kind bound"),
             "OwnerClosed": label(CORE, "conn bound"),
             "OwnerOpen": label(CORE, "bound"),
             "Finished": label(CORE, "conn finished", recv=_FINISHED),
             "Settled": label(CORE, "peers inputs bound"),
-            "End": label(_TASK, "conn code", recv=_CANCEL),
+            "End": label(
+                _TASK, "conn code inserted", recv=_CANCEL, sync=lanes, optional=frozenset({"recv"})
+            ),
+            "Take": label(_TASK, "conn frames", sync=output),
+            "Check": label(_TASK, "conn frame"),
+            "Write": label(_TASK, "conn frame"),
+            "Report": label(_TASK, "conn published", sync=lanes),
             "Seal": label(_TASK, "conn frames", sync=output),
             "Publish": label(_TASK, "conn published", sync=lanes),
             "Flag": label(_TASK, "conn", send=_FINISHED),
@@ -274,7 +331,7 @@ def register(ct: ModuleType):
         unsupported={},
         terminal="Settled",
         terminal_actor=CORE,
-        mandatory=lambda _scope: MANDATORY,
+        mandatory=lambda scope: MANDATORY | (WRITES if scope["run"] == WRITE_RUN else frozenset()),
         invariants=(
             "TypeOK",
             "LanesFit",
@@ -302,6 +359,9 @@ def register(ct: ModuleType):
             {"run": run, "planted": "record-before-shutdown"},
             "model-refused",
             stable=False,
+        ),
+        "takeover-write-in-progress.ndjson": ct.Fixture(
+            "takeover", {"run": WRITE_RUN, "planted": "none"}, "accepted", stable=False
         ),
     }
     return family, family.directory / "trace", recorded, ("takeover_trace",)

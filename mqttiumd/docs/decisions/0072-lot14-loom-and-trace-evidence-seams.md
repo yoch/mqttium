@@ -229,21 +229,36 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   establishes for it: the recorded detach of a generation whose PUBACK the
   held shard had not stepped has an interleaving that is an execution of
   MShardDetach, extended (`Unpublished`) for the task's publication of the
-  ACK and the write report before it ends, under every recorded
-  observation; and the run whose shard reads a finish in flight as settled
-  is not an execution of the model.
+  ACK and the write report before it ends, and for the coordinator's
+  removal of the old peer once the detach is complete, under every
+  recorded observation: the task's `finished` loaded before the detach is
+  enqueued, the detach's completion loaded where the peer is removed, the
+  delivery's durable row read from the store at the detach, and the ACK
+  published before the task pushes the DISCONNECT the coordinator takes.
+  The runs whose shard reads a finish in flight as settled, whose
+  coordinator enqueues the detach before the task finished, or whose
+  coordinator removes the peer before the detach completed are not
+  executions of the model.
 - `takeover` (`models/takeover/trace/MTakeoverInFlightTrace.tla`, its code
   in `models/trace_takeover.py`) is recorded on real threads
   (`runtime::tests::takeover_trace`): the test thread as the single
   owner's core and each connection's task on its reactor thread. What TLC
   establishes for it: an MQTT 3.1.1 takeover whose old and new connections
   each have their frames queued and held, closed by the core and failed by
-  their tasks, has an interleaving that is an execution of
-  MTakeoverInFlight under every recorded observation, the binding read
-  after each step of the owner; and the run whose `ConnCore::stop` records
-  the reason before the shutdown is not an execution of the model. The
-  steps of the certified `start_takeover` and `finish_close` are recorded
-  in their callees; no frame of the run is taken or written by its task.
+  their tasks, and one whose old task has written a frame and is writing
+  the next when the takeover cancels it, each have an interleaving that is
+  an execution of MTakeoverInFlight under every recorded observation, the
+  binding read after each step of the owner, each protected step in its
+  lock's section, the reason of each close and of each terminal record,
+  the core's take of receipts apart from its application of each, and the
+  close bound to the core's load of the task's `finished`; and the run
+  whose `ConnCore::stop` records the reason before the shutdown is not an
+  execution of the model. The steps of the certified `start_takeover` and
+  `finish_close` are recorded in their callees.
+- For each named fixture, acceptance establishes that at least one model
+  execution matches its recorded observations and synchronization edges,
+  with guarantees confined to the operations, schedules and transport
+  modes those observations cover.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory

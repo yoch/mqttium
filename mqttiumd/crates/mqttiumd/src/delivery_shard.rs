@@ -813,6 +813,13 @@ pub(crate) struct ShardPool {
     traced_handles: std::collections::HashMap<ConnectionGeneration, OutgoingHandle>,
     #[cfg(feature = "model-trace")]
     traced_detaches: std::collections::HashMap<SessionId, Arc<AtomicBool>>,
+    /// The planted defect `removed-before-detached` of the `shard-detach`
+    /// trace check: `detach_session` answers a completion already set.
+    #[cfg(all(test, feature = "model-trace"))]
+    planted_detach_completed: bool,
+    /// What a test runs once right after the next detach is enqueued.
+    #[cfg(all(test, feature = "model-trace"))]
+    after_detach_enqueued: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A committed inline claim the coordinator holds back.
@@ -1041,6 +1048,10 @@ impl ShardPool {
             traced_handles: std::collections::HashMap::new(),
             #[cfg(feature = "model-trace")]
             traced_detaches: std::collections::HashMap::new(),
+            #[cfg(all(test, feature = "model-trace"))]
+            planted_detach_completed: false,
+            #[cfg(all(test, feature = "model-trace"))]
+            after_detach_enqueued: None,
             #[cfg(test)]
             cancel,
         };
@@ -1214,6 +1225,13 @@ impl ShardPool {
         generation: ConnectionGeneration,
         pending_inline_count: usize,
     ) -> Arc<AtomicBool> {
+        // `shard-detach`: the task's `finished` as the coordinator loads it
+        // before it enqueues the detach.
+        #[cfg(feature = "model-trace")]
+        let finished = self
+            .traced_handles
+            .get(&generation)
+            .map(OutgoingHandle::link_finished);
         // The transport has finished, so its close request has been satisfied.
         self.notices.detach(generation);
         let completed = Arc::<AtomicBool>::default();
@@ -1238,8 +1256,16 @@ impl ShardPool {
                 completed: Arc::clone(&completed),
             },
         );
+        #[cfg(all(test, feature = "model-trace"))]
+        if let Some(after) = self.after_detach_enqueued.take() {
+            after();
+        }
         #[cfg(feature = "model-trace")]
-        self.trace_detach_sent(session, generation, &completed);
+        self.trace_detach_sent(session, generation, &completed, finished);
+        #[cfg(all(test, feature = "model-trace"))]
+        if self.planted_detach_completed {
+            return Arc::new(AtomicBool::new(true));
+        }
         completed
     }
 
@@ -1511,6 +1537,28 @@ impl ShardPool {
     #[cfg(test)]
     pub(crate) fn send_for_test(&mut self, shard_idx: usize, test: ShardTest) {
         self.send_to(shard_idx, CoordToShard::Test(test));
+    }
+
+    /// The planted defect `removed-before-detached` of `shard-detach`
+    /// (`ShardPool::planted_detach_completed`).
+    #[cfg(all(test, feature = "model-trace"))]
+    pub(crate) fn plant_detach_completed(&mut self) {
+        self.planted_detach_completed = true;
+    }
+
+    /// `after` runs once, on the coordinator, right after the next detach
+    /// is enqueued.
+    #[cfg(all(test, feature = "model-trace"))]
+    pub(crate) fn after_detach_enqueued(&mut self, after: Box<dyn FnOnce() + Send>) {
+        self.after_detach_enqueued = Some(after);
+    }
+
+    /// Whether the shard completed the last detach of `session`.
+    #[cfg(all(test, feature = "model-trace"))]
+    pub(crate) fn detach_completed_for_test(&self, session: SessionId) -> bool {
+        self.traced_detaches
+            .get(&session)
+            .is_some_and(|completed| completed.load(Ordering::Acquire))
     }
 
     /// The owner of shard `shard_idx`.
@@ -4687,6 +4735,17 @@ impl DeliveryShardWorker {
             return None;
         }
         let (queued, indexed) = self.terminals(key);
+        // The durable state of the session's delivery, read from the store
+        // as it is now: no outbound row or obligation of the session left.
+        let retired = sess.outgoing.family_store().is_some_and(|path| {
+            mqttiumd_store_sqlite::SqliteStore::inspect(path).is_ok_and(|state| {
+                !state.outbound.values().any(|row| row.target == key.session)
+                    && !state
+                        .obligations
+                        .values()
+                        .any(|row| row.target == key.session)
+            })
+        });
         Some(serde_json::json!({
             "conn": conn_text(key),
             "acks": sess.outgoing.pending_shard_acks(),
@@ -4694,6 +4753,7 @@ impl DeliveryShardWorker {
             "queued": queued,
             "indexed": indexed,
             "finishing": self.finishing(key),
+            "retired": retired,
         }))
     }
 
@@ -4741,7 +4801,8 @@ impl DeliveryShardWorker {
 #[cfg(feature = "model-trace")]
 impl ShardPool {
     /// The attach of `generation` is sent: a record if it is recorded,
-    /// with the completion of the session's previous detach loaded here.
+    /// with the completion of the session's previous detach loaded here
+    /// (its cause is received where the peer was removed).
     fn trace_attach_request(
         &mut self,
         session: SessionId,
@@ -4757,7 +4818,7 @@ impl ShardPool {
             .get(&session)
             .is_some_and(|completed| completed.load(Ordering::Acquire));
         outgoing.trace_family("detach", "coord", || {
-            let record = crate::model_trace::Record::new(
+            crate::model_trace::Record::new(
                 crate::model_trace::Actor::Thread,
                 "AttachRequest",
                 serde_json::json!({
@@ -4765,22 +4826,19 @@ impl ShardPool {
                     "detached": detached,
                 }),
             )
-            .send(crate::model_trace::Cause::Named("attach".to_owned()));
-            if detached {
-                record.recv(crate::model_trace::Cause::Named("detached".to_owned()))
-            } else {
-                record
-            }
+            .send(crate::model_trace::Cause::Named("attach".to_owned()))
         });
     }
 
     /// The detach of `generation` was sent: a record if it is recorded,
-    /// with the task's `finished` loaded here.
+    /// with the task's `finished` loaded before the enqueue. The
+    /// connection keeps the completion for the removal of its peer.
     fn trace_detach_sent(
         &mut self,
         session: SessionId,
         generation: ConnectionGeneration,
         completed: &Arc<AtomicBool>,
+        finished: Option<bool>,
     ) {
         let Some(handle) = self.traced_handles.remove(&generation) else {
             return;
@@ -4789,7 +4847,8 @@ impl ShardPool {
             return;
         }
         self.traced_detaches.insert(session, Arc::clone(completed));
-        let finished = handle.link_finished();
+        handle.trace_detach_completion(Arc::clone(completed));
+        let finished = finished.unwrap_or(false);
         handle.trace_family("detach", "coord", || {
             let record = crate::model_trace::Record::new(
                 crate::model_trace::Actor::Thread,

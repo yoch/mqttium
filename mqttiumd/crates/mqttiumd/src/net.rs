@@ -444,6 +444,19 @@ fn receipt_entry(written: &Written) -> serde_json::Value {
     serde_json::json!([frame_id(correlation), kind])
 }
 
+/// `model-trace`: a receipt of `takeover`, `[frame, kind]` of a correlated
+/// frame that is Complete or Failed: MTakeoverInFlight has no other.
+#[cfg(feature = "model-trace")]
+fn takeover_receipt(entry: &serde_json::Value) -> bool {
+    entry[0] != "none" && (entry[1] == "Complete" || entry[1] == "Failed")
+}
+
+/// `model-trace`: whether an input of the task is a DISCONNECT.
+#[cfg(feature = "model-trace")]
+fn is_disconnect(item: &Incoming) -> bool {
+    matches!(item, Incoming::Packet { first: 0xe0, .. })
+}
+
 /// `model-trace`: a frame's identity, if it has one.
 #[cfg(feature = "model-trace")]
 fn credit_frame_some(frame: &str) -> Option<&str> {
@@ -851,6 +864,59 @@ impl OutgoingHandle {
         self.core.link.is_finished()
     }
 
+    /// `shard-detach`: the completion of this connection's detach, which
+    /// the coordinator loads where it removes the peer
+    /// (`ConnCore::trace_removed`).
+    pub(crate) fn trace_detach_completion(&self, completed: Arc<AtomicBool>) {
+        let _ = self.core.family_detach.set(completed);
+    }
+
+    /// `shard-detach`: the store whose durable state the shard reads at
+    /// its detach of this connection.
+    pub(crate) fn family_store(&self) -> Option<&std::path::Path> {
+        self.core
+            .family_store
+            .get()
+            .map(std::path::PathBuf::as_path)
+    }
+
+    /// `takeover`: whether `finish_close` removed this connection's peer
+    /// (`ConnCore::trace_removed`) and its close was not recorded yet.
+    pub(crate) fn removed(&self) -> bool {
+        self.core.removed.load(Ordering::Relaxed)
+    }
+
+    /// `takeover`: the close of the removal is recorded.
+    pub(crate) fn take_removed(&self) -> bool {
+        self.core.removed.swap(false, Ordering::Relaxed)
+    }
+
+    /// `shard-detach`: the store of the run (`family_store`).
+    #[cfg(test)]
+    pub(crate) fn trace_store(&self, path: std::path::PathBuf) {
+        let _ = self.core.family_store.set(path);
+    }
+
+    /// The planted defect `detach-before-finished` of `shard-detach`
+    /// (`ConnCore::planted_finished_early`), with a hold of `retire` before
+    /// it sets `finished`: the receiver says the reactor reached the hold,
+    /// the sender releases it.
+    #[cfg(test)]
+    pub(crate) fn plant_finished_early(
+        &self,
+    ) -> (
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::SyncSender<()>,
+    ) {
+        let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        *self.core.finish_hold.lock().unwrap() = Some((reached, held));
+        self.core
+            .planted_finished_early
+            .store(true, Ordering::Relaxed);
+        (at_hold, release)
+    }
+
     /// The planted defect of `takeover`: this connection's `stop` records
     /// the reason first (`ConnCore::planted_record_first`).
     #[cfg(test)]
@@ -994,7 +1060,33 @@ pub(super) struct ConnCore {
     /// later `stop` of the core changes nothing and is not recorded.
     #[cfg(feature = "model-trace")]
     core_stopped: AtomicBool,
+    /// `model-trace`: the completion of this connection's shard detach
+    /// (`shard-detach`), the store of the run, and whether `finish_close`
+    /// removed its peer (`takeover`, until its close is recorded).
+    #[cfg(feature = "model-trace")]
+    family_detach: OnceLock<Arc<AtomicBool>>,
+    #[cfg(feature = "model-trace")]
+    family_store: OnceLock<std::path::PathBuf>,
+    #[cfg(feature = "model-trace")]
+    removed: AtomicBool,
+    /// The planted defect `detach-before-finished` of the `shard-detach`
+    /// trace check: once the connection is closing,
+    /// `Connection::is_finished` answers true while its task runs.
+    #[cfg(test)]
+    pub(super) planted_finished_early: AtomicBool,
+    /// A hold of `retire` before it sets `finished`: the reactor says it
+    /// reached it, then waits for the release.
+    #[cfg(test)]
+    pub(super) finish_hold: Mutex<Option<FinishHold>>,
 }
+
+/// `ConnCore::finish_hold`: the reactor's signal that it reached the hold,
+/// and the release it waits for.
+#[cfg(test)]
+pub(crate) type FinishHold = (
+    std::sync::mpsc::SyncSender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
 
 /// `model-trace`: the lifecycle families a connection may be recorded
 /// for, by `ConnCore::family`: the component and the name of the task's
@@ -1136,8 +1228,48 @@ impl ConnCore {
             .collect()
     }
 
-    /// `retire` set `finished` (`shard-detach`): the task's end, after
-    /// the coordinator's `closing` this thread read before it ended.
+    /// `finish_close` removed this connection's peer (its only call of
+    /// `Connection::terminal_observed_ns` follows the removal):
+    /// `shard-detach` records the detach's completion loaded here,
+    /// `takeover` the close the removal begins.
+    fn trace_removed(&self) {
+        if let Some(completed) = self.family_detach.get() {
+            let detached = completed.load(Ordering::Acquire);
+            self.trace_family("detach", "coord", || {
+                let record = credit_record(
+                    "PeerRemoved",
+                    serde_json::json!({ "conn": self.family_conn(), "detached": detached }),
+                );
+                if detached {
+                    record.recv(crate::model_trace::Cause::Named("detached".to_owned()))
+                } else {
+                    record
+                }
+            });
+        }
+        if self.traced("takeover") {
+            self.removed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A step `action` of this task on the frame of `correlation`
+    /// (`takeover`): `Check`, `cancelled` read false before its write, or
+    /// `Write`, its bytes written whole.
+    fn trace_takeover_task(
+        &self,
+        action: &'static str,
+        correlation: Option<(EffectId, ConnectionKey)>,
+    ) {
+        if correlation.is_some() {
+            self.trace_family("takeover", self.role(), || {
+                credit_record(
+                    action,
+                    serde_json::json!({ "conn": self.role(), "frame": frame_id(correlation) }),
+                )
+            });
+        }
+    }
+
     /// Hands over this connection's recorder of its lifecycle family on
     /// this thread (its role's name), not another connection's of the run.
     pub(super) fn hand_over_family(&self) {
@@ -1150,6 +1282,8 @@ impl ConnCore {
         self.family_run.load(Ordering::Relaxed)
     }
 
+    /// `retire` set `finished` (`shard-detach`): the task's end, after
+    /// the coordinator's `closing` this thread read before it ended.
     pub(super) fn trace_retired(&self, closing: bool) {
         self.trace_family("takeover", self.role(), || {
             credit_record("Flag", serde_json::json!({ "conn": self.role() })).send(
@@ -1315,6 +1449,16 @@ impl ConnCore {
             planted_record_first: AtomicBool::new(false),
             #[cfg(feature = "model-trace")]
             core_stopped: AtomicBool::new(false),
+            #[cfg(feature = "model-trace")]
+            family_detach: OnceLock::new(),
+            #[cfg(feature = "model-trace")]
+            family_store: OnceLock::new(),
+            #[cfg(feature = "model-trace")]
+            removed: AtomicBool::new(false),
+            #[cfg(test)]
+            planted_finished_early: AtomicBool::new(false),
+            #[cfg(test)]
+            finish_hold: Mutex::new(None),
         })
     }
 
@@ -1356,6 +1500,8 @@ impl ConnCore {
         self.wake.wake();
     }
 
+    /// With `model-trace`, `record_traced`.
+    #[cfg(not(feature = "model-trace"))]
     fn record(&self, code: &'static str) {
         if let Ok(mut state) = self.to_core.lock() {
             state.terminal.get_or_insert_with(|| Terminal {
@@ -1364,6 +1510,52 @@ impl ConnCore {
             });
         }
         self.mark_active();
+    }
+
+    /// `record`, and `trace` under the lock of the lanes with whether this
+    /// call installed the terminal reason and that lock's section counter.
+    #[cfg(feature = "model-trace")]
+    fn record_traced(&self, code: &'static str, trace: impl FnOnce(bool, &mut u64)) {
+        if let Ok(mut state) = self.to_core.lock() {
+            let inserted = state.terminal.is_none();
+            state.terminal.get_or_insert_with(|| Terminal {
+                code,
+                observed_ns: crate::events::monotonic_ns(),
+            });
+            trace(inserted, &mut state.sections);
+        }
+        self.mark_active();
+    }
+
+    /// `takeover`: the core's `StopRecord` (when `core`) or the task's
+    /// `End`, built under the lock of the lanes where the reason is
+    /// installed.
+    #[cfg(feature = "model-trace")]
+    fn trace_reason(&self, core: bool, code: &'static str, inserted: bool, sections: &mut u64) {
+        let role = self.role();
+        if core {
+            self.trace_core(|| {
+                credit_record(
+                    "StopRecord",
+                    serde_json::json!({ "conn": role, "inserted": inserted }),
+                )
+                .sync(self.takeover_section('r', sections))
+            });
+        } else {
+            self.trace_family("takeover", role, || {
+                let record = credit_record(
+                    "End",
+                    serde_json::json!({ "conn": role, "code": code, "inserted": inserted }),
+                )
+                .sync(self.takeover_section('r', sections));
+                // The task ended on its read of `cancelled`.
+                if code == "cancelled" {
+                    record.recv(crate::model_trace::Cause::Named(format!("cancel:{role}")))
+                } else {
+                    record
+                }
+            });
+        }
     }
 
     /// The socket is shut before the reason is recorded: once a reader of
@@ -1375,17 +1567,22 @@ impl ConnCore {
         let traced = self.traced("takeover")
             && crate::model_trace::records("takeover-core")
             && !self.core_stopped.swap(true, Ordering::Relaxed);
+        // The task's own stop, at its end: its `End`.
+        #[cfg(feature = "model-trace")]
+        let task = self.traced("takeover") && !crate::model_trace::records("takeover-core");
         #[cfg(test)]
         let planted = self.planted_record_first.load(Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "model-trace")))]
         if planted {
             self.record(code);
-            #[cfg(feature = "model-trace")]
-            if traced {
-                self.trace_core(|| {
-                    credit_record("StopRecord", serde_json::json!({ "conn": self.role() }))
-                });
-            }
+        }
+        #[cfg(all(test, feature = "model-trace"))]
+        if planted {
+            self.record_traced(code, |inserted, sections| {
+                if traced {
+                    self.trace_reason(true, code, inserted, sections);
+                }
+            });
         }
         self.cancelled.store(true, Ordering::Release);
         #[cfg(feature = "model-trace")]
@@ -1409,17 +1606,20 @@ impl ConnCore {
                 )
             });
         }
+        #[cfg(not(feature = "model-trace"))]
         self.record(code);
         #[cfg(all(test, feature = "model-trace"))]
         let recorded_first = planted;
         #[cfg(all(not(test), feature = "model-trace"))]
         let recorded_first = false;
         #[cfg(feature = "model-trace")]
-        if traced && !recorded_first {
-            self.trace_core(|| {
-                credit_record("StopRecord", serde_json::json!({ "conn": self.role() }))
-            });
-        }
+        self.record_traced(code, |inserted, sections| {
+            if traced && !recorded_first {
+                self.trace_reason(true, code, inserted, sections);
+            } else if task {
+                self.trace_reason(false, code, inserted, sections);
+            }
+        });
     }
 
     #[inline]
@@ -1703,6 +1903,21 @@ impl ConnCore {
             )
             .sync(state.section())
         });
+        // `takeover`: the correlated frames the task took, under the lock.
+        #[cfg(feature = "model-trace")]
+        if self.traced("takeover") {
+            let frames = Self::takeover_frames(out.iter().map(|frame| frame.correlation));
+            if !frames.is_empty() {
+                self.trace_family("takeover", self.role(), || {
+                    let section = self.takeover_section('o', &mut state.sections);
+                    credit_record(
+                        "Take",
+                        serde_json::json!({ "conn": self.role(), "frames": frames }),
+                    )
+                    .sync(section)
+                });
+            }
+        }
         state.sent_seen = state.sent_seen.saturating_add(out.len().min(8) as u8);
         if state.queue.is_empty() {
             if state.sent_seen < 3 {
@@ -1878,6 +2093,19 @@ impl ConnCore {
             let room = self.incoming_room(&state);
             let take = room.min(batch.len() - cursor);
             if take > 0 {
+                // `shard-detach`: the DISCONNECT pushed towards the
+                // coordinator, after the task's ACKs went to the shard.
+                #[cfg(feature = "model-trace")]
+                if self.traced("detach") && batch[cursor..cursor + take].iter().any(is_disconnect) {
+                    self.trace_family("detach", "io", || {
+                        state.sections += 1;
+                        credit_record(
+                            "IoIncoming",
+                            serde_json::json!({ "conn": self.family_conn() }),
+                        )
+                        .sync(format!("rd:{}", state.sections))
+                    });
+                }
                 for item in batch.drain(cursor..cursor + take) {
                     state.incoming.push_back(item);
                 }
@@ -2037,6 +2265,24 @@ impl ConnCore {
                     }
                 }
             }
+            // `takeover`: a running task's Complete receipts published.
+            #[cfg(feature = "model-trace")]
+            if self.traced("takeover") {
+                let completes: Vec<&serde_json::Value> = published
+                    .iter()
+                    .filter(|entry| entry[0] != "none" && entry[1] == "Complete")
+                    .collect();
+                if !completes.is_empty() {
+                    self.trace_family("takeover", self.role(), || {
+                        let section = self.takeover_section('r', &mut state.sections);
+                        credit_record(
+                            "Report",
+                            serde_json::json!({ "conn": self.role(), "published": completes }),
+                        )
+                        .sync(section)
+                    });
+                }
+            }
             #[cfg(feature = "model-trace")]
             self.trace("task", || {
                 let held = stalled.as_ref().map_or(0, |st| st.reports.len()) + fresh.len();
@@ -2106,6 +2352,18 @@ impl ConnCore {
             out.push_back(item);
             taken += 1;
         }
+        // `shard-detach`: the coordinator took the task's DISCONNECT.
+        #[cfg(feature = "model-trace")]
+        if self.traced("detach") && out.iter().rev().take(taken).any(is_disconnect) {
+            self.trace_family("detach", "coord", || {
+                state.sections += 1;
+                credit_record(
+                    "IncomingTaken",
+                    serde_json::json!({ "conn": self.family_conn() }),
+                )
+                .sync(format!("rd:{}", state.sections))
+            });
+        }
         state.incoming_seen = state.incoming_seen.saturating_add(taken.min(8) as u8);
         if state.incoming.is_empty() {
             if state.incoming_seen < 3 {
@@ -2170,7 +2428,7 @@ impl ConnCore {
             let receipts: Vec<serde_json::Value> = out[out.len() - taken..]
                 .iter()
                 .map(receipt_entry)
-                .filter(|entry| entry[0] != "none")
+                .filter(takeover_receipt)
                 .collect();
             if !receipts.is_empty() {
                 self.trace_core(|| {
@@ -2604,7 +2862,7 @@ impl ConnCore {
             self.trace_family("takeover", self.role(), || {
                 let receipts: Vec<&serde_json::Value> = published
                     .iter()
-                    .filter(|entry| entry[0] != "none")
+                    .filter(|entry| takeover_receipt(entry))
                     .collect();
                 let section = self.takeover_section('r', &mut state.sections);
                 credit_record(
@@ -3424,6 +3682,10 @@ impl Connection {
     /// The task published its terminal facts and left its reactor.
     #[inline]
     pub fn is_finished(&self) -> bool {
+        #[cfg(test)]
+        if self.core.planted_finished_early.load(Ordering::Relaxed) && self.core.is_closing() {
+            return true;
+        }
         self.core.link.is_finished()
     }
 
@@ -3443,6 +3705,8 @@ impl Connection {
     }
 
     pub fn terminal_observed_ns(&self) -> Option<u64> {
+        #[cfg(feature = "model-trace")]
+        self.core.trace_removed();
         self.core
             .to_core
             .lock()
@@ -4414,6 +4678,8 @@ impl Task {
                             self.active = Some(Box::new(Active::new(frame)));
                             return Err("cancelled");
                         }
+                        #[cfg(feature = "model-trace")]
+                        self.core.trace_takeover_task("Check", frame.correlation);
                         let write_res = match &frame.payload {
                             None => (&self.core.stream).write(&frame.bytes),
                             Some(pay) => (&self.core.stream).write_vectored(&[
@@ -4441,6 +4707,8 @@ impl Task {
                         }
                         match write_res {
                             Ok(count) if count == total => {
+                                #[cfg(feature = "model-trace")]
+                                self.core.trace_takeover_task("Write", frame.correlation);
                                 progressed = true;
                                 written += total;
                                 #[cfg(test)]
@@ -4889,21 +5157,8 @@ impl Driven for Task {
         task.core.trace("task", || {
             credit_record("End", serde_json::json!({ "code": code }))
         });
-        #[cfg(feature = "model-trace")]
-        task.core.trace_family("takeover", task.core.role(), || {
-            let record = credit_record(
-                "End",
-                serde_json::json!({ "conn": task.core.role(), "code": code }),
-            );
-            if code == "cancelled" {
-                record.recv(crate::model_trace::Cause::Named(format!(
-                    "cancel:{}",
-                    task.core.role()
-                )))
-            } else {
-                record
-            }
-        });
+        // `takeover` records the task's `End` in `stop`, where it installs
+        // its terminal reason.
         task.core.stop(code);
         #[cfg(feature = "model-trace")]
         let mut retired: Vec<String> = Vec::new();
@@ -4960,6 +5215,11 @@ impl Driven for Task {
     #[cfg(test)]
     fn planted_finished_first(&self) -> bool {
         self.core.planted_finished_first.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn finish_hold(&self) -> Option<FinishHold> {
+        self.core.finish_hold.lock().ok()?.take()
     }
 }
 

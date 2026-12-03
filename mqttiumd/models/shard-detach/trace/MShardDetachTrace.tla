@@ -9,21 +9,27 @@
 (* and an acquire of the product: an event the task pushed into the       *)
 (* shard's inbox (`ack:<id>`, `written:<frame>`) and its step by the       *)
 (* shard; `closing` stored by the coordinator and read by the task before  *)
-(* it ended; `finished` stored by `retire` and loaded where the            *)
-(* coordinator sends the detach; the detach on the shard's lane; the       *)
+(* it ended; `finished` stored by `retire` and loaded by the coordinator  *)
+(* before it enqueues the detach; the detach on the shard's lane; the      *)
 (* detach's completion flag, stored by the shard and loaded where the      *)
-(* coordinator sends the next connection's attach; that attach on the     *)
-(* lane. models/check_trace.py turns them into `after`. TLC explores      *)
+(* coordinator removes the connection's peer; the next attach on the lane; *)
+(* the sections (`rd`) of the connection's lock of its lanes towards the   *)
+(* coordinator, in which the task pushed the DISCONNECT and the            *)
+(* coordinator took it. A load names its cause only when it read the flag *)
+(* set. models/check_trace.py turns them into `after`. TLC explores       *)
 (* every interleaving of the three threads that respects their orders and *)
 (* these edges, and accepts the trace if one of them is an execution of    *)
 (* MShardDetach (Mutation "None", Unpublished) under every observation.    *)
 (* The shard's write is also a cause: the frame it queued under the output *)
 (* lock, which the task took under that lock before it reported it.        *)
 (*                                                                         *)
-(* AttachRequest and DetachTaken are stutters: the coordinator read the   *)
-(* detach complete, the shard took the detach the coordinator sent. Each  *)
-(* other record is one action, conjoined with what the thread observed:   *)
-(* MarkClosing CoordMarkClosing, SendDetach CoordSendDetach, IoAck         *)
+(* AttachRequest, DetachTaken, IoIncoming and IncomingTaken are stutters:  *)
+(* the coordinator read the detach complete, the shard took the detach the *)
+(* coordinator sent, the DISCONNECT pushed (DisconnectAfterAck when the    *)
+(* ACK was published before it) and taken. Each other record is           *)
+(* one action, conjoined with what the thread observed: MarkClosing        *)
+(* CoordMarkClosing, SendDetach CoordSendDetach, PeerRemoved               *)
+(* CoordRemovePeer, IoAck                                                  *)
 (* IoPublishAck, IoWritten IoPublishWritten,                               *)
 (* IoFinish IoFinish, Write ShardTryWrite, WrittenTaken                    *)
 (* ShardDrainIoWritten, Terminal ShardStepTerminal, AckStep                *)
@@ -45,8 +51,11 @@ B(x) == IF x THEN 1 ELSE 0
 
 Witness(r) ==
     CASE r.label = "MarkClosing" -> {"CoordMarkClosing"}
+      [] r.label = "IoIncoming" ->
+             IF ackToPublish = 0 THEN {"DisconnectAfterAck"} ELSE {}
       [] r.label = "SendDetach" -> {"CoordSendDetach"}
-      [] r.label = "AttachRequest" -> {}
+      [] r.label = "PeerRemoved" -> {"CoordRemovePeer"}
+      [] r.label \in {"AttachRequest", "IncomingTaken"} -> {}
       [] r.label = "IoAck" -> {"IoPublishAck"}
       [] r.label = "IoWritten" -> {"IoPublishWritten"}
       [] r.label = "IoFinish" -> {"IoFinish"}
@@ -65,10 +74,20 @@ Step(r) ==
       [] r.label = "SendDetach" ->
              /\ B(ioFinished) = r.finished
              /\ CoordSendDetach
-      [] r.label = "AttachRequest" ->
+      [] r.label = "PeerRemoved" ->
+             \* The completion loaded at the removal, then the removal.
              /\ B(completed) = r.detached
+             /\ CoordRemovePeer
+      [] r.label = "AttachRequest" ->
+             \* Sent once the old peer left the table.
+             /\ B(completed) = r.detached
+             /\ peerRemoved
              /\ ~gen2Attached
              /\ UNCHANGED vars
+      [] r.label = "IoIncoming" ->
+             /\ ~ioFinished
+             /\ UNCHANGED vars
+      [] r.label = "IncomingTaken" -> UNCHANGED vars
       [] r.label = "IoAck" ->
              /\ IoPublishAck
              /\ pendingIoAcks' = r.acks
@@ -107,6 +126,9 @@ Step(r) ==
              /\ terminalQueue = r.queued
              /\ terminalByConn = r.indexed
              /\ B(finishInFlight > 0) = r.finishing
+             \* The delivery's durable row is gone exactly when the model
+             \* has its ACK stepped and its finish committed.
+             /\ r.retired = B(ackToPublish = 0 /\ pendingIoAcks = 0 /\ finishInFlight = 0)
              /\ ShardFinishDetach
       [] r.label = "Attached" ->
              \* The end: the next generation bound, no detach pending, no

@@ -1,7 +1,7 @@
 {
   "module": "MShardDetach.tla",
   "status": "refinement",
-  "summary": "Generation closure, closing-connection fence (D7), and O(1) shard detach fence (D9) across the coordinator, I/O task, and delivery shard (--delivery-shards K >= 1, ADR 0066). Proves that a shard cannot write to a generation once the coordinator marks ConnCore::closing, that DeliveryShardWorker::finish_detaches signals completion only once I/O queues, the O(1) terminal_by_conn counter, and in-flight FinishDelivery/PreparePubrel work have all settled, and that a replacement generation never overlaps an un-detached generation. Refutes three mutants removing each fence. With Unpublished, the I/O task publishes the ACK and the write report into the shard's inbox before it finishes (the start of a recorded run, models/shard-detach/trace/).",
+  "summary": "Generation closure, closing-connection fence (D7), and O(1) shard detach fence (D9) across the coordinator, I/O task, and delivery shard (--delivery-shards K >= 1, ADR 0066). Proves that a shard cannot write to a generation once the coordinator marks ConnCore::closing, that DeliveryShardWorker::finish_detaches signals completion only once I/O queues, the O(1) terminal_by_conn counter, and in-flight FinishDelivery/PreparePubrel work have all settled, that the coordinator removes the old peer only once its detach is complete, and that a replacement generation never overlaps an un-detached generation or attaches before that peer left the table. Refutes three mutants removing each fence. With Unpublished, the I/O task publishes the ACK and the write report into the shard's inbox before it finishes (the start of a recorded run, models/shard-detach/trace/).",
   "issues": [
     685
   ],
@@ -33,6 +33,7 @@
         "TerminalIndexExact",
         "NoDetachWithPendingWork",
         "NoOverlapWithNextGen",
+        "NoRemovalBeforeDetach",
         "TerminalConsistent"
       ]
     },
@@ -45,6 +46,7 @@
         "TerminalIndexExact",
         "NoDetachWithPendingWork",
         "NoOverlapWithNextGen",
+        "NoRemovalBeforeDetach",
         "TerminalConsistent"
       ]
     },

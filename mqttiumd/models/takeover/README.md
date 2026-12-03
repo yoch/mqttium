@@ -180,6 +180,7 @@ while another failed.
 | `NewConnect` | `connect`, `start_takeover` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` (`runtime_tests.rs`): the old peer is `closing` and the new one is not bound |
 | `CoreCloseDue`, `CoreCloseOther` | `Runtime::close`, up to the call of `Connection::close` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections` for the close a takeover makes due; `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`) for another reason |
 | `CoreStopCancel`, `CoreStopShut`, `CoreStopRecord` | `cancelled.store(true)`, `stream.shutdown` and `ConnCore::record` in `ConnCore::stop` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more` (`net.rs`), the three steps with no task step between them; no test places a write between two of them |
+| `CoreSeeFinished` | `Runtime::step_retiring` (and, with `Deferred`, `Runtime::close`): its load of `is_finished` returned true | `takeover_records_a_trace_of_the_takeover_family` (`runtime_tests/takeover_trace.rs`, trace check) |
 | `CoreFinishClose` | `finish_close`; with `Deferred`, after the `is_tls() && !is_finished()` return of `Runtime::close` and the retiring pass of `connections_at` | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`); `a_tls_client_reads_close_notify_after_its_disconnect` (`runtime_tests.rs`) for `Deferred` |
 | `CoreOpenNew` | `pump_will_connects`: a pending connect is ready only when its `previous` peer is no longer in `peers` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections`; `takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will` (`runtime_tests.rs`) |
 | `OwnerFrameResult` | `plan_frame_result` (`owner.rs`) | `a_failed_frame_ends_the_connection_of_its_session`: a Failed of another generation or session is absorbed; `qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does` |
@@ -189,7 +190,7 @@ while another failed.
 | `TaskCheck`, `TaskWrite` | `is_cancelled()` then `stream.write` in `output_turn` and `write_attempt` of the plain task; the TLS task writes without that check | No deterministic replay of the window of `mut-record-before-shutdown` |
 | `TaskCancelled` | `is_cancelled()` at the start of `turn` | `a_closed_plain_connection_is_shut_when_its_reason_reads_and_writes_nothing_more`, `cancellation_reports_every_accepted_output_frame` (`net.rs`) |
 | `TaskError` | Any other `Err` of `turn` | `eof_in_body_is_distinct_from_clean_eof` (`net.rs`) |
-| `TaskSeal`, `TaskFinish` | `Driven::finish`: `ConnCore::stop`, then `ConnCore::finish_task` in its two critical sections; `retire`. A TLS task attempts close_notify first: `a_tls_client_reads_close_notify_after_its_disconnect` (`runtime_tests.rs`) | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame` (`net.rs`); `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
+| `TaskSeal`, `TaskFinish`, `TaskFlag` | `Driven::finish`: `ConnCore::stop`, then `ConnCore::finish_task` in its two critical sections; `retire` sets `Link::finished` (`TaskFlag`). A TLS task attempts close_notify first: `a_tls_client_reads_close_notify_after_its_disconnect` (`runtime_tests.rs`) | `a_finished_task_seals_its_queue_and_fails_each_admitted_frame_once`, `cancellation_reports_every_accepted_output_frame` (`net.rs`); `a_link_does_not_read_finished_while_its_task_publishes_its_terminal_facts` (`net/reactor.rs`) |
 | `Quiescent` | The end of a run of the model | Not an action of the code |
 | `Admit`, `RejectSealed` | `ConnCore::try_send_outgoing`, reached by the coordinator through `Connection::try_send_outgoing` (`start_takeover`) and by a shard through `OutgoingHandle::try_send_outgoing`. Under one mutex, `OutgoingState::enqueue` places DISCONNECT and closes admission to later submissions. | `a_queued_disconnect_is_terminal_for_every_outgoing_handle` (`net.rs`) submits on both handles. |
 | `TakeBatch`, `WriteOne` | `ConnCore::pop_outgoing_batch` takes one frame or the first frames of the queue. The socket task writes them in order. | `a_queued_disconnect_is_terminal_for_every_outgoing_handle` reads the admitted PUBLISH followed by DISCONNECT on a TCP socket. |
@@ -309,33 +310,51 @@ the test thread (the shard's handle, not a shard thread).
 The family `takeover` of `models/check_trace.py` (its code in
 `models/trace_takeover.py`, selftests `models/test_trace_takeover.py`),
 trace specification `trace/MTakeoverInFlightTrace.tla`, judged against
-MTakeoverInFlight with NumOld 1, NumNew 2, OutSlots 256, WrittenCap 522,
-Preserve, not Deferred, Mutation `none`.
+MTakeoverInFlight with NumOld and NumNew of the run (1 and 2, or 2 and 3),
+OutSlots 256, WrittenCap 522, Preserve, not Deferred, Mutation `none`.
+MTakeoverInFlight separates the task's publication of its terminal
+receipts (`TaskFinish`) from `retire`'s store of `finished` (`TaskFlag`),
+and the core's load of it that returned true (`CoreSeeFinished`, `seen`)
+from the close that relies on it (`CoreFinishClose` reads `seen`).
 
-**What it establishes, and only that.** The recorded run of
-`runtime::tests::takeover_trace::takeover_records_a_trace_of_the_takeover_family`
-has an interleaving of its three threads, within their orders and edges,
-that is an execution of MTakeoverInFlight which consumes every record,
-matches every observation below, keeps the model's ten safety invariants
-of `safety-preserve` and ends `Terminal` (both peers gone, both tasks
-done, nothing queued for the owner), witnessing a frame queued on the old
-connection, the takeover, the due close of the old connection and the
-other close of the new one, the three steps of the core's stop of each,
-the tasks' ends on `cancelled`, their seals and their terminal receipts,
-the core's reads of them, both closes finished, the new connection's open
-started once the old peer left the table, and the owner's steps of the
-results, the closes and the open, with the session's binding after each.
+**What it establishes, and only that.** Each recorded run of
+`runtime::tests::takeover_trace` (`takeover_records_a_trace_of_the_takeover_family`,
+`takeover_records_a_trace_of_a_write_in_progress`) has an interleaving of
+its three threads, within their orders and edges, that is an execution of
+MTakeoverInFlight which consumes every record, matches every observation
+below, keeps the model's ten safety invariants of `safety-preserve` and
+ends `Terminal` (both peers gone, both tasks done, nothing queued for the
+owner), witnessing a frame queued on the old connection, the takeover,
+the due close of the old connection (its reason `session_taken_over`) and
+the other close of the new one, the three steps of the core's stop of
+each, the tasks' ends on `cancelled`, their seals, their terminal
+receipts and their flags, the core's take and application of them, the
+core's load of the new task's `finished` before the close that fails its
+frames left, both closes finished, the new connection's open started once
+the old peer left the table, and the owner's steps of the results, the
+closes and the open, with the session's binding after each. The run
+`takeover-write-in-progress` also witnesses the old task taking a frame,
+reading `cancelled` false, writing it whole and reporting it Complete,
+which the core applies, then taking the next frame, reading `cancelled`
+false and writing it in part when the takeover cancels it: the task ends
+on `cancelled` with that frame checked and not written whole
+(`CancelledMidWrite`, mandatory with `TaskTake`, `TaskCheck`, `TaskWrite`
+and `TaskReport` for this run) and fails it.
 The run whose `ConnCore::stop` records the reason before it cancels the
 task and shuts the socket (`ConnCore::planted_record_first`, `cfg(test)`,
 the model's RecordBeforeShutdown) is refused by the model without
-coverage, at the core's `StopRecord`. Nothing is established about a frame
-the task takes or writes (`TaskTake`, `TaskCheck`, `TaskWrite`,
-`TaskReport`: every frame of the run is held and sealed), a write racing
-the close, MQTT 5 (its DISCONNECT 0x8e is MDisconnectQueue's), TLS
+coverage, at the core's `StopRecord`. Nothing is established about a
+write racing the close other than the one recorded (the old task's write
+blocked on a full socket, not a write the shutdown fails: `TaskWrite`'s
+failing branch), a write the task reports before taking the next (reports
+are flushed in batches: a run that takes before it reports is refused),
+coalesced or expiring writes (not recorded, refused if they occur), the
+`Started` and `NotStarted` receipts (not in the model, not recorded),
+MQTT 5 (its DISCONNECT 0x8e is MDisconnectQueue's), TLS
 (`Deferred`), delivery shards, a late result of the old connection after
 the new binding, or another schedule.
 
-**The run.** K = 0 (the single owner, its writer threaded), plain TCP,
+**The runs.** K = 0 (the single owner, its writer threaded), plain TCP,
 MQTT 3.1.1. Unrecorded set-up: `take-sub` subscribes to `t` at QoS 1, a
 publisher connects, the SUBACK's receipt is read. The old connection's
 output is held (`hold_output`); the publisher's QoS 1 message makes the core
@@ -348,7 +367,14 @@ CONNACK and the delivery again. The client sends DISCONNECT on the new
 connection; the core closes it, its task fails both frames, the core reads
 them, finishes the close, the owner applies it; the test reads both
 tasks' `finished` and the settled state. Waits are the core's wake-up and
-socket reads: no sleep.
+socket reads: no sleep. `takeover-write-in-progress` differs before the
+takeover: the old connection's socket has its send buffer and its
+client's receive buffer at their minimum, and its client reads nothing
+after the SUBACK; the core queues an 8-byte PUBLISH, which the task writes
+whole and reports (the test peeks it on the client and waits for the
+core to apply its Complete), then a PUBLISH of 60 000 bytes, whose first
+byte the test peeks on the client: the task took it and wrote part of it.
+The new connection then also gets both deliveries again.
 
 **Collection.** The test thread is the core
 (`model_trace::begin_thread`, component `takeover-core`, which no product
@@ -358,11 +384,13 @@ its first record of a connection recorded for this family
 `retire`, after `finished`. `start_takeover` and `finish_close` hold
 certified mutant sites: their steps are recorded in their callees
 (`ensure_takeover_closing`, `Runtime::close`, `ConnCore::stop`,
-`Runtime::queue`). Edges: the sections of each connection's output lock
-(`ol`, `on`) and lanes' lock (`rl`, `rn`), counted under those locks;
-`cancel:<role>`, sent by the core's store of `cancelled` and received by a
-task that ended on reading it; `finished:<role>`, sent by `retire` and
-received by the core's read of `finished`.
+`Runtime::queue`, `Runtime::step_retiring`, `Connection::terminal_observed_ns`).
+Edges: the sections of each connection's output lock (`ol`, `on`) and
+lanes' lock (`rl`, `rn`), counted under those locks, each protected record
+in exactly one section of its role's lock; `cancel:<role>`, sent by the
+core's store of `cancelled` and received by a task exactly when it ended on
+reading it (code `cancelled`); `finished:<role>`, sent by `retire` and
+received by the retiring pass's load of `finished` that returned true.
 
 **Records.** Frames are `<epoch>:<owner>:<sequence>@<session>:<generation>`,
 canonical, of the coordinator's owner, the scope's session and the
@@ -374,31 +402,51 @@ many of each as the scope's; every other record names a submitted frame.
 | - | - | - | - | - |
 | `Submit` | core | `ConnCore::try_send` (a correlated frame of the core), after the enqueue, under the output lock | `CoreSubmit` | the frame, the queue's length |
 | `NewConnect` | core | `ensure_takeover_closing`, before `start_takeover` | `NewConnect` | the old connection |
-| `BeginClose` | core | `Runtime::close`, after the retire code and `mark_closing` | `CoreCloseDue` or `CoreCloseOther`, by the state | the connection |
-| `StopCancel`, `StopShut`, `StopRecord` | core | `ConnCore::stop`, the core's first, after each step | `CoreStopCancel`, `CoreStopShut`, `CoreStopRecord` | whether the shutdown succeeded |
-| `Drain` | core | `ConnCore::drain_written`, the correlated receipts taken, under the lanes' lock | a stutter: the first receipts of the lane | the receipts |
-| `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed); each the next one taken by a `Drain`, the ones a plain close drops after a Failed skipped | `CoreCollect` | the receipt |
-| `FinishClose` | core | `Runtime::queue` of the connection's `ConnectionClosed` (in `finish_close`) | `CoreFinishClose` | the peer in the table, the frames the close failed (results queued once the peer left it) |
+| `BeginClose` | core | `Runtime::close`, after the retire code and `mark_closing` | `CoreCloseDue` (reason `session_taken_over`, the peer already closing) or `CoreCloseOther` | the reason |
+| `StopCancel`, `StopShut` | core | `ConnCore::stop`, the core's first, after each step | `CoreStopCancel`, `CoreStopShut` | whether the shutdown succeeded |
+| `StopRecord` | core | `ConnCore::record_traced`, the core's first stop, under the lanes' lock | `CoreStopRecord` | whether this call installed the terminal reason (`get_or_insert_with`) |
+| `Drain` | core | `ConnCore::drain_written`, the correlated Complete and Failed receipts taken, under the lanes' lock | a stutter: the receipts of the lane after none left taken | the receipts |
+| `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed), the next one of the last `Drain`; after a Failed the rest of that take is dropped, and nothing is taken again | `CoreCollect` | the receipt |
+| `Finished` | core | `Runtime::step_retiring`, its load of `finished` returned true, the first time per connection | `CoreSeeFinished` | receives `finished:<role>` |
+| `FinishClose` | core | `Runtime::queue` of the connection's `ConnectionClosed` after `finish_close` removed its peer (`Connection::terminal_observed_ns`); a ConnectionClosed without that removal records nothing | `CoreFinishClose` | the frames the close failed: those whose Failed it queued after the removal; whether the retiring pass's load of the task's `finished` returned true before |
 | `OpenNew` | core | `pump_will_connects`, the Will barrier of the new connection sent | `CoreOpenNew` | the old peer in the table |
 | `OwnerFrame`, `OwnerClosed`, `OwnerOpen` | core | `Runtime::drain_inputs`, the owner's step applied (the open: the binding became the new connection) | `OwnerFrameResult`, `OwnerClosed`, `OwnerOpen` | the frame and result, the binding after (`Owner::connection_of`) |
-| `End` | old, new | `Task::finish`, first | `TaskCancelled` (code `cancelled`) or `TaskError` | the code; receives `cancel:<role>` |
+| `End` | old, new | `ConnCore::record_traced`, the task's own stop, under the lanes' lock | `TaskCancelled` (code `cancelled`) or `TaskError` | the code, whether it installed the terminal reason; receives `cancel:<role>` exactly when the code is `cancelled` |
+| `Take` | old, new | `ConnCore::pop_outgoing_batch_locked`, the correlated frames taken, under the output lock | `TaskTake` (one frame) | the frames |
+| `Check` | old, new | `output_turn`, single-frame fast path, `cancelled` read false | `TaskCheck` | the frame |
+| `Write` | old, new | `output_turn`, the same path, the frame written whole | `TaskWrite` | the frame |
+| `Report` | old, new | `ConnCore::flush_reports`, Complete receipts published, under the lanes' lock | `TaskReport` | the receipts |
 | `Seal` | old, new | `ConnCore::finish_task`, under the output lock | `TaskSeal` | the frames sealed |
 | `Publish` | old, new | `ConnCore::finish_task`, under the lanes' lock | `TaskFinish` | the receipts published |
-| `Flag` | old, new | `retire`, after `finished` is set | a stutter: the task done | sends `finished:<role>` |
-| `Finished` | core | the test, each task's `finished` read | a stutter | the flag; receives `finished:<role>` |
-| `Settled` | core | the test, last (terminal) | a stutter, then `Terminal` | peers of either connection, inputs of either queued, the binding |
+| `Flag` | old, new | `retire`, after `finished` is set | `TaskFlag` | sends `finished:<role>` |
+| `Settled` | core | the test, last (terminal) | a stutter, then `Terminal` | peers of either connection, inputs of either queued, the binding; every take of the core applied or dropped |
+
+**Not covered.** `start_takeover`, `finish_close` and `connections_at`
+hold certified mutant sites: nothing is emitted in them. The close's
+own guards in `finish_close` are not observed; the load it relies on is
+the retiring pass's (`step_retiring`, its caller), and the removal is
+observed in its callee `Connection::terminal_observed_ns`. A close that
+`Runtime::close` finishes at once (its frames already collected) records
+no `Finished`, which the model allows only with no frame left.
 
 **Fixtures and selftests.** Not the same text each time: `--record` runs
 `takeover_trace` and requires each fresh recording, by its file name, to
 be of its run and to get its verdict (`accepted`, `model-refused`); the
-kept `trace/takeover.ndjson` and
+kept `trace/takeover.ndjson`, `trace/takeover-write-in-progress.ndjson` and
 `trace/takeover-record-before-shutdown.ndjson` serve the selftests: every
-observation deleted or corrupted, every record dropped, every step
-exchanged with its next on its thread (the exchanges the model does not
-order are listed in the test), a cut trace, every scope value, the map's
-bad traces (a late result of the old connection unbinding the new one,
-the new binding before the old peer left the table, a frame queued on the
-closing connection, a record before the shutdown), the planted refusal
+observation of both accepted runs deleted or corrupted, every record
+dropped, every step exchanged with its next on its thread (the exchanges
+the model does not order are listed in the test), a cut trace, every scope
+value, the map's bad traces (a late result of the old connection
+unbinding the new one, the new binding before the old peer left the
+table, a frame queued on the closing connection, a record before the
+shutdown, a close with a frame outstanding before the core's load of the
+task's flag, a drain repeated before its collect, a receipt taken and
+skipped, the lock sections cleared, an error end naming the cancellation,
+an old close for another reason, a stop claiming a reason the task
+installed, the write run without its writes), the planted refusal
 repaired into an accepted run, a task ending on an error refused for
 coverage, missing, foreign and cyclic edges, identities, and one fixture
-substituted for another.
+substituted for another. A Rust test
+(`takeover_records_no_close_without_the_removal_of_its_peer`) shows that a
+ConnectionClosed queued without the removal of its peer records nothing.

@@ -1,0 +1,18 @@
+{"family":"shard-detach","schema":"mqttiumd-trace/v1","scope":{"client":"detach-sub","from":"the first connection attached to its shard, before the publication","generations":[1,3],"order":"real threads: per-thread order and synchronisation edges","owner":1,"packet_id":1,"planted":"removed-before-detached","preserve":true,"run":"detach-held-shard","session":"1","shards":1,"to":"the shard applied the attach of the client's next connection","transport":"tcp"}}
+{"action":"IncomingTaken","actor":"coord","obs":{"conn":"1:1"},"ord":1,"seq":0,"sync":["rd:2"],"thread":"coord"}
+{"action":"MarkClosing","actor":"coord","obs":{"conn":"1:1"},"ord":2,"send":"closing","seq":1,"sync":[],"thread":"coord"}
+{"action":"SendDetach","actor":"coord","obs":{"conn":"1:1","finished":true},"ord":3,"recv":"finished","send":"detach","seq":2,"sync":[],"thread":"coord"}
+{"action":"PeerRemoved","actor":"coord","obs":{"conn":"1:1","detached":false},"ord":4,"seq":3,"sync":[],"thread":"coord"}
+{"action":"AttachRequest","actor":"coord","obs":{"conn":"1:3","detached":true},"ord":5,"send":"attach","seq":4,"sync":[],"thread":"coord"}
+{"action":"IoWritten","actor":"io","obs":{"conn":"1:1","frame":"1:1:6","written":1},"ord":1,"recv":"queued:1:1:6","send":"written:1:1:6","seq":0,"sync":[],"thread":"io"}
+{"action":"IoAck","actor":"io","obs":{"acks":1,"conn":"1:1","packet_id":1},"ord":2,"send":"ack:1","seq":1,"sync":[],"thread":"io"}
+{"action":"IoIncoming","actor":"io","obs":{"conn":"1:1"},"ord":3,"seq":2,"sync":["rd:1"],"thread":"io"}
+{"action":"IoFinish","actor":"io","obs":{"closing":true,"conn":"1:1"},"ord":4,"recv":"closing","send":"finished","seq":3,"sync":[],"thread":"io"}
+{"action":"Write","actor":"shard1","obs":{"conn":"1:1","frame":"1:1:6"},"ord":1,"send":"queued:1:1:6","seq":0,"sync":[],"thread":"shard1"}
+{"action":"WrittenTaken","actor":"shard1","obs":{"conn":"1:1","frame":"1:1:6","indexed":1,"queued":1},"ord":2,"recv":"written:1:1:6","seq":1,"sync":[],"thread":"shard1"}
+{"action":"Terminal","actor":"shard1","obs":{"conn":"1:1","frame":"1:1:6","indexed":0,"queued":0},"ord":3,"seq":2,"sync":[],"thread":"shard1"}
+{"action":"DetachTaken","actor":"shard1","obs":{"acks":1,"conn":"1:1","indexed":0,"queued":0},"ord":4,"recv":"detach","seq":3,"sync":[],"thread":"shard1"}
+{"action":"AckStep","actor":"shard1","obs":{"acks":0,"conn":"1:1","finishing":true,"packet_id":1},"ord":5,"recv":"ack:1","seq":4,"sync":[],"thread":"shard1"}
+{"action":"FinishCommit","actor":"shard1","obs":{"conn":"1:1","finishing":false,"packet_id":1},"ord":6,"seq":5,"sync":[],"thread":"shard1"}
+{"action":"Detached","actor":"shard1","obs":{"acks":0,"conn":"1:1","finishing":false,"indexed":0,"queued":0,"retired":true,"written":0},"ord":7,"send":"detached","seq":6,"sync":[],"thread":"shard1"}
+{"action":"Attached","actor":"shard1","obs":{"bound":3,"conn":"1:3","detaches":0,"inflight":0,"terminal":0},"ord":8,"recv":"attach","seq":7,"sync":[],"thread":"shard1"}

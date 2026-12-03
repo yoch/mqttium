@@ -13,6 +13,9 @@
 (*    per-connection terminal index `terminal_by_conn` is 0 (D9), and all  *)
 (*    FinishDelivery/PreparePubrel store commands for gen 1 have settled.  *)
 (* 3. Generation 2 cannot attach until generation 1's detach completes.    *)
+(* 4. The coordinator removes the peer of generation 1 only once the       *)
+(*    detach is complete (`finish_close`), and attaches generation 2 only  *)
+(*    once that peer has left the table (a takeover waits for it).         *)
 (*                                                                         *)
 (* With Unpublished, the ACK and the write report are not yet published    *)
 (* at the start: the I/O task publishes each into the shard's inbox        *)
@@ -39,14 +42,16 @@ VARIABLES
     wroteAfterClosing,
     shardGen,
     ackToPublish,
-    writtenToPublish
+    writtenToPublish,
+    peerRemoved \* Runtime::finish_close removed generation 1's peer
 
 vars == << coordClosing, ioFinished, detachSent, completed, gen2Attached,
            pendingIoAcks, pendingIoWritten, terminalQueue, terminalByConn,
            finishInFlight, wroteAfterClosing, shardGen,
-           ackToPublish, writtenToPublish >>
+           ackToPublish, writtenToPublish, peerRemoved >>
 
-toPublish == << ackToPublish, writtenToPublish >>
+\* What every action but the task's publications and the removal keeps.
+toPublish == << ackToPublish, writtenToPublish, peerRemoved >>
 
 Init ==
     /\ coordClosing = FALSE
@@ -63,6 +68,7 @@ Init ==
     /\ finishInFlight = 0
     /\ wroteAfterClosing = FALSE
     /\ shardGen = 1
+    /\ peerRemoved = FALSE
 
 \* Coordinator Peer::set_closing / Runtime::close sets ConnCore::closing.
 CoordMarkClosing ==
@@ -81,7 +87,8 @@ IoPublishAck ==
     /\ pendingIoAcks' = pendingIoAcks + 1
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoWritten, terminalQueue, terminalByConn,
-                    finishInFlight, wroteAfterClosing, shardGen, writtenToPublish >>
+                    finishInFlight, wroteAfterClosing, shardGen, writtenToPublish,
+                    peerRemoved >>
 
 \* The I/O task publishes the write report into the shard's inbox.
 IoPublishWritten ==
@@ -91,7 +98,8 @@ IoPublishWritten ==
     /\ pendingIoWritten' = pendingIoWritten + 1
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoAcks, terminalQueue, terminalByConn,
-                    finishInFlight, wroteAfterClosing, shardGen, ackToPublish >>
+                    finishInFlight, wroteAfterClosing, shardGen, ackToPublish,
+                    peerRemoved >>
 
 \* I/O task finishes after publishing final ACK and Written events.
 IoFinish ==
@@ -187,9 +195,22 @@ ShardFinishDetach ==
                     terminalByConn, finishInFlight, wroteAfterClosing >>
     /\ UNCHANGED toPublish
 
-\* Coordinator attaches replacement generation 2 after gen 1 detach completes.
+\* Runtime::finish_close removes generation 1's peer once its detach
+\* completed (the `completed` load before the removal).
+CoordRemovePeer ==
+    /\ completed
+    /\ ~peerRemoved
+    /\ peerRemoved' = TRUE
+    /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
+                    pendingIoAcks, pendingIoWritten, terminalQueue,
+                    terminalByConn, finishInFlight, wroteAfterClosing, shardGen,
+                    ackToPublish, writtenToPublish >>
+
+\* Coordinator attaches replacement generation 2 after gen 1 detach completes
+\* and its peer left the table.
 CoordAttachGen2 ==
     /\ completed
+    /\ peerRemoved
     /\ ~gen2Attached
     /\ gen2Attached' = TRUE
     /\ shardGen' = 2
@@ -220,6 +241,7 @@ Next ==
     \/ ShardStepTerminal
     \/ ShardFinishCommit
     \/ ShardFinishDetach
+    \/ CoordRemovePeer
     \/ CoordAttachGen2
     \/ Done
 
@@ -240,6 +262,7 @@ TypeOK ==
     /\ shardGen \in {0, 1, 2}
     /\ ackToPublish \in 0..1
     /\ writtenToPublish \in 0..1
+    /\ peerRemoved \in BOOLEAN
 
 NoWriteAfterClosing == ~wroteAfterClosing
 
@@ -254,6 +277,9 @@ NoDetachWithPendingWork ==
         /\ finishInFlight = 0
 
 NoOverlapWithNextGen == gen2Attached => completed
+
+\* The peer leaves the table only once its detach is complete.
+NoRemovalBeforeDetach == peerRemoved => completed
 
 TerminalConsistent == Terminal => shardGen = 2
 

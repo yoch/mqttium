@@ -1661,7 +1661,11 @@ impl Runtime<'_> {
         #[cfg(feature = "model-trace")]
         match &input {
             Input::ConnectionClosed { connection } => self.trace_finish_close(*connection),
-            Input::FrameResult { connection, .. } => self.trace_close_failed(connection.generation),
+            Input::FrameResult {
+                effect,
+                connection,
+                progress: FrameProgress::Failed,
+            } => self.trace_close_failed(*effect, *connection),
             _ => {}
         }
         if matches!(
@@ -2064,7 +2068,11 @@ impl Runtime<'_> {
         peer.io.mark_closing();
         self.pending_peers.insert(generation);
         #[cfg(feature = "model-trace")]
-        self.trace_takeover(generation, "BeginClose", serde_json::json!({}));
+        self.trace_takeover(
+            generation,
+            "BeginClose",
+            serde_json::json!({ "code": code }),
+        );
         if needs_observed {
             let observed = self.session_now()?;
             self.peers
@@ -6729,6 +6737,9 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
+        // `takeover`: the load above returned true.
+        #[cfg(feature = "model-trace")]
+        self.trace_seen_finished(generation);
         // JoinHandle completion makes the producer's final sends visible.
         self.collect_written(generation)?;
         self.drain_inputs()?;
@@ -8055,15 +8066,51 @@ fn trace_lease_reply(input: &Input) -> Option<(OperationId, &'static str)> {
 /// (`models/takeover/README.md`, "Trace check"), and the binding its last
 /// record observed.
 #[cfg(feature = "model-trace")]
-#[derive(Clone, Copy)]
 pub(super) struct TakeoverTrace {
     pub(super) session: SessionId,
     pub(super) old: ConnectionGeneration,
     pub(super) new: ConnectionGeneration,
     pub(super) bound: Option<ConnectionGeneration>,
-    /// The results `finish_close` queued for the frames it failed, since
-    /// the last close recorded.
-    pub(super) close_failed: usize,
+    /// The connections' handles, the old one's first: each says whether
+    /// `finish_close` removed its peer (`ConnCore::trace_removed`).
+    pub(super) handles: [net::OutgoingHandle; 2],
+    /// The frames whose Failed `finish_close` queued since it removed a
+    /// peer of the run.
+    pub(super) failed: Vec<String>,
+    /// Whether the core's load of each task's `finished` returned true.
+    pub(super) seen: [bool; 2],
+}
+
+#[cfg(all(test, feature = "model-trace"))]
+impl TakeoverTrace {
+    pub(super) fn new(
+        session: SessionId,
+        old: ConnectionGeneration,
+        new: ConnectionGeneration,
+        handles: [net::OutgoingHandle; 2],
+    ) -> Self {
+        Self {
+            session,
+            old,
+            new,
+            bound: Some(old),
+            handles,
+            failed: Vec::new(),
+            seen: [false; 2],
+        }
+    }
+}
+
+/// `model-trace`: a frame of `connection` as a `takeover` record names it,
+/// `<effect>@<session>:<generation>`.
+#[cfg(feature = "model-trace")]
+fn takeover_frame(effect: EffectId, connection: ConnectionKey) -> String {
+    format!(
+        "{}@{}:{}",
+        crate::model_trace::effect(effect),
+        connection.session.get(),
+        connection.generation.get()
+    )
 }
 
 /// `model-trace`: an input of a `takeover` run the owner is about to step.
@@ -8077,7 +8124,7 @@ enum TakeoverInput {
 #[cfg(feature = "model-trace")]
 impl Runtime<'_> {
     fn takeover_role(&self, generation: ConnectionGeneration) -> Option<&'static str> {
-        let trace = self.takeover_trace?;
+        let trace = self.takeover_trace.as_ref()?;
         if generation == trace.old {
             Some("old")
         } else if generation == trace.new {
@@ -8105,42 +8152,74 @@ impl Runtime<'_> {
         crate::model_trace::emit_in("takeover-core", || Self::takeover_record(action, obs));
     }
 
-    /// A result queued for a frame of `generation` once its peer left the
-    /// table: one `finish_close` failed.
-    fn trace_close_failed(&mut self, generation: ConnectionGeneration) {
-        if self.takeover_role(generation).is_some()
-            && !self.peers.contains_key(&generation)
-            && let Some(trace) = self.takeover_trace.as_mut()
-        {
-            trace.close_failed += 1;
+    /// The index of `generation` in the run, the old connection's 0.
+    fn takeover_index(&self, generation: ConnectionGeneration) -> Option<usize> {
+        match self.takeover_role(generation)? {
+            "old" => Some(0),
+            _ => Some(1),
         }
     }
 
-    /// `finish_close` queued the close of `generation`: its peer left the
-    /// table, and it failed the frames it had left.
+    /// A Failed queued for a frame of a connection whose peer
+    /// `finish_close` removed and whose close it has not queued yet: one
+    /// frame the close fails.
+    fn trace_close_failed(&mut self, effect: EffectId, connection: ConnectionKey) {
+        if let Some(index) = self.takeover_index(connection.generation)
+            && let Some(trace) = self.takeover_trace.as_mut()
+            && trace.handles[index].removed()
+        {
+            trace.failed.push(takeover_frame(effect, connection));
+        }
+    }
+
+    /// `finish_close` queued the close of `generation` after it removed
+    /// its peer: the frames it failed, and whether the retiring pass's load
+    /// of the task's `finished` returned true before. A ConnectionClosed queued without
+    /// that removal is not this step and records nothing.
     fn trace_finish_close(&mut self, generation: ConnectionGeneration) {
-        let failed = self
-            .takeover_trace
-            .as_mut()
-            .map_or(0, |trace| std::mem::take(&mut trace.close_failed));
+        let Some(index) = self.takeover_index(generation) else {
+            return;
+        };
+        let Some(trace) = self.takeover_trace.as_mut() else {
+            return;
+        };
+        if !trace.handles[index].take_removed() {
+            return;
+        }
+        let failed = std::mem::take(&mut trace.failed);
+        let seen = trace.seen[index];
         self.trace_takeover(
             generation,
             "FinishClose",
-            serde_json::json!({
-                "present": self.peers.contains_key(&generation),
-                "failed": failed,
-            }),
+            serde_json::json!({ "failed": failed, "seen": seen }),
         );
+    }
+
+    /// The retiring pass's load of `generation`'s `finished` returned
+    /// true: the first time, a record that receives the task's flag.
+    fn trace_seen_finished(&mut self, generation: ConnectionGeneration) {
+        let Some(index) = self.takeover_index(generation) else {
+            return;
+        };
+        let Some(trace) = self.takeover_trace.as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut trace.seen[index], true) {
+            return;
+        }
+        let role = if index == 0 { "old" } else { "new" };
+        crate::model_trace::emit_in("takeover-core", || {
+            Self::takeover_record(
+                "Finished",
+                serde_json::json!({ "conn": role, "finished": true }),
+            )
+            .recv(crate::model_trace::Cause::Named(format!("finished:{role}")))
+        });
     }
 
     /// The core applied a receipt of a frame of `connection`.
     fn trace_collect(&self, effect: EffectId, connection: ConnectionKey, kind: &'static str) {
-        let frame = format!(
-            "{}@{}:{}",
-            crate::model_trace::effect(effect),
-            connection.session.get(),
-            connection.generation.get()
-        );
+        let frame = takeover_frame(effect, connection);
         self.trace_takeover(
             connection.generation,
             "Collect",
@@ -8150,7 +8229,7 @@ impl Runtime<'_> {
 
     /// The Will barrier of `connection`'s open was sent: its open began.
     fn trace_open_new(&self, connection: ConnectionGeneration) {
-        let Some(trace) = self.takeover_trace else {
+        let Some(trace) = self.takeover_trace.as_ref() else {
             return;
         };
         if connection == trace.new {
@@ -8169,11 +8248,11 @@ impl Runtime<'_> {
                 connection,
                 progress,
             } => {
+                // Started and NotStarted are not steps of MTakeoverInFlight.
                 let kind = match progress {
                     FrameProgress::Written { .. } => "Complete",
                     FrameProgress::Failed => "Failed",
-                    FrameProgress::Started => "Started",
-                    FrameProgress::NotStarted { .. } => "NotStarted",
+                    FrameProgress::Started | FrameProgress::NotStarted { .. } => return None,
                 };
                 Some(TakeoverInput::Frame(
                     self.takeover_role(connection.generation)?,
@@ -8193,13 +8272,17 @@ impl Runtime<'_> {
     /// the run's generations, and the open, when the session's binding
     /// became the new generation; each with the binding after the step.
     fn trace_owner_takeover(&mut self, input: Option<TakeoverInput>) {
-        let Some(trace) = self.takeover_trace else {
+        let Some((session, old, new, previous)) = self
+            .takeover_trace
+            .as_ref()
+            .map(|trace| (trace.session, trace.old, trace.new, trace.bound))
+        else {
             return;
         };
-        let bound = self.owner.connection_of(trace.session);
+        let bound = self.owner.connection_of(session);
         let role = |generation: Option<ConnectionGeneration>| match generation {
-            Some(g) if g == trace.old => "old",
-            Some(g) if g == trace.new => "new",
+            Some(g) if g == old => "old",
+            Some(g) if g == new => "new",
             Some(_) => "other",
             None => "none",
         };
@@ -8231,7 +8314,7 @@ impl Runtime<'_> {
                 });
             }
             None => {
-                if bound == Some(trace.new) && trace.bound != bound {
+                if bound == Some(new) && previous != bound {
                     crate::model_trace::emit_in("takeover-core", || {
                         Self::takeover_record("OwnerOpen", serde_json::json!({ "bound": "new" }))
                     });

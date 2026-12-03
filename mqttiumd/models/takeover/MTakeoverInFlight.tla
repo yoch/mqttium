@@ -34,7 +34,10 @@
 (*     only at the start of a turn. A task that ends runs                  *)
 (*     `ConnCore::finish_task`: the output queue is sealed and emptied     *)
 (*     under its lock, then the terminal receipts are offered under the    *)
-(*     lock of the lanes.                                                  *)
+(*     lock of the lanes. Only then does `retire` set `Link::finished`.    *)
+(*   - The core acts on the end of a task only once its load of            *)
+(*     `Link::finished` returned true (`step_retiring`, `close` for TLS):  *)
+(*     `seen` is what the core loaded.                                     *)
 (*   - `finish_close` gives Failed to every frame the old generation       *)
 (*     still has in `Runtime::frames`, queues ConnectionClosed and         *)
 (*     removes the peer; its lanes are not read again. With the single     *)
@@ -106,15 +109,16 @@ VARIABLES
     shut,       \* per generation: the socket is shut down
     out,        \* per generation: OutgoingState::queue
     written,    \* per generation: ToCoreState::written
-    tpc,        \* per generation: the task, "run", "fin", "sealed" or "done"
+    tpc,        \* per generation: the task, "run", "fin", "sealed", "published" or "done"
     active,     \* per generation: the frame in progress, or NoFrame
     phase,      \* per generation, of that frame: "new", "checked", "written"
     finished,   \* per generation: Link::finished
+    seen,       \* per generation: the core loaded Link::finished true
     hForeignEnd,      \* a result ended a generation it does not name
     hWriteAfterBound, \* bytes left on the old socket once the new one was bound
     hWriteAfterRecord \* bytes left on a socket after its terminal reason
 
-coreVars == <<peers, closing, retire, opening, submitted, pendingF>>
+coreVars == <<peers, closing, retire, opening, submitted, pendingF, seen>>
 ownerVars == <<inbox, binding, result>>
 stopVars == <<stopPc, stopGen>>
 ctlVars == <<recorded, cancelled, shut>>
@@ -145,6 +149,7 @@ Init ==
     /\ closing = [g \in Gens |-> FALSE] /\ retire = [g \in Gens |-> FALSE]
     /\ opening = "none"
     /\ submitted = {} /\ pendingF = {}
+    /\ seen = [g \in Gens |-> FALSE]
     /\ inbox = {} /\ binding = Old
     /\ result = [f \in Frames |-> "none"]
     /\ stopPc = 0 /\ stopGen = Old
@@ -175,7 +180,7 @@ CoreSubmit(f) ==
     /\ out' = [out EXCEPT ![g] = Append(@, f)]
     /\ submitted' = submitted \cup {f}
     /\ pendingF' = pendingF \cup {f}
-    /\ UNCHANGED <<peers, closing, retire, opening, ownerVars, stopVars, ctlVars,
+    /\ UNCHANGED <<peers, closing, retire, opening, seen, ownerVars, stopVars, ctlVars,
                    written, taskVars, histVars>>
 
 \* collect_written, one receipt of a peer that is still in the table. The
@@ -188,7 +193,7 @@ CoreCollect(g) ==
           /\ inbox' = IF r.frame \in pendingF \/ r.kind = "Failed"
                       THEN inbox \cup {FrameInput(r.frame, r.kind)}
                       ELSE inbox
-    /\ UNCHANGED <<peers, closing, retire, opening, submitted, binding, result,
+    /\ UNCHANGED <<peers, closing, retire, opening, submitted, seen, binding, result,
                    stopVars, ctlVars, out, taskVars, histVars>>
 
 \* The second connection of the client arrives. `connect` finds the
@@ -198,7 +203,7 @@ NewConnect ==
     /\ peers' = peers \cup {New}
     /\ opening' = "waiting"
     /\ closing' = [closing EXCEPT ![Old] = @ \/ Old \in peers]
-    /\ UNCHANGED <<retire, submitted, pendingF, ownerVars, stopVars, ctlVars, out,
+    /\ UNCHANGED <<retire, submitted, pendingF, seen, ownerVars, stopVars, ctlVars, out,
                    written, taskVars, histVars>>
 
 \* Runtime::close begins: the retire code is set and Connection::close
@@ -208,7 +213,7 @@ BeginClose(g) ==
     /\ retire' = [retire EXCEPT ![g] = TRUE]
     /\ closing' = [closing EXCEPT ![g] = TRUE]
     /\ stopPc' = 1 /\ stopGen' = g
-    /\ UNCHANGED <<peers, opening, submitted, pendingF, ownerVars, ctlVars,
+    /\ UNCHANGED <<peers, opening, submitted, pendingF, seen, ownerVars, ctlVars,
                    out, written, taskVars, histVars>>
 
 \* A close that is due: the peer was taken over, or its task ended.
@@ -243,17 +248,25 @@ CoreStopRecord ==
     /\ UNCHANGED <<coreVars, ownerVars, stopGen, cancelled, shut, out, written,
                    taskVars, histVars>>
 
+\* The core's load of `Link::finished` returns true (`step_retiring`).
+CoreSeeFinished(g) ==
+    /\ Idle /\ g \in peers /\ finished[g]
+    /\ seen' = [seen EXCEPT ![g] = TRUE]
+    /\ UNCHANGED <<peers, closing, retire, opening, submitted, pendingF, ownerVars,
+                   stopVars, ctlVars, out, written, taskVars, histVars>>
+
 \* finish_close: Failed for every frame the generation still has in the
 \* table, ConnectionClosed, and the peer leaves the table. With Preserve
 \* the core closes at once only if reading the lane left the generation
-\* no frame; otherwise it waits for `is_finished` and reads the lane up to
-\* its first Failed. LeaveFramesAtClose removes the peer and leaves its
-\* frames. With Deferred the core waits for `is_finished` in every case:
-\* only then is the socket shut. DeferredWithoutWaiting does not wait.
+\* no frame; otherwise it waits until its load of `is_finished` returned
+\* true and reads the lane up to its first Failed. LeaveFramesAtClose
+\* removes the peer and leaves its frames. With Deferred the core waits
+\* for that load in every case: only then is the socket shut.
+\* DeferredWithoutWaiting does not wait.
 CoreFinishClose(g) ==
     /\ Idle /\ g \in peers /\ retire[g]
-    /\ Preserve => pendingF \cap Of(g) = {} \/ (finished[g] /\ FactsRead(g))
-    /\ (Deferred /\ Mutation # "DeferredWithoutWaiting") => finished[g]
+    /\ Preserve => pendingF \cap Of(g) = {} \/ (seen[g] /\ FactsRead(g))
+    /\ (Deferred /\ Mutation # "DeferredWithoutWaiting") => seen[g]
     /\ peers' = peers \ {g}
     /\ LET left == pendingF \cap Of(g) IN
           IF Mutation = "LeaveFramesAtClose"
@@ -262,7 +275,7 @@ CoreFinishClose(g) ==
           ELSE /\ inbox' = inbox \cup {ClosedInput(g)}
                               \cup {FrameInput(f, "Failed") : f \in left}
                /\ pendingF' = pendingF \ left
-    /\ UNCHANGED <<closing, retire, opening, submitted, binding, result, stopVars,
+    /\ UNCHANGED <<closing, retire, opening, submitted, seen, binding, result, stopVars,
                    ctlVars, out, written, taskVars, histVars>>
 
 \* pump_will_connects: the open of the new generation starts only once
@@ -274,7 +287,7 @@ CoreOpenNew ==
     /\ Old \notin peers \/ Mutation = "OpenWithoutWaiting"
     /\ opening' = "queued"
     /\ inbox' = inbox \cup {OpenInput}
-    /\ UNCHANGED <<peers, closing, retire, submitted, pendingF, binding, result,
+    /\ UNCHANGED <<peers, closing, retire, submitted, pendingF, seen, binding, result,
                    stopVars, ctlVars, out, written, taskVars, histVars>>
 
 (***************************************************************************)
@@ -311,7 +324,7 @@ OwnerOpen ==
     /\ inbox' = inbox \ {OpenInput}
     /\ binding' = New
     /\ opening' = "done"
-    /\ UNCHANGED <<peers, closing, retire, submitted, pendingF, result, stopVars,
+    /\ UNCHANGED <<peers, closing, retire, submitted, pendingF, seen, result, stopVars,
                    ctlVars, out, written, taskVars, histVars>>
 
 (***************************************************************************)
@@ -389,7 +402,8 @@ TaskSeal(g) ==
 \* finish_task, under the lock of the lanes: the receipt of the frame in
 \* progress (Complete if its bytes left, Failed otherwise), then Failed
 \* for each frame taken from the queue, each offered once; what the lane
-\* has no room for is dropped. Then `retire` sets `Link::finished`.
+\* has no room for is dropped. `retire` sets `Link::finished` after it
+\* (TaskFlag).
 TaskFinish(g) ==
     /\ tpc[g] = "sealed"
     /\ LET first == IF active[g] = NoFrame THEN <<>>
@@ -401,9 +415,16 @@ TaskFinish(g) ==
                          @ \o SubSeq(all, 1, IF room < Len(all) THEN room ELSE Len(all))]
     /\ active' = [active EXCEPT ![g] = NoFrame]
     /\ out' = [out EXCEPT ![g] = <<>>]
+    /\ tpc' = [tpc EXCEPT ![g] = "published"]
+    /\ UNCHANGED <<coreVars, ownerVars, stopVars, ctlVars, phase, finished, histVars>>
+
+\* `retire`: `Link::finished` is set once the terminal facts are published.
+TaskFlag(g) ==
+    /\ tpc[g] = "published"
     /\ tpc' = [tpc EXCEPT ![g] = "done"]
     /\ finished' = [finished EXCEPT ![g] = TRUE]
-    /\ UNCHANGED <<coreVars, ownerVars, stopVars, ctlVars, phase, histVars>>
+    /\ UNCHANGED <<coreVars, ownerVars, stopVars, ctlVars, out, written, active, phase,
+                   histVars>>
 
 \* The end of a run: the second connection arrived, both peers are gone
 \* from the table, both tasks ended and the owner applied every input.
@@ -425,6 +446,7 @@ Next ==
     \/ CoreStopCancel
     \/ CoreStopShut
     \/ CoreStopRecord
+    \/ \E g \in Gens : CoreSeeFinished(g)
     \/ \E g \in Gens : CoreFinishClose(g)
     \/ CoreOpenNew
     \/ \E i \in Inputs : OwnerFrameResult(i)
@@ -438,6 +460,7 @@ Next ==
     \/ \E g \in Gens : TaskError(g)
     \/ \E g \in Gens : TaskSeal(g)
     \/ \E g \in Gens : TaskFinish(g)
+    \/ \E g \in Gens : TaskFlag(g)
     \/ Quiescent
 
 Spec == Init /\ [][Next]_vars
@@ -454,10 +477,10 @@ FairSpec ==
     /\ \A i \in Inputs : WF_vars(OwnerFrameResult(i)) /\ WF_vars(OwnerClosed(i))
     /\ \A g \in Gens :
           /\ WF_vars(CoreCollect(g)) /\ WF_vars(CoreCloseDue(g))
-          /\ WF_vars(CoreFinishClose(g))
+          /\ WF_vars(CoreSeeFinished(g)) /\ WF_vars(CoreFinishClose(g))
           /\ WF_vars(TaskTake(g)) /\ WF_vars(TaskCheck(g)) /\ WF_vars(TaskWrite(g))
           /\ WF_vars(TaskReport(g)) /\ WF_vars(TaskCancelled(g))
-          /\ WF_vars(TaskSeal(g)) /\ WF_vars(TaskFinish(g))
+          /\ WF_vars(TaskSeal(g)) /\ WF_vars(TaskFinish(g)) /\ WF_vars(TaskFlag(g))
 
 (***************************************************************************)
 (* Safety.                                                                 *)
@@ -474,8 +497,9 @@ TypeOK ==
     /\ stopPc \in 0..3 /\ stopGen \in Gens
     /\ recorded \in [Gens -> BOOLEAN] /\ cancelled \in [Gens -> BOOLEAN]
     /\ shut \in [Gens -> BOOLEAN] /\ finished \in [Gens -> BOOLEAN]
+    /\ seen \in [Gens -> BOOLEAN]
     /\ out \in [Gens -> Seq(Frames)] /\ written \in [Gens -> Seq(Receipts)]
-    /\ tpc \in [Gens -> {"run", "fin", "sealed", "done"}]
+    /\ tpc \in [Gens -> {"run", "fin", "sealed", "published", "done"}]
     /\ active \in [Gens -> Frames \cup {NoFrame}]
     /\ phase \in [Gens -> {"new", "checked", "written"}]
     /\ hForeignEnd \in BOOLEAN /\ hWriteAfterBound \in BOOLEAN

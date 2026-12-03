@@ -27,6 +27,15 @@ check_trace.model_check = _retrying(check_trace.model_check)
 DETACH_DIR = HERE / "shard-detach" / "trace"
 DETACH = (DETACH_DIR / "detach.ndjson").read_text(encoding="utf-8")
 DETACH_PLANTED = (DETACH_DIR / "detach-ignore-finish-inflight.ndjson").read_text(encoding="utf-8")
+# Each planted run: its fixture, by its planted defect.
+PLANTED = {
+    planted: (DETACH_DIR / name).read_text(encoding="utf-8")
+    for planted, name in (
+        ("ignore-finish-inflight", "detach-ignore-finish-inflight.ndjson"),
+        ("detach-before-finished", "detach-before-finished.ndjson"),
+        ("removed-before-detached", "detach-removed-before-detached.ndjson"),
+    )
+}
 # A record dropped may leave a legal run that lacks an action.
 REFUSED = ("malformed", "model-refused", "coverage-refused")
 COORD, IO, SHARD = "coord", "io", "shard1"
@@ -83,6 +92,10 @@ def corrupted(key: str, value):
 
 # Identities: a corruption the script refuses before TLC.
 IDENTITIES = ("conn", "frame", "packet_id")
+# A flag whose load names its cause exactly when it read it set: a
+# corruption is refused by the script, or by the model where the cause
+# stays consistent.
+BOUND = {("SendDetach", "finished"), ("PeerRemoved", "detached"), ("IoFinish", "closing")}
 
 
 class ShardDetach(unittest.TestCase):
@@ -109,7 +122,40 @@ class ShardDetach(unittest.TestCase):
         self.assertEqual(verdict.kind, "accepted", verdict.account)
 
     def test_the_planted_run_is_refused_by_the_model_without_coverage(self):
-        self.refused_by_model(DETACH_PLANTED)
+        for planted, text in PLANTED.items():
+            with self.subTest(planted=planted):
+                self.refused_by_model(text)
+
+    def test_the_planted_early_transitions_are_their_records(self):
+        # The detach enqueued before the task finished: the coordinator's
+        # load before the enqueue read it false.
+        _, records = rows(PLANTED["detach-before-finished"])
+        send = find(records, "SendDetach")
+        self.assertFalse(send["obs"]["finished"])
+        self.assertNotIn("recv", send)
+        # The peer removed before the detach completed: the load at the
+        # removal read it false.
+        _, records = rows(PLANTED["removed-before-detached"])
+        removed = find(records, "PeerRemoved")
+        self.assertFalse(removed["obs"]["detached"])
+        self.assertNotIn("recv", removed)
+
+    def test_each_planted_early_transition_repaired_is_accepted(self):
+        def finished(header, records):
+            send = find(records, "SendDetach")
+            send["obs"]["finished"], send["recv"] = True, "finished"
+            header["scope"]["planted"] = "none"
+
+        verdict = self.verdict(edited(finished, PLANTED["detach-before-finished"]))
+        self.assertEqual(verdict.kind, "accepted", verdict.account)
+
+        def detached(header, records):
+            removed = find(records, "PeerRemoved")
+            removed["obs"]["detached"], removed["recv"] = True, "detached"
+            header["scope"]["planted"] = "none"
+
+        verdict = self.verdict(edited(detached, PLANTED["removed-before-detached"]))
+        self.assertEqual(verdict.kind, "accepted", verdict.account)
 
     def test_the_kept_traces_are_of_the_runs_they_name(self):
         _, records = rows()
@@ -125,9 +171,10 @@ class ShardDetach(unittest.TestCase):
 
     def test_the_planted_refusal_is_its_detach_before_the_finish(self):
         # The planted run with its detach after the commit, which then
-        # reads no finish in flight, is an accepted run.
+        # reads no finish in flight and the delivery's row gone, is an
+        # accepted run.
         def late(header, records):
-            find(records, "Detached")["obs"]["finishing"] = False
+            find(records, "Detached")["obs"].update(finishing=False, retired=True)
             moved(records, "Detached", "FinishCommit")
             header["scope"]["planted"] = "none"
 
@@ -167,6 +214,15 @@ class ShardDetach(unittest.TestCase):
                     changed = edited(corrupt)
                     if key in IDENTITIES:
                         self.assertEqual(self.verdict(changed).kind, "malformed")
+                    elif (record["action"], key) in BOUND:
+                        self.malformed(changed, "names a cause iff it read it")
+
+                        def unbound(_, records, index=index, key=key, value=value):
+                            row = records[index]
+                            row["obs"][key] = corrupted(key, value)
+                            row.pop("recv")
+
+                        self.refused_by_model(edited(unbound))
                     else:
                         self.refused_by_model(changed)
 
@@ -185,14 +241,15 @@ class ShardDetach(unittest.TestCase):
 
     def test_every_step_exchanged_with_the_next_on_its_thread_is_refused(self):
         # The model does not order the task's two publications into the
-        # shard's inbox (each before the task ends): that exchange is the
-        # one that cannot be refused.
-        unordered = {"IoAck", "IoWritten"}
+        # shard's inbox (each before the task ends), nor the coordinator's
+        # take of the DISCONNECT and its closing store: those exchanges
+        # cannot be refused.
+        unordered = ({"IoAck", "IoWritten"}, {"IncomingTaken", "MarkClosing"})
         _, records = rows()
         for actor in {row["actor"] for row in records}:
             steps = of(records, actor)
             for first, second in zip(steps, steps[1:]):
-                if {first["action"], second["action"]} == unordered:
+                if {first["action"], second["action"]} in unordered:
                     continue
                 with self.subTest(actor=actor, first=first["action"], second=second["action"]):
 
@@ -237,6 +294,46 @@ class ShardDetach(unittest.TestCase):
 
         self.malformed(edited(foreign), "not the scope's connection")
 
+    def test_a_detach_enqueued_before_the_task_finished_is_refused_by_the_model(self):
+        # The load before the enqueue read the task running.
+        def early(_, records):
+            send = find(records, "SendDetach")
+            send["obs"]["finished"] = False
+            send.pop("recv")
+
+        self.refused_by_model(edited(early))
+
+    def test_a_peer_removed_before_the_detach_completed_is_refused_by_the_model(self):
+        def early(_, records):
+            removed = find(records, "PeerRemoved")
+            removed["obs"]["detached"] = False
+            removed.pop("recv")
+
+        self.refused_by_model(edited(early))
+
+    def test_a_finish_reply_before_its_durable_retirement_is_refused_by_the_model(self):
+        # The reply applied, the delivery's row still in the store at the
+        # detach.
+        def premature(_, records):
+            find(records, "Detached")["obs"]["retired"] = False
+
+        self.refused_by_model(edited(premature))
+
+    def test_an_ack_published_after_the_disconnect_lacks_coverage(self):
+        # The task pushes the DISCONNECT towards the coordinator before it
+        # publishes the ACK: a legal run whose premise does not hold.
+        self.assertEqual(
+            self.verdict(edited(lambda _, records: moved(records, "IoAck", "IoIncoming"))).kind,
+            "coverage-refused",
+        )
+
+    def test_the_lanes_sections_are_required(self):
+        def cleared(_, records):
+            for row in records:
+                row["sync"] = []
+
+        self.malformed(edited(cleared), "not its lock")
+
     def test_an_attach_before_the_detach_completed_is_refused_by_the_model(self):
         def early(_, records):
             request = find(records, "AttachRequest")
@@ -250,7 +347,12 @@ class ShardDetach(unittest.TestCase):
         def unreceived(_, records):
             find(records, "SendDetach").pop("recv")
 
-        self.malformed(edited(unreceived), "has keys")
+        self.malformed(edited(unreceived), "names a cause iff it read it")
+
+        def required(_, records):
+            find(records, "DetachTaken").pop("recv")
+
+        self.malformed(edited(required), "has keys")
 
     def test_an_edge_to_a_record_that_does_not_exist_is_refused(self):
         def missing(_, records):
@@ -274,9 +376,9 @@ class ShardDetach(unittest.TestCase):
         # The coordinator sends the detach before it marks the connection
         # closing: the task's end follows the mark and the send follows it.
         def cycle(_, records):
-            coord = of(records, COORD)
-            coord[0]["seq"], coord[1]["seq"] = 1, 0
-            coord[0]["ord"], coord[1]["ord"] = 2, 1
+            mark, send = find(records, "MarkClosing"), find(records, "SendDetach")
+            for key in ("seq", "ord"):
+                mark[key], send[key] = send[key], mark[key]
 
         self.malformed(edited(cycle), "a cycle")
 
@@ -353,6 +455,8 @@ class ShardDetach(unittest.TestCase):
         renamed = edited(lambda header, _: header["scope"].update(planted="ignore-finish-inflight"))
         for accepted, planted in ((DETACH_PLANTED, DETACH), (DETACH, DETACH), (DETACH, renamed)):
             with tempfile.TemporaryDirectory() as fresh, contextlib.redirect_stdout(io.StringIO()):
+                for name in ("detach-before-finished.ndjson", "detach-removed-before-detached.ndjson"):
+                    (Path(fresh) / name).write_text((DETACH_DIR / name).read_text())
                 (Path(fresh) / "detach.ndjson").write_text(accepted)
                 (Path(fresh) / "detach-ignore-finish-inflight.ndjson").write_text(planted)
                 with contextlib.redirect_stderr(io.StringIO()):

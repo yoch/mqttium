@@ -131,6 +131,9 @@ class Label:
     recv: str | re.Pattern | None = None
     # Real threads: the locks whose sections a record may run in.
     sync: frozenset[str] = frozenset()
+    # The causes ("send", "recv") a record names only when its load read
+    # the value the cause stands for; its family binds the two.
+    optional: frozenset[str] = frozenset()
 
 
 def _label(actor: str, obs: str = "", **rest) -> Label:
@@ -863,7 +866,7 @@ def _check_record(family: Family, where: str, row: dict, real: bool = False) -> 
         ("send", label.send),
         ("recv", label.recv),
     ):
-        if present:
+        if present and (key not in label.optional or key in row):
             expected.add(key)
     if set(row) != expected:
         raise Malformed(f"{where}: {action} has keys {sorted(row)}, not {sorted(expected)}")
@@ -905,7 +908,7 @@ def _check_record(family: Family, where: str, row: dict, real: bool = False) -> 
     family.check_obs(family, where, action, obs)
     for side in ("send", "recv"):
         expected_cause = getattr(label, side)
-        if expected_cause is None:
+        if expected_cause is None or side not in row:
             continue
         cause = row[side]
         if isinstance(expected_cause, re.Pattern):

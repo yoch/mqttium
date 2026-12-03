@@ -205,7 +205,12 @@ jobs:
           python -B models/check_trace.py models/shard-detach/trace/detach.ndjson
           python -B models/check_trace.py --expect model-refused \
             models/shard-detach/trace/detach-ignore-finish-inflight.ndjson
+          python -B models/check_trace.py --expect model-refused \
+            models/shard-detach/trace/detach-before-finished.ndjson
+          python -B models/check_trace.py --expect model-refused \
+            models/shard-detach/trace/detach-removed-before-detached.ndjson
           python -B models/check_trace.py models/takeover/trace/takeover.ndjson
+          python -B models/check_trace.py models/takeover/trace/takeover-write-in-progress.ndjson
           python -B models/check_trace.py --expect model-refused \
             models/takeover/trace/takeover-record-before-shutdown.ndjson
       - name: Model-check every directory of models

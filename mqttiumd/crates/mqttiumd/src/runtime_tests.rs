@@ -433,6 +433,15 @@ fn peer(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     client.set_read_timeout(Some(PATIENCE)).unwrap();
     let (socket, _) = listener.accept().unwrap();
+    peer_on(runtime, client, socket)
+}
+
+/// `peer` on the two ends of a connection the test made.
+fn peer_on(
+    runtime: &mut Runtime<'_>,
+    client: TcpStream,
+    socket: TcpStream,
+) -> (ConnectionGeneration, TcpStream) {
     runtime.generation = runtime.generation.checked_next().unwrap();
     let generation = runtime.generation;
     let ready = (runtime.ready_peers.clone(), generation.get());

@@ -103,6 +103,11 @@ pub(crate) trait Driven: Send {
     fn planted_finished_first(&self) -> bool {
         false
     }
+    /// A hold of `retire` before it sets `finished` (`shard-detach`).
+    #[cfg(test)]
+    fn finish_hold(&self) -> Option<super::FinishHold> {
+        None
+    }
 }
 
 /// `model-trace`: `retire` set `finished`, which the core's load sees.
@@ -486,12 +491,19 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
     #[cfg(test)]
     let planted = task.planted_finished_first();
     #[cfg(test)]
+    let hold = task.finish_hold();
+    #[cfg(test)]
     if planted {
         entry.link.finished.store(true, Ordering::SeqCst);
         #[cfg(feature = "model-trace")]
         finished_record(run);
     }
     let _ = catch_unwind(AssertUnwindSafe(move || task.finish(code)));
+    #[cfg(test)]
+    if let Some((reached, release)) = hold {
+        let _ = reached.send(());
+        let _ = release.recv();
+    }
     entry.link.finished.store(true, Ordering::SeqCst);
     #[cfg(feature = "model-trace")]
     {
