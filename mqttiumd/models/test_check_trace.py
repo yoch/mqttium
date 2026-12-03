@@ -14,8 +14,11 @@ causes kept) is refused only if the model refuses it.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
+import tempfile
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -28,8 +31,8 @@ import check_trace  # noqa: E402
 TRACE_DIR = HERE / "shard-stop" / "trace"
 RECORDED = (TRACE_DIR / "r2.ndjson").read_text(encoding="utf-8")
 
-# The refusal that says the model, run by TLC, refused the trace.
-BY_MODEL = "the model refused it"
+# The verdict that says TLC ran and the model refused the trace.
+BY_MODEL = "model-refused"
 
 
 def rows(text: str = RECORDED) -> tuple[dict, list[dict]]:
@@ -52,20 +55,34 @@ def find(records: list[dict], actor: str, action: str, nth: int = 0) -> dict:
 
 
 def renumber(records: list[dict], actor: str) -> None:
-    """Make an actor's sequence 0, 1, 2, ... again in the file's order."""
+    """Make an actor's sequence 0, 1, 2, ... again in the file's order, and
+    the emission ordinals 1..N in the file's order."""
     for seq, row in enumerate(row for row in records if row["actor"] == actor):
         row["seq"] = seq
+    for ordinal, row in enumerate(records, 1):
+        row["ord"] = ordinal
+
+
+def swap_places(first: dict, second: dict) -> None:
+    """Exchange two records' places in their actor's sequence and in the
+    emission order."""
+    for key in ("seq", "ord"):
+        first[key], second[key] = second[key], first[key]
 
 
 class Checker(unittest.TestCase):
     def refused(self, text: str, why: str) -> str:
-        with self.assertRaises(check_trace.Refused) as refusal:
-            check_trace.check_text(text)
-        self.assertIn(why, str(refusal.exception))
-        return str(refusal.exception)
+        verdict = check_trace.judge(text)
+        if why == BY_MODEL:
+            self.assertEqual(verdict.kind, "model-refused", verdict.account)
+        else:
+            self.assertEqual(verdict.kind, "malformed", verdict.account)
+            self.assertIn(why, verdict.account)
+        return verdict.account
 
     def test_the_recorded_trace_is_accepted(self):
-        self.assertIn("accepted by TLC", check_trace.check_text(RECORDED))
+        verdict = check_trace.judge(RECORDED)
+        self.assertEqual(verdict.kind, "accepted", verdict.account)
 
     def test_a_kept_trace_is_the_text_the_script_reads(self):
         # The selftests below change this trace; a refusal of the original
@@ -88,7 +105,7 @@ class Checker(unittest.TestCase):
 
     def test_another_scope_is_refused(self):
         text = changed(lambda header, _: header["scope"].update(shards=[1]))
-        self.refused(text, "is not the family's")
+        self.refused(text, "scope shards is [1]")
 
     # Dropped observations.
 
@@ -123,9 +140,7 @@ class Checker(unittest.TestCase):
 
     def test_a_receive_before_the_stop_load_is_refused_by_the_model(self):
         def swap(_, records):
-            load = find(records, "shard1", "StopLoad")
-            recv = find(records, "shard1", "LaneRecv")
-            load["seq"], recv["seq"] = recv["seq"], load["seq"]
+            swap_places(find(records, "shard1", "StopLoad"), find(records, "shard1", "LaneRecv"))
 
         self.refused(changed(swap), BY_MODEL)
 
@@ -133,16 +148,20 @@ class Checker(unittest.TestCase):
         def swap(_, records):
             close = find(records, "coord", "CloseLane", 3)
             accept = find(records, "coord", "WriterAcceptStop")
-            close["seq"], accept["seq"] = accept["seq"], close["seq"]
-            close["obs"]["closed"], accept["obs"]["closed"] = 4, 3
+            swap_places(close, accept)
+            close["obs"]["closed"], accept["obs"]["closed"] = (
+                accept["obs"]["closed"],
+                close["obs"]["closed"][:3],
+            )
 
         self.refused(changed(swap), BY_MODEL)
 
     def test_the_writer_asked_to_stop_before_the_joins_is_refused_by_the_model(self):
         def swap(_, records):
-            done = find(records, "coord", "CoordJoinsDone")
-            request = find(records, "coord", "WriterRequestStop")
-            done["seq"], request["seq"] = request["seq"], done["seq"]
+            swap_places(
+                find(records, "coord", "CoordJoinsDone"),
+                find(records, "coord", "WriterRequestStop"),
+            )
 
         self.refused(changed(swap), BY_MODEL)
 
@@ -175,24 +194,28 @@ class Checker(unittest.TestCase):
         self.refused(changed(debt), BY_MODEL)
 
     def test_a_corrupted_close_count_is_refused_by_the_model(self):
-        text = changed(lambda _, r: find(r, "coord", "CloseLane", 1)["obs"].update(closed=1))
-        self.refused(text, BY_MODEL)
+        def close(_, records):
+            find(records, "coord", "CloseLane", 1)["obs"]["closed"] = [[1, "request"]]
+
+        self.refused(changed(close), BY_MODEL)
 
     def test_a_corrupted_outcome_is_refused_by_the_model(self):
         def report(_, records):
-            find(records, "coord", "CoordReport")["obs"]["outcome"] = "incomplete"
+            obs = find(records, "coord", "CoordReport")["obs"]
+            obs["outcome"], obs["stopped_journalled"] = "incomplete", False
 
         self.refused(changed(report), BY_MODEL)
 
     def test_a_join_of_a_shard_left_running_is_refused_by_the_model(self):
         def left(_, records):
-            find(records, "coord", "CoordJoinsDone")["obs"]["left_running"] = True
+            obs = find(records, "coord", "CoordJoinsDone")["obs"]
+            obs["left_running"], obs["joined"] = True, [1]
 
         self.refused(changed(left), BY_MODEL)
 
     def test_an_unknown_label_is_refused(self):
         def label(_, records):
-            find(records, "shard2", "LaneEmpty")["action"] = "LaneDisconnected"
+            find(records, "shard2", "LaneEmpty")["action"] = "LaneDropped"
 
         self.refused(changed(label), "no model action")
 
@@ -236,7 +259,203 @@ class Checker(unittest.TestCase):
             renumber(records, "coord")
             renumber(records, "shard1")
 
-        self.refused(changed(no_message), BY_MODEL)
+        self.assertEqual(check_trace.judge(changed(no_message)).kind, "coverage-refused")
+
+
+def verdict_of(text: str) -> str:
+    """The checker's verdict on a trace."""
+    if hasattr(check_trace, "judge"):
+        return check_trace.judge(text).kind
+    try:
+        check_trace.check_text(text)
+    except check_trace.Refused as refusal:
+        return f"refused: {refusal}"
+    return "accepted"
+
+
+def by_emission(records: list[dict]) -> None:
+    """Give the records the emission order of their place in the file."""
+    for ordinal, row in enumerate(records, 1):
+        if "ord" in row:
+            row["ord"] = ordinal
+
+
+class Audit(unittest.TestCase):
+    """The traces the audit of 410ddc96 found accepted, each refused now."""
+
+    def test_audit1_shard1_stopping_without_a_final_empty_is_refused(self):
+        def drop(_, records):
+            records.remove(find(records, "shard1", "LaneEmpty", 1))
+            renumber(records, "shard1")
+            by_emission(records)
+
+        self.assertEqual(verdict_of(changed(drop)), "model-refused")
+
+    def test_audit1_shard2_stopping_without_a_final_empty_is_refused(self):
+        def drop(_, records):
+            records.remove(find(records, "shard2", "LaneEmpty"))
+            renumber(records, "shard2")
+            by_emission(records)
+
+        self.assertEqual(verdict_of(changed(drop)), "model-refused")
+
+    def test_audit2_a_clean_report_without_the_stopped_read_is_refused(self):
+        def drop(_, records):
+            records.remove(find(records, "coord", "StoppedRead"))
+            renumber(records, "coord")
+            by_emission(records)
+
+        self.assertEqual(verdict_of(changed(drop)), "model-refused")
+
+    def test_audit3_the_planted_run_has_no_legal_full_execution(self):
+        text = (TRACE_DIR / "r2-skip-redrain.ndjson").read_text(encoding="utf-8")
+        self.assertEqual(verdict_of(text), "model-refused")
+
+    def test_audit3_a_run_without_a_message_is_legal_and_only_lacks_coverage(self):
+        def no_message(_, records):
+            records.remove(find(records, "coord", "CoordSend"))
+            records.remove(find(records, "shard1", "LaneRecv"))
+            # The Empty that followed the receive is the shard's final one.
+            renumber(records, "coord")
+            renumber(records, "shard1")
+            by_emission(records)
+
+        self.assertEqual(verdict_of(changed(no_message)), "coverage-refused")
+
+    def test_audit5_consumption_moved_after_the_join_is_refused(self):
+        def move(_, records):
+            consume = find(records, "writer", "WriterConsumeStop")
+            records.remove(consume)
+            join = records.index(find(records, "coord", "WriterJoin"))
+            records.insert(join + 1, consume)
+            by_emission(records)
+
+        self.assertEqual(verdict_of(changed(move)), "model-refused")
+
+    def test_audit6_swapped_lane_kinds_are_refused(self):
+        def swap(_, records):
+            first = find(records, "coord", "CloseLane", 0)
+            second = find(records, "coord", "CloseLane", 1)
+            first["kind"], second["kind"] = second["kind"], first["kind"]
+
+        self.assertEqual(verdict_of(changed(swap)), "model-refused")
+
+    def test_audit7_another_replay_is_refused(self):
+        text = changed(lambda header, _: header["scope"].update(replay="r1"))
+        self.assertEqual(verdict_of(text), "malformed")
+
+    def test_audit7_another_start_is_refused(self):
+        text = changed(lambda header, _: header["scope"].update({"from": "the start"}))
+        self.assertEqual(verdict_of(text), "malformed")
+
+    def test_audit7_another_end_is_refused(self):
+        text = changed(lambda header, _: header["scope"].update(to="the end"))
+        self.assertEqual(verdict_of(text), "malformed")
+
+    def test_audit7_an_unknown_planted_defect_is_refused(self):
+        text = changed(lambda header, _: header["scope"].update(planted="stop-before-commit"))
+        self.assertEqual(verdict_of(text), "malformed")
+
+    def test_audit7_an_incomplete_writer_record_is_refused_as_unsupported(self):
+        def incomplete(_, records):
+            report = find(records, "coord", "CoordReport")
+            report["action"] = "CoordWriterIncomplete"
+            report["obs"] = {"code": "writer_deadline"}
+
+        self.assertEqual(verdict_of(changed(incomplete)), "malformed")
+
+    def test_audit8_the_exit_records_the_cancel_flag_and_the_exit_path(self):
+        _, records = rows()
+        exit_ = find(records, "shard2", "ShardExitOk")["obs"]
+        # R2 sets the cancel flag before shard 2 exits by its drained branch.
+        self.assertIs(exit_.get("cancel_flag"), True)
+        self.assertEqual(exit_.get("exit_path"), "drained")
+
+
+class Inconclusive(unittest.TestCase):
+    """A check that did not run to its end proves nothing either way."""
+
+    def run_with(self, returncode, output: str, timed_out: bool = False) -> None:
+        original = check_trace.run_tlc_process
+
+        def fake(*_args, **_kwargs):
+            return check_trace.TlcRun(returncode, output, timed_out)
+
+        check_trace.run_tlc_process = fake
+        self.addCleanup(setattr, check_trace, "run_tlc_process", original)
+
+    VIOLATED = (
+        "Error: Invariant TraceNotAccepted is violated.\n"
+        "79 states generated, 79 distinct states found, 0 states left on queue.\n"
+    )
+    PASSED = (
+        "Model checking completed. No error has been found.\n"
+        "34 states generated, 34 distinct states found, 0 states left on queue.\n"
+    )
+
+    def test_audit4_a_time_out_is_not_an_acceptance(self):
+        self.run_with(None, self.VIOLATED, timed_out=True)
+        self.assertEqual(verdict_of(RECORDED), "inconclusive")
+
+    def test_audit4_a_killed_tlc_that_printed_a_violation_is_not_an_acceptance(self):
+        self.run_with(-9, self.VIOLATED)
+        self.assertEqual(verdict_of(RECORDED), "inconclusive")
+
+    def test_audit4_interrupted_output_is_not_an_acceptance(self):
+        self.run_with(12, "Error: Invariant TraceNotAccepted is violated.\n")
+        self.assertEqual(verdict_of(RECORDED), "inconclusive")
+
+    def test_audit4_a_time_out_is_not_a_refusal(self):
+        self.run_with(None, self.PASSED, timed_out=True)
+        planted = (TRACE_DIR / "r2-skip-redrain.ndjson").read_text(encoding="utf-8")
+        self.assertEqual(verdict_of(planted), "inconclusive")
+
+    def test_audit4_a_killed_tlc_that_printed_no_error_is_not_a_refusal(self):
+        self.run_with(-9, self.PASSED)
+        planted = (TRACE_DIR / "r2-skip-redrain.ndjson").read_text(encoding="utf-8")
+        self.assertEqual(verdict_of(planted), "inconclusive")
+
+    def test_audit4_interrupted_output_is_not_a_refusal(self):
+        self.run_with(0, "Model checking completed. No error has been found.\n")
+        planted = (TRACE_DIR / "r2-skip-redrain.ndjson").read_text(encoding="utf-8")
+        self.assertEqual(verdict_of(planted), "inconclusive")
+
+    def test_audit4_without_java_nothing_is_concluded(self):
+        original = check_trace.shutil.which
+        check_trace.shutil.which = lambda _name: None
+        self.addCleanup(setattr, check_trace.shutil, "which", original)
+        self.assertEqual(verdict_of(RECORDED), "inconclusive")
+
+    def test_audit4_an_expected_refusal_is_not_met_by_an_inconclusive_check(self):
+        self.run_with(None, self.PASSED, timed_out=True)
+        path = TRACE_DIR / "r2-skip-redrain.ndjson"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check_trace.main(["--expect", "model-refused", str(path)]), 1)
+
+    def test_audit4_a_malformed_trace_is_not_an_expected_refusal(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "cut.ndjson"
+            path.write_text(RECORDED[:-20], encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = check_trace.main(["--expect", "model-refused", str(path)])
+        self.assertEqual(code, 1)
+
+    def test_audit4_kept_traces_are_not_updated_unless_both_verdicts_hold(self):
+        with tempfile.TemporaryDirectory() as work:
+            fresh, kept = Path(work) / "fresh", Path(work) / "kept"
+            fresh.mkdir()
+            kept.mkdir()
+            planted = (TRACE_DIR / "r2-skip-redrain.ndjson").read_text(encoding="utf-8")
+            (fresh / "r2.ndjson").write_text(RECORDED[:-20], encoding="utf-8")
+            (fresh / "r2-skip-redrain.ndjson").write_text(planted, encoding="utf-8")
+            (kept / "r2.ndjson").write_text("kept\n", encoding="utf-8")
+            (kept / "r2-skip-redrain.ndjson").write_text("kept\n", encoding="utf-8")
+            quiet = io.StringIO()
+            with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                code = check_trace.judge_recorded(fresh, kept, update=True)
+            self.assertEqual(code, 1)
+            for name in ("r2.ndjson", "r2-skip-redrain.ndjson"):
+                self.assertEqual((kept / name).read_text(encoding="utf-8"), "kept\n")
 
 
 if __name__ == "__main__":
