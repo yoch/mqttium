@@ -230,6 +230,18 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   ACK and the write report before it ends, under every recorded
   observation; and the run whose shard reads a finish in flight as settled
   is not an execution of the model.
+- `takeover` (`models/takeover/trace/MTakeoverInFlightTrace.tla`, its code
+  in `models/trace_takeover.py`) is recorded on real threads
+  (`runtime::tests::takeover_trace`): the test thread as the single
+  owner's core and each connection's task on its reactor thread. What TLC
+  establishes for it: an MQTT 3.1.1 takeover whose old and new connections
+  each have their frames queued and held, closed by the core and failed by
+  their tasks, has an interleaving that is an execution of
+  MTakeoverInFlight under every recorded observation, the binding read
+  after each step of the owner; and the run whose `ConnCore::stop` records
+  the reason before the shutdown is not an execution of the model. The
+  steps of the certified `start_takeover` and `finish_close` are recorded
+  in their callees; no frame of the run is taken or written by its task.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory

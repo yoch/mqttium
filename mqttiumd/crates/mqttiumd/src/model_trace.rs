@@ -141,7 +141,7 @@ pub(crate) use recording::{begin, begin_family, finish, incarnation};
 pub(crate) use recording::{begin_thread, finish_thread, handed};
 #[cfg(feature = "model-trace")]
 pub(crate) use recording::{
-    binding, effect, emit, emit_in, emit_product, hand_over, operation, recording,
+    binding, effect, emit, emit_in, emit_product, hand_over, operation, recording, records,
 };
 
 #[cfg(feature = "model-trace")]
@@ -381,6 +381,16 @@ mod recording {
             .with(|recorder| recorder.borrow_mut().take())
             .map(|mut recorder| std::mem::take(&mut recorder.lines))
             .unwrap_or_default()
+    }
+
+    /// Whether this thread records `component` ([`begin_thread`]).
+    pub(crate) fn records(component: &'static str) -> bool {
+        RECORDER.with(|recorder| {
+            recorder
+                .borrow()
+                .as_ref()
+                .is_some_and(|recorder| recorder.components.contains(&component))
+        })
     }
 
     /// Records what `record` builds if this thread records `component`

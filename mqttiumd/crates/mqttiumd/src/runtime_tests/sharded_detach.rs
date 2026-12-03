@@ -94,7 +94,7 @@ fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
             runtime.peers[&first]
                 .io
                 .outgoing_handle()
-                .record_family(run, "detach");
+                .record_family(run, "detach", "io");
             runtime
                 .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, 7])
                 .unwrap();
@@ -127,7 +127,7 @@ fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
             served_until(runtime, |r| !r.peers.contains_key(&first));
             let (second, mut resumed) = peer(runtime);
             let handle = runtime.peers[&second].io.outgoing_handle();
-            handle.record_family(run, "detach");
+            handle.record_family(run, "detach", "io");
             runtime.connect(second, connect_packet(CLIENT)).unwrap();
             served_until(runtime, |r| r.session_requests.is_empty());
             let (kind, body) = served_frame(runtime, &mut resumed);
@@ -143,7 +143,7 @@ fn recorded(run: u64, planted: bool, name: &str) -> Vec<String> {
                 shard_barrier(runtime);
                 threads.extend(handed(run));
             }
-            handle.record_family(0, "detach");
+            handle.record_family(0, "detach", "io");
             let owner = runtime.shards.as_ref().unwrap().owner_for_test(0).get();
             let scope = serde_json::json!({
                 "shards": 1,

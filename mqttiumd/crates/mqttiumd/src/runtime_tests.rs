@@ -277,6 +277,8 @@ fn with_runtime_at(
         immediate_replies: 0,
         #[cfg(test)]
         selection_trace: None,
+        #[cfg(feature = "model-trace")]
+        takeover_trace: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
@@ -10332,6 +10334,8 @@ fn direct_runtime<'a>(
         immediate_replies: 0,
         #[cfg(test)]
         selection_trace: None,
+        #[cfg(feature = "model-trace")]
+        takeover_trace: None,
         timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
@@ -10711,3 +10715,6 @@ mod sharded_faults;
 mod sharded_lease;
 #[path = "runtime_tests/sharded_retained.rs"]
 mod sharded_retained;
+#[cfg(feature = "model-trace")]
+#[path = "runtime_tests/takeover_trace.rs"]
+mod takeover_trace;

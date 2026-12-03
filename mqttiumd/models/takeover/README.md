@@ -300,8 +300,105 @@ another run's name, a timed-out TLC inconclusive, one frame reported
 twice and another not, a surplus report, a task end not read from the
 reactor, and a legal run (DISCONNECT first) refused for coverage only.
 
-**Not covered.** `MTakeoverInFlight`: its task actions run on the reactor
-thread, the "write in flight while the core closes" race is between that
-thread and the core, and `start_takeover` and `finish_close` are certified
-mutant sites; it needs a recording of real threads. In Q1 both producers
-run on the test thread (the shard's handle, not a shard thread).
+**Not covered.** `MTakeoverInFlight` by this family: it is the family
+`takeover` below, recorded on real threads. In Q1 both producers run on
+the test thread (the shard's handle, not a shard thread).
+
+### The family `takeover` (MTakeoverInFlight, real threads)
+
+The family `takeover` of `models/check_trace.py` (its code in
+`models/trace_takeover.py`, selftests `models/test_trace_takeover.py`),
+trace specification `trace/MTakeoverInFlightTrace.tla`, judged against
+MTakeoverInFlight with NumOld 1, NumNew 2, OutSlots 256, WrittenCap 522,
+Preserve, not Deferred, Mutation `none`.
+
+**What it establishes, and only that.** The recorded run of
+`runtime::tests::takeover_trace::takeover_records_a_trace_of_the_takeover_family`
+has an interleaving of its three threads, within their orders and edges,
+that is an execution of MTakeoverInFlight which consumes every record,
+matches every observation below, keeps the model's ten safety invariants
+of `safety-preserve` and ends `Terminal` (both peers gone, both tasks
+done, nothing queued for the owner), witnessing a frame queued on the old
+connection, the takeover, the due close of the old connection and the
+other close of the new one, the three steps of the core's stop of each,
+the tasks' ends on `cancelled`, their seals and their terminal receipts,
+the core's reads of them, both closes finished, the new connection's open
+started once the old peer left the table, and the owner's steps of the
+results, the closes and the open, with the session's binding after each.
+The run whose `ConnCore::stop` records the reason before it cancels the
+task and shuts the socket (`ConnCore::planted_record_first`, `cfg(test)`,
+the model's RecordBeforeShutdown) is refused by the model without
+coverage, at the core's `StopRecord`. Nothing is established about a frame
+the task takes or writes (`TaskTake`, `TaskCheck`, `TaskWrite`,
+`TaskReport`: every frame of the run is held and sealed), a write racing
+the close, MQTT 5 (its DISCONNECT 0x8e is MDisconnectQueue's), TLS
+(`Deferred`), delivery shards, a late result of the old connection after
+the new binding, or another schedule.
+
+**The run.** K = 0 (the single owner, its writer threaded), plain TCP,
+MQTT 3.1.1. Unrecorded set-up: `take-sub` subscribes to `t` at QoS 1, a
+publisher connects, the SUBACK's receipt is read. The old connection's
+output is held (`hold_output`); the publisher's QoS 1 message makes the core
+queue a PUBLISH on it. A second connection, its output held too, connects
+with the same client: the takeover (3.1.1) closes the old connection at
+once; its task ends `cancelled`, seals the PUBLISH and fails it; the core
+reads the failure, finishes the close, then starts the new connection's
+open; the owner binds the session to it, and the core queues the
+CONNACK and the delivery again. The client sends DISCONNECT on the new
+connection; the core closes it, its task fails both frames, the core reads
+them, finishes the close, the owner applies it; the test reads both
+tasks' `finished` and the settled state. Waits are the core's wake-up and
+socket reads: no sleep.
+
+**Collection.** The test thread is the core
+(`model_trace::begin_thread`, component `takeover-core`, which no product
+thread records). Each task's reactor thread installs its own recorder on
+its first record of a connection recorded for this family
+(`OutgoingHandle::record_family`, `old` or `new`) and hands it over at
+`retire`, after `finished`. `start_takeover` and `finish_close` hold
+certified mutant sites: their steps are recorded in their callees
+(`ensure_takeover_closing`, `Runtime::close`, `ConnCore::stop`,
+`Runtime::queue`). Edges: the sections of each connection's output lock
+(`ol`, `on`) and lanes' lock (`rl`, `rn`), counted under those locks;
+`cancel:<role>`, sent by the core's store of `cancelled` and received by a
+task that ended on reading it; `finished:<role>`, sent by `retire` and
+received by the core's read of `finished`.
+
+**Records.** Frames are `<epoch>:<owner>:<sequence>@<session>:<generation>`,
+canonical, of the coordinator's owner, the scope's session and the
+generation of the connection the record names; each submitted once,
+numbered in their order of submission, the old connection's first, as
+many of each as the scope's; every other record names a submitted frame.
+
+| Record | Thread | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Submit` | core | `ConnCore::try_send` (a correlated frame of the core), after the enqueue, under the output lock | `CoreSubmit` | the frame, the queue's length |
+| `NewConnect` | core | `ensure_takeover_closing`, before `start_takeover` | `NewConnect` | the old connection |
+| `BeginClose` | core | `Runtime::close`, after the retire code and `mark_closing` | `CoreCloseDue` or `CoreCloseOther`, by the state | the connection |
+| `StopCancel`, `StopShut`, `StopRecord` | core | `ConnCore::stop`, the core's first, after each step | `CoreStopCancel`, `CoreStopShut`, `CoreStopRecord` | whether the shutdown succeeded |
+| `Drain` | core | `ConnCore::drain_written`, the correlated receipts taken, under the lanes' lock | a stutter: the first receipts of the lane | the receipts |
+| `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed); each the next one taken by a `Drain`, the ones a plain close drops after a Failed skipped | `CoreCollect` | the receipt |
+| `FinishClose` | core | `Runtime::queue` of the connection's `ConnectionClosed` (in `finish_close`) | `CoreFinishClose` | the peer in the table, the frames the close failed (results queued once the peer left it) |
+| `OpenNew` | core | `pump_will_connects`, the Will barrier of the new connection sent | `CoreOpenNew` | the old peer in the table |
+| `OwnerFrame`, `OwnerClosed`, `OwnerOpen` | core | `Runtime::drain_inputs`, the owner's step applied (the open: the binding became the new connection) | `OwnerFrameResult`, `OwnerClosed`, `OwnerOpen` | the frame and result, the binding after (`Owner::connection_of`) |
+| `End` | old, new | `Task::finish`, first | `TaskCancelled` (code `cancelled`) or `TaskError` | the code; receives `cancel:<role>` |
+| `Seal` | old, new | `ConnCore::finish_task`, under the output lock | `TaskSeal` | the frames sealed |
+| `Publish` | old, new | `ConnCore::finish_task`, under the lanes' lock | `TaskFinish` | the receipts published |
+| `Flag` | old, new | `retire`, after `finished` is set | a stutter: the task done | sends `finished:<role>` |
+| `Finished` | core | the test, each task's `finished` read | a stutter | the flag; receives `finished:<role>` |
+| `Settled` | core | the test, last (terminal) | a stutter, then `Terminal` | peers of either connection, inputs of either queued, the binding |
+
+**Fixtures and selftests.** Not the same text each time: `--record` runs
+`takeover_trace` and requires each fresh recording, by its file name, to
+be of its run and to get its verdict (`accepted`, `model-refused`); the
+kept `trace/takeover.ndjson` and
+`trace/takeover-record-before-shutdown.ndjson` serve the selftests: every
+observation deleted or corrupted, every record dropped, every step
+exchanged with its next on its thread (the exchanges the model does not
+order are listed in the test), a cut trace, every scope value, the map's
+bad traces (a late result of the old connection unbinding the new one,
+the new binding before the old peer left the table, a frame queued on the
+closing connection, a record before the shutdown), the planted refusal
+repaired into an accepted run, a task ending on an error refused for
+coverage, missing, foreign and cyclic edges, identities, and one fixture
+substituted for another.

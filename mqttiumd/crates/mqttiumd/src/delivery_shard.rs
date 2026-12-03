@@ -358,6 +358,7 @@ pub(crate) enum ShardTest {
     /// Nothing: a message that only takes a place in the lane.
     Nothing,
     /// Say the shard reached this message, then wait as `Pause` does.
+    #[cfg_attr(not(feature = "model-trace"), allow(dead_code))]
     Hold {
         reached: mpsc::SyncSender<()>,
         release: mpsc::Receiver<()>,
@@ -365,6 +366,7 @@ pub(crate) enum ShardTest {
     /// The planted defect of the `shard-detach` trace check (the model's
     /// IgnoreFinishInFlight): from now on `finish_detaches` completes a
     /// detach while a FinishDelivery of its generation is in flight.
+    #[cfg_attr(not(feature = "model-trace"), allow(dead_code))]
     IgnoreFinishInFlight,
 }
 
@@ -1510,7 +1512,7 @@ impl ShardPool {
     }
 
     /// The owner of shard `shard_idx`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "model-trace"))]
     pub(crate) fn owner_for_test(&self, shard_idx: usize) -> LogicalOwnerId {
         self.shards[shard_idx].owner_id
     }
