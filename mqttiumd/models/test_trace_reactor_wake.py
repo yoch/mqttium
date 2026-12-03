@@ -113,7 +113,11 @@ class ReactorWake(unittest.TestCase):
         self.assertEqual(header["scope"]["planted"], "none")
         self.assertEqual(
             [row["action"] for row in of(records, "producer2")],
-            ["Seen", "Publish", "Swap", "Release", "End"],
+            ["Acquire", "Seen", "Publish", "Swap", "Release", "End"],
+        )
+        self.assertEqual(
+            [row["action"] for row in of(records, "producer1")],
+            ["Go", "Publish", "Swap", "Notify", "End"],
         )
         self.assertTrue(find(records, "producer2", "Swap")["obs"]["pending"])
         planted_header, planted = rows(WAKE_PLANTED)
@@ -231,7 +235,7 @@ class ReactorWake(unittest.TestCase):
 
     def test_a_signal_before_its_publication_is_refused_by_the_model(self):
         def early(_, records):
-            publish, swap = of(records, "producer1")[:2]
+            publish, swap = of(records, "producer1")[1:3]
             for key in ("seq", "ord"):
                 publish[key], swap[key] = swap[key], publish[key]
 
@@ -403,23 +407,71 @@ class ReactorWake(unittest.TestCase):
         def exchanged(_, records):
             first = find(records, "producer1", "Publish")
             second = find(records, "producer2", "Publish")
-            for key in ("obs", "sync"):
-                first[key], second[key] = second[key], first[key]
+            first["obs"], second["obs"] = second["obs"], first["obs"]
+            lanes = [[s for s in row["sync"] if s.startswith("ll:")] for row in (first, second)]
+            first["sync"] = lanes[1]
+            second["sync"] = [*lanes[0], *(s for s in second["sync"] if s.startswith("wl:"))]
 
         self.malformed(edited(exchanged), "a cycle")
 
     def test_the_wake_lock_producer2_held_is_recorded(self):
-        for action in ("Seen", "Release"):
+        for action, why in (
+            ("Acquire", "receives go, which no other thread sent"),
+            ("Seen", "producer2"),
+            ("Release", "producer2"),
+        ):
             with self.subTest(action=action):
 
                 def drop(_, records, action=action):
-                    row = find(records, "producer2", action)
-                    records.remove(row)
-                    if row["sync"]:
-                        shifted(records, 3, -1)
+                    records.remove(find(records, "producer2", action))
                     renumbered(records)
 
-                self.malformed(edited(drop), "producer2")
+                self.malformed(edited(drop), why)
+
+        def unheld(_, records):
+            # The swap said to be outside the section producer2 holds.
+            find(records, "producer2", "Swap")["sync"] = []
+
+        self.assertIn(self.verdict(edited(unheld)).kind, REFUSED)
+
+    def test_producer2s_release_precedes_producer1s_notification(self):
+        # Only the sections of the notification and of the release
+        # exchanged: the notification inside the interval producer2 holds.
+        def exchanged(_, records):
+            find(records, "producer1", "Notify")["sync"] = ["wl:2"]
+            find(records, "producer2", "Release")["sync"] = ["wl:3"]
+
+        self.malformed(edited(exchanged), "not one run of one thread")
+
+        # Every record of producer2's interval moved after the
+        # notification: producer1 published only once it was let go.
+        def interval_after(_, records):
+            find(records, "producer1", "Notify")["sync"] = ["wl:2"]
+            for row in of(records, "producer2"):
+                row["sync"] = ["wl:3" if s == "wl:2" else s for s in row["sync"]]
+
+        self.malformed(edited(interval_after), "a cycle")
+
+        # Past those checks, the edges putting the notification before
+        # the release: the model refuses a notification while producer2
+        # holds the lock.
+        trace = check_trace.parse(WAKE)
+        producer1 = [r["action"] for r in trace.actors["producer1"]]
+        producer2 = [r["action"] for r in trace.actors["producer2"]]
+        notify = ("producer1", producer1.index("Notify") + 1)
+        release = ("producer2", producer2.index("Release") + 1)
+        trace.after[notify] = {e for e in trace.after[notify] if e != release}
+        trace.after[release] = trace.after[release] | {notify}
+        verdict = check_trace.model_check(trace)
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
+
+    def test_producer1_is_let_go_before_it_publishes(self):
+        def late(_, records):
+            go, publish = of(records, "producer1")[:2]
+            for key in ("seq", "ord"):
+                go[key], publish[key] = publish[key], go[key]
+
+        self.malformed(edited(late), "not let go")
 
     def test_publications_left_in_the_lane_at_the_end_are_refused(self):
         def undrained(_, records):

@@ -7,8 +7,9 @@ Registered by ``check_trace.py``; its design is in
 ``LaneReceiver::drain_into`` and waiting with ``Wake::wait``, each on its
 own thread. Records are ordered across threads only by the sections of the
 Wake's lock (``wl``) and of the lane's lock (``ll``), by each producer's
-end received at its join, and by producer1's swap received when producer2
-saw the signal it left.
+end received at its join, by producer1's swap received when producer2
+saw the signal it left, and by producer2's leave (``go``), given once it
+holds the Wake's lock, received by producer1 before it publishes.
 """
 
 from __future__ import annotations
@@ -22,12 +23,16 @@ CONSUMER = "consumer"
 _PRODUCER = re.compile("|".join(PRODUCERS))
 _EXIT = re.compile("exit:(?:" + "|".join(PRODUCERS) + ")")
 _SWAP = re.compile("swap:[1-9][0-9]{0,9}")
-_PRODUCER_LABELS = frozenset({"Publish", "Swap", "Notify", "End", "Seen", "Release"})
+_GO = "go"
+_PRODUCER_LABELS = frozenset(
+    {"Publish", "Swap", "Notify", "End", "Acquire", "Go", "Seen", "Release"}
+)
 # The fixture's own steps: producer2 holds the Wake's lock from before
-# producer1 publishes, reads producer1's signal pending, publishes and only
-# then lets the lock go.
+# producer1 publishes (it lets producer1 go once it holds it), reads
+# producer1's signal pending, publishes and only then lets the lock go:
+# one section of the lock, every record of that interval in it.
 _HOLDER = "producer2"
-_HELD = ("Seen", "Publish", "Swap", "Release")
+_HELD = ("Acquire", "Seen", "Publish", "Swap", "Release")
 
 MANDATORY = frozenset(
     {
@@ -75,12 +80,28 @@ def register(ct: ModuleType):
                 raise Malformed(f"{actor}: not one end")
             if actor != CONSUMER and rows[-1]["action"] != "End":
                 raise Malformed(f"{actor}: a step after its end")
-            held = [r["action"] for r in rows if r["action"] in ("Seen", "Release")]
-            if held != (["Seen", "Release"] if actor == _HOLDER else []):
+            held = [r["action"] for r in rows if r["action"] in ("Acquire", "Seen", "Release")]
+            if held != (["Acquire", "Seen", "Release"] if actor == _HOLDER else []):
                 raise Malformed(f"{actor}: holding steps {held}, not this run's")
-        holder = [r["action"] for r in trace.actors[_HOLDER] if r["action"] in _HELD]
-        if holder != list(_HELD):
-            raise Malformed(f"{_HOLDER}: {holder}, not {list(_HELD)} under the lock it holds")
+            let_go = [r["action"] for r in rows if r["action"] == "Go"]
+            if actor != CONSUMER and actor != _HOLDER and (
+                let_go != ["Go"] or rows[0]["action"] != "Go"
+            ):
+                raise Malformed(f"{actor}: not let go by {_HOLDER} before its first step")
+            if actor == _HOLDER and let_go:
+                raise Malformed(f"{actor}: let go by itself")
+        holder = trace.actors[_HOLDER]
+        if [r["action"] for r in holder[: len(_HELD)]] != list(_HELD):
+            raise Malformed(
+                f"{_HOLDER}: {[r['action'] for r in holder]}, not {list(_HELD)} under the "
+                "lock it holds"
+            )
+        # The interval it holds the lock is one section, every record of it
+        # in that section.
+        held_rows = holder[: len(_HELD)]
+        interval = {s for r in held_rows for s in r["sync"] if s.startswith("wl:")}
+        if len(interval) != 1 or any(not set(r["sync"]) & interval for r in held_rows):
+            raise Malformed(f"{_HOLDER}: its records under the lock it holds are not one section")
         # The signal producer2 saw is one a swap of producer1 raised.
         swaps = {r["send"]: (a, r) for a, rows in trace.actors.items() for r in rows if "send" in r}
         seen = next(r for r in trace.actors[_HOLDER] if r["action"] == "Seen")
@@ -130,8 +151,10 @@ def register(ct: ModuleType):
         return "[" + ", ".join(f"{key} |-> {ct._tla(value)}" for key, value in fields.items()) + "]"
 
     def data(trace, coverage: bool) -> str:
-        return ct._recs(trace, lambda row: record(row, trace.after)) + ct._coverage(
-            trace, coverage
+        return (
+            ct._recs(trace, lambda row: record(row, trace.after))
+            + f"Holder == {PRODUCERS.index(_HOLDER) + 1}\n"
+            + ct._coverage(trace, coverage)
         )
 
     def constants(trace) -> str:
@@ -166,9 +189,13 @@ def register(ct: ModuleType):
             for planted in ("none", "check-outside-lock")
         ),
         labels={
-            "Publish": label(_PRODUCER, "queued", sync=lane),
-            "Swap": label(_PRODUCER, "pending", send=_SWAP),
-            "Seen": label(_PRODUCER, "pending", recv=_SWAP),
+            # producer2's records while it holds the Wake's lock name its
+            # section too.
+            "Publish": label(_PRODUCER, "queued", sync=lane | lock),
+            "Swap": label(_PRODUCER, "pending", send=_SWAP, sync=lock),
+            "Seen": label(_PRODUCER, "pending", recv=_SWAP, sync=lock),
+            "Acquire": label(_PRODUCER, send=_GO, sync=lock),
+            "Go": label(_PRODUCER, recv=_GO),
             "Release": label(_PRODUCER, sync=lock),
             "Notify": label(_PRODUCER, sync=lock),
             "End": label(_PRODUCER, send=_EXIT),

@@ -351,10 +351,13 @@ sets `pending` and stops at the lock to notify; producer2 sees `pending`,
 publishes, its signal coalesces, and lets the lock go; producer1 notifies
 the waiting consumer, which relocks, consumes the signal and takes both
 values in one pass, then joins both producers and reads the lane and
-`pending`. producer2's read of `pending` is recorded (`Seen`, receiving
-producer1's swap `swap:1`), and so is its release of the Wake's lock
-(`Release`, a section `wl` before producer1's `Notify`); its taking of the
-lock and the test's other uses of `pending` are not.
+`pending`. producer2's taking of the Wake's lock is recorded (`Acquire`,
+which lets producer1 go: `go`, received by producer1's `Go` before it
+publishes), and so are its read of `pending` (`Seen`, receiving
+producer1's swap `swap:1`) and its release of the lock (`Release`); every
+record of producer2 from `Acquire` to `Release` names that one section of
+`wl` (`model_trace::holding`), so producer1's `Notify` is in a later one.
+The test's other uses of `pending` are not recorded.
 
 **Collection on real threads.** Each thread installs its own recorder
 (`model_trace::begin_thread`, the component `wake`) and hands its buffer
@@ -367,8 +370,9 @@ lock (`Inner::sections`, `LaneInner::sections`, fields of the feature
 only). Across threads the only order is: section `n` of a lock before
 section `n + 1` (on one thread too, so a thread's sections in reverse are a
 cycle), a producer's `End` (sending `exit:<producer>`) before
-the consumer's `Join` receiving it, and a `Swap` (sending `swap:<n>`,
-`Inner::swaps`) before the `Seen` receiving it. No clock and no counter shared by the
+the consumer's `Join` receiving it, a `Swap` (sending `swap:<n>`,
+`Inner::swaps`) before the `Seen` receiving it, and producer2's `Acquire`
+(sending `go`) before producer1's `Go`. No clock and no counter shared by the
 threads orders them; the order between a producer's swap and the
 consumer's check, outside both locks, is left to TLC and decided by the
 values they read. The header's `order` is `real threads: per-thread order
@@ -380,8 +384,10 @@ and synchronisation edges`.
 | - | - | - | - | - |
 | `Publish` | producer | `LaneSender::try_send`, after the push, under the lane's lock | `ProducerPublish(p)` | the lane's length after (`queued`), section `ll` |
 | `Swap` | producer | `Wake::wake`: the load that read `pending` set, or the swap | `ProducerSwap(p)` | `pending` as read (true: the signal coalesces, no lock); sends `swap:<n>` |
-| `Seen` | producer2 | the fixture, `pending` read set under the lock it holds, before it publishes | a stutter: `pending` set | `pending`; receives producer1's raising swap |
-| `Release` | producer2 | the fixture, before it lets the Wake's lock go | a stutter | section `wl` |
+| `Acquire` | producer2 | the fixture, the Wake's lock taken, before producer1 is let go | a stutter: the model's lock free; producer2 holds the lock until `Release`, and no other record that needs it is taken meanwhile | section `wl`; sends `go` |
+| `Go` | producer1 | the fixture, let go, before it publishes | a stutter | receives `go` |
+| `Seen` | producer2 | the fixture, `pending` read set under the lock it holds, before it publishes | a stutter: `pending` set | `pending`; receives producer1's raising swap; the held section |
+| `Release` | producer2 | the fixture, before it lets the Wake's lock go | a stutter: the hold ends | the held section |
 | `Notify` | producer | `Wake::wake`, after `notify_one`, under the lock | `ProducerNotify(p)` | section `wl` |
 | `End` | producer | the end of the producer's work | a stutter: idle, MaxPublish published | sends `exit:<producer>` |
 | `PassNoItems` | consumer | `LaneReceiver::drain_into`, the lane's flag read clear, no lock | `ConsumerPass` with the lane empty | the pass's limit |
@@ -423,7 +429,11 @@ over threads, identity edits, an unsupported step, fixtures substituted
 for each other, the planted refusal tied to its check outside the lock,
 a planted verdict not credited when its repaired trace is still refused, a
 thread's own sections reversed, a check outside its guard's section, the
-producers' publications exchanged, producer2's `Seen` or `Release` missing,
+producers' publications exchanged, producer2's `Acquire`, `Seen` or
+`Release` missing or a record of its hold outside the held section,
+producer1's `Notify` in the held section or the hold moved after it (and,
+past the checks before TLC, a notification ordered inside the hold,
+refused by the model), producer1 not let go before it publishes,
 publications left in the lane at the end, and a legal run without a
 notified wait refused for coverage only.
 

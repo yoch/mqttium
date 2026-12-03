@@ -940,7 +940,7 @@ mod tests {
     #[cfg(feature = "model-trace")]
     mod trace {
         use super::*;
-        use crate::model_trace::{Cause, begin_thread, emit_in, finish_thread};
+        use crate::model_trace::{Cause, begin_thread, emit_in, finish_thread, holding};
 
         const SLOTS: usize = 4;
         const BUDGET: usize = 4;
@@ -988,6 +988,10 @@ mod tests {
             let first = thread::spawn(move || {
                 begin_thread("producer1", COMPONENTS);
                 started.recv().unwrap();
+                // Let go by producer2, which holds the Wake's lock.
+                emit_in("wake", || {
+                    wake_record("Go", serde_json::json!({})).recv(Cause::Named("go".to_owned()))
+                });
                 lane.try_send(1).unwrap();
                 end("producer1");
                 finish_thread()
@@ -1005,6 +1009,15 @@ mod tests {
                     drop(guard);
                     thread::yield_now();
                 };
+                // One section of the lock, from here to the release: every
+                // record of this thread in between ran in it.
+                let section = remote.0.section();
+                emit_in("wake", || {
+                    wake_record("Acquire", serde_json::json!({}))
+                        .sync(section.clone())
+                        .send(Cause::Named("go".to_owned()))
+                });
+                holding(Some(section.clone()));
                 go.send(()).unwrap();
                 while !remote.is_pending() {
                     thread::yield_now();
@@ -1016,8 +1029,9 @@ mod tests {
                 });
                 second.try_send(2).unwrap();
                 emit_in("wake", || {
-                    wake_record("Release", serde_json::json!({})).sync(remote.0.section())
+                    wake_record("Release", serde_json::json!({})).sync(section)
                 });
+                holding(None);
                 drop(held);
                 end("producer2");
                 finish_thread()
@@ -1092,11 +1106,11 @@ mod tests {
             );
             assert_eq!(
                 actions(&lines, "producer1"),
-                ["Publish", "Swap", "Notify", "End"]
+                ["Go", "Publish", "Swap", "Notify", "End"]
             );
             assert_eq!(
                 actions(&lines, "producer2"),
-                ["Seen", "Publish", "Swap", "Release", "End"]
+                ["Acquire", "Seen", "Publish", "Swap", "Release", "End"]
             );
         }
 
