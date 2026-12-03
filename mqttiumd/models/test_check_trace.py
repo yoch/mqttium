@@ -4,8 +4,9 @@ Run from ``mqttiumd/`` (TLC needs Java)::
 
     python -B models/test_check_trace.py
 
-Each test starts from the trace recorded from replay R2
-(``models/shard-stop/trace/r2.ndjson``), which must be accepted, changes
+Each test starts from a kept trace, recorded from replay R2
+(``models/shard-stop/trace/r2.ndjson``) or R1 and its control
+(``models/session-open-batch/trace/``), which must be accepted, changes
 one thing and expects a refusal by the stage that should give it: the
 script's own checks, or TLC on the trace specification. A trace whose
 records are left consistent with each other (sequence numbers renumbered,
@@ -100,7 +101,7 @@ class Checker(unittest.TestCase):
         self.refused(text, "unknown schema")
 
     def test_an_unknown_family_is_refused(self):
-        text = changed(lambda header, _: header.update(family="session-open-batch"))
+        text = changed(lambda header, _: header.update(family="wake"))
         self.refused(text, "unknown family")
 
     def test_another_scope_is_refused(self):
@@ -260,6 +261,356 @@ class Checker(unittest.TestCase):
             renumber(records, "shard1")
 
         self.assertEqual(check_trace.judge(changed(no_message)).kind, "coverage-refused")
+
+
+SOB_DIR = HERE / "session-open-batch" / "trace"
+R1 = (SOB_DIR / "r1.ndjson").read_text(encoding="utf-8")
+R1_CONTROL = (SOB_DIR / "r1-control.ndjson").read_text(encoding="utf-8")
+R1_PLANTED = (SOB_DIR / "r1-undecided-as-refused.ndjson").read_text(encoding="utf-8")
+
+# The kept traces of session-open-batch, their names in the tests below.
+SOB_TRACES = {"r1": R1, "control": R1_CONTROL}
+
+
+def edited(text: str, change: Callable[[dict, list[dict]], None]) -> str:
+    header, records = rows(text)
+    change(header, records)
+    return text_of(header, records)
+
+
+def renumbered(records: list[dict]) -> None:
+    """Every actor's sequence 0, 1, 2, ... and the emission ordinals 1..N,
+    in the file's order."""
+    for actor in {row["actor"] for row in records}:
+        renumber(records, actor)
+
+
+def other_of(value, choices):
+    """Another value among ``choices``."""
+    return next(choice for choice in choices if choice != value)
+
+
+def corrupted(key: str, value, record: dict, records: list[dict]):
+    """A value of the observation's own type, different from ``value``,
+    that the script's checks accept: only the model can refuse it."""
+    ops = sorted({row["obs"]["op"] for row in records if "op" in row["obs"]})
+    clients = sorted({row["obs"]["client"] for row in records if "client" in row["obs"]})
+    if isinstance(value, bool):
+        return not value
+    if key == "op":
+        return other_of(value, ops)
+    if key == "client":
+        return other_of(value, clients)
+    if key in ("sessions", "capacity"):
+        return value + 1
+    if key == "members":
+        return list(reversed(value)) if len(value) > 1 else [other_of(value[0], ops)]
+    if key == "receipts":
+        return [other_of(value[0], ("committed", "refused")), *value[1:]]
+    if key in ("store", "owner"):
+        return value[1:] if value else clients[:1]
+    if key in ("before", "after", "receipt"):
+        return other_of(value, ("none", "committed", "fenced"))
+    if key == "reply":
+        return other_of(value, ("committed", "refused", "unknown"))
+    if key == "outcome":
+        return other_of(value, ("committed", "fenced"))
+    raise AssertionError(f"no corruption of {key}")
+
+
+class SessionOpenBatch(unittest.TestCase):
+    """The family session-open-batch: replay R1, its refused control, and R1
+    under the runtime mutant that applies an undecided answer as refused."""
+
+    def verdict(self, text: str) -> check_trace.Verdict:
+        return check_trace.judge(text)
+
+    def refused_by_model(self, text: str) -> None:
+        verdict = self.verdict(text)
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
+
+    def malformed(self, text: str, why: str) -> None:
+        verdict = self.verdict(text)
+        self.assertEqual(verdict.kind, "malformed", verdict.account)
+        self.assertIn(why, verdict.account)
+
+    # The kept traces.
+
+    def test_r1_and_its_control_are_accepted(self):
+        for name, text in SOB_TRACES.items():
+            with self.subTest(name):
+                verdict = self.verdict(text)
+                self.assertEqual(verdict.kind, "accepted", verdict.account)
+
+    def test_the_kept_traces_are_of_the_runs_they_name(self):
+        header, records = rows(R1)
+        self.assertEqual(header["family"], "session-open-batch")
+        self.assertEqual(header["scope"]["fault"], "lose-answer")
+        self.assertEqual([row["action"] for row in records][-1], "Settled")
+        self.assertEqual(rows(R1_CONTROL)[0]["scope"]["fault"], "withhold")
+        self.assertEqual(rows(R1_PLANTED)[0]["scope"]["planted"], "undecided-as-refused")
+        # The durable receipt of A's open is read from the store, committed,
+        # while the reply the owner stepped first is unknown.
+        group = next(row for row in records if row["action"] == "GroupCommit")
+        self.assertEqual(group["obs"]["receipts"], ["committed", "committed"])
+        first = next(row for row in records if row["action"] == "OwnerResult")
+        self.assertEqual(first["obs"]["reply"], "unknown")
+
+    # The planted run and coverage.
+
+    def test_the_planted_run_is_refused_by_the_model_without_coverage(self):
+        # model-refused is the verdict of the TLC run without coverage.
+        self.refused_by_model(R1_PLANTED)
+
+    def test_the_planted_refusal_is_the_reply_against_the_receipt(self):
+        # The same run, the reply the owner stepped for A read as unknown
+        # and A resolved from its receipt, as R1 does, is accepted: the
+        # refusal comes from the refused reply of a committed open.
+        _, planted = rows(R1_PLANTED)
+        _, r1 = rows(R1)
+        self.assertEqual(
+            [row["action"] for row in planted[:3]], [row["action"] for row in r1[:3]]
+        )
+        self.assertEqual(planted[3]["obs"]["reply"], "refused")
+        self.assertEqual(planted[2]["obs"]["receipts"][0], "committed")
+
+    def test_a_legal_run_without_the_lost_answer_lacks_coverage(self):
+        # A's answer arrives: no resolution. Legal, but R1's race is not
+        # exercised.
+        def answered(_, records):
+            a_op = records[0]["obs"]["op"]
+            for row in [r for r in records if r["obs"].get("op") == a_op]:
+                resolution = row["action"] in ("ResolveAsk", "Resolve")
+                if resolution or row["obs"].get("reply") == "unknown":
+                    records.remove(row)
+            renumbered(records)
+
+        self.assertEqual(self.verdict(edited(R1, answered)).kind, "coverage-refused")
+
+    def test_r1_named_as_the_control_lacks_the_fence(self):
+        def control(header, _):
+            header["scope"].update(replay="r1-withheld-open", fault="withhold")
+
+        self.assertEqual(self.verdict(edited(R1, control)).kind, "coverage-refused")
+
+    # Every observation of every record.
+
+    def test_every_observation_deleted_is_refused(self):
+        for name, text in SOB_TRACES.items():
+            _, records = rows(text)
+            for index, record in enumerate(records):
+                for key in record["obs"]:
+                    with self.subTest(trace=name, record=index, action=record["action"], key=key):
+
+                        def drop(_, records, index=index, key=key):
+                            records[index]["obs"].pop(key)
+
+                        self.malformed(edited(text, drop), "observes")
+
+    def test_every_observation_corrupted_is_refused_by_the_model(self):
+        for name, text in SOB_TRACES.items():
+            _, records = rows(text)
+            for index, record in enumerate(records):
+                for key, value in record["obs"].items():
+                    with self.subTest(trace=name, record=index, action=record["action"], key=key):
+
+                        def corrupt(_, records, index=index, key=key, value=value):
+                            records[index]["obs"][key] = corrupted(
+                                key, value, records[index], records
+                            )
+
+                        self.refused_by_model(edited(text, corrupt))
+
+    # Dropped, reordered, truncated records.
+
+    def test_every_record_dropped_is_refused(self):
+        for name, text in SOB_TRACES.items():
+            _, records = rows(text)
+            for index, record in enumerate(records):
+                with self.subTest(trace=name, record=index, action=record["action"]):
+
+                    def drop(_, records, index=index):
+                        del records[index]
+                        renumbered(records)
+
+                    changed_text = edited(text, drop)
+                    if record["action"] == "Settled":
+                        self.malformed(changed_text, "truncated")
+                    else:
+                        self.refused_by_model(changed_text)
+
+    def test_a_record_dropped_with_its_number_is_refused(self):
+        self.malformed(edited(R1, lambda _, records: records.pop(3)), "is not 0, 1, 2")
+
+    def test_an_answer_stepped_before_the_writer_gave_it_is_refused(self):
+        # The owner's unknown answer of A moved before the group commit: no
+        # answer of A exists yet.
+        def early(_, records):
+            group = next(r for r in records if r["action"] == "GroupCommit")
+            unknown = next(r for r in records if r["obs"].get("reply") == "unknown")
+            records.remove(unknown)
+            records.insert(records.index(group), unknown)
+            renumbered(records)
+
+        self.refused_by_model(edited(R1, early))
+
+    def test_a_resolution_before_it_was_asked_is_refused(self):
+        def early(_, records):
+            ask = next(r for r in records if r["action"] == "ResolveAsk")
+            resolve = next(r for r in records if r["action"] == "Resolve")
+            records.remove(resolve)
+            records.insert(records.index(ask), resolve)
+            renumbered(records)
+
+        self.refused_by_model(edited(R1, early))
+
+    def test_a_committed_reply_applied_before_the_commit_is_refused(self):
+        def early(_, records):
+            group = next(r for r in records if r["action"] == "GroupCommit")
+            reply = next(r for r in records if r["obs"].get("reply") == "committed")
+            records.remove(reply)
+            records.insert(records.index(group), reply)
+            renumbered(records)
+
+        self.refused_by_model(edited(R1, early))
+
+    def test_the_recorded_order_is_followed(self):
+        # Two records of two actors exchanged in the emission order only,
+        # each actor's sequence kept: the owner steps A's unknown answer
+        # before the writer's group commit gave it.
+        def exchanged(_, records):
+            group = next(r for r in records if r["action"] == "GroupCommit")
+            unknown = next(r for r in records if r["obs"].get("reply") == "unknown")
+            self.assertEqual(unknown["ord"], group["ord"] + 1)
+            group["ord"], unknown["ord"] = unknown["ord"], group["ord"]
+
+        self.refused_by_model(edited(R1, exchanged))
+
+    def test_a_trace_cut_before_it_settled_is_refused(self):
+        lines = R1.splitlines()
+        self.malformed("\n".join(lines[:-1]) + "\n", "truncated")
+
+    def test_a_trace_cut_inside_a_record_is_refused(self):
+        self.malformed(R1[:-20], "not JSON")
+
+    def test_a_trace_with_only_its_header_is_refused(self):
+        self.malformed(R1.splitlines()[0] + "\n", "projection onto the model is empty")
+
+    # Identities, not counts.
+
+    def test_a_group_naming_an_operation_never_submitted_is_refused(self):
+        def stranger(_, records):
+            group = next(r for r in records if r["action"] == "GroupCommit")
+            group["obs"]["members"][1] = "1:0:1:9"
+
+        self.refused_by_model(edited(R1, stranger))
+
+    def test_operations_of_another_incarnation_are_refused(self):
+        def stranger(_, records):
+            for row in records:
+                if row["obs"].get("op") == "1:0:1:2":
+                    row["obs"]["op"] = "2:0:1:2"
+
+        self.refused_by_model(edited(R1, stranger))
+
+    def test_a_third_client_is_beyond_the_scope(self):
+        def third(_, records):
+            records[-1]["obs"]["store"].append("r1-c")
+
+        self.malformed(edited(R1, third), "beyond the scope")
+
+    # The header's scope.
+
+    def test_every_scope_value_changed_is_refused(self):
+        header, _ = rows(R1)
+        for key, value in header["scope"].items():
+            with self.subTest(key=key):
+                other = value + 1 if isinstance(value, int) else value + "-other"
+
+                def change(header, _, key=key, other=other):
+                    header["scope"][key] = other
+
+                self.malformed(edited(R1, change), "header")
+
+    def test_a_scope_value_of_another_json_type_is_refused(self):
+        for key, other in (("clients", 2.0), ("capacity", "4096"), ("max_concurrent", True)):
+            with self.subTest(key=key):
+
+                def change(header, _, key=key, other=other):
+                    header["scope"][key] = other
+
+                self.malformed(edited(R1, change), "header")
+
+    def test_a_scope_mixing_two_runs_is_refused(self):
+        def mixed(header, _):
+            header["scope"]["replay"] = "r1-withheld-open"
+
+        self.malformed(edited(R1, mixed), "no run of the family")
+
+    def test_a_missing_scope_key_is_refused(self):
+        self.malformed(
+            edited(R1, lambda header, _: header["scope"].pop("fault")), "scope keys"
+        )
+
+    # Labels the family does not support.
+
+    def test_a_resume_is_refused_by_the_model(self):
+        def resume(_, records):
+            records[0]["obs"].update(creates=False, member=True)
+
+        self.refused_by_model(edited(R1, resume))
+
+    def test_another_lifecycle_command_is_refused_as_unsupported(self):
+        def other(_, records):
+            records[0]["action"] = "SubmitOther"
+            records[0]["obs"] = {"op": records[0]["obs"]["op"]}
+
+        self.malformed(edited(R1, other), "unsupported")
+
+    def test_a_commit_not_in_one_transaction_is_refused_as_unsupported(self):
+        def other(_, records):
+            next(r for r in records if r["action"] == "GroupCommit")["action"] = "GroupCommitOther"
+
+        self.malformed(edited(R1, other), "unsupported")
+
+    def test_a_record_of_another_actor_is_refused(self):
+        def moved(_, records):
+            next(r for r in records if r["action"] == "GroupCommit")["actor"] = "coord"
+
+        self.malformed(edited(R1, moved), "is a record of writer")
+
+    # A check that did not end proves nothing.
+
+    def test_a_timed_out_check_is_inconclusive(self):
+        original = check_trace.run_tlc_process
+
+        def fake(*_args, **_kwargs):
+            return check_trace.TlcRun(None, Inconclusive.VIOLATED, True)
+
+        check_trace.run_tlc_process = fake
+        self.addCleanup(setattr, check_trace, "run_tlc_process", original)
+        self.assertEqual(self.verdict(R1).kind, "inconclusive")
+        self.assertEqual(self.verdict(R1_PLANTED).kind, "inconclusive")
+
+    def test_kept_traces_are_not_updated_unless_every_verdict_holds(self):
+        with tempfile.TemporaryDirectory() as work:
+            fresh, kept = Path(work) / "fresh", Path(work) / "kept"
+            fresh.mkdir()
+            kept.mkdir()
+            (fresh / "r1.ndjson").write_text(R1, encoding="utf-8")
+            (fresh / "r1-control.ndjson").write_text(R1_CONTROL, encoding="utf-8")
+            # The planted run named as accepted: its verdict does not hold.
+            (fresh / "r1-undecided-as-refused.ndjson").write_text(R1, encoding="utf-8")
+            for name in check_trace.SOB_RECORDED:
+                (kept / name).write_text("kept\n", encoding="utf-8")
+            quiet = io.StringIO()
+            with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                code = check_trace.judge_all_recorded(
+                    fresh, ((kept, check_trace.SOB_RECORDED),), update=True
+                )
+            self.assertEqual(code, 1)
+            for name in check_trace.SOB_RECORDED:
+                self.assertEqual((kept / name).read_text(encoding="utf-8"), "kept\n")
 
 
 def verdict_of(text: str) -> str:

@@ -182,12 +182,15 @@ jobs:
         run: python models/check_models.py
       - name: The trace checker refuses what it claims to check
         run: python -B models/test_check_trace.py
-      - name: The kept shard-stop traces are judged as recorded
+      - name: The kept traces are judged as recorded
         run: |
-          python -B models/check_trace.py models/shard-stop/trace/r2.ndjson
+          python -B models/check_trace.py models/shard-stop/trace/r2.ndjson \
+            models/session-open-batch/trace/r1.ndjson \
+            models/session-open-batch/trace/r1-control.ndjson
           python -B models/check_trace.py --expect model-refused \
             models/shard-stop/trace/r2-skip-redrain.ndjson \
-            models/shard-stop/trace/r2-stopped-fails.ndjson
+            models/shard-stop/trace/r2-stopped-fails.ndjson \
+            models/session-open-batch/trace/r1-undecided-as-refused.ndjson
       - name: Model-check every directory of models
         run: |
           set -euo pipefail
@@ -266,12 +269,14 @@ jobs:
           cargo test -p mqttiumd --features test-hooks --locked
       - name: The distribution profile builds
         run: cargo build -p mqttiumd --profile dist --locked
-      # ADR 0072: R2 recorded again under the test-only feature model-trace
-      # must give the kept traces byte for byte, the run accepted by
+      # ADR 0072: R2 and R1 recorded again under the test-only feature
+      # model-trace must give the kept traces byte for byte: R2 accepted by
       # MShardStop, its planted missing re-drain and its failed stopped
-      # record refused by the model. The runner
-      # image provides a JDK; run_tlc.py pins and hash-checks TLC.
-      - name: The shard-stop trace recorded from R2 refines MShardStop
+      # record refused by the model; R1 and its refused control accepted by
+      # MSessionOpenBatch, R1 under the runtime that takes an undecided
+      # answer as refused refused by the model. The runner image provides a
+      # JDK; run_tlc.py pins and hash-checks TLC.
+      - name: The traces recorded from R2 and R1 refine their models
         run: python3 -B models/check_trace.py --record
       # The gate itself needs a quiet machine and is run by hand; its
       # arithmetic, its rule and the packets it writes are checked here.

@@ -1,0 +1,7 @@
+{"family":"session-open-batch","schema":"mqttiumd-trace/v1","scope":{"capacity":4096,"clients":2,"fault":"lose-answer","from":"the coordinator listening, the store fresh","max_concurrent":16,"order":"one thread: emission order","planted":"undecided-as-refused","replay":"r1-lost-open-answer","store":"sqlite","to":"no open left undecided"}}
+{"action":"SubmitOpen","actor":"coord","obs":{"capacity":4096,"client":"r1-a","close_followup":false,"creates":true,"member":false,"op":"1:0:1:1","sessions":0},"ord":1,"seq":0}
+{"action":"SubmitOpen","actor":"coord","obs":{"capacity":4096,"client":"r1-b","close_followup":false,"creates":true,"member":false,"op":"1:0:1:2","sessions":0},"ord":2,"seq":1}
+{"action":"GroupCommit","actor":"writer","obs":{"members":["1:0:1:1","1:0:1:2"],"receipts":["committed","committed"],"store":["r1-a","r1-b"]},"ord":3,"seq":0}
+{"action":"OwnerResult","actor":"coord","obs":{"live":false,"op":"1:0:1:1","reply":"refused","sessions":0},"ord":4,"seq":2}
+{"action":"OwnerResult","actor":"coord","obs":{"live":false,"op":"1:0:1:2","reply":"committed","sessions":1},"ord":5,"seq":3}
+{"action":"Settled","actor":"coord","obs":{"owner":["r1-b"],"pending":false,"sessions":1,"store":["r1-a","r1-b"]},"ord":6,"seq":4}
