@@ -175,6 +175,27 @@ class GroupCommit(unittest.TestCase):
         verdict = check_trace.model_check(past_checks(edited(R3, without)))
         self.assertEqual(verdict.kind, "model-refused", verdict.account)
 
+    def test_r3s_inputs_are_compared_in_their_order(self):
+        # Shard 1's two effects exchanged everywhere they are named: the
+        # same set of inputs, which the model numbers alike, submitted in
+        # the order the replay does not make.
+        swap = {"1:1:1": "1:1:2", "1:1:2": "1:1:1"}
+
+        def walk(value):
+            if isinstance(value, str):
+                return swap.get(value, value)
+            if isinstance(value, list):
+                return [walk(item) for item in value]
+            if isinstance(value, dict):
+                return {key: walk(item) for key, item in value.items()}
+            return value
+
+        def exchanged(_, records):
+            for row in records:
+                row["obs"] = walk(row["obs"])
+
+        self.malformed(edited(R3, exchanged), "in its order")
+
     # The kept traces, the planted run and coverage.
 
     def test_r3_is_accepted(self):
