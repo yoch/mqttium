@@ -1574,6 +1574,16 @@ impl ShardPool {
         COORD_CHANNEL_CAP.saturating_sub(self.shards[shard_idx].tx.queued())
     }
 
+    /// The inline claims each leased session holds in flight, read without
+    /// taking anything.
+    #[cfg(test)]
+    pub(crate) fn leases_in_flight_for_test(&self) -> Vec<(SessionId, u32)> {
+        self.leases
+            .iter()
+            .map(|(session, lease)| (*session, lease.in_flight.load(SyncOrdering::Acquire)))
+            .collect()
+    }
+
     /// A second sender of the coordinator's lane to shard `shard_idx`.
     #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn coordinator_lane_for_test(&self, shard_idx: usize) -> Signalled<CoordToShard> {

@@ -1673,6 +1673,8 @@ impl ConnCore {
         reason = "the refused frame is handed back by value"
     )]
     fn try_send(&self, frame: Write, producer: Producer) -> Result<(), TrySendError<Write>> {
+        #[cfg(test)]
+        let frame = lose_qos1_publish(frame);
         let mut state = match self.outgoing.lock() {
             Ok(guard) => guard,
             Err(_) => return Err(TrySendError::Disconnected(frame)),
@@ -3330,6 +3332,57 @@ impl Connection {
             .collect();
         let ended = state.alive & (ALIVE_IN_TX | ALIVE_WRITTEN_TX) == 0;
         (packets, writes, ended)
+    }
+
+    /// Asks the reactor for one more run of this transport's task and
+    /// waits, at most `patience`, until a run that began after the request
+    /// has ended idle with no frame queued for writing, or the task has
+    /// finished. Settled, everything handed to the transport before the call
+    /// was written and reported, and every byte its reactor had seen read
+    /// and published. A run with nothing to do changes nothing: the
+    /// reactor makes such runs on its own. `Err`: what was still moving.
+    /// The acknowledgements this transport routed to its shard and the
+    /// shard has not taken.
+    #[cfg(test)]
+    pub(crate) fn pending_shard_acks(&self) -> usize {
+        self.core
+            .shard_route
+            .get()
+            .map_or(0, |route| route.acks.pending.load(Ordering::Acquire))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settle_for_test(&self, patience: Duration) -> Result<usize, String> {
+        let started = Instant::now();
+        let mut requests = 0usize;
+        loop {
+            if self.core.link.is_finished() {
+                return Ok(requests);
+            }
+            let (before, _) = self.core.link.settled_runs();
+            self.core.link.notify();
+            requests += 1;
+            loop {
+                if self.core.link.is_finished() {
+                    return Ok(requests);
+                }
+                let (runs, idle) = self.core.link.settled_runs();
+                if runs > before {
+                    let queued = self.core.outgoing.lock().unwrap().queue.len();
+                    if idle && queued == 0 {
+                        return Ok(requests);
+                    }
+                    break;
+                }
+                if started.elapsed() > patience {
+                    return Err(format!("no run of the transport within {patience:?}"));
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            if started.elapsed() > patience {
+                return Err(format!("the transport still moved after {patience:?}"));
+            }
+        }
     }
 
     /// Publishes `written` to the coordinator as the transport publishes a
@@ -5221,6 +5274,30 @@ impl Driven for Task {
     fn finish_hold(&self) -> Option<FinishHold> {
         self.core.finish_hold.lock().ok()?.take()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A defect a test plants in the transports its thread hands frames
+    /// to: the next QoS 1 PUBLISH is written as a PINGRESP, with its
+    /// correlation and its receipt, so the delivery is lost on the wire
+    /// while reported written.
+    pub(crate) static LOSE_NEXT_QOS1_PUBLISH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The planted `LOSE_NEXT_QOS1_PUBLISH`, taken once.
+#[cfg(test)]
+fn lose_qos1_publish(mut frame: Write) -> Write {
+    let qos1_publish = frame
+        .bytes
+        .first()
+        .is_some_and(|first| first >> 4 == 3 && (first >> 1) & 3 == 1);
+    if qos1_publish && LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.replace(false)) {
+        frame.bytes = FrameBytes::from(vec![0xd0, 0x00]);
+        frame.payload = None;
+    }
+    frame
 }
 
 #[cfg(test)]

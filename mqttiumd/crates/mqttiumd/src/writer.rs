@@ -3015,7 +3015,10 @@ impl Member {
     pub(crate) fn owner_lane(&self) -> usize {
         self.owner_idx
     }
+}
 
+#[cfg(test)]
+impl Member {
     /// Its command's operation.
     pub(crate) fn operation(&self) -> OperationId {
         self.command.recipe.get().operation()

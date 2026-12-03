@@ -133,9 +133,23 @@ pub(crate) struct Link {
     dirty: AtomicBool,
     owed: AtomicBool,
     finished: AtomicBool,
+    /// The runs of the task completed so far, and whether the last one
+    /// ended with nothing left to do (`Link::settled_runs`).
+    #[cfg(test)]
+    runs: AtomicU64,
 }
 
 impl Link {
+    /// The runs of the task the reactor completed, and whether the last
+    /// one ended idle: its last turn moved nothing, held no deadline and
+    /// left the task out of the ready line. Bit 0 is the idleness, the
+    /// rest the count.
+    #[cfg(test)]
+    pub(crate) fn settled_runs(&self) -> (u64, bool) {
+        let runs = self.runs.load(Ordering::SeqCst);
+        (runs >> 1, runs & 1 == 1)
+    }
+
     /// Whether both tasks run on one reactor thread.
     #[cfg(all(test, feature = "model-trace"))]
     pub(crate) fn same_reactor(&self, other: &Link) -> bool {
@@ -444,6 +458,8 @@ impl Reactors {
             dirty: AtomicBool::new(false),
             owed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            #[cfg(test)]
+            runs: AtomicU64::new(0),
         })
     }
 
@@ -729,6 +745,8 @@ impl Loop {
             entry.queued = false;
             let was_waiting = entry.waiting;
             let mut ended = None;
+            #[cfg(test)]
+            let mut idle = false;
             let scratch = &mut self.scratch;
             for turn in 0..TURNS {
                 // A panic ends one connection, not every task of the thread.
@@ -737,6 +755,10 @@ impl Loop {
                 match outcome {
                     Ok(done) => {
                         entry.waiting = done.waiting;
+                        #[cfg(test)]
+                        {
+                            idle = !done.progress && !done.waiting;
+                        }
                         if !done.progress {
                             break;
                         }
@@ -790,6 +812,13 @@ impl Loop {
                 (false, true) => self.waiting += 1,
                 (true, false) => self.waiting -= 1,
                 _ => {}
+            }
+            // Only this thread runs the task: a load and a store suffice.
+            #[cfg(test)]
+            {
+                let runs = (entry.link.runs.load(Ordering::SeqCst) >> 1) + 1;
+                let idle = u64::from(idle && !entry.queued);
+                entry.link.runs.store(runs << 1 | idle, Ordering::SeqCst);
             }
             if entry.queued {
                 self.ready.push_back(slot);
@@ -1181,6 +1210,8 @@ impl InlineHarness {
             dirty: AtomicBool::new(false),
             owed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            #[cfg(test)]
+            runs: AtomicU64::new(0),
         });
         shared.send(Message::Register(link.clone(), task));
         Self {
@@ -1503,6 +1534,8 @@ mod tests {
                 dirty: AtomicBool::new(false),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
+                #[cfg(test)]
+                runs: AtomicU64::new(0),
             });
             let task: Box<dyn Driven> = Box::new(Echo {
                 stream,
@@ -1710,6 +1743,8 @@ mod tests {
                 dirty: AtomicBool::new(false),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
+                #[cfg(test)]
+                runs: AtomicU64::new(0),
             });
             shared.send(Message::Register(
                 link,
@@ -1774,6 +1809,8 @@ mod tests {
                 dirty: AtomicBool::new(false),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
+                #[cfg(test)]
+                runs: AtomicU64::new(0),
             });
             shared.send(Message::Register(
                 link.clone(),
