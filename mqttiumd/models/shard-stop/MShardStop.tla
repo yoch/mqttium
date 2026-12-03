@@ -40,7 +40,7 @@ CONSTANTS
 VARIABLES
     sent,
     laneLen,
-    stopRequested,
+    stopAsked,       \* Shards whose `stop` the coordinator stored
     stopFlag,
     stopLost,
     drainPhase,
@@ -55,14 +55,14 @@ VARIABLES
     lateSubmit,      \* The writer took a shard submission after accepting Stop
     outcome          \* "none", "clean", "incomplete"
 
-vars == << sent, laneLen, stopRequested, stopFlag, stopLost, drainPhase,
+vars == << sent, laneLen, stopAsked, stopFlag, stopLost, drainPhase,
            shardStopping, inflight, shardState, fatalPublished, joined,
            joinsDone, writer, closed, lateSubmit, outcome >>
 
 shardVars == << sent, laneLen, stopFlag, stopLost, drainPhase, shardStopping,
                 inflight, shardState, fatalPublished >>
 
-coordVars == << stopRequested, joined, joinsDone, writer, closed,
+coordVars == << stopAsked, joined, joinsDone, writer, closed,
                 lateSubmit, outcome >>
 
 Exited == {"exited_ok", "exited_err", "failed"}
@@ -75,7 +75,7 @@ Lanes == Shards \X Kinds
 Init ==
     /\ sent = [s \in Shards |-> 0]
     /\ laneLen = [s \in Shards |-> 0]
-    /\ stopRequested = FALSE
+    /\ stopAsked = {}
     /\ stopFlag = [s \in Shards |-> FALSE]
     /\ stopLost = [s \in Shards |-> FALSE]
     /\ drainPhase = [s \in Shards |-> "idle"]
@@ -92,31 +92,35 @@ Init ==
 
 \* Coordinator sends a CoordToShard message into the bounded lane of `s`.
 CoordSend(s) ==
-    /\ ~stopRequested
+    /\ stopAsked = {}
     /\ sent[s] < MaxSent
     /\ laneLen[s] < LaneCap
     /\ sent' = [sent EXCEPT ![s] = @ + 1]
     /\ laneLen' = [laneLen EXCEPT ![s] = @ + 1]
-    /\ UNCHANGED << stopRequested, stopFlag, stopLost, drainPhase, shardStopping,
+    /\ UNCHANGED << stopAsked, stopFlag, stopLost, drainPhase, shardStopping,
                     inflight, shardState, fatalPublished >>
     /\ UNCHANGED << joined, joinsDone, writer, closed, lateSubmit, outcome >>
 
-\* ShardPool::shutdown_reporting sets every atomic `stop` outside the lanes.
-CoordRequestStop ==
-    /\ ~stopRequested
-    /\ stopRequested' = TRUE
+\* ShardPool::shutdown_reporting (request_stop) stores each shard's atomic
+\* `stop`, outside the lanes, one shard after the other: a shard may observe
+\* its own stop before the next shard's is stored. The coordinator sends
+\* nothing once it began.
+CoordRequestStop(s) ==
+    /\ s \notin stopAsked
+    /\ stopAsked' = stopAsked \cup {s}
     /\ IF Mutation = "LaneStop" THEN
-           /\ stopFlag' = [s \in Shards |-> laneLen[s] < LaneCap]
-           /\ stopLost' = [s \in Shards |-> laneLen[s] >= LaneCap]
+           /\ stopFlag' = [stopFlag EXCEPT ![s] = laneLen[s] < LaneCap]
+           /\ stopLost' = [stopLost EXCEPT ![s] = laneLen[s] >= LaneCap]
        ELSE
-           /\ stopFlag' = [s \in Shards |-> TRUE]
+           /\ stopFlag' = [stopFlag EXCEPT ![s] = TRUE]
            /\ UNCHANGED stopLost
     /\ UNCHANGED << sent, laneLen, drainPhase, shardStopping, inflight,
                     shardState, fatalPublished >>
     /\ UNCHANGED << joined, joinsDone, writer, closed, lateSubmit, outcome >>
 
-\* DeliveryShardWorker::drain_coord_messages consumes a queued message and
-\* submits its store command on one of its lanes to the writer (request or
+\* DeliveryShardWorker::drain_coord_messages consumes a queued message. It
+\* may submit nothing (most messages, and the test marker of replay R2), or
+\* submit a store command on one of its lanes to the writer (request or
 \* control). A closed lane, or the lane of a writer that is gone, refuses
 \* it: the shard fails (`shard_writer_disconnected`). Otherwise the writer
 \* takes it; after Stop was accepted that is a late submission.
@@ -125,17 +129,18 @@ ShardRecvMsg(s) ==
     /\ drainPhase[s] \in {"idle", "saw_stop"}
     /\ laneLen[s] > 0
     /\ laneLen' = [laneLen EXCEPT ![s] = @ - 1]
-    /\ \E k \in Kinds :
-       IF <<s, k>> \in closed \/ writer = "joined" THEN
-           /\ shardState' = [shardState EXCEPT ![s] = "failed"]
-           /\ UNCHANGED << inflight, lateSubmit >>
-       ELSE
-           /\ inflight' = [inflight EXCEPT ![s] = @ + 1]
-           /\ lateSubmit' = (lateSubmit \/ writer \in {"accepted", "consumed"})
-           /\ UNCHANGED shardState
+    /\ \/ UNCHANGED << inflight, lateSubmit, shardState >>
+       \/ \E k \in Kinds :
+          IF <<s, k>> \in closed \/ writer = "joined" THEN
+              /\ shardState' = [shardState EXCEPT ![s] = "failed"]
+              /\ UNCHANGED << inflight, lateSubmit >>
+          ELSE
+              /\ inflight' = [inflight EXCEPT ![s] = @ + 1]
+              /\ lateSubmit' = (lateSubmit \/ writer \in {"accepted", "consumed"})
+              /\ UNCHANGED shardState
     /\ UNCHANGED << sent, stopFlag, stopLost, drainPhase, shardStopping,
                     fatalPublished >>
-    /\ UNCHANGED << stopRequested, joined, joinsDone, writer, closed, outcome >>
+    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed, outcome >>
 
 \* Non-atomic step 1: try_recv() returns Empty before the worker checks `stop`.
 ShardObserveEmpty(s) ==
@@ -227,24 +232,24 @@ ShardPanic(s) ==
 
 \* ShardPool::shutdown_reporting joins a shard whose thread has finished.
 CoordJoin(s) ==
-    /\ stopRequested
+    /\ stopAsked = Shards
     /\ ~joinsDone
     /\ s \notin joined
     /\ shardState[s] \in Exited
     /\ joined' = joined \cup {s}
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joinsDone, writer, closed, lateSubmit,
+    /\ UNCHANGED << stopAsked, joinsDone, writer, closed, lateSubmit,
                     outcome >>
 
 \* The join phase ends: every shard joined, or the deadline passed (at any
 \* moment: the model does not count time) and the handles of the shards
 \* still running are dropped (`shard_shutdown_deadline`).
 CoordJoinsDone ==
-    /\ stopRequested
+    /\ stopAsked = Shards
     /\ ~joinsDone
     /\ joinsDone' = TRUE
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, writer, closed, lateSubmit,
+    /\ UNCHANGED << stopAsked, joined, writer, closed, lateSubmit,
                     outcome >>
 
 \* finish_threaded journals `writer_stop_requested`; no lane is closed by
@@ -254,7 +259,7 @@ WriterRequestStop ==
     /\ writer = "running"
     /\ writer' = "requested"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* Writer::close_shard_lanes closes one lane (LaneCloser::close, under the
@@ -270,7 +275,7 @@ CloseLane(l) ==
     /\ l \notin closed
     /\ closed' = closed \cup {l}
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, writer, lateSubmit,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, lateSubmit,
                     outcome >>
 
 \* The writer's request lane takes Request::Stop (`writer_stop_accepted`),
@@ -280,7 +285,7 @@ WriterAcceptStop ==
     /\ (closed = Lanes \/ Mutation \in {"OpenLanes", "StopBeforeLastClose"})
     /\ writer' = "accepted"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* The writer reads Stop and answers Stopped (`writer_stop_consumed`).
@@ -288,7 +293,7 @@ WriterConsumeStop ==
     /\ writer = "accepted"
     /\ writer' = "consumed"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* The writer thread ends and is joined (`writer_joined`).
@@ -296,7 +301,7 @@ WriterJoin ==
     /\ writer = "consumed"
     /\ writer' = "joined"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, closed, lateSubmit,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, closed, lateSubmit,
                     outcome >>
 
 \* The writer missed its own deadline, or ended without answering Stop:
@@ -306,7 +311,7 @@ CoordWriterIncomplete ==
     /\ outcome = "none"
     /\ outcome' = "incomplete"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, writer, closed,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed,
                     lateSubmit >>
 
 \* The end of finish_threaded after the writer was joined: `stopped` when
@@ -319,7 +324,7 @@ CoordReport ==
     /\ outcome' = IF joined = Shards \/ Mutation = "CleanOnWriterSuccess"
                   THEN "clean" ELSE "incomplete"
     /\ UNCHANGED shardVars
-    /\ UNCHANGED << stopRequested, joined, joinsDone, writer, closed,
+    /\ UNCHANGED << stopAsked, joined, joinsDone, writer, closed,
                     lateSubmit >>
 
 \* A run with an outcome; a shard left running may still take steps.
@@ -327,7 +332,7 @@ Done == outcome # "none" /\ UNCHANGED vars
 
 Next ==
     \/ \E s \in Shards : CoordSend(s)
-    \/ CoordRequestStop
+    \/ \E s \in Shards : CoordRequestStop(s)
     \/ \E s \in Shards : ShardRecvMsg(s)
     \/ \E s \in Shards : ShardObserveEmpty(s)
     \/ \E s \in Shards : ShardCheckStop(s)
@@ -352,7 +357,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ sent \in [Shards -> 0..MaxSent]
     /\ laneLen \in [Shards -> 0..LaneCap]
-    /\ stopRequested \in BOOLEAN
+    /\ stopAsked \subseteq Shards
     /\ stopFlag \in [Shards -> BOOLEAN]
     /\ stopLost \in [Shards -> BOOLEAN]
     /\ drainPhase \in [Shards -> {"idle", "saw_empty", "saw_stop"}]

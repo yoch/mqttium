@@ -17,6 +17,14 @@ runtime stops the writer after a shard missed its deadline, so the
 invariant is replaced by `WriterStopsAfterJoins`, and the outcome of such
 a run is checked instead (`CleanOnlyWhenAllJoined`).
 
+Lot 14, slice 5, made the model's stop request per shard and let a
+message submit nothing, as the product does, so that a recorded run can be
+checked against it (see "Trace check"): `ShardPool::request_stop` stores
+each shard's flag in turn, so a shard may observe its own stop before the
+next shard's is stored (`CoordRequestStop(s)`; the coordinator sends
+nothing once it began, and joins once every flag is stored), and most
+coordinator messages lead to no store submission (`ShardRecvMsg`).
+
 ## Questions
 
 - Can a full `CoordToShard` lane cause a shutdown stop signal to be lost?
@@ -72,8 +80,8 @@ python ../tools/formal/run_tlc.py --models-dir models/shard-stop
 | Model action | Code | Replay |
 | - | - | - |
 | `CoordSend` | `ShardPool::send_to` | `a_shard_whose_lane_is_full_still_stops` |
-| `CoordRequestStop` | `ShardPool::shutdown_reporting` (`shard.stop.store(true)`) | `a_shard_whose_lane_is_full_still_stops` |
-| `ShardRecvMsg` | `DeliveryShardWorker::drain_coord_messages`, then the shard's submission on its `ShardStoreHandle` lane (refused `Disconnected` once closed) | `a_shard_whose_lane_is_full_still_stops`, `a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop` |
+| `CoordRequestStop` | `ShardPool::request_stop`, called by `ShardPool::shutdown_reporting`: `shard.stop.store(true)`, one shard after the other | `a_shard_whose_lane_is_full_still_stops`, `r2_shards_stop_after_their_last_message_and_the_writer_after_its_accepted_work` (shard 1 stopped before shard 2) |
+| `ShardRecvMsg` | `DeliveryShardWorker::drain_coord_messages`, then possibly the shard's submission on its `ShardStoreHandle` lane (refused `Disconnected` once closed); a message may submit nothing | `a_shard_whose_lane_is_full_still_stops`, `a_shard_left_past_its_deadline_submits_nothing_once_the_writer_accepted_stop` |
 | `ShardObserveEmpty` | `DeliveryShardWorker::drain_coord_messages` (`try_recv() == Empty` before `stop.load`) | `a_shard_drains_a_message_enqueued_between_empty_and_stop` |
 | `ShardCheckStop` | `DeliveryShardWorker::drain_coord_messages` (`stop.load(Acquire)` after `Empty`) | `a_shard_drains_a_message_enqueued_between_empty_and_stop` |
 | `ShardObserveStopDirect` | `DeliveryShardWorker::drain_coord_messages` (`stop_observed = stop.load(Acquire)` on entry) | `a_shard_whose_lane_is_full_still_stops` |
