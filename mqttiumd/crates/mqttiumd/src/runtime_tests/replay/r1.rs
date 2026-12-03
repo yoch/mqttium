@@ -782,8 +782,8 @@ type Records = Rc<RefCell<Vec<String>>>;
 /// R1's actions and the two of the recording: `trace-begin`, and
 /// `trace-settled`, which records the owner's sessions (each client's
 /// session in the coordinator's cache, and the owner's count), whether an
-/// open is still undecided, and the sessions the store holds and its
-/// incarnation, read from its file on a connection of its own, then takes
+/// open is still undecided, and the sessions the store holds, its
+/// incarnation and its last opened epoch, read from its file on a connection of its own, then takes
 /// the records of this thread.
 #[cfg(feature = "model-trace")]
 fn r1_trace_actions(live: &Live, store: std::path::PathBuf, records: &Records) -> Actions {
@@ -823,6 +823,7 @@ fn r1_trace_actions(live: &Live, store: std::path::PathBuf, records: &Records) -
                     "incarnation": crate::model_trace::incarnation(
                         state.ledger.incarnation().get()
                     ),
+                    "epoch": state.ledger.last_opened().get(),
                 });
                 crate::model_trace::emit(|| {
                     Some(crate::model_trace::Record::new(
@@ -847,7 +848,10 @@ fn trace_header(scenario: &str, fault: &str, planted: &str) -> String {
         "schema": crate::model_trace::SCHEMA,
         "family": "session-open-batch",
         "scope": {
-            "clients": 2,
+            // The clients that submit, A then B.
+            "clients": ["r1-a", "r1-b"],
+            // The owner of the coordinator's lifecycle operations.
+            "owner": 0,
             "capacity": crate::writer::SESSIONS,
             // The owner's MAX_CONCURRENT_SESSION_OPENS.
             "max_concurrent": 16,

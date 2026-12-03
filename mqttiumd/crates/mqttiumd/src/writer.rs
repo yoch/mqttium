@@ -1450,8 +1450,14 @@ impl WriterLoop {
         for (idx, lane) in lanes.iter_mut().enumerate() {
             let mut woke = false;
             while let Some(reply) = lane.pending_control.pop_front() {
+                #[cfg(feature = "model-trace")]
+                let traced = trace_transfer(idx, &reply);
                 match lane.cctx.try_send(reply) {
-                    Ok(()) => woke = true,
+                    Ok(()) => {
+                        #[cfg(feature = "model-trace")]
+                        crate::model_trace::emit(|| traced);
+                        woke = true;
+                    }
                     Err(TrySendError::Full(reply)) => {
                         stalled = true;
                         lane.pending_control.push_front(reply);
@@ -1560,6 +1566,13 @@ impl WriterLoop {
                                 Err(TryRecvError::Disconnected) => break,
                             }
                         }
+                        #[cfg(feature = "model-trace")]
+                        crate::model_trace::emit(|| {
+                            Some(trace_group_taken(lc_batch.iter().map(|(_, command)| {
+                                let recipe = command.recipe.get();
+                                (recipe.operation(), trace_is_open(recipe))
+                            })))
+                        });
                         #[cfg(test)]
                         let withheld = lifecycle_withheld(&mut lc_batch);
                         lifecycle_group_responses_into(
@@ -1580,19 +1593,16 @@ impl WriterLoop {
                         );
                         worker_has_expiring
                             .store(store.has_expiring_publications(), Ordering::Release);
-                        #[cfg(feature = "model-trace")]
-                        for answer in &lane.pending_control {
-                            if let ControlResponse::Lifecycle {
-                                operation, reply, ..
-                            } = answer
-                            {
-                                crate::model_trace::emit(|| Some(trace_answer(*operation, reply)));
-                            }
-                        }
                         let mut woke = false;
                         while let Some(reply) = lane.pending_control.pop_front() {
+                            #[cfg(feature = "model-trace")]
+                            let traced = trace_transfer(idx, &reply);
                             match lane.cctx.try_send(reply) {
-                                Ok(()) => woke = true,
+                                Ok(()) => {
+                                    #[cfg(feature = "model-trace")]
+                                    crate::model_trace::emit(|| traced);
+                                    woke = true;
+                                }
                                 Err(TrySendError::Full(reply)) => {
                                     lane.pending_control.push_front(reply);
                                     any_control_pending = true;
@@ -1668,8 +1678,14 @@ impl WriterLoop {
                                 *duplicate_control = Some(reply.clone());
                             }
                         }
+                        #[cfg(feature = "model-trace")]
+                        let traced = trace_transfer(idx, &reply);
                         match lane.cctx.try_send(reply) {
-                            Ok(()) => lane.wake.wake(),
+                            Ok(()) => {
+                                #[cfg(feature = "model-trace")]
+                                crate::model_trace::emit(|| traced);
+                                lane.wake.wake();
+                            }
                             Err(TrySendError::Full(reply)) => {
                                 lane.pending_control.push_back(reply);
                                 any_control_pending = true;
@@ -3239,6 +3255,45 @@ fn trace_lifecycle_request(store: &StoreBackend, effect: &Effect) -> Option<Trac
     }
 }
 
+/// The record of the lifecycle commands the writer took from the
+/// coordinator's control lane for one store call (`GroupTaken`), in lane
+/// order, before any test fault takes one out: `GroupTakenOther` unless
+/// they are session opens.
+#[cfg(feature = "model-trace")]
+fn trace_group_taken(
+    members_of: impl Iterator<Item = (OperationId, bool)>,
+) -> crate::model_trace::Record {
+    let mut opens = true;
+    let mut members = Vec::new();
+    for (operation, open) in members_of {
+        opens &= open;
+        members.push(crate::model_trace::operation(operation));
+    }
+    let label = if opens {
+        "GroupTaken"
+    } else {
+        "GroupTakenOther"
+    };
+    crate::model_trace::Record::new(
+        crate::model_trace::Actor::Writer,
+        label,
+        json!({"members": members}),
+    )
+}
+
+/// The record of an answer the coordinator's control lane took from the
+/// writer, when it is one of a lifecycle command: emitted once the lane
+/// accepted it, on its first try or a later one.
+#[cfg(feature = "model-trace")]
+fn trace_transfer(idx: usize, reply: &ControlResponse) -> Option<crate::model_trace::Record> {
+    match reply {
+        ControlResponse::Lifecycle {
+            operation, reply, ..
+        } if idx == 0 => Some(trace_answer(*operation, reply)),
+        _ => None,
+    }
+}
+
 /// The record of an answer of a lifecycle command the writer hands to the
 /// owner's lane (`Answer`), as it hands it: a lost answer reads unknown.
 #[cfg(feature = "model-trace")]
@@ -4117,17 +4172,18 @@ fn control_response(
             let failed = fail_lifecycle_medium(store, hooks, effect.effect());
             #[cfg(feature = "model-trace")]
             let traced = trace_lifecycle_request(store, effect.effect());
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| match traced {
+                Some(TracedLifecycle::Persist(operation, open)) => {
+                    Some(trace_group_taken(std::iter::once((operation, open))))
+                }
+                _ => None,
+            });
             let response =
                 business_response(store, Request::Effect(effect), events, hooks, cancel, state);
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| trace_lifecycle_served(store, traced, &response));
-            #[cfg(feature = "model-trace")]
-            crate::model_trace::emit(|| match (traced, &response) {
-                (Some(TracedLifecycle::Persist(operation, _)), Response::Store { reply, .. }) => {
-                    Some(trace_answer(operation, reply))
-                }
-                _ => None,
-            });
+
             #[cfg(feature = "test-hooks")]
             if failed && let StoreBackend::Durable(sqlite) = store {
                 sqlite.set_durability(mqttiumd_store_api::Durability::Available);
