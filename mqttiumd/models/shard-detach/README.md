@@ -95,7 +95,8 @@ with the next generation attached and nothing pending, witnessing every
 action of the model, a detach the shard took while the ACK it had not
 stepped still held its credit (`DetachWhileAckPending`), and the ACK
 published before the task pushed the DISCONNECT the coordinator took
-(`DisconnectAfterAck`). MShardDetach has `CoordRemovePeer`: the
+(`DisconnectAfterAck`), the checker requiring that push, then the
+coordinator's take, then its closing store. MShardDetach has `CoordRemovePeer`: the
 coordinator removes the old peer only once the detach is complete, and
 attaches the next generation only once that peer left the table. Three
 planted runs are refused by the model without coverage: the shard reads a
@@ -107,7 +108,8 @@ the closing task finished and enqueues the detach, the task setting
 released by `ShardPool::after_detach_enqueued`), at its `SendDetach`; the
 coordinator reads the detach complete at once and removes the peer
 (`removed-before-detached`: `ShardPool::planted_detach_completed`), at its
-`PeerRemoved`. All three plants are `cfg(test)`. Nothing is established
+`PeerRemoved`. Completion is sampled after peer removal. The planted
+early-removal fixture is refused when that sample is false. All three plants are `cfg(test)`. Nothing is established
 about another schedule, K >= 2, TLS, QoS 2 (`PubrelPending`), a write the
 shard refuses, a generation taken over while the old one is attached, or
 the guards of the pinned `Runtime::finish_close` themselves (below).
@@ -143,10 +145,12 @@ shard queued under the output lock, taken by the task under it),
 inbox and the shard took), `closing` (stored by the coordinator, read by
 the task before it ended), `finished` (stored by `retire`, loaded where
 the coordinator sends the detach), `detach` and `attach` (the shard's lane)
-and `detached` (the completion flag, stored by the shard, loaded where the
-coordinator removes the peer), and the sections `rd:<n>` of the
+and `detached` (the completion flag, stored by the shard, sampled by the
+coordinator after it removed the peer), and the sections `rd:<n>` of the
 connection's lock of its lanes towards the coordinator, counted under it,
-in which the task pushed the DISCONNECT and the coordinator took it. A
+in which the task pushed the DISCONNECT and the coordinator took it; the
+checker requires the push, then the take in a later section, then
+`MarkClosing` after the take on the coordinator's thread. A
 cause is named exactly where the load read the value it stands for: a
 `SendDetach`, `PeerRemoved` or `IoFinish` that read its flag clear names
 none, and the checker requires the name exactly when the flag is set.
@@ -162,7 +166,7 @@ its record observed.
 | `IncomingTaken` | coord | `ConnCore::drain_incoming`, a take that holds the DISCONNECT, under the lanes' lock (`rd`) | stutter | the connection |
 | `MarkClosing` | coord | `ConnCore::mark_closing`, its first store | `CoordMarkClosing` | sends `closing` |
 | `SendDetach` | coord | `ShardPool::detach_session`, after `send_to`; `finished` loaded at its top, before the enqueue | `CoordSendDetach` | the task's `finished` loaded before the enqueue |
-| `PeerRemoved` | coord | `Connection::terminal_observed_ns`, whose one call follows `finish_close`'s removal of the peer | `CoordRemovePeer` | the detach's completion loaded there |
+| `PeerRemoved` | coord | `Connection::terminal_observed_ns`, whose one call follows `finish_close`'s removal of the peer | `CoordRemovePeer` | the detach's completion, sampled after the peer's removal |
 | `AttachRequest` | coord | `ShardPool::attach_session` of the next generation | stutter: `completed`, the peer removed | the detach's completion loaded there |
 | `IoAck` | io | `ConnCore::push_incoming_batch`, after the push | `IoPublishAck` | the ACKs holding credit |
 | `IoIncoming` | io | `ConnCore::push_incoming_batch`, the DISCONNECT pushed towards the coordinator, under the lanes' lock (`rd`) | stutter; `DisconnectAfterAck` if the ACK was published | the connection |
@@ -181,10 +185,14 @@ its record observed.
 own loads of `finished` and of the detach's completion (its guards) are not
 recorded. The records load the same flags in its callees: `finished` at
 the top of `detach_session`, before the enqueue, and the completion in
-`Connection::terminal_observed_ns`, right after the peer's removal; a run
-that drops either guard reads the flag clear there unless the transition
-happened in between, in which case its order is the one the guard
-enforces. The closing guard of
+`Connection::terminal_observed_ns`, right after the peer's removal. A run
+that drops the `finished` guard reads the flag clear before the enqueue
+unless the task finished first, in which case its order is the one the
+guard enforces. Completion is sampled after peer removal. The planted
+early-removal fixture is refused when that sample is false; a removal
+before the detach completed whose shard completes it before the sample is
+recorded `detached: true` and not refused (the shard's flag is not sampled
+before the removal). The closing guard of
 `ConnCore::try_send` keeps no value: a shard write is not bound to the
 `closing` it read, so `WriteWhileClosing` is not refused by a trace (only
 by the model configuration); `IgnoreTerminal` is not planted. The model's
@@ -202,8 +210,8 @@ kept `trace/detach.ndjson`, `trace/detach-ignore-finish-inflight.ndjson`,
 (`models/test_trace_shard_detach.py`): every observation deleted or
 corrupted (a flag bound to its cause also corrupted with the cause
 dropped), every record dropped, every step exchanged with its next on its
-thread but the two publications and the coordinator's take of the
-DISCONNECT with its closing store, a cut trace, every scope value, the
+thread but the two publications, a DISCONNECT taken in a section before
+its push, a closing store before the DISCONNECT's take, a cut trace, every scope value, the
 map's bad traces (a write after the task ended, a detach while the ACK
 holds its credit or a terminal input is queued, a detach of another
 generation, an attach before the detach completed, a detach enqueued

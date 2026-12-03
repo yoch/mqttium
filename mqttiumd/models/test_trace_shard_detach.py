@@ -241,10 +241,9 @@ class ShardDetach(unittest.TestCase):
 
     def test_every_step_exchanged_with_the_next_on_its_thread_is_refused(self):
         # The model does not order the task's two publications into the
-        # shard's inbox (each before the task ends), nor the coordinator's
-        # take of the DISCONNECT and its closing store: those exchanges
-        # cannot be refused.
-        unordered = ({"IoAck", "IoWritten"}, {"IncomingTaken", "MarkClosing"})
+        # shard's inbox (each before the task ends): that exchange cannot
+        # be refused.
+        unordered = ({"IoAck", "IoWritten"},)
         _, records = rows()
         for actor in {row["actor"] for row in records}:
             steps = of(records, actor)
@@ -326,6 +325,25 @@ class ShardDetach(unittest.TestCase):
             self.verdict(edited(lambda _, records: moved(records, "IoAck", "IoIncoming"))).kind,
             "coverage-refused",
         )
+
+    def test_a_disconnect_taken_before_its_push_is_refused(self):
+        # The sections of the push and of the take exchanged.
+        def reversed_sections(_, records):
+            pushed = next(row for row in records if row["action"] == "IoIncoming")
+            taken = next(row for row in records if row["action"] == "IncomingTaken")
+            pushed["sync"], taken["sync"] = taken["sync"], pushed["sync"]
+
+        self.malformed(edited(reversed_sections), "not after its push")
+
+    def test_a_closing_store_before_the_disconnect_is_taken_is_refused(self):
+        def early(_, records):
+            mine = of(records, COORD)
+            first, second = mine[0], mine[1]
+            assert (first["action"], second["action"]) == ("IncomingTaken", "MarkClosing")
+            for key in ("seq", "ord"):
+                first[key], second[key] = second[key], first[key]
+
+        self.malformed(edited(early), "does not follow the DISCONNECT's take")
 
     def test_the_lanes_sections_are_required(self):
         def cleared(_, records):

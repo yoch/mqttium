@@ -42,6 +42,9 @@ _FRAME = re.compile(rf"({_N}):({_N}):({_N})@({_N}):({_N})")
 _CANCEL = re.compile("cancel:(?:old|new)")
 _FINISHED = re.compile("finished:(?:old|new)")
 _BOUND = {"none": 0, "old": 1, "new": 2}
+# The reason each connection of every run is closed for, in the core's
+# order: the old by the takeover, then the new by its client's DISCONNECT.
+_CLOSES = {"old": "session_taken_over", "new": "client_disconnect"}
 # The locks of each role: output, lanes towards the core.
 _LOCKS = {"old": ("ol", "rl"), "new": ("on", "rn")}
 
@@ -213,6 +216,16 @@ def register(ct: ModuleType):
                     raise Malformed(f"core: Collect of {obs['receipt']}, not the next receipt taken")
                 left.pop(0)
                 cut[obs["conn"]] = obs["receipt"][1] == "Failed"
+        # Each connection closed once, for the reason its run sets: the old
+        # by the takeover, the new by its client's DISCONNECT.
+        closes = [
+            (row["obs"]["conn"], row["obs"]["code"])
+            for row in trace.actors[CORE]
+            if row["action"] == "BeginClose"
+        ]
+        if closes != list(_CLOSES.items()):
+            expected = list(_CLOSES.items())
+            raise Malformed(f"closes {closes}, not the expected close reasons {expected}")
         # The core's load of a task's end is recorded once at most.
         finished = [row["obs"]["conn"] for row in trace.actors[CORE] if row["action"] == "Finished"]
         if len(set(finished)) != len(finished):

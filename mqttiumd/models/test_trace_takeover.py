@@ -220,11 +220,8 @@ class Takeover(unittest.TestCase):
                             # read.
                             self.malformed(changed, "names")
                         elif key == "code":
-                            # Another close than the takeover's: legal, and
-                            # CoreCloseDue is not witnessed by it.
-                            self.assertIn(
-                                self.verdict(changed).kind, ("coverage-refused", "accepted")
-                            )
+                            # Another close than the run's.
+                            self.malformed(changed, "not the expected close reasons")
                         else:
                             self.refused_by_model(changed)
 
@@ -363,11 +360,32 @@ class Takeover(unittest.TestCase):
 
         self.malformed(edited(error), "names")
 
-    def test_an_old_close_for_another_reason_lacks_coverage(self):
+    def test_an_old_close_for_another_reason_is_refused(self):
+        # Legal for the model (CoreCloseOther), not the reason of the run.
         def other(_, records):
             find(records, "BeginClose", "old")["obs"]["code"] = "client_disconnect"
 
-        self.assertEqual(self.verdict(edited(other)).kind, "coverage-refused")
+        self.malformed(edited(other), "not the expected close reasons")
+
+    def test_a_new_close_for_another_reason_is_refused(self):
+        # The new connection's close is its client's DISCONNECT: a keep
+        # alive timeout earns CoreCloseOther all the same, and the run's
+        # expected reason refuses it.
+        def other(_, records):
+            find(records, "BeginClose", "new")["obs"]["code"] = "keep_alive_timeout"
+
+        for text in ACCEPTED.values():
+            self.malformed(edited(other, text), "not the expected close reasons")
+
+    def test_a_drain_shortened_to_its_first_failed_is_refused_by_the_model(self):
+        # The new connection's take of its three Failed receipts holds the
+        # lane's lock: the drain takes all three, its limit being the
+        # lane's capacity. A take of the first alone is refused.
+        def shortened(_, records):
+            drain = find(records, "Drain", "new")
+            drain["obs"]["receipts"] = drain["obs"]["receipts"][:1]
+
+        self.refused_by_model(edited(shortened, WRITING))
 
     def test_a_stop_that_claims_a_reason_already_installed_is_refused_by_the_model(self):
         # The old task's End installed its reason first (its lanes section

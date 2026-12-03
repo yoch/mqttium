@@ -335,11 +335,21 @@ the old peer left the table, and the owner's steps of the results, the
 closes and the open, with the session's binding after each. The run
 `takeover-write-in-progress` also witnesses the old task taking a frame,
 reading `cancelled` false, writing it whole and reporting it Complete,
-which the core applies, then taking the next frame, reading `cancelled`
-false and writing it in part when the takeover cancels it: the task ends
-on `cancelled` with that frame checked and not written whole
+which the core applies, then taking the next frame and reading
+`cancelled` false. The fixture observes bytes of the second PUBLISH by
+socket peek. TLC matches cancellation after that frame's write check: the
+task ends on `cancelled` with that frame checked and not written whole
 (`CancelledMidWrite`, mandatory with `TaskTake`, `TaskCheck`, `TaskWrite`
-and `TaskReport` for this run) and fails it.
+and `TaskReport` for this run) and fails it. The trace distinguishes
+takeover from other close causes: the checker requires each fixture's
+expected close reason (`session_taken_over` for the old connection,
+`client_disconnect` for the new), and the model checks which caller first
+installed a terminal record (`inserted` of `StopRecord` and `End`); the
+winning terminal code is not read under the lock (`StopRecord` does not
+record it). Each `Drain` must be the complete batch available in the
+locked lane (the drain's limit is the lane's capacity, WrittenCap, which
+the lane never exceeds), and its applications are validated in FIFO order
+through its first failure.
 The run whose `ConnCore::stop` records the reason before it cancels the
 task and shuts the socket (`ConnCore::planted_record_first`, `cfg(test)`,
 the model's RecordBeforeShutdown) is refused by the model without
@@ -402,10 +412,10 @@ many of each as the scope's; every other record names a submitted frame.
 | - | - | - | - | - |
 | `Submit` | core | `ConnCore::try_send` (a correlated frame of the core), after the enqueue, under the output lock | `CoreSubmit` | the frame, the queue's length |
 | `NewConnect` | core | `ensure_takeover_closing`, before `start_takeover` | `NewConnect` | the old connection |
-| `BeginClose` | core | `Runtime::close`, after the retire code and `mark_closing` | `CoreCloseDue` (reason `session_taken_over`, the peer already closing) or `CoreCloseOther` | the reason |
+| `BeginClose` | core | `Runtime::close`, after the retire code and `mark_closing` | `CoreCloseDue` (reason `session_taken_over`, the peer already closing) or `CoreCloseOther` | the reason, which must be the run's: `session_taken_over` for the old connection, `client_disconnect` for the new |
 | `StopCancel`, `StopShut` | core | `ConnCore::stop`, the core's first, after each step | `CoreStopCancel`, `CoreStopShut` | whether the shutdown succeeded |
 | `StopRecord` | core | `ConnCore::record_traced`, the core's first stop, under the lanes' lock | `CoreStopRecord` | whether this call installed the terminal reason (`get_or_insert_with`) |
-| `Drain` | core | `ConnCore::drain_written`, the correlated Complete and Failed receipts taken, under the lanes' lock | a stutter: the receipts of the lane after none left taken | the receipts |
+| `Drain` | core | `ConnCore::drain_written`, the correlated Complete and Failed receipts taken, under the lanes' lock | a stutter: the complete content of the lane, none left taken | the receipts |
 | `Collect` | core | `Runtime::collect_written`, a receipt applied (Complete or Failed), the next one of the last `Drain`; after a Failed the rest of that take is dropped, and nothing is taken again | `CoreCollect` | the receipt |
 | `Finished` | core | `Runtime::step_retiring`, its load of `finished` returned true, the first time per connection | `CoreSeeFinished` | receives `finished:<role>` |
 | `FinishClose` | core | `Runtime::queue` of the connection's `ConnectionClosed` after `finish_close` removed its peer (`Connection::terminal_observed_ns`); a ConnectionClosed without that removal records nothing | `CoreFinishClose` | the frames the close failed: those whose Failed it queued after the removal; whether the retiring pass's load of the task's `finished` returned true before |
@@ -443,7 +453,8 @@ table, a frame queued on the closing connection, a record before the
 shutdown, a close with a frame outstanding before the core's load of the
 task's flag, a drain repeated before its collect, a receipt taken and
 skipped, the lock sections cleared, an error end naming the cancellation,
-an old close for another reason, a stop claiming a reason the task
+an old or a new close for another reason than the run's, a drain
+shortened to its first Failed, a stop claiming a reason the task
 installed, the write run without its writes), the planted refusal
 repaired into an accepted run, a task ending on an error refused for
 coverage, missing, foreign and cyclic edges, identities, and one fixture

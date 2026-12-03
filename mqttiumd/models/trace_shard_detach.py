@@ -126,6 +126,22 @@ def register(ct: ModuleType):
             count = sum(row["action"] == action for rows in trace.actors.values() for row in rows)
             if count != 1:
                 raise Malformed(f"{count} records {action}, not one")
+        # Push, then take, then closing: the coordinator took the
+        # DISCONNECT in a later section of the lanes' lock than the one the
+        # task pushed it in, and marked the connection closing after it.
+        pushed = next(row for row in trace.actors[IO] if row["action"] == "IoIncoming")
+        coord = [row["action"] for row in trace.actors[COORD]]
+        taken = trace.actors[COORD][coord.index("IncomingTaken")]
+
+        def section(row: dict) -> int:
+            return int(row["sync"][0].split(":")[1])
+
+        if section(taken) <= section(pushed):
+            raise Malformed(
+                f"the DISCONNECT taken in {taken['sync']}, not after its push in {pushed['sync']}"
+            )
+        if "MarkClosing" not in coord[coord.index("IncomingTaken") + 1 :]:
+            raise Malformed("MarkClosing does not follow the DISCONNECT's take")
         # One frame: the delivery's PUBLISH, written once.
         if len(frames) != 1:
             raise Malformed(f"frames {sorted(frames)}: not the one delivery's frame")

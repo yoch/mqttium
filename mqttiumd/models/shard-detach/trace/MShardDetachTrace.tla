@@ -11,15 +11,18 @@
 (* shard; `closing` stored by the coordinator and read by the task before  *)
 (* it ended; `finished` stored by `retire` and loaded by the coordinator  *)
 (* before it enqueues the detach; the detach on the shard's lane; the      *)
-(* detach's completion flag, stored by the shard and loaded where the      *)
-(* coordinator removes the connection's peer; the next attach on the lane; *)
+(* detach's completion flag, stored by the shard and sampled by the        *)
+(* coordinator after it removed the connection's peer (a sample, not a     *)
+(* fence: a completion between the removal and the sample reads set);     *)
+(* the next attach on the lane;                                            *)
 (* the sections (`rd`) of the connection's lock of its lanes towards the   *)
 (* coordinator, in which the task pushed the DISCONNECT and the            *)
 (* coordinator took it. A load names its cause only when it read the flag *)
-(* set. models/check_trace.py turns them into `after`. TLC explores       *)
-(* every interleaving of the three threads that respects their orders and *)
-(* these edges, and accepts the trace if one of them is an execution of    *)
-(* MShardDetach (Mutation "None", Unpublished) under every observation.    *)
+(* set. models/check_trace.py turns them into `after`, and requires the    *)
+(* push, then the take in a later section, then MarkClosing. TLC searches  *)
+(* the interleavings of the three threads that respect their orders and    *)
+(* these edges for one that is an execution of MShardDetach (Mutation      *)
+(* "None", Unpublished) under every observation.                           *)
 (* The shard's write is also a cause: the frame it queued under the output *)
 (* lock, which the task took under that lock before it reported it.        *)
 (*                                                                         *)
@@ -75,7 +78,7 @@ Step(r) ==
              /\ B(ioFinished) = r.finished
              /\ CoordSendDetach
       [] r.label = "PeerRemoved" ->
-             \* The completion loaded at the removal, then the removal.
+             \* The completion as sampled right after the removal; the removal.
              /\ B(completed) = r.detached
              /\ CoordRemovePeer
       [] r.label = "AttachRequest" ->

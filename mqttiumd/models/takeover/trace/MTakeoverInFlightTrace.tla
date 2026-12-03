@@ -25,7 +25,8 @@
 (* CoreCloseDue (its reason `session_taken_over`) or CoreCloseOther,       *)
 (* StopCancel / StopShut / StopRecord CoreStopCancel / CoreStopShut /      *)
 (* CoreStopRecord, Collect CoreCollect (the core's step of a receipt;      *)
-(* Drain, a stutter, is its take of receipts from the lane: `taken` counts *)
+(* Drain, a stutter, is its take of receipts from the lane, the complete   *)
+(* batch the locked lane holds: `taken` counts                             *)
 (* the receipts at the head of the lane the core took and did not apply,   *)
 (* `cut` that it applied a Failed of a plain connection, after which the  *)
 (* rest of that take is dropped), Finished CoreSeeFinished, FinishClose    *)
@@ -95,11 +96,13 @@ Numbers(s) == {s[i] : i \in 1..Len(s)}
 \* What the core's reads of the lanes do to `taken` and `cut`.
 Lane(r) ==
     CASE r.label = "Drain" ->
-             \* The receipts after those the core took already; the take
-             \* before was applied whole.
+             \* The take before was applied whole; this one is the complete
+             \* batch available in the locked lane. Its limit is the lane's
+             \* capacity (`drain_written(.., WRITTEN_SLOTS)`, WrittenCap),
+             \* which the lane never exceeds (LanesFit): a shortened take is
+             \* refused.
              /\ taken[r.g] = 0 /\ ~cut[r.g]
-             /\ Len(written[r.g]) >= Len(r.receipts)
-             /\ SubSeq(written[r.g], 1, Len(r.receipts)) = AsReceipts(r.receipts)
+             /\ written[r.g] = AsReceipts(r.receipts)
              /\ taken' = [taken EXCEPT ![r.g] = Len(r.receipts)]
              /\ UNCHANGED cut
       [] r.label = "Collect" ->
