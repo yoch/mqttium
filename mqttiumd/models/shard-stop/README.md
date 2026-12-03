@@ -165,8 +165,8 @@ only the one named:
   inconsistent observation, a gap in an actor's sequence, emission
   ordinals that are not 1..N in each actor's order and after each cause, a
   cause that no other actor sent or that is sent or received twice, lane
-  messages out of order, no record of a shard, no final outcome record or
-  more than one);
+  messages out of order, no record of a shard, a shard named by anything
+  but an integer of the scope, no final outcome record or more than one);
 - `model-refused`: TLC, without coverage, finds no execution in the
   recorded order that consumes every record and ends in the observed
   outcome and joins with the joined shards' lanes empty and nothing in

@@ -115,28 +115,34 @@ capacity (`writer::SESSIONS`, 4096) and the owner's
 with `Faults = TRUE` and no mutation. The header names the run (`replay`,
 `fault`: `lose-answer` or `withhold`, `planted`: `none` or
 `undecided-as-refused`) and must be one of the three kept runs; it also
-names the client whose answer the fault loses or withholds
-(`fault_client`, `r1-a`).
+names the submitting clients in order (`clients`), the owner of their
+operations (`owner`, 0) and the client whose answer the fault loses or
+withholds (`fault_client`, `r1-a`).
 
 **Identities.** An operation is recorded as
 `<incarnation>:<owner>:<epoch>:<sequence>`, the store's random incarnation
 numbered in order of appearance on the recording thread; a client by its
-client id; a session by its id. Every operation must be of the store's
-incarnation, which `Settled` records (read from the store), before
-anything is numbered: an operation of another incarnation is refused
-before TLC. The checker then numbers operations, clients and sessions in
-order of first appearance; a submission takes `next_op`, and every other
-record is matched to the flight of its operation's number: an operation
-never submitted matches no flight.
+client id; a session by its id. Each number must be a canonical decimal
+integer of at most 64 bits (no sign, no leading zero), so that one
+identity has one spelling. Before anything is numbered, every operation
+must be of the store's incarnation and last opened epoch, which `Settled`
+records (read from the store), and of the scope's owner (0, the
+coordinator), and every client one of the scope's: anything else is
+refused before TLC. The checker then numbers clients in the scope's
+order, operations and sessions in order of first appearance; a
+submission takes `next_op`, and every other record is matched to the
+flight of its operation's number: an operation never submitted matches
+no flight.
 
 **Records and their linearisation points.**
 
 | Record | Actor | Emitted at | Model step | Observed |
 | - | - | - | - | - |
 | `SubmitOpen` | coordinator | `Sink::submit_lifecycle`, the Persist of a session open taken by the control lane | `SubmitBatchOpenOf(c)`; only a fresh batch-safe open (a resume or an exclusive open is refused, not accepted) | operation, client, `creates` (the recipe names no expected session), `member` (the coordinator's session cache), `sessions` (its size), `capacity`, `close_followup` (no Will, expiry on disconnect) |
+| `GroupTaken` | writer | the writer's turn, the lifecycle commands it took from the coordinator's lane for one store call, before a test fault takes one out (and `control_response` for an open served alone) | a stutter: every member submitted, in submission order; the group's members are then each committed in its `GroupCommit` or withheld from it | the members in lane order |
 | `GroupCommit` | writer | `lifecycle_group_responses_into` once the store answered the group (and `control_response` for an open served alone) | `CommitGroup(batch, answered)` of exactly the flights named; which were answered is chosen by TLC and decided by the owner's later records | the members in lane order (required in submission order), each member's durable receipt read from the store after the commit (`DurableStore::established`), the store's sessions (`snapshot`), each as its client, session id and opening operation, which must be the member the group committed for that client |
-| `Withheld` | writer | `lifecycle_answered` (the test fault `withhold`) | a stutter: the flight undecided and unanswered; an open is decided in a group or withheld, once | operation, its receipt read from the store (none) |
-| `Answer` | writer | the writer's turn, each answer of a lifecycle group handed to the owner's lane (and `control_response` for an open served alone) | a stutter: the operation's first answer, once; unknown only for the fault's client and then unanswered in the model, known equal to the owner's knowledge in the model | operation, the reply as the writer hands it (a lost answer reads unknown) |
+| `Withheld` | writer | `lifecycle_answered` (the test fault `withhold`) | a stutter: the flight undecided and unanswered; only an open of the group the writer took last, once | operation, its receipt read from the store (none) |
+| `Answer` | writer | the writer's turn, where the owner's lane accepted an answer of a lifecycle command, on its first try or a later one after a full lane | a stutter. An operation's first answer, once, in the order the writer took the operations: unknown only for the fault's client and then unanswered in the model, known equal to the owner's knowledge in the model. Otherwise the answer of a resolution served | operation and reply of the response the lane took (a lost answer reads unknown) |
 | `OwnerResult` | coordinator | `Runtime::drain_inputs`, the owner's step of a store result of an open it holds, applied | a known reply: `ApplyResultOf(f)`, the reply equal to the owner's knowledge in the model; unknown: a stutter, the flight unanswered | operation, the reply the owner stepped (after the runtime received it), whether the operation is still in flight, the owner's session count (`session_status`) |
 | `ResolveAsk` | coordinator | `Sink::submit_lifecycle`, a `ResolveAndFence` taken by the control lane | `TimeoutAndResolveOf(f)`, only after that operation's answer was read unknown | operation |
 | `Resolve` | writer | `control_response`, a lifecycle `ResolveAndFence` answered | `ResolveIndeterminateOf(f)` | operation, its receipt before and after (read from the store), the outcome replied, the store's sessions |
@@ -145,11 +151,14 @@ never submitted matches no flight.
 The durable receipt and the delivered reply are read apart, from the
 store and where the owner steps it, and compared with the model
 separately: the receipt with the flight's `durable`, the reply with the
-owner's `stage`. Causes: a submitted open is decided in one group or
-withheld, once; its first answer is then handed to the owner once
-(`Answer`), and each resolution gives one more; the owner steps a result
-only when an answer of that operation is pending, and every answer is
-stepped by the end. The stutters named in the table are the only ones. `SubmitOther` (another lifecycle
+owner's `stage`. Causes: the writer takes submitted opens for one store
+call (`GroupTaken`); each is then decided in that group's commit or
+withheld from it, once; its first answer is taken by the owner's lane
+once, in the order the writer took the opens (`Answer`), and each
+resolution served gives one more; the owner steps a result only when an
+answer of that operation is pending, and every answer is stepped by the
+end. The stutters named in the table are the only ones. `SubmitOther`
+(another lifecycle command), `GroupTakenOther` (a group of another
 command) and `GroupCommitOther` (a commit of another command, or of opens
 not in one transaction) are emitted but refused as unsupported.
 
@@ -175,7 +184,10 @@ only, and a timed-out TLC inconclusive. Class `ThirdAudit` refuses the
 traces an audit found accepted: B's answer lost instead of A's, a
 withheld open answered twice, a copy of R1 installed as the control,
 crossed session bindings, an operation of a foreign incarnation, and a
-second `Settled`.
+second `Settled`; class `FourthAudit` refuses A withheld before B was
+submitted, the writer's answers out of the order it took the opens, an
+operation of another owner, non-canonical operation and session ids, and
+another second client.
 
 **Not covered.** Exclusive opens, resumes, takeovers, closes, detaches
 and expiries; `GroupRollback` (no replay); a resolution asked at a

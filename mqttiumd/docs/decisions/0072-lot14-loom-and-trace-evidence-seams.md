@@ -147,9 +147,9 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   traces are recorded from replay R1 and its refused control. What TLC
   establishes for it: R1's run (an open of a group of two whose answer,
   the one of the client the run's fault names, is lost, resolved from its
-  durable receipt) and the control's (an open
-  withheld from its group, fenced and refused), each in its recorded
-  order, are executions of MSessionOpenBatch consistent with every
+  durable receipt) and the control's (A and B taken by the writer in one
+  group, A withheld from it, fenced and refused, B committed), each in its
+  recorded order, are executions of MSessionOpenBatch consistent with every
   recorded observation the check compares (the durable receipt read from
   the store apart from the reply the owner stepped), the safety invariants
   and the observed settled state, witnessing their mandatory actions; and
