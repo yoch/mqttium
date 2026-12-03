@@ -1,6 +1,6 @@
 # 0073 — `Owner::last_step_absorbed`, a hint about the last step only
 
-Status: **Proposed** (2 December 2026). Applies to `mqttiumd-core` (public accessor of `Owner`) and its caller in `mqttiumd` (`runtime.rs`, `drain_inputs`).
+Status: **Accepted** (3 December 2026, by the repository owner; proposed on 2 December 2026). Applies to `mqttiumd-core` (public accessor of `Owner`) and its caller in `mqttiumd` (`runtime.rs`, `drain_inputs`).
 
 ## Context
 

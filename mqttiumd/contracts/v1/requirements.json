@@ -358,6 +358,11 @@
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
       "sha256": "2bb6d1b235e85fd5e893539e7a099c6ae3ff3441fd7b6656e3fc7581cb990ab6"
+    },
+    {
+      "decision": "0073",
+      "path": "docs/decisions/0073-owner-step-absorption-hint.md",
+      "sha256": "f52ec21d6ece9cab2a109031d9ffdb9ced025f1ee9a6b1434e1e4bfdf376729a"
     }
   ],
   "entries": [
