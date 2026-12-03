@@ -191,6 +191,11 @@ jobs:
             models/shard-stop/trace/r2-skip-redrain.ndjson \
             models/shard-stop/trace/r2-stopped-fails.ndjson \
             models/session-open-batch/trace/r1-undecided-as-refused.ndjson
+      - name: The kept real-thread traces are judged
+        run: |
+          python -B models/check_trace.py models/reactor-wake/trace/wake.ndjson
+          python -B models/check_trace.py --expect model-refused \
+            models/reactor-wake/trace/wake-check-outside-lock.ndjson
       - name: Model-check every directory of models
         run: |
           set -euo pipefail

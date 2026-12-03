@@ -1082,5 +1082,8 @@ class Inconclusive(unittest.TestCase):
                 self.assertEqual((kept / name).read_text(encoding="utf-8"), "kept\n")
 
 
+# The families kept in their own modules.
+from test_trace_reactor_wake import ReactorWake  # noqa: E402, F401
+
 if __name__ == "__main__":
     unittest.main()

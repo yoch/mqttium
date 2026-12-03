@@ -125,10 +125,14 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   distorts scheduling. Each record also carries its emission ordinal on its
   thread (`ord`), kept per thread without a lock. The recorded runs are
   deterministic replays whose actors share one thread, where `ord` is the
-  order the steps took, and the check follows that order. A recording of
-  actors on several threads will need explicit synchronisation edges
-  between the threads' buffers; none exists yet.
-- Two families are checked, by one checker, `models/check_trace.py`, each
+  order the steps took, and the check follows that order. A run on real
+  threads records one buffer per thread, handed over at the end of the
+  thread's work; its header's `order` says so, each record names its
+  thread and the lock sections it ran in, and the order between threads
+  is only the one its synchronisation edges give (a cause sent and
+  received, a lock's section and the next), which the checker requires
+  acyclic; TLC explores every interleaving they allow.
+- The families are checked by one checker, `models/check_trace.py`, each
   with its trace specification under `models/<family>/trace/` and its
   design in the README of its model ("Trace check": scope, linearisation
   points, stutters, observations). The first is `shard-stop`
@@ -157,6 +161,16 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   not an execution of the model. To follow R1, the model was extended:
   under `Faults`, any subset of a group's answers may be lost, not only
   all or none. Nothing about another schedule, run or branch.
+- `reactor-wake` (`models/reactor-wake/trace/MWakeTrace.tla`) is recorded
+  on real threads (`wake::tests::trace`): two producers and a consumer of
+  one `Wake` and its lane. What TLC establishes for it: the recorded run
+  has an interleaving, within its threads' orders and edges, that is an
+  execution of MWake consistent with every recorded observation, the
+  safety invariants and the observed final lane and signal, witnessing a
+  coalesced signal and a notification of the blocked consumer; and the
+  run whose consumer tests the signal outside the lock (the model's
+  CheckOutsideLock) is not an execution of the model. Its fixtures are not
+  the same text each time: a fresh recording is judged by its verdict.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory

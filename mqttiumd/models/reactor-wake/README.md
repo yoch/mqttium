@@ -314,6 +314,114 @@ holds anything), although such a task has no deadline of its own since
 record 0046: the tick is then a second way to the same run, not a
 requirement.
 
+## Trace check
+
+Lot 14, slice 5 (ADR 0072 §4): MWake only. A run on real threads is
+recorded under the test-only feature `model-trace` (`src/model_trace.rs`)
+and judged against MWake (Mutation `none`) by `models/check_trace.py`
+(the family's code is `models/trace_reactor_wake.py`) and the trace
+specification `trace/MWakeTrace.tla`.
+
+**What it establishes, and only that.** The recorded run of
+`wake::tests::trace::wake_records_a_trace_of_the_reactor_wake_family` (two
+producers publishing one value each through `Signalled::try_send`, one
+consumer draining with `LaneReceiver::drain_into` and waiting with
+`Wake::wait`, each on its own thread) has an interleaving that respects
+each thread's order and the run's synchronisation edges, is an execution
+of MWake with NumProducers 2, MaxPublish 1, LaneCap 4 and PassBudget 4,
+consumes every record, matches every observation below, keeps TypeOK,
+LaneBounded, NoLostWakeup and NoSleepOnSignal, and witnesses every model
+action of a correct run, a signal that coalesced and a notification of a
+consumer blocked in the condvar's wait. The run with the planted
+`PLANTED_CHECK_OUTSIDE_LOCK` (`wake.rs`, `cfg(test)`, MWake's mutant
+CheckOutsideLock: `pending` tested before the lock, no test under it before
+the wait) is refused by the model without coverage, at its first check.
+Nothing is established about another schedule, the stress test
+`no_published_item_waits_for_the_timeout`, the runtime's served loops
+(`runtime.rs`, `writer.rs`, the shard workers) or a branch the run did not
+take.
+
+**The run.** It is ordered by the test without a sleep: producer2 takes the
+Wake's lock once the consumer's first holding of it is over (nothing being
+published, the consumer is in the condvar's wait), producer1 publishes,
+sets `pending` and stops at the lock to notify; producer2 sees `pending`,
+publishes, its signal coalesces, and lets the lock go; producer1 notifies
+the waiting consumer, which relocks, consumes the signal and takes both
+values in one pass, then joins both producers and reads the lane and
+`pending`. The test's own uses of the lock and of `pending` are not
+recorded and order nothing in the trace.
+
+**Collection on real threads.** Each thread installs its own recorder
+(`model_trace::begin_thread`, the component `wake`) and hands its buffer
+over when its work ends (`finish_thread`, returned through the thread's
+join): no lock is taken on the emission path. A record names its `thread`
+(one actor per thread), its `seq` and `ord` on that thread, and `sync`, the
+lock sections it ran in: `wl:<n>` the `n`-th holding of the Wake's lock and
+`ll:<n>` of the lane's lock, counted by the recorded holders under that
+lock (`Inner::sections`, `LaneInner::sections`, fields of the feature
+only). Across threads the only order is: section `n` of a lock before
+section `n + 1`, and a producer's `End` (sending `exit:<producer>`) before
+the consumer's `Join` receiving it. No clock and no counter shared by the
+threads orders them; the order between a producer's swap and the
+consumer's check, outside both locks, is left to TLC and decided by the
+values they read. The header's `order` is `real threads: per-thread order
+and synchronisation edges`.
+
+**Records and their linearisation points.**
+
+| Record | Thread | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Publish` | producer | `LaneSender::try_send`, after the push, under the lane's lock | `ProducerPublish(p)` | the lane's length after (`queued`), section `ll` |
+| `Swap` | producer | `Wake::wake`: the load that read `pending` set, or the swap | `ProducerSwap(p)` | `pending` as read (true: the signal coalesces, no lock) |
+| `Notify` | producer | `Wake::wake`, after `notify_one`, under the lock | `ProducerNotify(p)` | section `wl` |
+| `End` | producer | the end of the producer's work | a stutter: idle, MaxPublish published | sends `exit:<producer>` |
+| `PassNoItems` | consumer | `LaneReceiver::drain_into`, the lane's flag read clear, no lock | `ConsumerPass` with the lane empty | the pass's limit |
+| `Pass` | consumer | `LaneReceiver::drain_into`, after the take, under the lane's lock | `ConsumerPass` | taken, `queued` after, the limit, section `ll` |
+| `Lock` | consumer | `Wake::wait` (and `wait_from`), the lock taken | `ConsumerLock` | section `wl` |
+| `Check` | consumer | `Wake::wait`, the `swap(false)`, before a return or the condvar's wait | `ConsumerCheck` | `pending` as swapped, the section it ran in (none: refused) |
+| `Relock` | consumer | `Wake::wait`, `wait_timeout` returned, the lock taken again | `ConsumerRelock` | `timed_out`, required false; section `wl` |
+| `Join` | consumer | after the producer's thread was joined | a stutter | receives `exit:<producer>` |
+| `Final` | consumer | after both joins: the terminal record | a stutter: both joined | the lane's length and `pending`, read |
+
+`WaitExpired` (a wait whose deadline passed before it blocked) and
+`PassDisconnected` are emitted and refused as unsupported: MWake has no
+timeout and no disconnected lane. `Wake::wake` does not tell the load that
+read `pending` set from a swap that returned true: both linearise as one
+`ProducerSwap` that leaves `pending` set without the lock.
+
+**Verdicts and evidence.** As for the other families
+(`models/shard-stop/README.md`, "Trace check"); a real-thread trace is
+also `malformed` for a thread hosting two actors or a record on another
+thread than its actor's, ordinals not 1..n on a thread, a lock's sections
+not numbered 1..N (a missing edge), a section split over threads or
+interrupted, a cause no other thread sent or received twice, and edges
+that, with each thread's order, form a cycle. A fixture recorded on real
+threads is not the same text each time: `--record` runs
+`wake_records_a_trace_of_the_reactor_wake_family` and
+`wake_records_the_planted_check_outside_the_lock`, requires each fresh
+recording, by its file name, to be of its family and run and to get its
+verdict (`accepted`, `model-refused`), and does not compare it with the
+kept `trace/wake.ndjson` and `trace/wake-check-outside-lock.ndjson`, which
+the selftests use (`models/test_trace_reactor_wake.py`): every observation
+deleted (malformed) or corrupted (refused by the model), every record
+dropped, every step exchanged with its next on its thread (refused, except
+the two joins and the pass with the join of a producer that had ended,
+which the model does not order), a cut trace, every scope value, a
+signal before its publication, one signal consumed twice, a time-out or a
+missing notification taken for the notification, a missing edge, an edge
+to no record, a cycle, a record claimed by two threads, a section split
+over threads, identity edits, an unsupported step, fixtures substituted
+for each other, the planted refusal tied to its check outside the lock,
+and a legal run without a coalesced signal refused for coverage only.
+
+**Not covered.** The single-owner branch of `Wake::wake` (`OWNER_SIGNAL`,
+the alert), `Wake::take`, `try_recv`, `drain_into_deque`, `try_send_drain`,
+the blocking `send`, a time-out or a spurious return of the condvar
+(refused, not accepted), a pass that leaves residue (PassBudget is above
+the values), the runtime's loops that wait on a `Wake`; MReactorWake (held
+debt, the dirty flag, the poll's re-check) and MLaneOwed (both send
+attempts) have no trace check.
+
 ## Correspondence
 
 | Model action | Module | Code | Replay |

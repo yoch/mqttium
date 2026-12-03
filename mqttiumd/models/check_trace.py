@@ -15,9 +15,19 @@ Two families are known, each with its trace specification under
 ("Trace check": scope, linearisation points, stutters, observations):
 ``shard-stop`` (MShardStop, recorded from replay R2) and
 ``session-open-batch`` (MSessionOpenBatch, recorded from replay R1 and its
-refused control). The recorded runs are deterministic replays on one
+refused control). These recorded runs are deterministic replays on one
 thread: each record carries its emission ordinal ``ord``, and the trace is
-followed in that order.
+followed in that order. A family kept in its own module registers itself
+below (``trace_reactor_wake.py``: ``reactor-wake``, MWake). Its runs are on
+real threads (scope ``order``: ``real threads: per-thread order and
+synchronisation edges``): each record names its ``thread`` (one actor per
+thread) and the lock sections ``sync`` it ran in; the only order between
+threads is the one causes and consecutive sections of a lock give, and the
+trace specification follows any interleaving they allow. Such a trace is
+also ``malformed`` for a thread of two actors, ordinals not 1..n on a
+thread, a lock's sections not 1..N, a section split over threads, or a
+cycle; its fixtures are not the same text each time, and ``--record``
+judges a fresh recording without comparing it with the kept one.
 
 A trace gets one of five verdicts:
 
@@ -75,6 +85,7 @@ Standard library only; the pinned TLC jar is located by
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.util
 import json
 import os
@@ -109,12 +120,14 @@ VERDICTS = ("accepted", "model-refused", "coverage-refused", "malformed", "incon
 class Label:
     """What a record of this label carries besides actor, seq, ord and action."""
 
-    actor: str  # "coord", "writer" or "shard"
+    actor: str | re.Pattern  # "coord", "writer", "shard", an actor or a pattern
     obs: frozenset[str]
     shard: bool = False
     kind: bool = False
-    send: str | None = None  # "lane", "exit" or a fixed name
-    recv: str | None = None
+    send: str | re.Pattern | None = None  # "lane", "exit", a fixed name or a pattern
+    recv: str | re.Pattern | None = None
+    # Real threads: the locks whose sections a record may run in.
+    sync: frozenset[str] = frozenset()
 
 
 def _label(actor: str, obs: str = "", **rest) -> Label:
@@ -155,6 +168,11 @@ class Family:
 
 
 RECORD_KEYS = frozenset({"actor", "seq", "ord", "action", "obs"})
+# A record of a run on real threads also names its thread and the lock
+# sections it ran in.
+REAL_KEYS = frozenset({"thread", "sync"})
+REAL_THREADS = "real threads: per-thread order and synchronisation edges"
+_SECTION = re.compile(r"([a-z]+):([1-9][0-9]{0,9})")
 
 
 class Malformed(Exception):
@@ -183,6 +201,13 @@ class Trace:
     scope: dict
     # Each actor's records, in the order of its sequence numbers.
     actors: dict[str, list[dict]]
+    # Real threads: the records each record follows on other threads, by
+    # (actor, 1-based index), from its causes and the lock sections.
+    after: dict[tuple[str, int], set[tuple[str, int]]] = field(default_factory=dict)
+
+    @property
+    def real(self) -> bool:
+        return self.scope.get("order") == REAL_THREADS
 
 
 def _same(actual, expected) -> bool:
@@ -786,10 +811,16 @@ def parse(text: str) -> Trace:
         raise Malformed(f"header: no run of the family, or an unknown planted defect: {varying}")
     if not records:
         raise Malformed("no record: the projection onto the model is empty")
+    real = scope.get("order") == REAL_THREADS
     actors: dict[str, list[dict]] = {}
     for number, row in enumerate(records, 2):
-        _check_record(family, f"line {number}", row)
+        _check_record(family, f"line {number}", row, real)
         actors.setdefault(row["actor"], []).append(row)
+    if real:
+        trace = Trace(family, scope, actors)
+        _real_threads(trace, records)
+        family.check_trace(trace)
+        return trace
     for actor, rows_of in actors.items():
         rows_of.sort(key=lambda row: row["seq"])
         seqs = [row["seq"] for row in rows_of]
@@ -815,14 +846,14 @@ def parse(text: str) -> Trace:
     return trace
 
 
-def _check_record(family: Family, where: str, row: dict) -> None:
+def _check_record(family: Family, where: str, row: dict, real: bool = False) -> None:
     action = row.get("action")
     if action in family.unsupported:
         raise Malformed(f"{where}: {action} is unsupported: {family.unsupported[action]}")
     label = family.labels.get(action) if isinstance(action, str) else None
     if label is None:
         raise Malformed(f"{where}: no model action for label {action!r}")
-    expected = set(RECORD_KEYS)
+    expected = set(RECORD_KEYS | (REAL_KEYS if real else frozenset()))
     for key, present in (
         ("shard", label.shard),
         ("kind", label.kind),
@@ -834,10 +865,27 @@ def _check_record(family: Family, where: str, row: dict) -> None:
     if set(row) != expected:
         raise Malformed(f"{where}: {action} has keys {sorted(row)}, not {sorted(expected)}")
     actor = row["actor"]
+    if real:
+        if row["thread"] != actor or not isinstance(actor, str):
+            raise Malformed(f"{where}: {action} of {actor!r} on thread {row['thread']!r}")
+        sync = row["sync"]
+        if not isinstance(sync, list):
+            raise Malformed(f"{where}: sync {sync!r}")
+        locks = []
+        for section in sync:
+            found = _SECTION.fullmatch(section) if isinstance(section, str) else None
+            if not found or found.group(1) not in label.sync:
+                raise Malformed(f"{where}: {action} in section {section!r}")
+            locks.append(found.group(1))
+        if len(set(locks)) != len(locks):
+            raise Malformed(f"{where}: {action} in two sections of one lock: {sync!r}")
     if label.actor == "shard":
         found = re.fullmatch(r"shard([1-9][0-9]*)", str(actor))
         if not found or int(found.group(1)) != row["shard"]:
             raise Malformed(f"{where}: {action} of actor {actor!r} for shard {row['shard']!r}")
+    elif isinstance(label.actor, re.Pattern):
+        if not isinstance(actor, str) or not label.actor.fullmatch(actor):
+            raise Malformed(f"{where}: {action} is not a record of {actor!r}")
     elif actor != label.actor:
         raise Malformed(f"{where}: {action} is a record of {label.actor}, not {actor!r}")
     _count(f"{where}: seq", row["seq"])
@@ -857,7 +905,9 @@ def _check_record(family: Family, where: str, row: dict) -> None:
         if expected_cause is None:
             continue
         cause = row[side]
-        if expected_cause == "lane":
+        if isinstance(expected_cause, re.Pattern):
+            pattern = expected_cause.pattern
+        elif expected_cause == "lane":
             pattern = rf"lane{row['shard']}:[1-9][0-9]*"
         elif expected_cause == "exit":
             pattern = rf"exit{row['shard']}"
@@ -865,6 +915,85 @@ def _check_record(family: Family, where: str, row: dict) -> None:
             pattern = re.escape(expected_cause)
         if not isinstance(cause, str) or not re.fullmatch(pattern, cause):
             raise Malformed(f"{where}: {action} {side} {cause!r}")
+
+
+def _real_threads(trace: Trace, records: list[dict]) -> None:
+    """The checks of a run on real threads: each thread one actor, its
+    records numbered on it; every cause received sent once by another
+    thread; every lock's sections numbered 1..N, each on one thread and
+    consecutive there; the order the threads and these edges give acyclic.
+    No order between threads is read from anything else."""
+    family = trace.family
+    for actor, rows_of in trace.actors.items():
+        rows_of.sort(key=lambda row: row["seq"])
+        seqs = [row["seq"] for row in rows_of]
+        if seqs != list(range(len(rows_of))):
+            raise Malformed(f"{actor}: sequence {seqs} is not 0, 1, 2, ...")
+        ords = [row["ord"] for row in rows_of]
+        if ords != list(range(1, len(rows_of) + 1)):
+            raise Malformed(f"{actor}: ordinals {ords} on its thread are not 1..n in its sequence")
+    terminals = sum(row["action"] == family.terminal for row in records)
+    if terminals != 1:
+        raise Malformed(f"{terminals} records {family.terminal}: the run has one outcome")
+    last = trace.actors.get(family.terminal_actor)
+    if not last or last[-1]["action"] != family.terminal:
+        raise Malformed(f"the {family.terminal_actor}'s last record is not the outcome: truncated")
+    after: dict[tuple[str, int], set[tuple[str, int]]] = {
+        (actor, index): set()
+        for actor, rows_of in trace.actors.items()
+        for index in range(1, len(rows_of) + 1)
+    }
+    sends: dict[str, tuple[str, int]] = {}
+    sections: dict[str, dict[int, list[tuple[str, int]]]] = {}
+    for actor, rows_of in trace.actors.items():
+        for index, row in enumerate(rows_of, 1):
+            if "send" in row:
+                if row["send"] in sends:
+                    raise Malformed(f"{actor}: {row['send']} sent twice")
+                sends[row["send"]] = (actor, index)
+            for section in row["sync"]:
+                lock, number = section.split(":")
+                sections.setdefault(lock, {}).setdefault(int(number), []).append((actor, index))
+    received: set[str] = set()
+    for actor, rows_of in trace.actors.items():
+        for index, row in enumerate(rows_of, 1):
+            if "recv" not in row:
+                continue
+            cause = row["recv"]
+            if cause not in sends or sends[cause][0] == actor:
+                raise Malformed(f"{actor}: receives {cause}, which no other thread sent")
+            if cause in received:
+                raise Malformed(f"{actor}: {cause} received twice")
+            received.add(cause)
+            after[(actor, index)].add(sends[cause])
+    for lock, numbered in sections.items():
+        if sorted(numbered) != list(range(1, len(numbered) + 1)):
+            raise Malformed(f"lock {lock}: sections {sorted(numbered)}, an edge is missing")
+        for number, members in numbered.items():
+            threads = {actor for actor, _ in members}
+            indices = sorted(index for _, index in members)
+            if len(threads) != 1 or indices != list(range(indices[0], indices[-1] + 1)):
+                raise Malformed(f"lock {lock}: section {number} is not one run of one thread")
+            if number > 1:
+                previous = max(numbered[number - 1], key=lambda member: member[1])
+                if previous[0] != members[0][0]:
+                    after[min(members, key=lambda member: member[1])].add(previous)
+    # Acyclic: each thread's order and the edges.
+    pending = {node: set(edges) for node, edges in after.items()}
+    for actor, index in after:
+        if index > 1:
+            pending[(actor, index)].add((actor, index - 1))
+    done: set[tuple[str, int]] = set()
+    while True:
+        ready = [node for node, edges in pending.items() if edges <= done]
+        if not ready:
+            break
+        for node in ready:
+            done.add(node)
+            del pending[node]
+    if pending:
+        raise Malformed(f"a cycle through {sorted(pending)[:4]}: the edges order no run")
+    trace.after = after
 
 
 def _check_causes(trace: Trace) -> None:
@@ -1057,6 +1186,9 @@ class Fixture:
     family: str
     run: dict
     verdict: str
+    # A run on real threads is not the same text each time: its fresh
+    # recording is judged, and the kept one is not compared with it.
+    stable: bool = True
 
 
 TRACE_DIR = SHARD_STOP.directory / "trace"
@@ -1086,6 +1218,17 @@ SOB_RECORDED = {
 # Every family's kept traces, and the replay tests that record them.
 ALL_RECORDED = ((TRACE_DIR, RECORDED), (SOB_TRACE_DIR, SOB_RECORDED))
 RECORDING_TESTS = ("r2_records", "r1_records")
+
+# Families kept in their own modules: each registers its family, its kept
+# traces and the tests that record them.
+sys.path.insert(0, str(MODELS))
+for _module in ("trace_reactor_wake",):
+    _family, _kept, _recorded, _tests = importlib.import_module(_module).register(
+        sys.modules[__name__]
+    )
+    FAMILIES[_family.directory.name] = _family
+    ALL_RECORDED += ((_kept, _recorded),)
+    RECORDING_TESTS += _tests
 
 
 def judge_recorded(
@@ -1140,12 +1283,12 @@ def judge_all_recorded(
     if failures:
         return 1
     for kept, recorded in sets:
-        for name in recorded:
+        for name, fixture in recorded.items():
             if update:
                 shutil.copy(fresh / name, kept / name)
-            elif not (kept / name).is_file() or (kept / name).read_bytes() != (
-                fresh / name
-            ).read_bytes():
+            elif not (kept / name).is_file() or (
+                fixture.stable and (kept / name).read_bytes() != (fresh / name).read_bytes()
+            ):
                 print(f"FAIL {name}: differs from the kept trace", file=sys.stderr)
                 failures += 1
     return 1 if failures else 0

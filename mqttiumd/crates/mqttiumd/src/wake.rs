@@ -53,6 +53,34 @@ struct Inner {
     ready: Condvar,
     /// Single-owner mode: interrupts the owner's `epoll_wait`.
     alert: Alert,
+    /// `model-trace`: the holdings of `lock` its recorded holders counted,
+    /// each bumped under `lock` (a section `wl:<n>` of a record).
+    #[cfg(feature = "model-trace")]
+    sections: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "model-trace")]
+impl Inner {
+    /// The next section of `lock`, to be called under it.
+    fn section(&self) -> String {
+        format!("wl:{}", self.sections.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// A record of the family `reactor-wake` (`models/reactor-wake/README.md`,
+/// "Trace check"), by the actor its thread was named for.
+#[cfg(feature = "model-trace")]
+fn wake_record(action: &'static str, obs: serde_json::Value) -> crate::model_trace::Record {
+    crate::model_trace::Record::new(crate::model_trace::Actor::Thread, action, obs)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The planted defect of the `reactor-wake` trace check (MWake's
+    /// mutant CheckOutsideLock): `wait` tests `pending` before it takes
+    /// the lock and waits without testing it again.
+    static PLANTED_CHECK_OUTSIDE_LOCK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[derive(Default)]
@@ -83,16 +111,30 @@ impl Wake {
             return;
         }
         if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Swap", serde_json::json!({ "pending": false }))
+            });
             // The waiter checks `pending` under this lock and releases it
             // only by waiting, so the notification cannot fall between its
             // check and its wait.
             let guard = self.0.lock.lock();
             self.0.ready.notify_one();
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Notify", serde_json::json!({})).sync(self.0.section())
+            });
             drop(guard);
             // After `pending` (SeqCst): see `net::reactor::inline_wait`.
             if let Some(alert) = self.0.alert.0.get() {
                 alert();
             }
+        } else {
+            // The load or the swap read `pending` set: the signal coalesces.
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Swap", serde_json::json!({ "pending": true }))
+            });
         }
     }
 
@@ -120,13 +162,32 @@ impl Wake {
         let Ok(mut guard) = self.0.lock.lock() else {
             return true;
         };
+        #[cfg(feature = "model-trace")]
+        let mut held = String::new();
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit_in("wake", || {
+            held = self.0.section();
+            wake_record("Lock", serde_json::json!({})).sync(held.clone())
+        });
         let deadline = now.checked_add(timeout);
         let mut remaining = timeout;
         loop {
             if self.0.pending.swap(false, Ordering::SeqCst) {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit_in("wake", || {
+                    wake_record("Check", serde_json::json!({ "pending": true })).sync(held.clone())
+                });
                 return true;
             }
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Check", serde_json::json!({ "pending": false })).sync(held.clone())
+            });
             if remaining.is_zero() {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit_in("wake", || {
+                    wake_record("WaitExpired", serde_json::json!({})).sync(held.clone())
+                });
                 return false;
             }
             let timed_out;
@@ -134,7 +195,14 @@ impl Wake {
                 Ok((guard, result)) => (guard, result.timed_out()),
                 Err(_) => return true,
             };
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                held = self.0.section();
+                wake_record("Relock", serde_json::json!({ "timed_out": timed_out }))
+                    .sync(held.clone())
+            });
             if timed_out {
+                // The check after the time-out: `Relock` above is refused.
                 return self.0.pending.swap(false, Ordering::SeqCst);
             }
             remaining = match deadline {
@@ -148,25 +216,97 @@ impl Wake {
     /// signal was consumed. A poisoned lock is treated as a signal: the
     /// caller makes another pass and observes the failure at its source.
     pub fn wait(&self, timeout: Duration) -> bool {
+        #[cfg(test)]
+        if PLANTED_CHECK_OUTSIDE_LOCK.with(std::cell::Cell::get) {
+            return self.wait_checked_outside_lock(timeout);
+        }
         let deadline = Instant::now().checked_add(timeout);
         let Ok(mut guard) = self.0.lock.lock() else {
             return true;
         };
+        #[cfg(feature = "model-trace")]
+        let mut held = String::new();
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit_in("wake", || {
+            held = self.0.section();
+            wake_record("Lock", serde_json::json!({})).sync(held.clone())
+        });
         loop {
             if self.0.pending.swap(false, Ordering::SeqCst) {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit_in("wake", || {
+                    wake_record("Check", serde_json::json!({ "pending": true })).sync(held.clone())
+                });
                 return true;
             }
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Check", serde_json::json!({ "pending": false })).sync(held.clone())
+            });
             let remaining = match deadline {
                 Some(deadline) => deadline.saturating_duration_since(Instant::now()),
                 None => timeout,
             };
             if remaining.is_zero() {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit_in("wake", || {
+                    wake_record("WaitExpired", serde_json::json!({})).sync(held.clone())
+                });
                 return false;
             }
             guard = match self.0.ready.wait_timeout(guard, remaining) {
-                Ok((guard, _)) => guard,
+                Ok((guard, _result)) => {
+                    #[cfg(feature = "model-trace")]
+                    crate::model_trace::emit_in("wake", || {
+                        held = self.0.section();
+                        let timed_out = _result.timed_out();
+                        wake_record("Relock", serde_json::json!({ "timed_out": timed_out }))
+                            .sync(held.clone())
+                    });
+                    guard
+                }
                 Err(_) => return true,
             };
+        }
+    }
+
+    /// The planted defect: `pending` is tested before the lock is taken,
+    /// and the wait under the lock does not test it again (MWake's
+    /// CheckOutsideLock). A signal raised between the test and the wait
+    /// is lost until the timeout.
+    #[cfg(test)]
+    fn wait_checked_outside_lock(&self, timeout: Duration) -> bool {
+        loop {
+            let seen = self.0.pending.swap(false, Ordering::SeqCst);
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Check", serde_json::json!({ "pending": seen }))
+            });
+            if seen {
+                return true;
+            }
+            let Ok(guard) = self.0.lock.lock() else {
+                return true;
+            };
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("Lock", serde_json::json!({})).sync(self.0.section())
+            });
+            let Ok((guard, result)) = self.0.ready.wait_timeout(guard, timeout) else {
+                return true;
+            };
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record(
+                    "Relock",
+                    serde_json::json!({ "timed_out": result.timed_out() }),
+                )
+                .sync(self.0.section())
+            });
+            drop(guard);
+            if result.timed_out() {
+                return false;
+            }
         }
     }
 }
@@ -182,6 +322,19 @@ struct LaneInner<T> {
     closed: bool,
     send_waiters: usize,
     recv_waiters: usize,
+    /// `model-trace`: the holdings of the lane's lock its recorded holders
+    /// counted (a section `ll:<n>` of a record).
+    #[cfg(feature = "model-trace")]
+    sections: u64,
+}
+
+#[cfg(feature = "model-trace")]
+impl<T> LaneInner<T> {
+    /// The next section of the lane's lock, held as `self`.
+    fn section(&mut self) -> String {
+        self.sections += 1;
+        format!("ll:{}", self.sections)
+    }
 }
 
 #[derive(Debug)]
@@ -239,6 +392,11 @@ impl<T> LaneSender<T> {
         }
         inner.queue.push_back(value);
         self.shared.has_items.store(true, LaneOrdering::Release);
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit_in("wake", || {
+            let queued = inner.queue.len();
+            wake_record("Publish", serde_json::json!({ "queued": queued })).sync(inner.section())
+        });
         let notify = inner.recv_waiters > 0;
         drop(inner);
         if notify {
@@ -355,6 +513,10 @@ impl<T> LaneReceiver<T> {
     #[inline]
     pub fn drain_into(&self, out: &mut Vec<T>, limit: usize) -> (usize, bool) {
         if limit == 0 || !self.shared.has_items.load(LaneOrdering::Acquire) {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                wake_record("PassNoItems", serde_json::json!({ "limit": limit }))
+            });
             return (0, false);
         }
         let Ok(mut inner) = self.shared.inner.lock() else {
@@ -366,6 +528,20 @@ impl<T> LaneReceiver<T> {
             if !disconnected {
                 self.shared.has_items.store(false, LaneOrdering::Release);
             }
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit_in("wake", || {
+                let action = if disconnected {
+                    "PassDisconnected"
+                } else {
+                    "Pass"
+                };
+                let queued = inner.queue.len();
+                wake_record(
+                    action,
+                    serde_json::json!({ "taken": 0, "queued": queued, "limit": limit }),
+                )
+                .sync(inner.section())
+            });
             return (0, disconnected);
         }
         out.reserve(take);
@@ -376,6 +552,15 @@ impl<T> LaneReceiver<T> {
         }
         let more = !inner.queue.is_empty() || inner.senders == 0;
         self.shared.has_items.store(more, LaneOrdering::Release);
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit_in("wake", || {
+            let queued = inner.queue.len();
+            wake_record(
+                "Pass",
+                serde_json::json!({ "taken": take, "queued": queued, "limit": limit }),
+            )
+            .sync(inner.section())
+        });
         let notify = inner.send_waiters > 0;
         drop(inner);
         if notify {
@@ -520,6 +705,8 @@ pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
             closed: false,
             send_waiters: 0,
             recv_waiters: 0,
+            #[cfg(feature = "model-trace")]
+            sections: 0,
         }),
         not_full: LaneCondvar::new(),
         not_empty: LaneCondvar::new(),
@@ -727,6 +914,188 @@ mod tests {
         }
         for producer in producers {
             producer.join().unwrap();
+        }
+    }
+
+    /// Runs on real threads, recorded for the trace check of MWake
+    /// (`models/reactor-wake/README.md`, "Trace check"). Two producers and
+    /// the consumer, each recording on its own thread; the run is ordered
+    /// without a sleep: producer2 takes the lock once the consumer's first
+    /// holding of it is over (it waits, nothing being published), producer1
+    /// publishes and signals and stops at the lock to notify, producer2
+    /// sees the signal pending, publishes, its signal coalesces, and lets
+    /// the lock go: producer1 notifies the waiting consumer, which takes
+    /// both values in one pass.
+    #[cfg(feature = "model-trace")]
+    mod trace {
+        use super::*;
+        use crate::model_trace::{Cause, begin_thread, emit_in, finish_thread};
+
+        const SLOTS: usize = 4;
+        const BUDGET: usize = 4;
+        const COMPONENTS: &[&str] = &["wake"];
+
+        fn header(planted: &str) -> String {
+            serde_json::json!({
+                "schema": crate::model_trace::SCHEMA,
+                "family": "reactor-wake",
+                "scope": {
+                    "producers": ["producer1", "producer2"],
+                    "consumer": "consumer",
+                    "publish_each": 1,
+                    "lane_cap": SLOTS,
+                    "pass_budget": BUDGET,
+                    "run": "wake-two-producers-coalesced",
+                    "planted": planted,
+                    "from": "a fresh Wake and its empty lane, before the consumer's first pass",
+                    "to": "both producers joined, the lane and the signal read",
+                    "order": "real threads: per-thread order and synchronisation edges",
+                },
+            })
+            .to_string()
+        }
+
+        /// A producer's last record: its thread's end, which the join receives.
+        fn end(name: &str) {
+            emit_in("wake", || {
+                wake_record("End", serde_json::json!({})).send(Cause::Named(format!("exit:{name}")))
+            });
+        }
+
+        fn joined(name: &str) {
+            emit_in("wake", || {
+                wake_record("Join", serde_json::json!({}))
+                    .recv(Cause::Named(format!("exit:{name}")))
+            });
+        }
+
+        fn recorded(planted: bool, name: &str) -> (Vec<u32>, Vec<String>) {
+            let wake = Wake::new();
+            let (lane, receiver) = signalled::<u32>(SLOTS, &wake);
+            let second = lane.clone();
+            let (go, started) = std::sync::mpsc::channel();
+            let first = thread::spawn(move || {
+                begin_thread("producer1", COMPONENTS);
+                started.recv().unwrap();
+                lane.try_send(1).unwrap();
+                end("producer1");
+                finish_thread()
+            });
+            let remote = wake.clone();
+            let other = thread::spawn(move || {
+                begin_thread("producer2", COMPONENTS);
+                // The consumer's first holding of the lock is over: with
+                // nothing published, it ended in the condvar's wait.
+                let held = loop {
+                    let guard = remote.0.lock.lock().unwrap();
+                    if remote.0.sections.load(Ordering::Relaxed) >= 1 {
+                        break guard;
+                    }
+                    drop(guard);
+                    thread::yield_now();
+                };
+                go.send(()).unwrap();
+                while !remote.is_pending() {
+                    thread::yield_now();
+                }
+                second.try_send(2).unwrap();
+                drop(held);
+                end("producer2");
+                finish_thread()
+            });
+            begin_thread("consumer", COMPONENTS);
+            if planted {
+                PLANTED_CHECK_OUTSIDE_LOCK.with(|planted| planted.set(true));
+            }
+            let mut taken = Vec::new();
+            loop {
+                receiver.drain_into(&mut taken, BUDGET);
+                if taken.len() == 2 {
+                    break;
+                }
+                assert!(wake.wait(Duration::from_secs(30)), "a signal was lost");
+            }
+            PLANTED_CHECK_OUTSIDE_LOCK.with(|planted| planted.set(false));
+            let first = first.join().unwrap();
+            joined("producer1");
+            let other = other.join().unwrap();
+            joined("producer2");
+            let queued = queued_in(&receiver.shared);
+            let pending = wake.is_pending();
+            emit_in("wake", || {
+                wake_record(
+                    "Final",
+                    serde_json::json!({ "queued": queued, "pending": pending }),
+                )
+            });
+            let mut lines = vec![header(if planted {
+                "check-outside-lock"
+            } else {
+                "none"
+            })];
+            lines.extend(finish_thread());
+            lines.extend(first);
+            lines.extend(other);
+            if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+                let path = std::path::Path::new(&out).join(name);
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+                eprintln!("trace written to {}", path.display());
+            }
+            (taken, lines)
+        }
+
+        fn actions(lines: &[String], thread: &str) -> Vec<String> {
+            lines[1..]
+                .iter()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|row| row["thread"] == thread)
+                .map(|row| row["action"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        #[test]
+        fn wake_records_a_trace_of_the_reactor_wake_family() {
+            let (taken, lines) = recorded(false, "wake.ndjson");
+            assert_eq!(taken, [1, 2]);
+            assert_eq!(
+                actions(&lines, "consumer"),
+                [
+                    "PassNoItems",
+                    "Lock",
+                    "Check",
+                    "Relock",
+                    "Check",
+                    "Pass",
+                    "Join",
+                    "Join",
+                    "Final"
+                ]
+            );
+            assert_eq!(
+                actions(&lines, "producer1"),
+                ["Publish", "Swap", "Notify", "End"]
+            );
+            assert_eq!(actions(&lines, "producer2"), ["Publish", "Swap", "End"]);
+        }
+
+        #[test]
+        fn wake_records_the_planted_check_outside_the_lock() {
+            let (taken, lines) = recorded(true, "wake-check-outside-lock.ndjson");
+            assert_eq!(taken, [1, 2]);
+            assert_eq!(
+                actions(&lines, "consumer"),
+                [
+                    "PassNoItems",
+                    "Check",
+                    "Lock",
+                    "Relock",
+                    "Check",
+                    "Pass",
+                    "Join",
+                    "Join",
+                    "Final"
+                ]
+            );
         }
     }
 }

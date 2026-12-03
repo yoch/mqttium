@@ -13,12 +13,17 @@
 //! an explicit identifier, named by the sender and by the receiver. A lane
 //! message is `lane<owner>:<n>`, the `n`-th message the coordinator sent on
 //! that shard's lane, counted on each side (the lane is FIFO). Each record
-//! also carries `ord`, its emission ordinal on its thread. Only the
-//! deterministic replays, all actors on one thread, are recorded yet: there
-//! `ord` is the order the actors' steps actually took, and the checker
-//! requires a model path in that order. A run whose actors are on several
-//! threads would need every thread's buffer and explicit synchronisation
-//! edges between them; `ord` orders one thread's records only.
+//! also carries `ord`, its emission ordinal on its thread. In the
+//! deterministic replays, all actors on one thread, `ord` is the order the
+//! actors' steps actually took, and the checker requires a model path in
+//! that order. A run on real threads ([`begin_thread`]) records on each
+//! thread its own buffer, handed over at the end of the thread's work
+//! ([`finish_thread`]); `ord` orders that thread's records only, each
+//! record names its `thread`, and the order between threads is only the
+//! one its synchronisation edges give: a cause sent and received, and the
+//! lock sections a record ran in (`sync`, counted by the lock's holders
+//! under that lock). No clock and no counter shared by the threads orders
+//! them.
 //!
 //! The records, their labels and their observations are those of the design
 //! of each family's check ("Trace check" in `models/shard-stop/README.md`
@@ -42,6 +47,8 @@ pub(crate) enum Actor {
     Writer,
     /// The delivery shard of this owner.
     Shard(u64),
+    /// The actor the emitting thread was named for ([`begin_thread`]).
+    Thread,
 }
 
 /// A cross-actor cause: what the record sends or receives.
@@ -65,6 +72,10 @@ pub(crate) struct Record {
     pub(crate) obs: serde_json::Value,
     pub(crate) send: Option<Cause>,
     pub(crate) recv: Option<Cause>,
+    /// A run on real threads: the lock sections the step ran in, each
+    /// `<lock>:<n>`, the `n`-th holding of that lock counted by its
+    /// holders; section `n` ended before section `n + 1` began.
+    pub(crate) sync: Vec<String>,
 }
 
 #[cfg_attr(not(feature = "model-trace"), allow(dead_code))]
@@ -78,7 +89,13 @@ impl Record {
             obs,
             send: None,
             recv: None,
+            sync: Vec::new(),
         }
+    }
+
+    pub(crate) fn sync(mut self, section: String) -> Self {
+        self.sync.push(section);
+        self
     }
 
     pub(crate) fn shard(mut self, owner: u64) -> Self {
@@ -107,10 +124,14 @@ impl Record {
 #[inline(always)]
 pub(crate) fn emit(_record: impl FnOnce() -> Option<Record>) {}
 
+#[cfg(all(test, feature = "model-trace"))]
+pub(crate) use recording::SCHEMA;
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
-pub(crate) use recording::{SCHEMA, begin, finish, incarnation};
+pub(crate) use recording::{begin, finish, incarnation};
+#[cfg(all(test, feature = "model-trace"))]
+pub(crate) use recording::{begin_thread, finish_thread};
 #[cfg(feature = "model-trace")]
-pub(crate) use recording::{binding, emit, operation};
+pub(crate) use recording::{binding, emit, emit_in, operation};
 
 #[cfg(feature = "model-trace")]
 mod recording {
@@ -119,7 +140,7 @@ mod recording {
     use std::collections::BTreeMap;
 
     /// The schema of a trace's header (ADR 0072 §4).
-    #[cfg(all(test, feature = "test-hooks"))]
+    #[cfg(test)]
     pub(crate) const SCHEMA: &str = "mqttiumd-trace/v1";
 
     /// What one thread recorded since [`begin`].
@@ -133,6 +154,10 @@ mod recording {
         /// Messages sent and received on each shard owner's lane.
         lane_sent: BTreeMap<u64, u64>,
         lane_received: BTreeMap<u64, u64>,
+        /// A run on real threads: this thread's name, which its records
+        /// carry, and the components it records ([`begin_thread`]).
+        thread: Option<String>,
+        components: &'static [&'static str],
     }
 
     thread_local! {
@@ -206,11 +231,56 @@ mod recording {
             .unwrap_or_default()
     }
 
-    fn actor_name(actor: Actor) -> String {
+    /// Installs a recorder on this thread for a run on real threads: its
+    /// records carry `thread`, its sites of `components` record (a site of
+    /// another component, or one emitted with [`emit`], records nothing),
+    /// and [`Actor::Thread`] is named `thread`. Nothing is shared: the
+    /// buffer is handed over by [`finish_thread`], at the end of the
+    /// thread's work, and the order between threads is only the one their
+    /// records name (`send`/`recv`, and the lock sections of `sync`).
+    #[cfg(test)]
+    pub(crate) fn begin_thread(thread: &str, components: &'static [&'static str]) {
+        RECORDER.with(|recorder| {
+            *recorder.borrow_mut() = Some(Recorder {
+                thread: Some(thread.to_owned()),
+                components,
+                ..Recorder::default()
+            });
+        });
+    }
+
+    /// Removes this thread's recorder and returns its records in the order
+    /// this thread emitted them: the hand-over of a thread's buffer.
+    #[cfg(test)]
+    pub(crate) fn finish_thread() -> Vec<String> {
+        RECORDER
+            .with(|recorder| recorder.borrow_mut().take())
+            .map(|recorder| recorder.lines)
+            .unwrap_or_default()
+    }
+
+    /// Records what `record` builds if this thread records `component`
+    /// ([`begin_thread`]). `record` runs under the lock of the step it
+    /// records when the site holds one: a section counter it bumps is
+    /// counted by the lock's holders only.
+    pub(crate) fn emit_in(component: &'static str, record: impl FnOnce() -> Record) {
+        let wanted = RECORDER.with(|recorder| {
+            recorder
+                .borrow()
+                .as_ref()
+                .is_some_and(|recorder| recorder.components.contains(&component))
+        });
+        if wanted {
+            emit(|| Some(record()));
+        }
+    }
+
+    fn actor_name(actor: Actor, thread: Option<&String>) -> String {
         match actor {
             Actor::Coord => "coord".into(),
             Actor::Writer => "writer".into(),
             Actor::Shard(owner) => format!("shard{owner}"),
+            Actor::Thread => thread.cloned().unwrap_or_else(|| "thread".into()),
         }
     }
 
@@ -224,7 +294,7 @@ mod recording {
             let Some(record) = record() else {
                 return;
             };
-            let actor = actor_name(record.actor);
+            let actor = actor_name(record.actor, recorder.thread.as_ref());
             let seq = recorder.seq.entry(actor.clone()).or_insert(0);
             let mut line = serde_json::json!({
                 "actor": actor,
@@ -254,6 +324,10 @@ mod recording {
             }
             if let Some(cause) = record.recv {
                 line["recv"] = name(cause, &mut recorder.lane_received).into();
+            }
+            if let Some(thread) = &recorder.thread {
+                line["thread"] = thread.clone().into();
+                line["sync"] = record.sync.into();
             }
             recorder.lines.push(line.to_string());
         });

@@ -153,9 +153,9 @@ numbered by each side in order (the lane is FIFO). Each thread keeps its
 own buffer, without a lock. The recorded runs are replays whose actors
 share one thread, so `ord` is the order their steps took, and the trace
 specification follows that order only. A recording of actors on several
-threads would need every thread's buffer and explicit synchronisation
-edges between them; no such recording exists yet, and this check does not
-apply to one.
+threads needs every thread's buffer and explicit synchronisation edges
+between them (`models/reactor-wake/README.md`, "Trace check"); this check
+does not apply to one.
 
 **Verdicts.** `check_trace.py` gives one of five, and `--expect` accepts
 only the one named:
