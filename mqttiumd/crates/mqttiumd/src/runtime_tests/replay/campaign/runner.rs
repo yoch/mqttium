@@ -1,0 +1,852 @@
+//! One seed of a campaign: its run, the oracles, the reopen, the
+//! transitions it reached; and the campaigns themselves.
+use super::*;
+use mqttiumd_store_api::{DurableState, SessionState};
+
+/// A defect planted for a whole seed: each oracle is shown to bite on one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in super::super) enum Mutant {
+    None,
+    /// An undecided lifecycle answer is applied as a refusal.
+    UndecidedAsRefused,
+    /// The session change of a lifecycle command whose connection is
+    /// closed is dropped.
+    SuppressClosedSessionChange,
+    /// The journal's `stopped` record fails to be written.
+    StoppedWriteFails,
+    /// The first QoS 1 PUBLISH handed to a transport is lost on the wire
+    /// while reported written.
+    LoseQos1Publish,
+}
+
+/// The named transitions a campaign records per seed.
+pub(super) const TRANSITIONS: [&str; 16] = [
+    "group of more than one committed",
+    "undecided answer",
+    "resolution applied",
+    "connect deadline fired",
+    "session present",
+    "takeover",
+    "will published",
+    "redelivery after resume",
+    "qos1 delivered",
+    "no matching subscribers",
+    "stored at stop",
+    "capacity refusal applied",
+    "ack routed to a shard",
+    "shard panic reported",
+    "time advanced while serving",
+    "reopen resumed a session",
+];
+
+/// What one seed did.
+pub(super) struct SeedOutcome {
+    pub(super) seed: u64,
+    /// The schedules executed: the run, then its reopen if it ran.
+    pub(super) executed: Vec<String>,
+    /// The first failed line, a panic or an oracle's violation.
+    pub(super) failures: Vec<String>,
+    pub(super) transitions: BTreeSet<&'static str>,
+    pub(super) faults: Vec<String>,
+}
+
+/// Clears what a seed planted on this thread.
+struct Planted;
+
+impl Drop for Planted {
+    fn drop(&mut self) {
+        LIFECYCLE_FAULT.with(|planted| planted.borrow_mut().take());
+        WRITER_STEPS.with(|seam| seam.borrow_mut().take());
+        super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(false));
+        super::super::super::SUPPRESS_CLOSED_SESSION_CHANGE.with(|planted| planted.set(false));
+        crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(false));
+    }
+}
+
+fn plant(mutant: Mutant, world: &Shared) {
+    match mutant {
+        Mutant::None => {}
+        Mutant::UndecidedAsRefused => {
+            super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(true));
+        }
+        Mutant::SuppressClosedSessionChange => {
+            super::super::super::SUPPRESS_CLOSED_SESSION_CHANGE.with(|planted| planted.set(true));
+        }
+        Mutant::StoppedWriteFails => world.borrow().events.fail_next_write_for_test("stopped"),
+        Mutant::LoseQos1Publish => {
+            crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(true))
+        }
+    }
+}
+
+/// One run, generated from `seed` or, given `kept`, replayed from it.
+struct Run {
+    world: Shared,
+    wire: SharedWire,
+    result: Result<(), String>,
+    executed: String,
+}
+
+fn one_run(
+    dir: &Path,
+    spec: Spec,
+    seed: u64,
+    kept: Option<&str>,
+    (reopen, carried): (&[String], Wire),
+    mutant: Mutant,
+) -> Run {
+    let wire: SharedWire = Rc::new(RefCell::new(carried));
+    let header = Generator::header(&spec, seed);
+    let schedule = kept.unwrap_or(&header).to_owned();
+    let world = world(dir, &schedule);
+    watch_commits(&wire);
+    plant(mutant, &world);
+    if kept.is_none() {
+        world.borrow_mut().feed = Some(feed(Generator::new(spec, seed, &wire, reopen)));
+    }
+    let actions = actions(&wire);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        try_run(&world, &schedule, &actions)
+    }))
+    .unwrap_or_else(|panic| {
+        let text = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        Err(format!("panic: {text}"))
+    });
+    world.borrow_mut().feed = None;
+    // A lifecycle fault fires once, in the run that planted it, or never.
+    let unfired = LIFECYCLE_FAULT.with(|planted| planted.borrow_mut().take());
+    {
+        let mut wire = wire.borrow_mut();
+        let planted: Vec<String> = wire
+            .planted
+            .iter()
+            .filter(|p| p.starts_with("lose-answer") || p.starts_with("withhold"))
+            .cloned()
+            .collect();
+        if unfired.is_none() {
+            wire.fired.extend(planted);
+        }
+    }
+    let executed = world.borrow().executed_text();
+    Run {
+        world,
+        wire,
+        result,
+        executed,
+    }
+}
+
+/// The seed of the reopen run of `seed`.
+fn reopen_seed(seed: u64) -> u64 {
+    seed ^ 0x5eed_0f2e_0e4e
+}
+
+/// Runs `seed` of `spec` with `mutant`: the generated run, its oracles,
+/// then, when it stopped cleanly, the reopen of its store and the oracles
+/// of that run.
+pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
+    let _planted = Planted;
+    let dir = Directory::new("campaign");
+    let mut outcome = SeedOutcome {
+        seed,
+        executed: Vec::new(),
+        failures: Vec::new(),
+        transitions: BTreeSet::new(),
+        faults: Vec::new(),
+    };
+    let run = one_run(&dir.0, spec, seed, None, (&[], Wire::default()), mutant);
+    outcome.executed.push(run.executed.clone());
+    judge(&run, &dir.0, &mut outcome);
+    let stopped_clean = run.result.is_ok() && run.world.borrow().stop_result.is_some();
+    let carried = run.wire.borrow().carried();
+    drop(run);
+    if !stopped_clean {
+        return outcome;
+    }
+    // The reopen: each persistent session the store holds resumes.
+    let Ok(state) = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.0.join("store.sqlite")) else {
+        outcome
+            .failures
+            .push("the store cannot be inspected after the stop".into());
+        return outcome;
+    };
+    let ids = persistent_ids(&state);
+    if ids.is_empty() {
+        return outcome;
+    }
+    let reopen = Spec {
+        family: Family::Reopen,
+        k: spec.k,
+        faults: false,
+    };
+    let _planted_again = Planted;
+    let run = one_run(
+        &dir.0,
+        reopen,
+        reopen_seed(seed),
+        None,
+        (&ids, carried),
+        Mutant::None,
+    );
+    outcome.executed.push(run.executed.clone());
+    judge(&run, &dir.0, &mut outcome);
+    judge_reopen(&run, &state, &mut outcome);
+    outcome
+}
+
+/// Replays kept schedules (a run and its reopen) on a fresh store, with no
+/// generator: each must execute to its own text.
+pub(super) fn replay_kept(
+    spec: Spec,
+    seed: u64,
+    kept: &[String],
+) -> Vec<(Result<(), String>, String)> {
+    let _planted = Planted;
+    let dir = Directory::new("campaign-kept");
+    let mut done = Vec::new();
+    let mut carried = Wire::default();
+    for (index, text) in kept.iter().enumerate() {
+        let spec = if index == 0 {
+            spec
+        } else {
+            Spec {
+                family: Family::Reopen,
+                k: spec.k,
+                faults: false,
+            }
+        };
+        let run = one_run(&dir.0, spec, seed, Some(text), (&[], carried), Mutant::None);
+        carried = run.wire.borrow().carried();
+        done.push((run.result.clone(), run.executed.clone()));
+    }
+    done
+}
+
+/// The client ids of the active sessions that never expire.
+fn persistent_ids(state: &DurableState) -> Vec<String> {
+    state
+        .sessions
+        .values()
+        .filter(|session| {
+            session.state == SessionState::Active
+                && session.expiry == mqttiumd_contract::session::SessionExpiry::Never
+        })
+        .map(|session| String::from_utf8_lossy(&session.client_id).into_owned())
+        .collect()
+}
+
+/// The payloads the store holds obligations of, by client id.
+fn stored_payloads(state: &DurableState) -> BTreeMap<String, Vec<String>> {
+    let mut stored: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (delivery, obligation) in &state.obligations {
+        let Some(session) = state.sessions.get(&obligation.target) else {
+            continue;
+        };
+        let Some(payload) = state
+            .publications
+            .get(&delivery.publication)
+            .and_then(|publication| state.payloads.get(&publication.payload))
+        else {
+            continue;
+        };
+        stored
+            .entry(String::from_utf8_lossy(&session.client_id).into_owned())
+            .or_default()
+            .push(String::from_utf8_lossy(&payload.bytes).into_owned());
+    }
+    stored
+}
+
+fn journal(dir: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(dir.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The oracles of one run, and the transitions it reached.
+fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
+    if let Err(reason) = &run.result {
+        outcome.failures.push(format!("run: {reason}"));
+    }
+    let world = run.world.borrow();
+    let wire = run.wire.borrow();
+    outcome.faults.extend(wire.planted.iter().cloned());
+    outcome
+        .faults
+        .extend(wire.fired.iter().map(|fired| format!("fired {fired}")));
+    let journal = journal(dir);
+    transitions(&world, &wire, &journal, &run.executed, outcome);
+    if run.result.is_err() {
+        return;
+    }
+    let state = match mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")) {
+        Ok(state) => state,
+        Err(error) => {
+            outcome
+                .failures
+                .push(format!("store unreadable: {error:?}"));
+            return;
+        }
+    };
+    let stored = stored_payloads(&state);
+    if !stored.is_empty() {
+        outcome.transitions.insert("stored at stop");
+    }
+    let mut violations = Vec::new();
+    connack_oracle(&wire, &state, &mut violations);
+    delivery_oracle(&wire, &stored, &mut violations);
+    foreign_oracle(&wire, &mut violations);
+    store_oracle(&wire, &state, &mut violations);
+    if let Some(Err(left)) = &wire.quiescence {
+        violations.push(format!("quiescence: {left}"));
+    }
+    shutdown_oracle(&world, &wire, &journal, &mut violations);
+    outcome.failures.extend(violations);
+}
+
+/// The handles of `client_id`, in the order of their CONNECTs.
+fn handles_of<'w>(wire: &'w Wire, client_id: &str) -> Vec<(&'w String, &'w Handle)> {
+    let mut handles: Vec<_> = wire
+        .handles
+        .iter()
+        .filter(|(_, handle)| handle.client_id == client_id && handle.open.is_some())
+        .collect();
+    handles.sort_by_key(|(_, handle)| handle.open.map(|(_, _, at)| at));
+    handles
+}
+
+/// Session Present and refusals against what the client ids did and what
+/// the store holds.
+fn connack_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>) {
+    for (name, handle) in &wire.handles {
+        let (Some((clean, persistent, opened)), Some((reason, present, _))) =
+            (handle.open, handle.connack)
+        else {
+            continue;
+        };
+        let earlier: Vec<&Handle> = handles_of(wire, &handle.client_id)
+            .into_iter()
+            .map(|(_, other)| other)
+            .filter(|other| other.open.is_some_and(|(_, _, at)| at < opened))
+            .collect();
+        if reason != 0 {
+            let stored = state.sessions.values().any(|session| {
+                session.state == SessionState::Active
+                    && session.client_id == handle.client_id.as_bytes()
+            });
+            let answered_elsewhere = handles_of(wire, &handle.client_id)
+                .iter()
+                .any(|(other, h)| *other != name && h.connack.is_some_and(|(r, _, _)| r == 0));
+            if persistent && stored && !answered_elsewhere {
+                violations.push(format!(
+                    "{name} was refused ({reason:#04x}) but the store holds the session of {}",
+                    handle.client_id
+                ));
+            }
+            continue;
+        }
+        if present && clean {
+            violations.push(format!(
+                "{name} asked a clean start and got Session Present"
+            ));
+        }
+        if present
+            && !earlier
+                .iter()
+                .any(|other| other.open.is_some_and(|(_, p, _)| p))
+        {
+            violations.push(format!(
+                "{name} got Session Present with no earlier persistent open"
+            ));
+        }
+        // A session that a persistent open created and no clean start
+        // ended must be found again.
+        let mut kept = false;
+        for other in &earlier {
+            let (other_clean, other_persistent, _) = other.open.unwrap();
+            if other_clean && !other_persistent {
+                kept = false;
+            }
+            if other.connack.is_some_and(|(r, _, _)| r == 0) {
+                kept = other_persistent;
+            }
+        }
+        if !present && !clean && kept {
+            violations.push(format!(
+                "{name} resumed {} without Session Present though its session was kept",
+                handle.client_id
+            ));
+        }
+    }
+}
+
+/// Whether the subscription `s` held for its session at client event `at`.
+fn held_at(wire: &Wire, s: &Subscription, at: u64) -> bool {
+    let Some((reason, granted)) = s.granted else {
+        return false;
+    };
+    if reason >= 0x80 || granted >= at {
+        return false;
+    }
+    let handle = &wire.handles[&s.handle];
+    let (_, persistent, _) = handle.open.unwrap_or_default();
+    // A later open of the client id sent before the publication: a clean
+    // start ends the session, any open ends a session that lives with its
+    // connection; until its CONNACK, whether it came first is undecided.
+    let opened_at = handle.open.map(|(_, _, at)| at).unwrap_or_default();
+    let reopened = handles_of(wire, &s.client_id)
+        .into_iter()
+        .any(|(name, other)| {
+            name != &s.handle
+                && other.open.is_some_and(|(clean, _, opened)| {
+                    opened > opened_at && opened < at && (clean || !persistent)
+                })
+        });
+    if reopened {
+        return false;
+    }
+    persistent || handle.left.is_none_or(|left| left > at)
+}
+
+/// Every QoS 1 publication acknowledged to its publisher, and every Will
+/// of a lost connection, reaches each subscription that held when it was
+/// sent: read by the client, or stored for its session.
+fn delivery_oracle(
+    wire: &Wire,
+    stored: &BTreeMap<String, Vec<String>>,
+    violations: &mut Vec<String>,
+) {
+    let delivered = |client_id: &str, payload: &str| {
+        handles_of(wire, client_id).iter().any(|(_, handle)| {
+            handle.frames.iter().any(
+                |(_, frame)| matches!(frame, Frame::Publish { payload: p, .. } if p == payload),
+            )
+        })
+    };
+    for publication in &wire.publications {
+        let sent = if publication.will {
+            // A Will is published when its connection, once established,
+            // is lost without a DISCONNECT: the generator loses it by
+            // `shut` only.
+            let handle = &wire.handles[&publication.handle];
+            match handle.left {
+                Some(left)
+                    if shut_by_client(wire, &publication.handle)
+                        && handle.connack.is_some_and(|(r, _, _)| r == 0) =>
+                {
+                    left
+                }
+                _ => continue,
+            }
+        } else {
+            match publication.acked {
+                Some((0x00 | 0x10, _)) if publication.qos == 1 => publication.sent,
+                _ => continue,
+            }
+        };
+        for subscription in &wire.subscriptions {
+            if !matches(&subscription.filter, &publication.topic)
+                || !held_at(wire, subscription, sent)
+            {
+                continue;
+            }
+            let client_id = &subscription.client_id;
+            let handle = &wire.handles[&subscription.handle];
+            let persistent = handle.open.is_some_and(|(_, p, _)| p);
+            // A clean start after the publication discards what was kept.
+            let discarded = handles_of(wire, client_id).iter().any(|(_, other)| {
+                other
+                    .open
+                    .is_some_and(|(clean, _, opened)| clean && opened > sent)
+            });
+            if discarded || delivered(client_id, &publication.payload) {
+                continue;
+            }
+            let kept = stored
+                .get(client_id)
+                .is_some_and(|payloads| payloads.contains(&publication.payload));
+            let connected = handle.left.is_none() && !handle.eof;
+            if persistent && !kept {
+                violations.push(format!(
+                    "{} ({}) to {client_id}: neither delivered nor stored",
+                    publication.payload, publication.topic
+                ));
+            } else if !persistent && connected {
+                violations.push(format!(
+                    "{} ({}) to the connected {client_id}: not delivered after the drain",
+                    publication.payload, publication.topic
+                ));
+            }
+            if publication.acked.is_some_and(|(reason, _)| reason == 0x10) {
+                violations.push(format!(
+                    "{} acknowledged as matching no subscriber, {client_id} subscribed",
+                    publication.payload
+                ));
+            }
+        }
+    }
+}
+
+fn shut_by_client(wire: &Wire, name: &str) -> bool {
+    wire.shut.contains(name)
+}
+
+/// No client reads a publication it did not subscribe to, one that was
+/// never published, or the Will of a client that disconnected normally.
+fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
+    for (name, handle) in &wire.handles {
+        for (read_at, frame) in &handle.frames {
+            let Frame::Publish { topic, payload, .. } = frame else {
+                continue;
+            };
+            let Some(publication) = wire
+                .publications
+                .iter()
+                .find(|p| &p.payload == payload && &p.topic == topic)
+            else {
+                violations.push(format!("{name} read {payload} on {topic}, never published"));
+                continue;
+            };
+            if publication.will && !shut_by_client(wire, &publication.handle) {
+                violations.push(format!(
+                    "{name} read the Will {payload} of a client that disconnected normally"
+                ));
+            }
+            let subscribed = wire.subscriptions.iter().any(|s| {
+                s.client_id == handle.client_id && s.sent < *read_at && matches(&s.filter, topic)
+            });
+            if !subscribed {
+                violations.push(format!(
+                    "{name} ({}) read {payload} on {topic} with no subscription",
+                    handle.client_id
+                ));
+            }
+        }
+    }
+}
+
+/// The store, after the stop, holds what the wire promised: the session
+/// of each client id whose last answered open was persistent, and its
+/// granted subscriptions.
+fn store_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>) {
+    let ids: BTreeSet<&String> = wire.handles.values().map(|h| &h.client_id).collect();
+    for client_id in ids {
+        let handles = handles_of(wire, client_id);
+        let Some((_, last)) = handles
+            .iter()
+            .rev()
+            .find(|(_, h)| h.connack.is_some_and(|(r, _, _)| r == 0))
+        else {
+            continue;
+        };
+        if !last.open.is_some_and(|(_, persistent, _)| persistent) {
+            continue;
+        }
+        // An open sent after the last answered one may have changed it.
+        let last_open = last.open.map(|(_, _, at)| at);
+        if handles
+            .iter()
+            .any(|(_, h)| h.open.map(|(_, _, at)| at) > last_open)
+        {
+            continue;
+        }
+        let Some((session_id, _)) = state.sessions.iter().find(|(_, session)| {
+            session.state == SessionState::Active && session.client_id == client_id.as_bytes()
+        }) else {
+            violations.push(format!("the store lost the session of {client_id}"));
+            continue;
+        };
+        for subscription in &wire.subscriptions {
+            // A clean start sent after the subscription may have ended it.
+            let cleaned = handles.iter().any(|(_, h)| {
+                h.open
+                    .is_some_and(|(clean, _, at)| clean && at > subscription.sent)
+            });
+            if &subscription.client_id != client_id
+                || !subscription
+                    .granted
+                    .is_some_and(|(reason, _)| reason < 0x80)
+                || cleaned
+            {
+                continue;
+            }
+            let routed = state
+                .routes
+                .get(subscription.filter.as_bytes())
+                .is_some_and(|targets| targets.iter().any(|t| t.session == *session_id));
+            if !routed {
+                violations.push(format!(
+                    "the store lost the subscription {} of {client_id}",
+                    subscription.filter
+                ));
+            }
+        }
+    }
+}
+
+/// The shutdown is named, and clean when nothing failed.
+fn shutdown_oracle(
+    world: &World,
+    wire: &Wire,
+    journal: &[serde_json::Value],
+    violations: &mut Vec<String>,
+) {
+    let Some(stopped) = &world.stop_result else {
+        violations.push("the run did not reach its stop".into());
+        return;
+    };
+    let code = stopped.as_ref().err().map(|failure| failure.code);
+    if wire.panicked.is_empty() {
+        if let Some(code) = code {
+            violations.push(format!("a run with no failure stopped with {code}"));
+        }
+        if let Some(Err(failure)) = &world.coord_exit {
+            violations.push(format!("the coordinator failed: {}", failure.code));
+        }
+        if code.is_none() && !journal.iter().any(|row| row["kind"] == "stopped") {
+            violations.push("a clean stop journalled no stopped record".into());
+        }
+    } else if code != Some("delivery_shard_panicked") {
+        violations.push(format!("a shard panicked and the stop reported {code:?}"));
+    }
+}
+
+/// The reopen gives each persistent session back with Session Present and
+/// redelivers what the store kept for it.
+fn judge_reopen(run: &Run, before: &DurableState, outcome: &mut SeedOutcome) {
+    if run.result.is_err() {
+        return;
+    }
+    let wire = run.wire.borrow();
+    let stored = stored_payloads(before);
+    // The reopen's own clients: those carried from the run are not.
+    for (_, handle) in wire
+        .handles
+        .iter()
+        .filter(|(name, _)| name.starts_with('R'))
+    {
+        match handle.connack {
+            Some((0, true, _)) => {
+                outcome.transitions.insert("reopen resumed a session");
+            }
+            other => outcome.failures.push(format!(
+                "reopen: {} answered {other:?}, not Session Present",
+                handle.client_id
+            )),
+        }
+        for payload in stored.get(&handle.client_id).into_iter().flatten() {
+            let read = handle.frames.iter().any(
+                |(_, frame)| matches!(frame, Frame::Publish { payload: p, .. } if p == payload),
+            );
+            if !read {
+                outcome.failures.push(format!(
+                    "reopen: {payload} kept for {} was not redelivered",
+                    handle.client_id
+                ));
+            }
+        }
+    }
+}
+
+fn transitions(
+    world: &World,
+    wire: &Wire,
+    journal: &[serde_json::Value],
+    executed: &str,
+    outcome: &mut SeedOutcome,
+) {
+    let reached = &mut outcome.transitions;
+    for row in journal {
+        match row["kind"].as_str() {
+            Some("store_group") if row["details"]["commands"].as_u64().is_some_and(|n| n > 1) => {
+                reached.insert("group of more than one committed");
+            }
+            Some("store_result_undecided") => {
+                reached.insert("undecided answer");
+            }
+            Some("store_resolved") => {
+                reached.insert("resolution applied");
+            }
+            Some("connection_closed") if row["details"]["code"] == "connect_deadline" => {
+                reached.insert("connect deadline fired");
+            }
+            _ => {}
+        }
+    }
+    for (name, handle) in &wire.handles {
+        if handle
+            .connack
+            .is_some_and(|(r, present, _)| r == 0 && present)
+        {
+            reached.insert("session present");
+        }
+        let opened = handle.open.map(|(_, _, at)| at).unwrap_or_default();
+        let taken_over = handles_of(wire, &handle.client_id)
+            .iter()
+            .any(|(other, h)| {
+                *other != name
+                    && h.open.is_some_and(|(_, _, at)| at > opened)
+                    && handle.left.is_none()
+                    && (handle.eof
+                        || handle
+                            .frames
+                            .iter()
+                            .any(|(_, f)| matches!(f, Frame::Disconnect { reason: 0x8e })))
+            });
+        if taken_over {
+            reached.insert("takeover");
+        }
+        for (_, frame) in &handle.frames {
+            let Frame::Publish { payload, qos, .. } = frame else {
+                continue;
+            };
+            if wire
+                .publications
+                .iter()
+                .any(|p| p.will && &p.payload == payload)
+            {
+                reached.insert("will published");
+            }
+            if *qos == 1 {
+                reached.insert("qos1 delivered");
+            }
+            let published_before_open = wire
+                .publications
+                .iter()
+                .any(|p| &p.payload == payload && p.sent < opened);
+            if handle.connack.is_some_and(|(_, present, _)| present) && published_before_open {
+                reached.insert("redelivery after resume");
+            }
+        }
+    }
+    if wire
+        .publications
+        .iter()
+        .any(|p| p.acked.is_some_and(|(r, _)| r == 0x10))
+    {
+        reached.insert("no matching subscribers");
+    }
+    if wire.fired.iter().any(|f| f.starts_with("refuse-result")) {
+        reached.insert("capacity refusal applied");
+    }
+    if wire.routed_acks > 0 {
+        reached.insert("ack routed to a shard");
+    }
+    if matches!(&world.coord_exit, Some(Err(f)) if f.code == "delivery_shard_panicked") {
+        reached.insert("shard panic reported");
+    }
+    let mut serving = false;
+    for line in executed.lines() {
+        if line.contains("listening") {
+            serving = true;
+        }
+        if serving && line.starts_with("advance ") && !line.contains("stop") {
+            reached.insert("time advanced while serving");
+            break;
+        }
+    }
+}
+
+// ---- campaigns ------------------------------------------------------------
+
+/// Where a failing seed's schedules are written: `MQTTIUMD_CAMPAIGN_DIR`,
+/// else the test's temporary directory.
+fn failure_dir() -> PathBuf {
+    std::env::var_os("MQTTIUMD_CAMPAIGN_DIR").map_or_else(
+        || std::env::temp_dir().join("mqttiumd-campaigns"),
+        PathBuf::from,
+    )
+}
+
+/// Writes a failing seed's schedules, faults and scheduler version, and
+/// returns how to replay it.
+fn persist(spec: &Spec, outcome: &SeedOutcome) -> String {
+    let dir = failure_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let name = format!(
+        "{}-k{}-seed{}.replay",
+        spec.family.name(),
+        spec.k,
+        outcome.seed
+    );
+    let path = dir.join(&name);
+    let mut text = format!(
+        "# scheduler {SCHEDULER}, family {}, k {}, faults {}, seed {}\n# faults: {}\n# failures:\n",
+        spec.family.name(),
+        spec.k,
+        spec.faults,
+        outcome.seed,
+        outcome.faults.join("; ")
+    );
+    for failure in &outcome.failures {
+        text.push_str(&format!("#   {failure}\n"));
+    }
+    for (index, executed) in outcome.executed.iter().enumerate() {
+        text.push_str(&format!("# --- run {index} ---\n{executed}"));
+    }
+    let _ = std::fs::write(&path, text);
+    format!(
+        "{} written; replay: MQTTIUMD_CAMPAIGN_SEEDS={}..{} with the family and k of the file, or keep its runs as constants for replay_kept",
+        path.display(),
+        outcome.seed,
+        outcome.seed + 1
+    )
+}
+
+/// A failing seed: its number, its failures and where it was written.
+pub(super) type Failing = (u64, Vec<String>, String);
+
+/// The seeds that reached each transition.
+pub(super) type Coverage = BTreeMap<&'static str, Vec<u64>>;
+
+/// Runs `seeds` of `spec`; prints the coverage table; returns the failing
+/// seeds, each with where it was written.
+pub(super) fn campaign(spec: Spec, seeds: std::ops::Range<u64>) -> (Vec<Failing>, Coverage) {
+    let mut coverage: BTreeMap<&'static str, Vec<u64>> =
+        TRANSITIONS.iter().map(|t| (*t, Vec::new())).collect();
+    let mut failing = Vec::new();
+    let started = Instant::now();
+    let count = seeds.end - seeds.start;
+    for seed in seeds.clone() {
+        let outcome = run_seed(spec, seed, Mutant::None);
+        for transition in &outcome.transitions {
+            coverage.entry(transition).or_default().push(seed);
+        }
+        if std::env::var_os("MQTTIUMD_CAMPAIGN_KEEP_ALL").is_some() {
+            persist(&spec, &outcome);
+        }
+        if !outcome.failures.is_empty() {
+            let written = persist(&spec, &outcome);
+            eprintln!("seed {seed} FAILED: {:?}\n  {written}", outcome.failures);
+            failing.push((seed, outcome.failures.clone(), written));
+        }
+    }
+    eprintln!(
+        "campaign {} k={} faults={} seeds {}..{}: {} failing, {:.1}s",
+        spec.family.name(),
+        spec.k,
+        spec.faults,
+        seeds.start,
+        seeds.end,
+        failing.len(),
+        started.elapsed().as_secs_f64()
+    );
+    for (transition, seeds) in &coverage {
+        eprintln!(
+            "  {transition:<36} {:>5} of {count}{}",
+            seeds.len(),
+            if seeds.is_empty() {
+                "  NEVER REACHED"
+            } else {
+                ""
+            }
+        );
+    }
+    (failing, coverage)
+}

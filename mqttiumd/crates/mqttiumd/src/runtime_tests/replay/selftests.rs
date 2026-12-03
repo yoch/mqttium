@@ -93,8 +93,8 @@ fn an_unknown_action_or_version_is_refused() {
             "unknown header field",
         ),
         (
-            "mqttiumd-replay/v1 scenario=x k=0 store=sqlite\nwriter\nsettle\n",
-            "unknown action: \"settle\"",
+            "mqttiumd-replay/v1 scenario=x k=0 store=sqlite\nwriter\nlinger\n",
+            "unknown action: \"linger\"",
         ),
         (
             "mqttiumd-replay/v1 scenario=x k=0 store=sqlite\nshard 0\n",

@@ -87,6 +87,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc;
 
+mod campaign;
 mod log_group;
 mod r1;
 #[cfg(feature = "test-hooks")]
@@ -254,6 +255,11 @@ type StopParts = (
 /// schedule while the coordinator waits there.
 pub(super) type Shared = Rc<RefCell<World>>;
 
+/// The source of a generated schedule's next line once the written ones
+/// are executed: given the world and whether the coordinator's stop wait
+/// runs the line, the next line, or `None` at the end of the schedule.
+pub(super) type Feed = Rc<RefCell<dyn FnMut(&World, bool) -> Option<String>>>;
+
 /// A scenario that has no action of its own.
 pub(super) fn no_actions() -> Actions {
     Rc::new(RefCell::new(|_: &mut World, _: &[&str]| None))
@@ -328,6 +334,9 @@ pub(super) struct World {
     executed: Vec<Executed>,
     /// What the coordinator's stop path returned (`stop-run`).
     pub(super) stop_result: Option<Result<(), Failure>>,
+    /// The generator of a seeded campaign, asked for each line once the
+    /// written ones ran out.
+    pub(super) feed: Option<Feed>,
     watchdog: Watchdog,
 }
 
@@ -441,6 +450,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         pending: VecDeque::new(),
         executed: Vec::new(),
         stop_result: None,
+        feed: None,
         watchdog: Watchdog::arm(),
     }))
 }
@@ -464,7 +474,7 @@ fn check_header(header: &str) -> Result<(), String> {
             return Err(format!("header field without a value: {field:?}"));
         };
         match key {
-            "scenario" => {}
+            "scenario" | "seed" | "scheduler" => {}
             "k" if matches!(value, "0" | "2") => {}
             "store" if matches!(value, "sqlite" | "log") => {}
             _ => return Err(format!("unknown header field: {field:?}")),
@@ -511,7 +521,14 @@ pub(super) fn try_run(world: &Shared, schedule: &str, actions: &Actions) -> Resu
 /// (`in_stop_wait`), up to and including the next `poll`.
 fn run_lines(world: &Shared, actions: &Actions, in_stop_wait: bool) -> Result<(), String> {
     loop {
-        let Some(line) = world.borrow_mut().pending.pop_front() else {
+        let written = world.borrow_mut().pending.pop_front();
+        let fed = || {
+            let feed = world.borrow().feed.clone()?;
+            let borrowed = world.borrow();
+            let mut feed = feed.borrow_mut();
+            feed(&borrowed, in_stop_wait)
+        };
+        let Some(line) = written.or_else(fed) else {
             return if in_stop_wait {
                 Err("the coordinator's stop wait polls again with no line left".into())
             } else {
@@ -727,6 +744,7 @@ impl World {
             ["expect", "connack", client, code] => self.expect_connack(client, code),
             ["expect", "closed", client] => self.expect_closed(client),
             ["expect", "untouched", client] => self.expect_untouched(client),
+            ["settle"] => self.settle(),
             ["expect", "written", client, kind] => self.expect_written(client, kind),
             ["cancel"] => {
                 // As the stop signal sets it while the coordinator starts.
@@ -1629,6 +1647,27 @@ impl World {
             }
             Err(error) => Err(format!("{client} stayed open: {error}")),
         }
+    }
+
+    /// Every transport of the run, open or closing, has settled
+    /// (`Connection::settle_for_test`): what the steps so far handed it is
+    /// written and reported, and what it read is published. A run of a
+    /// task with nothing to do is all it asks of a reactor.
+    fn settle(&mut self) -> ActionResult {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Ok("no runtime".into());
+        };
+        let mut settled = 0usize;
+        for connection in runtime
+            .peers
+            .values()
+            .map(|peer| &peer.io)
+            .chain(runtime.retiring.iter())
+        {
+            connection.settle_for_test(self.patience)?;
+            settled += 1;
+        }
+        Ok(format!("{settled} settled"))
     }
 
     /// Nothing was ever handed to `client`'s transport for writing, and the
