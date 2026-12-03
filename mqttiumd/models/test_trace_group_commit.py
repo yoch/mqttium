@@ -53,6 +53,16 @@ def renumbered(records: list[dict]) -> None:
         seqs[row["actor"]] = row["seq"] + 1
 
 
+def past_checks(text: str) -> check_trace.Trace:
+    """``text`` as TLC would get it, without the checks made before TLC."""
+    trace = check_trace.parse(R3)
+    actors: dict[str, list[dict]] = {}
+    for row in sorted(rows(text)[1], key=lambda row: row["seq"]):
+        actors.setdefault(row["actor"], []).append(row)
+    trace.actors = actors
+    return trace
+
+
 def find(records: list[dict], action: str, nth: int = 0) -> dict:
     return [row for row in records if row["action"] == action][nth]
 
@@ -112,6 +122,58 @@ class GroupCommit(unittest.TestCase):
         verdict = self.verdict(text)
         self.assertEqual(verdict.kind, "malformed", verdict.account)
         self.assertIn(why, verdict.account)
+
+    # The refusal's justification and the run's inputs.
+
+    def test_a_refusal_justified_by_a_later_member_is_refused(self):
+        # The refused operation's client becomes gc-b and gc-b's opener
+        # moves to the end of the group: the refusal comes before the open
+        # that would justify it.
+        refused_op = "1:0:1:2"
+
+        def later(_, records):
+            find(records, "Submit", 1)["obs"]["client"] = "gc-b"
+            for decision in find(records, "Reopened")["obs"]["decisions"]:
+                if decision[0] == refused_op:
+                    decision[2] = "gc-b"
+            members = find(records, "GroupFormed")["obs"]["members"]
+            index = next(i for i, item in enumerate(members) if item[0] == 2)
+            members.append(members.pop(index))
+            returned = find(records, "StoreReturned")["obs"]
+            for key in ("answers", "wrote", "receipts"):
+                returned[key].append(returned[key].pop(index))
+
+        self.assertEqual(find(rows(R3)[1], "Submit", 1)["obs"]["op"], refused_op)
+        # R3's inputs are bound: D's client is gc-a.
+        self.malformed(edited(R3, later), "not R3's")
+        # The model alone, past the checks before TLC, refuses it too.
+        verdict = check_trace.model_check(past_checks(edited(R3, later)))
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
+
+    def test_r3_without_shard2_is_refused(self):
+        def without(_, records):
+            gone = find(records, "ShardSubmit", 2)["obs"]["op"]
+            records[:] = [
+                row
+                for row in records
+                if row.get("shard") != 2
+                and not (row["action"] == "Release" and row["obs"]["lane"] == 2)
+            ]
+            members = find(records, "GroupFormed")["obs"]["members"]
+            index = next(i for i, item in enumerate(members) if item[0] == 2)
+            del members[index]
+            returned = find(records, "StoreReturned")["obs"]
+            for key in ("answers", "wrote", "receipts"):
+                del returned[key][index]
+            reopened = find(records, "Reopened")["obs"]
+            reopened["decisions"] = [d for d in reopened["decisions"] if d[0] != gone]
+            reopened["sessions"] = [s for s in reopened["sessions"] if s[2] != gone]
+            renumbered(records)
+
+        self.malformed(edited(R3, without), "not R3's")
+        # The model alone requires a release on each of R3's lanes.
+        verdict = check_trace.model_check(past_checks(edited(R3, without)))
+        self.assertEqual(verdict.kind, "model-refused", verdict.account)
 
     # The kept traces, the planted run and coverage.
 
@@ -174,7 +236,11 @@ class GroupCommit(unittest.TestCase):
             records[:] = [r for r in records if r["obs"].get("effect") not in gone]
             renumbered(records)
 
-        self.assertEqual(self.verdict(edited(R3, plain)).kind, "coverage-refused")
+        # Not R3's inputs; past the checks before TLC, a legal run that
+        # lacks coverage.
+        self.malformed(edited(R3, plain), "not R3's")
+        verdict = check_trace.model_check(past_checks(edited(R3, plain)))
+        self.assertEqual(verdict.kind, "coverage-refused", verdict.account)
 
     # Every observation of every record.
 
@@ -201,6 +267,8 @@ class GroupCommit(unittest.TestCase):
                     text = edited(R3, corrupt)
                     if key in ("incarnation", "epoch"):
                         self.malformed(text, "another")
+                    elif key == "client" and record["action"].endswith("Submit"):
+                        self.malformed(text, "not R3's")
                     elif key == "members" or (
                         key in ("op", "effect", "lane") and record["action"].endswith("Submit")
                     ):
@@ -227,6 +295,8 @@ class GroupCommit(unittest.TestCase):
                     self.malformed(text, "truncated")
                 elif record["action"] in ("GroupFormed", "StoreCall", "StoreReturned"):
                     self.malformed(text, "one group")
+                elif record["action"].endswith("Submit"):
+                    self.malformed(text, "not R3's")
                 else:
                     self.refused_by_model(text)
 
@@ -334,9 +404,9 @@ class GroupCommit(unittest.TestCase):
 
         self.refused_by_model(edited(R3, extra))
 
-    def test_a_refused_open_of_another_open_client_is_a_legal_run(self):
-        # D's client changed in its submission and in its stored recipe: no
-        # client of the scope then names it, gc-b's included.
+    def test_a_refused_open_of_another_open_client_is_not_r3(self):
+        # D's client changed in its submission and in its stored recipe: a
+        # legal run (gc-b is open too), but not R3's inputs.
         def moved(_, records):
             d = records[1]["obs"]
             d["client"] = "gc-b"
@@ -345,10 +415,7 @@ class GroupCommit(unittest.TestCase):
                     item[2] = "gc-b"
             self.assertEqual(find(records, "Reopened")["obs"]["decisions"][1][2], "gc-b")
 
-        verdict = self.verdict(edited(R3, moved))
-        # gc-b is open too: the refusal stays legal, and the client is the
-        # stored recipe's.
-        self.assertEqual(verdict.kind, "accepted", verdict.account)
+        self.malformed(edited(R3, moved), "not R3's")
 
     def test_a_stored_recipe_of_another_client_is_refused(self):
         def moved(_, records):

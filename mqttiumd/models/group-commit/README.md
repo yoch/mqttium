@@ -234,12 +234,15 @@ of the scope's. Effects and operations are numbered by first appearance;
 | `StoreReturned` | writer | `group_responses_into`, `apply_group` returned | a stutter: the model at `reply`; closes the window | each member's answer and `Applied::wrote`, and its receipt read back with `established` |
 | `Release` | writer | `WriterLoop::turn`, each reply `try_send_drain` moved to the owner's lane (every pass, a retry after a full lane included); the mutant's early `try_send` in `before_group_commit` | `Release(m)` of the member of that effect, the reply equal to the model's | lane, effect, operation, reply |
 | `Received`, `ShardReceived` | the owner | the replay's `try_recv` on the owner's lane | a stutter: the head of that lane's released replies, same member and reply | effect, operation, reply |
-| `Reopened` | store | the replay, the writer dropped, `SqliteStore::inspect` on the file | `Finish`; each decided operation's state is `durable`, with the client its stored recipe opens equal to its submission's; each session opened by a submitted operation of its client; each operation opened as many sessions as `effects`; a refused open names a client open by another operation | decisions (operation, decision, recipe's client), sessions (client, id, opener), incarnation, epoch |
+| `Reopened` | store | the replay, the writer dropped, `SqliteStore::inspect` on the file | `Finish`; each decided operation's state is `durable`, with the client its stored recipe opens equal to its submission's; each session opened by a submitted operation of its client; each operation opened as many sessions as `effects`; a refused open names a client opened by another operation of an earlier member | decisions (operation, decision, recipe's client), sessions (client, id, opener), incarnation, epoch |
 
 `ReleaseOther` (a reply that is not a store answer) and
 `GroupAppliedApart` are emitted but refused as unsupported. Mandatory:
 `Begin`, an accepted, a recognised and a refused member, `MemberUndo`,
-`MemberReject`, `Decide`, `Commit`, `Release` on two owners, `Finish`.
+`MemberReject`, `Decide`, `Commit`, `Release` on two owners, `Finish`;
+acceptance also requires a release on each of the lanes 0, 1 and 2, and
+the submissions are R3's five (lane, effect, operation, client), checked
+before TLC.
 
 `models/test_trace_group_commit.py` (class `GroupCommit`, also run by
 `test_check_trace.py`) shows every observation deleted (refused before
@@ -252,10 +255,11 @@ submission left out of the group, a store operation or session the trace
 does not explain, foreign, non-canonical and other-owner identities, a
 client beyond the scope, repeats and group sizes beyond the model, every
 scope value changed or of another JSON type, unsupported labels, a fixture
-installed under another run's name, and a timed-out TLC inconclusive. One
-correlated edit stays accepted and says what the check cannot tell: D's
-client changed to `gc-b` in its submission and its stored recipe is
-another legal run (gc-b is open too).
+installed under another run's name, a timed-out TLC inconclusive, a
+refusal justified only by a later member, and R3 without shard 2's
+member. D's client changed to `gc-b` in its submission and its stored
+recipe is another legal run (gc-b is open too), refused as not R3's
+inputs.
 
 **Not covered.** Faults (`EngineDrops`, a failed or uncertain commit, a
 missing receipt slot), kills, `Resolve` and `Represent`, operations

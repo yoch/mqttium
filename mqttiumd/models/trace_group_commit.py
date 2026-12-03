@@ -32,6 +32,18 @@ _MANDATORY = frozenset(
     }
 )
 _ONCE = ("GroupFormed", "StoreCall", "StoreReturned")
+# R3's inputs, each submission as (owner lane, effect owner:sequence,
+# operation owner:sequence, client): gc-c then gc-a on the coordinator, gc-a
+# twice by one operation on shard 1, gc-b on shard 2.
+_R3_INPUTS = frozenset(
+    {
+        (0, (0, 1), (0, 1), "gc-c"),
+        (0, (0, 2), (0, 2), "gc-a"),
+        (1, (1, 1), (1, 1), "gc-a"),
+        (1, (1, 2), (1, 1), "gc-a"),
+        (2, (2, 1), (2, 1), "gc-b"),
+    }
+)
 
 
 def register(ct):
@@ -184,6 +196,18 @@ def register(ct):
                         f"{row['action']}: client {client!r} beyond the scope's "
                         f"{trace.family.scope['clients']}"
                     )
+        inputs = [
+            (
+                lane_of(row),
+                tuple(int(part) for part in row["obs"]["effect"].split(":")[1:]),
+                tuple(int(part) for part in row["obs"]["op"].split(":")[1::2]),
+                row["obs"]["client"],
+            )
+            for row in rows
+            if row["action"] in ("Submit", "ShardSubmit")
+        ]
+        if len(inputs) != len(_R3_INPUTS) or set(inputs) != _R3_INPUTS:
+            raise ct.Malformed(f"submissions {sorted(inputs)}, not R3's {sorted(_R3_INPUTS)}")
         group = next(row for row in rows if row["action"] == "GroupFormed")["obs"]["members"]
         if len(group) < 2:
             raise ct.Malformed("GroupFormed: a group of one is `apply`, not this model")
