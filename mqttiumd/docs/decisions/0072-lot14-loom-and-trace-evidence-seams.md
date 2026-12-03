@@ -145,8 +145,9 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   model. The second is `session-open-batch`
   (`models/session-open-batch/trace/MSessionOpenBatchTrace.tla`); its
   traces are recorded from replay R1 and its refused control. What TLC
-  establishes for it: R1's run (an open of a group of two whose answer is
-  lost, resolved from its durable receipt) and the control's (an open
+  establishes for it: R1's run (an open of a group of two whose answer,
+  the one of the client the run's fault names, is lost, resolved from its
+  durable receipt) and the control's (an open
   withheld from its group, fenced and refused), each in its recorded
   order, are executions of MSessionOpenBatch consistent with every
   recorded observation the check compares (the durable receipt read from
@@ -205,8 +206,10 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`:
     `python -B models/check_trace.py --record` records R2 and R1 again,
-    requires each fixture's verdict (R2 `accepted`, its planted missing
-    re-drain and its failed `stopped` record `model-refused`; R1 and its
+    requires each fixture, by its file name, to be of its family and run
+    (replay, fault, planted defect) and to get its verdict (R2 `accepted`,
+    its planted missing re-drain and its failed `stopped` record
+    `model-refused`; R1 and its
     refused control `accepted`, R1 under the runtime that applies an
     undecided answer as a refusal `model-refused`) and the traces identical
     to the kept ones, and rewrites them under `--update` only once every

@@ -102,8 +102,9 @@ about another schedule, another run or a branch these runs did not take.
 `--record` runs `r2_records_a_trace_of_the_shard_stop_family`,
 `r2_records_the_trace_of_a_shard_that_skips_its_redrain` and
 `r2_records_no_clean_outcome_when_the_stopped_record_fails`, requires each
-fixture's planted defect and verdict (`accepted`, `model-refused`,
-`model-refused`) and the traces identical to the kept `trace/*.ndjson`;
+fixture, by its file name, to be of its family and run (replay, planted
+defect) and to get its verdict (`accepted`, `model-refused`,
+`model-refused`), and the traces identical to the kept `trace/*.ndjson`;
 `--update` rewrites them only once every fixture got its verdict.
 
 **Scope and initial state.** Shards 1 and 2 (the owners of the shards),
@@ -164,7 +165,8 @@ only the one named:
   inconsistent observation, a gap in an actor's sequence, emission
   ordinals that are not 1..N in each actor's order and after each cause, a
   cause that no other actor sent or that is sent or received twice, lane
-  messages out of order, no record of a shard, no final outcome record);
+  messages out of order, no record of a shard, no final outcome record or
+  more than one);
 - `model-refused`: TLC, without coverage, finds no execution in the
   recorded order that consumes every record and ends in the observed
   outcome and joins with the joined shards' lanes empty and nothing in

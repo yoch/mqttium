@@ -103,8 +103,9 @@ commit. Nothing is established about another schedule, run or branch.
 `--record` runs `r1_records_a_trace_of_the_session_open_batch_family`,
 `r1_records_the_trace_of_the_refused_control` and
 `r1_records_the_trace_of_an_undecided_open_taken_as_refused`, requires each
-fixture's planted defect and verdict (`accepted`, `accepted`,
-`model-refused`) and the traces identical to the kept `trace/*.ndjson`.
+fixture, by its file name, to be of its family and run (replay, fault,
+planted defect) and to get its verdict (`accepted`, `accepted`,
+`model-refused`), and the traces identical to the kept `trace/*.ndjson`.
 
 **Scope and initial state.** Two clients (`r1-a`, `r1-b`), the product's
 capacity (`writer::SESSIONS`, 4096) and the owner's
@@ -113,35 +114,42 @@ capacity (`writer::SESSIONS`, 4096) and the owner's
 `trace-settled` (no open left undecided, read before the stop). TLC runs
 with `Faults = TRUE` and no mutation. The header names the run (`replay`,
 `fault`: `lose-answer` or `withhold`, `planted`: `none` or
-`undecided-as-refused`) and must be one of the three kept runs.
+`undecided-as-refused`) and must be one of the three kept runs; it also
+names the client whose answer the fault loses or withholds
+(`fault_client`, `r1-a`).
 
 **Identities.** An operation is recorded as
 `<incarnation>:<owner>:<epoch>:<sequence>`, the store's random incarnation
 numbered in order of appearance on the recording thread; a client by its
-client id. The checker numbers both in order of first appearance; a
-submission takes `next_op`, and every other record is matched to the
-flight of its operation's number: an operation never submitted, or one
-of another incarnation, matches no flight.
+client id; a session by its id. Every operation must be of the store's
+incarnation, which `Settled` records (read from the store), before
+anything is numbered: an operation of another incarnation is refused
+before TLC. The checker then numbers operations, clients and sessions in
+order of first appearance; a submission takes `next_op`, and every other
+record is matched to the flight of its operation's number: an operation
+never submitted matches no flight.
 
 **Records and their linearisation points.**
 
 | Record | Actor | Emitted at | Model step | Observed |
 | - | - | - | - | - |
 | `SubmitOpen` | coordinator | `Sink::submit_lifecycle`, the Persist of a session open taken by the control lane | `SubmitBatchOpenOf(c)`; only a fresh batch-safe open (a resume or an exclusive open is refused, not accepted) | operation, client, `creates` (the recipe names no expected session), `member` (the coordinator's session cache), `sessions` (its size), `capacity`, `close_followup` (no Will, expiry on disconnect) |
-| `GroupCommit` | writer | `lifecycle_group_responses_into` once the store answered the group (and `control_response` for an open served alone) | `CommitGroup(batch, answered)` of exactly the flights named; which were answered is chosen by TLC and decided by the owner's later records | the members in lane order (required in submission order), each member's durable receipt read from the store after the commit (`DurableStore::established`), the store's sessions (`snapshot`) |
-| `Withheld` | writer | `lifecycle_answered` (the test fault `withhold`) | a stutter: the flight undecided and unanswered | operation, its receipt read from the store (none) |
+| `GroupCommit` | writer | `lifecycle_group_responses_into` once the store answered the group (and `control_response` for an open served alone) | `CommitGroup(batch, answered)` of exactly the flights named; which were answered is chosen by TLC and decided by the owner's later records | the members in lane order (required in submission order), each member's durable receipt read from the store after the commit (`DurableStore::established`), the store's sessions (`snapshot`), each as its client, session id and opening operation, which must be the member the group committed for that client |
+| `Withheld` | writer | `lifecycle_answered` (the test fault `withhold`) | a stutter: the flight undecided and unanswered; an open is decided in a group or withheld, once | operation, its receipt read from the store (none) |
+| `Answer` | writer | the writer's turn, each answer of a lifecycle group handed to the owner's lane (and `control_response` for an open served alone) | a stutter: the operation's first answer, once; unknown only for the fault's client and then unanswered in the model, known equal to the owner's knowledge in the model | operation, the reply as the writer hands it (a lost answer reads unknown) |
 | `OwnerResult` | coordinator | `Runtime::drain_inputs`, the owner's step of a store result of an open it holds, applied | a known reply: `ApplyResultOf(f)`, the reply equal to the owner's knowledge in the model; unknown: a stutter, the flight unanswered | operation, the reply the owner stepped (after the runtime received it), whether the operation is still in flight, the owner's session count (`session_status`) |
 | `ResolveAsk` | coordinator | `Sink::submit_lifecycle`, a `ResolveAndFence` taken by the control lane | `TimeoutAndResolveOf(f)`, only after that operation's answer was read unknown | operation |
 | `Resolve` | writer | `control_response`, a lifecycle `ResolveAndFence` answered | `ResolveIndeterminateOf(f)` | operation, its receipt before and after (read from the store), the outcome replied, the store's sessions |
-| `Settled` | coordinator | the replay's `trace-settled`, the last record | a stutter: no flight left | the owner's sessions (the coordinator's cache) and count, whether an open is pending, the store's sessions read from its file on a read-only connection (`SqliteStore::inspect`) |
+| `Settled` | coordinator | the replay's `trace-settled`, the last record | a stutter: no flight left | the owner's sessions (the coordinator's cache) and count, whether an open is pending, the store's sessions and incarnation read from its file on a read-only connection (`SqliteStore::inspect`); each session as its client, session id and opening operation. The owner's bindings must equal the store's, each opened by the operation whose commit the owner applied; a client keeps the session id it was first seen with. It is the only record of its label |
 
 The durable receipt and the delivered reply are read apart, from the
 store and where the owner steps it, and compared with the model
 separately: the receipt with the flight's `durable`, the reply with the
-owner's `stage`. Causes: the writer answers each member of a group, each
-resolution and each withheld open; the owner steps a result only when an
-answer of that operation is pending, and every answer is stepped by the
-end. The two stutters are the only ones. `SubmitOther` (another lifecycle
+owner's `stage`. Causes: a submitted open is decided in one group or
+withheld, once; its first answer is then handed to the owner once
+(`Answer`), and each resolution gives one more; the owner steps a result
+only when an answer of that operation is pending, and every answer is
+stepped by the end. The stutters named in the table are the only ones. `SubmitOther` (another lifecycle
 command) and `GroupCommitOther` (a commit of another command, or of opens
 not in one transaction) are emitted but refused as unsupported.
 
@@ -163,7 +171,11 @@ another incarnation, a third client, every value of the header's scope
 changed or of another JSON type, two runs mixed, a resume, unsupported
 labels, the planted run refused by the model without coverage, R1 with
 A's answer delivered and R1 named as the control refused for coverage
-only, and a timed-out TLC inconclusive.
+only, and a timed-out TLC inconclusive. Class `ThirdAudit` refuses the
+traces an audit found accepted: B's answer lost instead of A's, a
+withheld open answered twice, a copy of R1 installed as the control,
+crossed session bindings, an operation of a foreign incarnation, and a
+second `Settled`.
 
 **Not covered.** Exclusive opens, resumes, takeovers, closes, detaches
 and expiries; `GroupRollback` (no replay); a resolution asked at a
