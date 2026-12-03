@@ -882,14 +882,130 @@ fn sharded_churn_takeover_and_persistent_reconnect_replay() {
         send_ack(&mut psub2, 0x40, pid.unwrap());
     }
 
-    // Phase 4: Takeover while connected -> old gets DISCONNECT 0x8e, new gets next live messages
-    let (mut psub3, present2) = connect_v5_opts(addr, "persist-sub", false, 300, None, None);
+    // Phase 4: Takeover while connected -> old gets DISCONNECT 0x8e, new gets next live messages.
+    // The PUBACKs of 20..60 were sent, not necessarily read by the broker
+    // before the takeover closed their connection: those it had not read
+    // are redelivered.
+    takeover_then_live(addr, &mut pub_stream, psub2, 20);
+}
+
+/// A second connection takes the session `persist-sub` over from `old`,
+/// which read 20..60 and acknowledged them; then 60..75 are published.
+/// The deliveries whose PUBACK the broker had not read when the takeover
+/// closed `old` are redelivered first (QoS 1, at least once): a suffix of
+/// the replay, from `acked_from` at the earliest, in order, each once,
+/// each with DUP set. Then each live message arrives once, in order,
+/// without DUP.
+fn takeover_then_live(
+    addr: SocketAddr,
+    pub_stream: &mut TcpStream,
+    mut old: TcpStream,
+    acked_from: usize,
+) {
+    let (mut new, present2) = connect_v5_opts(addr, "persist-sub", false, 300, None, None);
     assert!(present2);
-    let (disc_hdr, disc_body) = read_packet(&mut psub2).unwrap();
+    let (disc_hdr, disc_body) = read_packet(&mut old).unwrap();
     assert_eq!(disc_hdr, 0xe0, "expected DISCONNECT on taken-over peer");
     assert_eq!(disc_body.first().copied(), Some(0x8e));
-    drop(psub2);
+    drop(old);
 
+    // The next redelivery expected, once the first is seen.
+    let mut redelivering: Option<usize> = None;
+    for seq in 60..75usize {
+        pub_stream
+            .write_all(&publish_packet(
+                1,
+                false,
+                Some((seq + 1) as u16),
+                "persist/topic",
+                &seq.to_be_bytes(),
+            ))
+            .unwrap();
+        let (h, _) = read_packet(pub_stream).unwrap();
+        assert_eq!(h, 0x40);
+        loop {
+            let (hdr, body) = read_packet(&mut new).unwrap();
+            assert_eq!(hdr & 0xf0, 0x30);
+            let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
+            let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+            send_ack(&mut new, 0x40, pid.unwrap());
+            if got < 60 {
+                // A redelivery: only before the first live message.
+                assert!(seq == 60, "redelivery of {got} after live messages");
+                assert!(hdr & 0x08 != 0, "redelivery of {got} without DUP");
+                let next = redelivering.unwrap_or(got);
+                assert!(next >= acked_from, "{got} was never delivered");
+                assert_eq!(got, next, "redeliveries out of order");
+                redelivering = Some(got + 1);
+                continue;
+            }
+            assert_eq!(got, seq, "live message out of order");
+            assert!(hdr & 0x08 == 0, "live message {got} with DUP");
+            if seq == 60 {
+                assert!(
+                    redelivering.is_none_or(|next| next == 60),
+                    "redeliveries stopped at {redelivering:?}, not at the end of the replay"
+                );
+            }
+            break;
+        }
+    }
+}
+
+/// The schedule `sharded_churn_takeover_and_persistent_reconnect_replay`
+/// meets only when its takeover overtakes the broker's reading of the last
+/// PUBACKs, made certain: the subscriber does not acknowledge 53..60
+/// before the takeover. They are redelivered to the new connection, in
+/// order, each once, with DUP, before the live messages.
+#[test]
+fn a_takeover_before_the_last_pubacks_redelivers_them_with_dup_in_order() {
+    let broker = Broker::start("takeover-unacked", "log", 2);
+    let addr = broker.address;
+    let (mut psub, present0) = connect_v5_opts(addr, "persist-sub", true, 300, None, None);
+    assert!(!present0);
+    subscribe_v5(&mut psub, 1, "persist/topic", 1);
+    psub.write_all(&[0xe0, 0x00]).unwrap();
+    drop(psub);
+    let mut pub_stream = connect_v5(addr, "persist-pub");
+    for seq in 20..60usize {
+        pub_stream
+            .write_all(&publish_packet(
+                1,
+                false,
+                Some((seq + 1) as u16),
+                "persist/topic",
+                &seq.to_be_bytes(),
+            ))
+            .unwrap();
+        let (h, _) = read_packet(&mut pub_stream).unwrap();
+        assert_eq!(h, 0x40);
+    }
+    let (mut psub2, present1) = connect_v5_opts(addr, "persist-sub", false, 300, None, None);
+    assert!(present1);
+    for expected in 20..60usize {
+        let (hdr, body) = read_packet(&mut psub2).unwrap();
+        let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
+        assert_eq!(
+            usize::from_be_bytes(payload[..8].try_into().unwrap()),
+            expected
+        );
+        if expected < 53 {
+            send_ack(&mut psub2, 0x40, pid.unwrap());
+        }
+    }
+    let (mut psub3, present2) = connect_v5_opts(addr, "persist-sub", false, 300, None, None);
+    assert!(present2);
+    let (disc_hdr, _) = read_packet(&mut psub2).unwrap();
+    assert_eq!(disc_hdr, 0xe0);
+    drop(psub2);
+    for expected in 53..60usize {
+        let (hdr, body) = read_packet(&mut psub3).unwrap();
+        let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
+        let got = usize::from_be_bytes(payload[..8].try_into().unwrap());
+        assert_eq!(got, expected, "redeliveries out of order or lost");
+        assert!(hdr & 0x08 != 0, "redelivery of {got} without DUP");
+        send_ack(&mut psub3, 0x40, pid.unwrap());
+    }
     for seq in 60..75usize {
         pub_stream
             .write_all(&publish_packet(
@@ -905,6 +1021,7 @@ fn sharded_churn_takeover_and_persistent_reconnect_replay() {
         let (hdr, body) = read_packet(&mut psub3).unwrap();
         let (_, _, _, pid, payload) = decode_v5_publish(hdr, &body);
         assert_eq!(usize::from_be_bytes(payload[..8].try_into().unwrap()), seq);
+        assert!(hdr & 0x08 == 0, "live message {seq} with DUP");
         send_ack(&mut psub3, 0x40, pid.unwrap());
     }
 }
