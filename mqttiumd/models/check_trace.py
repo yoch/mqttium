@@ -17,7 +17,8 @@ These families are known, each with its trace specification under
 ``session-open-batch`` (MSessionOpenBatch, recorded from replay R1 and its
 refused control), and families kept in their own modules
 (``models/trace_<family>.py``: ``group-commit``, MGroupCommit, recorded
-from replay R3). These recorded runs are deterministic replays on one
+from replay R3; ``disconnect-queue``, MDisconnectQueue, recorded from
+fixture Q1 in ``net.rs``). These recorded runs are deterministic replays on one
 thread: each record carries its emission ordinal ``ord``, and the trace is
 followed in that order. A family kept in its own module registers itself
 below (``trace_reactor_wake.py``: ``reactor-wake``, MWake). Its runs are on
@@ -1224,7 +1225,7 @@ RECORDING_TESTS = ("r2_records", "r1_records")
 # Families kept in their own modules: each registers its family, its kept
 # traces and the tests that record them.
 sys.path.insert(0, str(MODELS))
-for _module in ("trace_reactor_wake", "trace_group_commit"):
+for _module in ("trace_reactor_wake", "trace_group_commit", "trace_disconnect_queue"):
     _imported = importlib.import_module(_module)
     _family, _kept, _recorded, _tests = _imported.register(sys.modules[__name__])
     # A module names its family when that is not its model's directory.

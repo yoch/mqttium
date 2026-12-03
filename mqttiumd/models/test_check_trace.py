@@ -1085,6 +1085,7 @@ class Inconclusive(unittest.TestCase):
 # The families kept in their own modules.
 from test_trace_reactor_wake import ReactorWake  # noqa: E402, F401
 from test_trace_group_commit import GroupCommit  # noqa: E402, F401
+from test_trace_disconnect_queue import DisconnectQueue  # noqa: E402, F401
 
 if __name__ == "__main__":
     unittest.main()

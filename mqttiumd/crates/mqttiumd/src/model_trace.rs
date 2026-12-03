@@ -52,6 +52,12 @@ pub(crate) enum Actor {
     /// The store, read from its file by the replay once the writer is gone.
     #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
     Store,
+    /// A connection's socket task, as the fixture that holds it sees it.
+    #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
+    Task,
+    /// The client end of a connection's socket.
+    #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
+    Client,
 }
 
 /// A cross-actor cause: what the record sends or receives.
@@ -314,6 +320,8 @@ mod recording {
             Actor::Shard(owner) => format!("shard{owner}"),
             Actor::Thread => thread.cloned().unwrap_or_else(|| "thread".into()),
             Actor::Store => "store".into(),
+            Actor::Task => "task".into(),
+            Actor::Client => "client".into(),
         }
     }
 

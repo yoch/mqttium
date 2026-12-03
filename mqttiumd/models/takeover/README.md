@@ -245,3 +245,62 @@ What this model leaves out:
   packets;
 - the close of the connection and the open of the new generation, which
   `MTakeoverInFlight` models without the DISCONNECT.
+
+## Trace check
+
+Lot 14, slice 5 (ADR 0072 §4), the family `disconnect-queue` of
+`models/check_trace.py`, kept in its own module
+(`models/trace_disconnect_queue.py`, selftests
+`models/test_trace_disconnect_queue.py`), on `MDisconnectQueue` only;
+trace specification `trace/MDisconnectQueueTrace.tla`.
+
+**What it establishes, and only that.** The recorded run of fixture Q1
+(`q1_records_a_trace_of_the_disconnect_queue_family`, `net.rs`: one plain
+connection on loopback, its output held with `hold_output` while the
+shard's handle submits PUBLISH 1, the coordinator DISCONNECT (0x8e) and
+the shard PUBLISH 2, which is refused; then the hold is lifted, the real
+socket task writes, the client reads, the core closes the connection) is,
+in its recorded order, an execution of MDisconnectQueue
+(`SealOnDisconnect = TRUE`) that keeps `TypeOK` and `TerminalWire`, whose
+wire is the client's packets in the order read, and that ends `Finished`.
+Q1 under the test mutant `NO_SEAL` (in `ConnCore::try_send`, after
+`enqueue`: admission stays open after a DISCONNECT, `mut-no-seal`) is
+refused by the model with coverage disabled, at the shard's admission of
+PUBLISH 2, also when that packet is taken off the wire. Nothing is
+established about another schedule, a producer on another thread, TLS, a
+full queue or a closing connection.
+
+`--record` runs the tests `q1_records*` and requires `q1.ndjson`
+(`accepted`) and `q1-no-seal.ndjson` (`model-refused`), pinned by file
+name to family, replay and planted defect, identical to the kept traces.
+
+| Record | Actor | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Admit`, `ShardAdmit` | coordinator, shard 1 | `ConnCore::try_send`, after `enqueue`, under the output mutex | `Admit(p)`, the frame its producer's next | frame (`DISCONNECT`, `PUBLISH:<topic>`), queue length after |
+| `Refused`, `ShardRefused` | coordinator, shard 1 | `ConnCore::try_send`, the refusal of a sealed queue | `RejectSealed(p)` | frame, queue length |
+| `TaskRuns` | task | the fixture lifts the hold | a stutter; from here TLC takes the task's `TakeBatch` and `WriteOne`, hidden (the task's thread records nothing) | nothing |
+| `WriteReported` | coordinator | the fixture reads a `Written::Complete` | a stutter: one more packet whole on the wire | the report |
+| `ClientRead` | client | the fixture reads one whole packet on the client socket | a stutter: the next packet of the wire | frame |
+| `Close` | coordinator | before `Connection::close` | a stutter; from here `ReaderEnds` may be taken, hidden | nothing |
+| `TaskEnded` | task | the task's `Closed` fact read, then the output state under its mutex and the client's end of stream | `Finished`: admission closed, nothing queued or taken, every packet on the wire read and reported | admission, queue length, end of stream |
+
+A refusal for a closing connection or a full queue is emitted and refused
+as unsupported. Mandatory: both producers' `Admit`, `RejectSealed`,
+`TakeBatch`, `WriteOne`, and the drained prefix (wire PUBLISH 1 then
+DISCONNECT with the shard's later submission refused). `ReaderEnds` is not:
+in Q1 the queue is written out before the close, and the model's
+`ReaderEnds` then has nothing to change.
+
+The selftests show every observation deleted and corrupted, every record
+dropped, the refusal moved before the DISCONNECT's admission, a read
+before the task ran, the wire read out of order or not read, truncations,
+a frame beyond the scope, every scope value changed or of another JSON
+type, unsupported refusals, another actor, a fixture installed under
+another run's name, a timed-out TLC inconclusive, and a legal run
+(DISCONNECT first) refused for coverage only.
+
+**Not covered.** `MTakeoverInFlight`: its task actions run on the reactor
+thread, the "write in flight while the core closes" race is between that
+thread and the core, and `start_takeover` and `finish_close` are certified
+mutant sites; it needs a recording of real threads. In Q1 both producers
+run on the test thread (the shard's handle, not a shard thread).

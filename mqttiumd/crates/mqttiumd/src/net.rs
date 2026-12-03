@@ -1069,14 +1069,29 @@ impl ConnCore {
             Ok(guard) => guard,
             Err(_) => return Err(TrySendError::Disconnected(frame)),
         };
+        #[cfg(feature = "model-trace")]
+        let traced = trace_queue_frame(producer, &frame.bytes);
         if !state.accepting_frames
             || (producer == Producer::Shard && self.closing.load(Ordering::Acquire))
         {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| {
+                let label = if state.accepting_frames {
+                    "RefusedClosing"
+                } else {
+                    "Refused"
+                };
+                trace_queue_record(traced, label, state.queue.len())
+            });
             return Err(TrySendError::Disconnected(frame));
         }
         if state.queue.len() >= OUTPUT_SLOTS
             || (producer == Producer::Shard && state.subacks_owed != 0)
         {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| {
+                trace_queue_record(traced, "RefusedFull", state.queue.len())
+            });
             if producer == Producer::Shard {
                 self.outgoing_waiter.store(true, Ordering::Release);
             }
@@ -1099,9 +1114,21 @@ impl ConnCore {
             if producer == Producer::Shard {
                 self.outgoing_waiter.store(true, Ordering::Release);
             }
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| {
+                trace_queue_record(traced, "RefusedFull", state.queue.len())
+            });
             return Err(TrySendError::Full(frame));
         }
         state.enqueue(frame);
+        // The planted defect of the trace check of `MDisconnectQueue`
+        // (`mut-no-seal`): admission stays open after a DISCONNECT.
+        #[cfg(test)]
+        if NO_SEAL.with(std::cell::Cell::get) {
+            state.accepting_frames = true;
+        }
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit(|| trace_queue_record(traced, "Admit", state.queue.len()));
         self.outgoing_pending.store(true, Ordering::Release);
         let mut wake_shard = false;
         if producer == Producer::CoordinatorSuback {
@@ -4205,6 +4232,61 @@ impl Driven for Task {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The planted defect of `MDisconnectQueue`'s trace check, on this
+    /// thread's submissions: a DISCONNECT does not seal admission.
+    static NO_SEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The family of the order of one connection's output once a DISCONNECT is
+/// queued (MDisconnectQueue): its sites record only in its recordings.
+#[cfg(feature = "model-trace")]
+const DISCONNECT_QUEUE: &str = "disconnect-queue";
+
+/// A frame submitted to a connection's output, as its records name it
+/// (`DISCONNECT`, `PUBLISH:<topic>`, or its first byte), with its producer;
+/// `None` unless this thread records `disconnect-queue`.
+#[cfg(feature = "model-trace")]
+fn trace_queue_frame(producer: Producer, bytes: &[u8]) -> Option<(bool, String)> {
+    if !crate::model_trace::recording(DISCONNECT_QUEUE) {
+        return None;
+    }
+    let name = match bytes.first() {
+        Some(0xe0) => "DISCONNECT".to_owned(),
+        Some(first) if first >> 4 == 3 && bytes.len() >= 4 => {
+            let len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+            let topic = bytes.get(4..4 + len).unwrap_or_default();
+            format!("PUBLISH:{}", String::from_utf8_lossy(topic))
+        }
+        first => format!("0x{:02x}", first.copied().unwrap_or(0)),
+    };
+    Some((producer == Producer::Shard, name))
+}
+
+/// The record of a submission's admission or refusal, with the queue's
+/// length after it (`Admit`, `Refused`... and `Shard...` for the shard).
+#[cfg(feature = "model-trace")]
+fn trace_queue_record(
+    traced: Option<(bool, String)>,
+    label: &'static str,
+    queued: usize,
+) -> Option<crate::model_trace::Record> {
+    let (shard, frame) = traced?;
+    let obs = serde_json::json!({"frame": frame, "queued": queued});
+    Some(if shard {
+        let label = match label {
+            "Admit" => "ShardAdmit",
+            "Refused" => "ShardRefused",
+            "RefusedClosing" => "ShardRefusedClosing",
+            _ => "ShardRefusedFull",
+        };
+        crate::model_trace::Record::new(crate::model_trace::Actor::Shard(1), label, obs).shard(1)
+    } else {
+        crate::model_trace::Record::new(crate::model_trace::Actor::Coord, label, obs)
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_time::{TimeError, testing::FakeClock};
@@ -5595,6 +5677,148 @@ mod tests {
         assert_eq!(received, [publish.as_slice(), &disconnect].concat());
         connection.close();
         finish(&mut connection);
+    }
+
+    /// The header of a trace of the family `disconnect-queue` (Q1).
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    fn queue_trace_header(planted: &str) -> String {
+        serde_json::json!({
+            "schema": crate::model_trace::SCHEMA,
+            "family": "disconnect-queue",
+            "scope": {
+                "shards": [1],
+                "frames": {"coordinator": ["DISCONNECT"], "shard": ["PUBLISH:1", "PUBLISH:2"]},
+                "transport": "plain",
+                "replay": "q1-disconnect-queue",
+                "planted": planted,
+                "from": "a connection's output held, nothing submitted",
+                "to": "the task ended, the client read the end of the stream",
+                "order": "one thread: emission order",
+            },
+        })
+        .to_string()
+    }
+
+    /// Q1, the trace of `MDisconnectQueue`: the output held, the shard's
+    /// handle submits PUBLISH 1, the coordinator DISCONNECT, the shard
+    /// PUBLISH 2; the hold is lifted, the client reads each packet the
+    /// socket carries, the core closes the connection and the task ends.
+    /// With `no_seal` the DISCONNECT leaves admission open. Returns the
+    /// packets the client read and the trace's lines; writes them to
+    /// `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    fn q1_recorded(no_seal: bool, planted: &str, name: &str) -> (Vec<Vec<u8>>, Vec<String>) {
+        let (connection, mut peer) = pair();
+        connection.hold_output(true);
+        let shard = connection.outgoing_handle();
+        let write = |bytes: &[u8]| Write {
+            bytes: FrameBytes::from_slice(bytes),
+            correlation: None,
+            payload: None,
+            expiry: None,
+            report: WriteReport::Complete,
+        };
+        let first = [0x30, 4, 0, 1, b'1', 0];
+        let second = [0x30, 4, 0, 1, b'2', 0];
+        let disconnect = codec::disconnect_reason(0x8e);
+        crate::model_trace::begin_family("disconnect-queue");
+        NO_SEAL.with(|planted| planted.set(no_seal));
+        let mut admitted = 0;
+        admitted += usize::from(shard.try_send_outgoing(write(&first)).is_ok());
+        admitted += usize::from(connection.try_send_outgoing(write(&disconnect)).is_ok());
+        admitted += usize::from(shard.try_send_outgoing(write(&second)).is_ok());
+        NO_SEAL.with(|planted| planted.set(false));
+        crate::model_trace::emit(|| {
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Task,
+                "TaskRuns",
+                serde_json::json!({}),
+            ))
+        });
+        connection.hold_output(false);
+        // Every admitted frame written: a fact of the task, waited for.
+        for _ in 0..admitted {
+            let report = connection.written.recv_timeout(Duration::from_secs(30));
+            assert!(matches!(report, Ok(Written::Complete { .. })), "{report:?}");
+            crate::model_trace::emit(|| {
+                Some(crate::model_trace::Record::new(
+                    crate::model_trace::Actor::Coord,
+                    "WriteReported",
+                    serde_json::json!({"report": "complete"}),
+                ))
+            });
+        }
+        peer.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut packets = Vec::new();
+        for _ in 0..admitted {
+            let mut header = [0u8; 2];
+            peer.read_exact(&mut header).unwrap();
+            assert!(header[1] < 0x80, "a short packet");
+            let mut body = vec![0u8; usize::from(header[1])];
+            peer.read_exact(&mut body).unwrap();
+            let packet = [header.as_slice(), &body].concat();
+            let frame = match packet[0] {
+                0xe0 => "DISCONNECT".to_owned(),
+                _ => format!("PUBLISH:{}", char::from(packet[4])),
+            };
+            crate::model_trace::emit(|| {
+                Some(crate::model_trace::Record::new(
+                    crate::model_trace::Actor::Client,
+                    "ClientRead",
+                    serde_json::json!({ "frame": frame }),
+                ))
+            });
+            packets.push(packet);
+        }
+        crate::model_trace::emit(|| {
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Coord,
+                "Close",
+                serde_json::json!({}),
+            ))
+        });
+        connection.close();
+        closed(&connection, "cancelled");
+        let (accepting, queued) = {
+            let state = connection.core.outgoing.lock().unwrap();
+            (state.accepting_frames, state.queue.len())
+        };
+        let mut rest = Vec::new();
+        let end = peer.read_to_end(&mut rest).is_ok() && rest.is_empty();
+        crate::model_trace::emit(|| {
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Task,
+                "TaskEnded",
+                serde_json::json!({"accepting": accepting, "queued": queued, "end": end}),
+            ))
+        });
+        let mut lines = vec![queue_trace_header(planted)];
+        lines.extend(crate::model_trace::finish());
+        if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+            let path = std::path::Path::new(&out).join(name);
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            eprintln!("trace written to {}", path.display());
+        }
+        (packets, lines)
+    }
+
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    #[test]
+    fn q1_records_a_trace_of_the_disconnect_queue_family() {
+        let (packets, _lines) = q1_recorded(false, "none", "q1.ndjson");
+        let disconnect = codec::disconnect_reason(0x8e);
+        assert_eq!(packets, [vec![0x30, 4, 0, 1, b'1', 0], disconnect]);
+    }
+
+    /// The planted defect admits PUBLISH 2 after the DISCONNECT, and the
+    /// socket carries it: the checker must refuse the trace.
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    #[test]
+    fn q1_records_the_trace_of_a_disconnect_that_does_not_seal() {
+        let (packets, _lines) = q1_recorded(true, "no-seal", "q1-no-seal.ndjson");
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[2], [0x30, 4, 0, 1, b'2', 0]);
     }
 
     #[test]

@@ -183,6 +183,16 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   run whose consumer tests the signal outside the lock (the model's
   CheckOutsideLock) is not an execution of the model. Its fixtures are not
   the same text each time: a fresh recording is judged by its verdict.
+- `disconnect-queue`
+  (`models/takeover/trace/MDisconnectQueueTrace.tla`, its code in
+  `models/trace_disconnect_queue.py`), recorded from fixture Q1 in
+  `net.rs`: a connection's output held while the shard's handle and the
+  coordinator submit, then written by the real socket task, whose steps
+  TLC takes hidden, only after the hold is lifted, and checks against the
+  write reports and the packets the client reads. What TLC establishes:
+  Q1 is an execution of MDisconnectQueue with the DISCONNECT sealing
+  admission and last on the wire, and Q1 under a test mutant that leaves
+  admission open is not. Nothing about another schedule, run or branch.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory
