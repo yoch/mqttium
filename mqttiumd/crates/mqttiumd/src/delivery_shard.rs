@@ -1377,6 +1377,9 @@ impl ShardPool {
         let deadline = Instant::now() + budget;
         let mut first_err = None;
         let mut left_running = false;
+        // The owners of the shards joined, for the trace (`model-trace`).
+        #[cfg(feature = "model-trace")]
+        let mut joined_owners: Vec<u64> = Vec::new();
         for shard in &mut self.shards {
             // A stepped shard has no thread: the exit it recorded is what
             // its join would return.
@@ -1388,6 +1391,10 @@ impl ShardPool {
                 }
                 let taken = exit.lock().unwrap().take();
                 crate::model_trace::emit(|| trace_coord_join(shard.owner_id, taken.as_ref()));
+                #[cfg(feature = "model-trace")]
+                if taken.is_some() {
+                    joined_owners.push(shard.owner_id.get());
+                }
                 match taken {
                     Some(Ok(())) => {}
                     Some(Err(err)) => {
@@ -1410,6 +1417,8 @@ impl ShardPool {
                         };
                         trace_coord_join(shard.owner_id, Some(&exit))
                     });
+                    #[cfg(feature = "model-trace")]
+                    joined_owners.push(shard.owner_id.get());
                     match joined {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {
@@ -1425,10 +1434,16 @@ impl ShardPool {
             }
         }
         crate::model_trace::emit(|| {
+            #[allow(unused_mut)]
+            let mut obs = serde_json::json!({ "left_running": left_running });
+            #[cfg(feature = "model-trace")]
+            {
+                obs["joined"] = joined_owners.clone().into();
+            }
             Some(crate::model_trace::Record::new(
                 crate::model_trace::Actor::Coord,
                 "CoordJoinsDone",
-                serde_json::json!({ "left_running": left_running }),
+                obs,
             ))
         });
         // A worker left running dominates: its thread may still hold work,
@@ -1741,7 +1756,7 @@ impl DeliveryShardWorker {
                 && self.pending_inline.is_empty()
                 && self.pending_qos0.is_empty()
             {
-                crate::model_trace::emit(|| Some(self.trace_exit(false)));
+                crate::model_trace::emit(|| Some(self.trace_exit("drained")));
                 return Ok(ShardPass::Exit);
             }
             // A cancelled stop still sheds every parked QoS 0 delivery
@@ -1750,7 +1765,7 @@ impl DeliveryShardWorker {
                 && self.inflight.is_empty()
                 && self.pending_qos0.is_empty()
             {
-                crate::model_trace::emit(|| Some(self.trace_exit(true)));
+                crate::model_trace::emit(|| Some(self.trace_exit("cancelled")));
                 return Ok(ShardPass::Exit);
             }
         }
@@ -2366,10 +2381,11 @@ impl DeliveryShardWorker {
     }
 
     /// The record of the shard's exit, with its terminal debts.
-    fn trace_exit(&self, cancelled: bool) -> crate::model_trace::Record {
+    fn trace_exit(&self, exit_path: &'static str) -> crate::model_trace::Record {
         let owner = self.owner.id().get();
         let mut record = self.trace_record("ShardExitOk", None);
-        record.obs["cancelled"] = cancelled.into();
+        record.obs["exit_path"] = exit_path.into();
+        record.obs["cancel_flag"] = self.cancel.load(Ordering::Relaxed).into();
         record.obs["debts"] = serde_json::json!({
             "work_reads": self.work_reads.len(),
             "control_inputs": self.control_inputs.len(),

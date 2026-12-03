@@ -12,10 +12,13 @@
 //! sequence number (per thread, keyed by actor), and a cross-actor cause is
 //! an explicit identifier, named by the sender and by the receiver. A lane
 //! message is `lane<owner>:<n>`, the `n`-th message the coordinator sent on
-//! that shard's lane, counted on each side (the lane is FIFO). No global
-//! order is recorded: the checker uses only the per-actor sequences and the
-//! causes. A run whose actors are on several threads needs every thread's
-//! buffer; only the deterministic replays, one thread, are recorded yet.
+//! that shard's lane, counted on each side (the lane is FIFO). Each record
+//! also carries `ord`, its emission ordinal on its thread. Only the
+//! deterministic replays, all actors on one thread, are recorded yet: there
+//! `ord` is the order the actors' steps actually took, and the checker
+//! requires a model path in that order. A run whose actors are on several
+//! threads would need every thread's buffer and explicit synchronisation
+//! edges between them; `ord` orders one thread's records only.
 //!
 //! The records, their labels and their observations are those of the design
 //! of the family's check (`models/shard-stop/README.md`, "Trace check").
@@ -120,6 +123,8 @@ mod recording {
     #[derive(Default)]
     struct Recorder {
         lines: Vec<String>,
+        /// Records this thread emitted: the next one's emission ordinal.
+        emitted: u64,
         /// The next sequence number of each actor.
         seq: BTreeMap<String, u64>,
         /// Messages sent and received on each shard owner's lane.
@@ -175,6 +180,8 @@ mod recording {
                 "obs": record.obs,
             });
             *seq += 1;
+            recorder.emitted += 1;
+            line["ord"] = recorder.emitted.into();
             let name = |cause: Cause, counts: &mut BTreeMap<u64, u64>| match cause {
                 Cause::Lane(owner) => {
                     let count = counts.entry(owner).or_insert(0);

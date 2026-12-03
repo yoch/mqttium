@@ -252,6 +252,11 @@ fn r2_scenario(seen: &Rc<RefCell<Seen>>) -> Actions {
                 crate::model_trace::begin();
                 Some(Ok("recording".into()))
             }
+            #[cfg(feature = "model-trace")]
+            ["fail-stopped-write"] => {
+                world.events.fail_next_write_for_test("stopped");
+                Some(Ok("the next stopped record fails".into()))
+            }
             ["arm-marker-at-first-empty", "0"] => {
                 let runtime = world.runtime.as_ref()?;
                 let pool = runtime.shards.as_ref()?;
@@ -594,6 +599,7 @@ fn trace_header(planted: &str) -> String {
             "max_sent": 2,
             "replay": "r2-shard-stop-trace",
             "planted": planted,
+            "order": "one thread: emission order",
             "from": "both shards registered, the coordinator listening",
             "to": "finish_threaded decided the outcome",
         },
@@ -604,7 +610,7 @@ fn trace_header(planted: &str) -> String {
 /// Runs `schedule` with `defect`, recording, and returns the trace's lines;
 /// writes them to `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
 #[cfg(feature = "model-trace")]
-fn recorded(defect: Defect, schedule: &str, name: &str) -> (Shared, Vec<String>) {
+fn recorded(defect: Defect, planted: &str, schedule: &str, name: &str) -> (Shared, Vec<String>) {
     let (_dir, world, _seen, result) = r2_run(defect, schedule, false);
     let records = crate::model_trace::finish();
     if let Err(reason) = result {
@@ -614,11 +620,6 @@ fn recorded(defect: Defect, schedule: &str, name: &str) -> (Shared, Vec<String>)
         "--- replay as executed ---\n{}---",
         world.borrow().executed_text()
     );
-    let planted = match defect {
-        Defect::None => "none",
-        Defect::SkipRedrain => "skip-redrain",
-        Defect::StopBeforeCommit => "stop-before-commit",
-    };
     let mut lines = vec![trace_header(planted)];
     lines.extend(records);
     if let Some(dir) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
@@ -644,7 +645,7 @@ fn trace_actors(lines: &[String]) -> std::collections::BTreeSet<String> {
 #[cfg(feature = "model-trace")]
 #[test]
 fn r2_records_a_trace_of_the_shard_stop_family() {
-    let (world, lines) = recorded(Defect::None, R2_TRACE, "r2.ndjson");
+    let (world, lines) = recorded(Defect::None, "none", R2_TRACE, "r2.ndjson");
     let world = world.borrow();
     assert_eq!(world.outcomes(), R2_TRACE_OUTCOMES);
     assert!(matches!(world.stop_result, Some(Ok(()))), "a clean stop");
@@ -662,8 +663,34 @@ fn r2_records_a_trace_of_the_shard_stop_family() {
 #[test]
 fn r2_records_the_trace_of_a_shard_that_skips_its_redrain() {
     let schedule = R2_TRACE.replace("check-marked-before-exit 0\n", "");
-    let (world, _lines) = recorded(Defect::SkipRedrain, &schedule, "r2-skip-redrain.ndjson");
+    let (world, _lines) = recorded(
+        Defect::SkipRedrain,
+        "skip-redrain",
+        &schedule,
+        "r2-skip-redrain.ndjson",
+    );
     let world = world.borrow();
     assert!(matches!(world.shard_exit(0), Some(Ok(()))));
     assert!(matches!(world.stop_result, Some(Ok(()))), "a clean stop");
+}
+
+/// The journal's `stopped` record fails to be written: the run is not
+/// clean, and its trace must not say it is.
+#[cfg(feature = "model-trace")]
+#[test]
+fn r2_records_no_clean_outcome_when_the_stopped_record_fails() {
+    let schedule = R2_TRACE.replace("stop-run\n", "fail-stopped-write\nstop-run\n");
+    let (world, lines) = recorded(
+        Defect::None,
+        "stopped-write-fails",
+        &schedule,
+        "r2-stopped-fails.ndjson",
+    );
+    assert!(
+        matches!(world.borrow().stop_result, Some(Err(_))),
+        "the failed stopped record fails the stop"
+    );
+    let report: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(report["action"], "CoordReport");
+    assert_eq!(report["obs"]["outcome"], "incomplete", "{report}");
 }

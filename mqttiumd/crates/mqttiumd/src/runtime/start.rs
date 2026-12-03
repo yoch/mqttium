@@ -309,20 +309,17 @@ pub(super) fn finish_threaded(
     let writer_result = writer_result
         .and(events.flush_tallies().map_err(event_failure))
         .and(journal_complete(events));
-    crate::model_trace::emit(|| {
-        let clean = writer_result.is_ok() && steps.clean();
-        Some(crate::model_trace::Record::new(
-            crate::model_trace::Actor::Coord,
-            "CoordReport",
-            json!({ "outcome": if clean { "clean" } else { "incomplete" } }),
-        ))
-    });
     if let Err(failure) = &writer_result {
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
     } else if steps.clean() {
-        events.emit("stopped",json!({
-            "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
-        })).map_err(event_failure)?;
+        let stopped = events.emit(
+            "stopped",
+            json!({
+                "details": {"writer_released": true, "accepted_commands_certainly_rejected": false},
+            }),
+        );
+        crate::model_trace::emit(|| stopped.is_err().then(|| trace_report(false, false)));
+        stopped.map_err(event_failure)?;
     } else if !shard_left {
         // The writer ended without answering the Stop it was given: what it
         // had accepted before it is not known to be done.
@@ -332,7 +329,30 @@ pub(super) fn finish_threaded(
         );
         return result.and(Err(Failure::plain("writer_stop_unconsumed")));
     }
+    // Here `stopped` was written exactly when the stop was clean.
+    crate::model_trace::emit(|| {
+        Some(trace_report(
+            writer_result.is_ok() && steps.clean(),
+            result.is_ok() && writer_result.is_ok(),
+        ))
+    });
     result.and(writer_result)
+}
+
+/// The coordinator's record of the outcome `finish_threaded` returns:
+/// whether the journal's `stopped` record was written, and whether the
+/// result is a success. Only both make a clean outcome.
+fn trace_report(stopped_journalled: bool, result_ok: bool) -> crate::model_trace::Record {
+    let clean = stopped_journalled && result_ok;
+    crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        "CoordReport",
+        json!({
+            "outcome": if clean { "clean" } else { "incomplete" },
+            "stopped_journalled": stopped_journalled,
+            "result": if result_ok { "ok" } else { "err" },
+        }),
+    )
 }
 /// Accepts on its own thread so that the reactor never polls the listener.
 /// The lane is bounded: a reactor that does not take connections leaves

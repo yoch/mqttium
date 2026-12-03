@@ -1001,14 +1001,21 @@ impl Writer {
         });
     }
 
-    /// How many shard lanes refuse their senders (`model-trace` records).
-    pub(crate) fn closed_shard_lanes(&self) -> usize {
-        self.shard_closers
-            .iter()
-            .map(|lanes| {
-                usize::from(lanes.requests.is_closed()) + usize::from(lanes.controls.is_closed())
-            })
-            .sum()
+    /// The shard lanes that refuse their senders, read on the lanes, as
+    /// (owner, kind): the shard at `index` is the owner `index + 1`
+    /// (`model-trace` records).
+    pub(crate) fn closed_shard_lanes(&self) -> Vec<(u64, &'static str)> {
+        let mut closed = Vec::new();
+        for (index, lanes) in self.shard_closers.iter().enumerate() {
+            let owner = index as u64 + 1;
+            if lanes.requests.is_closed() {
+                closed.push((owner, "request"));
+            }
+            if lanes.controls.is_closed() {
+                closed.push((owner, "control"));
+            }
+        }
+        closed
     }
 
     /// Takes the dedicated `ShardStoreHandle`s created for `extra_owners`.
