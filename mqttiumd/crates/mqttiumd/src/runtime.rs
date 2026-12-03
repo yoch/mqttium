@@ -2988,6 +2988,8 @@ impl Runtime<'_> {
                 }
                 #[cfg(test)]
                 let traced_input = self.selection_trace.is_some().then(|| format!("{input:?}"));
+                #[cfg(feature = "model-trace")]
+                let traced_result = trace_open_result(&self.owner, input);
                 let mut finish: Option<(OperationId, DeliveryId)> = None;
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
@@ -3462,6 +3464,8 @@ impl Runtime<'_> {
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        #[cfg(feature = "model-trace")]
+                        crate::model_trace::emit(|| trace_owner_result(&self.owner, traced_result));
                         absorbed = self.owner.last_step_absorbed();
                         may_unblock_work = self.owner.last_step_may_unblock_work();
                         if let Some(operation) = lifecycle_result {
@@ -7986,6 +7990,59 @@ thread_local! {
     /// by the coordinator, after the owner applied it.
     static SUPPRESS_CLOSED_SESSION_CHANGE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// The operation and the reply of a store result the owner is about to
+/// step, when it answers a session open the owner holds, for the trace
+/// check of `models/session-open-batch` (ADR 0072 §4). The reply is the one
+/// the owner steps: after the runtime received it.
+#[cfg(feature = "model-trace")]
+fn trace_open_result(owner: &Owner, input: &Input) -> Option<(OperationId, &'static str)> {
+    let Input::StoreResult {
+        operation, reply, ..
+    } = input
+    else {
+        return None;
+    };
+    if !matches!(
+        owner.lifecycle_action_of(*operation),
+        Some(
+            SessionAction::Open { .. }
+                | SessionAction::OpenAt { .. }
+                | SessionAction::OpenWillAt { .. }
+        )
+    ) {
+        return None;
+    }
+    let reply = match reply {
+        StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "refused",
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
+        _ => "other",
+    };
+    Some((*operation, reply))
+}
+
+/// The record of the owner's step of that result (`OwnerResult`): the reply
+/// it stepped, whether the operation is still in flight after the step,
+/// and the number of sessions the owner holds.
+#[cfg(feature = "model-trace")]
+fn trace_owner_result(
+    owner: &Owner,
+    traced: Option<(OperationId, &'static str)>,
+) -> Option<crate::model_trace::Record> {
+    let (id, reply) = traced?;
+    let obs = json!({
+        "op": crate::model_trace::operation(id),
+        "reply": reply,
+        "live": owner.lifecycle_operation_is_live(id),
+        "sessions": owner.session_status().sessions,
+    });
+    Some(crate::model_trace::Record::new(
+        crate::model_trace::Actor::Coord,
+        "OwnerResult",
+        obs,
+    ))
 }
 
 /// The answer the runtime of this thread applies, under the planted defect.

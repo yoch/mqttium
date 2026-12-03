@@ -74,11 +74,15 @@ impl Sink<'_, '_> {
             Effect::Persist { command } => recipe_details(command.recipe.get()),
             _ => json!({"action":"Resolve"}),
         });
+        #[cfg(feature = "model-trace")]
+        let traced = trace_lifecycle_submission(effect.effect(), self.sessions);
         match self
             .writer
             .try_send_control_quiet(ControlRequest::Lifecycle(effect))
         {
             Ok(()) => {
+                #[cfg(feature = "model-trace")]
+                crate::model_trace::emit(|| traced);
                 self.wake_control = true;
                 if is_resolve {
                     // A resolution holds no runtime entry: its writer credit
@@ -122,6 +126,68 @@ impl Sink<'_, '_> {
         }
     }
 }
+
+/// The record of a lifecycle effect the coordinator's control lane took,
+/// for the trace check of `models/session-open-batch` (ADR 0072 §4): a
+/// session open (`SubmitOpen`), with what the coordinator knew of its
+/// client then, a resolution (`ResolveAsk`), or another lifecycle command
+/// (`SubmitOther`, which that check does not support).
+#[cfg(feature = "model-trace")]
+fn trace_lifecycle_submission(
+    effect: &Effect,
+    sessions: &BTreeMap<SharedBytes, Session>,
+) -> Option<crate::model_trace::Record> {
+    use mqttiumd_contract::session::{SessionAction, SessionExpiry};
+    let coord = crate::model_trace::Actor::Coord;
+    let (id, recipe) = match effect {
+        Effect::ResolveAndFence { operation: id } => {
+            let obs = json!({"op": crate::model_trace::operation(*id)});
+            return Some(crate::model_trace::Record::new(coord, "ResolveAsk", obs));
+        }
+        Effect::Persist { command } => (command.recipe.operation(), command.recipe.get()),
+        _ => return None,
+    };
+    let open = match recipe {
+        Recipe::SessionLifecycle(lifecycle) => match &lifecycle.action {
+            SessionAction::Open {
+                client_id,
+                expected,
+                expiry,
+                ..
+            }
+            | SessionAction::OpenAt {
+                client_id,
+                expected,
+                expiry,
+                ..
+            } => Some((client_id, expected, expiry, false)),
+            SessionAction::OpenWillAt {
+                client_id,
+                expected,
+                expiry,
+                will,
+                ..
+            } => Some((client_id, expected, expiry, will.is_some())),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((client, expected, expiry, will)) = open else {
+        let obs = json!({"op": crate::model_trace::operation(id)});
+        return Some(crate::model_trace::Record::new(coord, "SubmitOther", obs));
+    };
+    let obs = json!({
+        "op": crate::model_trace::operation(id),
+        "client": String::from_utf8_lossy(client.as_slice()),
+        "creates": expected.is_none(),
+        "member": sessions.contains_key(client.as_slice()),
+        "sessions": sessions.len(),
+        "capacity": crate::writer::SESSIONS,
+        "close_followup": !will && *expiry == SessionExpiry::OnDisconnect,
+    });
+    Some(crate::model_trace::Record::new(coord, "SubmitOpen", obs))
+}
+
 #[cfg(feature = "test-hooks")]
 impl Sink<'_, '_> {
     pub(super) fn release_qos0(&mut self) {

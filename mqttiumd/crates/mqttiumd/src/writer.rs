@@ -1571,6 +1571,7 @@ impl WriterLoop {
                         );
                         #[cfg(test)]
                         lifecycle_answered(
+                            store,
                             &lc_batch,
                             withheld,
                             &mut lane.pending_control,
@@ -2905,8 +2906,11 @@ fn lifecycle_withheld(
 /// of the member a `LoseAnswer` fault names is lost, and a withheld member
 /// is answered in its place in the group; both read `PendingOrUnknown`
 /// and are recorded undecided, as the direct writer's lost answers are.
+/// A withheld member's answer is a trace record of its own (`Withheld`),
+/// with the receipt the store holds of it: none.
 #[cfg(test)]
 fn lifecycle_answered(
+    store: &StoreBackend,
     batch: &[(EffectId, mqttiumd_contract::command::Command)],
     withheld: Option<Withheld>,
     out: &mut VecDeque<ControlResponse>,
@@ -2925,6 +2929,20 @@ fn lifecycle_answered(
             WITHHELD,
             true,
         );
+        #[cfg(feature = "model-trace")]
+        crate::model_trace::emit(|| {
+            let obs = json!({
+                "op": crate::model_trace::operation(recipe.operation()),
+                "receipt": trace_receipt(store, recipe.operation()),
+            });
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Writer,
+                "Withheld",
+                obs,
+            ))
+        });
+        #[cfg(not(feature = "model-trace"))]
+        let _ = store;
         out.insert(
             first + index,
             ControlResponse::Lifecycle {
@@ -3049,7 +3067,10 @@ fn lifecycle_group_responses_into(
     {
         cancel.store(true, Ordering::Relaxed);
     }
-    let (applied, group) = match store.apply_group(&commands) {
+    let grouped = store.apply_group(&commands);
+    #[cfg(feature = "model-trace")]
+    let atomic = grouped.is_ok();
+    let (applied, group) = match grouped {
         Ok(applied) => (applied, commands.len() > 1),
         Err(_) => (
             commands
@@ -3079,6 +3100,172 @@ fn lifecycle_group_responses_into(
             operation: recipe.operation(),
             reply: applied.reply(),
         });
+    }
+    #[cfg(feature = "model-trace")]
+    crate::model_trace::emit(|| {
+        Some(trace_lifecycle_commit(
+            store,
+            batch.iter().map(|(_, command)| {
+                let recipe = command.recipe.get();
+                (recipe.operation(), trace_is_open(recipe))
+            }),
+            atomic,
+        ))
+    });
+}
+
+/// What the store holds of `operation`, read and nothing written
+/// (`DurableStore::established`), for a trace record: `none` (absent, it
+/// can still execute), `committed`, `refused`, `fenced`, or what the
+/// trace check does not support.
+#[cfg(feature = "model-trace")]
+fn trace_receipt(store: &StoreBackend, operation: OperationId) -> &'static str {
+    use mqttiumd_contract::outcome::{RejectReason, StoreOutcome};
+    match store.established(operation) {
+        Ok(None) => "none",
+        Ok(Some(StoreOutcome::Committed(_))) => "committed",
+        Ok(Some(StoreOutcome::RejectedCertain(RejectReason::Fenced))) => "fenced",
+        Ok(Some(StoreOutcome::RejectedCertain(_))) => "refused",
+        Ok(Some(_)) => "other",
+        Err(_) => "unreadable",
+    }
+}
+
+/// The client ids of the sessions the store holds, read from its durable
+/// state, sorted.
+#[cfg(feature = "model-trace")]
+fn trace_store_clients(store: &StoreBackend) -> serde_json::Value {
+    match store.snapshot() {
+        Ok(state) => {
+            let mut clients: Vec<String> = state
+                .sessions
+                .values()
+                .map(|session| String::from_utf8_lossy(&session.client_id).into_owned())
+                .collect();
+            clients.sort();
+            json!(clients)
+        }
+        Err(error) => json!(error.code()),
+    }
+}
+
+/// The session open the recipe is, if it is one.
+#[cfg(feature = "model-trace")]
+fn trace_is_open(recipe: &Recipe) -> bool {
+    matches!(
+        recipe,
+        Recipe::SessionLifecycle(lifecycle) if matches!(
+            lifecycle.action,
+            SessionAction::Open { .. }
+                | SessionAction::OpenAt { .. }
+                | SessionAction::OpenWillAt { .. }
+        )
+    )
+}
+
+/// The record of a lifecycle commit the store answered, for the trace
+/// check of `models/session-open-batch` (ADR 0072 §4): its members in lane
+/// order, each one's durable receipt read from the store after the commit,
+/// and the sessions the store holds. `GroupCommit` when the members are
+/// session opens committed in one transaction; otherwise
+/// `GroupCommitOther`, which that check does not support.
+#[cfg(feature = "model-trace")]
+fn trace_lifecycle_commit(
+    store: &StoreBackend,
+    members_of: impl Iterator<Item = (OperationId, bool)>,
+    atomic: bool,
+) -> crate::model_trace::Record {
+    let mut opens = atomic;
+    let mut members = Vec::new();
+    let mut receipts = Vec::new();
+    for (operation, open) in members_of {
+        opens &= open;
+        members.push(crate::model_trace::operation(operation));
+        receipts.push(trace_receipt(store, operation));
+    }
+    let obs = json!({
+        "members": members,
+        "receipts": receipts,
+        "store": trace_store_clients(store),
+    });
+    let label = if opens {
+        "GroupCommit"
+    } else {
+        "GroupCommitOther"
+    };
+    crate::model_trace::Record::new(crate::model_trace::Actor::Writer, label, obs)
+}
+
+/// What the writer was asked on the coordinator's control lane, before the
+/// store call, for a trace record: a lifecycle command (its operation and
+/// whether it is a session open), or a resolution with the receipt the
+/// store held before it.
+#[cfg(feature = "model-trace")]
+enum TracedLifecycle {
+    Persist(OperationId, bool),
+    Resolve(OperationId, &'static str),
+}
+
+#[cfg(feature = "model-trace")]
+fn trace_lifecycle_request(store: &StoreBackend, effect: &Effect) -> Option<TracedLifecycle> {
+    match effect {
+        Effect::Persist { command } => {
+            let recipe = command.recipe.get();
+            Some(TracedLifecycle::Persist(
+                recipe.operation(),
+                trace_is_open(recipe),
+            ))
+        }
+        Effect::ResolveAndFence { operation } => Some(TracedLifecycle::Resolve(
+            *operation,
+            trace_receipt(store, *operation),
+        )),
+        _ => None,
+    }
+}
+
+/// The record of a lifecycle request the writer served alone: a commit of
+/// one, or a resolution (`Resolve`) with the receipt before and after it,
+/// the outcome replied and the sessions the store holds.
+#[cfg(feature = "model-trace")]
+fn trace_lifecycle_served(
+    store: &StoreBackend,
+    traced: Option<TracedLifecycle>,
+    response: &Response,
+) -> Option<crate::model_trace::Record> {
+    use mqttiumd_contract::outcome::{RejectReason, StoreOutcome};
+    match traced? {
+        TracedLifecycle::Persist(operation, open) => Some(trace_lifecycle_commit(
+            store,
+            std::iter::once((operation, open)),
+            true,
+        )),
+        TracedLifecycle::Resolve(operation, before) => {
+            let outcome = match response {
+                Response::Store { reply, .. } => match reply {
+                    StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
+                    StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)) => {
+                        "fenced"
+                    }
+                    StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "refused",
+                    StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
+                    _ => "other",
+                },
+                _ => "other",
+            };
+            let obs = json!({
+                "op": crate::model_trace::operation(operation),
+                "before": before,
+                "outcome": outcome,
+                "after": trace_receipt(store, operation),
+                "store": trace_store_clients(store),
+            });
+            Some(crate::model_trace::Record::new(
+                crate::model_trace::Actor::Writer,
+                "Resolve",
+                obs,
+            ))
+        }
     }
 }
 
@@ -3898,8 +4085,12 @@ fn control_response(
             }
             #[cfg(feature = "test-hooks")]
             let failed = fail_lifecycle_medium(store, hooks, effect.effect());
+            #[cfg(feature = "model-trace")]
+            let traced = trace_lifecycle_request(store, effect.effect());
             let response =
                 business_response(store, Request::Effect(effect), events, hooks, cancel, state);
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| trace_lifecycle_served(store, traced, &response));
             #[cfg(feature = "test-hooks")]
             if failed && let StoreBackend::Durable(sqlite) = store {
                 sqlite.set_durability(mqttiumd_store_api::Durability::Available);

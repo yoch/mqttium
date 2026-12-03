@@ -21,7 +21,10 @@
 //! edges between them; `ord` orders one thread's records only.
 //!
 //! The records, their labels and their observations are those of the design
-//! of the family's check (`models/shard-stop/README.md`, "Trace check").
+//! of each family's check ("Trace check" in `models/shard-stop/README.md`
+//! and `models/session-open-batch/README.md`). An operation is named by
+//! `operation`, its store's random incarnation numbered on the thread so
+//! that a recorded run is the same text each time.
 
 #[cfg(all(feature = "model-trace", not(debug_assertions)))]
 compile_error!(
@@ -104,10 +107,10 @@ impl Record {
 #[inline(always)]
 pub(crate) fn emit(_record: impl FnOnce() -> Option<Record>) {}
 
-#[cfg(feature = "model-trace")]
-pub(crate) use recording::emit;
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
 pub(crate) use recording::{SCHEMA, begin, finish};
+#[cfg(feature = "model-trace")]
+pub(crate) use recording::{emit, operation};
 
 #[cfg(feature = "model-trace")]
 mod recording {
@@ -134,6 +137,10 @@ mod recording {
 
     thread_local! {
         static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+        /// The store incarnations the records of this thread named, in
+        /// order of appearance. Apart from the recorder: a record is built
+        /// while the recorder is borrowed.
+        static INCARNATIONS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Installs a recorder on this thread: from here on its sites record.
@@ -141,6 +148,32 @@ mod recording {
     #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn begin() {
         RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Recorder::default()));
+        INCARNATIONS.with(|seen| seen.borrow_mut().clear());
+    }
+
+    /// An operation's identity in a record, `<incarnation>:<owner>:<epoch>:<sequence>`.
+    /// The store's incarnation is random; it is named by its number, from
+    /// 1, in order of appearance on this thread since [`begin`]: distinct
+    /// operations stay distinct, and a recorded run is the same text each
+    /// time.
+    pub(crate) fn operation(id: mqttiumd_contract::ids::OperationId) -> String {
+        let incarnation = id.incarnation().get();
+        let number = INCARNATIONS.with(|seen| {
+            let mut seen = seen.borrow_mut();
+            match seen.iter().position(|known| *known == incarnation) {
+                Some(index) => index + 1,
+                None => {
+                    seen.push(incarnation);
+                    seen.len()
+                }
+            }
+        });
+        format!(
+            "{number}:{}:{}:{}",
+            id.owner().get(),
+            id.epoch().get(),
+            id.sequence().get()
+        )
     }
 
     /// Removes this thread's recorder and returns its records, one JSON
