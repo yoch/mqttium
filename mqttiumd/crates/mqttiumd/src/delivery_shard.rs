@@ -1483,8 +1483,9 @@ impl ShardPool {
     }
 
     /// The lease of `session` as its atomics read now: `dirty_seq`,
-    /// `acked_dirty_seq`, `eligible_gen`, `in_flight`, the bitmap.
-    #[cfg(test)]
+    /// `acked_dirty_seq`, `eligible_gen`, `in_flight`, the bitmap. Read
+    /// by the `inline-lease` trace fixture only.
+    #[cfg(all(test, feature = "model-trace"))]
     pub(crate) fn lease_snapshot(
         &self,
         session: SessionId,
@@ -1500,8 +1501,9 @@ impl ShardPool {
         })
     }
 
-    /// The owner of the shard at `shard_idx`.
-    #[cfg(test)]
+    /// The owner of the shard at `shard_idx`. Read by the `inline-lease`
+    /// trace fixture only.
+    #[cfg(all(test, feature = "model-trace"))]
     pub(crate) fn shard_owner(&self, shard_idx: usize) -> u64 {
         self.shards[shard_idx].owner_id.get()
     }
