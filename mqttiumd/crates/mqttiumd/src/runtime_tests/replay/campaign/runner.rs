@@ -9,18 +9,17 @@ pub(in super::super) enum Mutant {
     None,
     /// An undecided lifecycle answer is applied as a refusal.
     UndecidedAsRefused,
-    /// The session change of a lifecycle command whose connection is
-    /// closed is dropped.
-    SuppressClosedSessionChange,
     /// The journal's `stopped` record fails to be written.
     StoppedWriteFails,
     /// The first QoS 1 PUBLISH handed to a transport is lost on the wire
     /// while reported written.
     LoseQos1Publish,
+    /// Every PUBLISH is written with DUP cleared, a redelivery included.
+    ClearDup,
 }
 
 /// The named transitions a campaign records per seed.
-pub(super) const TRANSITIONS: [&str; 16] = [
+pub(super) const TRANSITIONS: [&str; 19] = [
     "group of more than one committed",
     "undecided answer",
     "resolution applied",
@@ -37,6 +36,9 @@ pub(super) const TRANSITIONS: [&str; 16] = [
     "shard panic reported",
     "time advanced while serving",
     "reopen resumed a session",
+    "redelivered with DUP",
+    "held input released",
+    "packet lost with its connection",
 ];
 
 /// What one seed did.
@@ -58,8 +60,8 @@ impl Drop for Planted {
         LIFECYCLE_FAULT.with(|planted| planted.borrow_mut().take());
         WRITER_STEPS.with(|seam| seam.borrow_mut().take());
         super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(false));
-        super::super::super::SUPPRESS_CLOSED_SESSION_CHANGE.with(|planted| planted.set(false));
         crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(false));
+        crate::net::CLEAR_DUP.with(|planted| planted.set(false));
     }
 }
 
@@ -69,10 +71,8 @@ fn plant(mutant: Mutant, world: &Shared) {
         Mutant::UndecidedAsRefused => {
             super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(true));
         }
-        Mutant::SuppressClosedSessionChange => {
-            super::super::super::SUPPRESS_CLOSED_SESSION_CHANGE.with(|planted| planted.set(true));
-        }
         Mutant::StoppedWriteFails => world.borrow().events.fail_next_write_for_test("stopped"),
+        Mutant::ClearDup => crate::net::CLEAR_DUP.with(|planted| planted.set(true)),
         Mutant::LoseQos1Publish => {
             crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(true))
         }
@@ -498,8 +498,27 @@ fn shut_by_client(wire: &Wire, name: &str) -> bool {
 }
 
 /// No client reads a publication it did not subscribe to, one that was
-/// never published, or the Will of a client that disconnected normally.
+/// never published, or the Will of a client that disconnected normally;
+/// a QoS 1 publication read again by a client id is marked DUP.
 fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut reads: Vec<(u64, &String, &Handle, &Frame)> = wire
+        .handles
+        .iter()
+        .flat_map(|(name, h)| h.frames.iter().map(move |(at, f)| (*at, name, h, f)))
+        .collect();
+    reads.sort_by_key(|(at, name, _, _)| (*at, (*name).clone()));
+    for (_, name, handle, frame) in reads {
+        if let Frame::Publish {
+            payload, qos, dup, ..
+        } = frame
+            && *qos == 1
+            && !seen.insert((handle.client_id.clone(), payload.clone()))
+            && !dup
+        {
+            violations.push(format!("{name} read {payload} again without DUP"));
+        }
+    }
     for (name, handle) in &wire.handles {
         for (read_at, frame) in &handle.frames {
             let Frame::Publish { topic, payload, .. } = frame else {
@@ -513,9 +532,9 @@ fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
                 violations.push(format!("{name} read {payload} on {topic}, never published"));
                 continue;
             };
-            if publication.will && !shut_by_client(wire, &publication.handle) {
+            if publication.will && wire.disconnected.contains(&publication.handle) {
                 violations.push(format!(
-                    "{name} read the Will {payload} of a client that disconnected normally"
+                    "{name} read the Will {payload} of a client whose DISCONNECT the broker took"
                 ));
             }
             let subscribed = wire.subscriptions.iter().any(|s| {
@@ -716,6 +735,9 @@ fn transitions(
             if *qos == 1 {
                 reached.insert("qos1 delivered");
             }
+            if matches!(frame, Frame::Publish { dup: true, .. }) {
+                reached.insert("redelivered with DUP");
+            }
             let published_before_open = wire
                 .publications
                 .iter()
@@ -740,6 +762,15 @@ fn transitions(
     }
     if matches!(&world.coord_exit, Some(Err(f)) if f.code == "delivery_shard_panicked") {
         reached.insert("shard panic reported");
+    }
+    if executed.lines().any(|l| l.starts_with("release-input ")) {
+        reached.insert("held input released");
+    }
+    if executed
+        .lines()
+        .any(|l| l.starts_with("expect queued") && l.contains(" lost: "))
+    {
+        reached.insert("packet lost with its connection");
     }
     let mut serving = false;
     for line in executed.lines() {

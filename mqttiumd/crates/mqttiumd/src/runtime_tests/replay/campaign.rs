@@ -23,11 +23,19 @@
 //! Transport facts are named: every client packet is followed by `expect
 //! queued <client> <kind>` (the packet queued for the coordinator, or an
 //! acknowledgement routed to its shard), a client's close by `expect ended
-//! <client>`, and every step of an actor by `settle`, which waits until
-//! each transport has written and reported what it was handed and
-//! published what it read (`Connection::settle_for_test`). Client reads
-//! (`read <client>`) take, without blocking, what the settled transports
-//! wrote. No line sleeps: the waits are bounded passive observations.
+//! <client>`, and every step of an actor by `settle`, which waits,
+//! passively, until each transport rests (`Connection::settle_for_test`):
+//! it asks no run of a reactor, so a lost wake-up of a transport shows as
+//! a failed `settle`, not as a repaired run. Client reads (`read
+//! <client>`) take, without blocking, what the rested transports wrote.
+//! No line sleeps: the waits are bounded passive observations.
+//!
+//! Late transport facts are schedule states: with faults, the seed may
+//! hold a connection's input (`hold-input`: what the client sends stays
+//! in the kernel, the packet's named fact is kept for the release) or its
+//! output (`hold-output`: frames stay in the output queue), and release
+//! it at a later seeded step. A PUBACK sent and not yet read when a
+//! takeover or a stop is stepped is such a state.
 //!
 //! A run ends by the coordinator's stop path (`stop-run`) once the clients'
 //! scripts are done and nothing is enabled any more without time; a run
@@ -46,7 +54,7 @@ mod tests;
 
 /// The version of the generator and of its choice rules: a kept schedule
 /// names it, and a change to either gives the same seed another run.
-pub(super) const SCHEDULER: &str = "s6-uniform/1";
+pub(super) const SCHEDULER: &str = "s6-uniform/3";
 
 /// The most lines a generated run executes before it fails as stuck.
 pub(super) const STEP_BUDGET: usize = 4000;
@@ -223,7 +231,9 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                     ops: publisher,
                 },
             ];
-            if resumes {
+            // A subscriber that left comes back, or stays away until the
+            // stop, its messages kept by the store.
+            if resumes && rng.chance(2, 3) {
                 scripts.push(Script {
                     name: "S2".into(),
                     client_id: "s".into(),
@@ -296,7 +306,13 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 Script {
                     name: "A2".into(),
                     client_id: "a".into(),
-                    start: Start::AfterConnected(0),
+                    // At once, or once the publisher is done, its messages
+                    // delivered to A or on their way.
+                    start: if rng.chance(1, 2) {
+                        Start::AfterConnected(0)
+                    } else {
+                        Start::AfterDone(2)
+                    },
                     ops: vec![Op::Open {
                         clean: rng.chance(1, 3),
                         persistent: true,
@@ -473,6 +489,8 @@ pub(super) struct Wire {
     pub(super) quiescence: Option<Result<String, String>>,
     /// The clients that shut their socket with no DISCONNECT.
     pub(super) shut: BTreeSet<String>,
+    /// The clients whose DISCONNECT the broker took.
+    pub(super) disconnected: BTreeSet<String>,
 }
 
 pub(super) type SharedWire = Rc<RefCell<Wire>>;
@@ -493,6 +511,7 @@ impl Wire {
             publications: self.publications.clone(),
             subscriptions: self.subscriptions.clone(),
             shut: self.shut.clone(),
+            disconnected: self.disconnected.clone(),
             ..Self::default()
         }
     }
@@ -875,6 +894,38 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             wire.planted.push("refuse-result".into());
             Ok("the result of the last commit's first operation is refused once".into())
         }
+        [
+            verb @ ("hold-input" | "release-input" | "hold-output" | "release-output"),
+            name,
+        ] => {
+            let hold = verb.starts_with("hold");
+            let io = world
+                .generation(name)
+                .ok()
+                .and_then(|generation| world.runtime.as_ref()?.peers.get(&generation))
+                .map(|peer| &peer.io);
+            // The packet a held input kept is counted from the release:
+            // the coordinator may have taken earlier ones meanwhile.
+            let kept = wire.handles.get(*name).and_then(|h| h.before_send);
+            if *verb == "release-input"
+                && let Some((kind, _, _)) = kept
+            {
+                let counts = world.queued_counts(name, kind);
+                wire.handles.get_mut(*name).unwrap().before_send =
+                    counts.map(|(count, acks, _)| (kind, count, acks));
+            }
+            match io {
+                None => Ok("its connection is gone".into()),
+                Some(io) => {
+                    if verb.ends_with("input") {
+                        io.hold_input_for_test(hold);
+                    } else {
+                        io.hold_output(hold);
+                    }
+                    Ok(if hold { "held" } else { "released" }.into())
+                }
+            }
+        }
         ["fault", "shard-panic", index] => {
             let Ok(index) = index.parse::<usize>() else {
                 return Some(Err("shard index".into()));
@@ -937,7 +988,8 @@ fn send(world: &mut World, wire: &mut Wire, name: &str, kind: u8, packet: &[u8])
 fn expect_queued(world: &World, wire: &mut Wire, name: &str, code: u8, kind: &str) -> ActionResult {
     let handle = wire.handles.get(name).ok_or("no such client")?;
     let Some((sent_kind, before, acks)) = handle.before_send else {
-        return Err(format!("{name} sent nothing to observe"));
+        // Its connection was gone when it sent: nothing can come.
+        return Ok(format!("{kind} of {name} lost: its connection was gone"));
     };
     if sent_kind != code {
         return Err(format!("{name} last sent a packet of type {sent_kind}"));
@@ -971,6 +1023,9 @@ fn expect_queued(world: &World, wire: &mut Wire, name: &str, code: u8, kind: &st
     if routed {
         wire.routed_acks += 1;
         return outcome.map(|_| format!("{kind} of {name} routed to its shard"));
+    }
+    if code == 14 && outcome.is_ok() {
+        wire.disconnected.insert(name.to_owned());
     }
     outcome
 }
@@ -1164,6 +1219,8 @@ struct FaultPlan {
     refuse_result: bool,
     shard_panic: Option<usize>,
     time: bool,
+    /// Holds of a connection's input or output, released later.
+    holds: bool,
 }
 
 pub(super) struct Generator {
@@ -1172,6 +1229,11 @@ pub(super) struct Generator {
     /// The next op of each script; whether its TCP connection exists.
     pc: Vec<usize>,
     connected: Vec<bool>,
+    /// Whether each script's connection has its input, its output held;
+    /// the named fact of a packet sent while its input is held.
+    input_held: Vec<bool>,
+    output_held: Vec<bool>,
+    held_fact: Vec<Option<String>>,
     faults: FaultPlan,
     wire: SharedWire,
     phase: Phase,
@@ -1203,6 +1265,7 @@ impl Generator {
                 refuse_result: rng.chance(1, 2),
                 shard_panic: (spec.k > 0 && rng.chance(1, 4)).then(|| rng.below(spec.k)),
                 time: rng.chance(1, 2),
+                holds: rng.chance(2, 3),
             }
         } else {
             FaultPlan {
@@ -1210,6 +1273,7 @@ impl Generator {
                 refuse_result: false,
                 shard_panic: None,
                 time: false,
+                holds: false,
             }
         };
         let mut queue = VecDeque::new();
@@ -1219,6 +1283,9 @@ impl Generator {
         Self {
             pc: vec![0; scripts.len()],
             connected: vec![false; scripts.len()],
+            input_held: vec![false; scripts.len()],
+            output_held: vec![false; scripts.len()],
+            held_fact: vec![None; scripts.len()],
             rng,
             scripts,
             faults,
@@ -1299,6 +1366,27 @@ impl Generator {
             let handle = wire.handles.get(&name);
             if readable(world, wire, &name) {
                 candidates.push(vec![format!("read {name}")]);
+            }
+            // A hold lasts: it is offered rarely and released, while the
+            // scripts run, at one decision in four.
+            let release = self.phase != Phase::Run || self.rng.chance(1, 4);
+            if self.input_held[index] && release {
+                let mut lines = vec![format!("release-input {name}")];
+                lines.extend(self.held_fact[index].clone());
+                lines.push("settle".into());
+                candidates.push(lines);
+            }
+            if self.output_held[index] && release {
+                candidates.push(vec![format!("release-output {name}"), "settle".into()]);
+            }
+            let live = handle.is_some_and(|h| h.connack.is_some() && !h.eof && h.left.is_none());
+            if self.faults.holds && self.phase == Phase::Run && live && self.rng.chance(1, 6) {
+                if !self.input_held[index] {
+                    candidates.push(vec![format!("hold-input {name}"), "settle".into()]);
+                }
+                if !self.output_held[index] {
+                    candidates.push(vec![format!("hold-output {name}"), "settle".into()]);
+                }
             }
             if let Some(handle) = handle
                 && let Some(pid) = handle.owed.front()
@@ -1391,17 +1479,34 @@ impl Generator {
         u16::try_from(self.pc[index] + 1).unwrap()
     }
 
-    /// The bookkeeping of a chosen client sequence.
-    fn chose_client(&mut self, lines: &[String]) {
-        let words: Vec<&str> = lines[0].split_whitespace().collect();
+    /// The bookkeeping of a chosen client sequence; a packet sent while its
+    /// connection's input is held has its named fact kept for the release.
+    fn chose_client(&mut self, mut lines: Vec<String>) -> Vec<String> {
+        let first = lines[0].clone();
+        let words: Vec<&str> = first.split_whitespace().collect();
         let [verb, name, ..] = words.as_slice() else {
-            return;
+            return lines;
         };
         let (verb, name) = (*verb, *name);
         let Some(index) = self.scripts.iter().position(|s| s.name == name) else {
-            return;
+            return lines;
         };
+        let sends = matches!(
+            verb,
+            "open" | "subscribe" | "publish" | "puback" | "leave" | "shut"
+        );
+        if sends && self.input_held[index] {
+            self.held_fact[index] = lines.get(1).cloned();
+            lines.truncate(1);
+        }
         match verb {
+            "hold-input" => self.input_held[index] = true,
+            "hold-output" => self.output_held[index] = true,
+            "release-input" => {
+                self.input_held[index] = false;
+                self.held_fact[index] = None;
+            }
+            "release-output" => self.output_held[index] = false,
             "connect" => self.connected[index] = true,
             "open" | "subscribe" | "leave" | "shut" => self.pc[index] += 1,
             "publish" => {
@@ -1410,6 +1515,7 @@ impl Generator {
             }
             _ => {}
         }
+        lines
     }
 
     fn all_done(&self, wire: &Wire) -> bool {
@@ -1505,16 +1611,29 @@ impl Generator {
             {
                 candidates.push(vec![advance]);
             }
+            // Time jumps to the first deadline the coordinator armed: no
+            // actor runs in between, as when the machine stalls.
+            if self.faults.time
+                && let Some(runtime) = world.runtime.as_ref()
+                && let Some(due) = runtime.timers.values().min()
+                && *due > crate::mono::now()
+            {
+                let ms = due
+                    .saturating_duration_since(crate::mono::now())
+                    .as_millis()
+                    .max(1);
+                candidates.push(vec![format!("advance {ms}")]);
+            }
         }
         if candidates.is_empty() {
             return Some(self.idle(world, &wire));
         }
         self.idle_advances = 0;
-        let chosen = candidates.swap_remove(self.rng.below(candidates.len()));
+        let mut chosen = candidates.swap_remove(self.rng.below(candidates.len()));
         match chosen[0].as_str() {
             "fault refuse-result" => self.faults.refuse_result = false,
             line if line.starts_with("fault shard-panic") => self.faults.shard_panic = None,
-            _ => self.chose_client(&chosen),
+            _ => chosen = self.chose_client(chosen),
         }
         let mut chosen = chosen.into_iter();
         let first = chosen.next();
@@ -1525,6 +1644,24 @@ impl Generator {
     /// Nothing is enabled: time advances, the drain ends, or the run is
     /// stuck.
     fn idle(&mut self, world: &World, wire: &Wire) -> String {
+        // A hold is released before time moves for it.
+        if let Some(index) = (0..self.scripts.len())
+            .find(|index| self.input_held[*index] || self.output_held[*index])
+        {
+            let name = self.scripts[index].name.clone();
+            let mut lines = if self.input_held[index] {
+                let mut lines = vec![format!("release-input {name}")];
+                lines.extend(self.held_fact[index].clone());
+                lines
+            } else {
+                vec![format!("release-output {name}")]
+            };
+            lines.push("settle".into());
+            let mut lines = self.chose_client(lines).into_iter();
+            let first = lines.next().unwrap_or_default();
+            self.queue.extend(lines);
+            return first;
+        }
         if self.phase == Phase::Drain {
             if self.drain_advances < DRAIN_ADVANCES
                 && let Some(advance) = Self::advance(world)

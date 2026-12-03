@@ -127,14 +127,19 @@ fn search_mutant_seeds() {
             "but the store holds the session",
         ),
         (
-            Mutant::SuppressClosedSessionChange,
-            spec(Family::Opens, 0, true),
-            "",
+            Mutant::LoseQos1Publish,
+            spec(Family::Opens, 0, false),
+            "not delivered",
         ),
         (
             Mutant::LoseQos1Publish,
-            spec(Family::PubSub, 0, false),
-            "not delivered",
+            spec(Family::PubSub, 2, false),
+            "quiescence",
+        ),
+        (
+            Mutant::ClearDup,
+            spec(Family::Takeover, 0, true),
+            "again without DUP",
         ),
         (
             Mutant::StoppedWriteFails,
@@ -142,6 +147,149 @@ fn search_mutant_seeds() {
             "a run with no failure stopped with",
         ),
     ] {
-        eprintln!("{mutant:?}: {:?}", caught(mutant, spec, 0..200, oracle));
+        eprintln!("{mutant:?}: {:?}", caught(mutant, spec, 0..400, oracle));
+    }
+}
+
+/// Whether a run's schedule took a session over while a PUBACK the old
+/// connection sent was still unread by the broker (its input held), and
+/// the new connection then read a redelivery with DUP: the schedule of the
+/// real-thread failure of `sharded_churn_takeover_and_persistent_reconnect_replay`.
+fn takeover_over_an_unread_puback(executed: &str) -> bool {
+    let lines: Vec<&str> = executed.lines().collect();
+    let Some(held) = lines.iter().position(|l| l.starts_with("hold-input A ")) else {
+        return false;
+    };
+    let Some(puback) = lines[held..]
+        .iter()
+        .position(|l| l.starts_with("puback A "))
+        .map(|at| at + held)
+    else {
+        return false;
+    };
+    let released = |from: usize, to: usize| {
+        lines[from..to]
+            .iter()
+            .any(|l| l.starts_with("release-input A "))
+    };
+    let Some(open) = lines[puback..]
+        .iter()
+        .position(|l| l.starts_with("open A2 "))
+        .map(|at| at + puback)
+    else {
+        return false;
+    };
+    !released(held, open)
+        && lines[open..]
+            .iter()
+            .any(|l| l.starts_with("read A2 ") && l.contains(" dup "))
+}
+
+/// Searches the takeover seeds for that schedule.
+#[test]
+#[ignore = "a search for the seed the kept takeover test names"]
+fn search_takeover_over_an_unread_puback() {
+    for k in [0, 2] {
+        let found = (0..600).find(|seed| {
+            let outcome = run_seed(spec(Family::Takeover, k, true), *seed, Mutant::None);
+            takeover_over_an_unread_puback(&outcome.executed[0])
+        });
+        eprintln!("k={k}: takeover over an unread PUBACK at seed {found:?}");
+    }
+}
+
+/// Each oracle bites: a planted defect, a seed of `s6-uniform/3` that
+/// meets it, and the oracle's words in the failure. The same seed without
+/// the defect passes every oracle.
+const BITES: [(Mutant, Family, usize, bool, u64, &str); 5] = [
+    // Session Present and refusals against the store.
+    (
+        Mutant::UndecidedAsRefused,
+        Family::Opens,
+        0,
+        true,
+        1,
+        "but the store holds the session",
+    ),
+    // At least once to each subscription that held.
+    (
+        Mutant::LoseQos1Publish,
+        Family::Opens,
+        0,
+        false,
+        30,
+        "not delivered after the drain",
+    ),
+    // Quiescence at the end of the drain.
+    (
+        Mutant::LoseQos1Publish,
+        Family::PubSub,
+        2,
+        false,
+        0,
+        "quiescence: not quiescent",
+    ),
+    // A second read of a QoS 1 publication is DUP.
+    (
+        Mutant::ClearDup,
+        Family::Takeover,
+        0,
+        true,
+        4,
+        "again without DUP",
+    ),
+    // A named shutdown, clean when nothing failed.
+    (
+        Mutant::StoppedWriteFails,
+        Family::PubSub,
+        0,
+        false,
+        0,
+        "a run with no failure stopped with",
+    ),
+];
+
+#[test]
+fn each_oracle_catches_its_planted_defect_on_a_kept_seed() {
+    for (mutant, family, k, faults, seed, oracle) in BITES {
+        let spec = spec(family, k, faults);
+        let clean = run_seed(spec, seed, Mutant::None);
+        assert!(
+            clean.failures.is_empty(),
+            "{spec:?} seed {seed} fails with no defect: {:?}",
+            clean.failures
+        );
+        let planted = run_seed(spec, seed, mutant);
+        assert!(
+            planted.failures.iter().any(|f| f.contains(oracle)),
+            "{mutant:?} on {spec:?} seed {seed} not caught by {oracle:?}: {:?}",
+            planted.failures
+        );
+    }
+}
+
+/// The generator, not a hand-written schedule, reaches the takeover over
+/// an unread PUBACK, at K = 0 and K = 2: the old connection's PUBACK held
+/// in its input, the new connection's CONNECT taken, the delivery read
+/// again with DUP by the new connection; every oracle holds, and the kept
+/// text replays to itself.
+#[test]
+fn the_generator_reaches_a_takeover_over_an_unread_puback() {
+    for (k, seed) in [(0, 75), (2, 158)] {
+        let spec = spec(Family::Takeover, k, true);
+        let outcome = run_seed(spec, seed, Mutant::None);
+        assert!(
+            takeover_over_an_unread_puback(&outcome.executed[0]),
+            "k={k} seed {seed} no longer takes over an unread PUBACK:\n{}",
+            outcome.executed[0]
+        );
+        assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+        for (index, (result, executed)) in replay_kept(spec, seed, &outcome.executed)
+            .into_iter()
+            .enumerate()
+        {
+            result.unwrap();
+            assert_eq!(executed, outcome.executed[index]);
+        }
     }
 }

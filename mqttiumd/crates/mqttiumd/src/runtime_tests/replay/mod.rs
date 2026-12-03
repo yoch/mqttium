@@ -1649,10 +1649,12 @@ impl World {
         }
     }
 
-    /// Every transport of the run, open or closing, has settled
-    /// (`Connection::settle_for_test`): what the steps so far handed it is
-    /// written and reported, and what it read is published. A run of a
-    /// task with nothing to do is all it asks of a reactor.
+    /// Every transport of the run, open or closing, rests
+    /// (`Connection::settle_for_test`): no run of its task asked for,
+    /// queued or in progress, the last one idle, no frame queued unless
+    /// held. A bounded passive wait: it asks nothing of a reactor, drains
+    /// no lane, wakes no actor and moves no time, so a frame queued with no
+    /// run asked for fails it instead of being written.
     fn settle(&mut self) -> ActionResult {
         let Some(runtime) = self.runtime.as_ref() else {
             return Ok("no runtime".into());
