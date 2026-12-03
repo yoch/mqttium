@@ -122,13 +122,24 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     matching terminal state cannot conceal a wrong intermediate transition).
 - Records preserve per-actor local sequence numbers and explicit send/receive
   causality identifiers rather than relying on a single global mutex that
-  distorts scheduling.
+  distorts scheduling. Each record also carries its emission ordinal on its
+  thread (`ord`), kept per thread without a lock. The recorded runs are
+  deterministic replays whose actors share one thread, where `ord` is the
+  order the steps took, and the check follows that order. A recording of
+  actors on several threads will need explicit synchronisation edges
+  between the threads' buffers; none exists yet.
 - One family is checked: `shard-stop` (`models/shard-stop/README.md`,
   "Trace check", states its scope, linearisation points, stutters and
   observations). Its checker is `models/check_trace.py` with the trace
-  specification `models/shard-stop/trace/MShardStopTrace.tla`; the trace is
-  recorded from replay R2. Records carry no global order: TLC explores every
-  interleaving of the per-actor sequences that respects the causes.
+  specification `models/shard-stop/trace/MShardStopTrace.tla`; the traces
+  are recorded from replay R2. What TLC establishes for it is one claim:
+  R2's recorded clean stop, in its recorded order, is an execution of
+  MShardStop consistent with every recorded observation, the safety
+  invariants and the observed terminal state (both shards joined, the
+  writer joined, `stopped` written, the outcome clean), witnessing every
+  mandatory action; and R2 under the planted missing re-drain, and R2
+  whose `stopped` record fails to be written, are not executions of the
+  model. Nothing about another schedule, run or branch.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
   - require a nonempty projection onto the model, witnesses of mandatory
@@ -177,11 +188,19 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     variable a runner sets later; the harnesses' explicit bounds are.
   - Trace checks (Slice 5): run against `--features model-trace` traces and
     validated via TLC alongside `models/check_models.py`:
-    `python -B models/check_trace.py --record` records R2 again, requires the
-    run accepted, its planted missing re-drain refused and both identical to
-    the kept traces; `python -B models/test_check_trace.py` is the checker's
-    selftests. Accepted means TLC reports exactly `TraceNotAccepted`
-    violated; any other result is a refusal.
+    `python -B models/check_trace.py --record` records R2 again, requires
+    each fixture's verdict (the run `accepted`, the planted missing re-drain
+    and the failed `stopped` record `model-refused`) and the traces
+    identical to the kept ones, and rewrites them under `--update` only
+    once every verdict holds; `python -B models/test_check_trace.py` is the
+    checker's selftests. The verdicts are distinct: `malformed` (refused
+    before TLC), `model-refused` (no execution in the recorded order, or a
+    safety invariant violated, TLC run without coverage), `coverage-refused`
+    (an execution that misses a mandatory action), `accepted` (both TLC runs
+    report exactly `TraceNotAccepted` violated), and `inconclusive` (no
+    Java, a time-out, a TLC process that did not exit by itself, an exit
+    status that does not match its report, or output without TLC's final
+    account), which never satisfies an expected verdict.
 
 ### 6. Deterministic replays (Slice 4)
 

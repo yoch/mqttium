@@ -74,28 +74,42 @@ From `mqttiumd/`:
 python models/check_models.py
 python ../tools/formal/run_tlc.py --models-dir models/shard-stop
 python -B models/test_check_trace.py           # the trace checker's selftests
-python -B models/check_trace.py --record       # record R2's trace again and check it
+python -B models/check_trace.py --record       # record R2's traces again and judge them
 ```
 
 ## Trace check
 
 Lot 14, slice 5 (ADR 0072 §4). A run of the product is recorded under the
-test-only feature `model-trace` (`src/model_trace.rs`) and checked against
+test-only feature `model-trace` (`src/model_trace.rs`) and judged against
 this model by `models/check_trace.py` and the trace specification
-`trace/MShardStopTrace.tla`. One run is recorded: replay R2
-(`runtime_tests/replay/r2.rs`), K = 2 on SQLite, without the offers R2
-makes on the shard lanes of exited shards between the closes (a shard that
-exited and still submits is no behaviour of the product, and the model
-refuses it). `--record` runs `r2_records_a_trace_of_the_shard_stop_family`
-and `r2_records_the_trace_of_a_shard_that_skips_its_redrain`, requires the
-first accepted and the second refused, and both identical to the kept
-`trace/r2.ndjson` and `trace/r2-skip-redrain.ndjson` (`--update` rewrites
-them).
+`trace/MShardStopTrace.tla`.
+
+**What it establishes, and only that.** The recorded clean stop of replay
+R2 (`runtime_tests/replay/r2.rs`, K = 2 on SQLite, without the offers R2
+makes on the shard lanes of exited shards between the closes), in the
+order its steps were recorded, is an execution of MShardStop that consumes
+every record, matches every observation listed below, keeps the model's
+safety invariants and ends in the observed terminal state (both shards
+joined, the writer joined, `stopped` written, the outcome clean), and it
+witnesses every mandatory action. Two recorded wrong runs are refused by
+the model itself, not for lack of coverage: R2 under the planted missing
+re-drain (`SKIP_REDRAIN_ON_STOP`, without R2's own check of the marker) and
+R2 whose `stopped` record fails to be written. Nothing is established
+about another schedule, another run or a branch these runs did not take.
+
+`--record` runs `r2_records_a_trace_of_the_shard_stop_family`,
+`r2_records_the_trace_of_a_shard_that_skips_its_redrain` and
+`r2_records_no_clean_outcome_when_the_stopped_record_fails`, requires each
+fixture's planted defect and verdict (`accepted`, `model-refused`,
+`model-refused`) and the traces identical to the kept `trace/*.ndjson`;
+`--update` rewrites them only once every fixture got its verdict.
 
 **Scope and initial state.** Shards 1 and 2 (the owners of the shards),
 from the replay's `trace-begin` (both shards registered, the coordinator
 listening: `Init`, the model has no start-up) to the outcome decided by
-`finish_threaded`.
+`finish_threaded`. The header's scope must be exactly the family's (shards,
+lane capacity, bound on messages per lane, replay, start, end, order) and
+name a known planted defect.
 
 **Records and their linearisation points.** Each record is one step of one
 actor, emitted where the step takes effect, with what the actor observes
@@ -106,62 +120,79 @@ right after it:
 | `CoordSend` | coordinator | `ShardPool::send_to`, after the send | `CoordSend(s)` | sends `lane<s>:<n>` |
 | `CoordRequestStop` | coordinator | `ShardPool::request_stop`, after each store | `CoordRequestStop(s)`; a repeated store stutters | the flag read back |
 | `StopLoadEntry` | shard | `drain_lane_pass`, the load of `stop` on entry | `ShardObserveStopDirect` if true; else a stutter | the value, `inflight`, `stopping` |
-| `LaneEmpty` | shard | `drain_lane_pass`, `try_recv` returned `Empty` | `ShardObserveEmpty`; a stutter once stop was observed (lane empty) | `inflight`, `stopping` |
+| `LaneEmpty` | shard | `drain_lane_pass`, `try_recv` returned `Empty` | `ShardObserveEmpty`; once stop was observed, a stutter (lane empty) that is the shard's final `Empty` | `inflight`, `stopping` |
 | `StopLoad` | shard | `drain_lane_pass`, the load of `stop` after `Empty` | `ShardCheckStop` | the value, `inflight`, `stopping` |
 | `LaneRecv` | shard | `drain_lane_pass`, after the message was handled | `ShardRecvMsg` (the re-drain when stop was observed) | receives `lane<s>:<n>`, `inflight`, `stopping` |
-| `ShardStopping` | shard | `DeliveryShardWorker::drain_coord_messages`, `stopping` set | `ShardConfirmEmptyAfterStop` | `inflight`, `stopping` |
-| `ShardExitOk` | shard | `DeliveryShardWorker::pass`, returning `Exit` | `ShardExitOk` | the six terminal debts, cancelled or not; sends `exit<s>` |
+| `ShardStopping` | shard | `DeliveryShardWorker::drain_coord_messages`, `stopping` set | `ShardConfirmEmptyAfterStop`, only right after that shard's final `Empty` | `inflight`, `stopping` |
+| `ShardExitOk` | shard | `DeliveryShardWorker::pass`, returning `Exit` | `ShardExitOk`, by the drained branch only | the exit branch (`drained` or `cancelled`), the cancel flag, the six terminal debts; sends `exit<s>` |
 | `CoordJoin` | coordinator | `ShardPool::shutdown_reporting`, the exit read or joined | `CoordJoin(s)` | the exit result; receives `exit<s>` |
-| `CoordJoinsDone` | coordinator | `ShardPool::shutdown_reporting`, after the joins | `CoordJoinsDone` | a shard left running or not |
-| `WriterRequestStop` | coordinator | `finish_threaded`, `writer_stop_requested` | `WriterRequestStop` | the closed shard lanes, counted on the lanes (`LaneCloser::is_closed`) |
-| `CloseLane` | coordinator | `Writer::close_shard_lanes`, after each close | `CloseLane(<<s, k>>)` | the closed shard lanes |
+| `CoordJoinsDone` | coordinator | `ShardPool::shutdown_reporting`, after the joins | `CoordJoinsDone` | the shards joined (collected where they are joined), a shard left running or not |
+| `WriterRequestStop` | coordinator | `finish_threaded`, `writer_stop_requested` | `WriterRequestStop` | the closed shard lanes as (owner, kind), read on the lanes (`LaneCloser::is_closed`) |
+| `CloseLane` | coordinator | `Writer::close_shard_lanes`, after each close | `CloseLane(<<s, k>>)` | the closed shard lanes as (owner, kind) |
 | `WriterAcceptStop` | coordinator | `finish_threaded`, Stop taken by the lane | `WriterAcceptStop` | the closed shard lanes; sends `writer-stop` |
 | `WriterConsumeStop` | writer | the writer's pass, Stop taken (`WriterStep::StopTaken`) | `WriterConsumeStop` | receives `writer-stop`, sends `writer-stopped` |
 | `WriterJoin` | coordinator | `finish_threaded`, `Writer::join_finished` returned | `WriterJoin` | the result, required ok |
-| `StoppedRead` | coordinator | `finish_threaded`, `Response::Stopped` read | a stutter (writer consumed or joined) | receives `writer-stopped` |
-| `CoordReport` | coordinator | `finish_threaded`, the outcome decided | `CoordReport` | the outcome |
-| `CoordWriterIncomplete` | coordinator | `finish_threaded`, `writer_deadline` | `CoordWriterIncomplete` | |
+| `StoppedRead` | coordinator | `finish_threaded`, `Response::Stopped` read | a stutter (writer consumed or joined), required before a clean report | receives `writer-stopped` |
+| `CoordReport` | coordinator | `finish_threaded`, after the `stopped` record was written or failed, and at its return | `CoordReport` | the outcome, whether `stopped` was written, the result returned; clean only with both |
 
+`CoordWriterIncomplete` (`writer_deadline`) and `LaneDisconnected` are
+emitted but refused as unsupported: their outcome is not checked yet.
 R2's seam at shard 1's first `Empty` stands in for the coordinator's
 `request_stop` of that shard (its marker, then its flag): it emits
 `CoordSend` and `CoordRequestStop` through the same functions as the
 product. The four stutters named in the table are the only ones.
 
-**Record shape.** NDJSON, header `{"schema": "mqttiumd-trace/v1", "family":
-"shard-stop", "scope": {...}}` (shards, lane capacity, the bound on
-messages per lane of the model's configurations, the replay, the planted
-defect, from, to), then `{"actor", "seq", "action", "shard"?, "kind"?,
-"obs", "send"?, "recv"?}`. `seq` is per actor; nothing records a global
-order, and each thread keeps its own buffer without a lock. A lane
-message is numbered by each side in order (the lane is FIFO).
+**Record shape and order.** NDJSON, header `{"schema": "mqttiumd-trace/v1",
+"family": "shard-stop", "scope": {...}}`, then `{"actor", "seq", "ord",
+"action", "shard"?, "kind"?, "obs", "send"?, "recv"?}`. `seq` is per actor;
+`ord` is the record's emission ordinal on its thread; a lane message is
+numbered by each side in order (the lane is FIFO). Each thread keeps its
+own buffer, without a lock. The recorded runs are replays whose actors
+share one thread, so `ord` is the order their steps took, and the trace
+specification follows that order only. A recording of actors on several
+threads would need every thread's buffer and explicit synchronisation
+edges between them; no such recording exists yet, and this check does not
+apply to one.
 
-**The check, fail-closed.** `check_trace.py` refuses an unknown schema or
-family, another scope, an unknown label, a record with missing or extra
-fields, a gap in an actor's sequence, a cause that no other actor sent or
-that is sent or received twice, lane messages out of order, no record of a
-shard, and no terminal record of the coordinator. TLC then explores every
-interleaving of the actors' sequences that respects the causes, each
-record the model step it names conjoined with its observations, checks the
-model's safety invariants on each, and must report `TraceNotAccepted`
-violated: every record consumed, the observed outcome and joins reached,
-the joined shards' lanes empty with nothing in flight, and every mandatory
-action witnessed (each model action R2 takes, and a receive after the stop
-was observed). Any other result refuses the trace.
-`models/test_check_trace.py` shows a dropped, a reordered, a truncated and
-a corrupted record each refused, and the recorded run under the planted
-missing re-drain (`SKIP_REDRAIN_ON_STOP`, R2 without its own check of the
-marker) refused by the model.
+**Verdicts.** `check_trace.py` gives one of five, and `--expect` accepts
+only the one named:
+
+- `malformed`: refused before TLC (an unknown schema or family, another
+  scope, an unknown or unsupported label, missing or extra fields, an
+  inconsistent observation, a gap in an actor's sequence, emission
+  ordinals that are not 1..N in each actor's order and after each cause, a
+  cause that no other actor sent or that is sent or received twice, lane
+  messages out of order, no record of a shard, no final outcome record);
+- `model-refused`: TLC, without coverage, finds no execution in the
+  recorded order that consumes every record and ends in the observed
+  outcome and joins with the joined shards' lanes empty and nothing in
+  flight, or finds a safety invariant violated on the way;
+- `coverage-refused`: that execution exists, but it misses a mandatory
+  action (each model action R2 takes, and a receive after the stop was
+  observed);
+- `accepted`: both TLC runs report exactly `TraceNotAccepted` violated;
+- `inconclusive`: no Java, a time-out, a TLC process that did not exit by
+  itself or whose exit status does not match its report, output without
+  TLC's final account. It never satisfies `--expect`.
+
+`models/test_check_trace.py` shows dropped, reordered, truncated and
+corrupted records refused, each by the stage that should refuse it, the
+audit's accepted traces refused (a stopping shard without its final
+`Empty`, a clean report without the read of Stopped, consumption moved
+after the join, swapped lane kinds, another scope, an unsupported record),
+the planted run refused by the model and the run without a message refused
+for coverage only, and an interrupted, killed or timed-out TLC inconclusive
+on both the accepting and the refusing side.
 
 **Not covered.** Store submissions and their completion: a coordinator
 message that submits work, or `StoreFinishOne`, has no record yet, so a
-trace in which a shard's `inflight` changes is refused, not accepted. A
+trace in which a shard's `inflight` changes is refused, not accepted
+(`LaneRecv` is emitted after the handler succeeded: covering submissions
+or failing handlers will need dequeue and completion told apart). A
 shard's panic or failure, the deadline path (no stepped replay leaves a
 shard running), `writer_deadline` and `writer_stop_unconsumed`, a lane
 disconnected, a stopping shard that drains its lane again in a later pass
-(refused, not accepted), runs on real threads (each thread's buffer would
-have to be collected). An accepted trace shows that this one run refines
-the model under these observations, nothing about the branches it did not
-take.
+(refused, not accepted), recordings on several threads.
 
 ## Correspondence
 
