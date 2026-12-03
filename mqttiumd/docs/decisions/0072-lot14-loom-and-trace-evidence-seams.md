@@ -49,8 +49,9 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     record, and the emitter's own state (its `drain_lane_pass` callback, its
     recorder) is compiled only with the feature: the `.text` section of the
     `dist` executable is byte-identical with and without the emission sites.
-    The recorder keeps one buffer per thread; only the deterministic replays
-    (`test-hooks`) install one.
+    The recorder keeps one buffer per thread. Deterministic replays
+    (`test-hooks`) share one recorder thread. Real-thread fixtures install
+    per-thread recorders.
 
 ### 2. Pure crates remain untouched
 
@@ -123,15 +124,16 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
 - Records preserve per-actor local sequence numbers and explicit send/receive
   causality identifiers rather than relying on a single global mutex that
   distorts scheduling. Each record also carries its emission ordinal on its
-  thread (`ord`), kept per thread without a lock. The recorded runs are
-  deterministic replays whose actors share one thread, where `ord` is the
-  order the steps took, and the check follows that order. A run on real
-  threads records one buffer per thread, handed over at the end of the
-  thread's work; its header's `order` says so, each record names its
-  thread and the lock sections it ran in, and the order between threads
-  is only the one its synchronisation edges give (a cause sent and
+  thread (`ord`), kept per thread without a lock. Deterministic replays
+  share one recorder thread, where `ord` is the order the steps took, and
+  the check follows that order. Real-thread fixtures install per-thread
+  recorders: such a run records one buffer per thread, handed over at the
+  end of the thread's work; its header's `order` says so, each record
+  names its thread and the lock sections it ran in, and the order between
+  threads is only the one its synchronisation edges give (a cause sent and
   received, a lock's section and the next), which the checker requires
-  acyclic; TLC explores every interleaving they allow.
+  acyclic. TLC searches the permitted interleavings for a matching
+  execution.
 - The families are checked by one checker, `models/check_trace.py`, each
   with its trace specification under `models/<family>/trace/` and its
   design in the README of its model ("Trace check": scope, linearisation
@@ -232,28 +234,36 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   ACK and the write report before it ends, and for the coordinator's
   removal of the old peer once the detach is complete, under every
   recorded observation: the task's `finished` loaded before the detach is
-  enqueued, the detach's completion loaded where the peer is removed, the
-  delivery's durable row read from the store at the detach, and the ACK
-  published before the task pushes the DISCONNECT the coordinator takes.
-  The runs whose shard reads a finish in flight as settled, whose
-  coordinator enqueues the detach before the task finished, or whose
-  coordinator removes the peer before the detach completed are not
-  executions of the model.
+  enqueued, the delivery's durable row read from the store at the detach,
+  and the ACK published before the task pushes the DISCONNECT, the
+  checker requiring the push, the coordinator's take and its closing store
+  in that order. Completion is sampled after peer removal. The planted
+  early-removal fixture is refused when that sample is false. The runs
+  whose shard reads a finish in flight as settled, or whose coordinator
+  enqueues the detach before the task finished, are not executions of the
+  model.
 - `takeover` (`models/takeover/trace/MTakeoverInFlightTrace.tla`, its code
   in `models/trace_takeover.py`) is recorded on real threads
   (`runtime::tests::takeover_trace`): the test thread as the single
   owner's core and each connection's task on its reactor thread. What TLC
   establishes for it: an MQTT 3.1.1 takeover whose old and new connections
   each have their frames queued and held, closed by the core and failed by
-  their tasks, and one whose old task has written a frame and is writing
-  the next when the takeover cancels it, each have an interleaving that is
-  an execution of MTakeoverInFlight under every recorded observation, the
-  binding read after each step of the owner, each protected step in its
-  lock's section, the reason of each close and of each terminal record,
-  the core's take of receipts apart from its application of each, and the
-  close bound to the core's load of the task's `finished`; and the run
-  whose `ConnCore::stop` records the reason before the shutdown is not an
-  execution of the model. The steps of the certified `start_takeover` and
+  their tasks, and one whose old task has written a frame before the
+  takeover cancels it, each have an interleaving that is an execution of
+  MTakeoverInFlight under every recorded observation, the binding read
+  after each step of the owner, each protected step in its lock's
+  section, and the close bound to the core's load of the task's
+  `finished`; and the run whose `ConnCore::stop` records the reason before
+  the shutdown is not an execution of the model. The fixture observes
+  bytes of the second PUBLISH by socket peek. TLC matches cancellation
+  after that frame's write check. The trace distinguishes takeover from
+  other close causes: the checker requires each fixture's expected close
+  reason (`session_taken_over` for the old connection, `client_disconnect`
+  for the new) and checks which caller first installed a terminal record;
+  the winning terminal code is not read under the lock. The checker
+  requires each take of receipts by the core to be the complete batch
+  available in the locked lane, and validates its applications in FIFO
+  order through its first failure. The steps of the certified `start_takeover` and
   `finish_close` are recorded in their callees.
 - For each named fixture, acceptance establishes that at least one model
   execution matches its recorded observations and synchronization edges,
