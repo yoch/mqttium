@@ -86,6 +86,18 @@ gate `ForeignIds` is not needed (`safety`), and does no harm
 look at the waiting claims, and a deterministic test plays the state it
 guards, which the gate makes unreachable.
 
+### The sends of a coordinator step
+
+`ReplayCommit`, `Reply` and `Resolve` apply the coordinator's operations
+in the order of the code and leave the messages they decide in `outbox`;
+`CoordSend` sends them one per step, in order, as `ShardPool::send_to`
+does, and no other step of the coordinator happens before the last is
+sent. A shard may therefore receive the first message of a step before
+the coordinator sent the next one. This refines the earlier model, where
+the step appended them to `chan` at once: a step of the shard reads only
+the head of `chan`, so it commutes with an append behind it, and every
+configuration below keeps its outcome (re-checked when the split was made).
+
 ## Configurations
 
 | Configuration | Behaviour | Expected |
@@ -157,6 +169,7 @@ and `Owner::shard_fence_scans` with
 | `ReplayCommit` | the subscription's commit and its deferred notification, `Runtime::writer_results` | `a_shard_claim_takes_no_identifier_the_coordinator_reserved` sends its dirty message by hand |
 | `Reply` | `Runtime::writer_results`, `Owner::apply_draft`, the shard calls after the step in `Runtime::drain_inputs` | `a_lease_is_eligible_again_after_a_publication_admitted_without_claim` |
 | `Resolve` | `Effect::ResolveAndFence`, `Owner::apply_draft` | `a_stored_publication_committed_by_a_resolution_is_delivered` |
+| `CoordSend` | `ShardPool::send_to`, each message a `ReplayCommit`, `Reply` or `Resolve` step decided (`attach_session`, `notify_dirty`, `flush_dirty_barrier_if_pending`, `send_inline_committed`, `release_held_claims`), in order; the coordinator takes no other step before the last is sent | Every test above that sends to a shard |
 | `Recv` | `DeliveryShardWorker::drain_coord_messages`, `DeliveryShardWorker::fence_after_message` | `a_shard_claim_takes_no_identifier_the_coordinator_reserved` |
 | `ApplyInline` | `DeliveryShardWorker::drain_pending_inline`, `Owner::step_shard_inline_committed` | `a_session_is_read_only_after_the_claims_that_came_before_its_barrier` |
 | `Scan` | `Owner::plan_work`, `Deliveries::free_packet_id` | `a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes` |

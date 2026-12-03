@@ -47,12 +47,14 @@ VARIABLES
     next, applied, kind, pid, adm, replies, store, replayed,
     dirty, acked, elig, inflight, used,
     count, nonInline, barrier, held, chan,
+    outbox,  \* messages a coordinator step decided, not sent yet (ShardPool::send_to)
     \* delivery shard (DeliveryShardWorker, its Owner)
     seen, scanned, published, fenced, coreDirty, pendingInl,
     rows, rowPi, foreign, sent, emitted
 
 coord == << next, applied, kind, pid, adm, replies, store, replayed,
-            dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan >>
+            dirty, acked, elig, inflight, used, count, nonInline, barrier, held, chan,
+            outbox >>
 shard == << seen, scanned, published, fenced, coreDirty, pendingInl,
             rows, rowPi, foreign, sent, emitted >>
 vars == << coord, shard >>
@@ -69,6 +71,7 @@ Init ==
     /\ dirty = 1 /\ acked = 0 /\ elig = FALSE /\ inflight = 0 /\ used = {}
     /\ count = 0 /\ nonInline = 0 /\ barrier = 0 /\ held = << >>
     /\ chan = << Msg("Attach", 1, 0) >>
+    /\ outbox = << >>
     /\ seen = 0 /\ scanned = 0 /\ published = FALSE /\ fenced = FALSE
     /\ coreDirty = FALSE /\ pendingInl = << >>
     /\ rows = {} /\ rowPi = [p \in Rows |-> 0] /\ foreign = {}
@@ -80,6 +83,17 @@ Init ==
 C == [dirty |-> dirty, elig |-> elig, barrier |-> barrier, chan |-> chan,
       count |-> count, nonInline |-> nonInline, held |-> held,
       used |-> used, inflight |-> inflight, adm |-> adm]
+
+\* A coordinator step applies its operations in the order of the code; the
+\* messages it appends to the channel are sent afterwards, one per step
+\* (CoordSend), as ShardPool::send_to sends each: a shard may receive the
+\* first before the coordinator sent the last. Nothing else of the
+\* coordinator happens before they are all sent.
+SetCSend(c) ==
+    /\ dirty' = c.dirty /\ elig' = c.elig /\ barrier' = c.barrier /\ chan' = chan
+    /\ outbox' = SubSeq(c.chan, Len(chan) + 1, Len(c.chan))
+    /\ count' = c.count /\ nonInline' = c.nonInline /\ held' = c.held
+    /\ used' = c.used /\ inflight' = c.inflight /\ adm' = c.adm
 
 SetC(c) ==
     /\ dirty' = c.dirty /\ elig' = c.elig /\ barrier' = c.barrier /\ chan' = c.chan
@@ -158,6 +172,7 @@ Reservable ==
 
 \* Owner::plan_admission, delegated branch, and Owner::apply_change.
 Admit ==
+    /\ outbox = << >>
     /\ next <= N
     /\ LET p == next IN
        IF nonInline = 0 /\ Reservable THEN
@@ -175,7 +190,7 @@ Admit ==
            /\ UNCHANGED << pid, used, inflight, count >>
     /\ adm' = [adm EXCEPT ![next] = "submitted"]
     /\ next' = next + 1
-    /\ UNCHANGED << applied, replies, store, replayed, acked, held, chan, shard >>
+    /\ UNCHANGED << applied, replies, store, replayed, acked, held, chan, outbox, shard >>
 
 \* The store applies the admissions in order; its answer may be unknown.
 StoreApply ==
@@ -186,7 +201,7 @@ StoreApply ==
            /\ replies' = Append(replies, [p |-> p, known |-> known])
     /\ applied' = applied + 1
     /\ UNCHANGED << next, kind, pid, adm, replayed, dirty, acked, elig, inflight, used,
-                    count, nonInline, barrier, held, chan, shard >>
+                    count, nonInline, barrier, held, chan, outbox, shard >>
 
 \* A subscription replay commits a row of the session; the coordinator
 \* notifies the shard once the SUBACK is queued.
@@ -194,13 +209,15 @@ ReplayCommit ==
     /\ Replay /\ ~replayed
     /\ replayed' = TRUE
     /\ store' = [store EXCEPT ![0] = "committed"]
-    /\ SetC(Notify(C))
+    /\ outbox = << >>
+    /\ SetCSend(Notify(C))
     /\ UNCHANGED << next, applied, kind, pid, replies, acked, shard >>
 
 \* The coordinator reads the store's answer (Runtime::writer_results) and
 \* steps it. Without NotifyAfterStep the targets of a committed admission
 \* are notified when the answer arrives, before the step.
 Reply ==
+    /\ outbox = << >>
     /\ replies # << >>
     /\ LET r == Head(replies)
            p == r.p
@@ -208,16 +225,17 @@ Reply ==
                  THEN Notify(C) ELSE C
            c2 == IF r.known THEN Learn(c1, p, store[p])
                  ELSE [c1 EXCEPT !.adm[p] = "unknown"]
-       IN SetC(c2)
+       IN SetCSend(c2)
     /\ replies' = Tail(replies)
     /\ UNCHANGED << next, applied, kind, pid, store, replayed, acked, shard >>
 
 \* The resolution of an unknown answer (Effect::ResolveAndFence) names no
 \* target.
 Resolve ==
+    /\ outbox = << >>
     /\ \E p \in Pubs :
         /\ adm[p] = "unknown"
-        /\ SetC(Learn(C, p, store[p]))
+        /\ SetCSend(Learn(C, p, store[p]))
     /\ UNCHANGED << next, applied, kind, pid, replies, store, replayed, acked, shard >>
 
 -----------------------------------------------------------------------------
@@ -244,7 +262,7 @@ Recv ==
                 /\ pendingInl' = Append(pendingInl, m.p)
                 /\ UNCHANGED << published, seen, fenced, coreDirty, foreign >>
     /\ UNCHANGED << next, applied, kind, pid, adm, replies, store, replayed,
-                    dirty, acked, elig, inflight, used, count, nonInline, barrier, held,
+                    dirty, acked, elig, inflight, used, count, nonInline, barrier, held, outbox,
                     scanned, rows, rowPi, sent, emitted >>
 
 \* DeliveryShardWorker::drain_pending_inline, Owner::step_shard_inline_committed:
@@ -307,7 +325,7 @@ Ack ==
                 /\ inflight' = inflight - 1
            ELSE UNCHANGED << used, inflight >>
     /\ UNCHANGED << next, applied, kind, pid, adm, replies, replayed, dirty, acked, elig,
-                    count, nonInline, barrier, held, chan,
+                    count, nonInline, barrier, held, chan, outbox,
                     seen, scanned, published, fenced, coreDirty, pendingInl, rowPi,
                     foreign, sent, emitted >>
 
@@ -322,12 +340,20 @@ TryPublish ==
     /\ published' = TRUE
     /\ foreign' = {}
     /\ UNCHANGED << next, applied, kind, pid, adm, replies, store, replayed, dirty,
-                    count, nonInline, barrier, held, chan,
+                    count, nonInline, barrier, held, chan, outbox,
                     seen, scanned, fenced, coreDirty, pendingInl, rows, rowPi, sent, emitted >>
+
+\* ShardPool::send_to: the next message a coordinator step decided.
+CoordSend ==
+    /\ outbox # << >>
+    /\ chan' = Append(chan, Head(outbox))
+    /\ outbox' = Tail(outbox)
+    /\ UNCHANGED << next, applied, kind, pid, adm, replies, store, replayed,
+                    dirty, acked, elig, inflight, used, count, nonInline, barrier, held, shard >>
 
 Terminal ==
     /\ next > N
-    /\ ~ENABLED (StoreApply \/ ReplayCommit \/ Reply \/ Resolve \/ Recv \/ ApplyInline
+    /\ ~ENABLED (StoreApply \/ ReplayCommit \/ Reply \/ Resolve \/ CoordSend \/ Recv \/ ApplyInline
                  \/ Scan \/ Emit \/ Ack \/ TryPublish)
 
 \* Nothing more happens. Deadlock checking stays on: a state where no other
@@ -335,7 +361,7 @@ Terminal ==
 Done == Terminal /\ UNCHANGED vars
 
 Next ==
-    \/ Admit \/ StoreApply \/ ReplayCommit \/ Reply \/ Resolve
+    \/ Admit \/ StoreApply \/ ReplayCommit \/ Reply \/ Resolve \/ CoordSend
     \/ Recv \/ ApplyInline \/ Scan \/ Emit \/ Ack \/ TryPublish \/ Done
 
 Spec == Init /\ [][Next]_vars
