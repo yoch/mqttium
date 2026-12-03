@@ -35,13 +35,13 @@ The model covers one store and one caller:
   shards' first up to a budget, then the Coordinator's, then the shards'
   again, and puts each answer on the lane of the owner that sent the
   command. One group then holds commands of several owners, and the
-  answers of different owners leave in no fixed relative order. Neither
-  the choice among lanes nor that delivery is modelled: `Release` hands
-  the answers over in the order of the members. A scratch run of the four
-  passing safety configurations and of the liveness one with that order
-  removed from `Release` passes (49,942 states for the largest): no
-  property here depends on it. That is a statement about the model, not a
-  check of the worker with several lanes.
+  answers of different owners leave in no fixed relative order. The
+  choice among lanes is not modelled. `Release` hands the answers of one
+  owner over in the order of its members: `Owner`, one owner in every
+  configuration here, is overridden by the trace check below with each
+  member's lane. A scratch run of the four passing safety configurations
+  and of the liveness one with that order removed from `Release` passes
+  (49,942 states for the largest): no property here depends on it.
 
 ## Running
 
@@ -177,6 +177,95 @@ that returns without a commit, a commit that fails, a commit that is
 durable and returns an error after which the caller finds every member
 committed, and a member fenced after a commit that failed.
 
+## Trace check
+
+Lot 14, slice 5 (ADR 0072 §4), a family of `models/check_trace.py` kept in
+its own module (`models/trace_group_commit.py`, selftests
+`models/test_trace_group_commit.py`), with the mechanism of the other
+families: records emitted under the test-only feature `model-trace`, one
+thread, the recorded order followed, two TLC runs (legality without
+coverage, then coverage) on `trace/MGroupCommitTrace.tla`.
+
+**What it establishes, and only that.** The recorded run of replay R3's
+traced group (`r3_records_a_trace_of_the_group_commit_family`,
+`crates/mqttiumd/src/writer/stepped_tests.rs`: the stepped writer with
+two shard lanes on a fresh SQLite store) is, in its recorded order, an
+execution of MGroupCommit (`Faults = FALSE`, `Settled = {}`, no mutation)
+that consumes every record, keeps the model's safety invariants and ends
+done, with the store read back from its file as the model's durable state.
+The group is A (shard 1), B (shard 2), A again (shard 1, the same command:
+member 3 repeats member 1, recognised, nothing written), C (coordinator)
+and D (coordinator, a second open of A's client: refused, rolled back to
+its savepoint, its rejection recorded). The same run under the writer
+mutant `AnswerBeforeCommit` (the first member answered `PendingOrUnknown`
+before the store call) is refused by the model with coverage disabled, at
+that release: the model is idle. Nothing is established about another
+schedule, a fault, a kill, a reconciliation or real threads.
+
+`--record` runs the tests `r3_records*` and requires `r3.ndjson`
+(`accepted`) and `r3-answer-before-commit.ndjson` (`model-refused`), each
+pinned by its file name to its family, replay and planted defect, and the
+traces identical to the kept `trace/*.ndjson`.
+
+**Scope.** Lanes 0 (coordinator), 1 and 2 (shards), clients `gc-a`,
+`gc-b`, `gc-c`, SQLite, the group bound 64, from the booted writer before
+its first pass to the store read back once every answer was received. The
+constants are read from the one `GroupFormed` record: `NumMembers`,
+`Repeats` (the members presenting member 1's operation; a repeat of any
+other member is refused before TLC as beyond the model), `Owner` (each
+member's lane). A group of one (`apply`), a second group, or a group the
+store refused (`GroupAppliedApart`) is refused before TLC.
+
+**Identities.** An operation `<incarnation>:<owner>:<epoch>:<sequence>`,
+an effect `<epoch>:<owner>:<sequence>`, a session id: canonical integers
+of at most 64 bits. Before numbering, each must be of the store's
+incarnation and epoch read at `Reopened`, each submission's operation and
+effect of the submitting lane, each member's of its lane, each client one
+of the scope's. Effects and operations are numbered by first appearance;
+`GroupFormed` maps them to members and to the model's operations
+(two members share an operation exactly when `OpOf` says so).
+
+| Record | Actor | Emitted at | Model step | Observed |
+| - | - | - | - | - |
+| `Submit`, `ShardSubmit` | the owner | the replay's `try_send`, accepted by the owner's lane (the replay is the owner) | a stutter: the submission queued on its lane, once per effect; one operation, one client | effect, operation, client |
+| `GroupFormed` | writer | `group_responses_into`, before the test seam | a stutter: the members are exactly the submissions, each once, each lane's in submission order | each member's lane, effect, operation, in member order |
+| `StoreCall` | writer | `group_responses_into`, after the test seam, before `apply_group` | `Begin`; opens the window of the store's hidden steps | nothing |
+| (hidden) | store | inside `apply_group` (store crate, which records nothing) | `MemberStage`, `MemberUndo`, `MemberReject`, `MemberUndoFault`, `EngineDrops`, `Decide`, `Commit`, only between `StoreCall` and `StoreReturned` | through `StoreReturned` |
+| `StoreReturned` | writer | `group_responses_into`, `apply_group` returned | a stutter: the model at `reply`; closes the window | each member's answer and `Applied::wrote`, and its receipt read back with `established` |
+| `Release` | writer | `WriterLoop::turn`, each reply `try_send_drain` moved to the owner's lane (every pass, a retry after a full lane included); the mutant's early `try_send` in `before_group_commit` | `Release(m)` of the member of that effect, the reply equal to the model's | lane, effect, operation, reply |
+| `Received`, `ShardReceived` | the owner | the replay's `try_recv` on the owner's lane | a stutter: the head of that lane's released replies, same member and reply | effect, operation, reply |
+| `Reopened` | store | the replay, the writer dropped, `SqliteStore::inspect` on the file | `Finish`; each decided operation's state is `durable`, with the client its stored recipe opens equal to its submission's; each session opened by a submitted operation of its client; each operation opened as many sessions as `effects`; a refused open names a client open by another operation | decisions (operation, decision, recipe's client), sessions (client, id, opener), incarnation, epoch |
+
+`ReleaseOther` (a reply that is not a store answer) and
+`GroupAppliedApart` are emitted but refused as unsupported. Mandatory:
+`Begin`, an accepted, a recognised and a refused member, `MemberUndo`,
+`MemberReject`, `Decide`, `Commit`, `Release` on two owners, `Finish`.
+
+`models/test_trace_group_commit.py` (class `GroupCommit`, also run by
+`test_check_trace.py`) shows every observation deleted (refused before
+TLC) and corrupted (refused), every record dropped, records reordered (a
+release before the store returned, a reply received before its release,
+the emission order exchanged), truncated traces, the planted refusal at
+the early release, a legal group without repeat or refusal refused for
+coverage only, two owners' replies exchanged with every total kept, a
+submission left out of the group, a store operation or session the trace
+does not explain, foreign, non-canonical and other-owner identities, a
+client beyond the scope, repeats and group sizes beyond the model, every
+scope value changed or of another JSON type, unsupported labels, a fixture
+installed under another run's name, and a timed-out TLC inconclusive. One
+correlated edit stays accepted and says what the check cannot tell: D's
+client changed to `gc-b` in its submission and its stored recipe is
+another legal run (gc-b is open too).
+
+**Not covered.** Faults (`EngineDrops`, a failed or uncertain commit, a
+missing receipt slot), kills, `Resolve` and `Represent`, operations
+settled before the group, several groups and the state they carry
+forward, the rotation among shard lanes and the coordinator's reserve
+(R3's other tests assert them), the log and volatile stores, the
+lifecycle group of the control lane (family `session-open-batch`), real
+threads. The refusal's savepoint rollback is inferred from the receipt
+and the absence of any row of D; this refusal precedes any write of D.
+
 ## Correspondence
 
 The tests are those of `crates/mqttiumd-store-sqlite/tests/group_commit.rs`
@@ -200,7 +289,7 @@ happened to be queued in time. They fill the lane again.
 | `EngineDrops` | `tx.is_autocommit()` and `Lost` in `apply_group` | `a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group` |
 | `Decide` | `any_wrote` on the answers of the members, before `write_meta` and K1 | A group of recognised members only, which returns without a commit: `a_committed_group_whose_answers_were_lost_is_found_again_by_identity` (the group presented again, no member writes, the state is the same), `a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain` (two committed members answered on a failing medium) and, through the real worker, the five tests of `crates/mqttiumd/tests/writer_group_kill.rs`, which present the committed group again and compare the file, its revision included |
 | `Commit` | `write_meta`, K1, then `tx.commit()`, not called on a failing medium | `a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain`, `a_group_passes_each_kill_point_once`; a commit that fails on a deferred constraint: the second half of `a_transaction_the_engine_drops_under_a_member_leaves_nothing_of_the_group`; the result "durable, and the call returns an error": `a_group_whose_durable_commit_returns_an_error_is_reconciled_without_a_second_effect` and, on the engine alone, `the_engine_reports_an_error_for_a_commit_it_made_durable` (`src/commit_error_tests.rs`). No test makes `write_meta` fail |
-| `Release`, `Finish` | The return of `apply_group`; `group_responses_into`, which queues each answer for its owner, and `rtx.try_send` in the worker loop (`writer.rs`) | `varied_groups_equal_their_sequential_application` compares the answers; the five tests of `crates/mqttiumd/tests/writer_group_kill.rs` take none to four of the five answers of a group from the real worker, on its one lane. No test of the product crate observes the delivery around a failed commit, and none the delivery of one group to several owners |
+| `Release`, `Finish` | The return of `apply_group`; `group_responses_into`, which queues each answer for its owner, and `rtx.try_send_drain` in the worker loop (`writer.rs`) | `varied_groups_equal_their_sequential_application` compares the answers; the five tests of `crates/mqttiumd/tests/writer_group_kill.rs` take none to four of the five answers of a group from the real worker, on its one lane; `r3_records_a_trace_of_the_group_commit_family` delivers one group to three owners (trace check). No test of the product crate observes the delivery around a failed commit |
 | `Crash` | The kill points K1 and K2b; `SIGKILL` of the process of the worker | `a_kill_before_the_commit_of_a_group_leaves_no_member`, `a_kill_once_the_commit_of_a_group_is_logged_keeps_every_member`; after the commit, between two answers: `a_worker_killed_after_one_answer_of_its_group_left_every_member` and its four siblings (`writer_group_kill.rs`) |
 | `Resolve` | `resolve_and_fence` (`src/lib.rs` of the store crate) | `a_committed_group_whose_answers_were_lost_is_found_again_by_identity`, the two reconciliation tests of `src/commit_error_tests.rs`; the fence of an absence: `a_group_on_a_failing_medium_leaves_nothing_and_says_nothing_certain` |
 | `Represent` | `recognise`, called by `apply`, and `recognise_with_meta`, which it ends in and which `member` calls | The same tests, and the five tests of `writer_group_kill.rs`, which present the group again to a new worker |

@@ -160,7 +160,19 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   R1 under the runtime that applies an undecided answer as a refusal is
   not an execution of the model. To follow R1, the model was extended:
   under `Faults`, any subset of a group's answers may be lost, not only
-  all or none. Nothing about another schedule, run or branch.
+  all or none. Another is `group-commit`
+  (`models/group-commit/trace/MGroupCommitTrace.tla`, its code in
+  `models/trace_group_commit.py`); its traces are recorded from replay R3's
+  stepped writer with two shard lanes. What TLC establishes for it: one
+  group of five members of three owners (a repeated operation recognised,
+  a refused open rolled back to its savepoint) is, in its recorded order,
+  an execution of MGroupCommit whose answers, receipts, releases, owners'
+  receptions and store read back after the writer is gone match the model,
+  the store's steps inside `apply_group` taken by TLC only between the
+  writer's call and its return; and the same run under the writer mutant
+  that answers before the store call is not an execution of the model. To
+  follow R3, `Release` orders the answers of each owner only (`Owner`).
+  Nothing about another schedule, run or branch.
 - `reactor-wake` (`models/reactor-wake/trace/MWakeTrace.tla`) is recorded
   on real threads (`wake::tests::trace`): two producers and a consumer of
   one `Wake` and its lane. What TLC establishes for it: the recorded run

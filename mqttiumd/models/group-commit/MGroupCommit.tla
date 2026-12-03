@@ -222,14 +222,18 @@ Commit ==
     /\ pc' = "reply"
     /\ UNCHANGED <<sp, cur, wrote, released, known, hVerdict, hCrashAt>>
 
-\* One answer is published to the core, in the order of the requests
-\* (`rtx.try_send` in the worker loop). This happens only once
-\* `apply_group` returned, so after COMMIT; ReleaseBeforeCommit does it
+\* The owner of each member's command. One owner here; a trace of a
+\* writer with several owner lanes overrides it (`Owner <- ...`).
+Owner == [m \in Members |-> 1]
+
+\* One answer is published to its owner, in the order of that owner's
+\* requests (`rtx.try_send_drain` in the worker loop). This happens only
+\* once `apply_group` returned, so after COMMIT; ReleaseBeforeCommit does it
 \* with the group staged and COMMIT not called.
 Release(m) ==
     /\ pc = "reply" \/ (Mutation = "ReleaseBeforeCommit" /\ pc = "prepared")
     /\ released[m] = "none" /\ reply[m] # "none"
-    /\ \A k \in Members : k < m => released[k] # "none"
+    /\ \A k \in Members : k < m /\ Owner[k] = Owner[m] => released[k] # "none"
     /\ released' = [released EXCEPT ![m] = reply[m]]
     /\ UNCHANGED <<durable, staged, sp, pc, cur, reply, wrote, known, effects,
                    hVerdict, hCommit, hCrashAt>>

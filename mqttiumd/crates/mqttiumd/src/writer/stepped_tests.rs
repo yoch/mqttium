@@ -716,3 +716,289 @@ fn r3_a_kick_between_two_ready_passes_survives_until_the_first_wait() {
     );
     assert!(run.answer_violations().is_empty());
 }
+
+// R3's trace of the family `group-commit` (MGroupCommit): one group of the
+// writer with two shard lanes, recorded on this thread. The coordinator
+// submits C (client gc-c) and D, a second open of client gc-a; shard 1
+// submits A (gc-a) and the same command again; shard 2 submits B (gc-b).
+// At `shard_rr` 0 the writer forms A, B, A, C, D: the third member presents
+// the first one's operation again and is recognised, the fifth is refused
+// (gc-a is open by then) and rolled back to its savepoint. The next pass
+// publishes the answers; each owner reads its lane; the writer is dropped
+// and the store read from its file.
+
+/// One owner's request of a fresh open of `client`, effect `seq` of lane
+/// `owner`.
+#[cfg(feature = "model-trace")]
+fn traced_open(
+    boot: &Boot,
+    owner: usize,
+    seq: u64,
+    op_seq: u64,
+    client: &str,
+) -> (Request, EffectId, OperationId) {
+    let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
+    let owner_id = LogicalOwnerId::new(owner as u64);
+    let operation = OperationId::new(incarnation, epoch, owner_id, OperationSeq::new(op_seq));
+    let command = Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation,
+            action: SessionAction::OpenWillAt {
+                client_id: SharedBytes::copy_from(client.as_bytes(), MAX_CLIENT).unwrap(),
+                expected: None,
+                clean_start: true,
+                expiry: SessionExpiry::OnDisconnect,
+                now: 0,
+                will: None,
+            },
+        }))
+        .unwrap(),
+        payload: None,
+    };
+    let effect = EffectId {
+        epoch,
+        owner: owner_id,
+        sequence: EffectSeq::new(seq),
+    };
+    let request = Request::Effect(OwnedEffect::new(effect, Effect::Persist { command }));
+    (request, effect, operation)
+}
+
+/// The actor of owner lane `lane`.
+#[cfg(feature = "model-trace")]
+fn owner_actor(lane: usize) -> crate::model_trace::Actor {
+    if lane == 0 {
+        crate::model_trace::Actor::Coord
+    } else {
+        crate::model_trace::Actor::Shard(lane as u64)
+    }
+}
+
+/// A record of owner lane `lane` (`Submit` or `Received`, `Shard...` for a
+/// shard).
+#[cfg(feature = "model-trace")]
+fn owner_record(
+    lane: usize,
+    coord: &'static str,
+    shard: &'static str,
+    obs: serde_json::Value,
+) -> crate::model_trace::Record {
+    if lane == 0 {
+        crate::model_trace::Record::new(owner_actor(lane), coord, obs)
+    } else {
+        crate::model_trace::Record::new(owner_actor(lane), shard, obs).shard(lane as u64)
+    }
+}
+
+/// Each owner reads its lane, the coordinator first; each answer read is
+/// recorded. Returns `(lane, operation, reply)` of each.
+#[cfg(feature = "model-trace")]
+fn traced_receive(
+    writer: &Writer,
+    shards: &[ShardStoreHandle],
+) -> Vec<(usize, OperationId, &'static str)> {
+    let mut read = Vec::new();
+    let receivers = std::iter::once(&writer.receiver).chain(shards.iter().map(|s| &s.receiver));
+    for (lane, receiver) in receivers.enumerate() {
+        while let Ok(response) = receiver.try_recv() {
+            let Response::Store {
+                effect,
+                operation,
+                reply,
+                ..
+            } = response
+            else {
+                panic!("owner {lane} received an answer that is not a store answer");
+            };
+            let said = trace_store_reply(&reply);
+            crate::model_trace::emit(|| {
+                Some(owner_record(
+                    lane,
+                    "Received",
+                    "ShardReceived",
+                    json!({
+                        "effect": crate::model_trace::effect(effect),
+                        "op": crate::model_trace::operation(operation),
+                        "reply": said,
+                    }),
+                ))
+            });
+            read.push((lane, operation, said));
+        }
+    }
+    read
+}
+
+/// The header of a trace of the family `group-commit` recorded from R3.
+#[cfg(feature = "model-trace")]
+fn group_trace_header(planted: &str) -> String {
+    json!({
+        "schema": crate::model_trace::SCHEMA,
+        "family": "group-commit",
+        "scope": {
+            "shards": [1, 2],
+            "lanes": [0, 1, 2],
+            "clients": ["gc-a", "gc-b", "gc-c"],
+            "store": "sqlite",
+            "group": GROUP,
+            "replay": "r3-group-commit-trace",
+            "planted": planted,
+            "from": "the stepped writer booted on a fresh store, no pass ran",
+            "to": "every answer received, the store read from its file",
+            "order": "one thread: emission order",
+        },
+    })
+    .to_string()
+}
+
+/// Runs R3's traced group with `mutant`, recording, and returns the
+/// answers the owners read and the trace's lines; writes them to
+/// `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
+#[cfg(feature = "model-trace")]
+fn r3_recorded(
+    mutant: Option<WriterMutant>,
+    planted: &str,
+    name: &str,
+) -> (Vec<(usize, OperationId, &'static str)>, Vec<String>) {
+    let dir = directory("r3-group-trace");
+    let (mut writer, start) = stepped(&dir, false, 2);
+    let mut writer_loop = start.boot().expect("the store opens");
+    let boot = writer.boot.try_recv().unwrap().unwrap();
+    assert_eq!(writer_loop.lanes.len(), 3, "the coordinator and two shards");
+    assert_eq!(writer_loop.shard_rr, 0, "no pass ran yet");
+    let shards = writer.take_shard_handles();
+    WRITER_MUTANT.with(|planted| planted.set(mutant));
+    crate::model_trace::begin_family("group-commit");
+    // (lane, effect sequence, operation sequence, client), in submission order.
+    let submissions = [
+        (0, 1, 1, "gc-c"),
+        (0, 2, 2, "gc-a"),
+        (1, 1, 1, "gc-a"),
+        (1, 2, 1, "gc-a"),
+        (2, 1, 1, "gc-b"),
+    ];
+    for (lane, seq, op_seq, client) in submissions {
+        let (request, effect, operation) = traced_open(&boot, lane, seq, op_seq, client);
+        let sent = if lane == 0 {
+            writer.sender.try_send(request)
+        } else {
+            shards[lane - 1].sender.try_send(request)
+        };
+        assert!(sent.is_ok(), "lane {lane} takes the request");
+        crate::model_trace::emit(|| {
+            Some(owner_record(
+                lane,
+                "Submit",
+                "ShardSubmit",
+                json!({
+                    "effect": crate::model_trace::effect(effect),
+                    "op": crate::model_trace::operation(operation),
+                    "client": client,
+                }),
+            ))
+        });
+    }
+    let mut read = Vec::new();
+    // The pass that forms and commits the group, then the one that
+    // publishes its answers; each owner reads its lane after each.
+    assert!(writer_loop.requests.take());
+    assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+    read.extend(traced_receive(&writer, &shards));
+    assert!(matches!(
+        writer_loop.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    read.extend(traced_receive(&writer, &shards));
+    WRITER_MUTANT.with(|planted| planted.set(None));
+    // The writer is gone; the store is read from its file on a connection
+    // of its own.
+    drop(writer_loop);
+    let state = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite"))
+        .expect("the store reads back");
+    let mut decisions: Vec<serde_json::Value> = state
+        .operations
+        .iter()
+        .map(|(operation, record)| {
+            let decision = match record.decision {
+                mqttiumd_store_api::Decision::Committed(_) => "committed",
+                mqttiumd_store_api::Decision::Rejected(_) => "rejected",
+            };
+            // The client its stored recipe opens, decoded from the receipt.
+            let client = match Recipe::decode_canonical(&record.recipe, 0, 0) {
+                Ok(Recipe::SessionLifecycle(SessionLifecycle {
+                    action: SessionAction::OpenWillAt { client_id, .. },
+                    ..
+                })) => String::from_utf8_lossy(client_id.as_slice()).into_owned(),
+                _ => "none".to_owned(),
+            };
+            json!([crate::model_trace::operation(*operation), decision, client])
+        })
+        .collect();
+    decisions.extend(
+        state
+            .fences
+            .iter()
+            .map(|operation| json!([crate::model_trace::operation(*operation), "fenced", "none"])),
+    );
+    let obs = json!({
+        "decisions": decisions,
+        "sessions": trace_store_bindings(&state),
+        "incarnation": crate::model_trace::incarnation(state.ledger.incarnation().get()),
+        "epoch": state.ledger.last_opened().get(),
+    });
+    crate::model_trace::emit(|| {
+        Some(crate::model_trace::Record::new(
+            crate::model_trace::Actor::Store,
+            "Reopened",
+            obs,
+        ))
+    });
+    let mut lines = vec![group_trace_header(planted)];
+    lines.extend(crate::model_trace::finish());
+    if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
+        let path = std::path::Path::new(&out).join(name);
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        eprintln!("trace written to {}", path.display());
+    }
+    drop(writer);
+    let _ = std::fs::remove_dir_all(dir);
+    (read, lines)
+}
+
+#[cfg(feature = "model-trace")]
+#[test]
+fn r3_records_a_trace_of_the_group_commit_family() {
+    let (read, lines) = r3_recorded(None, "none", "r3.ndjson");
+    let said: Vec<(usize, &str)> = read.iter().map(|&(lane, _, said)| (lane, said)).collect();
+    assert_eq!(
+        said,
+        [
+            (0, "committed"),
+            (0, "rejected"),
+            (1, "committed"),
+            (1, "committed"),
+            (2, "committed"),
+        ],
+        "C committed, D refused, A committed twice, B committed"
+    );
+    assert!(lines.last().unwrap().contains("\"Reopened\""));
+}
+
+/// The planted defect publishes the first member's answer before the
+/// commit, recorded: the checker must refuse it.
+#[cfg(feature = "model-trace")]
+#[test]
+fn r3_records_the_trace_of_an_answer_published_before_its_commit() {
+    let (read, _lines) = r3_recorded(
+        Some(WriterMutant::AnswerBeforeCommit),
+        "answer-before-commit",
+        "r3-answer-before-commit.ndjson",
+    );
+    assert_eq!(
+        read.iter()
+            .filter(|&&(lane, _, said)| lane == 1 && said == "unknown")
+            .count(),
+        1,
+        "shard 1 read A's early unknown answer"
+    );
+}

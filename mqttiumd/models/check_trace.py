@@ -10,12 +10,14 @@ Run from ``mqttiumd/``::
 A trace (ADR 0072 §4) is NDJSON: a header ``{"schema": "mqttiumd-trace/v1",
 "family", "scope"}``, then one record per step of an actor of the runtime,
 built under the test-only feature ``model-trace`` (``src/model_trace.rs``).
-Two families are known, each with its trace specification under
+These families are known, each with its trace specification under
 ``models/<family>/trace/`` and its design in the README of the model
 ("Trace check": scope, linearisation points, stutters, observations):
 ``shard-stop`` (MShardStop, recorded from replay R2) and
 ``session-open-batch`` (MSessionOpenBatch, recorded from replay R1 and its
-refused control). These recorded runs are deterministic replays on one
+refused control), and families kept in their own modules
+(``models/trace_<family>.py``: ``group-commit``, MGroupCommit, recorded
+from replay R3). These recorded runs are deterministic replays on one
 thread: each record carries its emission ordinal ``ord``, and the trace is
 followed in that order. A family kept in its own module registers itself
 below (``trace_reactor_wake.py``: ``reactor-wake``, MWake). Its runs are on
@@ -1222,11 +1224,11 @@ RECORDING_TESTS = ("r2_records", "r1_records")
 # Families kept in their own modules: each registers its family, its kept
 # traces and the tests that record them.
 sys.path.insert(0, str(MODELS))
-for _module in ("trace_reactor_wake",):
-    _family, _kept, _recorded, _tests = importlib.import_module(_module).register(
-        sys.modules[__name__]
-    )
-    FAMILIES[_family.directory.name] = _family
+for _module in ("trace_reactor_wake", "trace_group_commit"):
+    _imported = importlib.import_module(_module)
+    _family, _kept, _recorded, _tests = _imported.register(sys.modules[__name__])
+    # A module names its family when that is not its model's directory.
+    FAMILIES[getattr(_imported, "NAME", _family.directory.name)] = _family
     ALL_RECORDED += ((_kept, _recorded),)
     RECORDING_TESTS += _tests
 

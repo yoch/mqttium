@@ -49,6 +49,9 @@ pub(crate) enum Actor {
     Shard(u64),
     /// The actor the emitting thread was named for ([`begin_thread`]).
     Thread,
+    /// The store, read from its file by the replay once the writer is gone.
+    #[cfg_attr(not(all(test, feature = "test-hooks")), allow(dead_code))]
+    Store,
 }
 
 /// A cross-actor cause: what the record sends or receives.
@@ -127,11 +130,11 @@ pub(crate) fn emit(_record: impl FnOnce() -> Option<Record>) {}
 #[cfg(all(test, feature = "model-trace"))]
 pub(crate) use recording::SCHEMA;
 #[cfg(all(test, feature = "test-hooks", feature = "model-trace"))]
-pub(crate) use recording::{begin, finish, incarnation};
+pub(crate) use recording::{begin, begin_family, finish, incarnation};
 #[cfg(all(test, feature = "model-trace"))]
 pub(crate) use recording::{begin_thread, finish_thread};
 #[cfg(feature = "model-trace")]
-pub(crate) use recording::{binding, emit, emit_in, operation};
+pub(crate) use recording::{binding, effect, emit, emit_in, operation, recording};
 
 #[cfg(feature = "model-trace")]
 mod recording {
@@ -166,6 +169,9 @@ mod recording {
         /// order of appearance. Apart from the recorder: a record is built
         /// while the recorder is borrowed.
         static INCARNATIONS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+        /// The family a recording names with [`begin_family`]: the sites of
+        /// that family record only then. Apart from the recorder, as above.
+        static FAMILY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     }
 
     /// Installs a recorder on this thread: from here on its sites record.
@@ -174,6 +180,31 @@ mod recording {
     pub(crate) fn begin() {
         RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Recorder::default()));
         INCARNATIONS.with(|seen| seen.borrow_mut().clear());
+        FAMILY.with(|family| family.set(None));
+    }
+
+    /// [`begin`], for a family whose sites record only in its own
+    /// recordings ([`recording`]): they are on paths the other families'
+    /// replays take too.
+    #[cfg(all(test, feature = "test-hooks"))]
+    pub(crate) fn begin_family(name: &'static str) {
+        begin();
+        FAMILY.with(|family| family.set(Some(name)));
+    }
+
+    /// Whether this thread records the family `name` ([`begin_family`]).
+    pub(crate) fn recording(name: &str) -> bool {
+        FAMILY.with(|family| family.get() == Some(name))
+    }
+
+    /// An effect's identity in a record, `<epoch>:<owner>:<sequence>`.
+    pub(crate) fn effect(id: mqttiumd_contract::ids::EffectId) -> String {
+        format!(
+            "{}:{}:{}",
+            id.epoch.get(),
+            id.owner.get(),
+            id.sequence.get()
+        )
     }
 
     /// An operation's identity in a record, `<incarnation>:<owner>:<epoch>:<sequence>`.
@@ -225,6 +256,7 @@ mod recording {
     /// object per line, in the order this thread emitted them.
     #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn finish() -> Vec<String> {
+        FAMILY.with(|family| family.set(None));
         RECORDER
             .with(|recorder| recorder.borrow_mut().take())
             .map(|recorder| recorder.lines)
@@ -281,6 +313,7 @@ mod recording {
             Actor::Writer => "writer".into(),
             Actor::Shard(owner) => format!("shard{owner}"),
             Actor::Thread => thread.cloned().unwrap_or_else(|| "thread".into()),
+            Actor::Store => "store".into(),
         }
     }
 

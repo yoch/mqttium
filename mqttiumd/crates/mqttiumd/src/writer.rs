@@ -1480,8 +1480,14 @@ impl WriterLoop {
             // Replies leave in the order of their owner's requests,
             // transferred in one batch lock per owner.
             if !lane.pending.is_empty() {
+                #[cfg(feature = "model-trace")]
+                let traced = trace_releases(idx, &lane.pending);
                 match lane.rtx.try_send_drain(&mut lane.pending) {
                     Some(moved) => {
+                        #[cfg(feature = "model-trace")]
+                        for traced in traced.into_iter().take(moved) {
+                            crate::model_trace::emit(|| Some(traced));
+                        }
                         if moved > 0 {
                             woke = true;
                         }
@@ -2777,18 +2783,17 @@ fn before_group_commit(members: &[Member], lanes: &mut [OwnerLane]) {
         && let Some(member) = members.first()
     {
         let lane = &lanes[member.owner_idx];
-        if lane
-            .rtx
-            .try_send(Response::Store {
-                effect: member.effect,
-                operation: member.command.recipe.get().operation(),
-                reply: StoreReply::Outcome(
-                    mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown,
-                ),
-                targets: Vec::new(),
-            })
-            .is_ok()
-        {
+        let early = Response::Store {
+            effect: member.effect,
+            operation: member.command.recipe.get().operation(),
+            reply: StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown),
+            targets: Vec::new(),
+        };
+        #[cfg(feature = "model-trace")]
+        let traced = trace_release(member.owner_idx, &early);
+        if lane.rtx.try_send(early).is_ok() {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| traced);
             lane.wake.wake();
         }
     }
@@ -3035,20 +3040,30 @@ fn group_responses_into(
     {
         cancel.store(true, Ordering::Relaxed);
     }
+    #[cfg(feature = "model-trace")]
+    crate::model_trace::emit(|| trace_group_formed(members));
     before_group_commit(members, lanes);
+    #[cfg(feature = "model-trace")]
+    crate::model_trace::emit(|| trace_group_call("StoreCall"));
     let (applied, group) = match store.apply_group(&commands) {
         Ok(applied) => {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| trace_group_returned(store, members, &applied));
             writer_step(WriterStep::Committed(members));
             (applied, count > 1)
         }
         // The caller bounds a group; an oversized one is applied in turn.
-        Err(_) => (
-            commands
-                .iter()
-                .map(|command| store.apply(command))
-                .collect(),
-            false,
-        ),
+        Err(_) => {
+            #[cfg(feature = "model-trace")]
+            crate::model_trace::emit(|| trace_group_call("GroupAppliedApart"));
+            (
+                commands
+                    .iter()
+                    .map(|command| store.apply(command))
+                    .collect(),
+                false,
+            )
+        }
     };
     for (member, applied) in members.iter().zip(applied) {
         let recipe = member.command.recipe.get();
@@ -3307,6 +3322,140 @@ fn trace_answer(operation: OperationId, reply: &StoreReply) -> crate::model_trac
     };
     let obs = json!({"op": crate::model_trace::operation(operation), "reply": reply});
     crate::model_trace::Record::new(crate::model_trace::Actor::Writer, "Answer", obs)
+}
+
+/// The family of the group commit of the business lanes (MGroupCommit): its
+/// sites record only in its own recordings, since every replay's writer
+/// takes these paths.
+#[cfg(feature = "model-trace")]
+const GROUP_COMMIT: &str = "group-commit";
+
+/// A store answer as the group-commit records name it.
+#[cfg(feature = "model-trace")]
+fn trace_store_reply(reply: &StoreReply) -> &'static str {
+    use mqttiumd_contract::outcome::StoreOutcome;
+    match reply {
+        StoreReply::Outcome(StoreOutcome::Committed(_)) => "committed",
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(_)) => "rejected",
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown) => "unknown",
+        _ => "other",
+    }
+}
+
+/// The group the writer formed from its owner lanes (`GroupFormed`): each
+/// member's owner lane, effect and operation, in member order.
+#[cfg(feature = "model-trace")]
+fn trace_group_formed(members: &[Member]) -> Option<crate::model_trace::Record> {
+    if !crate::model_trace::recording(GROUP_COMMIT) {
+        return None;
+    }
+    let members: Vec<serde_json::Value> = members
+        .iter()
+        .map(|member| {
+            json!([
+                member.owner_idx,
+                crate::model_trace::effect(member.effect),
+                crate::model_trace::operation(member.command.recipe.get().operation()),
+            ])
+        })
+        .collect();
+    Some(crate::model_trace::Record::new(
+        crate::model_trace::Actor::Writer,
+        "GroupFormed",
+        json!({ "members": members }),
+    ))
+}
+
+/// The store call of a group (`StoreCall`), or its refusal, after which the
+/// members are applied one by one (`GroupAppliedApart`).
+#[cfg(feature = "model-trace")]
+fn trace_group_call(label: &'static str) -> Option<crate::model_trace::Record> {
+    crate::model_trace::recording(GROUP_COMMIT).then(|| {
+        crate::model_trace::Record::new(crate::model_trace::Actor::Writer, label, json!({}))
+    })
+}
+
+/// What `apply_group` returned (`StoreReturned`): each member's answer and
+/// whether it wrote, and its operation's receipt read back from the store.
+#[cfg(feature = "model-trace")]
+fn trace_group_returned(
+    store: &StoreBackend,
+    members: &[Member],
+    applied: &[mqttiumd_store_api::Applied],
+) -> Option<crate::model_trace::Record> {
+    use mqttiumd_contract::outcome::StoreOutcome;
+    if !crate::model_trace::recording(GROUP_COMMIT) {
+        return None;
+    }
+    let answers: Vec<&str> = applied
+        .iter()
+        .map(|applied| trace_store_reply(&applied.reply()))
+        .collect();
+    let wrote: Vec<bool> = applied
+        .iter()
+        .map(mqttiumd_store_api::Applied::wrote)
+        .collect();
+    let receipts: Vec<&str> = members
+        .iter()
+        .map(
+            |member| match store.established(member.command.recipe.get().operation()) {
+                Ok(Some(StoreOutcome::Committed(_))) => "committed",
+                Ok(Some(StoreOutcome::RejectedCertain(_))) => "rejected",
+                Ok(None) => "none",
+                Ok(Some(_)) => "other",
+                Err(_) => "unreadable",
+            },
+        )
+        .collect();
+    Some(crate::model_trace::Record::new(
+        crate::model_trace::Actor::Writer,
+        "StoreReturned",
+        json!({"answers": answers, "wrote": wrote, "receipts": receipts}),
+    ))
+}
+
+/// The record of a reply the writer hands to owner lane `lane`
+/// (`Release`); a reply that is not a store answer is `ReleaseOther`.
+#[cfg(feature = "model-trace")]
+fn trace_release(lane: usize, response: &Response) -> Option<crate::model_trace::Record> {
+    if !crate::model_trace::recording(GROUP_COMMIT) {
+        return None;
+    }
+    let (label, obs) = match response {
+        Response::Store {
+            effect,
+            operation,
+            reply,
+            ..
+        } => (
+            "Release",
+            json!({
+                "lane": lane,
+                "effect": crate::model_trace::effect(*effect),
+                "op": crate::model_trace::operation(*operation),
+                "reply": trace_store_reply(reply),
+            }),
+        ),
+        _ => ("ReleaseOther", json!({ "lane": lane })),
+    };
+    Some(crate::model_trace::Record::new(
+        crate::model_trace::Actor::Writer,
+        label,
+        obs,
+    ))
+}
+
+/// The records of the replies waiting for owner lane `lane`, in order:
+/// those the lane takes are emitted once it took them.
+#[cfg(feature = "model-trace")]
+fn trace_releases(lane: usize, pending: &VecDeque<Response>) -> Vec<crate::model_trace::Record> {
+    if !crate::model_trace::recording(GROUP_COMMIT) {
+        return Vec::new();
+    }
+    pending
+        .iter()
+        .filter_map(|response| trace_release(lane, response))
+        .collect()
 }
 
 /// The record of a lifecycle request the writer served alone: a commit of
