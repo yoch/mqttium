@@ -57,6 +57,10 @@ struct Inner {
     /// each bumped under `lock` (a section `wl:<n>` of a record).
     #[cfg(feature = "model-trace")]
     sections: std::sync::atomic::AtomicU64,
+    /// `model-trace`: the swaps of `pending` recorded, each named
+    /// `swap:<n>` for a thread that reads the signal it left.
+    #[cfg(feature = "model-trace")]
+    swaps: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "model-trace")]
@@ -64,6 +68,12 @@ impl Inner {
     /// The next section of `lock`, to be called under it.
     fn section(&self) -> String {
         format!("wl:{}", self.sections.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    /// The name of the next recorded swap of `pending`.
+    fn swap(&self) -> crate::model_trace::Cause {
+        let n = self.swaps.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::model_trace::Cause::Named(format!("swap:{n}"))
     }
 }
 
@@ -113,7 +123,7 @@ impl Wake {
         if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit_in("wake", || {
-                wake_record("Swap", serde_json::json!({ "pending": false }))
+                wake_record("Swap", serde_json::json!({ "pending": false })).send(self.0.swap())
             });
             // The waiter checks `pending` under this lock and releases it
             // only by waiting, so the notification cannot fall between its
@@ -133,7 +143,7 @@ impl Wake {
             // The load or the swap read `pending` set: the signal coalesces.
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit_in("wake", || {
-                wake_record("Swap", serde_json::json!({ "pending": true }))
+                wake_record("Swap", serde_json::json!({ "pending": true })).send(self.0.swap())
             });
         }
     }
@@ -923,9 +933,10 @@ mod tests {
     /// without a sleep: producer2 takes the lock once the consumer's first
     /// holding of it is over (it waits, nothing being published), producer1
     /// publishes and signals and stops at the lock to notify, producer2
-    /// sees the signal pending, publishes, its signal coalesces, and lets
-    /// the lock go: producer1 notifies the waiting consumer, which takes
-    /// both values in one pass.
+    /// sees the signal pending (`Seen`, which receives producer1's swap),
+    /// publishes, its signal coalesces, and lets the lock go (`Release`, a
+    /// section of the lock): producer1 notifies the waiting consumer, which
+    /// takes both values in one pass.
     #[cfg(feature = "model-trace")]
     mod trace {
         use super::*;
@@ -998,7 +1009,15 @@ mod tests {
                 while !remote.is_pending() {
                     thread::yield_now();
                 }
+                // The signal read is producer1's, the run's first swap.
+                emit_in("wake", || {
+                    wake_record("Seen", serde_json::json!({ "pending": true }))
+                        .recv(Cause::Named("swap:1".to_owned()))
+                });
                 second.try_send(2).unwrap();
+                emit_in("wake", || {
+                    wake_record("Release", serde_json::json!({})).sync(remote.0.section())
+                });
                 drop(held);
                 end("producer2");
                 finish_thread()
@@ -1075,7 +1094,10 @@ mod tests {
                 actions(&lines, "producer1"),
                 ["Publish", "Swap", "Notify", "End"]
             );
-            assert_eq!(actions(&lines, "producer2"), ["Publish", "Swap", "End"]);
+            assert_eq!(
+                actions(&lines, "producer2"),
+                ["Seen", "Publish", "Swap", "Release", "End"]
+            );
         }
 
         #[test]

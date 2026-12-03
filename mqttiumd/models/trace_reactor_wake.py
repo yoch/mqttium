@@ -6,12 +6,14 @@ Registered by ``check_trace.py``; its design is in
 ``Signalled::try_send`` and one consumer draining with
 ``LaneReceiver::drain_into`` and waiting with ``Wake::wait``, each on its
 own thread. Records are ordered across threads only by the sections of the
-Wake's lock (``wl``) and of the lane's lock (``ll``) and by each producer's
-end received at its join.
+Wake's lock (``wl``) and of the lane's lock (``ll``), by each producer's
+end received at its join, and by producer1's swap received when producer2
+saw the signal it left.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from types import ModuleType
 
@@ -19,7 +21,13 @@ PRODUCERS = ("producer1", "producer2")
 CONSUMER = "consumer"
 _PRODUCER = re.compile("|".join(PRODUCERS))
 _EXIT = re.compile("exit:(?:" + "|".join(PRODUCERS) + ")")
-_PRODUCER_LABELS = frozenset({"Publish", "Swap", "Notify", "End"})
+_SWAP = re.compile("swap:[1-9][0-9]{0,9}")
+_PRODUCER_LABELS = frozenset({"Publish", "Swap", "Notify", "End", "Seen", "Release"})
+# The fixture's own steps: producer2 holds the Wake's lock from before
+# producer1 publishes, reads producer1's signal pending, publishes and only
+# then lets the lock go.
+_HOLDER = "producer2"
+_HELD = ("Seen", "Publish", "Swap", "Release")
 
 MANDATORY = frozenset(
     {
@@ -67,6 +75,34 @@ def register(ct: ModuleType):
                 raise Malformed(f"{actor}: not one end")
             if actor != CONSUMER and rows[-1]["action"] != "End":
                 raise Malformed(f"{actor}: a step after its end")
+            held = [r["action"] for r in rows if r["action"] in ("Seen", "Release")]
+            if held != (["Seen", "Release"] if actor == _HOLDER else []):
+                raise Malformed(f"{actor}: holding steps {held}, not this run's")
+        holder = [r["action"] for r in trace.actors[_HOLDER] if r["action"] in _HELD]
+        if holder != list(_HELD):
+            raise Malformed(f"{_HOLDER}: {holder}, not {list(_HELD)} under the lock it holds")
+        # The signal producer2 saw is one a swap of producer1 raised.
+        swaps = {r["send"]: (a, r) for a, rows in trace.actors.items() for r in rows if "send" in r}
+        seen = next(r for r in trace.actors[_HOLDER] if r["action"] == "Seen")
+        source = swaps.get(seen["recv"])
+        if source is None or source[1]["action"] != "Swap" or source[1]["obs"]["pending"]:
+            raise Malformed(f"{_HOLDER}: saw {seen['recv']}, not a swap that raised the signal")
+        # A check under the lock is under the guard its Lock or Relock took:
+        # one section. The clean run checks under every guard it takes.
+        consumer = trace.actors[CONSUMER]
+        planted = trace.scope["planted"] != "none"
+        for previous, row in zip([None, *consumer], consumer):
+            locked = previous is not None and previous["action"] in ("Lock", "Relock")
+            if row["action"] == "Check":
+                if (row["sync"] or not planted) and not (
+                    locked and row["sync"] == previous["sync"]
+                ):
+                    raise Malformed(
+                        f"{CONSUMER}: Check {row['seq']} not in the section of its guard's "
+                        "Lock or Relock"
+                    )
+            elif locked and not planted:
+                raise Malformed(f"{CONSUMER}: {previous['action']} without its check")
 
     def record(row: dict, after: dict) -> str:
         obs = row["obs"]
@@ -131,7 +167,9 @@ def register(ct: ModuleType):
         ),
         labels={
             "Publish": label(_PRODUCER, "queued", sync=lane),
-            "Swap": label(_PRODUCER, "pending", sync=lock),
+            "Swap": label(_PRODUCER, "pending", send=_SWAP),
+            "Seen": label(_PRODUCER, "pending", recv=_SWAP),
+            "Release": label(_PRODUCER, sync=lock),
             "Notify": label(_PRODUCER, sync=lock),
             "End": label(_PRODUCER, send=_EXIT),
             "PassNoItems": label(CONSUMER, "limit", sync=lane),
@@ -155,6 +193,42 @@ def register(ct: ModuleType):
         data=data,
         constants=constants,
     )
+    def repaired(text: str) -> str:
+        """The planted trace with each of its checks moved under the guard
+        the clean wait holds there: after a Relock, in its section; before
+        a Lock, after it and in its section."""
+        lines = text.split("\n")
+        header = json.loads(lines[0])
+        header["scope"]["planted"] = "none"
+        records = [json.loads(line) for line in lines[1:] if line]
+        consumer = sorted(
+            (row for row in records if row.get("actor") == CONSUMER), key=lambda row: row["seq"]
+        )
+        index = 0
+        while index < len(consumer):
+            row = consumer[index]
+            if row["action"] == "Check" and not row["sync"]:
+                before = consumer[index - 1] if index else None
+                after = consumer[index + 1] if index + 1 < len(consumer) else None
+                if before is not None and before["action"] == "Relock":
+                    row["sync"] = list(before["sync"])
+                elif after is not None and after["action"] == "Lock":
+                    row["sync"] = list(after["sync"])
+                    for key in ("seq", "ord"):
+                        row[key], after[key] = after[key], row[key]
+                    consumer[index], consumer[index + 1] = after, row
+                    index += 1
+            index += 1
+        return "\n".join(json.dumps(row) for row in [header, *records]) + "\n"
+
+    def credit(text: str) -> str | None:
+        """A planted refusal is the unlocked check's: the same trace with
+        its checks under the lock is accepted."""
+        verdict = ct.judge(repaired(text))
+        if verdict.kind != "accepted":
+            return f"with its checks under the lock it is {verdict.kind}: {verdict.account}"
+        return None
+
     run = "wake-two-producers-coalesced"
     recorded = {
         "wake.ndjson": ct.Fixture(
@@ -165,6 +239,7 @@ def register(ct: ModuleType):
             {"run": run, "planted": "check-outside-lock"},
             "model-refused",
             stable=False,
+            credit=credit,
         ),
     }
     return family, family.directory / "trace", recorded, ("wake_records",)

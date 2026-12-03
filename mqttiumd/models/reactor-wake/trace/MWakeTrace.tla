@@ -6,9 +6,10 @@
 (* sequence of records per thread: two producers and the consumer, each   *)
 (* on its own thread. Nothing orders the threads but the edges the records *)
 (* name: a section of the Wake's lock (`wl`) or of the lane's lock (`ll`)  *)
-(* follows the previous section of that lock, and the consumer's join of a *)
-(* producer follows that producer's end. models/check_trace.py turns them *)
-(* into `after`, the records each record follows. TLC explores every       *)
+(* follows the previous section of that lock, the consumer's join of a    *)
+(* producer follows that producer's end, and a swap's reader follows it.  *)
+(* models/check_trace.py turns them into `after`, the records each record  *)
+(* follows. TLC explores every                                             *)
 (* interleaving of the threads that respects the per-thread order and     *)
 (* these edges, and accepts the trace if one of them is a legal execution  *)
 (* of MWake (Mutation "none") under every observation, consuming every     *)
@@ -19,9 +20,12 @@
 (*                                                                         *)
 (* Each record is one step: its label's model action, conjoined with what  *)
 (* the thread observed, compared with the model's state; or a stutter:    *)
+(* - Seen: producer2 read `pending` set (it follows producer1's swap);    *)
+(* - Release: producer2 let go of the Wake's lock, a section of it;       *)
 (* - End: a producer's last record; it is idle and published MaxPublish;  *)
 (* - Join: the consumer joined that producer (after its End);             *)
-(* - Final (terminal): read after both joins, the lane and `pending`.     *)
+(* - Final (terminal): read after both joins, the lane and `pending`;     *)
+(*   every publication consumed, the lane empty.                          *)
 (* `held` is the set of locks whose section the record ran in.             *)
 (*                                                                         *)
 (* Coverage, a constant of the data module, asks the second question:     *)
@@ -69,6 +73,15 @@ Step(r) ==
       [] r.label = "Notify" ->
              /\ ProducerNotify(r.p)
              /\ r.held = {"wl"}
+      [] r.label = "Seen" ->
+             \* producer2 read `pending` set, after the swap that set it.
+             /\ B(pending) = r.pending
+             /\ r.held = {}
+             /\ UNCHANGED vars
+      [] r.label = "Release" ->
+             \* producer2 lets go of the Wake's lock it held: a section.
+             /\ r.held = {"wl"}
+             /\ UNCHANGED vars
       [] r.label = "End" ->
              /\ ppc[r.p] = "idle" /\ sent[r.p] = MaxPublish
              /\ r.held = {}
@@ -103,7 +116,9 @@ Step(r) ==
              /\ r.held = {}
              /\ UNCHANGED vars
       [] r.label = "Final" ->
+             \* This run's end: both publications consumed, the lane empty.
              /\ joined = Producers
+             /\ consumed = MaxItems /\ r.queued = 0
              /\ LaneLen = r.queued
              /\ B(pending) = r.pending
              /\ r.held = {}

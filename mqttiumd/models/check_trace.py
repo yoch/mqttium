@@ -958,6 +958,7 @@ def _real_threads(trace: Trace, records: list[dict]) -> None:
                 lock, number = section.split(":")
                 sections.setdefault(lock, {}).setdefault(int(number), []).append((actor, index))
     received: set[str] = set()
+    own: list[tuple[tuple[str, int], tuple[str, int]]] = []
     for actor, rows_of in trace.actors.items():
         for index, row in enumerate(rows_of, 1):
             if "recv" not in row:
@@ -979,13 +980,19 @@ def _real_threads(trace: Trace, records: list[dict]) -> None:
                 raise Malformed(f"lock {lock}: section {number} is not one run of one thread")
             if number > 1:
                 previous = max(numbered[number - 1], key=lambda member: member[1])
+                first = min(members, key=lambda member: member[1])
                 if previous[0] != members[0][0]:
-                    after[min(members, key=lambda member: member[1])].add(previous)
+                    after[first].add(previous)
+                else:
+                    # Two sections of one thread: its own order must agree.
+                    own.append((first, previous))
     # Acyclic: each thread's order and the edges.
     pending = {node: set(edges) for node, edges in after.items()}
     for actor, index in after:
         if index > 1:
             pending[(actor, index)].add((actor, index - 1))
+    for node, previous in own:
+        pending[node].add(previous)
     done: set[tuple[str, int]] = set()
     while True:
         ready = [node for node, edges in pending.items() if edges <= done]
@@ -1197,6 +1204,9 @@ class Fixture:
     # A run on real threads is not the same text each time: its fresh
     # recording is judged, and the kept one is not compared with it.
     stable: bool = True
+    # A refused fixture's verdict is credited only if this says why the
+    # model refused it: given the trace, None, or what is wrong.
+    credit: Callable[[str], str | None] | None = None
 
 
 TRACE_DIR = SHARD_STOP.directory / "trace"
@@ -1288,6 +1298,11 @@ def judge_all_recorded(
                 and family == fixture.family
                 and all(_same(run.get(key), value) for key, value in fixture.run.items())
             )
+            if ok and fixture.credit is not None:
+                why = fixture.credit(text)
+                if why is not None:
+                    ok = False
+                    verdict = Verdict(verdict.kind, f"{verdict.account}; not credited: {why}")
             failures += not ok
             print(
                 f"{'ok  ' if ok else 'FAIL'} {name} ({family} {run}): "

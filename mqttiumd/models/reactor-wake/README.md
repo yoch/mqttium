@@ -330,12 +330,15 @@ consumer draining with `LaneReceiver::drain_into` and waiting with
 each thread's order and the run's synchronisation edges, is an execution
 of MWake with NumProducers 2, MaxPublish 1, LaneCap 4 and PassBudget 4,
 consumes every record, matches every observation below, keeps TypeOK,
-LaneBounded, NoLostWakeup and NoSleepOnSignal, and witnesses every model
+LaneBounded, NoLostWakeup and NoSleepOnSignal, ends with both publications
+consumed and the lane empty, and witnesses every model
 action of a correct run, a signal that coalesced and a notification of a
 consumer blocked in the condvar's wait. The run with the planted
 `PLANTED_CHECK_OUTSIDE_LOCK` (`wake.rs`, `cfg(test)`, MWake's mutant
 CheckOutsideLock: `pending` tested before the lock, no test under it before
-the wait) is refused by the model without coverage, at its first check.
+the wait) is refused by the model without coverage, at its first check:
+its verdict is credited only if the same trace with its checks moved under
+the lock is accepted.
 Nothing is established about another schedule, the stress test
 `no_published_item_waits_for_the_timeout`, the runtime's served loops
 (`runtime.rs`, `writer.rs`, the shard workers) or a branch the run did not
@@ -348,8 +351,10 @@ sets `pending` and stops at the lock to notify; producer2 sees `pending`,
 publishes, its signal coalesces, and lets the lock go; producer1 notifies
 the waiting consumer, which relocks, consumes the signal and takes both
 values in one pass, then joins both producers and reads the lane and
-`pending`. The test's own uses of the lock and of `pending` are not
-recorded and order nothing in the trace.
+`pending`. producer2's read of `pending` is recorded (`Seen`, receiving
+producer1's swap `swap:1`), and so is its release of the Wake's lock
+(`Release`, a section `wl` before producer1's `Notify`); its taking of the
+lock and the test's other uses of `pending` are not.
 
 **Collection on real threads.** Each thread installs its own recorder
 (`model_trace::begin_thread`, the component `wake`) and hands its buffer
@@ -360,8 +365,10 @@ lock sections it ran in: `wl:<n>` the `n`-th holding of the Wake's lock and
 `ll:<n>` of the lane's lock, counted by the recorded holders under that
 lock (`Inner::sections`, `LaneInner::sections`, fields of the feature
 only). Across threads the only order is: section `n` of a lock before
-section `n + 1`, and a producer's `End` (sending `exit:<producer>`) before
-the consumer's `Join` receiving it. No clock and no counter shared by the
+section `n + 1` (on one thread too, so a thread's sections in reverse are a
+cycle), a producer's `End` (sending `exit:<producer>`) before
+the consumer's `Join` receiving it, and a `Swap` (sending `swap:<n>`,
+`Inner::swaps`) before the `Seen` receiving it. No clock and no counter shared by the
 threads orders them; the order between a producer's swap and the
 consumer's check, outside both locks, is left to TLC and decided by the
 values they read. The header's `order` is `real threads: per-thread order
@@ -372,16 +379,18 @@ and synchronisation edges`.
 | Record | Thread | Emitted at | Model step | Observed |
 | - | - | - | - | - |
 | `Publish` | producer | `LaneSender::try_send`, after the push, under the lane's lock | `ProducerPublish(p)` | the lane's length after (`queued`), section `ll` |
-| `Swap` | producer | `Wake::wake`: the load that read `pending` set, or the swap | `ProducerSwap(p)` | `pending` as read (true: the signal coalesces, no lock) |
+| `Swap` | producer | `Wake::wake`: the load that read `pending` set, or the swap | `ProducerSwap(p)` | `pending` as read (true: the signal coalesces, no lock); sends `swap:<n>` |
+| `Seen` | producer2 | the fixture, `pending` read set under the lock it holds, before it publishes | a stutter: `pending` set | `pending`; receives producer1's raising swap |
+| `Release` | producer2 | the fixture, before it lets the Wake's lock go | a stutter | section `wl` |
 | `Notify` | producer | `Wake::wake`, after `notify_one`, under the lock | `ProducerNotify(p)` | section `wl` |
 | `End` | producer | the end of the producer's work | a stutter: idle, MaxPublish published | sends `exit:<producer>` |
 | `PassNoItems` | consumer | `LaneReceiver::drain_into`, the lane's flag read clear, no lock | `ConsumerPass` with the lane empty | the pass's limit |
 | `Pass` | consumer | `LaneReceiver::drain_into`, after the take, under the lane's lock | `ConsumerPass` | taken, `queued` after, the limit, section `ll` |
 | `Lock` | consumer | `Wake::wait` (and `wait_from`), the lock taken | `ConsumerLock` | section `wl` |
-| `Check` | consumer | `Wake::wait`, the `swap(false)`, before a return or the condvar's wait | `ConsumerCheck` | `pending` as swapped, the section it ran in (none: refused) |
+| `Check` | consumer | `Wake::wait`, the `swap(false)`, before a return or the condvar's wait | `ConsumerCheck` | `pending` as swapped, the section it ran in: its `Lock`'s or `Relock`'s (none: refused) |
 | `Relock` | consumer | `Wake::wait`, `wait_timeout` returned, the lock taken again | `ConsumerRelock` | `timed_out`, required false; section `wl` |
 | `Join` | consumer | after the producer's thread was joined | a stutter | receives `exit:<producer>` |
-| `Final` | consumer | after both joins: the terminal record | a stutter: both joined | the lane's length and `pending`, read |
+| `Final` | consumer | after both joins: the terminal record | a stutter: both joined, both publications consumed, the lane empty | the lane's length and `pending`, read |
 
 `WaitExpired` (a wait whose deadline passed before it blocked) and
 `PassDisconnected` are emitted and refused as unsupported: MWake has no
@@ -412,7 +421,11 @@ missing notification taken for the notification, a missing edge, an edge
 to no record, a cycle, a record claimed by two threads, a section split
 over threads, identity edits, an unsupported step, fixtures substituted
 for each other, the planted refusal tied to its check outside the lock,
-and a legal run without a coalesced signal refused for coverage only.
+a planted verdict not credited when its repaired trace is still refused, a
+thread's own sections reversed, a check outside its guard's section, the
+producers' publications exchanged, producer2's `Seen` or `Release` missing,
+publications left in the lane at the end, and a legal run without a
+notified wait refused for coverage only.
 
 **Not covered.** The single-owner branch of `Wake::wake` (`OWNER_SIGNAL`,
 the alert), `Wake::take`, `try_recv`, `drain_into_deque`, `try_send_drain`,

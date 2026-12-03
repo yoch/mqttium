@@ -72,6 +72,17 @@ def find(records: list[dict], actor: str, action: str, nth: int = 0) -> dict:
     return [row for row in of(records, actor) if row["action"] == action][nth]
 
 
+def shifted(records: list[dict], first: int, by: int = 1) -> None:
+    """Every section of the Wake's lock from ``first`` on renumbered by ``by``."""
+    for row in records:
+        row["sync"] = [
+            f"wl:{int(section[3:]) + by}"
+            if section.startswith("wl:") and int(section[3:]) >= first
+            else section
+            for section in row["sync"]
+        ]
+
+
 class ReactorWake(unittest.TestCase):
     """MWake against a run of `wake::tests::trace` on three threads."""
 
@@ -101,7 +112,8 @@ class ReactorWake(unittest.TestCase):
         self.assertEqual(header["scope"]["order"], check_trace.REAL_THREADS)
         self.assertEqual(header["scope"]["planted"], "none")
         self.assertEqual(
-            [row["action"] for row in of(records, "producer2")], ["Publish", "Swap", "End"]
+            [row["action"] for row in of(records, "producer2")],
+            ["Seen", "Publish", "Swap", "Release", "End"],
         )
         self.assertTrue(find(records, "producer2", "Swap")["obs"]["pending"])
         planted_header, planted = rows(WAKE_PLANTED)
@@ -131,19 +143,18 @@ class ReactorWake(unittest.TestCase):
         verdict = self.verdict(edited(both_under_lock, WAKE_PLANTED))
         self.assertEqual(verdict.kind, "accepted", verdict.account)
 
-    def test_a_legal_run_without_a_coalesced_signal_lacks_coverage(self):
-        # producer2 signals after the consumer's check took producer1's
-        # signal: it notifies, and the signal is left pending.
-        def uncoalesced(_, records):
-            swap = find(records, "producer2", "Swap")
-            swap["obs"]["pending"] = False
-            end = find(records, "producer2", "End")
-            notify = {**swap, "action": "Notify", "obs": {}, "sync": ["wl:4"]}
-            records.insert(records.index(end), notify)
-            find(records, "consumer", "Final")["obs"]["pending"] = True
+    def test_a_legal_run_without_a_notified_wait_lacks_coverage(self):
+        # The consumer takes the lock only after producer1 notified: its
+        # first check consumes the signal, it never waits.
+        def unwaited(_, records):
+            records.remove(find(records, "consumer", "Lock"))
+            records.remove(find(records, "consumer", "Check"))
+            lock = find(records, "consumer", "Relock")
+            lock["action"], lock["obs"] = "Lock", {}
+            shifted(records, 2, -1)
             renumbered(records)
 
-        self.assertEqual(self.verdict(edited(uncoalesced)).kind, "coverage-refused")
+        self.assertEqual(self.verdict(edited(unwaited)).kind, "coverage-refused")
 
     # Every observation of every record.
 
@@ -169,7 +180,11 @@ class ReactorWake(unittest.TestCase):
                             not value if isinstance(value, bool) else value + 1
                         )
 
-                    self.refused_by_model(edited(corrupt))
+                    if (record["actor"], record["action"]) == ("producer1", "Swap"):
+                        # The swap producer2 saw is one that raised the signal.
+                        self.malformed(edited(corrupt), "not a swap that raised")
+                    else:
+                        self.refused_by_model(edited(corrupt))
 
     # Dropped, reordered, truncated records.
 
@@ -238,8 +253,7 @@ class ReactorWake(unittest.TestCase):
 
         def no_notify(_, records):
             records.remove(find(records, "producer1", "Notify"))
-            for row in records:
-                row["sync"] = ["wl:2" if section == "wl:3" else section for section in row["sync"]]
+            shifted(records, 4, -1)
             renumbered(records)
 
         self.refused_by_model(edited(no_notify))
@@ -292,11 +306,7 @@ class ReactorWake(unittest.TestCase):
     def test_a_section_split_across_threads_is_refused(self):
         def split(_, records):
             find(records, "producer1", "Notify")["sync"] = ["wl:1"]
-            for row in records:
-                if row["actor"] == "consumer":
-                    row["sync"] = [
-                        {"wl:3": "wl:2"}.get(section, section) for section in row["sync"]
-                    ]
+            shifted(records, 4, -1)
 
         self.malformed(edited(split), "not one run of one thread")
 
@@ -313,6 +323,17 @@ class ReactorWake(unittest.TestCase):
             find(records, "producer1", "End")["send"] = "exit:producer2"
 
         self.malformed(edited(foreign_end), "sent twice")
+
+        def own_signal(_, records):
+            find(records, "producer2", "Seen")["recv"] = find(records, "producer2", "Swap")["send"]
+
+        self.malformed(edited(own_signal), "which no other thread sent")
+
+        def coalesced_signal(_, records):
+            # producer1's swap said to have found the signal set already.
+            find(records, "producer1", "Swap")["obs"]["pending"] = True
+
+        self.malformed(edited(coalesced_signal), "not a swap that raised")
 
         def joined_twice(_, records):
             find(records, "consumer", "Join", 1)["recv"] = "exit:producer1"
@@ -356,6 +377,84 @@ class ReactorWake(unittest.TestCase):
             find(records, "consumer", "Relock")["action"] = "WaitExpired"
 
         self.malformed(edited(expired), "unsupported")
+
+    # Lock order on one thread, the producers' causal edge, the endpoint.
+
+    def test_a_thread_whose_own_sections_are_reversed_is_refused(self):
+        # The consumer's first Lock names the section after its Check's:
+        # the thread runs section 2 before section 1.
+        def reversed_sections(_, records):
+            shifted(records, 2)
+            find(records, "consumer", "Lock")["sync"] = ["wl:2"]
+
+        self.malformed(edited(reversed_sections), "a cycle")
+
+    def test_a_check_outside_the_section_of_its_guard_is_refused(self):
+        # The first Check under the guard the Lock took, named in the next
+        # section: one holding of the lock split in two.
+        def split(_, records):
+            shifted(records, 2)
+            find(records, "consumer", "Check")["sync"] = ["wl:2"]
+
+        self.malformed(edited(split), "not in the section of")
+
+    def test_the_publications_exchanged_between_the_producers_are_refused(self):
+        # producer2 publishes only once it saw producer1's signal pending.
+        def exchanged(_, records):
+            first = find(records, "producer1", "Publish")
+            second = find(records, "producer2", "Publish")
+            for key in ("obs", "sync"):
+                first[key], second[key] = second[key], first[key]
+
+        self.malformed(edited(exchanged), "a cycle")
+
+    def test_the_wake_lock_producer2_held_is_recorded(self):
+        for action in ("Seen", "Release"):
+            with self.subTest(action=action):
+
+                def drop(_, records, action=action):
+                    row = find(records, "producer2", action)
+                    records.remove(row)
+                    if row["sync"]:
+                        shifted(records, 3, -1)
+                    renumbered(records)
+
+                self.malformed(edited(drop), "producer2")
+
+    def test_publications_left_in_the_lane_at_the_end_are_refused(self):
+        def undrained(_, records):
+            records.remove(find(records, "consumer", "Pass"))
+            find(records, "consumer", "Final")["obs"]["queued"] = 2
+            renumbered(records)
+
+        self.refused_by_model(edited(undrained))
+
+    def test_a_planted_verdict_is_credited_only_for_its_unlocked_check(self):
+        recorded = next(fixtures for kept, fixtures in check_trace.ALL_RECORDED if kept == WAKE_DIR)
+
+        def flip(records):
+            final = find(records, "consumer", "Final")["obs"]
+            final["pending"] = not final["pending"]
+
+        def relabelled(header, records):
+            header["scope"]["planted"] = "check-outside-lock"
+            flip(records)
+
+        for name, planted in (
+            ("the clean run relabelled", edited(relabelled)),
+            ("the planted run, its outcome flipped", edited(lambda _, r: flip(r), WAKE_PLANTED)),
+        ):
+            with self.subTest(planted=name), tempfile.TemporaryDirectory() as fresh:
+                (Path(fresh) / "wake.ndjson").write_text(WAKE)
+                (Path(fresh) / "wake-check-outside-lock.ndjson").write_text(planted)
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    status = check_trace.judge_all_recorded(
+                        Path(fresh), ((WAKE_DIR, recorded),), update=False
+                    )
+                self.assertEqual(status, 1)
 
     def test_a_fixture_substituted_for_another_is_refused(self):
         # A fresh recording is judged by its verdict and its run, the kept
