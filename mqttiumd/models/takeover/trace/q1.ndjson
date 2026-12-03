@@ -3,9 +3,9 @@
 {"action":"Admit","actor":"coord","obs":{"frame":"DISCONNECT","queued":2},"ord":2,"seq":0}
 {"action":"ShardRefused","actor":"shard1","obs":{"frame":"PUBLISH:2","queued":2},"ord":3,"seq":1,"shard":1}
 {"action":"TaskRuns","actor":"task","obs":{},"ord":4,"seq":0}
-{"action":"WriteReported","actor":"coord","obs":{"report":"complete"},"ord":5,"seq":1}
-{"action":"WriteReported","actor":"coord","obs":{"report":"complete"},"ord":6,"seq":2}
+{"action":"WriteReported","actor":"coord","obs":{"frame":"PUBLISH:1","report":"complete"},"ord":5,"seq":1}
+{"action":"WriteReported","actor":"coord","obs":{"frame":"DISCONNECT","report":"complete"},"ord":6,"seq":2}
 {"action":"ClientRead","actor":"client","obs":{"frame":"PUBLISH:1"},"ord":7,"seq":0}
 {"action":"ClientRead","actor":"client","obs":{"frame":"DISCONNECT"},"ord":8,"seq":1}
 {"action":"Close","actor":"coord","obs":{},"ord":9,"seq":3}
-{"action":"TaskEnded","actor":"task","obs":{"accepting":false,"end":true,"queued":0},"ord":10,"seq":1}
+{"action":"TaskEnded","actor":"task","obs":{"accepting":false,"end":true,"finished":true,"queued":0},"ord":10,"seq":1}

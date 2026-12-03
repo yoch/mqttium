@@ -279,10 +279,10 @@ name to family, replay and planted defect, identical to the kept traces.
 | `Admit`, `ShardAdmit` | coordinator, shard 1 | `ConnCore::try_send`, after `enqueue`, under the output mutex | `Admit(p)`, the frame its producer's next | frame (`DISCONNECT`, `PUBLISH:<topic>`), queue length after |
 | `Refused`, `ShardRefused` | coordinator, shard 1 | `ConnCore::try_send`, the refusal of a sealed queue | `RejectSealed(p)` | frame, queue length |
 | `TaskRuns` | task | the fixture lifts the hold | a stutter; from here TLC takes the task's `TakeBatch` and `WriteOne`, hidden (the task's thread records nothing) | nothing |
-| `WriteReported` | coordinator | the fixture reads a `Written::Complete` | a stutter: one more packet whole on the wire | the report |
+| `WriteReported` | coordinator | the fixture reads a `Written::Complete`, before the close or once the task finished | a stutter: the next packet whole on the wire, the frame the report's correlation names | the report, its frame |
 | `ClientRead` | client | the fixture reads one whole packet on the client socket | a stutter: the next packet of the wire | frame |
 | `Close` | coordinator | before `Connection::close` | a stutter; from here `ReaderEnds` may be taken, hidden | nothing |
-| `TaskEnded` | task | the task's `Closed` fact read, then the output state under its mutex and the client's end of stream | `Finished`: admission closed, nothing queued or taken, every packet on the wire read and reported | admission, queue length, end of stream |
+| `TaskEnded` | task | the task's `Closed` fact read, the reactor's `finished` waited for (`finish`), every report left read, then the output state under its mutex and the client's end of stream | `Finished`: admission closed, nothing queued or taken, every packet on the wire read and reported | admission, queue length, end of stream, `finished` |
 
 A refusal for a closing connection or a full queue is emitted and refused
 as unsupported. Mandatory: both producers' `Admit`, `RejectSealed`,
@@ -296,8 +296,9 @@ dropped, the refusal moved before the DISCONNECT's admission, a read
 before the task ran, the wire read out of order or not read, truncations,
 a frame beyond the scope, every scope value changed or of another JSON
 type, unsupported refusals, another actor, a fixture installed under
-another run's name, a timed-out TLC inconclusive, and a legal run
-(DISCONNECT first) refused for coverage only.
+another run's name, a timed-out TLC inconclusive, one frame reported
+twice and another not, a surplus report, a task end not read from the
+reactor, and a legal run (DISCONNECT first) refused for coverage only.
 
 **Not covered.** `MTakeoverInFlight`: its task actions run on the reactor
 thread, the "write in flight while the core closes" race is between that

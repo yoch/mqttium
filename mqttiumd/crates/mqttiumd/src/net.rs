@@ -5982,22 +5982,38 @@ mod tests {
 
     /// Q1, the trace of `MDisconnectQueue`: the output held, the shard's
     /// handle submits PUBLISH 1, the coordinator DISCONNECT, the shard
-    /// PUBLISH 2; the hold is lifted, the client reads each packet the
-    /// socket carries, the core closes the connection and the task ends.
+    /// PUBLISH 2; the hold is lifted, each write report names its frame,
+    /// the client reads each packet the socket carries, the core closes the
+    /// connection and the task ends: the reactor retired it, and any report
+    /// left after it is recorded too.
     /// With `no_seal` the DISCONNECT leaves admission open. Returns the
     /// packets the client read and the trace's lines; writes them to
     /// `MQTTIUMD_MODEL_TRACE_DIR/<name>` when that is set.
     #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
     fn q1_recorded(no_seal: bool, planted: &str, name: &str) -> (Vec<Vec<u8>>, Vec<String>) {
-        let (connection, mut peer) = pair();
+        let (mut connection, mut peer) = pair();
         connection.hold_output(true);
         let shard = connection.outgoing_handle();
-        let write = |bytes: &[u8]| Write {
+        // Each frame correlated with its own sequence: a write report names
+        // the frame it completes.
+        let frames = ["PUBLISH:1", "DISCONNECT", "PUBLISH:2"];
+        let write = |bytes: &[u8], sequence: u64| Write {
             bytes: FrameBytes::from_slice(bytes),
-            correlation: None,
+            correlation: correlation(sequence),
             payload: None,
             expiry: None,
             report: WriteReport::Complete,
+        };
+        let reported = |report: Written| match report {
+            Written::Complete {
+                correlation: Some((effect, _)),
+                ..
+            } => usize::try_from(effect.sequence.get())
+                .ok()
+                .and_then(|sequence| frames.get(sequence - 1))
+                .copied()
+                .unwrap_or_else(|| panic!("a report of no frame: {report:?}")),
+            report => panic!("not a correlated completion: {report:?}"),
         };
         let first = [0x30, 4, 0, 1, b'1', 0];
         let second = [0x30, 4, 0, 1, b'2', 0];
@@ -6005,9 +6021,9 @@ mod tests {
         crate::model_trace::begin_family("disconnect-queue");
         NO_SEAL.with(|planted| planted.set(no_seal));
         let mut admitted = 0;
-        admitted += usize::from(shard.try_send_outgoing(write(&first)).is_ok());
-        admitted += usize::from(connection.try_send_outgoing(write(&disconnect)).is_ok());
-        admitted += usize::from(shard.try_send_outgoing(write(&second)).is_ok());
+        admitted += usize::from(shard.try_send_outgoing(write(&first, 1)).is_ok());
+        admitted += usize::from(connection.try_send_outgoing(write(&disconnect, 2)).is_ok());
+        admitted += usize::from(shard.try_send_outgoing(write(&second, 3)).is_ok());
         NO_SEAL.with(|planted| planted.set(false));
         crate::model_trace::emit(|| {
             Some(crate::model_trace::Record::new(
@@ -6018,16 +6034,19 @@ mod tests {
         });
         connection.hold_output(false);
         // Every admitted frame written: a fact of the task, waited for.
-        for _ in 0..admitted {
-            let report = connection.written.recv_timeout(Duration::from_secs(30));
-            assert!(matches!(report, Ok(Written::Complete { .. })), "{report:?}");
+        let report_read = |report: Written| {
+            let frame = reported(report);
             crate::model_trace::emit(|| {
                 Some(crate::model_trace::Record::new(
                     crate::model_trace::Actor::Coord,
                     "WriteReported",
-                    serde_json::json!({"report": "complete"}),
+                    serde_json::json!({"report": "complete", "frame": frame}),
                 ))
             });
+        };
+        for _ in 0..admitted {
+            let report = connection.written.recv_timeout(Duration::from_secs(30));
+            report_read(report.expect("a write report"));
         }
         peer.set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
@@ -6061,6 +6080,12 @@ mod tests {
         });
         connection.close();
         closed(&connection, "cancelled");
+        // The reactor retired the task: every report it published is in.
+        finish(&mut connection);
+        let finished = connection.is_finished();
+        while let Ok(report) = connection.written.try_recv() {
+            report_read(report);
+        }
         let (accepting, queued) = {
             let state = connection.core.outgoing.lock().unwrap();
             (state.accepting_frames, state.queue.len())
@@ -6071,7 +6096,12 @@ mod tests {
             Some(crate::model_trace::Record::new(
                 crate::model_trace::Actor::Task,
                 "TaskEnded",
-                serde_json::json!({"accepting": accepting, "queued": queued, "end": end}),
+                serde_json::json!({
+                    "accepting": accepting,
+                    "queued": queued,
+                    "end": end,
+                    "finished": finished,
+                }),
             ))
         });
         let mut lines = vec![queue_trace_header(planted)];

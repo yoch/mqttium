@@ -42,7 +42,7 @@ def register(ct):
             elif key == "report":
                 if value != "complete":
                     raise ct.Malformed(f"{here}: {value!r}")
-            elif key in ("accepting", "end"):
+            elif key in ("accepting", "end", "finished"):
                 ct._bool(here, value)
             else:
                 raise ct.Malformed(f"{here}: unknown observation")
@@ -67,6 +67,7 @@ def register(ct):
             "queued": obs.get("queued", -1),
             "accepting": flag("accepting"),
             "end": flag("end"),
+            "finished": flag("finished"),
         }
         return "[" + ", ".join(f"{key} |-> {ct._tla(value)}" for key, value in fields.items()) + "]"
 
@@ -98,8 +99,8 @@ def register(ct):
             "TaskRuns": ct._label("task"),
             "ClientRead": ct._label("client", "frame"),
             "Close": ct._label("coord"),
-            "WriteReported": ct._label("coord", "report"),
-            "TaskEnded": ct._label("task", "accepting queued end"),
+            "WriteReported": ct._label("coord", "report frame"),
+            "TaskEnded": ct._label("task", "accepting queued end finished"),
         },
         unsupported={
             "RefusedClosing": "a refusal for a closing connection is not in the model",

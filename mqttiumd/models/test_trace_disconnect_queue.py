@@ -94,6 +94,33 @@ class DisconnectQueue(unittest.TestCase):
 
         self.assertEqual(rows(edited(Q1_PLANTED, refused))[1], rows(Q1)[1])
 
+    # Each report its frame; the task's end read from the reactor.
+
+    def test_one_frame_reported_twice_and_another_not_is_refused(self):
+        # PUBLISH 1 reported complete twice, DISCONNECT's report missing:
+        # without the frame a report names, the same trace as Q1's.
+        def twice(_, records):
+            first, second = (find(records, "WriteReported", n) for n in (0, 1))
+            if "frame" in first["obs"]:
+                second["obs"]["frame"] = first["obs"]["frame"]
+
+        self.refused_by_model(edited(Q1, twice))
+
+    def test_a_surplus_report_before_the_end_is_refused(self):
+        def surplus(_, records):
+            last = find(records, "WriteReported", 1)
+            extra = dict(last, obs=dict(last["obs"]))
+            records.insert(records.index(find(records, "TaskEnded")), extra)
+            renumbered(records)
+
+        self.refused_by_model(edited(Q1, surplus))
+
+    def test_a_task_end_not_read_from_the_reactor_is_refused(self):
+        def unread(_, records):
+            find(records, "TaskEnded")["obs"].pop("finished", None)
+
+        self.malformed(edited(Q1, unread), "observes")
+
     def test_a_legal_run_without_the_drained_prefix_lacks_coverage(self):
         # DISCONNECT first: both PUBLISH refused, the wire holds DISCONNECT.
         def first(_, records):
