@@ -29,10 +29,11 @@ A trace gets one of five verdicts:
     an inconsistent observation, a per-actor sequence that is not 0, 1,
     2, ..., emission ordinals that are not 1..N, increasing along each
     actor and after each cause, a cause received that no other actor sent
-    or sent twice, or no terminal record; for shard-stop, lane messages not
+    or sent twice, no terminal record or more than one; for shard-stop, lane messages not
     numbered 1, 2, ... on each side, more messages than the scope bounds,
-    or no record of a shard of the scope; for session-open-batch, more
-    clients than the scope or more operations than the model.
+    or no record of a shard of the scope; for session-open-batch, an
+    operation of another store incarnation than the run's, more clients
+    than the scope or more operations than the model.
 ``model-refused``
     TLC ran to its end on the family's trace specification (for example
     ``MShardStopTrace.tla``) without coverage and found no legal execution
@@ -55,7 +56,8 @@ tests that record R2, its planted missing re-drain and its failed
 ``stopped`` record, and R1, its refused control and R1 under the runtime
 that applies an undecided answer as a refusal (``cargo test -p mqttiumd
 --lib --features model-trace,test-hooks -- r2_records r1_records``),
-requires each fixture's planted defect and verdict, and requires the
+requires each fixture, by its file name, to be of its family and run
+(replay, fault, planted defect) and to get its verdict, and requires the
 traces byte-identical to those kept under ``models/shard-stop/trace/`` and
 ``models/session-open-batch/trace/``; ``--update`` rewrites the kept
 traces, only once every fixture of both families got its verdict.
@@ -449,29 +451,57 @@ def _identity(where: str, value) -> str:
     return value
 
 
-def _identities(where: str, value, nonempty: bool = False) -> list:
-    if not isinstance(value, list) or (nonempty and not value):
-        raise Malformed(f"{where}: not a list of identities: {value!r}")
-    for item in value:
-        _identity(where, item)
-    if len(set(value)) != len(value):
-        raise Malformed(f"{where}: an identity named twice: {value!r}")
+_OPERATION = re.compile(r"([1-9][0-9]*):([0-9]+):([0-9]+):([0-9]+)")
+
+
+def _operation(where: str, value) -> str:
+    """``<incarnation>:<owner>:<epoch>:<sequence>``, the incarnation numbered
+    on the recording thread."""
+    if not isinstance(value, str) or not _OPERATION.fullmatch(value):
+        raise Malformed(f"{where}: not an operation: {value!r}")
+    return value
+
+
+def _bindings(where: str, value) -> list:
+    """Sessions bound to clients: ``[client, session, opening operation or
+    "none"]``, each client and each session once."""
+    if not isinstance(value, list) or any(
+        not isinstance(item, list) or len(item) != 3 for item in value
+    ):
+        raise Malformed(f"{where}: not a list of bindings: {value!r}")
+    for client, session, opener in value:
+        _identity(where, client)
+        if not isinstance(session, str) or not session.isdigit():
+            raise Malformed(f"{where}: not a session id: {session!r}")
+        if opener != "none":
+            _operation(where, opener)
+    for column in (0, 1):
+        named = [item[column] for item in value]
+        if len(set(named)) != len(named):
+            raise Malformed(f"{where}: bound twice: {value!r}")
     return value
 
 
 def _sob_obs(family: Family, where: str, action: str, obs: dict) -> None:
     for key, value in obs.items():
         here = f"{where}: {action}.{key}"
-        if key in ("op", "client"):
+        if key == "op":
+            _operation(here, value)
+        elif key == "client":
             _identity(here, value)
         elif key in ("creates", "member", "close_followup", "live", "pending"):
             _bool(here, value)
-        elif key in ("sessions", "capacity"):
+        elif key in ("sessions", "capacity", "incarnation"):
             _count(here, value)
         elif key == "members":
-            _identities(here, value, nonempty=True)
+            if not isinstance(value, list) or not value:
+                raise Malformed(f"{here}: {value!r}")
+            for item in value:
+                _operation(here, item)
+            if len(set(value)) != len(value):
+                raise Malformed(f"{here}: an operation named twice: {value!r}")
         elif key in ("store", "owner"):
-            _identities(here, value)
+            _bindings(here, value)
         elif key == "receipts":
             if not isinstance(value, list) or any(item not in _RECEIPTS for item in value):
                 raise Malformed(f"{here}: {value!r}")
@@ -490,34 +520,71 @@ def _sob_obs(family: Family, where: str, action: str, obs: dict) -> None:
         raise Malformed(f"{where}: {len(obs['receipts'])} receipts for {obs['members']}")
 
 
-def _sob_numbering(trace: Trace) -> tuple[dict[str, int], dict[str, int]]:
-    """Operations and clients numbered in order of first appearance."""
+def _sob_operations(obs: dict) -> list[str]:
+    """Every operation a record names, its own, a group's, and the openers
+    of the sessions it saw."""
+    named = [obs["op"]] if "op" in obs else []
+    named += obs.get("members", [])
+    for binding in obs.get("store", []) + obs.get("owner", []):
+        if binding[2] != "none":
+            named.append(binding[2])
+    return named
+
+
+def _sob_numbering(trace: Trace) -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    """Operations, clients and sessions numbered in order of first
+    appearance."""
     ops: dict[str, int] = {}
     clients: dict[str, int] = {}
+    sessions: dict[str, int] = {}
     rows = sorted((row for rows in trace.actors.values() for row in rows), key=lambda r: r["ord"])
     for row in rows:
         obs = row["obs"]
-        for op in ([obs["op"]] if "op" in obs else []) + obs.get("members", []):
+        for op in _sob_operations(obs):
             ops.setdefault(op, len(ops) + 1)
         named = [obs["client"]] if "client" in obs else []
-        for client in named + obs.get("store", []) + obs.get("owner", []):
+        bindings = obs.get("store", []) + obs.get("owner", [])
+        for client in named + [binding[0] for binding in bindings]:
             clients.setdefault(client, len(clients) + 1)
-    return ops, clients
+        for binding in bindings:
+            sessions.setdefault(binding[1], len(sessions) + 1)
+    # The client the fault names is one of the scope's, recorded or not.
+    clients.setdefault(trace.scope["fault_client"], len(clients) + 1)
+    return ops, clients, sessions
 
 
 def _sob_trace(trace: Trace) -> None:
-    ops, clients = _sob_numbering(trace)
+    # Every operation is one of the run's store: its incarnation is the one
+    # the store reported, checked before operations are numbered.
+    settled = trace.actors[trace.family.terminal_actor][-1]["obs"]["incarnation"]
+    for rows in trace.actors.values():
+        for row in rows:
+            for op in _sob_operations(row["obs"]):
+                if int(op.split(":")[0]) != settled:
+                    raise Malformed(
+                        f"{row['action']}: operation {op} of another store incarnation "
+                        f"than the run's ({settled})"
+                    )
+    ops, clients, _ = _sob_numbering(trace)
     if len(clients) > trace.scope["clients"]:
         raise Malformed(f"{len(clients)} clients, beyond the scope")
     if len(ops) > _MAX_OPS:
         raise Malformed(f"{len(ops)} operations, beyond the model's")
 
 
-def _sob_record(row: dict, ops: dict[str, int], clients: dict[str, int]) -> str:
+def _sob_record(
+    row: dict, ops: dict[str, int], clients: dict[str, int], sessions: dict[str, int]
+) -> str:
     obs = row["obs"]
 
     def flag(key: str) -> int:
         return int(obs[key]) if key in obs else -1
+
+    def bound(key: str) -> set:
+        return {
+            (clients[client], sessions[session], 0 if opener == "none" else ops[opener])
+            for client, session, opener in obs.get(key, [])
+        }
 
     fields = {
         "label": row["action"],
@@ -531,22 +598,26 @@ def _sob_record(row: dict, ops: dict[str, int], clients: dict[str, int]) -> str:
         "followup": flag("close_followup"),
         "members": tuple(ops[op] for op in obs.get("members", [])),
         "receipts": tuple(obs.get("receipts", [])),
-        "store": {clients[client] for client in obs.get("store", [])},
+        "store": bound("store"),
         "reply": obs.get("reply", ""),
         "live": flag("live"),
         "before": obs.get("before", ""),
         "outcome": obs.get("outcome", ""),
         "after": obs.get("after", ""),
         "receipt": obs.get("receipt", ""),
-        "owner": {clients[client] for client in obs.get("owner", [])},
+        "owner": bound("owner"),
         "pending": flag("pending"),
     }
     return "[" + ", ".join(f"{key} |-> {_tla(value)}" for key, value in fields.items()) + "]"
 
 
 def _sob_data(trace: Trace, coverage: bool) -> str:
-    ops, clients = _sob_numbering(trace)
-    return _recs(trace, lambda row: _sob_record(row, ops, clients)) + _coverage(trace, coverage)
+    ops, clients, sessions = _sob_numbering(trace)
+    return (
+        _recs(trace, lambda row: _sob_record(row, ops, clients, sessions))
+        + f"FaultClient == {clients[trace.scope['fault_client']]}\n"
+        + _coverage(trace, coverage)
+    )
 
 
 def _sob_constants(trace: Trace) -> str:
@@ -596,6 +667,7 @@ SESSION_OPEN_BATCH = Family(
         "capacity": 4096,
         "max_concurrent": 16,
         "store": "sqlite",
+        "fault_client": "r1-a",
         "from": "the coordinator listening, the store fresh",
         "to": "no open left undecided",
         "order": "one thread: emission order",
@@ -618,7 +690,8 @@ SESSION_OPEN_BATCH = Family(
         "Resolve": _label("writer", "op before outcome after store"),
         "OwnerResult": _label("coord", "op reply live sessions"),
         "Withheld": _label("writer", "op receipt"),
-        "Settled": _label("coord", "owner sessions pending store"),
+        "Answer": _label("writer", "op reply"),
+        "Settled": _label("coord", "owner sessions pending store incarnation"),
     },
     unsupported={
         "SubmitOther": "a lifecycle command other than a session open is not in the scope",
@@ -701,6 +774,9 @@ def parse(text: str) -> Trace:
     if all_ords != list(range(1, len(records) + 1)):
         raise Malformed("emission ordinals are not 1..N")
     trace = Trace(family, scope, actors)
+    terminals = sum(row["action"] == family.terminal for row in records)
+    if terminals > 1:
+        raise Malformed(f"{terminals} records {family.terminal}: the run has one outcome")
     if max(records, key=lambda row: row["ord"])["action"] != family.terminal:
         raise Malformed("the last record is not the outcome: truncated")
     last = actors.get(family.terminal_actor)
@@ -942,18 +1018,40 @@ def judge_file(path: Path) -> Verdict:
     return judge(path.read_text(encoding="utf-8"))
 
 
+@dataclass(frozen=True)
+class Fixture:
+    """What a kept trace must be: its family, the values of its header's
+    scope that name its run (the planted defect among them), and its
+    verdict."""
+
+    family: str
+    run: dict
+    verdict: str
+
+
 TRACE_DIR = SHARD_STOP.directory / "trace"
-# Each recorded fixture: its planted defect and the verdict it must get.
+_R2 = "r2-shard-stop-trace"
 RECORDED = {
-    "r2.ndjson": ("none", "accepted"),
-    "r2-skip-redrain.ndjson": ("skip-redrain", "model-refused"),
-    "r2-stopped-fails.ndjson": ("stopped-write-fails", "model-refused"),
+    "r2.ndjson": Fixture("shard-stop", {"replay": _R2, "planted": "none"}, "accepted"),
+    "r2-skip-redrain.ndjson": Fixture(
+        "shard-stop", {"replay": _R2, "planted": "skip-redrain"}, "model-refused"
+    ),
+    "r2-stopped-fails.ndjson": Fixture(
+        "shard-stop", {"replay": _R2, "planted": "stopped-write-fails"}, "model-refused"
+    ),
 }
 SOB_TRACE_DIR = SESSION_OPEN_BATCH.directory / "trace"
+_LOST = {"replay": "r1-lost-open-answer", "fault": "lose-answer"}
 SOB_RECORDED = {
-    "r1.ndjson": ("none", "accepted"),
-    "r1-control.ndjson": ("none", "accepted"),
-    "r1-undecided-as-refused.ndjson": ("undecided-as-refused", "model-refused"),
+    "r1.ndjson": Fixture("session-open-batch", {**_LOST, "planted": "none"}, "accepted"),
+    "r1-control.ndjson": Fixture(
+        "session-open-batch",
+        {"replay": "r1-withheld-open", "fault": "withhold", "planted": "none"},
+        "accepted",
+    ),
+    "r1-undecided-as-refused.ndjson": Fixture(
+        "session-open-batch", {**_LOST, "planted": "undecided-as-refused"}, "model-refused"
+    ),
 }
 # Every family's kept traces, and the replay tests that record them.
 ALL_RECORDED = ((TRACE_DIR, RECORDED), (SOB_TRACE_DIR, SOB_RECORDED))
@@ -964,38 +1062,50 @@ def judge_recorded(
     fresh: Path,
     kept: Path,
     update: bool,
-    recorded: dict[str, tuple[str, str]] | None = None,
+    recorded: dict[str, Fixture] | None = None,
 ) -> int:
     """Judge the traces recorded in ``fresh``; compare them with ``kept``,
     or, with ``update``, replace those once every fixture got its verdict."""
     return judge_all_recorded(fresh, ((kept, RECORDED if recorded is None else recorded),), update)
 
 
+def _run_of(text: str, fixture: Fixture) -> tuple[str | None, dict]:
+    """The family and the run a trace's header names, read as the fixture
+    names them."""
+    try:
+        header = json.loads(text.split("\n", 1)[0])
+        scope = header["scope"]
+        return header["family"], {key: scope.get(key) for key in fixture.run}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, {}
+
+
 def judge_all_recorded(
-    fresh: Path, sets: tuple[tuple[Path, dict[str, tuple[str, str]]], ...], update: bool
+    fresh: Path, sets: tuple[tuple[Path, dict[str, Fixture]], ...], update: bool
 ) -> int:
     """``judge_recorded`` for several kept directories: nothing is compared
-    or replaced before every fixture of every one got its verdict."""
+    or replaced before every fixture of every one is of its family and run
+    and got its verdict."""
     failures = 0
     for _kept, recorded in sets:
-        for name, (planted, expected) in recorded.items():
+        for name, fixture in recorded.items():
             path = fresh / name
             if not path.is_file():
                 print(f"FAIL {name}: not recorded", file=sys.stderr)
                 failures += 1
                 continue
             text = path.read_text(encoding="utf-8")
-            try:
-                header = json.loads(text.split("\n", 1)[0])
-                actual_planted = header["scope"]["planted"]
-            except (ValueError, KeyError, TypeError):
-                actual_planted = None
+            family, run = _run_of(text, fixture)
             verdict = judge(text)
-            ok = verdict.kind == expected and actual_planted == planted
+            ok = (
+                verdict.kind == fixture.verdict
+                and family == fixture.family
+                and all(_same(run.get(key), value) for key, value in fixture.run.items())
+            )
             failures += not ok
             print(
-                f"{'ok  ' if ok else 'FAIL'} {name} (planted {actual_planted}): "
-                f"{verdict.kind}, expected {expected}: {verdict.account}"
+                f"{'ok  ' if ok else 'FAIL'} {name} ({family} {run}): "
+                f"{verdict.kind}, expected {fixture.verdict}: {verdict.account}"
             )
     if failures:
         return 1

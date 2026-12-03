@@ -301,7 +301,7 @@ def corrupted(key: str, value, record: dict, records: list[dict]):
         return other_of(value, ops)
     if key == "client":
         return other_of(value, clients)
-    if key in ("sessions", "capacity"):
+    if key in ("sessions", "capacity", "incarnation"):
         return value + 1
     if key == "members":
         return list(reversed(value)) if len(value) > 1 else [other_of(value[0], ops)]
@@ -369,10 +369,14 @@ class SessionOpenBatch(unittest.TestCase):
         _, planted = rows(R1_PLANTED)
         _, r1 = rows(R1)
         self.assertEqual(
-            [row["action"] for row in planted[:3]], [row["action"] for row in r1[:3]]
+            [row["action"] for row in planted[:5]], [row["action"] for row in r1[:5]]
         )
-        self.assertEqual(planted[3]["obs"]["reply"], "refused")
+        first = next(row for row in planted if row["action"] == "OwnerResult")
+        self.assertEqual(first["obs"]["reply"], "refused")
+        self.assertEqual(first["obs"]["op"], planted[0]["obs"]["op"])
         self.assertEqual(planted[2]["obs"]["receipts"][0], "committed")
+        # The writer handed A's answer as unknown, as in R1.
+        self.assertEqual(planted[3]["obs"], r1[3]["obs"])
 
     def test_a_legal_run_without_the_lost_answer_lacks_coverage(self):
         # A's answer arrives: no resolution. Legal, but R1's race is not
@@ -380,8 +384,11 @@ class SessionOpenBatch(unittest.TestCase):
         def answered(_, records):
             a_op = records[0]["obs"]["op"]
             for row in [r for r in records if r["obs"].get("op") == a_op]:
-                resolution = row["action"] in ("ResolveAsk", "Resolve")
-                if resolution or row["obs"].get("reply") == "unknown":
+                if row["action"] == "Answer":
+                    row["obs"]["reply"] = "committed"
+                elif row["action"] in ("ResolveAsk", "Resolve", "OwnerResult") and (
+                    row["action"] != "OwnerResult" or row["obs"]["reply"] == "unknown"
+                ):
                     records.remove(row)
             renumbered(records)
 
@@ -419,7 +426,11 @@ class SessionOpenBatch(unittest.TestCase):
                                 key, value, records[index], records
                             )
 
-                        self.refused_by_model(edited(text, corrupt))
+                        if key == "incarnation":
+                            # Every operation is then of another store.
+                            self.malformed(edited(text, corrupt), "another store incarnation")
+                        else:
+                            self.refused_by_model(edited(text, corrupt))
 
     # Dropped, reordered, truncated records.
 
@@ -476,13 +487,13 @@ class SessionOpenBatch(unittest.TestCase):
 
     def test_the_recorded_order_is_followed(self):
         # Two records of two actors exchanged in the emission order only,
-        # each actor's sequence kept: the owner steps A's unknown answer
-        # before the writer's group commit gave it.
+        # each actor's sequence kept: the writer commits a group of B's open
+        # before the owner submitted it.
         def exchanged(_, records):
             group = next(r for r in records if r["action"] == "GroupCommit")
-            unknown = next(r for r in records if r["obs"].get("reply") == "unknown")
-            self.assertEqual(unknown["ord"], group["ord"] + 1)
-            group["ord"], unknown["ord"] = unknown["ord"], group["ord"]
+            submit = records[1]
+            self.assertEqual(group["ord"], submit["ord"] + 1)
+            group["ord"], submit["ord"] = submit["ord"], group["ord"]
 
         self.refused_by_model(edited(R1, exchanged))
 
@@ -511,11 +522,11 @@ class SessionOpenBatch(unittest.TestCase):
                 if row["obs"].get("op") == "1:0:1:2":
                     row["obs"]["op"] = "2:0:1:2"
 
-        self.refused_by_model(edited(R1, stranger))
+        self.malformed(edited(R1, stranger), "another store incarnation")
 
     def test_a_third_client_is_beyond_the_scope(self):
         def third(_, records):
-            records[-1]["obs"]["store"].append("r1-c")
+            records[-1]["obs"]["store"].append(["r1-c", "9", "none"])
 
         self.malformed(edited(R1, third), "beyond the scope")
 
@@ -611,6 +622,122 @@ class SessionOpenBatch(unittest.TestCase):
             self.assertEqual(code, 1)
             for name in check_trace.SOB_RECORDED:
                 self.assertEqual((kept / name).read_text(encoding="utf-8"), "kept\n")
+
+
+class ThirdAudit(unittest.TestCase):
+    """The traces the audit of 27a29023 found accepted, each refused now."""
+
+    def verdict(self, text: str) -> str:
+        return check_trace.judge(text).kind
+
+    def test_s5c_1_the_lost_answer_moved_to_b_is_refused(self):
+        # Submissions and the group commit untouched; A and B exchanged in
+        # every record after the commit: B's answer lost, not A's.
+        def moved(_, records):
+            a_op, b_op = records[0]["obs"]["op"], records[1]["obs"]["op"]
+            group = next(r for r in records if r["action"] == "GroupCommit")
+            for row in records:
+                if row["ord"] > group["ord"] and row["obs"].get("op") in (a_op, b_op):
+                    row["obs"]["op"] = b_op if row["obs"]["op"] == a_op else a_op
+
+        self.assertEqual(self.verdict(edited(R1, moved)), "model-refused")
+
+    def second_answer(self, with_answer: bool) -> str:
+        # Right after A's first unknown OwnerResult, A withheld again and
+        # answered again.
+        def again(_, records):
+            first = next(r for r in records if r["obs"].get("reply") == "unknown")
+            withheld = next(r for r in records if r["action"] == "Withheld")
+            inserted = [json.loads(json.dumps(withheld))]
+            if with_answer:
+                answer = next(
+                    r
+                    for r in records
+                    if r["action"] == "Answer" and r["obs"]["op"] == first["obs"]["op"]
+                )
+                inserted.append(json.loads(json.dumps(answer)))
+            inserted.append(json.loads(json.dumps(first)))
+            at = records.index(first) + 1
+            records[at:at] = inserted
+            renumbered(records)
+
+        return edited(R1_CONTROL, again)
+
+    def test_s5c_2_a_withheld_open_answered_twice_is_refused(self):
+        self.assertEqual(self.verdict(self.second_answer(False)), "model-refused")
+
+    def test_s5c_2_a_withheld_open_answered_twice_by_the_writer_is_refused(self):
+        self.assertEqual(self.verdict(self.second_answer(True)), "model-refused")
+
+    def install(self, sets, files: dict[str, str]) -> tuple[int, dict[str, str]]:
+        with tempfile.TemporaryDirectory() as work:
+            fresh, kept = Path(work) / "fresh", Path(work) / "kept"
+            fresh.mkdir()
+            kept.mkdir()
+            for name, text in files.items():
+                (fresh / name).write_text(text, encoding="utf-8")
+                (kept / name).write_text("kept\n", encoding="utf-8")
+            quiet = io.StringIO()
+            with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                code = check_trace.judge_all_recorded(
+                    fresh, tuple((kept, recorded) for recorded in sets), update=True
+                )
+            return code, {name: (kept / name).read_text(encoding="utf-8") for name in files}
+
+    def test_s5c_3_a_copy_of_r1_is_not_installed_as_the_control(self):
+        code, kept = self.install(
+            (check_trace.SOB_RECORDED,),
+            {"r1.ndjson": R1, "r1-control.ndjson": R1, "r1-undecided-as-refused.ndjson": R1_PLANTED},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(set(kept.values()), {"kept\n"})
+
+    def test_s5c_3_the_control_is_not_installed_as_r2(self):
+        # The first family: a trace of another family under R2's name.
+        shard = {
+            name: (TRACE_DIR / name).read_text(encoding="utf-8") for name in check_trace.RECORDED
+        }
+        shard["r2.ndjson"] = R1_CONTROL
+        code, kept = self.install((check_trace.RECORDED,), shard)
+        self.assertEqual(code, 1)
+        self.assertEqual(set(kept.values()), {"kept\n"})
+
+    def test_s5c_4_crossed_session_bindings_are_refused(self):
+        # The owner's cache maps A's client to B's session and B's to A's.
+        def crossed(_, records):
+            owner = records[-1]["obs"]["owner"]
+            self.assertIsInstance(owner[0], list, "no session of a client is recorded")
+            owner[0][1], owner[1][1] = owner[1][1], owner[0][1]
+
+        self.assertEqual(self.verdict(edited(R1, crossed)), "model-refused")
+
+    def test_s5c_4_crossed_durable_bindings_are_refused(self):
+        def crossed(_, records):
+            store = records[-1]["obs"]["store"]
+            self.assertIsInstance(store[0], list, "no session of a client is recorded")
+            store[0][2], store[1][2] = store[1][2], store[0][2]
+
+        self.assertEqual(self.verdict(edited(R1, crossed)), "model-refused")
+
+    def test_s5c_5_an_operation_of_a_foreign_incarnation_is_refused(self):
+        # B's operation of another store incarnation, everywhere.
+        text = R1.replace('"1:0:1:2"', '"2:0:1:2"')
+        self.assertNotEqual(text, R1)
+        self.assertEqual(self.verdict(text), "malformed")
+
+    def test_s5c_6_a_second_settled_record_is_refused(self):
+        def twice(_, records):
+            records.append(json.loads(json.dumps(records[-1])))
+            renumbered(records)
+
+        self.assertEqual(self.verdict(edited(R1, twice)), "malformed")
+
+    def test_s5c_6_a_second_outcome_of_r2_is_refused(self):
+        def twice(_, records):
+            records.append(json.loads(json.dumps(records[-1])))
+            renumbered(records)
+
+        self.assertEqual(self.verdict(changed(twice)), "malformed")
 
 
 def verdict_of(text: str) -> str:
