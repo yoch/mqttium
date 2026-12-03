@@ -124,6 +124,9 @@ class Family:
     mandatory: frozenset[str]
     invariants: tuple[str, ...]
     debts: frozenset[str] = field(default_factory=frozenset)
+    # Observations recorded and type-checked, but compared with nothing:
+    # MShardStop has no cancellation.
+    diagnostic: frozenset[str] = field(default_factory=frozenset)
 
 
 SHARD_STOP = Family(
@@ -168,7 +171,8 @@ SHARD_STOP = Family(
     },
     terminal="CoordReport",
     # The actions an accepted trace of the family must show, "ReDrain"
-    # being a message received after the shard observed its stop.
+    # being a message received in the pass where the shard, after an Empty,
+    # loaded its stop as true.
     mandatory=frozenset(
         {
             "CoordSend",
@@ -210,6 +214,7 @@ SHARD_STOP = Family(
             "pending_qos0",
         }
     ),
+    diagnostic=frozenset({"cancel_flag"}),
 )
 
 FAMILIES = {"shard-stop": SHARD_STOP}
@@ -242,6 +247,15 @@ class Trace:
     scope: dict
     # Each actor's records, in the order of its sequence numbers.
     actors: dict[str, list[dict]]
+
+
+def _same(actual, expected) -> bool:
+    """Equal and of the same JSON types (``true`` is not ``1``, ``2.0`` not ``2``)."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(map(_same, actual, expected))
+    return actual == expected
 
 
 def _bool(where: str, value) -> bool:
@@ -284,7 +298,7 @@ def parse(text: str) -> Trace:
     if not isinstance(scope, dict) or set(scope) != {*family.scope, "planted"}:
         raise Malformed(f"header: scope keys differ from {sorted({*family.scope, 'planted'})}")
     for key, value in family.scope.items():
-        if scope[key] != value:
+        if not _same(scope[key], value):
             raise Malformed(f"header: scope {key} is {scope[key]!r}, not {value!r}")
     if scope["planted"] not in family.planted:
         raise Malformed(f"header: unknown planted defect {scope['planted']!r}")

@@ -372,6 +372,49 @@ class Audit(unittest.TestCase):
         self.assertEqual(exit_.get("exit_path"), "drained")
 
 
+class SecondAudit(unittest.TestCase):
+    """The traces the audit of d1c6b3ed found accepted, each refused now."""
+
+    def test_stopped_journalled_after_a_missed_join_is_refused(self):
+        def missed(_, records):
+            records.remove(find(records, "coord", "CoordJoin", 1))
+            done = find(records, "coord", "CoordJoinsDone")["obs"]
+            done["joined"], done["left_running"] = [1], True
+            report = find(records, "coord", "CoordReport")["obs"]
+            report.update(outcome="incomplete", result="err", stopped_journalled=True)
+            renumber(records, "coord")
+
+        self.assertEqual(verdict_of(changed(missed)), "model-refused")
+
+    def test_a_first_drain_in_a_new_pass_is_no_redrain(self):
+        # Shard 1 reads Empty, loads stop false and ends its pass; the marker
+        # and the stop arrive; a new pass loads stop true on entry and
+        # receives the marker. Legal, but the race of the re-drain is not
+        # exercised.
+        def first_drain(_, records):
+            load = find(records, "shard1", "StopLoad")
+            load["obs"]["stop"] = False
+            records.remove(load)
+            records.insert(records.index(find(records, "coord", "CoordSend")), load)
+            entry = dict(find(records, "shard1", "StopLoadEntry"))
+            entry["obs"] = {"inflight": 0, "stop": True, "stopping": False}
+            records.insert(records.index(find(records, "shard1", "LaneRecv")), entry)
+            renumber(records, "shard1")
+
+        self.assertEqual(verdict_of(changed(first_drain)), "coverage-refused")
+
+    def test_the_cancel_flag_is_named_diagnostic(self):
+        self.assertEqual(getattr(check_trace.SHARD_STOP, "diagnostic", None), {"cancel_flag"})
+
+    def test_a_scope_bound_of_another_json_type_is_refused(self):
+        text = changed(lambda header, _: header["scope"].update(shards=[True, 2]))
+        self.assertEqual(verdict_of(text), "malformed")
+
+    def test_a_bound_given_as_a_float_is_refused(self):
+        text = changed(lambda header, _: header["scope"].update(max_sent=2.0))
+        self.assertEqual(verdict_of(text), "malformed")
+
+
 class Inconclusive(unittest.TestCase):
     """A check that did not run to its end proves nothing either way."""
 

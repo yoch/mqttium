@@ -27,6 +27,10 @@
 (*   the shard's final Empty: ShardStopping (the model's                   *)
 (*   ShardConfirmEmptyAfterStop, taken when `stopping` is set) requires it *)
 (*   to be that shard's previous record;                                  *)
+(* - the re-drain (ReDrain, a mandatory witness) is a receive that follows, *)
+(*   in the same pass with only receives between, the same shard's load   *)
+(*   of stop reading TRUE after an Empty; a first drain after a stop seen  *)
+(*   on entry to a new pass is not one;                                    *)
 (* - StoppedRead: the coordinator read Stopped, the writer consumed Stop;  *)
 (*   a clean CoordReport requires it.                                      *)
 (*                                                                         *)
@@ -43,9 +47,11 @@ VARIABLES
     consumed,    \* Records consumed in all: the next has `ord` consumed + 1
     witnessed,   \* The model actions taken, and "ReDrain"
     finalEmpty,  \* Per shard: its previous record was an Empty after stop
+    afterLoad,   \* Per shard: in this pass, stop was loaded true after an
+                 \* Empty, and only receives followed
     stoppedRead  \* The coordinator read the writer's Stopped
 
-traceVars == << cursor, consumed, witnessed, finalEmpty, stoppedRead >>
+traceVars == << cursor, consumed, witnessed, finalEmpty, afterLoad, stoppedRead >>
 
 B(x) == IF x THEN 1 ELSE 0
 
@@ -136,6 +142,9 @@ Step(r) ==
              /\ CoordReport
              /\ outcome' = r.outcome
              /\ r.outcome = "clean" => (stoppedRead /\ r.journalled = 1 /\ r.result = "ok")
+             \* `stopped` is written only after every join and the read of
+             \* Stopped, whatever the result.
+             /\ r.journalled = 1 => (joined = Shards /\ stoppedRead)
 
 \* Every record this one receives from was consumed.
 Caused(r) == \A c \in r.after : cursor[c[1]] >= c[2]
@@ -146,6 +155,7 @@ TraceInit ==
     /\ consumed = 0
     /\ witnessed = {}
     /\ finalEmpty = [s \in Shards |-> FALSE]
+    /\ afterLoad = [s \in Shards |-> FALSE]
     /\ stoppedRead = FALSE
 
 TraceNext ==
@@ -156,13 +166,19 @@ TraceNext ==
            /\ Caused(r)
            /\ Step(r)
            /\ witnessed' = witnessed \cup {Witness(r)}
-                 \cup (IF r.label = "LaneRecv" /\ drainPhase[r.shard] = "saw_stop"
+                 \cup (IF r.label = "LaneRecv" /\ afterLoad[r.shard]
                        THEN {"ReDrain"} ELSE {})
            /\ finalEmpty' =
                  IF r.byShard
                  THEN [finalEmpty EXCEPT ![r.shard] =
                           r.label = "LaneEmpty" /\ drainPhase[r.shard] = "saw_stop"]
                  ELSE finalEmpty
+           /\ afterLoad' =
+                 IF r.byShard
+                 THEN [afterLoad EXCEPT ![r.shard] =
+                          \/ r.label = "StopLoad" /\ r.stop = 1
+                          \/ r.label = "LaneRecv" /\ afterLoad[r.shard]]
+                 ELSE afterLoad
            /\ stoppedRead' = (stoppedRead \/ r.label = "StoppedRead")
            /\ cursor' = [cursor EXCEPT ![a] = @ + 1]
            /\ consumed' = consumed + 1

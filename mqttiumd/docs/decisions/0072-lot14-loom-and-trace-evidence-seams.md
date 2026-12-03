@@ -134,7 +134,9 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   specification `models/shard-stop/trace/MShardStopTrace.tla`; the traces
   are recorded from replay R2. What TLC establishes for it is one claim:
   R2's recorded clean stop, in its recorded order, is an execution of
-  MShardStop consistent with every recorded observation, the safety
+  MShardStop consistent with every recorded observation the check compares
+  (all but the shards' cancel flag, recorded as a diagnostic: the model has
+  no cancellation), the safety
   invariants and the observed terminal state (both shards joined, the
   writer joined, `stopped` written, the outcome clean), witnessing every
   mandatory action; and R2 under the planted missing re-drain, and R2

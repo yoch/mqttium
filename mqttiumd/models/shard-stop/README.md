@@ -88,7 +88,9 @@ this model by `models/check_trace.py` and the trace specification
 R2 (`runtime_tests/replay/r2.rs`, K = 2 on SQLite, without the offers R2
 makes on the shard lanes of exited shards between the closes), in the
 order its steps were recorded, is an execution of MShardStop that consumes
-every record, matches every observation listed below, keeps the model's
+every record, matches every observation listed below but the cancel flag
+(recorded and type-checked, compared with nothing: the model has no
+cancellation), keeps the model's
 safety invariants and ends in the observed terminal state (both shards
 joined, the writer joined, `stopped` written, the outcome clean), and it
 witnesses every mandatory action. Two recorded wrong runs are refused by
@@ -122,9 +124,9 @@ right after it:
 | `StopLoadEntry` | shard | `drain_lane_pass`, the load of `stop` on entry | `ShardObserveStopDirect` if true; else a stutter | the value, `inflight`, `stopping` |
 | `LaneEmpty` | shard | `drain_lane_pass`, `try_recv` returned `Empty` | `ShardObserveEmpty`; once stop was observed, a stutter (lane empty) that is the shard's final `Empty` | `inflight`, `stopping` |
 | `StopLoad` | shard | `drain_lane_pass`, the load of `stop` after `Empty` | `ShardCheckStop` | the value, `inflight`, `stopping` |
-| `LaneRecv` | shard | `drain_lane_pass`, after the message was handled | `ShardRecvMsg` (the re-drain when stop was observed) | receives `lane<s>:<n>`, `inflight`, `stopping` |
+| `LaneRecv` | shard | `drain_lane_pass`, after the message was handled | `ShardRecvMsg` (the re-drain when it follows, in the same pass with only receives between, the shard's load of stop reading true after an `Empty`) | receives `lane<s>:<n>`, `inflight`, `stopping` |
 | `ShardStopping` | shard | `DeliveryShardWorker::drain_coord_messages`, `stopping` set | `ShardConfirmEmptyAfterStop`, only right after that shard's final `Empty` | `inflight`, `stopping` |
-| `ShardExitOk` | shard | `DeliveryShardWorker::pass`, returning `Exit` | `ShardExitOk`, by the drained branch only | the exit branch (`drained` or `cancelled`), the cancel flag, the six terminal debts; sends `exit<s>` |
+| `ShardExitOk` | shard | `DeliveryShardWorker::pass`, returning `Exit` | `ShardExitOk`, by the drained branch only | the exit branch (`drained` or `cancelled`), the cancel flag (diagnostic only), the six terminal debts; sends `exit<s>` |
 | `CoordJoin` | coordinator | `ShardPool::shutdown_reporting`, the exit read or joined | `CoordJoin(s)` | the exit result; receives `exit<s>` |
 | `CoordJoinsDone` | coordinator | `ShardPool::shutdown_reporting`, after the joins | `CoordJoinsDone` | the shards joined (collected where they are joined), a shard left running or not |
 | `WriterRequestStop` | coordinator | `finish_threaded`, `writer_stop_requested` | `WriterRequestStop` | the closed shard lanes as (owner, kind), read on the lanes (`LaneCloser::is_closed`) |
@@ -133,7 +135,7 @@ right after it:
 | `WriterConsumeStop` | writer | the writer's pass, Stop taken (`WriterStep::StopTaken`) | `WriterConsumeStop` | receives `writer-stop`, sends `writer-stopped` |
 | `WriterJoin` | coordinator | `finish_threaded`, `Writer::join_finished` returned | `WriterJoin` | the result, required ok |
 | `StoppedRead` | coordinator | `finish_threaded`, `Response::Stopped` read | a stutter (writer consumed or joined), required before a clean report | receives `writer-stopped` |
-| `CoordReport` | coordinator | `finish_threaded`, after the `stopped` record was written or failed, and at its return | `CoordReport` | the outcome, whether `stopped` was written, the result returned; clean only with both |
+| `CoordReport` | coordinator | `finish_threaded`, after the `stopped` record was written or failed, and at its return | `CoordReport` | the outcome, whether `stopped` was written, the result returned; clean only with both, and `stopped` written only once every shard was joined and Stopped read |
 
 `CoordWriterIncomplete` (`writer_deadline`) and `LaneDisconnected` are
 emitted but refused as unsupported: their outcome is not checked yet.
@@ -168,8 +170,9 @@ only the one named:
   outcome and joins with the joined shards' lanes empty and nothing in
   flight, or finds a safety invariant violated on the way;
 - `coverage-refused`: that execution exists, but it misses a mandatory
-  action (each model action R2 takes, and a receive after the stop was
-  observed);
+  action (each model action R2 takes, and the re-drain: a receive in the
+  pass where the shard, after an `Empty`, loaded its stop as true; a first
+  drain after a stop seen on entry to a new pass is not one);
 - `accepted`: both TLC runs report exactly `TraceNotAccepted` violated;
 - `inconclusive`: no Java, a time-out, a TLC process that did not exit by
   itself or whose exit status does not match its report, output without
