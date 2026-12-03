@@ -198,7 +198,7 @@ fn search_takeover_over_an_unread_puback() {
     }
 }
 
-/// Each oracle bites: a planted defect, a seed of `s6-uniform/3` that
+/// Each oracle bites: a planted defect, a seed of `s6-uniform/4` that
 /// meets it, and the oracle's words in the failure. The same seed without
 /// the defect passes every oracle.
 const BITES: [(Mutant, Family, usize, bool, u64, &str); 5] = [

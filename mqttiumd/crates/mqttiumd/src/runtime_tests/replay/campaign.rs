@@ -54,7 +54,7 @@ mod tests;
 
 /// The version of the generator and of its choice rules: a kept schedule
 /// names it, and a change to either gives the same seed another run.
-pub(super) const SCHEDULER: &str = "s6-uniform/3";
+pub(super) const SCHEDULER: &str = "s6-uniform/4";
 
 /// The most lines a generated run executes before it fails as stuck.
 pub(super) const STEP_BUDGET: usize = 4000;
@@ -979,6 +979,12 @@ fn send(world: &mut World, wire: &mut Wire, name: &str, kind: u8, packet: &[u8])
     let counts = world.queued_counts(name, kind);
     let handle = wire.handles.entry(name.to_owned()).or_default();
     handle.before_send = counts.map(|(count, acks, _)| (kind, count, acks));
+    // A connection the broker ended takes nothing: whether the kernel
+    // still accepts the write or already refuses it is real timing.
+    if counts.is_none_or(|(_, _, ended)| ended) && world.generation(name).is_ok() {
+        handle.before_send = None;
+        return Ok("not written: its connection was gone".into());
+    }
     world.send(name, packet)
 }
 

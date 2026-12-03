@@ -340,9 +340,11 @@ fn connack_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String
                 session.state == SessionState::Active
                     && session.client_id == handle.client_id.as_bytes()
             });
+            // Another open of the client id answered 0x00, or left with no
+            // answer (it may have committed: ADR 0071), explains the session.
             let answered_elsewhere = handles_of(wire, &handle.client_id)
                 .iter()
-                .any(|(other, h)| *other != name && h.connack.is_some_and(|(r, _, _)| r == 0));
+                .any(|(other, h)| *other != name && h.connack.is_none_or(|(r, _, _)| r == 0));
             if persistent && stored && !answered_elsewhere {
                 violations.push(format!(
                     "{name} was refused ({reason:#04x}) but the store holds the session of {}",
