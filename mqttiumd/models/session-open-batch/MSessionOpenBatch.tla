@@ -15,7 +15,8 @@ EXTENDS Integers, FiniteSets
  * receipt ("none", "committed", "refused", "fenced"), and `stage`, the owner's
  * knowledge. With Faults, a commit may be durable while its answers are lost
  * or unknown (a logged commit whose call fails, record 0045:
- * `PendingOrUnknown` for every member), and a group may roll back (nothing
+ * `PendingOrUnknown` for every member; slice 5: or only some members' answers
+ * lost, as replay R1 loses one), and a group may roll back (nothing
  * durable, answers unknown). A flight whose answer did not come times out and
  * is resolved by the store (`ResolveAndFence`): from its receipt if one
  * exists, otherwise by a fence that makes it certainly refused.
@@ -120,23 +121,25 @@ NewFlight(c, kind, creates, at_cap) == [
     rolled_back |-> FALSE
 ]
 
-SubmitBatchOpen ==
+\* A batch-safe Open of client c (a fresh open, or a non-destructive resume).
+SubmitBatchOpenOf(c) ==
+    LET creates == c \notin owner_sessions
+        at_cap == creates /\ Cardinality(owner_sessions) = Capacity
+    IN
     /\ next_op \in Ops
     /\ Cardinality(flights) < MaxConcurrent
     /\ AllBatchSafe
-    /\ \E c \in Clients :
-        LET creates == c \notin owner_sessions
-            at_cap == creates /\ Cardinality(owner_sessions) = Capacity
-        IN
-        /\ (Mutation = "AllowSameClient" \/ DistinctClient(c))
-        /\ (Mutation = "NoCapacityGuard"
-            \/ ~creates
-            \/ flights = {}
-            \/ Cardinality(owner_sessions) + PendingFresh < Capacity)
-        /\ flights' = flights \cup {NewFlight(c, "BatchOpen", creates, at_cap)}
-        /\ next_op' = next_op + 1
-        /\ UNCHANGED << store_sessions, owner_sessions >>
-        /\ UNCHANGED witnesses
+    /\ (Mutation = "AllowSameClient" \/ DistinctClient(c))
+    /\ (Mutation = "NoCapacityGuard"
+        \/ ~creates
+        \/ flights = {}
+        \/ Cardinality(owner_sessions) + PendingFresh < Capacity)
+    /\ flights' = flights \cup {NewFlight(c, "BatchOpen", creates, at_cap)}
+    /\ next_op' = next_op + 1
+    /\ UNCHANGED << store_sessions, owner_sessions >>
+    /\ UNCHANGED witnesses
+
+SubmitBatchOpen == \E c \in Clients : SubmitBatchOpenOf(c)
 
 \* Exclusive Open: a takeover or destructive clean_start of an existing
 \* session, or an open by a new client that is not batch-safe (no Will, no
@@ -165,42 +168,54 @@ SubmitExclusiveClose ==
 
 \* Atomic group commit of 1..K undecided BatchOpen flights
 \* (Writer::apply_group). The store decides every member and keeps a receipt
-\* of each decision. The answers reach the owner (`answered`), or, with
-\* Faults, the commit is durable and its call fails: every member is
-\* answered PendingOrUnknown and the owner's stage is unchanged.
+\* of each decision. The answers of the members in `answered` reach the
+\* owner; with Faults, the commit can be durable while the answers of the
+\* others are lost or unknown (a logged commit whose call fails, record
+\* 0045: every member; one answer lost between the group's answers and
+\* their publication: that member), and their owner's stage is unchanged.
+\* Without Faults every answer arrives.
+CommitGroup(batch, answered) ==
+    /\ batch # {}
+    /\ batch \subseteq flights
+    /\ \A f \in batch : f.kind = "BatchOpen" /\ Undecided(f) /\ ~f.rolled_back
+    /\ answered \subseteq batch
+    /\ (Faults \/ answered = batch)
+    \* Commit members sequentially inside one atomic transaction.
+    \* Existing clients (resumes) always commit; new clients commit iff
+    \* all new clients fit in remaining Capacity, else are refused for
+    \* SessionCapacityExceeded. A fresh open admitted alone at capacity
+    \* (`at_capacity`) is an expected refusal even when a detached resume
+    \* joins its batch.
+    /\ LET new_clients == { f.client : f \in batch } \ store_sessions
+           room == Capacity - Cardinality(store_sessions)
+           all_fit == Cardinality(new_clients) <= room
+           accepted_clients == IF all_fit THEN new_clients ELSE {}
+           Decision(f) == IF f.client \in store_sessions \/ f.client \in accepted_clients
+                          THEN "committed" ELSE "refused"
+           decided == {
+               [f EXCEPT !.durable = Decision(f),
+                         !.stage = IF f \in answered THEN Known(Decision(f)) ELSE f.stage]
+               : f \in batch
+           }
+           mixed == (\E u \in decided : u.durable = "committed")
+                    /\ (\E u \in decided : u.durable = "refused")
+           unexpected == ~all_fit /\ (\E f \in batch : f.creates /\ ~f.at_capacity)
+           unanswered == \E f \in batch \ answered : f.client \in accepted_clients
+       IN
+           /\ store_sessions' = store_sessions \cup accepted_clients
+           /\ flights' = (flights \ batch) \cup decided
+           /\ batch_committed' = (batch_committed \/ Cardinality(batch) >= 2)
+           /\ mixed_capacity_batch_committed' = (mixed_capacity_batch_committed \/ mixed)
+           /\ unexpected_refusal' = (unexpected_refusal \/ unexpected)
+           /\ unanswered_commit' = (unanswered_commit \/ unanswered)
+           /\ mixed_batch_unanswered' = (mixed_batch_unanswered \/ (answered = {} /\ mixed))
+           /\ UNCHANGED << owner_sessions, next_op, rollback_resolved >>
+
 GroupCommitBatch ==
     LET sub == { f \in flights : f.kind = "BatchOpen" /\ Undecided(f) /\ ~f.rolled_back } IN
-    /\ sub # {}
-    /\ \E batch \in (SUBSET sub \ {{}}), answered \in (IF Faults THEN BOOLEAN ELSE {TRUE}) :
-        \* Commit members sequentially inside one atomic transaction.
-        \* Existing clients (resumes) always commit; new clients commit iff
-        \* all new clients fit in remaining Capacity, else are refused for
-        \* SessionCapacityExceeded. A fresh open admitted alone at capacity
-        \* (`at_capacity`) is an expected refusal even when a detached resume
-        \* joins its batch.
-        LET new_clients == { f.client : f \in batch } \ store_sessions
-            room == Capacity - Cardinality(store_sessions)
-            all_fit == Cardinality(new_clients) <= room
-            accepted_clients == IF all_fit THEN new_clients ELSE {}
-            decided == {
-                LET d == IF f.client \in store_sessions \/ f.client \in accepted_clients
-                         THEN "committed" ELSE "refused"
-                IN [f EXCEPT !.durable = d,
-                             !.stage = IF answered THEN Known(d) ELSE f.stage]
-                : f \in batch
-            }
-            mixed == (\E u \in decided : u.durable = "committed")
-                     /\ (\E u \in decided : u.durable = "refused")
-            unexpected == ~all_fit /\ (\E f \in batch : f.creates /\ ~f.at_capacity)
-        IN
-            /\ store_sessions' = store_sessions \cup accepted_clients
-            /\ flights' = (flights \ batch) \cup decided
-            /\ batch_committed' = (batch_committed \/ Cardinality(batch) >= 2)
-            /\ mixed_capacity_batch_committed' = (mixed_capacity_batch_committed \/ mixed)
-            /\ unexpected_refusal' = (unexpected_refusal \/ unexpected)
-            /\ unanswered_commit' = (unanswered_commit \/ (~answered /\ accepted_clients # {}))
-            /\ mixed_batch_unanswered' = (mixed_batch_unanswered \/ (~answered /\ mixed))
-            /\ UNCHANGED << owner_sessions, next_op, rollback_resolved >>
+    \E batch \in (SUBSET sub \ {{}}) :
+        \E answered \in (IF Faults THEN SUBSET batch ELSE {batch}) :
+            CommitGroup(batch, answered)
 
 \* With Faults: the group's commit fails and rolls back. Nothing is durable,
 \* no receipt exists, and every member is answered PendingOrUnknown.
@@ -238,44 +253,51 @@ CommitExclusive ==
                         mixed_capacity_batch_committed, unexpected_refusal,
                         mixed_batch_unanswered, rollback_resolved >>
 
-\* The result deadline of a flight whose answer has not come
-\* (Owner::plan_session_deadline): the owner asks the store to resolve it.
-TimeoutAndResolve ==
-    \E f \in flights :
-        /\ f.stage = "Submitted"
-        /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = "Indeterminate"]}
-        /\ UNCHANGED << store_sessions, owner_sessions, next_op >>
-        /\ UNCHANGED witnesses
+\* The owner asks the store to resolve a flight whose answer has not come
+\* (Owner::plan_session_deadline at its result deadline, or an answer
+\* PendingOrUnknown).
+TimeoutAndResolveOf(f) ==
+    /\ f \in flights
+    /\ f.stage = "Submitted"
+    /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.stage = "Indeterminate"]}
+    /\ UNCHANGED << store_sessions, owner_sessions, next_op >>
+    /\ UNCHANGED witnesses
+
+TimeoutAndResolve == \E f \in flights : TimeoutAndResolveOf(f)
 
 \* The store's `resolve_and_fence`: a decided operation is answered from its
 \* receipt; an undecided one is fenced (it never executes later) and
 \* answered as refused. The owner learns the outcome. The mutants guess.
-ResolveIndeterminate ==
-    \E f \in flights :
-        /\ f.stage = "Indeterminate"
-        /\ LET d == IF f.durable = "none" THEN "fenced" ELSE f.durable
-               known == CASE Mutation = "ResolveRefuses" -> "Refused"
-                          [] Mutation = "ResolveCommits" -> "Committed"
-                          [] OTHER -> Known(d)
-           IN
-           /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.durable = d, !.stage = known]}
-           /\ rollback_resolved' = (rollback_resolved \/ (f.rolled_back /\ f.durable = "none"))
-        /\ UNCHANGED << store_sessions, owner_sessions, next_op, batch_committed,
-                        mixed_capacity_batch_committed, unexpected_refusal,
-                        unanswered_commit, mixed_batch_unanswered >>
+ResolveIndeterminateOf(f) ==
+    /\ f \in flights
+    /\ f.stage = "Indeterminate"
+    /\ LET d == IF f.durable = "none" THEN "fenced" ELSE f.durable
+           known == CASE Mutation = "ResolveRefuses" -> "Refused"
+                      [] Mutation = "ResolveCommits" -> "Committed"
+                      [] OTHER -> Known(d)
+       IN
+       /\ flights' = (flights \ {f}) \cup {[f EXCEPT !.durable = d, !.stage = known]}
+       /\ rollback_resolved' = (rollback_resolved \/ (f.rolled_back /\ f.durable = "none"))
+    /\ UNCHANGED << store_sessions, owner_sessions, next_op, batch_committed,
+                    mixed_capacity_batch_committed, unexpected_refusal,
+                    unanswered_commit, mixed_batch_unanswered >>
+
+ResolveIndeterminate == \E f \in flights : ResolveIndeterminateOf(f)
 
 \* Owner may receive and apply completed flight results in ANY order.
-ApplyResult ==
-    \E f \in flights :
-        /\ f.stage \in {"Committed", "Refused"}
-        /\ flights' = flights \ {f}
-        /\ owner_sessions' =
-            IF f.stage = "Committed" THEN
-                IF f.kind = "ExclusiveClose" THEN owner_sessions \ {f.client}
-                ELSE owner_sessions \cup {f.client}
-            ELSE owner_sessions
-        /\ UNCHANGED << store_sessions, next_op >>
-        /\ UNCHANGED witnesses
+ApplyResultOf(f) ==
+    /\ f \in flights
+    /\ f.stage \in {"Committed", "Refused"}
+    /\ flights' = flights \ {f}
+    /\ owner_sessions' =
+        IF f.stage = "Committed" THEN
+            IF f.kind = "ExclusiveClose" THEN owner_sessions \ {f.client}
+            ELSE owner_sessions \cup {f.client}
+        ELSE owner_sessions
+    /\ UNCHANGED << store_sessions, next_op >>
+    /\ UNCHANGED witnesses
+
+ApplyResult == \E f \in flights : ApplyResultOf(f)
 
 Done ==
     /\ next_op = 7
