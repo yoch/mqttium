@@ -584,10 +584,11 @@ fn store_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>)
             continue;
         };
         for subscription in &wire.subscriptions {
-            // A clean start sent after the subscription may have ended it.
+            // A clean start not answered before the subscription was sent
+            // may have been applied after it, and ended it.
             let cleaned = handles.iter().any(|(_, h)| {
-                h.open
-                    .is_some_and(|(clean, _, at)| clean && at > subscription.sent)
+                h.open.is_some_and(|(clean, _, _)| clean)
+                    && h.connack.is_none_or(|(_, _, at)| at > subscription.sent)
             });
             if &subscription.client_id != client_id
                 || !subscription
