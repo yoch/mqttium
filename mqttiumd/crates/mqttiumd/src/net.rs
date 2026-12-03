@@ -6391,6 +6391,95 @@ mod tests {
         .to_string()
     }
 
+    /// Q1's frames and the correlation each was submitted with.
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    fn q1_submitted() -> [(&'static str, Option<(EffectId, ConnectionKey)>); 3] {
+        [
+            ("PUBLISH:1", correlation(1)),
+            ("DISCONNECT", correlation(2)),
+            ("PUBLISH:2", correlation(3)),
+        ]
+    }
+
+    /// The frame a write report of Q1 completes: the submitted frame whose
+    /// correlation it carries, or none.
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    fn q1_frame(
+        report: &Written,
+        submitted: &[(&'static str, Option<(EffectId, ConnectionKey)>)],
+    ) -> Option<&'static str> {
+        match report {
+            Written::Complete {
+                correlation: Some(reported),
+                ..
+            } => submitted
+                .iter()
+                .find(|(_, submitted)| *submitted == Some(*reported))
+                .map(|(frame, _)| *frame),
+            _ => None,
+        }
+    }
+
+    /// A completion names its frame by the whole correlation it was
+    /// submitted with: the same sequence from another connection
+    /// generation, session, epoch or owner names no frame of Q1.
+    #[cfg(all(feature = "model-trace", feature = "test-hooks"))]
+    #[test]
+    fn q1_names_a_completion_by_its_whole_correlation() {
+        let submitted = q1_submitted();
+        let (effect, key) = correlation(2).unwrap();
+        let complete = |effect: EffectId, key: ConnectionKey| Written::Complete {
+            correlation: Some((effect, key)),
+            bytes: 2,
+        };
+        assert_eq!(
+            q1_frame(&complete(effect, key), &submitted),
+            Some("DISCONNECT")
+        );
+        let others = [
+            (
+                effect,
+                ConnectionKey {
+                    generation: ConnectionGeneration::new(2),
+                    ..key
+                },
+            ),
+            (
+                effect,
+                ConnectionKey {
+                    session: SessionId::new(2),
+                    ..key
+                },
+            ),
+            (
+                EffectId {
+                    epoch: RunEpoch::new(2),
+                    ..effect
+                },
+                key,
+            ),
+            (
+                EffectId {
+                    owner: LogicalOwnerId::new(2),
+                    ..effect
+                },
+                key,
+            ),
+        ];
+        for (effect, key) in others {
+            assert_eq!(
+                q1_frame(&complete(effect, key), &submitted),
+                None,
+                "{effect:?} {key:?} is not DISCONNECT's correlation"
+            );
+        }
+        let uncorrelated = Written::Complete {
+            correlation: None,
+            bytes: 2,
+        };
+        assert_eq!(q1_frame(&uncorrelated, &submitted), None);
+    }
+
     /// Q1, the trace of `MDisconnectQueue`: the output held, the shard's
     /// handle submits PUBLISH 1, the coordinator DISCONNECT, the shard
     /// PUBLISH 2; the hold is lifted, each write report names its frame,
@@ -6407,7 +6496,7 @@ mod tests {
         let shard = connection.outgoing_handle();
         // Each frame correlated with its own sequence: a write report names
         // the frame it completes.
-        let frames = ["PUBLISH:1", "DISCONNECT", "PUBLISH:2"];
+        let submitted = q1_submitted();
         let write = |bytes: &[u8], sequence: u64| Write {
             bytes: FrameBytes::from_slice(bytes),
             correlation: correlation(sequence),
@@ -6415,16 +6504,9 @@ mod tests {
             expiry: None,
             report: WriteReport::Complete,
         };
-        let reported = |report: Written| match report {
-            Written::Complete {
-                correlation: Some((effect, _)),
-                ..
-            } => usize::try_from(effect.sequence.get())
-                .ok()
-                .and_then(|sequence| frames.get(sequence - 1))
-                .copied()
-                .unwrap_or_else(|| panic!("a report of no frame: {report:?}")),
-            report => panic!("not a correlated completion: {report:?}"),
+        let reported = |report: Written| {
+            q1_frame(&report, &submitted)
+                .unwrap_or_else(|| panic!("not the completion of a submitted frame: {report:?}"))
         };
         let first = [0x30, 4, 0, 1, b'1', 0];
         let second = [0x30, 4, 0, 1, b'2', 0];
