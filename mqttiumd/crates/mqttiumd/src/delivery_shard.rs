@@ -160,6 +160,15 @@ impl InlineClaimLease {
         let check_cap = !SKIP_CAP_CHECK.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let check_cap = true;
+        #[cfg(feature = "model-trace")]
+        {
+            let in_flight = self.in_flight.load(SyncOrdering::Acquire);
+            lease_trace::reserve_room(cap, in_flight);
+            if check_cap && in_flight >= cap {
+                return None;
+            }
+        }
+        #[cfg(not(feature = "model-trace"))]
         if check_cap && self.in_flight.load(SyncOrdering::Acquire) >= cap {
             return None;
         }
@@ -187,10 +196,14 @@ impl InlineClaimLease {
             let zb = usize::from(id - 1);
             let mask = !(1u64 << (zb % 64));
             let prev = self.used_pi[zb / 64].fetch_and(mask, SyncOrdering::Release);
+            #[cfg(feature = "model-trace")]
+            lease_trace::released(id, prev & (1u64 << (zb % 64)) != 0);
             if prev & (1u64 << (zb % 64)) != 0 {
                 self.release_in_flight();
             }
         } else {
+            #[cfg(feature = "model-trace")]
+            lease_trace::released(id, false);
             // Above the 512-bit bitmap nothing tracks whether this identifier
             // was counted in `in_flight`; callers must invoke `release_pi`
             // only for completions whose claim was counted (never for an
@@ -202,6 +215,15 @@ impl InlineClaimLease {
 
     #[inline]
     fn release_in_flight(&self) {
+        #[cfg(feature = "model-trace")]
+        lease_trace::decremented(
+            self.in_flight
+                .fetch_update(SyncOrdering::AcqRel, SyncOrdering::Acquire, |n| {
+                    n.checked_sub(1)
+                })
+                .is_ok(),
+        );
+        #[cfg(not(feature = "model-trace"))]
         let _ = self
             .in_flight
             .fetch_update(SyncOrdering::AcqRel, SyncOrdering::Acquire, |n| {
@@ -542,7 +564,7 @@ impl ShardStart {
                 exit: _,
         } = self;
         #[cfg(feature = "model-trace")]
-        lease_trace::enter_shard(lease_trace);
+        lease_trace::enter_shard(lease_trace, owner.id().get());
         #[cfg(test)]
         if let Some(hold) = hold {
             let _ = hold.recv();
@@ -1026,8 +1048,12 @@ impl ShardPool {
     fn send_to(&mut self, shard_idx: usize, msg: CoordToShard) {
         #[cfg(feature = "model-trace")]
         let lease_send = self.lease_trace.recorded().and_then(|(_, traced)| {
-            ((traced as usize) % self.shards.len() == shard_idx)
-                .then(|| lease_trace::message(&msg, traced))
+            (self
+                .lease_trace
+                .owner
+                .load(std::sync::atomic::Ordering::Acquire)
+                == self.shards[shard_idx].owner_id.get())
+            .then(|| lease_trace::message(&msg, traced))
         });
         let sent = self.shards[shard_idx].tx.send(msg).is_ok();
         #[cfg(feature = "model-trace")]
@@ -1076,6 +1102,39 @@ impl ShardPool {
                     "batch": batch,
                     "claims": claims,
                 }),
+            )
+        });
+    }
+
+    /// `model-trace`: the coordinator's record of the outcome the store
+    /// holds for an admission it submitted for the traced session, read
+    /// by operation from the store's file when its reply arrives, before
+    /// the reply is handed to the owner (`null`: the read failed).
+    #[cfg(feature = "model-trace")]
+    pub(crate) fn trace_durable(&self, operation: OperationId) {
+        if !lease_trace::coord_submitted_of(operation) {
+            return;
+        }
+        let Some(path) = self.lease_trace.store.get() else {
+            return;
+        };
+        let committed = mqttiumd_store_sqlite::SqliteStore::inspect(path)
+            .ok()
+            .map(|state| {
+                matches!(
+                    state
+                        .operations
+                        .get(&operation)
+                        .map(|record| &record.decision),
+                    Some(mqttiumd_store_api::Decision::Committed(
+                        CommitFacts::PublicationAdmitted { .. }
+                    ))
+                )
+            });
+        crate::model_trace::emit_in("lease", || {
+            lease_trace::coord(
+                "Durable",
+                json!({ "op": lease_trace::operation(operation), "committed": committed }),
             )
         });
     }
@@ -1226,9 +1285,17 @@ impl ShardPool {
     ) {
         if !self.held_claims.is_empty() || batch.claims.iter().any(|claim| unknown(claim.target)) {
             let held = &mut self.held_claims;
+            #[cfg(feature = "model-trace")]
+            let trace_hold = &self.lease_trace;
             batch.claims.retain(|claim| {
                 if !held.contains_key(&claim.target) && !unknown(claim.target) {
                     return true;
+                }
+                #[cfg(feature = "model-trace")]
+                if trace_hold.traced(claim.target).is_some() {
+                    crate::model_trace::emit_in("lease", || {
+                        lease_trace::coord("Hold", json!({ "pid": claim.packet_id.get() }))
+                    });
                 }
                 let claims = held.get_or_insert_default(claim.target);
                 let order = |claim: &DelegatedClaim| claim.claim_operation.sequence().get();
@@ -1399,6 +1466,12 @@ impl ShardPool {
                 std::array::from_fn(|word| lease.used_pi[word].load(SyncOrdering::Acquire)),
             )
         })
+    }
+
+    /// The owner of the shard at `shard_idx`.
+    #[cfg(test)]
+    pub(crate) fn shard_owner(&self, shard_idx: usize) -> u64 {
+        self.shards[shard_idx].owner_id.get()
     }
 
     #[cfg(test)]
@@ -1582,7 +1655,7 @@ impl InlineClaimOracle for ShardPool {
         let reserved = self.leases.get(&session)?.try_reserve();
         #[cfg(feature = "model-trace")]
         if self.lease_trace.traced(session).is_some() {
-            let (dirty, acked) = lease_trace::take_reserve_read();
+            let [dirty, acked, cap, in_flight] = lease_trace::take_reserve_read();
             crate::model_trace::emit_in("lease", || {
                 let (action, pid) = match reserved {
                     Some((_, pid)) => ("Admit", pid.get()),
@@ -1590,7 +1663,13 @@ impl InlineClaimOracle for ShardPool {
                 };
                 lease_trace::coord(
                     action,
-                    json!({ "pid": pid, "dirty": dirty, "acked": acked }),
+                    json!({
+                        "pid": pid,
+                        "dirty": dirty,
+                        "acked": acked,
+                        "cap": cap,
+                        "inflight": in_flight,
+                    }),
                 )
             });
         }
@@ -2005,6 +2084,18 @@ impl DeliveryShardWorker {
         }
     }
 
+    /// `model-trace`: the rows of a claim's session in the core, and
+    /// whether one holds the claim's identifier.
+    #[cfg(feature = "model-trace")]
+    fn lease_rows(&self, claim: &DelegatedClaim) -> Option<(usize, bool)> {
+        let generation = self.sessions.get(&claim.target)?.generation;
+        lease_trace::rows(
+            self.owner
+                .shard_inline_eligibility(claim.target, generation),
+            claim.packet_id.get(),
+        )
+    }
+
     fn try_publish_lease(&mut self, session: SessionId) {
         let Some(sess) = self.sessions.get_mut(&session) else {
             return;
@@ -2188,6 +2279,11 @@ impl DeliveryShardWorker {
                     }
                     match codec::decode_for_with_cache(version, first, &body, BOUNDS, None) {
                         Ok(Packet::Core(InboundPacket::Puback { packet_id, reason })) => {
+                            #[cfg(feature = "model-trace")]
+                            lease_trace::shard_emit(Some(connection.session), |_| {
+                                lease_trace::shard("PubackRecv", json!({ "pid": packet_id.get() }))
+                                    .recv(lease_trace::puback(packet_id.get()))
+                            });
                             let target = self
                                 .outgoing_bindings
                                 .get(&(connection, packet_id))
@@ -2776,6 +2872,8 @@ impl DeliveryShardWorker {
             && let Some(item) = self.pending_inline.pop_front()
         {
             budget -= 1;
+            #[cfg(feature = "model-trace")]
+            let rows_before = self.lease_rows(&item.claim);
             let mut close_notices = Vec::new();
             let mut sink = ShardSink {
                 store: &mut self.store,
@@ -2795,11 +2893,7 @@ impl DeliveryShardWorker {
                 error: None,
             };
             #[cfg(feature = "model-trace")]
-            lease_trace::apply_begin(
-                item.claim.target,
-                item.claim.claim_operation,
-                item.claim.packet_id.get(),
-            );
+            lease_trace::apply_begin(&item.claim);
             #[cfg(test)]
             let outcome = if self.force_inline_need_capacity {
                 ShardStepOutcome::NeedCapacity(mqttiumd_contract::capacity::CapacityNeed {
@@ -2824,9 +2918,13 @@ impl DeliveryShardWorker {
                 item.properties.clone(),
                 Some(&mut self.retained_output.sink(&mut sink)),
             );
-            #[cfg(feature = "model-trace")]
-            lease_trace::apply_end(matches!(outcome, ShardStepOutcome::Applied { .. }));
             let sink_err = sink.error.take();
+            #[cfg(feature = "model-trace")]
+            lease_trace::apply_end(
+                matches!(outcome, ShardStepOutcome::Applied { .. }),
+                rows_before,
+                self.lease_rows(&item.claim),
+            );
             for notice in close_notices {
                 self.notify_coord(notice);
             }
@@ -3221,26 +3319,36 @@ impl DeliveryShardWorker {
                         }
                     }
                     #[cfg(feature = "model-trace")]
-                    if let Some((finished_session, Some(finished_pi))) =
-                        self.owner.last_finished_delivery()
-                    {
-                        let released = self
-                            .sessions
-                            .get(&finished_session)
-                            .is_some_and(|sess| sess.lease_published);
-                        lease_trace::shard_emit(Some(finished_session), |_| {
-                            lease_trace::shard(
-                                "Ack",
-                                json!({ "pid": finished_pi.get(), "released": released }),
-                            )
-                        });
-                    }
+                    let _ = lease_trace::take_released();
                     if let Some((finished_session, Some(finished_pi))) =
                         self.owner.last_finished_delivery()
                         && let Some(sess) = self.sessions.get(&finished_session)
                         && sess.lease_published
                     {
                         sess.lease.release_pi(finished_pi);
+                    }
+                    #[cfg(feature = "model-trace")]
+                    if let Some((finished_session, Some(finished_pi))) =
+                        self.owner.last_finished_delivery()
+                    {
+                        let published = self
+                            .sessions
+                            .get(&finished_session)
+                            .is_some_and(|sess| sess.lease_published);
+                        let (cleared, had, decremented) =
+                            lease_trace::take_released().unwrap_or((0, false, false));
+                        lease_trace::shard_emit(Some(finished_session), |_| {
+                            lease_trace::shard(
+                                "Ack",
+                                json!({
+                                    "pid": finished_pi.get(),
+                                    "published": published,
+                                    "cleared": cleared,
+                                    "had": had,
+                                    "decremented": decremented,
+                                }),
+                            )
+                        });
                     }
                     if let Some((conn, pi)) = prune_key
                         && let Some(&target) = self.outgoing_bindings.get(&(conn, pi))
@@ -3618,6 +3726,10 @@ impl EffectSink for ShardSink<'_> {
                 let session = *session;
                 match self.store.sender.try_send(Request::Effect(effect)) {
                     Ok(()) => {
+                        #[cfg(feature = "model-trace")]
+                        lease_trace::shard_emit(Some(session), |_| {
+                            lease_trace::shard("Scan", json!({}))
+                        });
                         self.work_reads.insert(id, session);
                         if let Some(sess) = self.sessions.get_mut(&session) {
                             sess.in_flight_load = Some((id, sess.seen_dirty_seq));

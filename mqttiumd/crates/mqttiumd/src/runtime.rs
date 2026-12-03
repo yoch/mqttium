@@ -4685,6 +4685,10 @@ impl Runtime<'_> {
                         if self.inflight.remove(&effect) != Some(operation) {
                             return Err(Failure::plain("uncorrelated_store_result"));
                         }
+                        #[cfg(feature = "model-trace")]
+                        if let Some(shards) = self.shards.as_ref() {
+                            shards.trace_durable(operation);
+                        }
                         self.inflight_route_ops.remove(&effect);
                         #[cfg(feature = "test-hooks")]
                         if matches!(

@@ -348,7 +348,7 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
 #[cfg(feature = "model-trace")]
 mod lease_trace {
     use super::*;
-    use crate::delivery_shard::lease_trace::identifiers;
+    use crate::delivery_shard::lease_trace::{coord_trace, identifiers, puback};
     use crate::delivery_shard::{SKIP_CAP_CHECK, ShardTest};
     use crate::model_trace::{Actor, Record, begin_thread, emit_in, finish_thread, handed};
 
@@ -389,19 +389,42 @@ mod lease_trace {
         .to_string()
     }
 
-    /// Reads what the subscriber was sent, if anything, acknowledging a
-    /// PUBLISH; never waits for a first byte.
-    fn poll_read(subscribed: &mut TcpStream, read: &mut Vec<u8>) {
+    /// Reads a PUBLISH the subscriber was sent, if any; never waits for a
+    /// first byte. Records it: its packet identifier and payload.
+    fn poll_read(subscribed: &mut TcpStream) -> Option<(u8, u8)> {
         let mut first = [0u8; 1];
         subscribed.set_nonblocking(true).unwrap();
         let ready = matches!(subscribed.peek(&mut first), Ok(n) if n > 0);
         subscribed.set_nonblocking(false).unwrap();
-        if ready {
-            let (kind, body) = read_frame(subscribed);
-            assert_eq!(kind & 0xf0, 0x30, "the subscriber was sent something else");
-            read.push(*body.last().unwrap());
-            subscribed.write_all(&[0x40, 2, body[3], body[4]]).unwrap();
+        if !ready {
+            return None;
         }
+        let (kind, body) = read_frame(subscribed);
+        assert_eq!(kind & 0xf0, 0x30, "the subscriber was sent something else");
+        let packet_id = u16::from_be_bytes([body[3], body[4]]);
+        let payload = *body.last().unwrap();
+        emit_in("lease", || {
+            Record::new(
+                Actor::Coord,
+                "Read",
+                serde_json::json!({ "pid": packet_id, "payload": payload }),
+            )
+        });
+        Some((body[3], body[4]))
+    }
+
+    /// The subscriber's PUBACK of `id`, recorded once written.
+    fn acknowledge(subscribed: &mut TcpStream, id: (u8, u8)) {
+        subscribed.write_all(&[0x40, 2, id.0, id.1]).unwrap();
+        let packet_id = u16::from_be_bytes([id.0, id.1]);
+        emit_in("lease", || {
+            Record::new(
+                Actor::Coord,
+                "Puback",
+                serde_json::json!({ "pid": packet_id }),
+            )
+            .send(puback(packet_id))
+        });
     }
 
     fn recorded(run: u64, publications: u8, planted: bool, name: &str) -> (Vec<u8>, Vec<String>) {
@@ -409,7 +432,7 @@ mod lease_trace {
             publications,
             if planted { "skip-cap-check" } else { "none" },
         )];
-        sharded(Hooks::default(), |runtime, _| {
+        sharded(Hooks::default(), |runtime, directory| {
             let (subscriber, mut subscribed) = peer(runtime);
             runtime
                 .connect(
@@ -442,20 +465,26 @@ mod lease_trace {
             // Every message sent to the shard so far is handled once it
             // answers this one: the lanes' counts start together.
             let pool = runtime.shards.as_mut().unwrap();
+            let shard = pool.shard_index(session);
             let (reply, waiting) = std::sync::mpsc::sync_channel(1);
-            pool.send_for_test(pool.shard_index(session), ShardTest::PendingInline(reply));
+            pool.send_for_test(shard, ShardTest::PendingInline(reply));
             assert!(waiting.recv_timeout(PATIENCE).unwrap().is_empty());
-            pool.lease_trace
-                .session
-                .store(session.get(), Ordering::Release);
-            pool.lease_trace.run.store(run, Ordering::Release);
+            let owner = pool.shard_owner(shard);
+            let trace = &pool.lease_trace;
+            let _ = trace.store.set(directory.join("store.sqlite"));
+            trace.session.store(session.get(), Ordering::Release);
+            trace.owner.store(owner, Ordering::Release);
+            trace.run.store(run, Ordering::Release);
             begin_thread("coord", &["lease"]);
+            coord_trace(session.get());
             let (dirty, acked, generation, in_flight, used) = lease(runtime, session);
             emit_in("lease", || {
                 Record::new(
                     Actor::Coord,
                     "Start",
                     serde_json::json!({
+                        "session": session.get().to_string(),
+                        "shard": owner,
                         "dirty": dirty,
                         "acked": acked,
                         "eligible": generation != 0,
@@ -473,15 +502,49 @@ mod lease_trace {
             runtime.drain_inputs().unwrap();
             runtime.dispatch().unwrap();
             SKIP_CAP_CHECK.with(|skip| skip.set(false));
-            let mut read = Vec::new();
+            // The first PUBLISH is read, and its PUBACK withheld until the
+            // shard holds every claim: the shard must not send the next
+            // while the first is outstanding (Receive Maximum 1).
             let deadline = Instant::now() + PATIENCE;
-            loop {
+            let first = loop {
                 pump(runtime);
-                poll_read(&mut subscribed, &mut read);
-                if read.len() == usize::from(publications) && lease(runtime, session).3 == 0 {
+                if let Some(id) = poll_read(&mut subscribed) {
+                    break id;
+                }
+                assert!(Instant::now() < deadline, "nothing was delivered");
+            };
+            serve_until(runtime, |r| {
+                r.owner.pending_delegated_inline_count(session) == 0
+            });
+            loop {
+                let (reply, waiting) = std::sync::mpsc::sync_channel(1);
+                runtime
+                    .shards
+                    .as_mut()
+                    .unwrap()
+                    .send_for_test(shard, ShardTest::PendingInline(reply));
+                if waiting.recv_timeout(PATIENCE).unwrap().is_empty() {
                     break;
                 }
-                assert!(Instant::now() < deadline, "read {read:?}");
+                assert!(Instant::now() < deadline, "the shard never took its claims");
+            }
+            pump(runtime);
+            assert!(
+                poll_read(&mut subscribed).is_none(),
+                "a second PUBLISH while the first is outstanding"
+            );
+            acknowledge(&mut subscribed, first);
+            let mut read = 1;
+            loop {
+                pump(runtime);
+                if let Some(id) = poll_read(&mut subscribed) {
+                    read += 1;
+                    acknowledge(&mut subscribed, id);
+                }
+                if read == publications && lease(runtime, session).3 == 0 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "read {read}");
             }
             let (dirty, acked, generation, in_flight, used) = lease(runtime, session);
             emit_in("lease", || {
@@ -494,7 +557,6 @@ mod lease_trace {
                         "eligible": generation != 0,
                         "inflight": in_flight,
                         "used": identifiers(&used),
-                        "received": read,
                     }),
                 )
             });
@@ -505,6 +567,7 @@ mod lease_trace {
                 .lease_trace
                 .run
                 .store(0, Ordering::Release);
+            coord_trace(0);
             lines.extend(finish_thread());
         });
         // The shards were joined: each handed its buffer over at its exit.
@@ -519,16 +582,9 @@ mod lease_trace {
         let received = lines
             .iter()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|row| row["action"] == "End")
-            .map(|row| {
-                row["obs"]["received"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|value| u8::try_from(value.as_u64().unwrap()).unwrap())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .filter(|row| row["action"] == "Read")
+            .map(|row| u8::try_from(row["obs"]["payload"].as_u64().unwrap()).unwrap())
+            .collect();
         (received, lines)
     }
 
@@ -545,12 +601,9 @@ mod lease_trace {
     fn lease_records_a_trace_of_the_inline_lease_family() {
         let (received, lines) = recorded(11, 2, false, "lease.ndjson");
         assert_eq!(received, [1, 2]);
-        assert_eq!(
-            actions(&lines, "coord"),
-            [
-                "Start", "Admit", "Admit", "Reply", "Send", "Reply", "Send", "End"
-            ]
-        );
+        let coord = actions(&lines, "coord");
+        assert_eq!(coord[..3], ["Start", "Admit", "Admit"]);
+        assert_eq!(coord.last().unwrap(), "End");
     }
 
     #[test]

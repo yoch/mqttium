@@ -566,9 +566,20 @@ impl EffectSink for Sink<'_, '_> {
                     return accepted.into();
                 }
                 let touches_routes = recipe_touches_routes(command.recipe.get());
+                #[cfg(feature = "model-trace")]
+                let lease_submit =
+                    crate::delivery_shard::lease_trace::coord_traced().and_then(|traced| {
+                        crate::delivery_shard::lease_trace::submitted(command.recipe.get(), traced)
+                    });
                 offer.submit_with(
                     |effect| match self.writer.try_send(Request::Effect(effect)) {
                         Ok(()) => {
+                            #[cfg(feature = "model-trace")]
+                            if let Some(obs) = lease_submit {
+                                crate::model_trace::emit_in("lease", || {
+                                    crate::delivery_shard::lease_trace::coord("Submit", obs)
+                                });
+                            }
                             self.inflight.insert(id, operation_id);
                             if touches_routes {
                                 self.inflight_route_ops.insert(id, ());

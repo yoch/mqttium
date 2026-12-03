@@ -207,12 +207,17 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   (`runtime::tests::sharded_lease::lease_trace`): the test thread as the
   coordinator and the subscriber's delivery shard on its own thread,
   which records for the run its pool names and hands its buffer over at
-  its exit; the store's application of an admission is a hidden step.
-  What TLC establishes for it: two publications admitted with inline
-  claims, from a published lease with no row to their acknowledgements,
-  have an interleaving that is an execution of MInlineLease under every
-  recorded observation; and the run whose reservation skips the room check
-  is not an execution of the model. Nothing about stored admissions, dirty
+  its exit; the store's application of an admission is a hidden step,
+  bounded by the admission's submission and by the outcome read from the
+  store by operation before its reply reaches the owner. What TLC
+  establishes for it: two publications admitted with inline claims, from
+  a published lease with no row to their acknowledgements, have an
+  interleaving that is an execution of MInlineLease under every recorded
+  observation, with the subscriber's PUBACKs and the shard's Receive
+  Maximum window checked by the trace specification; and the run whose
+  reservation skips the room check is not an execution of the model, and
+  is credited only because that reservation read the room full and the
+  run without it is accepted. Nothing about stored admissions, dirty
   messages, reads of the store, held claims or unknown answers.
 - Every trace checker must enforce fail-closed validation:
   - reject unknown or mismatched `schema` / `family`;
