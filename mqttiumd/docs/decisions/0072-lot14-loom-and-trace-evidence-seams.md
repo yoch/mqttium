@@ -413,7 +413,7 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   `store=sqlite|log`), then one action per line, with `#` comments. A failing
   replay prints the schedule as executed, each line with its outcome after
   `#`; that text is itself a schedule and is kept as a test. Slice 6 adds
-  `seed=` and `scheduler=` to the header.
+  `seed=` and `scheduler=` to the header (§7).
 - **Tier.** Runtime-tier evidence (ADR 0044): a replay shows that the product
   steps, in one chosen order, produce the asserted outcome, and that a named
   mutant does not. It replaces no real-thread test and no Loom harness.
@@ -424,6 +424,67 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   graceful end of sessions or the join of transports at a stop, nor on the
   listener's binding and the readiness records; none on the single-owner
   loop (`--io-threads 0`) or the direct writer.
+
+### 7. Seeded campaigns (Slice 6)
+
+- **What a campaign is.** A generator (`runtime_tests/replay/campaign.rs`)
+  writes a `mqttiumd-replay/v1` schedule line by line from a `u64` seed and
+  a workload family (`pubsub`, `opens`, `takeover`, `will`; K = 0 or 2,
+  faults on or off) and the replay engine of §6 executes each line as it
+  is written (`World::feed`). Its header adds `seed=` and
+  `scheduler=<name>/<version>` to §6's fields; the version names the
+  generator and its choice rules, and changes whenever either changes.
+  The executed text is an ordinary schedule: kept as a constant, it
+  replays through the engine with the campaign's client actions and no
+  generator. A seed run twice gives the same text byte for byte, and a
+  kept text replays to itself (both are tested).
+- **Choices.** At each point the generator draws uniformly among the
+  enabled candidates: each actor §6 enables, the acceptor, each client
+  action whose precondition holds, and, with faults, a planted fault (a
+  lost or withheld open answer, a store result refused once for
+  capacity, a panic queued for a shard, a hold of a connection's input or
+  output and its later release, a time advance to the next waited instant
+  or to the coordinator's first armed deadline). Without faults, time
+  moves only when nothing else is enabled, to the next instant time alone
+  changes. No line runs an actor §6 does not enable.
+- **Transport facts.** Each client packet is followed by the named fact it
+  causes (`expect queued`: the packet queued for the coordinator, or an
+  acknowledgement routed to its shard; `expect ended` after a client's
+  close), each actor step by `settle`. `settle` is a passive bounded wait
+  until every transport rests: no run of its task asked for, queued or
+  in progress, its last run idle, no frame queued unless a test holds it.
+  It asks nothing of a reactor, so a frame queued with no run asked for
+  fails it rather than being written. A late fact is a schedule state of
+  its own: a held input keeps a client's packet in the kernel (its named
+  fact is awaited at the release), a held output keeps frames in the
+  queue, and the seed chooses when each is released.
+- **Oracles**, checked after every run on the wire log the client actions
+  record, the journal and the store read after the stop: Session Present
+  and refusals against the client ids' history and the store; every QoS 1
+  publication acknowledged to its publisher, and every Will of a lost
+  connection, read by each subscription that held when it was sent or
+  stored for its session (at least once; a second read of one is DUP);
+  no publication read without a subscription, never published, or the
+  Will of a client whose DISCONNECT the broker took; the store's sessions
+  and subscriptions; quiescence at the end of the drain (no inbound
+  exchange, lifecycle command, routed acknowledgement or inline claim of a
+  connected session left); a named shutdown, clean when nothing was
+  planted to fail and `delivery_shard_panicked` when a shard was made to
+  panic; no panic of the test thread. Then a second generated run reopens
+  the store: each persistent session gets Session Present and what the
+  store kept for it. Each oracle is shown to bite on a planted defect,
+  kept as a test with the seed that catches it.
+- **Coverage.** A campaign records, per seed, which of a fixed list of
+  transitions it reached and prints a table; a transition no seed
+  reached is printed as never reached. That list is the coverage claim.
+- **What is not claimed.** No probability of detecting a defect: the
+  scheduler is uniform, with no priority-change points and no step bound
+  beyond the run's budget of lines. Everything §6 excludes stays excluded;
+  the reactor's own interleaving with the stepped actors is explored only
+  at the points a hold or a release puts it.
+- **A failing seed** writes its executed schedules, its faults and the
+  scheduler's version to `MQTTIUMD_CAMPAIGN_DIR` (default: the test's
+  temporary directory).
 
 ## Consequences
 

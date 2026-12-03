@@ -266,6 +266,11 @@ harness.
   its mutant configurations reporting the expected outcome
   (`models/check_models.py`).
 - For each slice, the failing commit of its test before its fix.
+- For the campaigns (Slice 6): the seeds run per family, K and fault
+  setting, the transitions each campaign reached and how many seeds
+  reached each (those no seed reached named), each failing seed's kept
+  schedule with its faults and scheduler version, and the planted defect
+  each oracle catches with the seed that catches it (ADR 0072 §7).
 - The report states, per family, the observations the trace check reads,
   the selftests it refuses, and the bounds of each Loom harness, and
   repeats the list of what is not established.
