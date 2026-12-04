@@ -392,9 +392,21 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     acknowledged_oracle(&wire, &mut violations, &mut outcome.transitions);
     connack_oracle(&wire, &state, &mut violations);
     delivery_oracle(&wire, &stored, &mut violations);
-    obligation_oracle(&wire, &stored, &mut violations);
+    if !wire.early_stop {
+        obligation_oracle(&wire, &stored, &mut violations);
+    }
     refused_oracle(&wire, &mut violations);
     retained_oracle(&wire, &state, &mut violations);
+    if wire.early_stop {
+        outcome.transitions.insert("stopped while the scripts ran");
+        if !wire.store_fired.is_empty()
+            && wire.store_fired.iter().any(|f| f.resolutions.iter().all(|a| *a == "lost"))
+        {
+            outcome
+                .transitions
+                .insert("stopped with a store answer undecided");
+        }
+    }
     foreign_oracle(&wire, &mut violations);
     store_oracle(&wire, &state, &mut violations);
     if let Some(Err(left)) = &wire.quiescence {
@@ -526,6 +538,11 @@ fn delivery_oracle(
         })
     };
     for publication in &wire.publications {
+        // A stop while the scripts ran may come before the broker took
+        // the loss of a connection with a Will.
+        if publication.will && wire.early_stop {
+            continue;
+        }
         let sent = if publication.will {
             // A Will is published when its connection, once established,
             // is lost without a DISCONNECT: the generator loses it by
@@ -593,6 +610,8 @@ fn delivery_oracle(
                     "{} ({}) to {client_id}: neither delivered nor stored",
                     publication.payload, publication.topic
                 ));
+            } else if wire.early_stop {
+                // No drain came before the stop: kept is enough.
             } else if resumed_and_open {
                 violations.push(format!(
                     "{} ({}) to {client_id}, resumed and connected: kept but not delivered after the drain",
@@ -702,7 +721,7 @@ fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<Strin
             continue;
         };
         let handle = &wire.handles[&subscription.handle];
-        if reason >= 0x80 || handle.left.is_some() || handle.eof {
+        if reason >= 0x80 || handle.left.is_some() || handle.eof || wire.early_stop {
             continue;
         }
         if subscription

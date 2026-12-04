@@ -49,7 +49,7 @@
 //! second, generated run reopens the store with each persistent session
 //! (`reopen_spec`).
 use super::*;
-use crate::delivery_shard::ShardTest;
+use crate::delivery_shard::{ShardTest, SteppedShard};
 use crate::writer::{
     LIFECYCLE_FAULT, LifecycleFault, STORE_FAULT, STORE_FAULT_FIRED, StoreFault, WRITER_STEPS,
     WriterStep,
@@ -1025,6 +1025,9 @@ pub(super) struct Wire {
     last_payloads: Vec<(OperationId, String)>,
     /// The payloads whose admission result was refused once.
     pub(super) refused: BTreeSet<String>,
+    /// The run stopped while its scripts still ran (`stop-early`): no
+    /// quiet drain came before the stop.
+    pub(super) early_stop: bool,
     /// The store faults that fired (`fault store`), with the answers of
     /// their resolutions.
     pub(super) store_fired: Vec<crate::writer::StoreFaultFired>,
@@ -1579,6 +1582,10 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             outcome
         }
         ["expect", "ended", name] => expect_ended(world, name),
+        ["stop-early"] => {
+            wire.early_stop = true;
+            Ok("the run stops while its scripts run".into())
+        }
         ["read", name] => read(world, wire, name, event),
         ["fault", "lose-answer" | "withhold", id] => {
             let fault = if words[1] == "withhold" {
@@ -2274,6 +2281,9 @@ pub(super) struct Generator {
     /// An undecided answer's resolution waits for a deadline the
     /// coordinator armed: with nothing enabled, time goes to it.
     undecided: bool,
+    /// The run stops at this line while the scripts still run: a stop
+    /// with an answer undecided, a hold or work in flight.
+    early_stop: Option<usize>,
 }
 
 impl Generator {
@@ -2364,6 +2374,7 @@ impl Generator {
             faults.inline_holds = if spec.k > 0 { 1 + rng.below(2) } else { 0 };
         }
         let mut queue = VecDeque::new();
+        let mut early_stop = None;
         // One store command's answer undecided, then resolved: drawn from
         // a stream of its own, planted at the start or at a seeded step.
         if spec.undecided {
@@ -2382,6 +2393,9 @@ impl Generator {
                 queue.push_back(line);
             } else {
                 faults.store = Some(line);
+            }
+            if draw.chance(1, 4) {
+                early_stop = Some(20 + draw.below(120));
             }
         }
         if let Some((fault, id)) = &faults.lifecycle {
@@ -2405,6 +2419,7 @@ impl Generator {
             next_payload: wire.borrow().publications.len(),
             resent: BTreeSet::new(),
             undecided: spec.undecided,
+            early_stop,
         }
     }
 
@@ -2781,10 +2796,16 @@ impl Generator {
     /// coordinator armed, in a run with an undecided answer; else to the
     /// next instant time alone changes.
     fn idle_advance(&self, world: &World) -> Option<String> {
+        let first = world
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.timers.values().min().copied())
+            .into_iter()
+            .chain(world.shards.iter().filter_map(SteppedShard::first_timer_for_test))
+            .filter(|due| *due > crate::mono::now())
+            .min();
         if self.undecided
-            && let Some(runtime) = world.runtime.as_ref()
-            && let Some(due) = runtime.timers.values().min()
-            && *due > crate::mono::now()
+            && let Some(due) = first
         {
             let ms = due
                 .saturating_duration_since(crate::mono::now())
@@ -2834,6 +2855,14 @@ impl Generator {
         if world.coord_exit.is_some() {
             self.phase = Phase::Stopping;
             return Some("stop-run".into());
+        }
+        if self.phase == Phase::Run
+            && self.early_stop.is_some_and(|at| self.lines >= at)
+            && world.coord_phase == CoordPhase::Serving
+        {
+            self.phase = Phase::Stopping;
+            self.queue.push_back("stop-run".into());
+            return Some("stop-early".into());
         }
         let wire = Rc::clone(&self.wire);
         let wire = wire.borrow();
