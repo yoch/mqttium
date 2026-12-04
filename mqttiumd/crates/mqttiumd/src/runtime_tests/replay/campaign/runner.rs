@@ -400,7 +400,10 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     if wire.early_stop {
         outcome.transitions.insert("stopped while the scripts ran");
         if !wire.store_fired.is_empty()
-            && wire.store_fired.iter().any(|f| f.resolutions.iter().all(|a| *a == "lost"))
+            && wire
+                .store_fired
+                .iter()
+                .any(|f| f.resolutions.iter().all(|a| *a == "lost"))
         {
             outcome
                 .transitions
