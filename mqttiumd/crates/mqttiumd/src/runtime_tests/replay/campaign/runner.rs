@@ -246,7 +246,14 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         let _ = std::fs::copy(dir.0.join("events.jsonl"), path);
     }
     let stopped_clean = run.result.is_ok() && run.world.borrow().stop_result.is_some();
+    let early_stop = run.wire.borrow().early_stop;
     let mut carried = run.wire.borrow().carried();
+    // The replay's stop is crash-like: it leaves out the product's
+    // `shutdown_sessions`, whose orderly stop reports itself incomplete
+    // while a session end is owed (ADR 0071 section 4). A session end not
+    // committed by an early stop, its answer undecided or its command not
+    // yet issued, is lost; the reopen re-detaches the session (ADR 0030).
+    carried.stopped_end_undecided |= early_stop && end_uncommitted(&journal(&dir.0));
     drop(run);
     if !stopped_clean {
         return outcome;
@@ -459,10 +466,13 @@ pub(super) fn expiry_oracle(
                     .is_some_and(|(_, _, at)| at > prev.left.unwrap_or_default())
                 && name.starts_with('R')
             {
-                // To be judged: the store did not decide the end before
-                // the stop; the reopen treats the session as attached at
-                // the stop (ADR 0030), the client's end is not kept.
-                reached.insert("reopen resumed a session whose end was undecided at the stop");
+                // Legitimate: the session's end was not committed by the
+                // crash-like stop; the reopen re-detaches the session
+                // attached at the stop, which can only delay its expiry
+                // (ADR 0030, ADR 0071 section 4: the retry intent is
+                // volatile, and an orderly stop that still owes the end
+                // reports itself incomplete).
+                reached.insert("reopen resumed a session whose end was lost at a crash-like stop");
             } else if present {
                 violations.push(format!(
                     "{name} resumed {} with Session Present, its session ended by {ended_by}s and expired {interval}s after (open at {now_from}s; {prev_name} before it)",
@@ -731,6 +741,35 @@ fn stored_payloads(state: &DurableState) -> BTreeMap<String, Vec<String>> {
             .push(String::from_utf8_lossy(&payload.bytes).into_owned());
     }
     stored
+}
+
+/// Whether the journal shows a connection of a session closed with no end
+/// of that session committed after it (`session_changed` other than
+/// `Opened`, or the session opened again by a later connection).
+fn end_uncommitted(journal: &[serde_json::Value]) -> bool {
+    let mut sessions: BTreeMap<String, String> = BTreeMap::new();
+    let mut owed: BTreeSet<String> = BTreeSet::new();
+    for row in journal {
+        let session = || row["details"]["session"].as_str().map(str::to_owned);
+        match row["kind"].as_str() {
+            Some("session_changed") => {
+                let Some(session) = session() else { continue };
+                if row["details"]["action"] == "Opened"
+                    && let Some(connection) = row["connection"].as_str()
+                {
+                    sessions.insert(connection.to_owned(), session.clone());
+                }
+                owed.remove(&session);
+            }
+            Some("connection_closed") => {
+                if let Some(session) = row["connection"].as_str().and_then(|c| sessions.get(c)) {
+                    owed.insert(session.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    !owed.is_empty()
 }
 
 fn journal(dir: &Path) -> Vec<serde_json::Value> {

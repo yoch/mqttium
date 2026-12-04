@@ -1279,8 +1279,9 @@ pub(super) struct Wire {
     pub(super) outbound2: BTreeMap<(String, u16), (usize, u8)>,
     /// The moves of the session clock: the event and the seconds.
     pub(super) advances: Vec<(u64, u64)>,
-    /// The run before this reopen stopped early with the answer of a
-    /// session end (close, detach, expire) withheld or lost.
+    /// The run before this reopen stopped early with a session end
+    /// (close, detach, expire) not committed: its answer withheld or
+    /// lost, or its command not yet issued (crash-like stop).
     pub(super) stopped_end_undecided: bool,
 }
 

@@ -1013,3 +1013,39 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
         outcome.failures
     );
 }
+
+/// Expiry family, undecided answers, K = 0, seeds 192, 985 and 1091, and
+/// K = 2 with faults, seed 2596: the run stops early while a session's end
+/// (a Detach, or the Close of a DISCONNECT with Session Expiry Interval 0)
+/// is not committed, its answer withheld or its command not yet issued.
+/// The campaign's stop is crash-like (the replay leaves out
+/// `shutdown_sessions`, whose orderly stop reports itself incomplete while
+/// an end is owed): the end is lost and the reopen re-detaches the session
+/// attached at the stop (ADR 0030, ADR 0071 section 4), which resumes it
+/// with Session Present.
+#[test]
+fn an_end_lost_at_a_crash_like_stop_is_resumed() {
+    for (seed, k, faults) in [
+        (192, 0, false),
+        (985, 0, false),
+        (1091, 0, false),
+        (2596, 2, true),
+    ] {
+        let spec = Spec {
+            undecided: true,
+            ..spec(Family::Expiry, k, faults)
+        };
+        let outcome = run_seed(spec, seed, Mutant::None);
+        assert!(
+            outcome.failures.is_empty(),
+            "seed {seed}: {:?}",
+            outcome.failures
+        );
+        assert!(
+            outcome
+                .transitions
+                .contains("reopen resumed a session whose end was lost at a crash-like stop"),
+            "seed {seed}: the oracle did not judge a lost end"
+        );
+    }
+}
