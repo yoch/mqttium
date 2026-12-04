@@ -3353,16 +3353,19 @@ impl Connection {
     }
 
     /// Waits, at most `patience`, until this transport rests or has
-    /// finished: no run of its task asked for, queued or in progress, the
+    /// ended: no run of its task asked for, queued or in progress, the
     /// last one ended idle, and no frame waits in its output queue unless
-    /// a test holds it there. It asks nothing of the reactor, drains no
-    /// lane and wakes nobody: a frame left queued with no run asked for
-    /// keeps it from resting, as it keeps the peer from reading it.
+    /// a test holds it there; or its task finished and its reactor
+    /// signalled the core after it, the last thing it does for the task
+    /// (`finished` alone is set before that signal). It asks nothing of
+    /// the reactor, drains no lane and wakes nobody: a frame left queued
+    /// with no run asked for keeps it from resting, as it keeps the peer
+    /// from reading it.
     #[cfg(test)]
     pub(crate) fn settle_for_test(&self, patience: Duration) -> Result<(), String> {
         let started = Instant::now();
         loop {
-            if self.core.link.is_finished() {
+            if self.core.link.ended_for_test() {
                 return Ok(());
             }
             if self.core.link.rests() {

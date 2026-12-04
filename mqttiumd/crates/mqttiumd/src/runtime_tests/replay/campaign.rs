@@ -26,7 +26,11 @@
 //! <client>`, and every step of an actor by `settle`, which waits,
 //! passively, until each transport rests (`Connection::settle_for_test`):
 //! it asks no run of a reactor, so a lost wake-up of a transport shows as
-//! a failed `settle`, not as a repaired run. Client reads (`read
+//! a failed `settle`, not as a repaired run. A transport has rested once
+//! its task finished only when its reactor also signalled the core after
+//! it. What a step asks of a transport runs after the step (`StepGate`),
+//! and before the next `settle`: the candidates enabled at a choice depend
+//! on the schedule alone. Client reads (`read
 //! <client>`) take, without blocking, what the rested transports wrote.
 //! No line sleeps: the waits are bounded passive observations.
 //!
@@ -54,7 +58,7 @@ mod tests;
 
 /// The version of the generator and of its choice rules: a kept schedule
 /// names it, and a change to either gives the same seed another run.
-pub(super) const SCHEDULER: &str = "s6-uniform/5";
+pub(super) const SCHEDULER: &str = "s6-uniform/6";
 
 /// The most lines a generated run executes before it fails as stuck.
 pub(super) const STEP_BUDGET: usize = 4000;

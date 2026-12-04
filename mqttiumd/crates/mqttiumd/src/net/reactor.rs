@@ -138,9 +138,101 @@ pub(crate) struct Link {
     /// (`Link::settled_runs`). Written by the reactor's thread only.
     #[cfg(test)]
     runs: AtomicU64,
+    /// Tests: the gate of the replay that created the link, if any.
+    #[cfg(test)]
+    gate: Option<Arc<StepGate>>,
+    /// Tests: the task finished and the core was signalled after it.
+    #[cfg(test)]
+    ended: AtomicBool,
+}
+
+/// Tests: the runs of the tasks a replay created, deferred while one of
+/// its actors steps. A replay steps an actor on its own thread while the
+/// transports run on the reactor threads: a run the step asked for (a
+/// close, a frame queued) would otherwise race the rest of the step, which
+/// may read what the run publishes (a task finished, a write receipt, an
+/// acknowledgement routed to a shard) or not, by real timing. While the
+/// gate is closed, a reactor that comes to run such a task leaves it out
+/// of its ready line and keeps it for the gate; opening the gate asks a
+/// run of each task kept, as the deferred readiness would. A run already
+/// in progress when the gate closes is not stopped. A task no run was
+/// asked for is never run by the gate.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct StepGate {
+    state: Mutex<GateState>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct GateState {
+    closed: bool,
+    deferred: Vec<Arc<Link>>,
+}
+
+#[cfg(test)]
+impl StepGate {
+    /// From now on the runs of the gated tasks are deferred.
+    pub(crate) fn close(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
+
+    /// Runs are no longer deferred, and each deferred one is asked again.
+    pub(crate) fn open(&self) {
+        let deferred = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = false;
+            std::mem::take(&mut state.deferred)
+        };
+        for link in deferred {
+            link.notify();
+        }
+    }
+
+    /// On a reactor thread: whether the run of `link` is deferred, decided
+    /// under the lock `open` takes, so that no deferred run is left behind.
+    fn defer(&self, link: &Arc<Link>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed && !state.deferred.iter().any(|kept| Arc::ptr_eq(kept, link)) {
+            state.deferred.push(Arc::clone(link));
+        }
+        state.closed
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The gate the links created on this thread carry.
+    static NEW_LINK_GATE: std::cell::RefCell<Option<Arc<StepGate>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: the links created on this thread from now on carry `gate`.
+#[cfg(test)]
+pub(crate) fn gate_new_links_for_test(gate: Arc<StepGate>) {
+    NEW_LINK_GATE.with(|new| *new.borrow_mut() = Some(gate));
+}
+
+/// Tests: the links created on this thread from now on no longer carry
+/// `gate`, if they did.
+#[cfg(test)]
+pub(crate) fn ungate_new_links_for_test(gate: &Arc<StepGate>) {
+    NEW_LINK_GATE.with(|new| {
+        let mut new = new.borrow_mut();
+        if new.as_ref().is_some_and(|kept| Arc::ptr_eq(kept, gate)) {
+            *new = None;
+        }
+    });
 }
 
 impl Link {
+    /// Tests: the task finished and, after it, signalled the core: the
+    /// last thing its reactor does for it.
+    #[cfg(test)]
+    pub(crate) fn ended_for_test(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
     /// Whether the task rests: no run asked for (`dirty`), none queued
     /// or in progress, and the last one ended idle (its last turn moved
     /// nothing, held no deadline and left the task out of the ready line).
@@ -273,6 +365,8 @@ impl Shared {
                 let _ = catch_unwind(AssertUnwindSafe(move || task.finish("reactor_unavailable")));
                 link.finished.store(true, Ordering::SeqCst);
                 link.wake.wake();
+                #[cfg(test)]
+                link.ended.store(true, Ordering::SeqCst);
             }
         }
     }
@@ -468,6 +562,10 @@ impl Reactors {
             finished: AtomicBool::new(false),
             #[cfg(test)]
             runs: AtomicU64::new(0),
+            #[cfg(test)]
+            gate: NEW_LINK_GATE.with(|gate| gate.borrow().clone()),
+            #[cfg(test)]
+            ended: AtomicBool::new(false),
         })
     }
 
@@ -549,6 +647,8 @@ fn retire(poll: &Poll, entry: Entry, code: &'static str) {
     // The terminal facts were published before the flag; the core reads
     // the flag outside any lane.
     entry.link.wake.wake();
+    #[cfg(test)]
+    entry.link.ended.store(true, Ordering::SeqCst);
 }
 
 /// Handles one control message on the reactor thread. Returns `false` when the
@@ -757,6 +857,18 @@ impl Loop {
             let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                 continue;
             };
+            // Kept for its gate: its link stays busy until the run it gets
+            // once the gate opens.
+            #[cfg(test)]
+            if entry
+                .link
+                .gate
+                .as_ref()
+                .is_some_and(|gate| gate.defer(&entry.link))
+            {
+                entry.queued = false;
+                continue;
+            }
             ran = true;
             entry.queued = false;
             let was_waiting = entry.waiting;
@@ -1236,6 +1348,8 @@ impl InlineHarness {
             finished: AtomicBool::new(false),
             #[cfg(test)]
             runs: AtomicU64::new(0),
+            gate: None,
+            ended: AtomicBool::new(false),
         });
         shared.send(Message::Register(link.clone(), task));
         Self {
@@ -1560,6 +1674,8 @@ mod tests {
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
                 runs: AtomicU64::new(0),
+                gate: None,
+                ended: AtomicBool::new(false),
             });
             let task: Box<dyn Driven> = Box::new(Echo {
                 stream,
@@ -1769,6 +1885,8 @@ mod tests {
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
                 runs: AtomicU64::new(0),
+                gate: None,
+                ended: AtomicBool::new(false),
             });
             shared.send(Message::Register(
                 link,
@@ -1835,6 +1953,8 @@ mod tests {
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
                 runs: AtomicU64::new(0),
+                gate: None,
+                ended: AtomicBool::new(false),
             });
             shared.send(Message::Register(
                 link.clone(),

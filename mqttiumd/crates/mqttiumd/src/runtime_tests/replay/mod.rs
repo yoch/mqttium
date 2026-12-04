@@ -51,8 +51,13 @@
 //! consumed only on the return from a wait, and each such return is
 //! recorded as by signal or by time-out.
 //!
-//! The transport stays real and runs on its own threads. Who set an
-//! actor's `Wake`, the site and the thread, is recorded beside each
+//! The transport stays real and runs on its own threads, but never inside
+//! a step: while an actor steps, the runs of the replay's transports are
+//! deferred (`net::reactor::StepGate`) and asked again once the step is
+//! over, so that a step never reads half of what a run it caused (a close,
+//! a frame queued) publishes. A run in progress when the step starts is
+//! not stopped: a schedule steps an actor once the transports rest. Who
+//! set an actor's `Wake`, the site and the thread, is recorded beside each
 //! executed line (`World::wake_notes`), the sets before the line was
 //! chosen apart from those while it ran.
 //!
@@ -347,7 +352,27 @@ pub(super) struct World {
     /// The sets of the actors' wakes since the previous line ended, taken
     /// before the next line is chosen.
     wakes_before: String,
+    /// Defers the runs of this replay's transports while an actor steps
+    /// (`StepGate`): what a step asks of a transport runs after it.
+    gate: Arc<crate::net::reactor::StepGate>,
     watchdog: Watchdog,
+}
+
+/// Closes a gate while an actor steps and opens it after, a failed step
+/// included.
+struct GateClosed<'g>(&'g crate::net::reactor::StepGate);
+
+impl<'g> GateClosed<'g> {
+    fn close(gate: &'g crate::net::reactor::StepGate) -> Self {
+        gate.close();
+        Self(gate)
+    }
+}
+
+impl Drop for GateClosed<'_> {
+    fn drop(&mut self) {
+        self.0.open();
+    }
 }
 
 /// A fresh directory for a replay's store and journal, removed on drop.
@@ -385,6 +410,8 @@ pub(super) fn world(dir: &Path, schedule: &str) -> Shared {
 pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     let clock = crate::mono::Frozen::at(Instant::now());
     crate::wake::mark_scheduler_thread_for_test();
+    let gate = Arc::new(crate::net::reactor::StepGate::default());
+    crate::net::reactor::gate_new_links_for_test(Arc::clone(&gate));
     let header = schedule
         .lines()
         .map(str::trim)
@@ -463,6 +490,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         stop_result: None,
         feed: None,
         wakes_before: String::new(),
+        gate,
         watchdog: Watchdog::arm(),
     }))
 }
@@ -672,8 +700,16 @@ impl World {
         self.backlog.clear();
         self.accepted.clear();
         let coordinator = self.coord_exit.clone().unwrap_or(Ok(()));
+        let mut closed = Vec::new();
         for (_, peer) in std::mem::take(&mut runtime.peers) {
             peer.io.close();
+            closed.push(peer.io);
+        }
+        // The transports end before the stop path steps an actor: what
+        // they publish as they end (a frame failed to a shard) is not
+        // left to race its steps.
+        for connection in closed.iter().chain(runtime.retiring.iter()) {
+            connection.settle_for_test(self.patience)?;
         }
         let pool = runtime.shards.take();
         let Runtime {
@@ -953,12 +989,17 @@ impl World {
             ));
         }
         let resumed = self.resume(actor);
+        // What the step asks of a transport runs once it is over: the
+        // step never reads it half done.
+        let gate = Arc::clone(&self.gate);
+        let closed = GateClosed::close(&gate);
         let outcome = match actor {
             Actor::Coord => self.coord_step(),
             Actor::Writer => self.writer_step(),
             Actor::Shard(index) => self.shard_step(index),
-        }?;
-        Ok(format!("{resumed}{outcome}"))
+        };
+        drop(closed);
+        Ok(format!("{resumed}{}", outcome?))
     }
 
     /// The state after a step that asked to wait `timeout` from now.
@@ -1764,6 +1805,8 @@ impl Drop for World {
                 self.executed_text()
             );
         }
+        crate::net::reactor::ungate_new_links_for_test(&self.gate);
+        self.gate.open();
         // The transports end with the world, as `run_inner` closes them.
         if let Some(runtime) = self.runtime.as_mut() {
             for (_, peer) in std::mem::take(&mut runtime.peers) {

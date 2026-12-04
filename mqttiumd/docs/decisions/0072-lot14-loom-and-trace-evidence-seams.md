@@ -381,6 +381,19 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   item, losing its sender or reaching its deadline, or, the coordinator
   waiting for the writer's answer at start-up, the first of its 10 ms
   polls after the cancel flag was set).
+- **Steps and the transports.** A step runs no transport: while an actor
+  steps, the runs of the replay's transports are deferred (`StepGate`,
+  `cfg(test)` in the reactor; a reactor that comes to run a gated task
+  keeps it for the gate) and asked again once the step is over. Without
+  it, a run the step caused (a close, a frame queued) raced the rest of
+  the step, which then read its publication (a task finished, a write
+  receipt, an acknowledgement routed to a shard) or not by real timing:
+  the coordinator's `finish_close` sent a shard its detach in the same
+  pass or in a later one, and the shard was enabled by signal at another
+  step. A run in progress when a step starts is not stopped; a schedule
+  steps an actor once the transports rest. Every set of an actor's `Wake`
+  is recorded under `cfg(test)` with its calling site and thread, and
+  printed where two runs of one seed part.
 - **What a transport expectation observes.** A schedule waits for a named
   transport fact by a bounded passive observation (it takes nothing, wakes
   nobody, runs no step and moves no time) and never for the transport in
@@ -419,7 +432,8 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   mutant does not. It replaces no real-thread test and no Loom harness.
 - **Exclusions.** No claim on Keep Alive (clients ask for none; reception
   times are real), on OS scheduling and fairness, lock contention or
-  preemption between two operations of one step, on the check-to-park race
+  preemption between two operations of one step, on a transport's run
+  interleaved inside one step (the gate defers it), on the check-to-park race
   of `Wake::wait`, or on the delivery of wake-ups by the kernel; none on the
   graceful end of sessions or the join of transports at a stop, nor on the
   listener's binding and the readiness records; none on the single-owner
@@ -429,7 +443,8 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
 
 - **What a campaign is.** A generator (`runtime_tests/replay/campaign.rs`)
   writes a `mqttiumd-replay/v1` schedule line by line from a `u64` seed and
-  a workload family (`pubsub`, `opens`, `takeover`, `will`; K = 0 or 2,
+  a workload family (`pubsub`, `opens`, `takeover`, `will`, `ordered`,
+  `qos2`, `offline`; K = 0 or 2,
   faults on or off) and the replay engine of §6 executes each line as it
   is written (`World::feed`). Its header adds `seed=` and
   `scheduler=<name>/<version>` to §6's fields; the version names the
@@ -454,7 +469,14 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   until every transport rests: no run of its task asked for, queued or
   in progress, its last run idle, no frame queued unless a test holds it.
   It asks nothing of a reactor, so a frame queued with no run asked for
-  fails it rather than being written. A late fact is a schedule state of
+  fails it rather than being written. A finished task rests once its
+  reactor has also signalled the core after it (`finished` alone is set
+  before that signal). The stop path closes every connection and waits
+  so for each before it steps an actor. The candidates enabled at a
+  choice are thus a function of the schedule: a seed run twice under
+  machine load gives the same text, tested for every family, K = 0 and 2,
+  faults on and off (`s6-uniform/6`; of 700 runs of `s6-uniform/5`, three
+  K = 2 takeover runs differ, and no seed a test keeps). A late fact is a schedule state of
   its own: a held input keeps a client's packet in the kernel (its named
   fact is awaited at the release), a held output keeps frames in the
   queue, and the seed chooses when each is released.

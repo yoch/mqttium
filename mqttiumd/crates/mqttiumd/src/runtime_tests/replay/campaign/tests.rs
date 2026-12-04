@@ -308,8 +308,8 @@ fn search_takeover_over_an_unread_puback() {
     }
 }
 
-/// Each oracle bites: a planted defect, a seed of `s6-uniform/5` (the same run as in
-/// `s6-uniform/4` for these families) that
+/// Each oracle bites: a planted defect, a seed of `s6-uniform/6` (the same
+/// run as in `s6-uniform/5` and `s6-uniform/4` for these families) that
 /// meets it, and the oracle's words in the failure. The same seed without
 /// the defect passes every oracle.
 const BITES: [(Mutant, Family, usize, bool, u64, &str); 11] = [
@@ -459,7 +459,8 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
     }
 }
 
-/// Kept seeds of the qos2 family (`s6-uniform/5`, K = 0) where the store
+/// Kept seeds of the qos2 family (`s6-uniform/6`, the run of
+/// `s6-uniform/5`, K = 0) where the store
 /// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
 /// with no fault (the next delivery queued, never sent), seed 200 with
 /// faults (the next one sent before the stop and unanswered). Both runs
@@ -499,7 +500,8 @@ fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     assert!(failing.is_empty(), "{failing:#?}");
 }
 
-/// Kept seed of the pubsub family (`s6-uniform/5`, K = 0, no fault, seed
+/// Kept seed of the pubsub family (`s6-uniform/6`, the run of
+/// `s6-uniform/5`, K = 0, no fault, seed
 /// 100), no reopen involved: m0 reaches S's transport, S closes without
 /// reading it, m1 and m2 are committed for s while it is offline, S2
 /// resumes, reads m0 again with DUP and acknowledges it; m1 and m2 must
@@ -519,7 +521,8 @@ fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
     );
 }
 
-/// Kept seed of the qos2 family (`s6-uniform/5`, K = 0, no fault, seed
+/// Kept seed of the qos2 family (`s6-uniform/6`, the run of
+/// `s6-uniform/5`, K = 0, no fault, seed
 /// 78): after the reopen, m0's PUBREL is due; a fresh publisher sends m1
 /// while s is still offline; R0 resumes and reads PUBREL 1: m1 must
 /// follow.
@@ -543,7 +546,8 @@ fn a_session_reopened_offline_gets_what_was_committed_before_it_resumed() {
     );
 }
 
-/// Kept seed of the offline family (`s6-uniform/5`, K = 0, no fault, seed
+/// Kept seed of the offline family (`s6-uniform/6`, the run of
+/// `s6-uniform/5`, K = 0, no fault, seed
 /// 60): m0 and m1 reach S, which closes without answering; a Will and m2
 /// are committed for s while it is offline; S2 resumes, is handed m0
 /// again and acknowledges it; S3 takes the session over: the Will and m2
