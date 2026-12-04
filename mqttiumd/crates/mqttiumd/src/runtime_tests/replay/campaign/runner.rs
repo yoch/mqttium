@@ -116,6 +116,7 @@ impl Drop for Planted {
         crate::net::HELD_QOS1.with(|held| held.borrow_mut().take());
         super::SESSION_CLOCK.with(|clock| clock.borrow_mut().take());
         super::SESSION_CLOCK_STOPPED.with(|stopped| stopped.set(false));
+        crate::writer::GROUP_OF_ONE.with(|single| single.set(false));
     }
 }
 
@@ -224,6 +225,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     if spec.family == Family::Expiry {
         super::install_session_clock();
     }
+    crate::writer::GROUP_OF_ONE.with(|single| single.set(spec.single));
     let dir = Directory::new("campaign");
     let mut outcome = SeedOutcome {
         seed,
@@ -239,6 +241,10 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     outcome.executed.push(run.executed.clone());
     outcome.wakes.push(run.wakes.clone());
     judge(&run, &dir.0, &mut outcome);
+    // A probe's copy of the journal of the run.
+    if let Some(path) = std::env::var_os("MQTTIUMD_CAMPAIGN_JOURNAL") {
+        let _ = std::fs::copy(dir.0.join("events.jsonl"), path);
+    }
     let stopped_clean = run.result.is_ok() && run.world.borrow().stop_result.is_some();
     let mut carried = run.wire.borrow().carried();
     drop(run);
@@ -290,8 +296,11 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         k: spec.k,
         faults: false,
         undecided: false,
+        stops: false,
+        single: spec.single,
     };
     let _planted_again = Planted;
+    crate::writer::GROUP_OF_ONE.with(|single| single.set(spec.single));
     if mutant == Mutant::LoseQos1AtReopen {
         crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(true));
     }
@@ -344,19 +353,16 @@ fn active_ids(state: &DurableState) -> Vec<String> {
 /// much after.
 pub(super) fn may_have_expired(wire: &Wire, client_id: &str) -> bool {
     handles_of(wire, client_id).iter().any(|(_, handle)| {
-        // The reopen's carried wire stamps the stop as the leave of every
-        // connection: the end read before it comes first.
-        let ended = match (handle.left, handle.eof_at) {
-            (Some(left), Some(eof)) => left.min(eof),
-            (left, eof) => match left.or(eof) {
-                Some(ended) => ended,
-                None => return false,
-            },
-        };
+        // Ended: left, or ended by the broker (a takeover, a deadline) at
+        // any point since its open.
+        if handle.left.is_none() && !handle.eof {
+            return false;
+        }
+        let (ended, _) = ended_between(wire, handle);
         handle
             .leave_expiry
             .or(handle.finite)
-            .is_some_and(|interval| wire.time_end() - wire.time_at(ended) >= u64::from(interval))
+            .is_some_and(|interval| wire.time_end() - ended >= u64::from(interval))
     })
 }
 
@@ -431,10 +437,25 @@ pub(super) fn expiry_oracle(
         let interval = u64::from(interval);
         let (ended_from, ended_by) = ended_between(wire, prev);
         let (now_from, now_by) = (wire.time_at(opened), wire.time_at(answered));
+        // Certainly expired: the end was observed before the open was
+        // sent (else the open may take the session over while attached)
+        // and the interval passed by then.
         if let Some(ended_by) = ended_by
+            && prev.gone_at.is_some_and(|gone| gone < opened)
             && now_from >= ended_by + interval
         {
-            if present {
+            if present
+                && wire.stopped_end_undecided
+                && handle
+                    .open
+                    .is_some_and(|(_, _, at)| at > prev.left.unwrap_or_default())
+                && name.starts_with('R')
+            {
+                // To be judged: the store did not decide the end before
+                // the stop; the reopen treats the session as attached at
+                // the stop (ADR 0030), the client's end is not kept.
+                reached.insert("reopen resumed a session whose end was undecided at the stop");
+            } else if present {
                 violations.push(format!(
                     "{name} resumed {} with Session Present, its session ended by {ended_by}s and expired {interval}s after (open at {now_from}s; {prev_name} before it)",
                     handle.client_id
@@ -637,6 +658,7 @@ pub(super) fn replay_kept(
     if spec.family == Family::Expiry {
         super::install_session_clock();
     }
+    crate::writer::GROUP_OF_ONE.with(|single| single.set(spec.single));
     let dir = Directory::new("campaign-kept");
     let mut done = Vec::new();
     let mut carried = Wire::default();
@@ -650,6 +672,8 @@ pub(super) fn replay_kept(
                 k: spec.k,
                 faults: false,
                 undecided: false,
+                stops: false,
+                single: spec.single,
             }
         };
         let run = one_run(&dir.0, spec, seed, Some(text), (&[], carried), Mutant::None);
@@ -1818,10 +1842,12 @@ fn persist(spec: &Spec, outcome: &SeedOutcome) -> String {
     let dir = failure_dir();
     let _ = std::fs::create_dir_all(&dir);
     let name = format!(
-        "{}{}{}-k{}-seed{}.replay",
+        "{}{}{}{}{}-k{}-seed{}.replay",
         spec.family.name(),
         if spec.faults { "-faults" } else { "" },
         if spec.undecided { "-undecided" } else { "" },
+        if spec.stops { "-stops" } else { "" },
+        if spec.single { "-single" } else { "" },
         spec.k,
         outcome.seed
     );

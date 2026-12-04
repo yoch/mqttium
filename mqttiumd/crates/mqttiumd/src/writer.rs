@@ -1306,7 +1306,7 @@ impl WriterStart {
         }
         // Barriers and one-shot controls of a test run address one
         // command at a time: no group is formed while they exist.
-        let group = if hooks.directory.is_some() {
+        let group = if hooks.directory.is_some() || group_of_one_for_test() {
             1
         } else if matches!(
             storage_mode,
@@ -2856,6 +2856,19 @@ thread_local! {
     /// group and takes the coordinator's `Stop` handles `Stop` first.
     pub(crate) static STOP_BEFORE_COMMIT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// A test's writer on this thread forms no group: every command is
+    /// persisted alone, as with a hooks directory.
+    pub(crate) static GROUP_OF_ONE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test asked this thread's writer for groups of one command.
+#[inline(always)]
+fn group_of_one_for_test() -> bool {
+    #[cfg(test)]
+    return GROUP_OF_ONE.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// What a test does at each writer step (`WRITER_STEPS`).

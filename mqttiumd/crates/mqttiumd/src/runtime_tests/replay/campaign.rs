@@ -210,6 +210,13 @@ pub(super) struct Spec {
     /// The answer of one store command of a drawn kind is undecided, then
     /// resolved at a later seeded step (`fault store`).
     pub(super) undecided: bool,
+    /// The run stops early, just after a drawn kind of step: a writer
+    /// commit, an output held, a takeover's CONNECT, a PUBACK sent, a
+    /// shard's step, an undecided store answer planted.
+    pub(super) stops: bool,
+    /// The writer forms no group: each command is persisted alone, by its
+    /// single-command path.
+    pub(super) single: bool,
 }
 
 /// One client action of a script.
@@ -1272,6 +1279,9 @@ pub(super) struct Wire {
     pub(super) outbound2: BTreeMap<(String, u16), (usize, u8)>,
     /// The moves of the session clock: the event and the seconds.
     pub(super) advances: Vec<(u64, u64)>,
+    /// The run before this reopen stopped early with the answer of a
+    /// session end (close, detach, expire) withheld or lost.
+    pub(super) stopped_end_undecided: bool,
 }
 
 pub(super) type SharedWire = Rc<RefCell<Wire>>;
@@ -1316,6 +1326,12 @@ impl Wire {
             inbound2: self.inbound2.clone(),
             outbound2: self.outbound2.clone(),
             advances: self.advances.clone(),
+            stopped_end_undecided: self.stopped_end_undecided
+                || (self.early_stop
+                    && self
+                        .store_fired
+                        .iter()
+                        .any(|f| matches!(f.label, "close" | "detach" | "expire"))),
             ..Self::default()
         }
     }
@@ -2642,6 +2658,11 @@ pub(super) struct Generator {
     early_stop: Option<usize>,
     /// The moves of the session clock left to draw.
     session_advances: usize,
+    /// The kind of step the early stop follows, and the draws of where.
+    stop_trigger: Option<&'static str>,
+    stop_rng: Rng,
+    /// The stop shape placed, recorded at the next decision.
+    stop_reached: Option<&'static str>,
 }
 
 impl Generator {
@@ -2759,6 +2780,25 @@ impl Generator {
         if let Some((fault, id)) = &faults.lifecycle {
             queue.push_back(format!("fault {fault} {id}"));
         }
+        // The stop shapes: a stream of their own, the trigger drawn among
+        // the kinds this run can reach.
+        let mut stop_rng = Rng::new(seed ^ 0x5709_5eed);
+        let stop_trigger = spec.stops.then(|| {
+            let mut kinds = vec!["writer", "puback", "takeover"];
+            if spec.faults {
+                kinds.push("hold-output");
+                faults.holds = true;
+            }
+            if spec.k > 0 {
+                kinds.push("shard");
+            }
+            if spec.undecided {
+                kinds.push("undecided");
+                // The stop follows the planted answer, not a line count.
+                early_stop = None;
+            }
+            kinds[stop_rng.below(kinds.len())]
+        });
         Self {
             pc: vec![0; scripts.len()],
             connected: vec![false; scripts.len()],
@@ -2779,6 +2819,50 @@ impl Generator {
             undecided: spec.undecided,
             early_stop,
             session_advances: if spec.family == Family::Expiry { 4 } else { 0 },
+            stop_trigger,
+            stop_rng,
+            stop_reached: None,
+        }
+    }
+
+    /// With a stop trigger, the early stop placed after a step of its
+    /// kind: at the next decision or one of the two after, at one such
+    /// step in two.
+    fn place_stop(&mut self, chosen: &[String], world: &World) {
+        let Some(trigger) = self.stop_trigger else {
+            return;
+        };
+        if self.early_stop.is_some() || self.phase != Phase::Run {
+            return;
+        }
+        let words: Vec<&str> = chosen[0].split_whitespace().collect();
+        let wire = self.wire.borrow();
+        let hit = match (trigger, words.as_slice()) {
+            ("writer", ["writer"]) => !wire.last_commit.is_empty(),
+            ("hold-output", ["hold-output", _]) | ("puback", ["puback", ..]) => true,
+            ("shard", ["shard", _]) => true,
+            ("undecided", ["fault", "store", ..]) => true,
+            // A CONNECT of a client id another live connection holds.
+            ("takeover", ["open", name, id, ..]) => wire.handles.iter().any(|(other, h)| {
+                other != name
+                    && h.client_id == *id
+                    && h.connack.is_some_and(|(r, _, _)| r == 0)
+                    && h.left.is_none()
+                    && !h.eof
+            }),
+            _ => false,
+        };
+        drop(wire);
+        if hit && world.coord_phase == CoordPhase::Serving && self.stop_rng.chance(1, 2) {
+            self.early_stop = Some(self.lines + 1 + self.stop_rng.below(3));
+            self.stop_reached = Some(match trigger {
+                "writer" => "stopped just after a writer commit",
+                "hold-output" => "stopped just after an output held",
+                "puback" => "stopped just after a PUBACK sent",
+                "shard" => "stopped just after a shard step",
+                "undecided" => "stopped just after an undecided answer planted",
+                _ => "stopped just after a takeover CONNECT",
+            });
         }
     }
 
@@ -2791,10 +2875,12 @@ impl Generator {
     /// The header of the run.
     pub(super) fn header(spec: &Spec, seed: u64) -> String {
         format!(
-            "{VERSION} scenario={}{}{} k={} store=sqlite seed={seed} scheduler={SCHEDULER}",
+            "{VERSION} scenario={}{}{}{}{} k={} store=sqlite seed={seed} scheduler={SCHEDULER}",
             spec.family.name(),
             if spec.faults { "+faults" } else { "" },
             if spec.undecided { "+undecided" } else { "" },
+            if spec.stops { "+stops" } else { "" },
+            if spec.single { "+single" } else { "" },
             spec.k
         )
     }
@@ -3234,6 +3320,9 @@ impl Generator {
         if let Some(line) = self.queue.pop_front() {
             return Some(line);
         }
+        if let Some(reached) = self.stop_reached.take() {
+            self.wire.borrow_mut().reached.insert(reached);
+        }
         self.lines += 1;
         if self.lines > STEP_BUDGET {
             return (self.phase != Phase::Done).then(|| {
@@ -3377,6 +3466,7 @@ impl Generator {
             line if line.starts_with("fault shard-panic") => self.faults.shard_panic = None,
             _ => chosen = self.chose_client(chosen),
         }
+        self.place_stop(&chosen, world);
         let mut chosen = chosen.into_iter();
         let first = chosen.next();
         self.queue.extend(chosen);

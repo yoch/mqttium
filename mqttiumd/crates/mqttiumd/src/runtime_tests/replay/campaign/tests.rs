@@ -9,6 +9,8 @@ fn spec(family: Family, k: usize, faults: bool) -> Spec {
         k,
         faults,
         undecided: false,
+        stops: false,
+        single: false,
     }
 }
 
@@ -168,6 +170,8 @@ fn long_campaign() {
     let k = env_or("MQTTIUMD_CAMPAIGN_K", 0usize);
     let faults = env_or("MQTTIUMD_CAMPAIGN_FAULTS", false);
     let undecided = env_or("MQTTIUMD_CAMPAIGN_UNDECIDED", false);
+    let stops = env_or("MQTTIUMD_CAMPAIGN_STOPS", false);
+    let single = env_or("MQTTIUMD_CAMPAIGN_SINGLE", false);
     let seeds = std::env::var("MQTTIUMD_CAMPAIGN_SEEDS").unwrap_or_else(|_| "0..100".into());
     let (a, b) = seeds.split_once("..").expect("a..b");
     let seeds = a.parse::<u64>().unwrap()..b.parse::<u64>().unwrap();
@@ -189,6 +193,8 @@ fn long_campaign() {
     for family in families {
         let spec = Spec {
             undecided,
+            stops,
+            single,
             ..spec(family, k, faults)
         };
         let (failed, _) = campaign(spec, seeds.clone());
