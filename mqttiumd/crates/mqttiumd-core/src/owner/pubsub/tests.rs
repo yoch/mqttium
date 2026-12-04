@@ -4090,6 +4090,144 @@ fn message_expiry_lost_sweep_race_certain_claim_refusal_retires_cache_without_cl
     }
 }
 
+/// Whether the last step reported `session` among the targets whose work
+/// may have become ready, the only way an adapter learns of it.
+fn reported_ready(owner: &Owner, session: SessionId) -> bool {
+    owner.last_step_may_unblock_work()
+        && (owner.last_inline_ready_target() == Some(session)
+            || owner.last_inline_ready_extra().contains(&session))
+}
+
+/// The claim of the next delivery `owner` submits on a work turn, if any.
+fn claim_of(effects: &[(EffectId, Effect)]) -> Option<DeliveryId> {
+    effects.iter().find_map(|(_, effect)| match effect {
+        Effect::Persist { command } => match command.recipe.get() {
+            Recipe::ClaimDelivery(claim) => Some(claim.delivery),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// m0 (expiring) and m1 are both loaded for TARGET, whose Receive Maximum
+/// of 1 holds m0's pending claim. m0 expires: the sweep removes its copy
+/// and the store refuses its claim, in either order. The window m0 held is
+/// free and m1 is sendable: the step that frees it reports TARGET, and the
+/// next work turn claims m1, with no packet, reconnect or scan between
+/// (MQTT-4.5.0-1, ADR 0033).
+#[test]
+fn message_expiry_of_a_claimed_copy_reports_its_session_ready_for_the_next_row() {
+    for sweep_first in [true, false] {
+        let mut owner = world();
+        owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+        message_clock(&mut owner, 10);
+        queued(&mut owner, 0);
+        owner.pubsub.deliveries.row_mut(0).expiry = Some(Box::new(message_expiry()));
+        queued(&mut owner, 1);
+        let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        assert_eq!(claim_of(&effects), Some(delivery(0)));
+        let (claim_effect, claim) = message_command(effects);
+        message_clock(&mut owner, 12);
+        let expired = crate::contract::message_expiry::ExpiredDelivery {
+            delivery: delivery(0),
+            target: TARGET,
+        };
+        let sweep = |owner: &mut Owner| {
+            apply(
+                owner,
+                Input::MessagesExpired {
+                    deliveries: BoundedVec::from_slice(&[expired], 1).unwrap(),
+                },
+            );
+        };
+        if sweep_first {
+            sweep(&mut owner);
+            assert!(
+                !owner.has_ready_work(TARGET) || reported_ready(&owner, TARGET),
+                "sweep_first: the sweep freed the window and reported nothing"
+            );
+        }
+        apply(
+            &mut owner,
+            Input::StoreResult {
+                effect: claim_effect,
+                operation: claim.recipe.operation(),
+                reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                    RejectReason::PreconditionFailed,
+                )),
+            },
+        );
+        if !sweep_first {
+            sweep(&mut owner);
+        }
+        assert!(owner.has_ready_work(TARGET), "sweep_first={sweep_first}");
+        if sweep_first {
+            assert!(
+                reported_ready(&owner, TARGET),
+                "sweep_first: the refusal removed the retired copy and reported nothing"
+            );
+        }
+        let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        assert_eq!(
+            claim_of(&effects),
+            Some(delivery(1)),
+            "sweep_first={sweep_first}: m1 was not claimed"
+        );
+    }
+}
+
+/// The refusal of m0's expired claim, applied before any sweep, is the step
+/// that frees TARGET's window: it reports TARGET.
+#[test]
+fn message_expiry_refusal_of_an_expired_claim_reports_its_session_ready() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    message_clock(&mut owner, 10);
+    queued(&mut owner, 0);
+    owner.pubsub.deliveries.row_mut(0).expiry = Some(Box::new(message_expiry()));
+    queued(&mut owner, 1);
+    let (claim_effect, claim) =
+        message_command(apply(&mut owner, Input::WorkAvailable { session: TARGET }));
+    message_clock(&mut owner, 12);
+    apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: claim_effect,
+            operation: claim.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed,
+            )),
+        },
+    );
+    assert!(owner.has_ready_work(TARGET));
+    assert!(
+        reported_ready(&owner, TARGET),
+        "the refusal freed the window and reported nothing"
+    );
+}
+
+/// The clock evicts m0, expired and unclaimed, in front of m1: the step
+/// reports TARGET as every removal that leaves it work does, and the next
+/// work turn claims m1.
+#[test]
+fn message_clock_eviction_reports_its_session_ready_for_the_next_row() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    message_clock(&mut owner, 10);
+    queued(&mut owner, 0);
+    owner.pubsub.deliveries.row_mut(0).expiry = Some(Box::new(message_expiry()));
+    queued(&mut owner, 1);
+    message_clock(&mut owner, 12);
+    assert_eq!(owner.pubsub.deliveries.len(), 1, "m0 was not evicted");
+    assert!(owner.has_ready_work(TARGET));
+    assert!(
+        reported_ready(&owner, TARGET),
+        "the eviction left TARGET work and reported nothing"
+    );
+    let effects = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    assert_eq!(claim_of(&effects), Some(delivery(1)));
+}
+
 #[test]
 fn message_expiry_clock_authority_is_zero_effect_during_recovery_and_regression_is_explicit() {
     let mut owner = world();
