@@ -2071,7 +2071,7 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
             effect: b_load,
             session: b,
             result: Ok(mqttiumd_store_api::WorkPage {
-                items: BoundedVec::from_slice(&[b_item.clone()], 1).unwrap(),
+                items: BoundedVec::from_slice(std::slice::from_ref(&b_item), 1).unwrap(),
                 next: None,
             }),
         })

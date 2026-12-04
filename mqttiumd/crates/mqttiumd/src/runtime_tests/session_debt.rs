@@ -6,8 +6,11 @@
 #![cfg(feature = "test-hooks")]
 use super::*;
 
+/// A layout: its name, and the writer that builds it.
+type Layout = (&'static str, fn() -> TestWriter);
+
 /// The two layouts: the coordinator delivers, or two delivery shards do.
-fn layouts() -> [(&'static str, fn() -> TestWriter); 2] {
+fn layouts() -> [Layout; 2] {
     [
         ("K=0", || {
             TestWriter::Single(Arc::new(crate::session_time::SystemClock::new().unwrap()))
