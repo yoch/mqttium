@@ -1,48 +1,123 @@
 //! The campaigns' own tests: replayability, the oracles' bite, the smoke
 //! campaign and the long campaign.
-use super::runner::{Mutant, campaign, replay_kept, run_seed};
+use super::runner::{Mutant, SeedOutcome, campaign, replay_kept, run_seed};
 use super::*;
 
 fn spec(family: Family, k: usize, faults: bool) -> Spec {
     Spec { family, k, faults }
 }
 
+/// Every family of the campaigns, in the order of `long_campaign`.
+const FAMILIES: [Family; 7] = [
+    Family::PubSub,
+    Family::Opens,
+    Family::Takeover,
+    Family::Will,
+    Family::Ordered,
+    Family::Qos2,
+    Family::Offline,
+];
+
+/// Where two runs of one seed first differ, with who set each actor's wake
+/// around the lines before it in each run: `None` when they are the same.
+fn divergence(first: &SeedOutcome, second: &SeedOutcome) -> Option<String> {
+    for (run, (a, b)) in first.executed.iter().zip(&second.executed).enumerate() {
+        if a == b {
+            continue;
+        }
+        // The header is the first line of the text; the notes follow the
+        // executed lines.
+        let (a_lines, b_lines): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+        let at = (0..a_lines.len().max(b_lines.len()))
+            .find(|at| a_lines.get(*at) != b_lines.get(*at))
+            .unwrap_or_default();
+        let mut text = format!("run {run} differs at line {at}:\n");
+        for (name, lines, outcome) in [("first", &a_lines, first), ("second", &b_lines, second)] {
+            text.push_str(&format!("--- {name} run ---\n"));
+            for line in at.saturating_sub(4)..=at {
+                let note = line
+                    .checked_sub(1)
+                    .and_then(|index| outcome.wakes.get(run)?.get(index))
+                    .map_or("", String::as_str);
+                text.push_str(&format!(
+                    "{line}: {}\n      wakes {note}\n",
+                    lines.get(line).copied().unwrap_or("<end>")
+                ));
+            }
+        }
+        return Some(text);
+    }
+    (first.executed.len() != second.executed.len()).then(|| {
+        format!(
+            "{} runs, then {}",
+            first.executed.len(),
+            second.executed.len()
+        )
+    })
+}
+
 /// The same seed and scheduler give the same run, step for step, and a
-/// run kept as text replays to itself without the generator.
+/// run kept as text replays to itself without the generator: every
+/// family, K = 0 and K = 2, with and without faults, the seeds
+/// `MQTTIUMD_DETERMINISM_SEEDS` (`a..b`, 0..2 by default). A divergence
+/// prints where the runs part and who set each actor's wake before it.
 #[test]
 fn a_seed_runs_to_the_same_schedule_twice_and_its_kept_text_replays_to_itself() {
-    for (spec, seeds) in [
-        (spec(Family::PubSub, 0, false), 0..4),
-        (spec(Family::Opens, 0, true), 0..3),
-        (spec(Family::Takeover, 0, false), 0..2),
-        (spec(Family::Will, 2, false), 0..2),
-        (spec(Family::PubSub, 2, true), 0..3),
-        (spec(Family::Ordered, 2, true), 0..3),
-        (spec(Family::Qos2, 0, true), 0..3),
-    ] {
-        for seed in seeds {
-            let first = run_seed(spec, seed, Mutant::None);
-            let second = run_seed(spec, seed, Mutant::None);
-            assert_eq!(
-                first.executed, second.executed,
-                "{spec:?} seed {seed} ran differently twice"
-            );
-            for (index, (result, executed)) in replay_kept(spec, seed, &first.executed)
-                .into_iter()
-                .enumerate()
-            {
-                assert_eq!(
-                    result.is_ok(),
-                    first.failures.iter().all(|f| !f.starts_with("run:")),
-                    "{spec:?} seed {seed}: {result:?}"
-                );
-                assert_eq!(
-                    executed, first.executed[index],
-                    "{spec:?} seed {seed}: run {index} kept does not replay to itself"
-                );
+    let seeds = std::env::var("MQTTIUMD_DETERMINISM_SEEDS").unwrap_or_else(|_| "0..2".into());
+    let (a, b) = seeds.split_once("..").expect("a..b");
+    let seeds = a.parse::<u64>().unwrap()..b.parse::<u64>().unwrap();
+    let mut diverged = Vec::new();
+    for family in FAMILIES {
+        for k in [0, 2] {
+            for faults in [false, true] {
+                let spec = spec(family, k, faults);
+                for seed in seeds.clone() {
+                    let first = run_seed(spec, seed, Mutant::None);
+                    let second = run_seed(spec, seed, Mutant::None);
+                    if let Some(report) = divergence(&first, &second) {
+                        eprintln!("{spec:?} seed {seed} ran differently twice: {report}");
+                        if let Some(dir) = std::env::var_os("MQTTIUMD_CAMPAIGN_DIR") {
+                            let dir = std::path::PathBuf::from(dir);
+                            let _ = std::fs::create_dir_all(&dir);
+                            let name = format!("{}-k{k}-{faults}-seed{seed}", family.name());
+                            for (which, outcome) in [("first", &first), ("second", &second)] {
+                                let mut text = String::new();
+                                for (run, executed) in outcome.executed.iter().enumerate() {
+                                    let notes = outcome.wakes.get(run).cloned().unwrap_or_default();
+                                    for (index, line) in executed.lines().enumerate() {
+                                        text.push_str(&format!("{line}\n"));
+                                        if let Some(note) =
+                                            index.checked_sub(1).and_then(|i| notes.get(i))
+                                        {
+                                            text.push_str(&format!("    wakes {note}\n"));
+                                        }
+                                    }
+                                }
+                                let _ = std::fs::write(dir.join(format!("{name}.{which}")), text);
+                            }
+                        }
+                        diverged.push(format!("{spec:?} seed {seed}"));
+                        continue;
+                    }
+                    for (index, (result, executed)) in replay_kept(spec, seed, &first.executed)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        assert_eq!(
+                            result.is_ok(),
+                            first.failures.iter().all(|f| !f.starts_with("run:")),
+                            "{spec:?} seed {seed}: {result:?}"
+                        );
+                        assert_eq!(
+                            executed, first.executed[index],
+                            "{spec:?} seed {seed}: run {index} kept does not replay to itself"
+                        );
+                    }
+                }
             }
         }
     }
+    assert!(diverged.is_empty(), "diverged: {diverged:#?}");
 }
 
 /// The seeds of the smoke campaign: every family, K = 0 and K = 2, with

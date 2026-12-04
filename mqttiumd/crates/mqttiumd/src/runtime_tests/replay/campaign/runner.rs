@@ -74,6 +74,9 @@ pub(super) struct SeedOutcome {
     pub(super) seed: u64,
     /// The schedules executed: the run, then its reopen if it ran.
     pub(super) executed: Vec<String>,
+    /// For each run, who set each actor's wake around each executed line
+    /// (`World::wake_notes`): what a divergence of two runs is read with.
+    pub(super) wakes: Vec<Vec<String>>,
     /// The first failed line, a panic or an oracle's violation.
     pub(super) failures: Vec<String>,
     pub(super) transitions: BTreeSet<&'static str>,
@@ -127,6 +130,7 @@ struct Run {
     wire: SharedWire,
     result: Result<(), String>,
     executed: String,
+    wakes: Vec<String>,
 }
 
 fn one_run(
@@ -174,11 +178,13 @@ fn one_run(
         }
     }
     let executed = world.borrow().executed_text();
+    let wakes = world.borrow().wake_notes();
     Run {
         world,
         wire,
         result,
         executed,
+        wakes,
     }
 }
 
@@ -196,6 +202,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     let mut outcome = SeedOutcome {
         seed,
         executed: Vec::new(),
+        wakes: Vec::new(),
         failures: Vec::new(),
         transitions: BTreeSet::new(),
         faults: Vec::new(),
@@ -204,6 +211,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     };
     let run = one_run(&dir.0, spec, seed, None, (&[], Wire::default()), mutant);
     outcome.executed.push(run.executed.clone());
+    outcome.wakes.push(run.wakes.clone());
     judge(&run, &dir.0, &mut outcome);
     let stopped_clean = run.result.is_ok() && run.world.borrow().stop_result.is_some();
     let carried = run.wire.borrow().carried();
@@ -250,6 +258,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         Mutant::None,
     );
     outcome.executed.push(run.executed.clone());
+    outcome.wakes.push(run.wakes.clone());
     judge(&run, &dir.0, &mut outcome);
     judge_reopen(&run, &state, &mut outcome);
     outcome

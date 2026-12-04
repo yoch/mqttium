@@ -721,10 +721,12 @@ impl ShardInbox {
     }
 
     #[inline]
+    #[cfg_attr(test, track_caller)]
     pub fn wake(&self) {
         self.wake.wake();
     }
 
+    #[cfg_attr(test, track_caller)]
     fn push_batch(&self, items: &mut Vec<ShardIoEvent>) {
         if items.is_empty() {
             return;
@@ -1495,6 +1497,7 @@ impl ConnCore {
     }
 
     #[inline]
+    #[cfg_attr(test, track_caller)]
     pub(super) fn mark_active(&self) {
         if !self.activity.load(Ordering::SeqCst)
             && !self.activity.swap(true, Ordering::SeqCst)

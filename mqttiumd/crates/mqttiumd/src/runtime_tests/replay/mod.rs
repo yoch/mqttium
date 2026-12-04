@@ -51,10 +51,14 @@
 //! consumed only on the return from a wait, and each such return is
 //! recorded as by signal or by time-out.
 //!
-//! The transport stays real and runs on its own threads. A schedule never
-//! waits for it in general: it waits for one named fact by a bounded
-//! passive observation that drains no lane, wakes no actor, runs no step
-//! and moves no time. The transport facts it names are read in what the
+//! The transport stays real and runs on its own threads. Who set an
+//! actor's `Wake`, the site and the thread, is recorded beside each
+//! executed line (`World::wake_notes`), the sets before the line was
+//! chosen apart from those while it ran.
+//!
+//! A schedule never waits for the transport in general: it waits for one
+//! named fact by a bounded passive observation that drains no lane, wakes
+//! no actor, runs no step and moves no time. The transport facts it names are read in what the
 //! transport queued for the coordinator, without taking it: a packet of a
 //! given kind, or the receipt of a completed write of a given size (a
 //! closed transport publishes neither, and a started write is not a
@@ -199,6 +203,9 @@ pub(super) struct Client {
 struct Executed {
     line: String,
     outcome: String,
+    /// Who set an actor's `Wake` before the line was chosen (since the
+    /// previous line ended) and while it ran: not part of the schedule.
+    wakes: String,
 }
 
 /// The real-time guard of a replay: past `PATIENCE * 2` it prints the
@@ -337,6 +344,9 @@ pub(super) struct World {
     /// The generator of a seeded campaign, asked for each line once the
     /// written ones ran out.
     pub(super) feed: Option<Feed>,
+    /// The sets of the actors' wakes since the previous line ended, taken
+    /// before the next line is chosen.
+    wakes_before: String,
     watchdog: Watchdog,
 }
 
@@ -374,6 +384,7 @@ pub(super) fn world(dir: &Path, schedule: &str) -> Shared {
 /// `world` with the runtime's `limits`.
 pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     let clock = crate::mono::Frozen::at(Instant::now());
+    crate::wake::mark_scheduler_thread_for_test();
     let header = schedule
         .lines()
         .map(str::trim)
@@ -451,6 +462,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
         executed: Vec::new(),
         stop_result: None,
         feed: None,
+        wakes_before: String::new(),
         watchdog: Watchdog::arm(),
     }))
 }
@@ -521,6 +533,10 @@ pub(super) fn try_run(world: &Shared, schedule: &str, actions: &Actions) -> Resu
 /// (`in_stop_wait`), up to and including the next `poll`.
 fn run_lines(world: &Shared, actions: &Actions, in_stop_wait: bool) -> Result<(), String> {
     loop {
+        {
+            let mut borrowed = world.borrow_mut();
+            borrowed.wakes_before = borrowed.take_wake_sets();
+        }
         let written = world.borrow_mut().pending.pop_front();
         let fed = || {
             let feed = world.borrow().feed.clone()?;
@@ -632,9 +648,12 @@ impl World {
             Ok(outcome) => outcome.clone(),
             Err(reason) => format!("FAILED: {reason}"),
         };
+        let during = self.take_wake_sets();
+        let before = std::mem::take(&mut self.wakes_before);
         self.executed.push(Executed {
             line: line.to_owned(),
             outcome: record,
+            wakes: format!("before the choice: [{before}]; during: [{during}]"),
         });
         if let Ok(mut log) = self.watchdog.log.lock() {
             *log = self.executed_text();
@@ -681,6 +700,43 @@ impl World {
             text.push_str(&format!("{} # {}\n", executed.line, executed.outcome));
         }
         text
+    }
+
+    /// Who set each actor's wake around each executed line, in the order
+    /// of `outcomes`.
+    pub(super) fn wake_notes(&self) -> Vec<String> {
+        self.executed
+            .iter()
+            .map(|executed| executed.wakes.clone())
+            .collect()
+    }
+
+    /// Takes the sets of every actor's wake since the last call: the actor,
+    /// whether its signal is pending now, and each set.
+    fn take_wake_sets(&self) -> String {
+        let mut actors = vec![Actor::Coord, Actor::Writer];
+        actors.extend((0..self.shards.len()).map(Actor::Shard));
+        let mut notes = Vec::new();
+        for actor in actors {
+            let Some(wake) = self.wake_of(actor) else {
+                continue;
+            };
+            let sets = wake.take_sets_for_test();
+            if sets.is_empty() {
+                continue;
+            }
+            let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
+            notes.push(format!(
+                "{actor} ({}): {}",
+                if wake.is_pending() {
+                    "pending"
+                } else {
+                    "clear"
+                },
+                sets.join(", ")
+            ));
+        }
+        notes.join("; ")
     }
 
     /// The outcomes recorded so far, without the lines.

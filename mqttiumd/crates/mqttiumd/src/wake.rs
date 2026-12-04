@@ -61,6 +61,56 @@ struct Inner {
     /// `swap:<n>` for a thread that reads the signal it left.
     #[cfg(feature = "model-trace")]
     swaps: std::sync::atomic::AtomicU64,
+    /// Tests: who set this signal since the last `take_sets_for_test`.
+    #[cfg(test)]
+    sets: Mutex<Vec<WakeSet>>,
+}
+
+/// Tests: one call of `Wake::wake`, by the site that called it (through
+/// the wrappers marked `track_caller`) and the thread that ran it.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct WakeSet {
+    pub(crate) site: &'static std::panic::Location<'static>,
+    /// The thread is the one that steps the actors of a replay.
+    pub(crate) scheduler: bool,
+    pub(crate) thread: Option<String>,
+    /// It raised the signal; otherwise it coalesced into a pending one.
+    pub(crate) raised: bool,
+}
+
+#[cfg(test)]
+impl std::fmt::Display for WakeSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}:{} on {}",
+            if self.raised { "raised" } else { "coalesced" },
+            self.site.file(),
+            self.site.line(),
+            if self.scheduler {
+                "the scheduler thread".to_owned()
+            } else {
+                format!("thread {}", self.thread.as_deref().unwrap_or("unnamed"))
+            }
+        )
+    }
+}
+
+/// The most sets a wake keeps for `take_sets_for_test`.
+#[cfg(test)]
+const KEPT_SETS: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    /// This thread steps the actors of a replay.
+    static SCHEDULER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: marks the calling thread as the one that steps a replay's actors.
+#[cfg(test)]
+pub(crate) fn mark_scheduler_thread_for_test() {
+    SCHEDULER.with(|scheduler| scheduler.set(true));
 }
 
 #[cfg(feature = "model-trace")]
@@ -112,14 +162,42 @@ impl Wake {
         Self::default()
     }
 
+    /// Tests: what set this signal since the last call, oldest first (at
+    /// most `KEPT_SETS`).
+    #[cfg(test)]
+    pub(crate) fn take_sets_for_test(&self) -> Vec<WakeSet> {
+        std::mem::take(&mut *self.0.sets.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    fn record_set(&self, raised: bool) {
+        let set = WakeSet {
+            site: std::panic::Location::caller(),
+            scheduler: SCHEDULER.with(std::cell::Cell::get),
+            thread: std::thread::current().name().map(str::to_owned),
+            raised,
+        };
+        let mut sets = self.0.sets.lock().unwrap_or_else(|e| e.into_inner());
+        if sets.len() == KEPT_SETS {
+            sets.remove(0);
+        }
+        sets.push(set);
+    }
+
     /// Signals the waiter. Idempotent until the waiter consumes the signal.
     #[inline]
+    #[cfg_attr(test, track_caller)]
     pub fn wake(&self) {
         // Single-owner mode: the owner signalling itself is awake.
         if self.0.alert.0.get().is_some() && OWNER.with(std::cell::Cell::get) {
             OWNER_SIGNAL.with(|signal| signal.set(true));
             return;
         }
+        // Recorded before the signal is raised: a reader that sees it
+        // pending finds its setter.
+        #[cfg(test)]
+        self.record_set(!self.0.pending.load(Ordering::SeqCst));
         if !self.0.pending.load(Ordering::SeqCst) && !self.0.pending.swap(true, Ordering::SeqCst) {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit_in("wake", || {
@@ -741,6 +819,7 @@ impl<T> Signalled<T> {
     /// Publishes without blocking. A refused value comes back intact and
     /// raises no signal.
     #[inline]
+    #[cfg_attr(test, track_caller)]
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
         let result = self.sender.try_send(value);
         if result.is_ok() {
@@ -758,11 +837,13 @@ impl<T> Signalled<T> {
 
     /// Signals the consumer after one or more [`Self::try_send_quiet`] calls.
     #[inline]
+    #[cfg_attr(test, track_caller)]
     pub fn wake(&self) {
         self.wake.wake();
     }
 
     /// Publishes, waiting for room.
+    #[cfg_attr(test, track_caller)]
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
         let result = self.sender.send(value);
         if result.is_ok() {
