@@ -929,7 +929,9 @@ fn acknowledged_oracle(
             if *seen && (wire.shut.contains(name) || wire.disconnected.contains(name)) {
                 reached.insert("acknowledged, then left");
             }
-            let known = if *seen && wire.disconnected.contains(name) {
+            // A stop while the scripts ran may come before the broker
+            // applied a DISCONNECT its transport queued.
+            let known = if *seen && wire.disconnected.contains(name) && !wire.early_stop {
                 handle.left
             } else if handle.receive_max == Some(1) {
                 handle
