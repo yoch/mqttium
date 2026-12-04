@@ -140,6 +140,11 @@ fn world() -> Owner {
     world_with_exchanges(8)
 }
 fn world_with_exchanges(max_exchanges: u32) -> Owner {
+    world_recovered(max_exchanges, &[])
+}
+/// `world_with_exchanges`, its recovery holding `outbound` after the
+/// sessions: the subscriber resumes a session the store kept.
+fn world_recovered(max_exchanges: u32, outbound: &[RecoveredFact]) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -171,7 +176,7 @@ fn world_with_exchanges(max_exchanges: u32) -> Owner {
         remembered_connections: nonzero(4),
     };
     let mut owner = Owner::new(config, outbox).unwrap();
-    let facts = [
+    let mut facts = alloc::vec![
         RecoveredFact::Epoch { incarnation, epoch },
         RecoveredFact::Limits {
             max_targets_per_admission: 2,
@@ -198,6 +203,7 @@ fn world_with_exchanges(max_exchanges: u32) -> Owner {
             detached: None,
         },
     ];
+    facts.extend_from_slice(outbound);
     assert!(
         apply(
             &mut owner,
@@ -6473,4 +6479,249 @@ fn inline_qos0_direct_emits_within_window_and_spills_in_order() {
         panic!("expected resumed EmitQos0, got {resumed:?}");
     };
     assert_eq!(payload.as_slice(), &spill_seq.to_be_bytes());
+}
+
+/// A frame the resumed connection was handed, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum Resent {
+    Pubrel(u16),
+    Publish {
+        delivery: DeliveryId,
+        qos: Qos,
+        packet_id: u16,
+        dup: bool,
+        payload: Vec<u8>,
+    },
+}
+
+/// Runs `effects`, then every turn the owner's readiness asks for, as the
+/// runtime does after the CONNACK's one `WorkAvailable`: each page read is
+/// answered from `store` (the obligations of the session, with their
+/// payloads), each persisted command as committed, and each frame handed
+/// to the connection is recorded. No other notification is given.
+fn run_resumed(
+    owner: &mut Owner,
+    mut effects: Vec<(EffectId, Effect)>,
+    store: &[WorkItem],
+    resent: &mut Vec<Resent>,
+) {
+    for _ in 0..64 {
+        while !effects.is_empty() {
+            let (effect, item) = effects.remove(0);
+            match item {
+                Effect::LoadWork { after, .. } => {
+                    let items: Vec<WorkItem> = store
+                        .iter()
+                        .filter(|item| after.is_none_or(|after| item.delivery > after))
+                        .cloned()
+                        .collect();
+                    effects.extend(apply(
+                        owner,
+                        Input::WorkPage {
+                            effect,
+                            session: TARGET,
+                            items: BoundedVec::from_slice(&items, items.len().max(1)).unwrap(),
+                            next: None,
+                        },
+                    ));
+                }
+                Effect::Persist { command } => effects.extend(known(owner, effect, &command)),
+                Effect::EmitFrame {
+                    frame: OutboundFrame::Pubrel { packet_id },
+                    ..
+                } => resent.push(Resent::Pubrel(packet_id.get())),
+                Effect::EmitPublish {
+                    delivery,
+                    qos,
+                    packet_id,
+                    dup,
+                    payload,
+                    ..
+                } => resent.push(Resent::Publish {
+                    delivery,
+                    qos,
+                    packet_id: packet_id.get(),
+                    dup,
+                    payload: payload.as_slice().to_vec(),
+                }),
+                _ => {}
+            }
+        }
+        if !owner.has_ready_work(TARGET) {
+            return;
+        }
+        effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    }
+    panic!("the resumed session never went idle");
+}
+
+/// A recovered obligation of TARGET and its page item.
+fn recovered(
+    index: u32,
+    qos: Qos,
+    claim: Option<DeliveryClaim>,
+    payload: &[u8],
+) -> (RecoveredFact, WorkItem) {
+    (
+        RecoveredFact::OutboundDelivery {
+            delivery: delivery(index),
+            target: TARGET,
+            target_revision: Revision::new(1),
+            qos,
+            claim,
+            expiry: None,
+            started: claim.is_some_and(|claim| claim.started),
+        },
+        WorkItem {
+            delivery: delivery(index),
+            target: TARGET,
+            target_revision: Revision::new(1),
+            qos,
+            cause: DeliveryCause::LiveExact,
+            retain: false,
+            expiry: None,
+            properties: None,
+            topic: bytes(b"q/t"),
+            payload: bytes(payload),
+            claim,
+        },
+    )
+}
+
+/// After a reopen, the session of the resumed connection holds m0, whose
+/// PUBREC the store recorded (its PUBREL is due), and m1, metadata only:
+/// queued, or sent before the stop and unanswered. With only the
+/// CONNACK's notification, the connection gets m0's PUBREL with its
+/// original identifier, and m1's full PUBLISH (with its original
+/// identifier and DUP when it was sent), before or after m0's PUBCOMP;
+/// both exchanges then complete and leave nothing behind.
+fn a_recovered_pubrel_does_not_strand_the_next_delivery(second: Qos, second_sent: bool) {
+    let operation = |sequence| {
+        OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(sequence),
+        )
+    };
+    let first_id = OutboundPacketId::new(1).unwrap();
+    let pubrel = DeliveryClaim {
+        operation: operation(100),
+        packet_id: first_id,
+        started: false,
+        await_pubcomp: true,
+    };
+    let sent = second_sent.then(|| DeliveryClaim {
+        operation: operation(101),
+        packet_id: OutboundPacketId::new(2).unwrap(),
+        started: false,
+        await_pubcomp: false,
+    });
+    let (fact0, item0) = recovered(0, Qos::ExactlyOnce, Some(pubrel), b"m0");
+    let (fact1, item1) = recovered(1, second, sent, b"m1");
+    let store = [item0, item1];
+    let mut owner = world_recovered(8, &[fact0, fact1]);
+    let key = ConnectionKey {
+        session: TARGET,
+        generation: CONNECTION,
+    };
+    let qos2_ack = |owner: &mut Owner, kind, packet_id| {
+        let target = owner.qos2_ack_target(key, packet_id, kind);
+        apply(
+            owner,
+            Input::ObservedQos2Ack {
+                connection: key,
+                kind,
+                packet_id,
+                reason: 0,
+                target,
+            },
+        )
+    };
+    let mut resent = Vec::new();
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    run_resumed(&mut owner, connack, &store, &mut resent);
+    assert_eq!(resent.first(), Some(&Resent::Pubrel(1)), "{resent:?}");
+    let m1 = |resent: &[Resent]| {
+        resent.iter().find_map(|frame| match frame {
+            Resent::Publish {
+                delivery: d,
+                qos,
+                packet_id,
+                dup,
+                payload,
+            } if *d == delivery(1) => Some((*qos, *packet_id, *dup, payload.clone())),
+            _ => None,
+        })
+    };
+    if m1(&resent).is_none() {
+        // m1 may follow m0's PUBCOMP.
+        let finished = qos2_ack(&mut owner, Qos2Ack::Pubcomp, first_id);
+        run_resumed(&mut owner, finished, &store, &mut resent);
+    }
+    let Some((qos, packet_id, dup, payload)) = m1(&resent) else {
+        panic!(
+            "recovered_pubrel_strands_the_next_delivery: m1 ({second:?}, sent {second_sent}) was never handed to the resumed connection: {resent:?}; {} rows left",
+            owner.pubsub.deliveries.len()
+        );
+    };
+    assert_eq!((qos, payload.as_slice()), (second, &b"m1"[..]));
+    if second_sent {
+        assert_eq!(
+            (packet_id, dup),
+            (2, true),
+            "the original identifier, with DUP"
+        );
+    }
+    if !resent.contains(&Resent::Pubrel(1))
+        || owner.pubsub.deliveries.slot_of(delivery(0)).is_some()
+    {
+        let finished = qos2_ack(&mut owner, Qos2Ack::Pubcomp, first_id);
+        run_resumed(&mut owner, finished, &store, &mut resent);
+    }
+    let second_id = OutboundPacketId::new(packet_id).unwrap();
+    if second == Qos::ExactlyOnce {
+        let prepared = qos2_ack(&mut owner, Qos2Ack::Pubrec, second_id);
+        run_resumed(&mut owner, prepared, &store, &mut resent);
+        assert!(resent.contains(&Resent::Pubrel(packet_id)), "{resent:?}");
+        let finished = qos2_ack(&mut owner, Qos2Ack::Pubcomp, second_id);
+        run_resumed(&mut owner, finished, &store, &mut resent);
+    } else {
+        let finished = apply(
+            &mut owner,
+            Input::Packet {
+                connection: CONNECTION,
+                ingress_order: 1,
+                packet: InboundPacket::Puback {
+                    packet_id: second_id,
+                    reason: 0,
+                },
+            },
+        );
+        run_resumed(&mut owner, finished, &store, &mut resent);
+    }
+    assert!(
+        owner.pubsub.deliveries.is_empty(),
+        "both exchanges retire durably: {resent:?}"
+    );
+}
+
+#[test]
+fn a_reopened_session_sends_its_queued_qos2_delivery_behind_a_recovered_pubrel() {
+    a_recovered_pubrel_does_not_strand_the_next_delivery(Qos::ExactlyOnce, false);
+}
+
+#[test]
+fn a_reopened_session_sends_again_its_unanswered_qos2_publish_behind_a_recovered_pubrel() {
+    a_recovered_pubrel_does_not_strand_the_next_delivery(Qos::ExactlyOnce, true);
+}
+
+#[test]
+fn a_reopened_session_sends_its_queued_qos1_delivery_behind_a_recovered_pubrel() {
+    a_recovered_pubrel_does_not_strand_the_next_delivery(Qos::AtLeastOnce, false);
+}
+
+#[test]
+fn a_reopened_session_sends_again_its_unanswered_qos1_publish_behind_a_recovered_pubrel() {
+    a_recovered_pubrel_does_not_strand_the_next_delivery(Qos::AtLeastOnce, true);
 }

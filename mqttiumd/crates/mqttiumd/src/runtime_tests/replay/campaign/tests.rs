@@ -297,3 +297,25 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
         }
     }
 }
+
+/// Kept seeds of the qos2 family (`s6-uniform/4`, K = 0) where the store
+/// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
+/// with no fault (the next delivery queued, never sent), seed 200 with
+/// faults (the next one sent before the stop and unanswered). The
+/// resumed connection must get the PUBREL, then the next PUBLISH.
+#[test]
+fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
+    let failing: Vec<String> = [(false, 266), (true, 200)]
+        .into_iter()
+        .filter_map(|(faults, seed)| {
+            let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
+            (!outcome.failures.is_empty()).then(|| {
+                format!(
+                    "qos2 k=0 faults={faults} seed {seed}: {:?}",
+                    outcome.failures
+                )
+            })
+        })
+        .collect();
+    assert!(failing.is_empty(), "{failing:#?}");
+}
