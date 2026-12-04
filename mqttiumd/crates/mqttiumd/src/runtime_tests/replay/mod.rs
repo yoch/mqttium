@@ -280,6 +280,8 @@ pub(super) fn no_actions() -> Actions {
 /// The actors of one replay, their states and the record of its schedule.
 pub(super) struct World {
     header: String,
+    /// The store's database, for oracles that read it at rest.
+    pub(super) store_path: PathBuf,
     pub(super) k: usize,
     /// The runtime's limits.
     limits: Limits,
@@ -452,6 +454,7 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     let boot_deadline = crate::mono::now() + BOOT_WAIT;
     Rc::new(RefCell::new(World {
         header,
+        store_path: dir.join("store.sqlite"),
         k,
         limits,
         events,

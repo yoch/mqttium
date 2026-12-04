@@ -2095,7 +2095,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 .values()
                 .filter(|(_, phase)| *phase <= 2)
                 .count();
-            let verdict = quiescent(world, unfinished);
+            let verdict = quiescent(world, wire, unfinished);
             wire.quiescence = Some(verdict.clone());
             Ok(match verdict {
                 Ok(text) => text,
@@ -2514,8 +2514,12 @@ fn readable(world: &World, wire: &Wire, name: &str) -> bool {
 
 /// At the end of the drain: no inbound exchange, no lifecycle command and
 /// no routed acknowledgement left, and no inline claim in flight on a
-/// lease of a session whose client is still connected.
-fn quiescent(world: &World, unfinished: usize) -> ActionResult {
+/// lease of a session whose client is still connected. The lease also
+/// counts the identifier of a recovered claim that never started and whose
+/// message expired: quarantined as transmission-uncertain, it keeps its
+/// identifier (ADR 0033, "Transmission boundary"), and is no claim in
+/// flight.
+fn quiescent(world: &World, wire: &Wire, unfinished: usize) -> ActionResult {
     let runtime = world.runtime.as_ref().ok_or("no runtime")?;
     let status = runtime.owner.session_status();
     let mut left = Vec::new();
@@ -2535,10 +2539,40 @@ fn quiescent(world: &World, unfinished: usize) -> ActionResult {
     }
     if let Some(pool) = runtime.shards.as_ref() {
         let live: BTreeSet<SessionId> = runtime.peers.values().filter_map(|p| p.session).collect();
+        let mut state = None;
         for (session, in_flight) in pool.leases_in_flight_for_test() {
-            if in_flight != 0 && live.contains(&session) {
+            if in_flight == 0 || !live.contains(&session) {
+                continue;
+            }
+            let state = state.get_or_insert_with(|| {
+                mqttiumd_store_sqlite::SqliteStore::inspect(&world.store_path).ok()
+            });
+            let quarantined = state.as_ref().map_or(0, |state| {
+                state
+                    .outbound
+                    .iter()
+                    .filter(|(delivery, record)| {
+                        record.target == session
+                            && !record.started
+                            && state
+                                .publications
+                                .get(&delivery.publication)
+                                .and_then(|publication| state.payloads.get(&publication.payload))
+                                .is_some_and(|payload| {
+                                    runner::message_may_have_expired(
+                                        wire,
+                                        &String::from_utf8_lossy(&payload.bytes),
+                                    )
+                                })
+                    })
+                    .count()
+            });
+            let claims = usize::try_from(in_flight)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(quarantined);
+            if claims != 0 {
                 left.push(format!(
-                    "{in_flight} claims in flight on session {}",
+                    "{claims} claims in flight on session {}",
                     session.get()
                 ));
             }

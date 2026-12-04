@@ -972,3 +972,24 @@ fn a_routed_puback_before_a_disconnect_ends_the_delivery() {
         outcome.failures
     );
 }
+
+/// Expiry family, undecided answers, K = 2, seeds 2020 (with faults) and
+/// 2080: the reopen resumes a session whose recovered claim of an expired
+/// message is quarantined as transmission-uncertain (ADR 0033,
+/// "Transmission boundary"). Its identifier stays held by the delivery and
+/// counted on the lease; it is no inline claim in flight.
+#[test]
+fn a_quarantined_claim_is_no_claim_in_flight() {
+    for (seed, faults) in [(2020, true), (2080, false)] {
+        let spec = Spec {
+            undecided: true,
+            ..spec(Family::Expiry, 2, faults)
+        };
+        let outcome = run_seed(spec, seed, Mutant::None);
+        assert!(
+            outcome.failures.is_empty(),
+            "seed {seed}: {:?}",
+            outcome.failures
+        );
+    }
+}
