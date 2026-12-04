@@ -566,6 +566,45 @@ mod tests {
             },
         )
     }
+    /// A committed Will owes a scan to the sessions it stores a delivery
+    /// for, and to no other: a Will that matches no subscriber marks no
+    /// session; one that matches `dashboard` (`capteur` subscribes with
+    /// No Local) marks `dashboard` only.
+    #[test]
+    fn a_committed_will_marks_only_its_targets() {
+        for (topic, owed) in [
+            (b"elsewhere/status".as_slice(), Vec::new()),
+            (
+                b"atelier/capteur/status".as_slice(),
+                alloc::vec![SessionId::new(1)],
+            ),
+        ] {
+            let mut owner = world();
+            let mut value = intent(9);
+            value.spec.topic = bytes(topic);
+            let effects = page(&mut owner, &value);
+            let (effect, operation, facts) = submitted(&effects);
+            apply(
+                &mut owner,
+                Input::StoreResult {
+                    effect,
+                    operation,
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+                },
+            );
+            assert!(!owner.will_operation_is_live(operation));
+            assert_eq!(
+                owner
+                    .pubsub
+                    .discovery_owed
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                owed,
+                "the sessions a Will to {topic:?} owes a scan"
+            );
+        }
+    }
     #[test]
     fn pending_will_admits_after_source_cleanup_without_a_fabricated_exchange() {
         let mut owner = world();

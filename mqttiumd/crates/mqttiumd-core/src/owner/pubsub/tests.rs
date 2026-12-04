@@ -7295,3 +7295,51 @@ fn a_late_commit_marks_no_retired_session() {
     assert_ne!(owner.last_inline_ready_target(), Some(other));
     assert!(!owner.last_inline_ready_extra().contains(&other));
 }
+
+/// A retained QoS 0 publication with no subscriber, committed or refused,
+/// owes no session a scan and leaves the page cursor of an unrelated
+/// subscriber where it was: its completion visits its own targets only.
+#[test]
+fn a_retained_qos0_completion_with_no_target_marks_no_session() {
+    let mut owner = world();
+    let after = Some(delivery(3));
+    owner.pubsub.connections.set_after(CONNECTION, after);
+    for (order, committed) in [(1, true), (2, false)] {
+        owner.lifecycle_enabled = true;
+        let effects = apply(&mut owner, retained_zero(order));
+        let (effect, operation) = effects
+            .iter()
+            .find_map(|(effect, item)| match item {
+                Effect::Persist { command } => Some((*effect, command.recipe.operation())),
+                _ => None,
+            })
+            .unwrap();
+        let flight = owner.pubsub.retained.clone().unwrap();
+        let reply = if committed {
+            StoreOutcome::Committed(CommitFacts::RetainedQos0Stored {
+                publication: flight.publication,
+            })
+        } else {
+            StoreOutcome::RejectedCertain(RejectReason::PreconditionFailed)
+        };
+        apply(
+            &mut owner,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(reply),
+            },
+        );
+        assert!(owner.pubsub.retained.is_none());
+        assert!(
+            owner.pubsub.discovery_owed.is_empty(),
+            "an offline session owes a scan for no delivery (committed: {committed}): {:?}",
+            owner.pubsub.discovery_owed
+        );
+        assert_eq!(
+            owner.pubsub.connections.after_of(CONNECTION),
+            after,
+            "an unrelated page cursor was rewound (committed: {committed})"
+        );
+    }
+}
