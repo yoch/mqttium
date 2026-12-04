@@ -1893,6 +1893,10 @@ struct DeliveryShardWorker {
     /// a release between the two would otherwise be lost for the first.
     parked_pages: VecDeque<Input>,
     parked_at: u64,
+    /// Work pages received and not yet applied or discarded, set aside or
+    /// not: each keeps the read credit of its read (`work_reads`) until
+    /// then, so that the pages a shard holds stay within its credits.
+    pages_held: usize,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
@@ -1969,6 +1973,7 @@ impl DeliveryShardWorker {
             store_inputs: VecDeque::new(),
             parked_pages: VecDeque::new(),
             parked_at: 0,
+            pages_held: 0,
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
@@ -2343,6 +2348,7 @@ impl DeliveryShardWorker {
                         }
                     }
                     self.message_clock_needed = true;
+                    self.pages_held += 1;
                     self.store_inputs.push_back(Input::WorkPage {
                         effect,
                         session,
@@ -3063,6 +3069,7 @@ impl DeliveryShardWorker {
                 frames: &mut self.frames,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
+                pages_held: self.pages_held,
                 timers: &mut self.timers,
                 next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
@@ -3177,6 +3184,7 @@ impl DeliveryShardWorker {
                 frames: &mut self.frames,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
+                pages_held: self.pages_held,
                 timers: &mut self.timers,
                 next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
@@ -3369,6 +3377,11 @@ impl DeliveryShardWorker {
                 break;
             };
             steps_taken += 1;
+            // A page applied gives its credit to the read it may submit.
+            let is_page = matches!(input, Input::WorkPage { .. });
+            if is_page {
+                self.pages_held -= 1;
+            }
 
             let ready_hint = match &input {
                 Input::StoreResult {
@@ -3453,6 +3466,7 @@ impl DeliveryShardWorker {
                 frames: &mut self.frames,
                 inflight: &mut self.inflight,
                 work_reads: &mut self.work_reads,
+                pages_held: self.pages_held,
                 timers: &mut self.timers,
                 next_timer_due: &mut self.next_timer_due,
                 inputs: &mut self.inputs,
@@ -3568,6 +3582,9 @@ impl DeliveryShardWorker {
                     }
                 }
                 StepOutcome::NeedCapacity { input, need, .. } => {
+                    if is_page {
+                        self.pages_held += 1;
+                    }
                     if need.resource == mqttiumd_contract::capacity::Resource::ReceiptSlots {
                         self.receipt_pressure_blocked = true;
                         self.maintenance_needed = true;
@@ -3644,6 +3661,7 @@ impl DeliveryShardWorker {
             frames: &mut self.frames,
             inflight: &mut self.inflight,
             work_reads: &mut self.work_reads,
+            pages_held: self.pages_held,
             timers: &mut self.timers,
             next_timer_due: &mut self.next_timer_due,
             inputs: &mut self.inputs,
@@ -3795,6 +3813,7 @@ struct ShardSink<'a> {
     frames: &'a mut ScopedFlatMap<EffectId, ShardPendingFrame>,
     inflight: &'a mut ScopedFlatMap<EffectId, OperationId>,
     work_reads: &'a mut ScopedFlatMap<EffectId, SessionId>,
+    pages_held: usize,
     timers: &'a mut BTreeMap<DeadlineToken, Instant>,
     next_timer_due: &'a mut Option<Instant>,
     inputs: &'a mut VecDeque<Input>,
@@ -3926,7 +3945,7 @@ impl EffectSink for ShardSink<'_> {
                 }
             }
             Effect::LoadWork { session, .. } => {
-                if self.work_reads.len() >= self.limits.in_flight {
+                if self.work_reads.len() + self.pages_held >= self.limits.in_flight {
                     return refused(effect, SubmitBlock::InFlightLimit);
                 }
                 let session = *session;

@@ -917,6 +917,7 @@ fn a_pubrel_binding_is_checked_and_bounded_as_the_coordinator_does() {
             frames: &mut worker.frames,
             inflight: &mut worker.inflight,
             work_reads: &mut worker.work_reads,
+            pages_held: worker.pages_held,
             timers: &mut worker.timers,
             next_timer_due: &mut worker.next_timer_due,
             inputs: &mut worker.inputs,
