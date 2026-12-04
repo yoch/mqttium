@@ -2884,6 +2884,21 @@ impl Runtime<'_> {
                 ) {
                     return Err(Failure::plain("message_clock_not_applied"));
                 }
+                // An eviction names the sessions it left work to, read
+                // before the next step replaces them.
+                if self.owner.last_step_may_unblock_work()
+                    && let Some(first) = self.owner.last_inline_ready_target()
+                {
+                    let extra = self.owner.last_inline_ready_extra().to_vec();
+                    if self.shards.is_some() {
+                        self.queue_shard_ready_work(Some(first), &extra);
+                    } else {
+                        self.rearm_ready_work(first, false);
+                        for target in extra {
+                            self.rearm_ready_work(target, false);
+                        }
+                    }
+                }
             }
         }
         let mut control_budget = crate::writer::CONTROL_QUEUE;
@@ -3525,7 +3540,7 @@ impl Runtime<'_> {
                         if let Some(operation) = lifecycle_result {
                             lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
                         }
-                        if may_unblock_work && (self.shards.is_some() || ready_work.is_none()) {
+                        if may_unblock_work {
                             inline_ready = self.owner.last_inline_ready_target();
                             if inline_ready.is_some()
                                 && !self.owner.last_inline_ready_extra().is_empty()
@@ -3704,12 +3719,21 @@ impl Runtime<'_> {
                 if applied && may_unblock_work {
                     if self.shards.is_some() {
                         self.queue_shard_ready_work(inline_ready, &inline_ready_extra);
-                    } else if let Some((session, initial)) = ready_work {
-                        self.rearm_ready_work(session, initial);
-                    } else if let Some(first) = inline_ready {
-                        self.rearm_ready_work(first, false);
-                        for target in inline_ready_extra {
-                            self.rearm_ready_work(target, false);
+                    } else {
+                        // The session the input names, then every session
+                        // the step reported: a step whose input names none,
+                        // or another, can free a window (an expired copy
+                        // removed, a claim refused).
+                        if let Some((session, initial)) = ready_work {
+                            self.rearm_ready_work(session, initial);
+                        }
+                        if let Some(first) = inline_ready {
+                            if ready_work.is_none_or(|(session, _)| session != first) {
+                                self.rearm_ready_work(first, false);
+                            }
+                            for target in inline_ready_extra {
+                                self.rearm_ready_work(target, false);
+                            }
                         }
                     }
                 }

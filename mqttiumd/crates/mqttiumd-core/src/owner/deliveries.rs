@@ -1372,7 +1372,11 @@ impl Deliveries {
         freed
     }
 
-    pub(super) fn evict_expired(&mut self, now: MessageTime) {
+    pub(super) fn evict_expired(
+        &mut self,
+        now: MessageTime,
+        evicted: &mut alloc::vec::Vec<SessionId>,
+    ) {
         if self.expiring.is_empty() {
             return;
         }
@@ -1389,6 +1393,10 @@ impl Deliveries {
             })
             .collect();
         for index in expired {
+            let target = self.rows[index].target;
+            if !evicted.contains(&target) {
+                evicted.push(target);
+            }
             self.remove(index);
         }
     }

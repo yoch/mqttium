@@ -750,8 +750,14 @@ impl State {
         self.deliveries.accepts_message_time(now) && self.volatile.accepts_message_time(now)
     }
 
-    pub(super) fn evict_expired_cache(&mut self, now: MessageTime) {
-        self.deliveries.evict_expired(now);
+    /// Evicts the cached copies expired at `now`, unclaimed and queued;
+    /// the sessions they belonged to, each once, in `evicted`.
+    pub(super) fn evict_expired_cache(
+        &mut self,
+        now: MessageTime,
+        evicted: &mut alloc::vec::Vec<SessionId>,
+    ) {
+        self.deliveries.evict_expired(now, evicted);
     }
 
     pub(super) fn has_control_work(&self, now: Option<MessageTime>) -> bool {
@@ -4791,6 +4797,10 @@ impl Owner {
                     .invalidate_reads_for(target, delivery_id);
                 if self.session_provably_idle_work(target) {
                     self.last_step_may_unblock_work = false;
+                } else {
+                    // The row may have held a slot of the window: the
+                    // session is named, whatever the input named.
+                    self.push_ready_target_once(target);
                 }
             }
             Change::Refused {
@@ -4801,6 +4811,7 @@ impl Owner {
                 if self.pubsub.deliveries.get(slot).is_none() {
                     return Err(stale);
                 }
+                let target = self.pubsub.deliveries.row(slot).target;
                 self.pubsub.deliveries.mutate(slot, |d| {
                     d.window = None;
                     if claiming {
@@ -4811,6 +4822,9 @@ impl Owner {
                     }
                 });
                 self.remember_finished(finished)?;
+                if !self.session_provably_idle_work(target) {
+                    self.push_ready_target_once(target);
+                }
             }
             Change::Await {
                 operation,
@@ -5057,6 +5071,10 @@ impl Owner {
                         self.pubsub.deliveries.remove(slot);
                     }
                     self.pubsub.connections.invalidate_reads(target);
+                    // A removed or retired copy frees its slot of the window.
+                    if !self.session_provably_idle_work(target) {
+                        self.push_ready_target_once(target);
+                    }
                 }
             }
             Change::Written { slot, complete } => {

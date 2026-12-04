@@ -2171,18 +2171,35 @@ impl Owner {
         self.last_step_absorbed
     }
 
-    /// First target session of an inline-claimed admission whose resolution may
-    /// have left ready work to re-arm.
+    /// First session the last step may have made ready: a target of an
+    /// inline-claimed admission resolved, or a session whose window or
+    /// queue the step changed (a row finished, refused, requeued, expired
+    /// by the sweep or evicted by the clock) and which still has work. An
+    /// adapter wakes every session named here and in
+    /// [`Self::last_inline_ready_extra`], read right after the step
+    /// (ADR 0073): no periodic scan finds one it missed.
     #[must_use]
     pub fn last_inline_ready_target(&self) -> Option<SessionId> {
         self.last_inline_ready_target
     }
 
-    /// Additional target sessions (beyond [`Self::last_inline_ready_target`])
-    /// from a multi-target admission whose resolution may have left ready work.
+    /// The other sessions (beyond [`Self::last_inline_ready_target`]) the
+    /// last step may have made ready, each named once.
     #[must_use]
     pub fn last_inline_ready_extra(&self) -> &[SessionId] {
         &self.last_inline_ready_extra
+    }
+
+    /// Names `session` among the targets of this step whose work may have
+    /// become ready, unless it is already named; the step may unblock work.
+    fn push_ready_target_once(&mut self, session: SessionId) {
+        if self.last_inline_ready_target == Some(session)
+            || self.last_inline_ready_extra.contains(&session)
+        {
+            return;
+        }
+        self.push_inline_ready_target(session);
+        self.last_step_may_unblock_work = true;
     }
 
     fn push_inline_ready_target(&mut self, session: SessionId) {
@@ -4744,7 +4761,15 @@ impl Owner {
             }
             Change::MessageClock(now) => {
                 self.message_now = Some(now);
-                self.pubsub.evict_expired_cache(now);
+                let mut evicted = alloc::vec::Vec::new();
+                self.pubsub.evict_expired_cache(now, &mut evicted);
+                // A copy evicted in front of a sendable one leaves its
+                // session work: it is named, as every removal names it.
+                for target in evicted {
+                    if !self.session_provably_idle_work(target) {
+                        self.push_ready_target_once(target);
+                    }
+                }
             }
             Change::Recover => {
                 let Some(Input::Recovery { facts, last }) = input.as_ref() else {

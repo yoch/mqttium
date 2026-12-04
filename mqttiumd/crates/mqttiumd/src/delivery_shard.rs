@@ -2192,6 +2192,31 @@ impl DeliveryShardWorker {
         }
     }
 
+    /// Queues a work turn for every session the last step of the owner
+    /// reported as possibly ready, `except` the one its caller handled,
+    /// when the session has ready work. Read right after that step,
+    /// before anything steps the owner again (ADR 0073).
+    fn queue_reported_ready(&mut self, except: Option<SessionId>) {
+        if !self.owner.last_step_may_unblock_work() {
+            return;
+        }
+        let Some(first) = self.owner.last_inline_ready_target() else {
+            return;
+        };
+        if Some(first) != except && self.owner.has_ready_work(first) {
+            self.queue_work_front(first);
+        }
+        if self.owner.last_inline_ready_extra().is_empty() {
+            return;
+        }
+        let extra = self.owner.last_inline_ready_extra().to_vec();
+        for session in extra {
+            if Some(session) != except && self.owner.has_ready_work(session) {
+                self.queue_work_front(session);
+            }
+        }
+    }
+
     fn queue_work_front(&mut self, session: SessionId) {
         if self.queued_work_sessions.insert(session) {
             self.inputs.push_front(Input::WorkAvailable { session });
@@ -3343,6 +3368,8 @@ impl DeliveryShardWorker {
                 ) {
                     return Err(Failure::plain("shard_message_clock_not_applied"));
                 }
+                // An eviction names the sessions it left work to.
+                self.queue_reported_ready(None);
             }
         }
 
@@ -3594,14 +3621,16 @@ impl DeliveryShardWorker {
                     }
                     // A step its input does not name, a fenced claim
                     // waiting again at its deadline, names its session.
-                    if let Some(session) =
-                        ready_hint.or_else(|| self.owner.last_inline_ready_target())
-                    {
+                    let primary = ready_hint.or_else(|| self.owner.last_inline_ready_target());
+                    if let Some(session) = primary {
                         if self.owner.last_step_may_unblock_work()
                             && self.owner.has_ready_work(session)
                         {
                             self.queue_work_front(session);
                         }
+                        // Every other session the step names, not the
+                        // first only: one step can free several windows.
+                        self.queue_reported_ready(Some(session));
                         self.try_publish_lease(session);
                     }
                     if self.inputs.len() > inputs_before {
