@@ -916,6 +916,151 @@ mod tests {
             "only_certain_refusal_allows_a_new_will_admission_operation"
         );
     }
+    /// The deadline the step's effects arm, if any.
+    fn armed(effects: &[(EffectId, Effect)]) -> Option<DeadlineToken> {
+        effects.iter().find_map(|(_, effect)| match effect {
+            Effect::ArmDeadline { token, .. } => Some(*token),
+            _ => None,
+        })
+    }
+    /// The Will admission of `operation` left undecided, then fenced by its
+    /// resolution: certain never to execute. The effects of the fence's
+    /// step.
+    fn fence(
+        owner: &mut Owner,
+        effect: EffectId,
+        operation: OperationId,
+    ) -> Vec<(EffectId, Effect)> {
+        assert!(
+            apply(
+                owner,
+                Input::StoreResult {
+                    effect,
+                    operation,
+                    reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+                },
+            )
+            .is_empty()
+        );
+        let (_, deadline) = owner.will_dispatch().unwrap();
+        let resolve = apply(
+            owner,
+            Input::Deadline {
+                token: deadline,
+                now: LogicalTime::new(100),
+            },
+        )
+        .iter()
+        .find_map(|(effect, value)| {
+            matches!(value, Effect::ResolveAndFence { .. }).then_some(*effect)
+        })
+        .expect("the undecided Will is resolved");
+        apply(
+            owner,
+            Input::StoreResult {
+                effect: resolve,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+            },
+        )
+    }
+    /// A Will admission refused for `reason`, then its reissue: the owner
+    /// keeps the owed Will, reads nothing before the retry deadline it
+    /// armed (no busy loop on a failing medium or a full store), reads it
+    /// again at that deadline and admits it under a fresh operation. Each
+    /// refusal leaves exactly one deadline; the commit leaves none and owes
+    /// no further read.
+    fn refused_then_published(refusals: &[Option<RejectReason>]) {
+        let mut owner = world();
+        let value = intent(9);
+        let mut effects = page(&mut owner, &value);
+        let mut operations = Vec::new();
+        for refusal in refusals {
+            let (effect, operation, _) = submitted(&effects);
+            operations.push(operation);
+            let refused = match refusal {
+                None => fence(&mut owner, effect, operation),
+                Some(reason) => apply(
+                    &mut owner,
+                    Input::StoreResult {
+                        effect,
+                        operation,
+                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(*reason)),
+                    },
+                ),
+            };
+            assert!(!owner.will_operation_is_live(operation));
+            let retry = armed(&refused).unwrap_or_else(|| {
+                panic!("the refused Will ({refusal:?}) is forgotten: {refused:?}")
+            });
+            assert!(owner.deadline_is_live(retry));
+            assert!(
+                apply(&mut owner, Input::DiscoverWills).is_empty(),
+                "the owed Will is read again before its retry deadline"
+            );
+            assert!(
+                apply(
+                    &mut owner,
+                    Input::Deadline {
+                        token: retry,
+                        now: LogicalTime::new(200),
+                    },
+                )
+                .is_empty()
+            );
+            assert!(!owner.deadline_is_live(retry));
+            effects = page(&mut owner, &value);
+        }
+        let (effect, operation, facts) = submitted(&effects);
+        assert!(
+            operations.iter().all(|earlier| operation > *earlier),
+            "issued again under a fresh operation"
+        );
+        let committed = apply(
+            &mut owner,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
+            },
+        );
+        assert_eq!(armed(&committed), None);
+        assert_eq!(owner.will_status().deferred, None);
+        assert!(!owner.will_status().admission_pending);
+        assert!(
+            apply(&mut owner, Input::DiscoverWills).is_empty(),
+            "a published Will owes no further read"
+        );
+        operations.push(operation);
+        assert_eq!(
+            owner
+                .finished
+                .iter()
+                .filter(|done| operations.contains(&done.operation)
+                    && done.phase == CommandPhase::Consumed)
+                .count(),
+            1,
+            "the Will is published once"
+        );
+    }
+    /// A fenced Will publication never executed, and the Will is still
+    /// owed (MQTT-3.1.2-8, ADR 0034): it is issued again one resolution
+    /// delay later, under a fresh operation, and published once (ADR 0071).
+    #[test]
+    fn a_fenced_will_publication_is_issued_again_after_the_delay_and_published_once() {
+        refused_then_published(&[None]);
+    }
+    #[test]
+    fn a_will_publication_fenced_twice_is_published_once_on_its_third_issue() {
+        refused_then_published(&[None, None]);
+    }
+    /// A decided capacity refusal certainly admitted nothing: the Will is
+    /// read again after a bounded delay, not at once and not only at the
+    /// next restart.
+    #[test]
+    fn a_will_refused_for_capacity_is_retried_after_a_bounded_delay_and_published_once() {
+        refused_then_published(&[Some(RejectReason::CapacityExceeded(Resource::References))]);
+    }
     #[test]
     fn will_open_waits_for_known_installation_and_closed_transport_keeps_its_disposition() {
         let mut owner = world();
