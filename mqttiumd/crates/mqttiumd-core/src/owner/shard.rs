@@ -592,7 +592,9 @@ impl Owner {
     /// `generation` is safe for Coordinator inline-claim leasing: online,
     /// caught up with no pending scan/rescan/cursor, zero queued/unclaimed or
     /// claiming deliveries, and every occupied Packet Identifier within
-    /// `1..=512`.
+    /// `1..=512`. The count is that of the occupied identifiers: only a
+    /// finished delivery with an identifier releases one from the lease,
+    /// so a row with none (QoS 0) is not in flight on it.
     #[must_use]
     pub fn shard_inline_eligibility(
         &self,
@@ -629,7 +631,9 @@ impl Owner {
                 return None;
             }
         }
-        Some((sd.all.len(), sd.used_pi_mask()))
+        let used = sd.used_pi_mask();
+        let in_flight = used.iter().map(|word| word.count_ones() as usize).sum();
+        Some((in_flight, used))
     }
 
     /// Admits an already-committed Coordinator inline claim directly into this
