@@ -1659,7 +1659,6 @@ impl World {
         let Some(runtime) = self.runtime.as_ref() else {
             return Ok("no runtime".into());
         };
-        let mut settled = 0usize;
         for connection in runtime
             .peers
             .values()
@@ -1667,9 +1666,11 @@ impl World {
             .chain(runtime.retiring.iter())
         {
             connection.settle_for_test(self.patience)?;
-            settled += 1;
         }
-        Ok(format!("{settled} settled"))
+        // The connections still retiring are pruned once their transport
+        // finished, in real time: only the open ones are counted, so that
+        // a run's text does not depend on it.
+        Ok(format!("{} settled", runtime.peers.len()))
     }
 
     /// Nothing was ever handed to `client`'s transport for writing, and the
