@@ -3271,8 +3271,11 @@ fn closing_shard_with_early_puback_requires_a_reported_first_byte() {
     assert!(known(&mut owner, id, &finish).is_empty());
 }
 
+/// A fenced early finish is kept and issued again: the closing shard
+/// waits for it, closes no client, and settles once it is known.
 #[test]
-fn closing_shard_settles_a_certainly_rejected_early_finish() {
+fn closing_shard_waits_for_a_fenced_early_finish_issued_again() {
+    use crate::contract::ids::LogicalTime;
     use crate::owner::ShardAckProgress;
 
     let mut owner = world();
@@ -3296,10 +3299,26 @@ fn closing_shard_settles_a_certainly_rejected_early_finish() {
         },
     );
     assert!(
-        effects
+        !effects
             .iter()
             .any(|(_, e)| matches!(e, Effect::CloseConnection { .. }))
     );
+    assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Waiting);
+    let token = effects
+        .iter()
+        .find_map(|(_, e)| match e {
+            Effect::ArmDeadline { token, .. } => Some(*token),
+            _ => None,
+        })
+        .expect("the fenced finish is kept");
+    let (id, again) = message_command(apply(
+        &mut owner,
+        Input::Deadline {
+            token,
+            now: LogicalTime::new(5),
+        },
+    ));
+    known(&mut owner, id, &again);
     assert_eq!(owner.shard_ack_progress(key), ShardAckProgress::Settled);
 }
 

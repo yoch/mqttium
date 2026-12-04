@@ -587,6 +587,18 @@ pub(super) enum Change {
         finished: Finished,
         expiring: bool,
     },
+    /// A finish or a PUBREL readiness, fenced: kept in its phase, its
+    /// command marked refused, until `deadline` issues it again.
+    FenceKept {
+        slot: usize,
+        finished: Finished,
+        deadline: DeadlineToken,
+    },
+    /// The kept command issued again as `in_flight`.
+    Reissued {
+        slot: usize,
+        in_flight: InFlight,
+    },
 }
 
 impl State {
@@ -3123,7 +3135,13 @@ impl Owner {
         let in_flight = if let Some(c) = control {
             &c.in_flight
         } else if let Some((_, d)) = delivery {
-            d.in_flight().ok_or(IMPOSSIBLE)?
+            let in_flight = d.in_flight().ok_or(IMPOSSIBLE)?;
+            // A fenced command kept for its reissue is finished: a late
+            // answer of it is judged as such.
+            if in_flight.phase == CommandPhase::RejectedCertain {
+                return Ok(None);
+            }
+            in_flight
         } else {
             return Ok(None);
         };
@@ -3428,6 +3446,21 @@ impl Owner {
                         finished: done,
                     })));
                 }
+                // A fenced finish or PUBREL readiness never executed, and
+                // the acknowledgement the client sent is still to be made
+                // durable: the command is kept and issued again one
+                // resolution delay later. The delivery is not sent again
+                // meanwhile (MQTT-4.4.0-1).
+                if reason == RejectReason::Fenced
+                    && matches!(d.phase, Phase::FinishPending(_) | Phase::PubrelPending(_))
+                {
+                    let deadline = self.arm_deadline(draft)?;
+                    return Ok(Some(changed(Change::FenceKept {
+                        slot,
+                        finished: done,
+                        deadline,
+                    })));
+                }
                 if matches!(d.phase, Phase::StartPending(_) | Phase::ExpirePending(_)) {
                     if reason != RejectReason::Fenced {
                         return Err(IMPOSSIBLE);
@@ -3438,13 +3471,12 @@ impl Owner {
                         expiring: matches!(d.phase, Phase::ExpirePending(_)),
                     })));
                 }
-                // A fenced discard was certainly not applied: the claim
-                // stands and the next work turn decides again, against the
-                // connection of that moment. The client did nothing wrong,
-                // so its connection is not closed.
-                let fenced_discard =
-                    matches!(d.phase, Phase::DiscardPending(_)) && reason == RejectReason::Fenced;
-                if !fenced_discard
+                // A fenced command was certainly not applied, and says
+                // nothing of what a client did: no connection is closed. A
+                // fenced discard keeps its claim and the next work turn
+                // decides again, against the connection of that moment; a
+                // fenced claim or consumption is claimed again.
+                if reason != RejectReason::Fenced
                     && let Some(connection) = self.connection_of(d.target)
                     && !matches!(d.phase,Phase::ConsumePending(_,key) if key.generation!=connection)
                 {
@@ -3525,6 +3557,11 @@ impl Owner {
         let Some(in_flight) = waiting else {
             return Ok(None);
         };
+        if in_flight.phase == CommandPhase::RejectedCertain
+            && let Some(slot) = self.pubsub.deliveries.slot_by_deadline(token)
+        {
+            return self.plan_fenced_delivery_reissue(slot, draft).map(Some);
+        }
         let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
             return Err(IMPOSSIBLE);
         };
@@ -3542,6 +3579,25 @@ impl Owner {
             resolution: Some((deadline, effect)),
             armed: None,
         })))
+    }
+
+    /// Issues a kept fenced finish or PUBREL readiness again, under a fresh
+    /// operation, from the delivery's own claim: the command it was.
+    fn plan_fenced_delivery_reissue(
+        &self,
+        slot: usize,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        let d = self.pubsub.deliveries.row(slot);
+        let operation = self.operation(draft)?;
+        let guarded = self.finish_recipe(d, operation)?;
+        let recipe = match d.phase {
+            Phase::FinishPending(_) => Recipe::FinishDelivery(guarded),
+            Phase::PubrelPending(_) => Recipe::PreparePubrel(guarded),
+            _ => return Err(IMPOSSIBLE),
+        };
+        let in_flight = self.plan_submission(operation, recipe, None, draft)?;
+        Ok(changed(Change::Reissued { slot, in_flight }))
     }
 
     fn finish_recipe(
@@ -4735,6 +4791,32 @@ impl Owner {
                 }
                 self.pubsub.deliveries.mutate(slot, |d| {
                     d.phase = Phase::ExpirePending(in_flight);
+                });
+            }
+            Change::FenceKept {
+                slot,
+                finished,
+                deadline,
+            } => {
+                if self.pubsub.deliveries.get(slot).is_none() {
+                    return Err(stale);
+                }
+                self.pubsub.deliveries.mutate(slot, |d| {
+                    if let Some(f) = d.in_flight_mut() {
+                        f.phase = CommandPhase::RejectedCertain;
+                        f.deadline = deadline;
+                    }
+                });
+                self.remember_finished(finished)?;
+            }
+            Change::Reissued { slot, in_flight } => {
+                if self.pubsub.deliveries.get(slot).is_none() {
+                    return Err(stale);
+                }
+                self.pubsub.deliveries.mutate(slot, |d| {
+                    if let Some(f) = d.in_flight_mut() {
+                        *f = in_flight;
+                    }
                 });
             }
             Change::RetryDeferred {
