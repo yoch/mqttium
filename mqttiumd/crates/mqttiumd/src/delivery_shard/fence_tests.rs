@@ -26,6 +26,11 @@ struct Harness {
 }
 
 fn harness(name: &str) -> Harness {
+    harness_with(name, PayloadBytes::new(4096))
+}
+
+/// `harness` with a payload cache of `payload_bytes`.
+fn harness_with(name: &str, payload_bytes: PayloadBytes) -> Harness {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -52,7 +57,7 @@ fn harness(name: &str) -> Harness {
             max_exchanges: nz(4),
             session_qos2_exchanges: nz(2),
             account: AccountId::new(1),
-            payload_bytes: PayloadBytes::new(4096),
+            payload_bytes,
             resolution_delay: LogicalDuration::new(10),
             retained_operations: nz(16),
             remembered_connections: nz(2),
@@ -1914,5 +1919,207 @@ fn an_immediate_dispatch_does_not_overtake_a_retained_replay_of_its_connection()
         "the later frame was lost: {queued:?}"
     );
     let _ = std::fs::remove_file(&events);
+    socket.close();
+}
+
+/// A page that does not fit the payload cache waits apart from the store
+/// results behind it: here the finish of A's delivery, the only result
+/// that releases the bytes the page needs. Both apply, B's delivery is
+/// claimed, no session is ended and no session is read again.
+#[test]
+fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_with("page-behind-finish", PayloadBytes::new(8));
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
+    let a = SessionId::new(1);
+    let b = SessionId::new(2);
+    let a_generation = ConnectionGeneration::new(10);
+    for (session, generation) in [(a, a_generation), (b, ConnectionGeneration::new(11))] {
+        commands
+            .send(CoordToShard::Attach {
+                session,
+                revision: Revision::new(1),
+                generation,
+                receive_maximum: 4,
+                maximum_packet_size: 1024,
+                version: Version::V5,
+                outgoing: socket.outgoing_handle(),
+                lease: InlineClaimLease::new(),
+                dirty_seq: 1,
+            })
+            .unwrap();
+    }
+    worker.drain_coord_messages().unwrap();
+    worker.drain_inputs().unwrap();
+    worker.dispatch().unwrap();
+    let mut loads = std::collections::BTreeMap::new();
+    for request in requests.try_iter() {
+        if let Request::Effect(effect) = request
+            && let Effect::LoadWork { session, .. } = effect.effect()
+        {
+            loads.insert(*session, effect.id());
+        }
+    }
+    let (Some(&a_load), Some(&b_load)) = (loads.get(&a), loads.get(&b)) else {
+        panic!("the attaches read {loads:?}");
+    };
+    let empty = || {
+        Ok(mqttiumd_store_api::WorkPage {
+            items: BoundedVec::with_capacity(0).unwrap(),
+            next: None,
+        })
+    };
+    reply
+        .send(Response::Work {
+            effect: a_load,
+            session: a,
+            result: empty(),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+
+    // A's delivery, claimed inline, holds six bytes of the eight.
+    let source = LogicalOwnerId::new(0);
+    let pi = OutboundPacketId::new(1).unwrap();
+    let claim = DelegatedClaim {
+        delivery: DeliveryId {
+            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+            index: 0,
+        },
+        target: a,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+        packet_id: pi,
+        generation: a_generation,
+    };
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim,
+        topic: bytes(b"t"),
+        payload: bytes(b"aaaaaa"),
+        properties: None,
+    });
+    worker.drain_pending_inline().unwrap();
+    let key = ConnectionKey {
+        session: a,
+        generation: a_generation,
+    };
+    let target = worker
+        .owner
+        .puback_target(key, pi)
+        .expect("A's delivery was emitted");
+    assert!(matches!(
+        worker.owner.step(
+            Input::ObservedPuback {
+                connection: key,
+                packet_id: pi,
+                reason: 0,
+                target: Some(target)
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(1024)
+            }
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    worker.dispatch().unwrap();
+    let finish = requests
+        .try_iter()
+        .find_map(|request| match request {
+            Request::Effect(effect) => match effect.effect() {
+                Effect::Persist { command }
+                    if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == claim.delivery) =>
+                {
+                    Some((effect.id(), command.recipe.operation()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("A's finish was submitted");
+
+    // B's page, six bytes more, arrives first; A's finish after it.
+    let b_item = mqttiumd_contract::pubsub::WorkItem {
+        delivery: DeliveryId {
+            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(2)),
+            index: 0,
+        },
+        target: b,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        cause: DeliveryCause::LiveExact,
+        retain: false,
+        expiry: None,
+        properties: None,
+        topic: bytes(b"t"),
+        payload: bytes(b"bbbbbb"),
+        claim: None,
+    };
+    reply
+        .send(Response::Work {
+            effect: b_load,
+            session: b,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::from_slice(&[b_item.clone()], 1).unwrap(),
+                next: None,
+            }),
+        })
+        .unwrap();
+    reply
+        .send(Response::Store {
+            effect: finish.0,
+            operation: finish.1,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
+                delivery: claim.delivery,
+                target: a,
+                packet_id: pi,
+                claim: claim.claim_operation,
+            })),
+            targets: Vec::new(),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    for _ in 0..4 {
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+    }
+    assert!(
+        !worker
+            .store_inputs
+            .iter()
+            .any(|input| matches!(input, Input::StoreResult { .. })),
+        "A's finish never applied: the page ahead of it holds the store lane"
+    );
+    let mut reads = 0;
+    let mut claimed_b = false;
+    for request in requests.try_iter() {
+        if let Request::Effect(effect) = request {
+            match effect.effect() {
+                Effect::LoadWork { .. } => reads += 1,
+                Effect::Persist { command } if matches!(command.recipe.get(), Recipe::ClaimDelivery(c) if c.delivery == b_item.delivery) =>
+                {
+                    claimed_b = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(claimed_b, "B's delivery was never claimed");
+    assert_eq!(reads, 0, "a session was read again");
+    assert!(
+        worker.owner.connection_of(a).is_some() && worker.owner.connection_of(b).is_some(),
+        "a session was ended"
+    );
     socket.close();
 }
