@@ -793,11 +793,18 @@ pub(super) fn retained_read_oracle(wire: &Wire, violations: &mut Vec<String>) {
                     continue;
                 }
                 // A QoS 0 retained publication whose store command was
-                // withheld is dropped by the fence of its resolution: it
-                // has no answer to say so.
+                // withheld may be issued again after the stop, or never:
+                // it has no answer to say so. The fault names its command
+                // by topic and payload length; any other publication is
+                // judged on its own.
                 let maybe_dropped = publication.qos == 0
                     && wire.store_fired.iter().any(|fired| {
-                        fired.label == "retained0" && fired.fault == LifecycleFault::Withhold
+                        fired.label == "retained0"
+                            && fired.fault == LifecycleFault::Withhold
+                            && fired.retained0.as_ref().is_some_and(|(topic, length)| {
+                                topic.as_slice() == publication.topic.as_bytes()
+                                    && *length == publication.payload.len() as u64
+                            })
                     });
                 if maybe_dropped {
                     ambiguous = true;
