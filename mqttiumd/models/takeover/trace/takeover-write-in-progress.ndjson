@@ -11,7 +11,7 @@
 {"action":"StopRecord","actor":"core","obs":{"conn":"old","inserted":false},"ord":10,"seq":9,"sync":["rl:4"],"thread":"core"}
 {"action":"Drain","actor":"core","obs":{"conn":"old","receipts":[["1:0:29@1:1","Failed"]]},"ord":11,"seq":10,"sync":["rl:6"],"thread":"core"}
 {"action":"Collect","actor":"core","obs":{"conn":"old","receipt":["1:0:29@1:1","Failed"]},"ord":12,"seq":11,"sync":[],"thread":"core"}
-{"action":"OwnerFrame","actor":"core","obs":{"bound":"none","conn":"old","frame":"1:0:29@1:1","kind":"Failed"},"ord":13,"seq":12,"sync":[],"thread":"core"}
+{"action":"OwnerFrame","actor":"core","obs":{"bound":"old","conn":"old","frame":"1:0:29@1:1","kind":"Failed"},"ord":13,"seq":12,"sync":[],"thread":"core"}
 {"action":"FinishClose","actor":"core","obs":{"conn":"old","failed":[],"seen":false},"ord":14,"seq":13,"sync":[],"thread":"core"}
 {"action":"OpenNew","actor":"core","obs":{"conn":"new","old_present":false},"ord":15,"seq":14,"sync":[],"thread":"core"}
 {"action":"OwnerClosed","actor":"core","obs":{"bound":"none","conn":"old"},"ord":16,"seq":15,"sync":[],"thread":"core"}
@@ -25,7 +25,7 @@
 {"action":"StopRecord","actor":"core","obs":{"conn":"new","inserted":false},"ord":24,"seq":23,"sync":["rn:2"],"thread":"core"}
 {"action":"Drain","actor":"core","obs":{"conn":"new","receipts":[["1:0:33@1:3","Failed"],["1:0:34@1:3","Failed"],["1:0:35@1:3","Failed"]]},"ord":25,"seq":24,"sync":["rn:4"],"thread":"core"}
 {"action":"Collect","actor":"core","obs":{"conn":"new","receipt":["1:0:33@1:3","Failed"]},"ord":26,"seq":25,"sync":[],"thread":"core"}
-{"action":"OwnerFrame","actor":"core","obs":{"bound":"none","conn":"new","frame":"1:0:33@1:3","kind":"Failed"},"ord":27,"seq":26,"sync":[],"thread":"core"}
+{"action":"OwnerFrame","actor":"core","obs":{"bound":"new","conn":"new","frame":"1:0:33@1:3","kind":"Failed"},"ord":27,"seq":26,"sync":[],"thread":"core"}
 {"action":"Finished","actor":"core","obs":{"conn":"new","finished":true},"ord":28,"recv":"finished:new","seq":27,"sync":[],"thread":"core"}
 {"action":"FinishClose","actor":"core","obs":{"conn":"new","failed":["1:0:34@1:3","1:0:35@1:3"],"seen":true},"ord":29,"seq":28,"sync":[],"thread":"core"}
 {"action":"OwnerClosed","actor":"core","obs":{"bound":"none","conn":"new"},"ord":30,"seq":29,"sync":[],"thread":"core"}
