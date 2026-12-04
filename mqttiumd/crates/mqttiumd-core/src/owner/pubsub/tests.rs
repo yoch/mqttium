@@ -233,6 +233,10 @@ fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Opt
 /// The subscriber resumes its session on `connection`, then its settings
 /// are installed.
 fn resume(owner: &mut Owner, connection: ConnectionGeneration) {
+    resume_with(owner, connection, 8);
+}
+/// `resume` with the Receive Maximum `receive_maximum`.
+fn resume_with(owner: &mut Owner, connection: ConnectionGeneration, receive_maximum: u16) {
     let _ = apply(
         owner,
         Input::Packet {
@@ -248,7 +252,7 @@ fn resume(owner: &mut Owner, connection: ConnectionGeneration) {
             owner,
             Input::ConnectionSettings {
                 connection,
-                receive_maximum: 8,
+                receive_maximum,
                 maximum_packet_size: 65536
             }
         )
@@ -7025,8 +7029,8 @@ fn handed(resent: &[Resent], item: &WorkItem) -> bool {
 }
 
 /// The discovery a session owes survives a second resume: m1 committed
-/// while TARGET was offline; A resumes, is handed m0 again, and closes
-/// before its PUBACK; B resumes and acknowledges m0: m1 follows, with no
+/// while TARGET was offline; A resumes with a Receive Maximum of 1, is
+/// handed m0 again, and closes before its PUBACK; B resumes and acknowledges m0: m1 follows, with no
 /// other traffic.
 #[test]
 fn the_discovery_owed_to_a_session_survives_a_second_resume() {
@@ -7039,11 +7043,13 @@ fn the_discovery_owed_to_a_session_survives_a_second_resume() {
         },
     );
     owner.mark_session_dirty_from(TARGET, store[1].delivery.publication);
+    // A's Receive Maximum of 1 is full with m0: it reads nothing.
     let a = ConnectionGeneration::new(11);
-    resume(&mut owner, a);
+    resume_with(&mut owner, a, 1);
     let mut resent = Vec::new();
     let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
-    run_resumed(&mut owner, connack, &store[..1], &mut resent);
+    run_resumed(&mut owner, connack, &store, &mut resent);
+    assert!(!handed(&resent, &store[1]));
     apply(&mut owner, Input::ConnectionClosed { connection: a });
     let b = ConnectionGeneration::new(12);
     resume(&mut owner, b);
