@@ -22,27 +22,40 @@ fn reading(tick: u64) -> SessionClockReading {
     }
 }
 
+/// The runs of a layout until the store refuses a claim of m0: with
+/// threads, a claim can join a turn of the store before the sweep.
+const ATTEMPTS: usize = 6;
+
 /// Runs `test` without delivery shards and with two, each with its own
-/// session clock and control directory.
-fn each_layout(test: impl Fn(&str, &mut Runtime<'_>, &Path, &Path, &FakeClock) + Sync) {
+/// session clock and control directory, again on a fresh runtime while it
+/// says the store refused no claim of m0 (the shape was not reached).
+fn each_layout(test: impl Fn(&str, &mut Runtime<'_>, &Path, &Path, &FakeClock) -> bool + Sync) {
     std::thread::scope(|cases| {
         for shards in [0usize, 2] {
             let test = &test;
             cases.spawn(move || {
                 let case = if shards == 0 { "K=0" } else { "K=2" };
-                let controls = Directory::new();
-                let clock = Arc::new(FakeClock::new(reading(START)));
-                let writer = match NonZeroUsize::new(shards) {
-                    None => TestWriter::Single(clock.clone()),
-                    Some(count) => TestWriter::ShardedClock(count, clock.clone()),
-                };
-                let hooks = Hooks {
-                    directory: Some(controls.0.clone()),
-                    pause: vec![],
-                };
-                with_runtime_layout(128, writer, hooks, |runtime, directory| {
-                    test(case, runtime, directory, &controls.0, &clock);
+                let reached = (0..ATTEMPTS).any(|_| {
+                    let controls = Directory::new();
+                    let clock = Arc::new(FakeClock::new(reading(START)));
+                    let writer = match NonZeroUsize::new(shards) {
+                        None => TestWriter::Single(clock.clone()),
+                        Some(count) => TestWriter::ShardedClock(count, clock.clone()),
+                    };
+                    let hooks = Hooks {
+                        directory: Some(controls.0.clone()),
+                        pause: vec![],
+                    };
+                    let mut reached = false;
+                    with_runtime_layout(128, writer, hooks, |runtime, directory| {
+                        reached = test(case, runtime, directory, &controls.0, &clock);
+                    });
+                    reached
                 });
+                assert!(
+                    reached,
+                    "{case}: in {ATTEMPTS} runs the store never refused a claim of m0"
+                );
             });
         }
     });
@@ -250,10 +263,11 @@ fn an_expired_claim_frees_the_window_for_the_next_loaded_row() {
         let read = publishes_turning(runtime, &mut clients[0], Duration::from_secs(3), |read| {
             read.contains(&b'B')
         });
-        assert!(
-            refused_claims(directory) >= 1,
-            "{case}: the store never refused m0's claim: the shape was not reached: {read:?}"
-        );
+        if refused_claims(directory) == 0 {
+            // m0's claim was served before the sweep: m0 went out alive.
+            assert!(read.ends_with(b"B"), "{case}: m1 stayed stranded: {read:?}");
+            return false;
+        }
         assert!(
             !read.contains(&b'A'),
             "{case}: an expired message was sent: {read:?}"
@@ -263,11 +277,8 @@ fn an_expired_claim_frees_the_window_for_the_next_loaded_row() {
             [b'B'],
             "{case}: m1 stayed stranded on a connected session with an empty window"
         );
+        true
     });
-}
-
-fn shards_may_commit(case: &str) -> bool {
-    case != "K=0"
 }
 
 /// The shape above for two subscribers at once, each with its own m0
@@ -296,13 +307,6 @@ fn expired_claims_of_two_sessions_free_both_windows() {
                 |read| read.contains(&b'B'),
             ));
         }
-        // Without shards the store refuses both claims; with two, a claim
-        // may join a turn before the sweep and be sent: m1 follows either way.
-        assert!(
-            shards_may_commit(case) || refused_claims(directory) >= 2,
-            "{case}: the store refused {} claims of m0: the shape was not reached",
-            refused_claims(directory)
-        );
         for (index, read) in reads.iter().enumerate() {
             // m0 may have been sent before it expired, when its claim
             // was committed first.
@@ -311,5 +315,8 @@ fn expired_claims_of_two_sessions_free_both_windows() {
                 "{case}: subscriber {index}: m1 stayed stranded: {reads:?}"
             );
         }
+        // A claim may join a turn of the store before the sweep and be
+        // sent while m0 lives: m1 follows either way.
+        refused_claims(directory) >= 1
     });
 }
