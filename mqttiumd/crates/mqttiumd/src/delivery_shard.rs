@@ -1884,6 +1884,14 @@ struct DeliveryShardWorker {
 
     inputs: VecDeque<Input>,
     store_inputs: VecDeque<Input>,
+    /// Work pages that did not fit the payload cache, in their order of
+    /// arrival, and the progress at which the last of them was set aside.
+    /// They wait apart from `store_inputs`, whose results (a finish among
+    /// them) may be what releases their bytes, and go back to its head
+    /// once the shard has made progress since (as the coordinator defers
+    /// a page until a release).
+    parked_pages: VecDeque<Input>,
+    parked_at: u64,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
     control_inputs: VecDeque<Input>,
     terminal_inputs: VecDeque<Input>,
@@ -1958,6 +1966,8 @@ impl DeliveryShardWorker {
             next_timer_due: None,
             inputs: VecDeque::new(),
             store_inputs: VecDeque::new(),
+            parked_pages: VecDeque::new(),
+            parked_at: 0,
             ack_inputs: VecDeque::new(),
             control_inputs: VecDeque::new(),
             terminal_inputs: VecDeque::new(),
@@ -3269,6 +3279,11 @@ impl DeliveryShardWorker {
     }
 
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        if !self.parked_pages.is_empty() && self.progress != self.parked_at {
+            while let Some(page) = self.parked_pages.pop_back() {
+                self.store_inputs.push_front(page);
+            }
+        }
         if !(self.inputs.is_empty()
             && self.store_inputs.is_empty()
             && self.ack_inputs.is_empty()
@@ -3570,6 +3585,13 @@ impl DeliveryShardWorker {
                                 input,
                             );
                             terminal_blocked = true;
+                        }
+                        Input::WorkPage { .. }
+                            if need.wake
+                                == mqttiumd_contract::capacity::WakeCondition::ResourceReleased =>
+                        {
+                            self.parked_pages.push_back(input);
+                            self.parked_at = self.progress;
                         }
                         Input::StoreResult { .. }
                         | Input::WorkPage { .. }
