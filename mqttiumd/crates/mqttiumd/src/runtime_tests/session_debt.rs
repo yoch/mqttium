@@ -136,3 +136,42 @@ fn a_retained_qos0_publication_committed_by_a_resolution_reaches_an_idle_subscri
         );
     });
 }
+
+/// A SUBSCRIBE whose commit the runtime learns from the resolution of an
+/// unknown answer is acknowledged, then the retained value of its filter
+/// follows on the subscriber, attached and idle, with no other packet:
+/// the resolution names no target.
+#[test]
+fn a_subscription_committed_by_a_resolution_sends_its_retained_value_after_its_suback() {
+    each_layout(|case, runtime, directory, controls| {
+        let (subscriber, mut subscribed) = silent(runtime, b"debt-subscriber");
+        let (publisher, mut publishing) = silent(runtime, b"debt-publisher");
+        runtime
+            .packet(publisher, 0x33, vec![0, 1, b't', 0, 1, 0, b'R'])
+            .unwrap();
+        let (kind, body) = served_frame(runtime, &mut publishing);
+        assert_eq!((kind, &body[..2]), (0x40, &[0, 1][..]), "{case}");
+        let quiet = frames_turning(runtime, &mut subscribed, Duration::from_millis(300), |_| {
+            false
+        });
+        assert!(quiet.is_empty(), "{case}: {quiet:x?}");
+        std::fs::write(controls.join("drop-next-subscriptions-result"), []).unwrap();
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        let read = frames_turning(runtime, &mut subscribed, PATIENCE, |read| read.len() >= 2);
+        assert!(
+            resolved(directory),
+            "{case}: the outcome was never resolved"
+        );
+        let kinds: Vec<_> = read
+            .iter()
+            .map(|(kind, body)| (*kind & 0xf0, body.last().copied()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [(0x90, Some(1)), (0x30, Some(b'R'))],
+            "{case}: SUBACK, then the retained value: {read:x?}"
+        );
+    });
+}
