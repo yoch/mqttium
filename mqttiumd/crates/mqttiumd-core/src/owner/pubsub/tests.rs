@@ -7149,3 +7149,149 @@ fn a_pubrel_only_recovery_reads_no_page() {
     let mut owner = world_recovered(8, &[fact]);
     assert_eq!(reads_until_idle(&mut owner, &[item]), 0);
 }
+
+/// A late commit of an admission names no retired target: TARGET
+/// publishes at QoS 1 to an offline subscriber, the answer is unknown,
+/// the subscriber's session is retired, then the resolution commits the
+/// admission. The retired session owes nothing and is not named as
+/// ready: nothing bounds what such marks would hold.
+#[test]
+fn a_late_commit_marks_no_retired_session() {
+    let mut owner = world();
+    let other = SessionId::new(2);
+    let other_connection = ConnectionGeneration::new(11);
+    apply(
+        &mut owner,
+        Input::Packet {
+            connection: other_connection,
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume {
+                client_id: bytes(b"other"),
+            },
+        },
+    );
+    apply(
+        &mut owner,
+        Input::ConnectionSettings {
+            connection: other_connection,
+            receive_maximum: 8,
+            maximum_packet_size: 65536,
+        },
+    );
+    let filters = crate::contract::pubsub::FilterList::copy_from(&[
+        crate::contract::pubsub::SubscriptionFilter {
+            filter: bytes(b"fan/out"),
+            qos: Qos::AtLeastOnce,
+            options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+        },
+    ])
+    .unwrap();
+    let subscribed = apply(
+        &mut owner,
+        Input::Packet {
+            connection: other_connection,
+            ingress_order: 1,
+            packet: InboundPacket::Subscribe {
+                denied: 0,
+                packet_id: InboundPacketId::new(1).unwrap(),
+                filters,
+            },
+        },
+    );
+    let (effect, Effect::Persist { command }) = &subscribed[0] else {
+        panic!("subscription persist expected")
+    };
+    apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: *effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                CommitFacts::SubscriptionsChanged {
+                    session: other,
+                    route_revision: Revision::new(1),
+                },
+            )),
+        },
+    );
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: other_connection,
+        },
+    );
+    let published = apply(
+        &mut owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: 1,
+            packet: InboundPacket::Publish {
+                qos: Qos::AtLeastOnce,
+                retain: false,
+                dup: false,
+                packet_id: Some(InboundPacketId::new(1).unwrap()),
+                topic: bytes(b"fan/out"),
+                payload: bytes(b"late"),
+                expiry: None,
+                properties: None,
+            },
+        },
+    );
+    let (effect, Effect::Persist { command }) = &published[0] else {
+        panic!("admission persist expected: {published:?}")
+    };
+    let Recipe::AdmitPublication(admission) = command.recipe.get() else {
+        panic!("a non-inline admission expected")
+    };
+    let (publication, exchange) = (admission.publication, admission.source.exchange);
+    let operation = command.recipe.operation();
+    let token = published
+        .iter()
+        .find_map(|(_, effect)| match effect {
+            Effect::ArmDeadline { token, .. } => Some(*token),
+            _ => None,
+        })
+        .expect("the admission's deadline");
+    apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: *effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        },
+    );
+    owner.retire_session(other).unwrap();
+    assert!(!owner.pubsub.discovery_owed.contains(&other));
+    let resolution = apply(
+        &mut owner,
+        Input::Deadline {
+            token,
+            now: crate::contract::ids::LogicalTime::new(10000),
+        },
+    );
+    let resolved = resolution
+        .iter()
+        .find_map(|(effect, item)| match item {
+            Effect::ResolveAndFence { .. } => Some(*effect),
+            _ => None,
+        })
+        .expect("the admission is resolved");
+    apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: resolved,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::PublicationAdmitted {
+                publication,
+                exchange,
+            })),
+        },
+    );
+    assert!(
+        !owner.pubsub.discovery_owed.contains(&other),
+        "retired_session_owes_a_scan: {:?}",
+        owner.pubsub.discovery_owed
+    );
+    assert_ne!(owner.last_inline_ready_target(), Some(other));
+    assert!(!owner.last_inline_ready_extra().contains(&other));
+}
