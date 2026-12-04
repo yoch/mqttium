@@ -993,3 +993,23 @@ fn a_quarantined_claim_is_no_claim_in_flight() {
         );
     }
 }
+
+/// Expiry family, faults, undecided answers and stops, K = 0, seed 457: a
+/// takeover ends the subscriber's connection with DISCONNECT 0x8e before
+/// the broker reads the subscriber's own DISCONNECT, whose Session Expiry
+/// Interval override is then not taken; the CONNECT's interval stays in
+/// force and the session expires during the downtime with what it kept.
+#[test]
+fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
+    let spec = Spec {
+        undecided: true,
+        stops: true,
+        ..spec(Family::Expiry, 0, true)
+    };
+    let outcome = run_seed(spec, 457, Mutant::None);
+    assert!(
+        outcome.failures.is_empty(),
+        "seed 457: {:?}",
+        outcome.failures
+    );
+}

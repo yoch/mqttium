@@ -359,10 +359,18 @@ pub(super) fn may_have_expired(wire: &Wire, client_id: &str) -> bool {
             return false;
         }
         let (ended, _) = ended_between(wire, handle);
-        handle
-            .leave_expiry
-            .or(handle.finite)
-            .is_some_and(|interval| wire.time_end() - ended >= u64::from(interval))
+        let passed = |interval: u32| wire.time_end() - ended >= u64::from(interval);
+        // A DISCONNECT of the broker (a takeover) may precede the
+        // client's: its interval override is then not taken, and the
+        // CONNECT's interval stays in force.
+        let ended_by_broker = handle
+            .frames
+            .iter()
+            .any(|(_, frame)| matches!(frame, Frame::Disconnect { .. }));
+        match (handle.leave_expiry, handle.finite) {
+            (Some(left), Some(finite)) if ended_by_broker => passed(left) || passed(finite),
+            (left, finite) => left.or(finite).is_some_and(passed),
+        }
     })
 }
 
