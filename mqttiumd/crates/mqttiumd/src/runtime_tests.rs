@@ -7975,6 +7975,11 @@ fn expired_session_replacement_waits_for_pending_route_admission() {
 #[test]
 fn batch_session_change_bookkeeping_stays_bounded_by_flight_window() {
     with_runtime(128, |runtime, directory| {
+        // The held CONNECT stays unanswered while 22 others commit, one
+        // durable commit each: on a slow disk that outlasts the 3 s CONNECT
+        // deadline, which would close it. Its time is not what is tested:
+        // the runtime's clock stands still.
+        let _clock = crate::mono::Frozen::at(crate::mono::now());
         // 1) Start one session opening and hold its lifecycle reply unread so
         //    the owner keeps 1 unresolved lifecycle flight throughout the test.
         let (held_gen, mut held_client) = peer(runtime);
@@ -10056,11 +10061,13 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                 assert_eq!(held_acks(runtime), pending);
             }
 
-            // The periodic Will scan can run before B, including when the
-            // fixture reaches this point in less than one scan interval.
+            // The Will inventory is read only while a read is owed: the
+            // start owes one, which may not have run yet when the fixture
+            // reaches this point. That read, and only it, starts here.
+            let owed = runtime.will_reads.is_some() || runtime.owner.will_discovery_owed();
             runtime.queue(Input::DiscoverWills).unwrap();
             runtime.drain_inputs().unwrap();
-            assert!(runtime.will_reads.is_some());
+            assert_eq!(runtime.will_reads.is_some(), owed);
             // Finish the unrelated read through the normal writer adapter
             // before intercepting the real admission result on that channel.
             until_without_socket_receipts(runtime, |state| {
@@ -10069,6 +10076,8 @@ fn blocked_output_and_full_input_preserve_independent_work_and_reconnect_credit(
                     && state.control_inputs.is_empty()
                     && state.inputs.is_empty()
             });
+            // No other Will read is owed: none can answer on that channel.
+            assert!(!runtime.owner.will_discovery_owed());
 
             runtime.packet(publisher, 0x32, publish_body(7)).unwrap();
             runtime.drain_inputs().unwrap();
