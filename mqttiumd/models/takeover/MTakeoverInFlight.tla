@@ -44,8 +44,8 @@
 (*     owner it is one step of the core thread.                            *)
 (*   - `pump_will_connects` starts the open of the new generation only     *)
 (*     once the old peer is removed.                                       *)
-(*   - The owner ends a connection on a Failed result only when the        *)
-(*     result names the generation the session is bound to.                *)
+(*   - A Failed result is terminal for its frame only: the owner ends a    *)
+(*     connection when its ConnectionClosed is applied.                    *)
 (*                                                                         *)
 (* The owner takes its inputs from several lanes whose relative order the  *)
 (* model does not fix: `inbox` is a set. `StalledState::reports`, Started, *)
@@ -294,15 +294,15 @@ CoreOpenNew ==
 (* The owner applies one queued input.                                     *)
 (***************************************************************************)
 
-\* plan_frame_result: the result is recorded for its frame. Failed ends
-\* the connection only if the session is bound to the generation the
-\* result names. NoGenerationCheck ends whatever the session is bound to.
+\* plan_frame_result: the result is recorded for its frame, and a Failed
+\* is terminal for that frame only. NoGenerationCheck ends whatever the
+\* session is bound to on a Failed.
 OwnerFrameResult(i) ==
     /\ i \in inbox /\ i.type = "frame"
     /\ inbox' = inbox \ {i}
     /\ result' = [result EXCEPT ![i.frame] = IF @ = "none" THEN i.kind ELSE "twice"]
     /\ LET ends == /\ i.kind = "Failed" /\ binding # Unbound
-                   /\ binding = i.gen \/ Mutation = "NoGenerationCheck"
+                   /\ Mutation = "NoGenerationCheck"
        IN /\ binding' = IF ends THEN Unbound ELSE binding
           /\ hForeignEnd' = (hForeignEnd \/ (ends /\ binding # i.gen))
     /\ UNCHANGED <<coreVars, stopVars, ctlVars, out, written, taskVars,
@@ -578,7 +578,7 @@ TakeoverCompletes == (opening = "waiting") ~> (binding = New \/ retire[New])
 (***************************************************************************)
 
 \* A Failed result of the old generation is applied while the session is
-\* bound to the new one, and the generation check absorbs it.
+\* bound to the new one, and it is absorbed.
 NoLateOldResultWitness ==
     ~\E i \in inbox : i.type = "frame" /\ i.gen = Old /\ i.kind = "Failed" /\ binding = New
 

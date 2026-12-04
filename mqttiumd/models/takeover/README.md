@@ -87,9 +87,8 @@ generation it was submitted on; its receipt and its result carry that
   reads the lane first, and waits for the task if a frame is left.
 - `pump_will_connects` starts the open of generation 2 only once the peer
   of generation 1 is gone from the table.
-- The owner applies a frame result to its frame, and ends a connection on
-  Failed only when the session is bound to the generation the result
-  names. `Input::ConnectionClosed` detaches only that generation.
+- The owner applies a frame result to its frame; a Failed is terminal for
+  that frame only. `Input::ConnectionClosed` detaches only its generation.
 
 ## What is abstracted away
 
@@ -183,7 +182,7 @@ while another failed.
 | `CoreSeeFinished` | `Runtime::step_retiring` (and, with `Deferred`, `Runtime::close`): its load of `is_finished` returned true | `takeover_records_a_trace_of_the_takeover_family` (`runtime_tests/takeover_trace.rs`, trace check) |
 | `CoreFinishClose` | `finish_close`; with `Deferred`, after the `is_tls() && !is_finished()` return of `Runtime::close` and the retiring pass of `connections_at` | `closing_qos0_without_collecting_written_retires_the_exact_attempt` (`runtime_tests.rs`); `a_tls_client_reads_close_notify_after_its_disconnect` (`runtime_tests.rs`) for `Deferred` |
 | `CoreOpenNew` | `pump_will_connects`: a pending connect is ready only when its `previous` peer is no longer in `peers` | `stale_puback_during_takeover_with_a_blocked_close_cannot_stop_other_connections`; `takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will` (`runtime_tests.rs`) |
-| `OwnerFrameResult` | `plan_frame_result` (`owner.rs`) | `a_failed_frame_ends_the_connection_of_its_session`: a Failed of another generation or session is absorbed; `qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does` |
+| `OwnerFrameResult` | `plan_frame_result` (`owner.rs`) | `a_failed_frame_leaves_the_end_of_its_connection_to_the_close`: a Failed of another generation or session, or of the bound one, is absorbed; `qos1_complete_write_releases_once_partial_or_wrong_receipt_never_does` |
 | `OwnerClosed` | `Input::ConnectionClosed`; `pop_closing_input` | `copied_lifecycle_effect_and_actual_old_close_cannot_rebind_a_replaced_client_id` (`runtime_tests.rs`, feature `test-hooks`) |
 | `OwnerOpen` | `Input::OpenSessionWillAt` applied | `takeover_waits_for_old_will_admission_and_old_close_cannot_publish_new_will` |
 | `TaskTake`, `TaskReport` | `ConnCore::pop_outgoing_batch`; `Task::push_completion` in `output_turn` | `output_is_confirmed_only_after_all_bytes_are_written` (`net.rs`) |

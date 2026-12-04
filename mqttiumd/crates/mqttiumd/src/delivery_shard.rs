@@ -4344,6 +4344,14 @@ impl EffectSink for ShardSink<'_> {
                     return SubmitResult::Accepted;
                 };
                 let Ok(bytes) = codec::encode_frame_bytes(sess.version, frame) else {
+                    // The failure is terminal for this frame only: the
+                    // connection is closed, and its detach unbinds it.
+                    sess.outgoing.mark_closing();
+                    self.close_notices.push(ShardToCoord::CloseConnection {
+                        generation: connection.generation,
+                        code: "outgoing_encode_failed",
+                        disconnect_reason: None,
+                    });
                     let _ = effect.into_parts();
                     self.emit_frame_failed(connection.generation, id, packet_kind);
                     self.push_terminal(Input::FrameResult {

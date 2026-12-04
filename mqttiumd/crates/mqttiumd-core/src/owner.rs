@@ -4390,31 +4390,25 @@ impl Owner {
         // The receipt of a frame of the current connection is where the
         // next held answer of its session leaves (record 0050): each
         // acknowledgement released brings such a receipt.
+        //
+        // A failed write is terminal for its frame only. The connection
+        // ends when its transport's close is applied (at K >= 1, on a
+        // shard, at the detach fence), after the packets already read
+        // from it: an acknowledgement read before the failure is still
+        // received (MQTT-4.3.2-3, MQTT-4.4.0-1).
         let current = self.connection_of(connection.session) == Some(connection.generation);
         if (failed || completed)
             && let Some((slot, Some(finished))) = ended
         {
-            if failed && current {
-                draft.end(connection.generation)?;
-            } else if current {
+            if completed && current {
                 self.plan_held_release(connection.session, None, draft)?;
             }
             return Ok(Change::End { slot, finished });
         }
-        match self.session_of(connection.generation) {
-            Some(session)
-                if failed && self.sessions.as_slice()[session].id == connection.session =>
-            {
-                draft.end(connection.generation)?;
-                Ok(Change::Unbind { session })
-            }
-            _ => {
-                if current && !failed {
-                    self.plan_held_release(connection.session, None, draft)?;
-                }
-                Ok(Change::Nothing)
-            }
+        if current && !failed {
+            self.plan_held_release(connection.session, None, draft)?;
         }
+        Ok(Change::Nothing)
     }
 
     /// Checks a recovery page against the state and against itself. The

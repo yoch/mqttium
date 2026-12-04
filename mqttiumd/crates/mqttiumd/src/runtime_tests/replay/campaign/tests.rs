@@ -958,10 +958,8 @@ fn a_fenced_will_publication_is_published_before_the_stop() {
 /// A PUBACK the transport routed to its shard, followed on the same
 /// connection by a DISCONNECT the broker took, ends the delivery: the next
 /// resume of the session is not sent the message again (MQTT-4.4.0-1).
-/// Offline family, K = 2, writer in groups of one. Fails until the routed
-/// acknowledgement survives its connection's end.
+/// Offline family, K = 2, writer in groups of one.
 #[test]
-#[ignore = "defect: a PUBACK routed to a shard is lost when its connection ends"]
 fn a_routed_puback_before_a_disconnect_ends_the_delivery() {
     let spec = Spec {
         single: true,

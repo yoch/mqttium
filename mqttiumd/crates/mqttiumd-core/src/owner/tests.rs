@@ -1519,7 +1519,7 @@ fn a_packet_outside_the_subset_closes_its_connection() {
 }
 
 #[test]
-fn a_failed_frame_ends_the_connection_of_its_session() {
+fn a_failed_frame_leaves_the_end_of_its_connection_to_the_close() {
     let frame = |session: u64, generation: u64, progress| Input::FrameResult {
         effect: EffectId {
             epoch: RunEpoch::new(EPOCH),
@@ -1544,7 +1544,16 @@ fn a_failed_frame_ends_the_connection_of_its_session() {
     ] {
         absorbed(&mut world, stale);
     }
-    world.applied(frame(PRODUCER, CONN, FrameProgress::Failed));
+    // A failed write is terminal for its frame only: the connection ends
+    // when its transport's close is applied.
+    absorbed(&mut world, frame(PRODUCER, CONN, FrameProgress::Failed));
+    assert_eq!(
+        world.owner.connection_of(SessionId::new(PRODUCER)),
+        Some(ConnectionGeneration::new(CONN))
+    );
+    world.applied(Input::ConnectionClosed {
+        connection: ConnectionGeneration::new(CONN),
+    });
     assert_eq!(world.owner.connection_of(SessionId::new(PRODUCER)), None);
     assert!(world.outbox().is_empty());
     // The connection is gone: what it still carries is absorbed.
