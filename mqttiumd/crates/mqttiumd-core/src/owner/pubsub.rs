@@ -44,6 +44,9 @@ pub(super) struct RetainedFlight {
     /// owe a scan, and the step names them, also when the commit is known
     /// from a resolution, which names no target.
     targets: alloc::boxed::Box<[(SessionId, Revision)]>,
+    /// The retained PUBLISH it stores: a fenced command is issued again
+    /// from it (record 0071). Its topic and payload are shared, not copied.
+    packet: InboundPacket,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -432,6 +435,15 @@ pub(super) enum Change {
     },
     RetainedDone {
         finished: Finished,
+    },
+    /// A fenced retained QoS 0 command, kept for its reissue at `deadline`.
+    RetainedFenceKept {
+        finished: Finished,
+        deadline: DeadlineToken,
+    },
+    /// The kept command issued again, or dropped (`None`).
+    RetainedReissued {
+        flight: Option<alloc::boxed::Box<RetainedFlight>>,
     },
     Qos0Admit {
         connection: usize,
@@ -844,7 +856,7 @@ fn publish_packet_size(
 fn changed(change: Change) -> super::Change {
     super::Change::Pubsub(change)
 }
-fn blocked() -> Stop {
+pub(super) fn blocked() -> Stop {
     Stop::Need(CapacityNeed {
         resource: Resource::ResultSlots,
         amount: 1,
@@ -1060,6 +1072,42 @@ impl Owner {
                 draft,
             );
         }
+        let Some(flight) = self.retained_qos0_flight(session, origin, packet, draft)? else {
+            return Ok(changed(Change::Qos0Admit {
+                connection,
+                ingress_order,
+                records: alloc::vec::Vec::new(),
+                continuation: None,
+            }));
+        };
+        Ok(changed(Change::RetainedSubmit {
+            connection,
+            flight: alloc::boxed::Box::new(flight),
+        }))
+    }
+    /// Submits the retained QoS 0 command of `packet` from the session at
+    /// `session`, routed at the current revision: the first time, and
+    /// again under a fresh operation after a resolution fenced it. `None`
+    /// once it is dropped for want of fan-out capacity.
+    fn retained_qos0_flight(
+        &self,
+        session: usize,
+        origin: (ConnectionGeneration, u64),
+        packet: &InboundPacket,
+        draft: &mut Draft,
+    ) -> Result<Option<RetainedFlight>, Stop> {
+        let (generation, ingress_order) = origin;
+        let InboundPacket::Publish {
+            topic,
+            payload,
+            expiry,
+            properties,
+            ..
+        } = packet
+        else {
+            return Err(IMPOSSIBLE);
+        };
+        let limits = self.limits.ok_or(IMPOSSIBLE)?;
         let source = &self.sessions.as_slice()[session];
         let selected = match self.route_index.select(
             self.routes.as_slice(),
@@ -1086,12 +1134,7 @@ impl Owner {
                     target: None,
                     reason: Qos0DropReason::CapacityExceeded,
                 })?;
-                return Ok(changed(Change::Qos0Admit {
-                    connection,
-                    ingress_order,
-                    records: alloc::vec::Vec::new(),
-                    continuation: None,
-                }));
+                return Ok(None);
             }
         };
         let operation = self.operation(draft)?;
@@ -1181,24 +1224,22 @@ impl Owner {
             recipe
         };
         let in_flight = self.plan_submission(operation, recipe, Some(payload.clone()), draft)?;
-        Ok(changed(Change::RetainedSubmit {
-            connection,
-            flight: alloc::boxed::Box::new(RetainedFlight {
-                publication,
-                origin: VolatilePublicationId {
-                    source: ConnectionKey {
-                        session: source.id,
-                        generation,
-                    },
-                    ingress_order,
+        Ok(Some(RetainedFlight {
+            publication,
+            origin: VolatilePublicationId {
+                source: ConnectionKey {
+                    session: source.id,
+                    generation,
                 },
-                in_flight,
-                retired: false,
-                targets: selected
-                    .iter()
-                    .map(|target| (target.session, target.revision))
-                    .collect(),
-            }),
+                ingress_order,
+            },
+            in_flight,
+            retired: false,
+            targets: selected
+                .iter()
+                .map(|target| (target.session, target.revision))
+                .collect(),
+            packet: packet.clone(),
         }))
     }
     fn plan_retained_qos0_result(
@@ -1216,6 +1257,11 @@ impl Owner {
         else {
             return Ok(None);
         };
+        // A fenced command kept for its reissue is finished: a late answer
+        // of it is judged as such.
+        if flight.in_flight.phase == CommandPhase::RejectedCertain {
+            return Ok(None);
+        }
         if !flight.in_flight.answers.names(effect) {
             return Ok(Some(super::Change::Nothing));
         }
@@ -1239,6 +1285,28 @@ impl Owner {
                     return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                 }
                 (CommandPhase::Consumed, Some(facts))
+            }
+            // A fenced command never executed, and the retained mutation
+            // is still owed: a clear must remove the previous value
+            // ([MQTT-3.3.1-6]). It is kept in its place, which holds every
+            // later retained mutation behind it, and issued again one
+            // resolution delay later under a fresh operation. Its source's
+            // session gone, it can no longer be admitted: dropped.
+            (
+                Verdict::Transition(CommandPhase::RejectedCertain),
+                StoreOutcome::RejectedCertain(RejectReason::Fenced),
+            ) if !flight.retired => {
+                draft.receipt_consumed = Some(operation);
+                let deadline = self.arm_deadline(draft)?;
+                return Ok(Some(changed(Change::RetainedFenceKept {
+                    finished: Finished::new(
+                        operation,
+                        flight.in_flight.answers.clone(),
+                        CommandPhase::RejectedCertain,
+                        None,
+                    ),
+                    deadline,
+                })));
             }
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
@@ -3577,10 +3645,11 @@ impl Owner {
         let Some(in_flight) = waiting else {
             return Ok(None);
         };
-        if in_flight.phase == CommandPhase::RejectedCertain
-            && let Some(slot) = self.pubsub.deliveries.slot_by_deadline(token)
-        {
-            return self.plan_fenced_delivery_reissue(slot, draft).map(Some);
+        if in_flight.phase == CommandPhase::RejectedCertain {
+            if let Some(slot) = self.pubsub.deliveries.slot_by_deadline(token) {
+                return self.plan_fenced_delivery_reissue(slot, draft).map(Some);
+            }
+            return self.plan_fenced_retained_reissue(draft).map(Some);
         }
         let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
             return Err(IMPOSSIBLE);
@@ -3599,6 +3668,39 @@ impl Owner {
             resolution: Some((deadline, effect)),
             armed: None,
         })))
+    }
+
+    /// Issues the kept fenced retained QoS 0 command again, under a fresh
+    /// operation, routed at the current revision. Nothing retained was
+    /// submitted behind it meanwhile, so it overwrites no newer value. Its
+    /// source's session gone, it is dropped.
+    fn plan_fenced_retained_reissue(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
+        let kept = self.pubsub.retained.as_ref().ok_or(IMPOSSIBLE)?;
+        let source = kept.origin.source;
+        let session = (!kept.retired)
+            .then(|| self.session_by_id.get(&source.session).copied())
+            .flatten();
+        let flight = match session {
+            Some(session) => self.retained_qos0_flight(
+                session,
+                (source.generation, kept.origin.ingress_order),
+                &kept.packet,
+                draft,
+            )?,
+            None => {
+                draft.emit(|| Effect::Qos0Dropped {
+                    origin: Qos0Origin::Volatile {
+                        publication: kept.origin,
+                    },
+                    target: None,
+                    reason: Qos0DropReason::WriteFailed,
+                })?;
+                None
+            }
+        };
+        Ok(changed(Change::RetainedReissued {
+            flight: flight.map(alloc::boxed::Box::new),
+        }))
     }
 
     /// Issues a kept fenced finish or PUBREL readiness again, under a fresh
@@ -4271,6 +4373,18 @@ impl Owner {
                     self.stored_targets_committed(flight.publication, &flight.targets);
                 }
                 self.remember_finished(finished)?;
+            }
+            Change::RetainedFenceKept { finished, deadline } => {
+                let flight = self.pubsub.retained.as_mut().ok_or(stale)?;
+                flight.in_flight.phase = CommandPhase::RejectedCertain;
+                flight.in_flight.deadline = deadline;
+                self.remember_finished(finished)?;
+            }
+            Change::RetainedReissued { flight } => {
+                if self.pubsub.retained.is_none() {
+                    return Err(stale);
+                }
+                self.pubsub.retained = flight.map(|flight| *flight);
             }
             Change::Qos0Admit {
                 connection,

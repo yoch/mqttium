@@ -1726,6 +1726,109 @@ fn retained_qos0_certain_capacity_refusal_is_an_explicit_drop_without_mqtt_credi
     apply(&mut owner, retained_zero(2));
     assert!(owner.pubsub.retained.is_some());
 }
+/// A fenced retained QoS 0 command never executed and its mutation is
+/// still owed: no drop is reported, the command is kept in its place, a
+/// late answer of it changes nothing, and every later retained mutation
+/// waits behind it, QoS 0 or QoS 1 (record 0071). One resolution delay
+/// later it is issued again under a fresh operation, with the same topic
+/// and payload; a second fence keeps it again; its commit frees the place.
+#[test]
+fn retained_qos0_fenced_is_kept_then_issued_again_ahead_of_later_retained_mutations() {
+    let mut owner = world();
+    let (effect, command, _) = pending_retained(&mut owner);
+    let fenced = StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced));
+    let mut operation = command.recipe.operation();
+    let mut effect = effect;
+    let mut operations = vec![operation];
+    for round in 0..2 {
+        let effects = apply(
+            &mut owner,
+            Input::StoreResult {
+                effect,
+                operation,
+                reply: fenced,
+            },
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|(_, e)| matches!(e, Effect::Qos0Dropped { .. })),
+            "fenced_retained_qos0_dropped"
+        );
+        let kept = owner
+            .pubsub
+            .retained
+            .clone()
+            .expect("fenced_retained_qos0_forgotten");
+        assert_eq!(kept.in_flight.phase, CommandPhase::RejectedCertain);
+        assert!(
+            apply(
+                &mut owner,
+                Input::StoreResult {
+                    effect,
+                    operation,
+                    reply: fenced,
+                },
+            )
+            .is_empty(),
+            "late_answer_of_kept_command_acted_on"
+        );
+        assert!(matches!(
+            owner.step_checked(retained_zero(2 + round), TURN),
+            StepOutcome::NeedCapacity { .. }
+        ));
+        let mut qos1 = retained_zero(2 + round);
+        if let Input::Packet {
+            packet: InboundPacket::Publish { qos, packet_id, .. },
+            ..
+        } = &mut qos1
+        {
+            *qos = Qos::AtLeastOnce;
+            *packet_id = Some(InboundPacketId::new(7).unwrap());
+        }
+        assert!(
+            matches!(
+                owner.step_checked(qos1, TURN),
+                StepOutcome::NeedCapacity { .. }
+            ),
+            "retained_qos1_overtook_kept_retained_qos0"
+        );
+        let reissue = apply(
+            &mut owner,
+            Input::Deadline {
+                token: kept.in_flight.deadline().expect("armed"),
+                now: crate::contract::ids::LogicalTime::new(10000),
+            },
+        );
+        let (next_effect, next) = message_command(reissue);
+        let Recipe::RetainedQos0(value) = next.recipe.get() else {
+            panic!("retained_qos0_reissued_as_another_recipe")
+        };
+        assert_eq!(value.topic, bytes(b"retained/value"));
+        assert_eq!(value.payload.length, PayloadBytes::new(5));
+        operation = next.recipe.operation();
+        assert!(
+            !operations.contains(&operation),
+            "reissued_under_a_used_operation"
+        );
+        operations.push(operation);
+        effect = next_effect;
+    }
+    let current = owner.pubsub.retained.clone().unwrap();
+    apply(
+        &mut owner,
+        Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::RetainedQos0Stored {
+                publication: current.publication,
+            })),
+        },
+    );
+    assert!(owner.pubsub.retained.is_none());
+    apply(&mut owner, retained_zero(4));
+    assert!(owner.pubsub.retained.is_some());
+}
 fn product_subscribe() -> Input {
     Input::Packet {
         connection: CONNECTION,

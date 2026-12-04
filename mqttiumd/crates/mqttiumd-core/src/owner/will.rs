@@ -176,6 +176,16 @@ impl Owner {
         {
             return Err(IMPOSSIBLE);
         }
+        // Retained mutations are stored in the order they were admitted:
+        // a retained QoS 0 command the owner holds, which a fence may make
+        // it issue again, goes first (record 0071). The Will is read again
+        // by a later scan.
+        if intent.spec.retain && self.pubsub.retained.is_some() {
+            return Ok(changed(Change::Page {
+                next: read.after,
+                deferred: None,
+            }));
+        }
         let defer = |reason| {
             changed(Change::Page {
                 next,
