@@ -142,12 +142,18 @@ fn stored_for_offline(
 }
 
 /// Resumes `subscribers` with a Receive Maximum of 1 while the writer is
-/// held before each of its turns, an unrelated QoS 1 publication of
-/// `publisher` submitted before each turn is let go: the turn that follows
-/// the reads of their work holds only such a publication, and m0's claims
-/// wait behind it in the store's lane. The session clock then passes m0's
-/// interval and a message-expiry sweep is requested: the store serves it
-/// before the claims, which it refuses. The resumed connections, in order.
+/// held before each of its turns, each let go once as the writer reaches
+/// it. Once one read of their work is left, before a held turn is let go,
+/// one unrelated QoS 1 publication of `publisher` is submitted: it forms
+/// the writer's next turn, so the turn that follows the last read holds
+/// only such a publication, and m0's claims, submitted once the pages are
+/// applied, wait behind it in the store's lane. The turn after a
+/// publication's own is let go without one: a turn formed with the
+/// coordinator's lane empty takes what the shards submitted, a read
+/// included. The runtime is served meanwhile. The session clock then
+/// passes m0's interval and a message-expiry sweep is requested: the
+/// store serves it before the claims, which it refuses. The resumed
+/// connections, in order.
 #[allow(clippy::too_many_arguments)]
 fn resumed_while_m0_claim_waits(
     runtime: &mut Runtime<'_>,
@@ -158,6 +164,8 @@ fn resumed_while_m0_claim_waits(
     publisher: ConnectionGeneration,
     subscribers: &[&[u8]],
 ) -> Vec<TcpStream> {
+    /// The writer's turns a resume may take before its reads are served.
+    const TURNS: u8 = 64;
     std::fs::write(controls.join("journal-work-reads"), []).unwrap();
     let reads_before = work_reads(directory);
     std::fs::write(controls.join("hold-ordinary"), []).unwrap();
@@ -167,34 +175,47 @@ fn resumed_while_m0_claim_waits(
         clients.push(client);
     }
     let deadline = Instant::now() + PATIENCE;
-    let mut packet_id = 10u8;
+    let mut released = 0u8;
+    let mut published = 0u8;
+    // The held turn is the one a publication formed.
+    let mut publication_turn = false;
     loop {
         assert!(Instant::now() < deadline, "{case}: the reads never came");
         let held =
             controls.join("held-ordinary").exists() && !controls.join("release-ordinary").exists();
-        let reads_done = work_reads(directory) >= reads_before + subscribers.len();
-        if held && reads_done {
-            break;
-        }
         if held {
-            packet_id += 1;
-            runtime
-                .packet(publisher, 0x32, vec![0, 1, b'x', 0, packet_id, 0, b'x'])
-                .unwrap();
-            runtime.dispatch().unwrap();
+            let reads = work_reads(directory) - reads_before;
+            if reads >= subscribers.len() {
+                break;
+            }
+            assert!(
+                released < TURNS,
+                "{case}: {TURNS} turns let go before the reads"
+            );
+            released += 1;
+            let publish = reads + 1 == subscribers.len() && !publication_turn;
+            if publish {
+                published += 1;
+                runtime
+                    .packet(
+                        publisher,
+                        0x32,
+                        vec![0, 1, b'x', 0, 10 + published, 0, b'x'],
+                    )
+                    .unwrap();
+                runtime.dispatch().unwrap();
+            }
+            publication_turn = publish;
             std::fs::write(controls.join("release-ordinary"), []).unwrap();
-            continue;
         }
-        if !reads_done {
-            pump(runtime);
-        }
-        thread::sleep(Duration::from_millis(1));
+        pump(runtime);
+        runtime.wake.wait(Duration::from_millis(1));
     }
     // The pages are applied and m0's claims submitted, behind the held turn.
     let settle = Instant::now() + Duration::from_millis(200);
     while Instant::now() < settle {
         pump(runtime);
-        thread::sleep(Duration::from_millis(1));
+        runtime.wake.wait(Duration::from_millis(1));
     }
     clock.set(reading(START + 2_000_000_000));
     runtime.expire_messages().unwrap();
