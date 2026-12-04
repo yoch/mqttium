@@ -125,6 +125,15 @@
       ]
     },
     {
+      "config": "MScanFrontier-session-debt-rewind.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "KnownThroughSound",
+        "NoInvisibleObligation"
+      ]
+    },
+    {
       "config": "MScanFrontier-mut-debt-dropped.cfg",
       "expect": "violation",
       "invariant": "NoInvisibleObligation"
