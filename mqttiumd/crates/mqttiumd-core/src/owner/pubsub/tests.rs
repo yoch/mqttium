@@ -7344,3 +7344,41 @@ fn a_retained_qos0_completion_with_no_target_marks_no_session() {
         );
     }
 }
+
+/// The commit of a retained QoS 0 publication visits each of its targets
+/// (`stored_targets_committed`): the turn pays for them. With the same
+/// owner, a grant enough for a commit with one target refuses one with a
+/// wide fan-out, `NeedCapacity(Work)`, before any change, and hands the
+/// result back intact; a grant for all of them applies it.
+#[test]
+fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
+    let mut owner = world();
+    let (effect, command, flight) = pending_retained(&mut owner);
+    let operation = command.recipe.operation();
+    let input = || Input::StoreResult {
+        effect,
+        operation,
+        reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::RetainedQos0Stored {
+            publication: flight.publication,
+        })),
+    };
+    owner.pubsub.retained.as_mut().unwrap().targets =
+        alloc::boxed::Box::new([(TARGET, Revision::new(1))]);
+    let grant = TurnGrant {
+        work_limit: owner.cost(&input()),
+    };
+    owner.pubsub.retained.as_mut().unwrap().targets = (1..=1024)
+        .map(|n| (SessionId::new(1000 + n), Revision::new(1)))
+        .collect();
+    owner.pubsub.rebuild_indices();
+    match owner.step_checked(input(), grant) {
+        StepOutcome::NeedCapacity { input: back, need, .. } => {
+            assert_eq!(need.resource, Resource::Work);
+            assert_eq!(back, input(), "the result came back changed");
+        }
+        other => panic!("a wide fan-out ran on the grant of one target: {other:?}"),
+    }
+    assert!(owner.pubsub.retained.is_some(), "the flight was taken");
+    apply(&mut owner, input());
+    assert!(owner.pubsub.retained.is_none());
+}

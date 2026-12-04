@@ -612,6 +612,44 @@ mod tests {
             );
         }
     }
+    /// The commit of a Will visits each of its targets
+    /// (`stored_targets_committed`): the turn pays for them. With the same
+    /// owner, a grant enough for a commit with one target refuses one with
+    /// a wide fan-out, `NeedCapacity(Work)`, before any change, and hands
+    /// the result back intact; a grant for all of them applies it.
+    #[test]
+    fn a_committed_will_charges_its_targets_to_the_turn() {
+        let mut owner = world();
+        let mut value = intent(9);
+        value.spec.topic = bytes(b"atelier/capteur/status");
+        let effects = page(&mut owner, &value);
+        let (effect, operation, facts) = submitted(&effects);
+        let input = || Input::StoreResult {
+            effect,
+            operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts.clone())),
+        };
+        owner.wills.flight.as_mut().unwrap().targets =
+            alloc::boxed::Box::new([(SessionId::new(1), Revision::new(1))]);
+        let grant = TurnGrant {
+            work_limit: owner.cost(&input()),
+        };
+        owner.wills.flight.as_mut().unwrap().targets = (1..=1024)
+            .map(|n| (SessionId::new(1000 + n), Revision::new(1)))
+            .collect();
+        match owner.step_checked(input(), grant) {
+            StepOutcome::NeedCapacity {
+                input: back, need, ..
+            } => {
+                assert_eq!(need.resource, Resource::Work);
+                assert_eq!(back, input(), "the result came back changed");
+            }
+            other => panic!("a wide fan-out ran on the grant of one target: {other:?}"),
+        }
+        assert!(owner.will_operation_is_live(operation), "the flight was taken");
+        apply(&mut owner, input());
+        assert!(!owner.will_operation_is_live(operation));
+    }
     #[test]
     fn pending_will_admits_after_source_cleanup_without_a_fabricated_exchange() {
         let mut owner = world();
