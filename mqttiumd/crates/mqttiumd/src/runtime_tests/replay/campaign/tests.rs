@@ -4,11 +4,16 @@ use super::runner::{Mutant, SeedOutcome, campaign, replay_kept, run_seed};
 use super::*;
 
 fn spec(family: Family, k: usize, faults: bool) -> Spec {
-    Spec { family, k, faults }
+    Spec {
+        family,
+        k,
+        faults,
+        undecided: false,
+    }
 }
 
 /// Every family of the campaigns, in the order of `long_campaign`.
-const FAMILIES: [Family; 7] = [
+const FAMILIES: [Family; 8] = [
     Family::PubSub,
     Family::Opens,
     Family::Takeover,
@@ -16,6 +21,7 @@ const FAMILIES: [Family; 7] = [
     Family::Ordered,
     Family::Qos2,
     Family::Offline,
+    Family::Retained,
 ];
 
 /// Where two runs of one seed first differ, with who set each actor's wake
@@ -160,6 +166,7 @@ fn long_campaign() {
     let family = std::env::var("MQTTIUMD_CAMPAIGN_FAMILY").unwrap_or_else(|_| "all".into());
     let k = env_or("MQTTIUMD_CAMPAIGN_K", 0usize);
     let faults = env_or("MQTTIUMD_CAMPAIGN_FAULTS", false);
+    let undecided = env_or("MQTTIUMD_CAMPAIGN_UNDECIDED", false);
     let seeds = std::env::var("MQTTIUMD_CAMPAIGN_SEEDS").unwrap_or_else(|_| "0..100".into());
     let (a, b) = seeds.split_once("..").expect("a..b");
     let seeds = a.parse::<u64>().unwrap()..b.parse::<u64>().unwrap();
@@ -171,13 +178,18 @@ fn long_campaign() {
         Family::Ordered,
         Family::Qos2,
         Family::Offline,
+        Family::Retained,
     ]
     .into_iter()
     .filter(|f| family == "all" || f.name() == family)
     .collect();
     let mut failing = Vec::new();
     for family in families {
-        let (failed, _) = campaign(spec(family, k, faults), seeds.clone());
+        let spec = Spec {
+            undecided,
+            ..spec(family, k, faults)
+        };
+        let (failed, _) = campaign(spec, seeds.clone());
         failing.extend(failed);
     }
     assert!(failing.is_empty(), "failing seeds: {failing:#?}");
