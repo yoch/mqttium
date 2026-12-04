@@ -10672,6 +10672,10 @@ mod expiry_wake;
 mod fenced_end;
 #[path = "runtime_tests/fenced_retained.rs"]
 mod fenced_retained;
+#[path = "runtime_tests/fenced_will.rs"]
+mod fenced_will;
+#[path = "runtime_tests/idle_discovery.rs"]
+mod idle_discovery;
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
 #[path = "runtime_tests/open_resolution.rs"]
