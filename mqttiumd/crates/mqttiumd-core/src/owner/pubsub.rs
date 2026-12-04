@@ -3708,9 +3708,16 @@ impl Owner {
     pub(super) fn mark_session_dirty(&mut self, session: SessionId, rescan: bool) {
         match self.settled_connection(session) {
             Some(generation) => self.pubsub.connections.mark_dirty(generation, rescan),
-            None => {
-                self.pubsub.discovery_owed.insert(session);
-            }
+            None => self.owe_discovery(session),
+        }
+    }
+
+    /// `session`, with no settled connection, owes a scan, if it still
+    /// exists: a retired session owes nothing, and a late result naming it
+    /// must not recreate its mark. O(log S).
+    fn owe_discovery(&mut self, session: SessionId) {
+        if self.session_by_id.contains_key(&session) {
+            self.pubsub.discovery_owed.insert(session);
         }
     }
 
@@ -3724,9 +3731,7 @@ impl Owner {
                 .pubsub
                 .connections
                 .mark_dirty_from(generation, publication),
-            None => {
-                self.pubsub.discovery_owed.insert(session);
-            }
+            None => self.owe_discovery(session),
         }
     }
 
