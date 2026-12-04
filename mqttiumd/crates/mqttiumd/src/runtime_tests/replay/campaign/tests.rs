@@ -748,3 +748,24 @@ fn an_undecided_pubrel_ready_answer_lets_the_broker_rest() {
         outcome.failures
     );
 }
+
+/// Kept seed of the retained family (`s6-uniform/6`, K = 2, no fault,
+/// seed 1): E subscribes, the publisher retains m0, m1 and m2 at QoS 0,
+/// each reaches E through its shard. After the quiet drain no claim may
+/// stay in flight on E's lease: a QoS 0 row counted in the lease when it
+/// was published is never released, since only a finished delivery with
+/// a packet identifier releases one.
+#[test]
+fn a_lease_published_over_a_qos0_row_returns_to_zero_in_flight() {
+    let outcome = run_seed(spec(Family::Retained, 2, false), 1, Mutant::None);
+    assert!(
+        outcome.executed[0]
+            .lines()
+            .any(|l| l.starts_with("read E ") && l.contains("PUBLISH r/b q0 0 m2"))
+    );
+    assert!(
+        outcome.failures.is_empty(),
+        "retained k=2 seed 1: {:?}",
+        outcome.failures
+    );
+}
