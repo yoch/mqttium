@@ -6,15 +6,16 @@
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
-CONSTANTS MaxSessionId, MaxOps, Window, Scenario, AllowCrash, Mutation
+CONSTANTS MaxSessionId, MaxOps, Window, Scenario, AllowCrash, Mutation, Fences
 
 Mutations == {"none", "KeepTerminal", "OldToken", "DeleteOther",
-              "ResumeZero", "DoubleCredit"}
+              "ResumeZero", "DoubleCredit", "ForgetFencedEnd"}
 ASSUME /\ MaxSessionId \in Nat /\ MaxSessionId >= 3
        /\ MaxOps \in Nat /\ MaxOps >= 3
        /\ Window \in Nat /\ Window >= 2
-       /\ Scenario \in {"any", "cleanup"}
+       /\ Scenario \in {"any", "cleanup", "fenced"}
        /\ AllowCrash \in BOOLEAN /\ Mutation \in Mutations
+       /\ Fences \in Nat
 
 Ids == 1..MaxSessionId
 Ops == 1..MaxOps
@@ -31,11 +32,18 @@ Recipes == {NoRecipe}
 NoOutcome == [kind |-> "None", sid |-> 0, retired |-> 0,
               token |-> 0, present |-> FALSE]
 Outcomes == {NoOutcome}
-            \cup [kind : {"Opened", "Closed", "Refused", "Admission"},
+            \cup [kind : {"Opened", "Closed", "Refused", "Admission", "Fenced"},
                    sid : 0..MaxSessionId, retired : 0..MaxSessionId,
                    token : 0..MaxOps, present : BOOLEAN]
 NoCopy == [op |-> 0, sid |-> 0, token |-> 0]
 Copies == [op : 0..MaxOps, sid : 0..MaxSessionId, token : 0..MaxOps]
+\* The explicit end owed to the attachment (sid, token) the client ended,
+\* until a committed operation decides or supersedes it; `parked` while a
+\* fence ended its operation and its reissue waits (record 0071).
+NoDebt == [owed |-> FALSE, sid |-> 0, token |-> 0, parked |-> FALSE, fences |-> 0]
+Debts == [owed : BOOLEAN, sid : 0..MaxSessionId, token : 0..MaxOps,
+          parked : BOOLEAN, fences : 0..Fences]
+Settled(d) == [d EXCEPT !.owed = FALSE, !.sid = 0, !.token = 0, !.parked = FALSE]
 
 VARIABLES
     current, rows, policy, token, revision, nextSession,
@@ -45,7 +53,7 @@ VARIABLES
     consumed, floor, replyCopy,
     epoch, running,
     hCreated, hClosed, hExpired, hExecuted, hConsumed, hWrongClose,
-    hOtherFinished, hFlags
+    hOtherFinished, hFlags, debt
 
 vars == <<current, rows, policy, token, revision, nextSession,
           obligations, inbound, claims, references, exchangeSlots,
@@ -53,7 +61,7 @@ vars == <<current, rows, policy, token, revision, nextSession,
           issued, recipes, receipts, flight, stage, requestAlive,
           consumed, floor, replyCopy, epoch, running,
           hCreated, hClosed, hExpired, hExecuted, hConsumed, hWrongClose,
-          hOtherFinished, hFlags>>
+          hOtherFinished, hFlags, debt>>
 
 Init ==
     /\ current = Source /\ rows = {Other, Source}
@@ -78,6 +86,7 @@ Init ==
     /\ hExecuted = [o \in Ops |-> IF o = 1 THEN 1 ELSE 0]
     /\ hConsumed = {} /\ hWrongClose = FALSE /\ hOtherFinished = FALSE
     /\ hFlags = {}
+    /\ debt = NoDebt
 
 CanIssue == /\ running /\ flight = 0 /\ issued < MaxOps
             /\ issued - floor < Window
@@ -92,6 +101,8 @@ SubmitOpen(clean, expiry) ==
     LET o == issued + 1
         t == IF current = 0 THEN 0 ELSE token[current]
     IN /\ CanIssue /\ OpenChoice(clean, expiry)
+       \* An open of the client waits while its fenced end is parked.
+       /\ ~debt.parked
        /\ issued' = o /\ flight' = o /\ stage' = "Submitted"
        /\ recipes' = [recipes EXCEPT ![o] =
             [kind |-> "Open", sid |-> current, token |-> t,
@@ -103,15 +114,18 @@ SubmitOpen(clean, expiry) ==
                       obligations, inbound, claims, references, exchangeSlots, ownerRows,
                       receipts, consumed, floor, replyCopy, epoch, running,
                       hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                      hWrongClose, hOtherFinished, hFlags>>
+                      hWrongClose, hOtherFinished, hFlags, debt>>
 
 SubmitClose(saved) ==
     LET o == issued + 1
         s == IF saved THEN Source ELSE current
         t == IF saved \/ current = 0 THEN 0 ELSE token[current]
         closeCurrent == ~saved \/ (current = Source /\ token[Source] = 0)
-    IN /\ Scenario = "any" /\ CanIssue
+    IN /\ CanIssue
+       /\ Scenario = "any" \/ (Scenario = "fenced" /\ ~saved)
        /\ saved \/ current # 0
+       \* One explicit end per attachment: the client's, owed until decided.
+       /\ saved \/ ~debt.owed
        /\ issued' = o /\ flight' = o /\ stage' = "Submitted"
        /\ recipes' = [recipes EXCEPT ![o] =
             [kind |-> "Close", sid |-> s, token |-> t,
@@ -126,6 +140,9 @@ SubmitClose(saved) ==
                       receipts, consumed, floor, replyCopy, epoch, running,
                       hCreated, hClosed, hExpired, hExecuted, hConsumed,
                       hWrongClose, hOtherFinished, hFlags>>
+       /\ debt' = IF saved THEN debt
+                ELSE [debt EXCEPT !.owed = TRUE, !.sid = current,
+                                  !.token = token[current]]
 
 GuardMatches(r) ==
     /\ r.sid = current
@@ -182,7 +199,7 @@ CommitOpen ==
        /\ UNCHANGED <<transport, ownerSession, ownerToken, ownerRows, issued,
                       recipes, flight, requestAlive, consumed, floor, replyCopy,
                       epoch, running, hExpired, hConsumed, hWrongClose,
-                      hOtherFinished>>
+                      hOtherFinished, debt>>
 
 CommitClose ==
     LET o == flight
@@ -191,6 +208,9 @@ CommitClose ==
         accept == current # 0 /\ (correct \/ Mutation = "OldToken")
         removed == IF accept THEN {current} ELSE {}
         victims == CleanupTargets(removed)
+        \* The owed end decided (closed or refused), or its session gone.
+        settled == debt.owed /\ ((r.sid = debt.sid /\ r.token = debt.token)
+                                 \/ debt.sid \in removed)
     IN /\ running /\ stage = "Submitted" /\ r.kind = "Close"
        /\ receipts[o] = NoOutcome /\ o > floor
        /\ current' = IF accept THEN 0 ELSE current
@@ -216,6 +236,7 @@ CommitClose ==
                       ownerRows, issued, recipes, flight, requestAlive,
                       consumed, floor, replyCopy, epoch, running,
                       hCreated, hExpired, hConsumed, hOtherFinished>>
+       /\ debt' = IF settled THEN Settled(debt) ELSE debt
 
 ResolveResult ==
     /\ running /\ stage = "Unknown" /\ receipts[flight] # NoOutcome
@@ -226,7 +247,7 @@ ResolveResult ==
                    issued, recipes, receipts, flight, requestAlive,
                    consumed, floor, replyCopy, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                   hWrongClose, hOtherFinished, hFlags>>
+                   hWrongClose, hOtherFinished, hFlags, debt>>
 
 ApplyResult ==
     LET o == flight
@@ -234,6 +255,9 @@ ApplyResult ==
         attach == outcome.kind = "Opened" /\ requestAlive
                   /\ outcome.sid = current /\ current # 0
                   /\ outcome.token = token[current]
+        \* A fence ended the owed end's operation, not the end itself.
+        fencedEnd == /\ outcome.kind = "Fenced" /\ debt.owed
+                     /\ outcome.sid = debt.sid /\ outcome.token = debt.token
     IN /\ running /\ stage = "Known"
        /\ transport' = (transport \/ attach)
        /\ ownerSession' = IF attach THEN current
@@ -248,6 +272,8 @@ ApplyResult ==
                       recipes, receipts, floor, replyCopy, epoch, running,
                       hCreated, hClosed, hExpired, hExecuted,
                       hWrongClose, hOtherFinished, hFlags>>
+       /\ debt' = IF fencedEnd /\ Mutation # "ForgetFencedEnd"
+                    THEN [debt EXCEPT !.parked = TRUE] ELSE debt
 
 EndPendingTransport ==
     /\ Scenario = "any" /\ requestAlive
@@ -258,7 +284,7 @@ EndPendingTransport ==
                    issued, recipes, receipts, flight, stage,
                    consumed, floor, replyCopy, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                   hWrongClose, hOtherFinished, hFlags>>
+                   hWrongClose, hOtherFinished, hFlags, debt>>
 
 SaveReply ==
     /\ Scenario = "any" /\ stage = "Known" /\ replyCopy = NoCopy
@@ -270,7 +296,7 @@ SaveReply ==
                    issued, recipes, receipts, flight, stage, requestAlive,
                    consumed, floor, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                   hWrongClose, hOtherFinished, hFlags>>
+                   hWrongClose, hOtherFinished, hFlags, debt>>
 
 ReplayReply ==
     /\ Scenario = "any" /\ replyCopy # NoCopy
@@ -283,7 +309,7 @@ ReplayReply ==
                    issued, recipes, receipts, flight, stage, requestAlive,
                    consumed, floor, replyCopy, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                   hWrongClose, hOtherFinished>>
+                   hWrongClose, hOtherFinished, debt>>
 
 ResolveAdmission ==
     /\ running /\ floor = 0 /\ 1 \notin consumed
@@ -296,7 +322,7 @@ ResolveAdmission ==
                    issued, recipes, receipts, flight, stage, requestAlive,
                    floor, replyCopy, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted,
-                   hWrongClose, hOtherFinished, hFlags>>
+                   hWrongClose, hOtherFinished, hFlags, debt>>
 
 CollectPrefix ==
     LET o == floor + 1
@@ -309,7 +335,7 @@ CollectPrefix ==
                       transport, ownerSession, ownerToken, ownerRows,
                       issued, flight, stage, requestAlive, replyCopy, epoch,
                       running, hCreated, hClosed, hExpired, hExecuted,
-                      hConsumed, hWrongClose, hOtherFinished, hFlags>>
+                      hConsumed, hWrongClose, hOtherFinished, hFlags, debt>>
 
 ReplayCommand(o) ==
     /\ o <= issued
@@ -326,7 +352,7 @@ FinishOther ==
                    ownerRows, issued, recipes, receipts, flight, stage,
                    requestAlive, consumed, floor, replyCopy, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                   hWrongClose, hFlags>>
+                   hWrongClose, hFlags, debt>>
 
 Crash ==
     /\ AllowCrash /\ Scenario = "any" /\ running /\ epoch = 1
@@ -341,6 +367,8 @@ Crash ==
                    issued, recipes, receipts, flight, consumed, floor,
                    replyCopy, epoch, hCreated, hClosed, hExpired, hExecuted,
                    hConsumed, hWrongClose, hOtherFinished, hFlags>>
+    \* The retry intent is volatile: recovery has its own policy.
+    /\ debt' = Settled(debt)
 
 OpenEpoch ==
     LET expected == {s \in Active(current) : policy[s] = "Zero"}
@@ -365,7 +393,7 @@ OpenEpoch ==
        /\ UNCHANGED <<nextSession, transport, ownerSession, ownerToken,
                       issued, recipes, receipts, flight, stage, requestAlive,
                       consumed, floor, replyCopy, hCreated, hExecuted,
-                      hConsumed, hWrongClose, hOtherFinished>>
+                      hConsumed, hWrongClose, hOtherFinished, debt>>
 
 DuplicateOpenEpoch ==
     /\ AllowCrash /\ running /\ epoch = 2
@@ -379,7 +407,43 @@ DuplicateOpenEpoch ==
                    issued, recipes, receipts, flight, stage, requestAlive,
                    consumed, floor, replyCopy, epoch, running,
                    hCreated, hClosed, hExpired, hExecuted, hConsumed,
-                   hWrongClose, hOtherFinished>>
+                   hWrongClose, hOtherFinished, debt>>
+
+\* A resolution fences the owed end's operation before it executes: the
+\* store is certain it never will.
+FenceEnd ==
+    LET o == flight
+        r == recipes[o]
+    IN /\ running /\ debt.fences < Fences /\ stage = "Submitted"
+       /\ r.kind = "Close" /\ receipts[o] = NoOutcome /\ o > floor
+       /\ receipts' = [receipts EXCEPT ![o] =
+            [kind |-> "Fenced", sid |-> r.sid, retired |-> 0,
+             token |-> r.token, present |-> FALSE]]
+       /\ stage' = "Unknown"
+       /\ debt' = [debt EXCEPT !.fences = @ + 1]
+       /\ UNCHANGED <<current, rows, policy, token, revision, nextSession,
+                      obligations, inbound, claims, references, exchangeSlots,
+                      transport, ownerSession, ownerToken, ownerRows,
+                      issued, recipes, flight, requestAlive,
+                      consumed, floor, replyCopy, epoch, running,
+                      hCreated, hClosed, hExpired, hExecuted, hConsumed,
+                      hWrongClose, hOtherFinished, hFlags>>
+
+\* The parked end issued again under a fresh operation, with its guard.
+ReissueEnd ==
+    LET o == issued + 1
+    IN /\ debt.parked /\ CanIssue
+       /\ issued' = o /\ flight' = o /\ stage' = "Submitted"
+       /\ recipes' = [recipes EXCEPT ![o] =
+            [kind |-> "Close", sid |-> debt.sid, token |-> debt.token,
+             clean |-> FALSE, expiry |-> "Zero"]]
+       /\ debt' = [debt EXCEPT !.parked = FALSE]
+       /\ UNCHANGED <<current, rows, policy, token, revision, nextSession,
+                      obligations, inbound, claims, references, exchangeSlots,
+                      transport, ownerSession, ownerToken, ownerRows,
+                      receipts, requestAlive, consumed, floor, replyCopy,
+                      epoch, running, hCreated, hClosed, hExpired, hExecuted,
+                      hConsumed, hWrongClose, hOtherFinished, hFlags>>
 
 Idle == UNCHANGED vars
 Next ==
@@ -399,8 +463,17 @@ Next ==
     \/ Crash
     \/ OpenEpoch
     \/ DuplicateOpenEpoch
+    \/ FenceEnd
+    \/ ReissueEnd
     \/ Idle
 Spec == Init /\ [][Next]_vars
+\* Fair scheduling and eventual store progress: every enabled step of the
+\* owner and of the store happens; a fence is the adversary's, bounded by
+\* `Fences`.
+FairSpec == /\ Spec
+            /\ WF_vars(CommitClose) /\ WF_vars(ResolveResult)
+            /\ WF_vars(ApplyResult) /\ WF_vars(ReissueEnd)
+            /\ WF_vars(ResolveAdmission) /\ WF_vars(CollectPrefix)
 
 TypeOK ==
     /\ current \in 0..MaxSessionId /\ rows \subseteq Ids
@@ -419,6 +492,7 @@ TypeOK ==
     /\ hCreated \subseteq Ids /\ hClosed \subseteq Ids /\ hExpired \subseteq Ids
     /\ hExecuted \in [Ops -> 0..2] /\ hConsumed \subseteq Ops
     /\ hWrongClose \in BOOLEAN /\ hOtherFinished \in BOOLEAN
+    /\ debt \in Debts
     /\ hFlags \subseteq {"ResumedToZero", "ZeroTakeoverFresh", "UnknownSurvivedClosure",
                          "OldCloseRejected", "OldReplyIgnored", "DuplicateOpeningPreservedZero"}
 SessionRowsBounded == /\ Cardinality(rows) <= Capacity
@@ -449,6 +523,15 @@ NoReexecution == \A o \in Ops : hExecuted[o] <= 1
 ReceiptWindowBounded == /\ issued - floor <= Window
                         /\ Cardinality(consumed) <= Window
                         /\ Cardinality({o \in Ops : receipts[o] # NoOutcome}) <= Window
+\* The owed end survives every fence: while it is owed, its operation is
+\* in flight or the end is parked for its reissue.
+DebtRetained == debt.owed /\ running =>
+    \/ debt.parked
+    \/ /\ flight # 0 /\ recipes[flight].kind = "Close"
+       /\ recipes[flight].sid = debt.sid /\ recipes[flight].token = debt.token
+\* Under fair scheduling and eventual store progress, the owed end is
+\* eventually decided or superseded by a committed operation.
+DebtDecided == debt.owed ~> ~debt.owed
 NoCleanupWitness ==
     ~ /\ nextSession = MaxSessionId + 1
       /\ Cardinality(hCreated) > Capacity

@@ -124,9 +124,33 @@ Authentic correlated results, serial durable session cuts, atomic SQLite
 transactions and non-reused causal identifiers are assumptions. Corrupted
 reads, writer transport, Outbox reservations, shared-page byte budgets, full
 receipt collection and other business transitions stay with their existing
-tests/models. `Idle` permits no progress and no fairness is assumed. TLC
+tests/models. `Idle` permits no progress and `Spec` assumes no fairness;
+only `FairSpec`, for the fenced ends, does. TLC
 safety/non-vacuity is not the512-cycle product test, a crash experiment or a
 universal proof over all possible executions.
+
+## Fenced session ends
+
+Record [0071](../../docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md)
+decides an undecided store answer by a resolution that may fence the
+operation: the store is then certain it never executes. A fence ends the
+operation, not the intent. `debt` is the explicit end owed to the attachment
+`(sid, token)` the client ended (`SubmitClose(FALSE)`), until a committed
+operation decides it (`CommitClose` of its recipe, closed or refused) or
+supersedes it (a commit that removes its session). `FenceEnd` is the
+adversary's resolution of the end's operation before it executes, at most
+`Fences` times: eventual store progress. `ApplyResult` of the fenced answer
+parks the end, and `ReissueEnd` issues it again under a fresh operation with
+the same guard. An open of the client waits while its end is parked. The
+retry intent is volatile: `Crash` drops it, and recovery has its own policy
+(record 0034). The mutation `ForgetFencedEnd` is the released behaviour: the
+fenced answer is consumed and the end forgotten, the owner idle with the end
+still owed.
+
+`DebtRetained` is the safety form: while an end is owed, its operation is in
+flight or the end is parked. `DebtDecided` is its liveness under `FairSpec`
+(weak fairness of the owner's and the store's steps, fences bounded): an owed
+end is eventually decided or superseded.
 
 ## Invariants and expected outcomes
 
@@ -139,6 +163,7 @@ universal proof over all possible executions.
 | `NoZeroAfterRestart` | Every Zero session selected at actual startup is absent after that cut and cannot resurrect. |
 | `UnknownResultsRetained`, `ClosedPrefixConsumed` | A removed source does not erase unresolved receipts, and retirement cannot cross an unconsumed result. |
 | `NoReexecution`, `ReceiptWindowBounded` | Same operation cannot execute twice; held results/consumption state are limited by the finite span. |
+| `DebtRetained`, `DebtDecided` | An owed session end survives every fence of its operation, and is eventually decided or superseded. |
 
 | Configuration | Expected result |
 | - | - |
@@ -150,6 +175,10 @@ universal proof over all possible executions.
 | `mut-delete-other` | Violate `OtherResponsibilityPreserved`: cleanup cancels another destination's obligation. |
 | `mut-resume-zero` | Violate `NoZeroAfterRestart`: actual startup keeps a prior-process Zero session. |
 | `mut-double-credit` | Violate `CreditsExact`: cleanup returns one reference twice. |
+| `fenced` | All invariants and `DebtRetained` pass over the `safety` bounds with one fence of a session end. |
+| `live` | `DebtDecided` holds under `FairSpec`: an explicit end fenced twice is issued again twice, then decided. |
+| `mut-forget-fenced-end` | Violate `DebtRetained`: the fenced end is forgotten while still owed. |
+| `live-forget-fenced-end` | `DebtDecided` violated (liveness): under the same fairness the forgotten end is never decided. |
 
 The runner must observe the exact invariant named by each negative
 configuration. Syntax errors, another invariant, timeout or incomplete
@@ -182,7 +211,7 @@ Rust replay is registered as a refinement. Gaps remain explicit below.
 | `CommitOpen` | Store compares expected SessionId/token; resume preserves business revision and replacement needs no extra active slot. | Store `lifecycle_replay_and_attachment_cas_preserve_business_state`, `replacement_at_the_full_session_quota_reuses_only_its_own_slot`; safety/cleanup configurations. |
 | `CommitClose` | Atomic destination-only removal and exact payload-reference/exchange-slot cleanup. | Store `loaded_termination_cancels_only_its_target_and_keeps_shared_payloads`; cardinality regressions `memory_session_cycles_do_not_retain_terminal_history`, `sqlite_session_cycles_do_not_retain_terminal_history`; terminal/other/credit mutants. |
 | `ResolveResult` | ResolveAndFence returns the same OperationId terminal facts. | Core `unknown_closure_keeps_capacity_and_resolves_the_same_operation`; genuine lost writer outcomes remain separate system evidence. |
-| `ApplyResult` | Correlated known result updates owner/cache before CONNACK and retains a dead-request guard. | Core `a_new_ephemeral_session_ends_and_releases_the_owner_slot`, `closing_an_unknown_open_survives_eviction_from_the_closed_generation_ring`; safety/startup configurations. |
+| `ApplyResult` | Correlated known result updates owner/cache before CONNACK and retains a dead-request guard; a fenced end's answer parks the end. | Core `a_new_ephemeral_session_ends_and_releases_the_owner_slot`, `closing_an_unknown_open_survives_eviction_from_the_closed_generation_ring`; safety/startup configurations. |
 | `EndPendingTransport` | Pending request cancellation survives closed-generation ring eviction. | Core `closing_an_unknown_open_survives_eviction_from_the_closed_generation_ring`; actual sockets remain a runtime/system obligation. |
 | `SaveReply` | A test retains an authentic already correlated response. | Safety/startup configurations; product retention/duplication is an explicit system injection, not synthesized by a different operation. |
 | `ReplayReply` | An old response cannot acquire a newer flight's OperationId or attachment. | Core `unknown_closure_keeps_capacity_and_resolves_the_same_operation` checks an old duplicate after application; replay after another incarnation must also be received by the system suite. |
@@ -190,7 +219,9 @@ Rust replay is registered as a refinement. Gaps remain explicit below.
 | `CollectPrefix` | Receipt consumer advances only a contiguous consumed prefix. | Store `receipted_ephemeral_cycles_collect_without_reusing_session_or_attachment_identities`; the independent receipt-closure model checks the detailed floor contract. |
 | `ReplayCommand` | Retained canonical receipt or compact retired floor prevents old-operation execution. | Store `lifecycle_replay_and_attachment_cas_preserve_business_state`, `receipted_ephemeral_cycles_collect_without_reusing_session_or_attachment_identities`; exact recipe and retired-result checks remain distinct. |
 | `FinishOther` | Guarded Finish on the surviving destination returns its last ref independently of the source's deletion. | Store `loaded_termination_cancels_only_its_target_and_keeps_shared_payloads` terminates the surviving obligations and checks final zero counters. |
-| `Crash` | Old process connections disappear while durable objects/receipt guards survive. | Startup configuration; store reopen/failed-commit tests do not replace the separate real-process SIGKILL witnesses. |
+| `Crash` | Old process connections disappear while durable objects/receipt guards survive; a parked end is volatile and lost. | Startup configuration; store reopen/failed-commit tests do not replace the separate real-process SIGKILL witnesses. |
 | `OpenEpoch` | A genuinely new epoch removes Zero sessions before grant and recovery. | Store `only_an_actual_epoch_open_expires_zero_sessions_and_commit_failure_is_atomic`; `mut-resume-zero`. |
 | `DuplicateOpenEpoch` | An already-opened epoch response does not repeat zero-expiry cleanup. | Store `only_an_actual_epoch_open_expires_zero_sessions_and_commit_failure_is_atomic` creates a current-epoch Zero session before repeating the opener; startup configuration. |
+| `FenceEnd` | A resolution fences an end's operation before it executes (`RejectedCertain(Fenced)`). | Owner `owner/sessions.rs:plan_session_result` keeps the fenced end (`Change::Fenced`); runtime `runtime_tests/fenced_end.rs` fences ends through the real writer, two fences in a row; `mut-forget-fenced-end`, `live-forget-fenced-end`. |
+| `ReissueEnd` | The parked end issued again under a fresh operation after the resolution delay, its guard against a changed session checked; an open of the client waits for it. | Owner `owner/sessions.rs:plan_session_deadline` and `owner/sessions.rs:plan_fenced_reissue`, `owner/sessions.rs:plan_session_open` (`end_fenced`); runtime `a_will_end_on_loss_fenced_twice_publishes_the_will_once`, `a_normal_disconnect_fenced_twice_publishes_no_will`, `a_fenced_detach_is_issued_again_instead_of_stopping_the_broker`; `fenced`, `live`. |
 | `Idle` | No fairness, timing or useful-progress assumption. | Every configuration;512-cycle public-client capacity recovery remains system evidence. |

@@ -1,7 +1,7 @@
 {
   "module": "MSessionLifecycle.tla",
   "status": "specification",
-  "summary": "Finite explicit session lifecycle: attachment CAS, monotone incarnation identities, zero/infinite policy, target-only atomic cleanup, bounded physical rows and retained unknown receipts.",
+  "summary": "Finite explicit session lifecycle: attachment CAS, monotone incarnation identities, zero/infinite policy, target-only atomic cleanup, bounded physical rows and retained unknown receipts; a session end a fence ended is kept and issued again until decided or superseded (record 0071).",
   "issues": [
     648
   ],
@@ -48,6 +48,32 @@
       ]
     },
     {
+      "config": "MSessionLifecycle-fenced.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "SessionRowsBounded",
+        "SessionIdentitiesMonotone",
+        "BusinessRevisionStable",
+        "ActiveMetadata",
+        "CreditsExact",
+        "OtherResponsibilityPreserved",
+        "NoStaleClose",
+        "NoZeroAfterRestart",
+        "OwnerReadyAuthentic",
+        "UnknownResultsRetained",
+        "ClosedPrefixConsumed",
+        "NoReexecution",
+        "ReceiptWindowBounded",
+        "DebtRetained"
+      ]
+    },
+    {
+      "config": "MSessionLifecycle-live.cfg",
+      "expect": "pass",
+      "property": "DebtDecided"
+    },
+    {
       "config": "MSessionLifecycle-reach-cleanup.cfg",
       "expect": "violation",
       "invariant": "NoCleanupWitness"
@@ -76,6 +102,16 @@
       "config": "MSessionLifecycle-mut-double-credit.cfg",
       "expect": "violation",
       "invariant": "CreditsExact"
+    },
+    {
+      "config": "MSessionLifecycle-mut-forget-fenced-end.cfg",
+      "expect": "violation",
+      "invariant": "DebtRetained"
+    },
+    {
+      "config": "MSessionLifecycle-live-forget-fenced-end.cfg",
+      "expect": "liveness",
+      "property": "DebtDecided"
     }
   ]
 }
