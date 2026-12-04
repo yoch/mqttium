@@ -8,6 +8,8 @@ use mqttiumd_contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, Open
 use mqttiumd_contract::packet::Qos;
 use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroUsize;
+use std::thread;
+use std::time::Instant;
 
 /// A delivery shard worker built by hand, driven by the test: nothing runs
 /// its loop. The ends of its lanes are kept so that none reads as closed.
@@ -2483,6 +2485,223 @@ fn pages_set_aside_keep_their_read_credit() {
         high_water <= limits.in_flight,
         "{high_water} pages read or held for {} read credits",
         limits.in_flight
+    );
+    socket.close();
+}
+
+/// The MQTT frames `client` reads within `within`: first byte and body.
+fn frames_read(client: &mut TcpStream, within: Duration) -> Vec<(u8, Vec<u8>)> {
+    use std::io::Read;
+    client
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let deadline = Instant::now() + within;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 512];
+    while Instant::now() < deadline {
+        match client.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(_) => {}
+        }
+    }
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let first = bytes[at];
+        let (mut length, mut shift, mut i) = (0usize, 0, at + 1);
+        loop {
+            let byte = bytes[i];
+            length |= usize::from(byte & 0x7f) << shift;
+            shift += 7;
+            i += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        frames.push((first, bytes[i..i + length].to_vec()));
+        at = i + length;
+    }
+    frames
+}
+
+/// A quiet persistent session does not pin the payload cache: A, detached
+/// with a QoS 1 delivery of six bytes not acknowledged, its payload in a
+/// cache of eight, stays offline; B's page of six bytes applies, A's
+/// payload evicted (the store holds it). A resumes, its read hands the
+/// row back, and A receives its delivery again with its packet
+/// identifier, DUP and payload.
+#[test]
+fn a_detached_session_does_not_pin_the_payload_cache() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_with("detached-payload", PayloadBytes::new(8));
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let a = SessionId::new(1);
+    let b = SessionId::new(2);
+    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a, b]);
+    let (Some(&a_load), Some(&b_load)) = (loads.get(&a), loads.get(&b)) else {
+        panic!("the attaches read {loads:?}");
+    };
+    reply
+        .send(Response::Work {
+            effect: a_load,
+            session: a,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::with_capacity(0).unwrap(),
+                next: None,
+            }),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+
+    // A's delivery, claimed inline and sent, holds six bytes of the eight.
+    let source = LogicalOwnerId::new(0);
+    let a_generation = ConnectionGeneration::new(11);
+    let pi = OutboundPacketId::new(1).unwrap();
+    let claim = DelegatedClaim {
+        delivery: DeliveryId {
+            publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+            index: 0,
+        },
+        target: a,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+        packet_id: pi,
+        generation: a_generation,
+    };
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim,
+        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
+        payload: SharedBytes::copy_from(b"aaaaaa", 1024).unwrap(),
+        properties: None,
+    });
+    worker.drain_pending_inline().unwrap();
+    let first = frames_read(&mut client, Duration::from_millis(200));
+    assert!(
+        first
+            .iter()
+            .any(|(kind, body)| kind & 0xf8 == 0x30 && body.ends_with(b"aaaaaa")),
+        "A's delivery was not sent: {first:x?}"
+    );
+
+    // A goes offline, its delivery not acknowledged.
+    let completed = Arc::<AtomicBool>::default();
+    commands
+        .send(CoordToShard::Detach {
+            connection: ConnectionKey {
+                session: a,
+                generation: a_generation,
+            },
+            dirty_seq: 2,
+            completed: Arc::clone(&completed),
+        })
+        .unwrap();
+    let pass_until = |worker: &mut DeliveryShardWorker, done: &dyn Fn(&DeliveryShardWorker) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !done(worker) && Instant::now() < deadline {
+            let _ = worker.pass().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        done(worker)
+    };
+    assert!(
+        pass_until(&mut worker, &|w| w.owner.connection_of(a).is_none()),
+        "A was never detached"
+    );
+
+    // B's page, six bytes, arrives while A stays offline.
+    let b_item = work_item(incarnation, epoch, b, 2, b"bbbbbb");
+    reply
+        .send(Response::Work {
+            effect: b_load,
+            session: b,
+            result: one_page(&b_item),
+        })
+        .unwrap();
+    let mut seen = Vec::new();
+    let claimed_b = |seen: &mut Vec<OwnedEffect>, requests: &crate::wake::LaneReceiver<Request>| {
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request {
+                seen.push(effect);
+            }
+        }
+        seen.iter().any(|effect| matches!(effect.effect(), Effect::Persist { command }
+            if matches!(command.recipe.get(), Recipe::ClaimDelivery(c) if c.delivery == b_item.delivery)))
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !claimed_b(&mut seen, &requests) && Instant::now() < deadline {
+        let _ = worker.pass().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        claimed_b(&mut seen, &requests),
+        "B's page waits for bytes that offline A holds"
+    );
+
+    // A resumes: its read hands its row back, and A receives it again.
+    commands
+        .send(CoordToShard::Attach {
+            session: a,
+            revision: Revision::new(1),
+            generation: ConnectionGeneration::new(21),
+            receive_maximum: 4,
+            maximum_packet_size: 1024,
+            version: Version::V5,
+            outgoing: socket.outgoing_handle(),
+            lease: InlineClaimLease::new(),
+            dirty_seq: 3,
+        })
+        .unwrap();
+    let mut a_read = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while a_read.is_none() && Instant::now() < deadline {
+        let _ = worker.pass().unwrap();
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && let Effect::LoadWork { session, .. } = effect.effect()
+                && *session == a
+            {
+                a_read = Some(effect.id());
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let a_read = a_read.expect("A's resumption was never read");
+    let mut a_item = work_item(incarnation, epoch, a, 1, b"aaaaaa");
+    a_item.claim = Some(mqttiumd_contract::pubsub::DeliveryClaim {
+        operation: claim.claim_operation,
+        packet_id: pi,
+        started: false,
+        await_pubcomp: false,
+    });
+    reply
+        .send(Response::Work {
+            effect: a_read,
+            session: a,
+            result: one_page(&a_item),
+        })
+        .unwrap();
+    for _ in 0..50 {
+        let _ = worker.pass().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let again = frames_read(&mut client, Duration::from_millis(300));
+    assert!(
+        again.iter().any(|(kind, body)| *kind == 0x3a
+            && body.starts_with(&[0, 1, b't', 0, 1])
+            && body.ends_with(b"aaaaaa")),
+        "A did not receive its delivery again, DUP, packet identifier 1: {again:x?}"
     );
     socket.close();
 }
