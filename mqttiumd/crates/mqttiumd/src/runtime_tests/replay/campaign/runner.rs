@@ -380,7 +380,13 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     for (client_id, payloads) in &stored {
         let mut seen = BTreeSet::new();
         for payload in payloads {
-            if !seen.insert(payload) {
+            // Each SUBSCRIBE owes the retained values again (MQTT-3.3.1-9):
+            // a retained payload may be owed once per subscription.
+            let retained = wire
+                .publications
+                .iter()
+                .any(|p| p.retain && p.payload == *payload);
+            if !seen.insert(payload) && !retained {
                 violations.push(format!(
                     "the store holds two obligations of {payload} for {client_id}"
                 ));
@@ -891,7 +897,15 @@ fn resume_oracle(wire: &Wire, violations: &mut Vec<String>, reached: &mut BTreeS
         else {
             continue;
         };
-        if next.connack.is_none_or(|(_, present, _)| !present)
+        // A clean start sent between them, answered or not (a stop may
+        // have overtaken its CONNACK), may have discarded the session.
+        let next_opened = next.open.map(|(_, _, at)| at).unwrap_or_default();
+        let cleaned = handles_of(wire, &handle.client_id).iter().any(|(_, h)| {
+            h.open
+                .is_some_and(|(clean, _, at)| clean && at > opened && at < next_opened)
+        });
+        if cleaned
+            || next.connack.is_none_or(|(_, present, _)| !present)
             || next.left.is_some()
             || next.eof
             || next.open.is_some_and(|(clean, _, _)| clean)
