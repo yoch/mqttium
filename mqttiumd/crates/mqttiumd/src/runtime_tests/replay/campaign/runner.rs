@@ -30,7 +30,7 @@ pub(in super::super) enum Mutant {
 }
 
 /// The named transitions a campaign records per seed.
-pub(super) const TRANSITIONS: [&str; 36] = [
+pub(super) const TRANSITIONS: [&str; 38] = [
     "group of more than one committed",
     "undecided answer",
     "resolution applied",
@@ -67,6 +67,8 @@ pub(super) const TRANSITIONS: [&str; 36] = [
     "publisher resumed before its PUBREC",
     "publisher resumed after its PUBREC",
     "packet id reused after its exchange completed",
+    "a resolution's answer lost",
+    "retained value read on subscribe",
 ];
 
 /// What one seed did.
@@ -94,6 +96,8 @@ struct Planted;
 impl Drop for Planted {
     fn drop(&mut self) {
         LIFECYCLE_FAULT.with(|planted| planted.borrow_mut().take());
+        STORE_FAULT.with(|planted| planted.borrow_mut().take());
+        STORE_FAULT_FIRED.with(|fired| fired.borrow_mut().clear());
         WRITER_STEPS.with(|seam| seam.borrow_mut().take());
         super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(false));
         crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(false));
@@ -165,8 +169,14 @@ fn one_run(
     world.borrow_mut().feed = None;
     // A lifecycle fault fires once, in the run that planted it, or never.
     let unfired = LIFECYCLE_FAULT.with(|planted| planted.borrow_mut().take());
+    STORE_FAULT.with(|planted| planted.borrow_mut().take());
     {
         let mut wire = wire.borrow_mut();
+        wire.store_fired = STORE_FAULT_FIRED
+            .with(|fired| std::mem::take(&mut *fired.borrow_mut()))
+            .into_iter()
+            .map(|(fired, _)| fired)
+            .collect();
         let planted: Vec<String> = wire
             .planted
             .iter()
@@ -244,6 +254,7 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         family: Family::Reopen,
         k: spec.k,
         faults: false,
+        undecided: false,
     };
     let _planted_again = Planted;
     if mutant == Mutant::LoseQos1AtReopen {
@@ -283,6 +294,7 @@ pub(super) fn replay_kept(
                 family: Family::Reopen,
                 k: spec.k,
                 faults: false,
+                undecided: false,
             }
         };
         let run = one_run(&dir.0, spec, seed, Some(text), (&[], carried), Mutant::None);
@@ -380,6 +392,9 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     acknowledged_oracle(&wire, &mut violations, &mut outcome.transitions);
     connack_oracle(&wire, &state, &mut violations);
     delivery_oracle(&wire, &stored, &mut violations);
+    obligation_oracle(&wire, &stored, &mut violations);
+    refused_oracle(&wire, &mut violations);
+    retained_oracle(&wire, &state, &mut violations);
     foreign_oracle(&wire, &mut violations);
     store_oracle(&wire, &state, &mut violations);
     if let Some(Err(left)) = &wire.quiescence {
@@ -537,6 +552,16 @@ fn delivery_oracle(
             {
                 continue;
             }
+            // An UNSUBSCRIBE sent before the publication was acknowledged
+            // may have been applied first.
+            if let Some((unsubscribed, _)) = subscription.unsubscribed
+                && (publication.will
+                    || publication
+                        .acked
+                        .is_none_or(|(_, acked)| acked >= unsubscribed))
+            {
+                continue;
+            }
             let client_id = &subscription.client_id;
             let handle = &wire.handles[&subscription.handle];
             let persistent = handle.open.is_some_and(|(_, p, _)| p);
@@ -585,6 +610,165 @@ fn delivery_oracle(
                     publication.payload
                 ));
             }
+        }
+    }
+}
+
+/// No invisible obligation: what the store holds, after the quiet drain,
+/// for a client id whose last connection resumed or created its session
+/// and is still open was sent on that connection (MQTT-4.5.0-1, MQTT-4.3.3-2).
+fn obligation_oracle(
+    wire: &Wire,
+    stored: &BTreeMap<String, Vec<String>>,
+    violations: &mut Vec<String>,
+) {
+    for (client_id, payloads) in stored {
+        let Some((name, last)) = handles_of(wire, client_id).last().copied() else {
+            continue;
+        };
+        if last.left.is_some() || last.eof || last.connack.is_none_or(|(reason, _, _)| reason != 0)
+        {
+            continue;
+        }
+        for payload in payloads {
+            let sent = last.frames.iter().any(|(_, frame)| match frame {
+                Frame::Publish { payload: p, .. } => p == payload,
+                Frame::Pubrel { pid } => wire
+                    .inbound2
+                    .get(&(client_id.clone(), payload.clone()))
+                    .is_some_and(|(exchange, _, _)| exchange == pid),
+                _ => false,
+            });
+            if !sent {
+                violations.push(format!(
+                    "the store holds {payload} for {client_id}, whose connection {name} is open, and it was not sent there after the drain"
+                ));
+            }
+        }
+    }
+}
+
+/// A publication refused to its publisher (a PUBACK or PUBREC of reason
+/// 0x80 or more) is not delivered: the broker did not accept it
+/// (MQTT-3.4.2.1, MQTT-3.5.2.1).
+fn refused_oracle(wire: &Wire, violations: &mut Vec<String>) {
+    for publication in &wire.publications {
+        let Some((reason, _)) = publication.acked else {
+            continue;
+        };
+        if reason < 0x80 || publication.payload.is_empty() {
+            continue;
+        }
+        for (name, handle) in &wire.handles {
+            if handle.frames.iter().any(
+                |(_, f)| matches!(f, Frame::Publish { payload: p, .. } if *p == publication.payload),
+            ) {
+                violations.push(format!(
+                    "{name} read {}, refused to its publisher with {reason:#04x}",
+                    publication.payload
+                ));
+            }
+        }
+    }
+}
+
+/// Whether a publication's processing by the broker is known to precede
+/// client event `at`: its answer read before `at`, or a later
+/// publication's of the same connection.
+fn processed_before(wire: &Wire, index: usize, at: u64) -> bool {
+    let publication = &wire.publications[index];
+    wire.publications[index..].iter().any(|later| {
+        later.handle == publication.handle
+            && !later.will
+            && later.acked.is_some_and(|(_, acked)| acked < at)
+    })
+}
+
+/// The retained value a subscription finds (MQTT-3.3.1-9, MQTT-3.3.1-10):
+/// a connection that subscribed and is still open reads, with RETAIN
+/// set, the value its topic held when the SUBSCRIBE was sent, when no
+/// other retained publication of that topic was in flight around it.
+/// The store, at the stop, holds the last value of each topic acknowledged
+/// to its publisher.
+fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>) {
+    let topics: BTreeSet<&str> = wire
+        .publications
+        .iter()
+        .filter(|p| p.retain)
+        .map(|p| p.topic.as_str())
+        .collect();
+    for subscription in &wire.subscriptions {
+        let Some((reason, granted)) = subscription.granted else {
+            continue;
+        };
+        let handle = &wire.handles[&subscription.handle];
+        if reason >= 0x80 || handle.left.is_some() || handle.eof {
+            continue;
+        }
+        if subscription
+            .unsubscribed
+            .is_some_and(|(at, _)| at < granted)
+        {
+            continue;
+        }
+        for topic in &topics {
+            if !matches(&subscription.filter, topic) {
+                continue;
+            }
+            let mut value = None;
+            let mut ambiguous = false;
+            for (index, publication) in wire.publications.iter().enumerate() {
+                if !publication.retain || publication.topic != *topic || publication.sent > granted
+                {
+                    continue;
+                }
+                if processed_before(wire, index, subscription.sent) {
+                    value = Some(publication);
+                } else {
+                    ambiguous = true;
+                }
+            }
+            let Some(value) = value.filter(|_| !ambiguous) else {
+                continue;
+            };
+            if value.payload.is_empty() || value.acked.is_some_and(|(r, _)| r >= 0x80) {
+                continue;
+            }
+            let read = handle.frames.iter().any(|(_, f)| {
+                matches!(f, Frame::Publish { payload: p, retain: true, .. } if *p == value.payload)
+            });
+            if !read {
+                violations.push(format!(
+                    "{} subscribed to {} after {} was retained on {topic} and did not read it",
+                    subscription.handle, subscription.filter, value.payload
+                ));
+            }
+        }
+    }
+    for topic in &topics {
+        let Some(last) = wire
+            .publications
+            .iter()
+            .rfind(|p| p.retain && p.topic == *topic)
+        else {
+            continue;
+        };
+        let Some((reason, _)) = last.acked else {
+            continue;
+        };
+        if reason >= 0x80 {
+            continue;
+        }
+        let held = state.retained.get(topic.as_bytes()).and_then(|record| {
+            let publication = state.publications.get(&record.publication)?;
+            let payload = state.payloads.get(&publication.payload)?;
+            Some(String::from_utf8_lossy(&payload.bytes).into_owned())
+        });
+        let expected = (!last.payload.is_empty()).then(|| last.payload.clone());
+        if held != expected {
+            violations.push(format!(
+                "the store retains {held:?} on {topic}, {expected:?} acknowledged last"
+            ));
         }
     }
 }
@@ -783,7 +967,11 @@ fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
     reads.sort_by_key(|(at, name, _, _)| (*at, (*name).clone()));
     for (_, name, handle, frame) in reads {
         if let Frame::Publish {
-            payload, qos, dup, ..
+            payload,
+            qos,
+            dup,
+            retain: false,
+            ..
         } = frame
             && *qos >= 1
             && !seen.insert((handle.client_id.clone(), payload.clone()))
@@ -862,6 +1050,7 @@ fn store_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>)
                     && h.connack.is_none_or(|(_, _, at)| at > subscription.sent)
             });
             if &subscription.client_id != client_id
+                || subscription.unsubscribed.is_some()
                 || !subscription
                     .granted
                     .is_some_and(|(reason, _)| reason < 0x80)
@@ -1020,6 +1209,9 @@ fn transitions(
             if matches!(frame, Frame::Publish { dup: true, .. }) {
                 reached.insert("redelivered with DUP");
             }
+            if matches!(frame, Frame::Publish { retain: true, .. }) {
+                reached.insert("retained value read on subscribe");
+            }
             let published_before_open = wire
                 .publications
                 .iter()
@@ -1035,6 +1227,22 @@ fn transitions(
         .any(|p| p.acked.is_some_and(|(r, _)| r == 0x10))
     {
         reached.insert("no matching subscribers");
+    }
+    for fired in &wire.store_fired {
+        let mode = match fired.fault {
+            LifecycleFault::LoseAnswer => "lost",
+            LifecycleFault::Withhold => "withheld",
+        };
+        reached.insert(intern(format!("undecided {} ({mode})", fired.label)));
+        if let Some(answer) = fired.resolutions.iter().rfind(|a| **a != "lost") {
+            reached.insert(intern(format!(
+                "undecided {} ({mode}) resolved {answer}",
+                fired.label
+            )));
+        }
+        if fired.resolutions.contains(&"lost") {
+            reached.insert("a resolution's answer lost");
+        }
     }
     if wire.fired.iter().any(|f| f.starts_with("refuse-result")) {
         reached.insert("capacity refusal applied");
@@ -1131,6 +1339,22 @@ fn transitions(
     }
 }
 
+/// A transition name built at run time, kept for the coverage table.
+fn intern(name: String) -> &'static str {
+    thread_local! {
+        static NAMES: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+    }
+    NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        if let Some(known) = names.get(name.as_str()) {
+            return *known;
+        }
+        let leaked: &'static str = Box::leak(name.into_boxed_str());
+        names.insert(leaked);
+        leaked
+    })
+}
+
 // ---- campaigns ------------------------------------------------------------
 
 /// Where a failing seed's schedules are written: `MQTTIUMD_CAMPAIGN_DIR`,
@@ -1148,8 +1372,10 @@ fn persist(spec: &Spec, outcome: &SeedOutcome) -> String {
     let dir = failure_dir();
     let _ = std::fs::create_dir_all(&dir);
     let name = format!(
-        "{}-k{}-seed{}.replay",
+        "{}{}{}-k{}-seed{}.replay",
         spec.family.name(),
+        if spec.faults { "-faults" } else { "" },
+        if spec.undecided { "-undecided" } else { "" },
         spec.k,
         outcome.seed
     );
@@ -1206,10 +1432,11 @@ pub(super) fn campaign(spec: Spec, seeds: std::ops::Range<u64>) -> (Vec<Failing>
         }
     }
     eprintln!(
-        "campaign {} k={} faults={} seeds {}..{}: {} failing, {:.1}s",
+        "campaign {} k={} faults={} undecided={} seeds {}..{}: {} failing, {:.1}s",
         spec.family.name(),
         spec.k,
         spec.faults,
+        spec.undecided,
         seeds.start,
         seeds.end,
         failing.len(),
