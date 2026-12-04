@@ -357,7 +357,7 @@
     {
       "decision": "0071",
       "path": "docs/decisions/0071-undecided-store-answers-and-session-open-resolution.md",
-      "sha256": "6e4adf24e61e6eb6760c72732b11ed2af6d3050ff66b8b5641fa5d83658ff675"
+      "sha256": "6274d01c7e10472e89994ffd7957b13932b84f44c0aaee9a08f9d30a998e7278"
     },
     {
       "decision": "0073",

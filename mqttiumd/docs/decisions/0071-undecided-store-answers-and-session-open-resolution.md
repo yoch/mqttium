@@ -210,6 +210,13 @@ operation was for. The rule implemented since:
   QoS 0 mutation not committed is lost, like any QoS 0 message. An orderly
   shutdown that ends with a session end still owed reports itself
   incomplete.
+- **A Will publication is read again at a retry deadline.** A fenced
+  `WillPublication`, like one the store refused for a decided reason, is
+  read again from the Will inventory one `resolution_delay` later and
+  admitted under a fresh `OperationId`; one deadline serves every deferred
+  Will, the store publishes only a Pending Will and removes it in the same
+  transaction, so the Will is published once, and the inventory is read
+  only while a read is owed, not periodically.
 
 The four-preparation bound of a fenced inbound release (record
 [0013](0013-broker-behaviours-left-open.md), behaviour 4) is unchanged: beyond
@@ -251,9 +258,11 @@ mutation `ForgetFencedEnd` is the released behaviour.
   - Runtime tests in `crates/mqttiumd/src/runtime_tests/fenced_end.rs` (two
     fences in a row then a commit, before and after a reopen; a fenced
     `Detach`), `crates/mqttiumd/src/runtime_tests/fenced_retained.rs` (a
-    fenced retained clear), and the core tests of
+    fenced retained clear), `crates/mqttiumd/src/runtime_tests/fenced_will.rs`
+    (a fenced Will publication), and the core tests of
     `crates/mqttiumd-core/src/owner/pubsub/tests.rs` and
-    `crates/mqttiumd-core/src/owner/sessions.rs`.
+    `crates/mqttiumd-core/src/owner/sessions.rs` and
+    `crates/mqttiumd-core/src/owner/will.rs`.
 
 ## Consequences
 
