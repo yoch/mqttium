@@ -811,7 +811,13 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
         assert_eq!(
             qos0_drops(directory),
             0,
-            "a message was dropped for the output queue of a connected subscriber"
+            "a message was dropped for the output queue of a connected subscriber: {:?}",
+            std::fs::read_to_string(directory.join("events.jsonl"))
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("\"qos0_dropped\""))
+                .take(4)
+                .collect::<Vec<_>>()
         );
         assert!(
             runtime.peers[&subscriber].closing().is_none(),
