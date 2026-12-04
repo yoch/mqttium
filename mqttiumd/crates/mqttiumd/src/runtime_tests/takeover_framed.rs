@@ -263,3 +263,29 @@ fn a_framed_disconnect_is_applied_before_a_takeover_with_one_ordinary_place() {
         );
     });
 }
+
+/// A malformed fixed header framed before the takeover: the old
+/// connection's refusal is recorded and answered as on the ordinary path
+/// (DISCONNECT 0x81), not turned into a takeover close (0x8e).
+#[test]
+fn a_refusal_framed_before_a_takeover_keeps_its_cause_and_reason() {
+    with_runtime(128, |runtime, _| {
+        let mut world = world(runtime);
+        // A non-canonical Remaining Length.
+        framed(runtime, &mut world, &[0xc0, 0x80, 0], 1);
+        let old = world.old;
+        let (_, _client) = connect_again(runtime);
+        let cause = runtime
+            .peers
+            .get(&old)
+            .and_then(|peer| peer.closing())
+            .map(|(code, _)| code);
+        let (header, body) = served_frame(runtime, &mut world.old_client);
+        assert_eq!(
+            (header, body.first().copied()),
+            (0xe0, Some(0x81)),
+            "the refusal is answered with the reason of a takeover"
+        );
+        assert_eq!(cause, Some("malformed_header"));
+    });
+}
