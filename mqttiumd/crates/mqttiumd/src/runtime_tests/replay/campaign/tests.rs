@@ -705,7 +705,11 @@ fn a_fenced_session_end_after_a_normal_disconnect_never_publishes_the_will() {
         "{:?}",
         outcome.faults
     );
-    assert!(outcome.executed[0].lines().any(|l| l.starts_with("leave W")));
+    assert!(
+        outcome.executed[0]
+            .lines()
+            .any(|l| l.starts_with("leave W"))
+    );
     assert!(
         outcome.failures.is_empty(),
         "will+undecided k=0 seed 78: {:?}",
