@@ -3470,12 +3470,6 @@ impl Owner {
         let mut inline_claims = InlineClaimPlans::None;
         let dirty_targets;
         let recipe = if *retain || expiry.is_some() {
-            // Retained mutations are stored in the order they were
-            // admitted: a retained QoS 0 command the owner holds, which a
-            // fence may make it issue again, goes first (record 0071).
-            if *retain && self.pubsub.retained.is_some() {
-                return Err(pubsub::blocked());
-            }
             let retain_targets = if *retain {
                 let mut iter = selected.iter();
                 crate::contract::retained::RetainMask::from_predicate(selected.len(), |_| {
@@ -3485,6 +3479,12 @@ impl Owner {
             } else {
                 crate::contract::retained::RetainMask::EMPTY
             };
+            // Retained mutations are stored in the order they were
+            // admitted: a retained QoS 0 command the owner holds, which a
+            // fence may make it issue again, goes first (record 0071).
+            if *retain && self.pubsub.retained.is_some() {
+                return Err(pubsub::blocked());
+            }
             let retained = crate::contract::retained::RetainedPublication {
                 admission,
                 retain_targets,
