@@ -608,7 +608,11 @@ fn a_fenced_session_end_still_publishes_the_will() {
             .transitions
             .contains("undecided will-end (withheld) resolved RejectedCertain")
     );
-    assert!(outcome.executed[0].lines().any(|l| l.starts_with("shut W ")));
+    assert!(
+        outcome.executed[0]
+            .lines()
+            .any(|l| l.starts_with("shut W "))
+    );
     assert!(
         outcome.failures.is_empty(),
         "offline+undecided k=0 seed 130: {:?}",
