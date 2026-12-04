@@ -764,7 +764,10 @@ fn qos0_drops(directory: &Path) -> usize {
 /// once the broker has taken each one. No message may be dropped for the
 /// queue of the subscriber, and they leave in the order of their
 /// publication. The broker leaves `RESERVE` places of the queue to
-/// acknowledgements and to QoS 1 and 2 publications.
+/// acknowledgements and to QoS 1 and 2 publications. The subscriber is
+/// silent throughout and negotiates no Keep Alive: on a slow disk the
+/// burst outlasts one and a half times a Keep Alive, whose close is
+/// `a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window`.
 fn burst_reaches_a_subscriber_whose_output_is_held(
     client: &'static [u8],
     publish: impl Fn(&mut Runtime<'_>, ConnectionGeneration, &mut TcpStream, u16),
@@ -776,7 +779,9 @@ fn burst_reaches_a_subscriber_whose_output_is_held(
     // a window may hold half of the volatile queue, which has its size.
     with_runtime(4096, |runtime, directory| {
         let (subscriber, mut reader) = peer(runtime);
-        runtime.connect(subscriber, connect_packet(client)).unwrap();
+        let mut connect = connect_packet(client);
+        connect.keep_alive = 0;
+        runtime.connect(subscriber, connect).unwrap();
         until(runtime, |r| r.session_requests.is_empty());
         assert_eq!(read_frame(&mut reader).0, 0x20);
         runtime
@@ -898,6 +903,108 @@ fn durable_publications_to_a_qos0_subscription_wait_for_its_output() {
             assert_eq!(served_frame(runtime, writer).0, 0x40);
         },
     );
+}
+
+/// The counterpart of the burst tests' Keep Alive zero: a subscriber that
+/// negotiated a Keep Alive of 10 s and stays silent past one and a half
+/// times it is closed for it (MQTT-3.1.2-22), output held or not, and the
+/// consumed QoS 0 frames its output held are reported dropped, each for
+/// its closed connection. The delivery beyond the window was never
+/// consumed and is not dropped.
+#[test]
+fn a_silent_subscriber_past_its_keep_alive_drops_its_held_qos0_window() {
+    use mqttiumd_core::owner::QOS0_CONSUMED_WINDOW;
+    let messages = u16::try_from(QOS0_CONSUMED_WINDOW).unwrap() + 1;
+    with_runtime(4096, |runtime, directory| {
+        let (subscriber, mut reader) = peer(runtime);
+        let connect = connect_packet(b"silent-consumed");
+        assert_eq!(connect.keep_alive, 10);
+        runtime.connect(subscriber, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut reader).0, 0x20);
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut reader).0, 0x90);
+        let (publisher, mut writer) = peer(runtime);
+        runtime
+            .connect(publisher, connect_packet(b"silent-publisher"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut writer).0, 0x20);
+        until(runtime, |r| {
+            r.inflight.is_empty() && r.inputs.is_empty() && r.frames.is_empty()
+        });
+        // The clock stands still: only the advance below makes S silent.
+        let clock = crate::mono::Frozen::at(crate::mono::now());
+        let (lane, held) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        let _original = std::mem::replace(
+            &mut runtime.peers.get_mut(&subscriber).unwrap().io.outgoing,
+            lane.into(),
+        );
+        for index in 0..messages {
+            let [high, low] = (index + 1).to_be_bytes();
+            let [first, second] = index.to_be_bytes();
+            runtime
+                .packet(
+                    publisher,
+                    0x32,
+                    vec![0, 1, b't', high, low, 0, first, second],
+                )
+                .unwrap();
+            until(runtime, |r| r.inputs.is_empty() && r.inflight.is_empty());
+            assert_eq!(served_frame(runtime, &mut writer).0, 0x40);
+        }
+        for _ in 0..40 {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            held.try_iter().count(),
+            QOS0_CONSUMED_WINDOW,
+            "one window of frames is held, the next delivery waits"
+        );
+        assert_eq!(qos0_drops(directory), 0);
+        assert!(runtime.peers[&subscriber].closing().is_none());
+        // The publisher speaks; S has been silent longer than 15 s.
+        clock.advance(Duration::from_secs(16));
+        runtime.packet(publisher, 0xc0, vec![]).unwrap();
+        until(runtime, |r| {
+            r.peers
+                .get(&subscriber)
+                .is_none_or(|p| p.closing().is_some())
+                && qos0_drops(directory) == QOS0_CONSUMED_WINDOW
+        });
+        if let Some(closing) = runtime.peers.get(&subscriber).and_then(|p| p.closing()) {
+            assert_eq!(closing.0, "keep_alive");
+        }
+        assert!(
+            runtime
+                .peers
+                .get(&publisher)
+                .is_some_and(|p| p.closing().is_none())
+        );
+        let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+        let reasons: Vec<String> = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|e| e["kind"] == "qos0_dropped")
+            .map(|e| {
+                e["details"]["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec!["connection_closed".to_owned(); QOS0_CONSUMED_WINDOW]
+        );
+        assert!(
+            journal.lines().any(|line| line.contains("keep_alive")),
+            "the close is journalled as a Keep Alive close"
+        );
+    });
 }
 
 #[test]
