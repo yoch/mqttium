@@ -2824,7 +2824,12 @@ impl Generator {
             .as_ref()
             .and_then(|runtime| runtime.timers.values().min().copied())
             .into_iter()
-            .chain(world.shards.iter().filter_map(SteppedShard::first_timer_for_test))
+            .chain(
+                world
+                    .shards
+                    .iter()
+                    .filter_map(SteppedShard::first_timer_for_test),
+            )
             .filter(|due| *due > crate::mono::now())
             .min();
         if self.undecided
