@@ -936,12 +936,13 @@ fn a_refused_claim_of_an_expired_copy_lets_the_next_delivery_go() {
 }
 
 /// A Will whose publication command was withheld, then fenced by its
-/// resolution, is published while the run lasts, not only after a restart:
-/// here the drain passes with the Will deferred and the subscriber never
-/// reads it (MQTT-3.1.2-8, ADR 0034). Fails until a fenced Will
-/// publication is tried again.
+/// resolution, is published while the run lasts (MQTT-3.1.2-8, ADR 0034).
+/// The product finds the deferred Will again by its 100 ms Will discovery,
+/// which arms no timer: the campaign's drain, which advances only to armed
+/// timers, stops first. It passes once a deferred Will has a retry deadline
+/// of its own.
 #[test]
-#[ignore = "defect: a fenced Will publication is deferred until the next restart"]
+#[ignore = "depends on a retry deadline for a deferred Will: the drain does not model the 100 ms Will discovery"]
 fn a_fenced_will_publication_is_published_before_the_stop() {
     let spec = Spec {
         undecided: true,
@@ -952,6 +953,26 @@ fn a_fenced_will_publication_is_published_before_the_stop() {
     assert!(
         outcome.failures.is_empty(),
         "seed 410: {:?}",
+        outcome.failures
+    );
+}
+
+/// A PUBACK the transport routed to its shard, followed on the same
+/// connection by a DISCONNECT the broker took, ends the delivery: the next
+/// resume of the session is not sent the message again (MQTT-4.4.0-1).
+/// Offline family, K = 2, writer in groups of one. Fails until the routed
+/// acknowledgement survives its connection's end.
+#[test]
+#[ignore = "defect: a PUBACK routed to a shard is lost when its connection ends"]
+fn a_routed_puback_before_a_disconnect_ends_the_delivery() {
+    let spec = Spec {
+        single: true,
+        ..spec(Family::Offline, 2, true)
+    };
+    let outcome = run_seed(spec, 119, Mutant::None);
+    assert!(
+        outcome.failures.is_empty(),
+        "seed 119: {:?}",
         outcome.failures
     );
 }
