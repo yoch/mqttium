@@ -5221,7 +5221,8 @@ impl Runtime<'_> {
     /// have acknowledged is sent again with DUP. The applied packets are a
     /// prefix: it ends at the first one that would wait (a business packet
     /// held for capacity, a publication behind its window, a SUBSCRIBE
-    /// being served), at a transport event, or once the connection closes.
+    /// being served, a packet other than DISCONNECT without two ordinary
+    /// input places), at a transport event, or once the connection closes.
     #[cold]
     #[inline(never)]
     fn apply_framed_before_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
@@ -5253,8 +5254,10 @@ impl Runtime<'_> {
             observed,
         }) = framed.pop_front()
         {
+            // A DISCONNECT queues no ordinary input: the end it records
+            // takes the closing lane, as the takeover's own close would.
             if self.peers.get(&old).is_none_or(waits)
-                || self.ordinary_room() < 2
+                || (first >> 4 != 14 && self.ordinary_room() < 2)
                 || (business_header(first) && self.business_waits(old))
             {
                 break;
