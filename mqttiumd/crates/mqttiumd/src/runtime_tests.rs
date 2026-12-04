@@ -10713,6 +10713,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 mod immediate_reply;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
+#[path = "runtime_tests/session_debt.rs"]
+mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
 #[cfg(feature = "model-trace")]
