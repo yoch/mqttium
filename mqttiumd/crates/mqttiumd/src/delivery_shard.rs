@@ -773,6 +773,13 @@ impl SteppedShard {
         self.exit.as_ref()
     }
 
+    /// The earliest deadline the shard's owner armed, if any.
+    pub(crate) fn first_timer_for_test(&self) -> Option<Instant> {
+        self.worker
+            .as_ref()
+            .and_then(|worker| worker.timers.values().min().copied())
+    }
+
     /// The committed inline claims the shard holds in `pending_inline`.
     pub(crate) fn pending_inline_for_test(&self) -> usize {
         self.worker
