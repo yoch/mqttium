@@ -17,6 +17,8 @@ fn a_seed_runs_to_the_same_schedule_twice_and_its_kept_text_replays_to_itself() 
         (spec(Family::Takeover, 0, false), 0..2),
         (spec(Family::Will, 2, false), 0..2),
         (spec(Family::PubSub, 2, true), 0..3),
+        (spec(Family::Ordered, 2, true), 0..3),
+        (spec(Family::Qos2, 0, true), 0..3),
     ] {
         for seed in seeds {
             let first = run_seed(spec, seed, Mutant::None);
@@ -74,7 +76,7 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 /// The long campaign: `MQTTIUMD_CAMPAIGN_FAMILY` (pubsub, opens,
-/// takeover, will or all), `MQTTIUMD_CAMPAIGN_K` (0 or 2),
+/// takeover, will, ordered, qos2 or all), `MQTTIUMD_CAMPAIGN_K` (0 or 2),
 /// `MQTTIUMD_CAMPAIGN_FAULTS` (true or false) and
 /// `MQTTIUMD_CAMPAIGN_SEEDS` (`a..b`).
 #[test]
@@ -91,6 +93,8 @@ fn long_campaign() {
         Family::Opens,
         Family::Takeover,
         Family::Will,
+        Family::Ordered,
+        Family::Qos2,
     ]
     .into_iter()
     .filter(|f| family == "all" || f.name() == family)

@@ -111,6 +111,13 @@ pub(super) enum Family {
     Will,
     /// The reopen of a store: each persistent session resumes and drains.
     Reopen,
+    /// One publisher's stream of QoS 1 messages on one topic to a
+    /// persistent subscriber with a small Receive Maximum, the publisher
+    /// sending the next one before the answer to the last.
+    Ordered,
+    /// QoS 2 exchanges in both directions, the subscriber and the
+    /// publisher each leaving in the middle of one and resuming it.
+    Qos2,
 }
 
 impl Family {
@@ -121,6 +128,8 @@ impl Family {
             Self::Takeover => "takeover",
             Self::Will => "will",
             Self::Reopen => "reopen",
+            Self::Ordered => "ordered",
+            Self::Qos2 => "qos2",
         }
     }
 }
@@ -140,6 +149,8 @@ enum Op {
         clean: bool,
         persistent: bool,
         will: Option<(String, String)>,
+        /// The Receive Maximum asked, none for the default.
+        receive_max: Option<u16>,
     },
     Subscribe {
         filter: String,
@@ -148,7 +159,13 @@ enum Op {
     Publish {
         topic: String,
         qos: u8,
+        /// It takes the packet identifier of an exchange of its client id
+        /// that completed, as soon as one has.
+        reuse: bool,
     },
+    /// A resumed session sends again what its QoS 2 exchanges left
+    /// undone: the PUBLISH not answered, with DUP, or the PUBREL.
+    Resume,
     /// DISCONNECT, reason 0x00 (the Will discarded).
     Leave,
     /// The client shuts its socket with no DISCONNECT.
@@ -163,6 +180,8 @@ enum Start {
     AfterDone(usize),
     /// Once script `n` has its CONNACK 0x00.
     AfterConnected(usize),
+    /// Once script `n` has a SUBACK granting a subscription.
+    AfterSubscribed(usize),
 }
 
 /// The actions of one client connection, in order.
@@ -172,6 +191,12 @@ struct Script {
     client_id: String,
     start: Start,
     ops: Vec<Op>,
+    /// The script sends its next publication before the answer to the
+    /// last: it waits for its PUBACKs only at its end.
+    pipelined: bool,
+    /// The script leaves only once it acknowledged a delivery, or once
+    /// the scripts that do not wait for it are done.
+    ack_before_leave: bool,
 }
 
 fn open(persistent: bool) -> Op {
@@ -179,6 +204,7 @@ fn open(persistent: bool) -> Op {
         clean: false,
         persistent,
         will: None,
+        receive_max: None,
     }
 }
 
@@ -208,6 +234,7 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 publisher.push(Op::Publish {
                     topic: topic(rng),
                     qos: qos(rng),
+                    reuse: false,
                 });
             }
             if rng.chance(1, 2) {
@@ -219,6 +246,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                     client_id: "s".into(),
                     start: Start::Now,
                     ops: sub,
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
                 Script {
                     name: "P".into(),
@@ -229,6 +258,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         Start::Now
                     },
                     ops: publisher,
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
             ];
             // A subscriber that left comes back, or stays away until the
@@ -239,6 +270,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                     client_id: "s".into(),
                     start: Start::AfterDone(0),
                     ops: vec![open(true)],
+                    pipelined: false,
+                    ack_before_leave: false,
                 });
             }
             scripts
@@ -253,6 +286,7 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         persistent: rng.chance(3, 4),
                         will: (index == 0 && rng.chance(1, 2))
                             .then(|| ("w/a".to_owned(), "will-a".to_owned())),
+                        receive_max: None,
                     }];
                     if rng.chance(1, 2) {
                         ops.push(Op::Subscribe {
@@ -264,6 +298,7 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         ops.push(Op::Publish {
                             topic: topic(rng),
                             qos: qos(rng),
+                            reuse: false,
                         });
                     }
                     Script {
@@ -271,6 +306,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         client_id: name.to_lowercase(),
                         start: Start::Now,
                         ops,
+                        pipelined: false,
+                        ack_before_leave: false,
                     }
                 })
                 .collect()
@@ -287,6 +324,7 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 first.push(Op::Publish {
                     topic: "t/a".into(),
                     qos: 1,
+                    reuse: false,
                 });
             }
             let mut publisher = vec![open(false)];
@@ -294,6 +332,7 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 publisher.push(Op::Publish {
                     topic: "t/a".into(),
                     qos: qos(rng),
+                    reuse: false,
                 });
             }
             vec![
@@ -302,6 +341,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                     client_id: "a".into(),
                     start: Start::Now,
                     ops: first,
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
                 Script {
                     name: "A2".into(),
@@ -317,7 +358,10 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         clean: rng.chance(1, 3),
                         persistent: true,
                         will: None,
+                        receive_max: None,
                     }],
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
                 Script {
                     name: "P".into(),
@@ -328,6 +372,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         Start::Now
                     },
                     ops: publisher,
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
             ]
         }
@@ -336,11 +382,13 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 clean: false,
                 persistent: false,
                 will: Some(("w/x".into(), "will-w".into())),
+                receive_max: None,
             }];
             if rng.chance(1, 2) {
                 will.push(Op::Publish {
                     topic: "w/y".into(),
                     qos: qos(rng),
+                    reuse: false,
                 });
             }
             will.push(if rng.chance(3, 4) {
@@ -360,6 +408,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                             qos: 1,
                         },
                     ],
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
                 Script {
                     name: "W".into(),
@@ -370,6 +420,8 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                         Start::Now
                     },
                     ops: will,
+                    pipelined: false,
+                    ack_before_leave: false,
                 },
             ]
         }
@@ -381,9 +433,185 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 client_id: id.clone(),
                 start: Start::Now,
                 ops: vec![open(true)],
+                pipelined: false,
+                ack_before_leave: false,
             })
             .collect(),
+        Family::Ordered => ordered_workload(rng),
+        Family::Qos2 => qos2_workload(rng),
     }
+}
+
+/// The ordered family: a persistent subscriber with Receive Maximum 1, 2
+/// or the default, which may leave and resume; a publisher that sends two
+/// to four QoS 1 messages, most on one topic, most often without waiting
+/// for each answer.
+fn ordered_workload(rng: &mut Rng) -> Vec<Script> {
+    let receive_max = [Some(1), Some(1), Some(2), None][rng.below(4)];
+    let mut sub = vec![
+        Op::Open {
+            clean: false,
+            persistent: true,
+            will: None,
+            receive_max,
+        },
+        Op::Subscribe {
+            filter: if rng.chance(1, 2) { "o/t" } else { "o/#" }.into(),
+            qos: 1,
+        },
+    ];
+    let resumes = rng.chance(1, 2);
+    if resumes {
+        sub.push(if rng.chance(1, 2) {
+            Op::Leave
+        } else {
+            Op::Close
+        });
+    }
+    let mut publisher = vec![open(rng.chance(1, 2))];
+    for _ in 0..2 + rng.below(3) {
+        publisher.push(Op::Publish {
+            topic: if rng.chance(4, 5) { "o/t" } else { "o/u" }.into(),
+            qos: 1,
+            reuse: false,
+        });
+    }
+    let mut scripts = vec![
+        Script {
+            name: "S".into(),
+            client_id: "s".into(),
+            start: Start::Now,
+            ops: sub,
+            pipelined: false,
+            ack_before_leave: rng.chance(3, 4),
+        },
+        Script {
+            name: "P".into(),
+            client_id: "p".into(),
+            start: if rng.chance(3, 4) {
+                Start::AfterSubscribed(0)
+            } else {
+                Start::AfterConnected(0)
+            },
+            ops: publisher,
+            pipelined: rng.chance(3, 4),
+            ack_before_leave: false,
+        },
+    ];
+    if resumes {
+        scripts.push(Script {
+            name: "S2".into(),
+            client_id: "s".into(),
+            start: Start::AfterDone(0),
+            ops: vec![Op::Open {
+                clean: false,
+                persistent: true,
+                will: None,
+                receive_max: if rng.chance(3, 4) { receive_max } else { None },
+            }],
+            pipelined: false,
+            ack_before_leave: false,
+        });
+    }
+    scripts
+}
+
+/// The QoS 2 family: a persistent subscriber of QoS 2 with Receive
+/// Maximum 1, 2 or the default, which may leave in the middle of an
+/// exchange and resume; a persistent publisher of one to three QoS 2
+/// messages, which may leave in the middle of an exchange, resume it, and
+/// publish again with the packet identifier of a completed exchange.
+fn qos2_workload(rng: &mut Rng) -> Vec<Script> {
+    let receive_max = [Some(1), Some(2), None][rng.below(3)];
+    let mut sub = vec![
+        Op::Open {
+            clean: false,
+            persistent: true,
+            will: None,
+            receive_max,
+        },
+        Op::Subscribe {
+            filter: "q/t".into(),
+            qos: 2,
+        },
+    ];
+    let sub_resumes = rng.chance(2, 3);
+    if sub_resumes {
+        sub.push(if rng.chance(1, 2) {
+            Op::Leave
+        } else {
+            Op::Close
+        });
+    }
+    let mut publisher = vec![open(true)];
+    for _ in 0..1 + rng.below(3) {
+        publisher.push(Op::Publish {
+            topic: "q/t".into(),
+            qos: 2,
+            reuse: false,
+        });
+    }
+    let pub_resumes = rng.chance(2, 3);
+    if pub_resumes {
+        publisher.push(if rng.chance(1, 2) {
+            Op::Leave
+        } else {
+            Op::Close
+        });
+    }
+    let mut scripts = vec![
+        Script {
+            name: "S".into(),
+            client_id: "s".into(),
+            start: Start::Now,
+            ops: sub,
+            pipelined: false,
+            ack_before_leave: rng.chance(3, 4),
+        },
+        Script {
+            name: "P".into(),
+            client_id: "p".into(),
+            start: Start::AfterSubscribed(0),
+            ops: publisher,
+            pipelined: rng.chance(2, 3),
+            ack_before_leave: false,
+        },
+    ];
+    // The subscriber resumes now, or only at the reopen of the store.
+    if sub_resumes && rng.chance(2, 3) {
+        scripts.push(Script {
+            name: "S2".into(),
+            client_id: "s".into(),
+            start: Start::AfterDone(0),
+            ops: vec![Op::Open {
+                clean: false,
+                persistent: true,
+                will: None,
+                receive_max,
+            }],
+            pipelined: false,
+            ack_before_leave: false,
+        });
+    }
+    if pub_resumes {
+        let mut ops = vec![open(true), Op::Resume];
+        for _ in 0..1 + rng.below(2) {
+            ops.push(Op::Publish {
+                topic: "q/t".into(),
+                qos: 2,
+                reuse: rng.chance(2, 3),
+            });
+        }
+        scripts.push(Script {
+            name: "P2".into(),
+            client_id: "p".into(),
+            start: Start::AfterDone(1),
+            ops,
+            pipelined: false,
+            ack_before_leave: false,
+        });
+    }
+    scripts
 }
 
 // ---- the wire log ---------------------------------------------------------
@@ -402,6 +630,16 @@ pub(super) enum Frame {
     Puback {
         pid: u16,
         reason: u8,
+    },
+    Pubrec {
+        pid: u16,
+        reason: u8,
+    },
+    Pubrel {
+        pid: u16,
+    },
+    Pubcomp {
+        pid: u16,
     },
     Publish {
         topic: String,
@@ -431,8 +669,22 @@ pub(super) struct Handle {
     subscribing: BTreeMap<u16, String>,
     /// QoS 1 PUBLISHes not answered: packet id, publication index.
     publishing: BTreeMap<u16, usize>,
-    /// Packet ids of QoS 1 deliveries the client owes a PUBACK.
-    pub(super) owed: VecDeque<u16>,
+    /// What the client owes the broker, in the order it became owed: a
+    /// packet id and the type of the answer (4 PUBACK, 5 PUBREC, 6 PUBREL,
+    /// 7 PUBCOMP).
+    pub(super) owed: VecDeque<(u16, u8)>,
+    /// QoS 2 deliveries released on this connection (a PUBREL read) for
+    /// an exchange this connection did not receive the PUBLISH of: their
+    /// identifiers are in use until the PUBCOMP.
+    pub(super) releasing: BTreeMap<u16, String>,
+    /// The Receive Maximum its CONNECT asked, none for the default.
+    pub(super) receive_max: Option<u16>,
+    /// The QoS 1 deliveries read and not acknowledged yet: packet id,
+    /// payload.
+    pub(super) outstanding: BTreeMap<u16, String>,
+    /// The PUBACKs the client sent: the payload, the event, and whether
+    /// its transport took it (its `expect queued` seen).
+    pub(super) acks: Vec<(String, u64, bool)>,
     /// The client sent DISCONNECT or closed its socket, at which event.
     pub(super) left: Option<u64>,
     /// What `expect queued` compares with: the packets of each kind its
@@ -491,6 +743,29 @@ pub(super) struct Wire {
     pub(super) shut: BTreeSet<String>,
     /// The clients whose DISCONNECT the broker took.
     pub(super) disconnected: BTreeSet<String>,
+    /// What the client reads showed as it happened: a packet identifier
+    /// reused while live, a Receive Maximum exceeded, a delivery sent
+    /// twice on one connection.
+    pub(super) violations: Vec<String>,
+    /// The payload of each publication command of the writer's last
+    /// commit, by operation.
+    last_payloads: Vec<(OperationId, String)>,
+    /// The payloads whose admission result was refused once.
+    pub(super) refused: BTreeSet<String>,
+    /// The payload whose admission result is refused, until it fires.
+    refusing_payload: Option<String>,
+    /// The transitions a client or fault action saw as it ran.
+    pub(super) reached: BTreeSet<&'static str>,
+    /// The delivery shards hold every committed inline claim.
+    pub(super) inline_held: bool,
+    /// The QoS 2 deliveries each client id received, by payload: the
+    /// packet id, whether a PUBREL of it was read, and the event at which
+    /// the client sent its PUBCOMP.
+    pub(super) inbound2: BTreeMap<(String, String), (u16, bool, Option<u64>)>,
+    /// The QoS 2 publications of each client id, by packet id: the
+    /// publication and its phase (0 PUBLISH sent, 1 PUBREC read, 2 PUBREL
+    /// sent, 3 PUBCOMP read, 4 refused by its PUBREC).
+    pub(super) outbound2: BTreeMap<(String, u16), (usize, u8)>,
 }
 
 pub(super) type SharedWire = Rc<RefCell<Wire>>;
@@ -512,6 +787,8 @@ impl Wire {
             subscriptions: self.subscriptions.clone(),
             shut: self.shut.clone(),
             disconnected: self.disconnected.clone(),
+            inbound2: self.inbound2.clone(),
+            outbound2: self.outbound2.clone(),
             ..Self::default()
         }
     }
@@ -553,18 +830,29 @@ fn string(out: &mut Vec<u8>, value: &[u8]) {
 
 /// An MQTT 5.0 CONNECT, Keep Alive 0: a persistent session never expires,
 /// another ends with its connection; a Will is QoS 1, not retained, with
-/// no delay.
-fn connect(id: &str, clean: bool, persistent: bool, will: Option<(&str, &str)>) -> Vec<u8> {
+/// no delay; a Receive Maximum when one is asked.
+fn connect(
+    id: &str,
+    clean: bool,
+    persistent: bool,
+    will: Option<(&str, &str)>,
+    receive_max: Option<u16>,
+) -> Vec<u8> {
     let mut flags = if clean { 0x02 } else { 0x00 };
     if will.is_some() {
         flags |= 0x04 | 0x08;
     }
     let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', 5, flags, 0, 0];
+    let mut properties = Vec::new();
     if persistent {
-        body.extend_from_slice(&[5, 0x11, 0xff, 0xff, 0xff, 0xff]);
-    } else {
-        body.push(0);
+        properties.extend_from_slice(&[0x11, 0xff, 0xff, 0xff, 0xff]);
     }
+    if let Some(receive_max) = receive_max {
+        properties.push(0x21);
+        properties.extend_from_slice(&receive_max.to_be_bytes());
+    }
+    body.push(u8::try_from(properties.len()).unwrap());
+    body.extend_from_slice(&properties);
     string(&mut body, id.as_bytes());
     if let Some((topic, payload)) = will {
         body.push(0);
@@ -582,7 +870,7 @@ fn subscribe(pid: u16, filter: &str, qos: u8) -> Vec<u8> {
     packet(0x82, &body)
 }
 
-fn publish(pid: u16, topic: &str, qos: u8, payload: &str) -> Vec<u8> {
+fn publish(pid: u16, topic: &str, qos: u8, payload: &str, dup: bool) -> Vec<u8> {
     let mut body = Vec::new();
     string(&mut body, topic.as_bytes());
     if qos > 0 {
@@ -590,7 +878,7 @@ fn publish(pid: u16, topic: &str, qos: u8, payload: &str) -> Vec<u8> {
     }
     body.push(0);
     body.extend_from_slice(payload.as_bytes());
-    packet(0x30 | (qos << 1), &body)
+    packet(0x30 | (qos << 1) | if dup { 0x08 } else { 0 }, &body)
 }
 
 fn varint(bytes: &[u8], at: &mut usize) -> Option<usize> {
@@ -643,6 +931,12 @@ fn parse(first: u8, body: &[u8]) -> Result<Frame, String> {
             pid: u16_at(0)?,
             reason: body.get(2).copied().unwrap_or(0),
         },
+        5 => Frame::Pubrec {
+            pid: u16_at(0)?,
+            reason: body.get(2).copied().unwrap_or(0),
+        },
+        6 => Frame::Pubrel { pid: u16_at(0)? },
+        7 => Frame::Pubcomp { pid: u16_at(0)? },
         3 => {
             let qos = (first >> 1) & 3;
             let topic_len = usize::from(u16_at(0)?);
@@ -680,6 +974,9 @@ fn describe_frame(frame: &Frame) -> String {
         }
         Frame::Suback { pid, reasons } => format!("SUBACK {pid} {reasons:02x?}"),
         Frame::Puback { pid, reason } => format!("PUBACK {pid} {reason:#04x}"),
+        Frame::Pubrec { pid, reason } => format!("PUBREC {pid} {reason:#04x}"),
+        Frame::Pubrel { pid } => format!("PUBREL {pid}"),
+        Frame::Pubcomp { pid } => format!("PUBCOMP {pid}"),
         Frame::Publish {
             topic,
             qos,
@@ -718,6 +1015,9 @@ fn kind_code(kind: &str) -> Option<u8> {
         "connect" => 1,
         "publish" => 3,
         "puback" => 4,
+        "pubrec" => 5,
+        "pubrel" => 6,
+        "pubcomp" => 7,
         "subscribe" => 8,
         "disconnect" => 14,
         _ => return None,
@@ -772,17 +1072,27 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
     let event = wire.event + 1;
     let result = match words {
         ["open", name, id, clean, persistent, rest @ ..] => {
-            let will = match rest {
-                [] => None,
-                [will] => will.split_once('='),
-                _ => return Some(Err("open: too many fields".into())),
-            };
+            let mut will = None;
+            let mut receive_max = None;
+            for field in rest {
+                if let Some(value) = field.strip_prefix("rm:") {
+                    let Ok(value) = value.parse::<u16>() else {
+                        return Some(Err("open: rm".into()));
+                    };
+                    receive_max = Some(value);
+                } else if will.is_none() {
+                    will = field.split_once('=');
+                } else {
+                    return Some(Err("open: too many fields".into()));
+                }
+            }
             let clean = *clean == "clean";
             let persistent = *persistent == "never";
-            let packet = connect(id, clean, persistent, will);
+            let packet = connect(id, clean, persistent, will, receive_max);
             let handle = wire.handles.entry((*name).to_owned()).or_default();
             handle.client_id = (*id).to_owned();
             handle.open = Some((clean, persistent, event));
+            handle.receive_max = receive_max;
             if let Some((topic, payload)) = will {
                 wire.publications.push(Publication {
                     handle: (*name).to_owned(),
@@ -818,6 +1128,9 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 return Some(Err("publish fields".into()));
             };
             let index = wire.publications.len();
+            if qos > 0 {
+                publication_reached(world, wire, name);
+            }
             wire.publications.push(Publication {
                 handle: (*name).to_owned(),
                 topic: (*topic).to_owned(),
@@ -827,24 +1140,80 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 acked: None,
                 will: false,
             });
+            let handle = wire.handles.entry((*name).to_owned()).or_default();
             if qos > 0 {
-                wire.handles
-                    .entry((*name).to_owned())
-                    .or_default()
-                    .publishing
-                    .insert(pid, index);
+                handle.publishing.insert(pid, index);
             }
-            send(world, wire, name, 3, &publish(pid, topic, qos, payload))
+            if qos == 2 {
+                let client_id = handle.client_id.clone();
+                wire.outbound2.insert((client_id, pid), (index, 0));
+            }
+            send(
+                world,
+                wire,
+                name,
+                3,
+                &publish(pid, topic, qos, payload, false),
+            )
         }
-        ["puback", name, pid] => {
+        ["republish", name, pid] => {
             let Ok(pid) = pid.parse::<u16>() else {
-                return Some(Err("puback fields".into()));
+                return Some(Err("republish fields".into()));
             };
             let handle = wire.handles.entry((*name).to_owned()).or_default();
-            handle.owed.retain(|owed| *owed != pid);
-            let mut packet = vec![0x40, 0x02];
+            let Some((index, 0)) = wire
+                .outbound2
+                .get(&(handle.client_id.clone(), pid))
+                .copied()
+            else {
+                return Some(Err(format!("no unanswered QoS 2 PUBLISH {pid}")));
+            };
+            handle.publishing.insert(pid, index);
+            let publication = &wire.publications[index];
+            let packet = publish(pid, &publication.topic, 2, &publication.payload, true);
+            send(world, wire, name, 3, &packet)
+        }
+        [
+            verb @ ("puback" | "pubrec" | "pubrel" | "pubcomp"),
+            name,
+            pid,
+        ] => {
+            let Ok(pid) = pid.parse::<u16>() else {
+                return Some(Err(format!("{verb} fields")));
+            };
+            let kind = kind_code(verb).unwrap_or_default();
+            let handle = wire.handles.entry((*name).to_owned()).or_default();
+            handle.owed.retain(|owed| *owed != (pid, kind));
+            match kind {
+                4 => {
+                    if let Some(payload) = handle.outstanding.remove(&pid) {
+                        handle.acks.push((payload, event, false));
+                    }
+                }
+                6 => {
+                    let key = (handle.client_id.clone(), pid);
+                    if let Some(exchange) = wire.outbound2.get_mut(&key) {
+                        exchange.1 = 2;
+                        handle.publishing.insert(pid, exchange.0);
+                    }
+                }
+                7 => {
+                    let payload = handle
+                        .outstanding
+                        .remove(&pid)
+                        .or_else(|| handle.releasing.remove(&pid));
+                    let client_id = handle.client_id.clone();
+                    if let Some(payload) = payload
+                        && let Some(exchange) = wire.inbound2.get_mut(&(client_id, payload))
+                    {
+                        exchange.2 = Some(event);
+                    }
+                }
+                _ => {}
+            }
+            let mut packet = vec![(kind << 4) | if kind == 6 { 0x02 } else { 0 }, 0x02];
             packet.extend_from_slice(&pid.to_be_bytes());
-            send(world, wire, name, 4, &packet)
+            send(world, wire, name, kind, &packet)
         }
         ["leave", name] => {
             wire.handles.entry((*name).to_owned()).or_default().left = Some(event);
@@ -866,7 +1235,16 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             let Some(code) = kind_code(kind) else {
                 return Some(Err(format!("unknown kind {kind}")));
             };
-            expect_queued(world, wire, name, code, kind)
+            let outcome = expect_queued(world, wire, name, code, kind);
+            // The transport took the acknowledgement: the broker has it.
+            if code == 4
+                && outcome.as_ref().is_ok_and(|text| !text.contains(" lost: "))
+                && let Some(handle) = wire.handles.get_mut(*name)
+                && let Some(ack) = handle.acks.iter_mut().rev().find(|ack| !ack.2)
+            {
+                ack.2 = true;
+            }
+            outcome
         }
         ["expect", "ended", name] => expect_ended(world, name),
         ["read", name] => read(world, wire, name, event),
@@ -881,6 +1259,53 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             });
             wire.planted.push(format!("{} {id}", words[1]));
             Ok("planted".into())
+        }
+        ["fault", "refuse-payload", payload] => {
+            let Some(runtime) = world.runtime.as_mut() else {
+                return Some(Err("no runtime".into()));
+            };
+            let Some(operation) = wire
+                .last_payloads
+                .iter()
+                .find(|(_, p)| p == payload)
+                .map(|(operation, _)| *operation)
+            else {
+                return Some(Err(format!("no command of {payload} in the last commit")));
+            };
+            runtime.force_result_capacity = Some(operation);
+            wire.refusing = Some(operation);
+            wire.refusing_payload = Some((*payload).to_owned());
+            wire.refused.insert((*payload).to_owned());
+            wire.planted.push(format!("refuse-payload {payload}"));
+            Ok(format!(
+                "the result of the admission of {payload} is refused once"
+            ))
+        }
+        ["fault", verb @ ("hold-inline" | "release-inline")] => {
+            let Some(pool) = world.runtime.as_mut().and_then(|r| r.shards.as_mut()) else {
+                return Some(Err("no shards".into()));
+            };
+            let hold = *verb == "hold-inline";
+            for index in 0..world.k {
+                let test = if hold {
+                    ShardTest::HoldInlineBehindNeedCapacity
+                } else {
+                    ShardTest::ReleaseHeldInline
+                };
+                if !pool.try_send_for_test(index, test) {
+                    return Some(Err(format!("shard {index}'s lane refused the {verb}")));
+                }
+            }
+            if !hold && inline_pending(world) {
+                wire.reached.insert("held inline claim released");
+            }
+            wire.inline_held = hold;
+            wire.planted.push((*verb).to_owned());
+            Ok(if hold {
+                "every shard holds the inline claims it is handed".into()
+            } else {
+                "every shard applies the inline claims it held".into()
+            })
         }
         ["fault", "refuse-result"] => {
             let Some(runtime) = world.runtime.as_mut() else {
@@ -942,7 +1367,14 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
         }
         // Recorded, not failed: the oracles judge it with the others.
         ["check-quiescent"] => {
-            let verdict = quiescent(world);
+            // A QoS 2 exchange a publisher left unfinished stays open in
+            // the broker until its PUBREL comes.
+            let unfinished = wire
+                .outbound2
+                .values()
+                .filter(|(_, phase)| *phase <= 2)
+                .count();
+            let verdict = quiescent(world, unfinished);
             wire.quiescence = Some(verdict.clone());
             Ok(match verdict {
                 Ok(text) => text,
@@ -969,8 +1401,67 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
     {
         wire.refusing = None;
         wire.fired.push(format!("refuse-result {operation:?}"));
+        if let Some(payload) = wire.refusing_payload.take() {
+            refusal_reached(wire, &payload);
+        }
     }
     Some(result)
+}
+
+/// What a QoS 1 publication `name` is about to send meets: an earlier
+/// one not answered yet, a subscriber whose Receive Maximum is reached,
+/// a delivery shard holding a committed inline claim.
+fn publication_reached(world: &World, wire: &mut Wire, name: &str) {
+    if wire
+        .handles
+        .get(name)
+        .is_some_and(|handle| !handle.publishing.is_empty())
+    {
+        wire.reached
+            .insert("publication sent before the last one's answer");
+    }
+    if wire.handles.values().any(|handle| {
+        handle.left.is_none()
+            && !handle.eof
+            && handle
+                .receive_max
+                .is_some_and(|max| handle.outstanding.len() >= usize::from(max))
+    }) {
+        wire.reached
+            .insert("publication sent, a subscriber's quota full");
+    }
+    if world
+        .shards
+        .iter()
+        .any(|shard| shard.pending_inline_for_test() > 0)
+    {
+        wire.reached
+            .insert("publication sent behind a held inline claim");
+    }
+}
+
+/// Whether a delivery shard holds a committed inline claim.
+fn inline_pending(world: &World) -> bool {
+    world
+        .shards
+        .iter()
+        .any(|shard| shard.pending_inline_for_test() > 0)
+}
+
+/// A refused admission result of a publication applied while a later
+/// publication of its client and topic was already sent.
+fn refusal_reached(wire: &mut Wire, payload: &str) {
+    let Some(index) = wire.publications.iter().position(|p| p.payload == payload) else {
+        return;
+    };
+    let refused = &wire.publications[index];
+    if wire.publications[index + 1..]
+        .iter()
+        .any(|later| later.handle == refused.handle && later.topic == refused.topic)
+    {
+        wire.reached
+            .insert("refused admission result, a later publication sent");
+    }
 }
 
 /// The client writes `packet`; what its transport had queued of that kind
@@ -1017,7 +1508,7 @@ fn expect_queued(world: &World, wire: &mut Wire, name: &str, code: u8, kind: &st
             let runtime = world.runtime.as_ref()?;
             return Some(world.published(runtime, generation));
         }
-        if code == 4 && now_acks > acks {
+        if matches!(code, 4 | 5 | 7) && now_acks > acks {
             return Some(true);
         }
         (!ended).then_some(false)
@@ -1116,8 +1607,135 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
                     wire.publications[index].acked = Some((*reason, event));
                 }
             }
-            Frame::Publish { qos, pid, .. } if *qos > 0 => {
-                handle.owed.push_back(*pid);
+            Frame::Pubrec { pid, reason } => {
+                if let Some(index) = handle.publishing.get(pid).copied() {
+                    wire.publications[index].acked = Some((*reason, event));
+                    let key = (handle.client_id.clone(), *pid);
+                    let refused = *reason >= 0x80;
+                    if let Some(exchange) = wire.outbound2.get_mut(&key) {
+                        exchange.1 = if refused { 4 } else { 1 };
+                    }
+                    if refused {
+                        handle.publishing.remove(pid);
+                    } else {
+                        handle.owed.push_back((*pid, 6));
+                    }
+                }
+            }
+            Frame::Pubcomp { pid } => {
+                if handle.publishing.remove(pid).is_some() {
+                    let key = (handle.client_id.clone(), *pid);
+                    if let Some(exchange) = wire.outbound2.get_mut(&key) {
+                        exchange.1 = 3;
+                    }
+                }
+            }
+            Frame::Pubrel { pid } => {
+                let client_id = handle.client_id.clone();
+                let exchange = wire
+                    .inbound2
+                    .iter_mut()
+                    .find(|((id, _), (p, _, completed))| {
+                        *id == client_id && p == pid && completed.is_none()
+                    });
+                if let Some(((_, payload), exchange)) = exchange {
+                    exchange.1 = true;
+                    if !handle.outstanding.contains_key(pid) {
+                        handle.releasing.insert(*pid, payload.clone());
+                    }
+                }
+                handle.owed.push_back((*pid, 7));
+            }
+            Frame::Publish {
+                qos,
+                pid,
+                dup,
+                payload,
+                ..
+            } if *qos > 0 => {
+                if inline_pending(world) {
+                    wire.reached
+                        .insert("delivery read while an inline claim is held");
+                }
+                // MQTT-4.4.0-1: a PUBLISH is sent again only on a later
+                // connection of its session.
+                if handle
+                    .frames
+                    .iter()
+                    .any(|(_, f)| matches!(f, Frame::Publish { payload: p, .. } if p == payload))
+                {
+                    wire.violations.push(format!(
+                        "{name} read {payload} twice on one connection (event {event})"
+                    ));
+                }
+                // Exactly once: a QoS 2 message is received in one exchange,
+                // its PUBLISH not sent again once the PUBREL is.
+                if *qos == 2 {
+                    let key = (handle.client_id.clone(), payload.clone());
+                    match wire.inbound2.get(&key) {
+                        None => {
+                            wire.inbound2.insert(key, (*pid, false, None));
+                        }
+                        Some((first, released, completed)) => {
+                            if first != pid {
+                                wire.violations.push(format!(
+                                    "{name} received {payload} in a second QoS 2 exchange, packet id {pid} after {first} (event {event})"
+                                ));
+                            } else if let Some(at) = completed {
+                                wire.violations.push(format!(
+                                    "{name} received {payload} again after it completed its exchange at event {at} (event {event})"
+                                ));
+                            } else if *released {
+                                wire.violations.push(format!(
+                                    "{name} received the PUBLISH of {payload} again after its PUBREL (event {event})"
+                                ));
+                            }
+                        }
+                    }
+                }
+                // MQTT-2.2.1-4: a new PUBLISH takes an identifier not in use.
+                if let Some(live) = handle
+                    .outstanding
+                    .get(pid)
+                    .or_else(|| handle.releasing.get(pid))
+                {
+                    wire.violations.push(format!(
+                        "{name} read {payload} ({}) with packet id {pid}, still in use by {live} it has not acknowledged (event {event})",
+                        if *dup { "DUP" } else { "new" }
+                    ));
+                }
+                handle.outstanding.insert(*pid, payload.clone());
+                // MQTT-4.9.0-2: no more QoS > 0 PUBLISHes than its Receive
+                // Maximum unacknowledged.
+                if let Some(max) = handle.receive_max
+                    && handle.outstanding.len() > usize::from(max)
+                {
+                    wire.violations.push(format!(
+                        "{name} read {payload} with {} deliveries unacknowledged, its Receive Maximum {max} (event {event})",
+                        handle.outstanding.len()
+                    ));
+                }
+                handle.owed.push_back((*pid, if *qos == 2 { 5 } else { 4 }));
+                // A later publication of its stream sent and not read yet
+                // waits for this client's quota.
+                if handle
+                    .receive_max
+                    .is_some_and(|max| handle.outstanding.len() >= usize::from(max))
+                    && let Some(at) = wire.publications.iter().position(|p| &p.payload == payload)
+                {
+                    let this = &wire.publications[at];
+                    let waiting = wire.publications[at + 1..].iter().any(|later| {
+                        later.handle == this.handle
+                            && later.topic == this.topic
+                            && !handle.frames.iter().any(|(_, f)| {
+                                matches!(f, Frame::Publish { payload: p, .. } if *p == later.payload)
+                            })
+                    });
+                    if waiting {
+                        wire.reached
+                            .insert("delivery read, a later one waiting for the quota");
+                    }
+                }
             }
             _ => {}
         }
@@ -1160,15 +1778,18 @@ fn readable(world: &World, wire: &Wire, name: &str) -> bool {
 /// At the end of the drain: no inbound exchange, no lifecycle command and
 /// no routed acknowledgement left, and no inline claim in flight on a
 /// lease of a session whose client is still connected.
-fn quiescent(world: &World) -> ActionResult {
+fn quiescent(world: &World, unfinished: usize) -> ActionResult {
     let runtime = world.runtime.as_ref().ok_or("no runtime")?;
     let status = runtime.owner.session_status();
     let mut left = Vec::new();
     if status.lifecycle_pending || !runtime.lifecycle_inflight.is_empty() {
         left.push("a lifecycle command".to_owned());
     }
-    if status.inbound != 0 {
-        left.push(format!("{} inbound exchanges", status.inbound));
+    if status.inbound > unfinished {
+        left.push(format!(
+            "{} inbound exchanges, {unfinished} QoS 2 exchanges unfinished by their publishers",
+            status.inbound
+        ));
     }
     for peer in runtime.peers.values() {
         if peer.io.pending_shard_acks() != 0 {
@@ -1227,6 +1848,11 @@ struct FaultPlan {
     time: bool,
     /// Holds of a connection's input or output, released later.
     holds: bool,
+    /// Refusals of a publication's admission result, by payload, left.
+    refuse_payloads: usize,
+    /// Holds of the shards' committed inline claims left, each released
+    /// later.
+    inline_holds: usize,
 }
 
 pub(super) struct Generator {
@@ -1249,12 +1875,27 @@ pub(super) struct Generator {
     idle_advances: usize,
     drain_advances: usize,
     next_payload: usize,
+    /// The QoS 2 exchanges each script resumed: script, packet id.
+    resent: BTreeSet<(usize, u16)>,
 }
 
 impl Generator {
     pub(super) fn new(spec: Spec, seed: u64, wire: &SharedWire, reopen_ids: &[String]) -> Self {
         let mut rng = Rng::new(seed);
-        let scripts = workload(&spec, &mut rng, reopen_ids);
+        let mut scripts = workload(&spec, &mut rng, reopen_ids);
+        // A reopened session resumes the QoS 2 exchanges its publisher
+        // left unfinished.
+        for script in &mut scripts {
+            if spec.family == Family::Reopen
+                && wire
+                    .borrow()
+                    .outbound2
+                    .iter()
+                    .any(|((id, _), (_, phase))| *id == script.client_id && *phase <= 2)
+            {
+                script.ops.push(Op::Resume);
+            }
+        }
         let faults = if spec.faults {
             let ids: Vec<String> = scripts.iter().map(|s| s.client_id.clone()).collect();
             FaultPlan {
@@ -1272,6 +1913,8 @@ impl Generator {
                 shard_panic: (spec.k > 0 && rng.chance(1, 4)).then(|| rng.below(spec.k)),
                 time: rng.chance(1, 2),
                 holds: rng.chance(2, 3),
+                refuse_payloads: 0,
+                inline_holds: 0,
             }
         } else {
             FaultPlan {
@@ -1280,8 +1923,20 @@ impl Generator {
                 shard_panic: None,
                 time: false,
                 holds: false,
+                refuse_payloads: 0,
+                inline_holds: 0,
             }
         };
+        // The ordered family's own faults: refusals aimed at publications,
+        // and, with shards, held inline claims; no other fault of the
+        // result path.
+        let mut faults = faults;
+        if spec.faults && spec.family == Family::Ordered {
+            faults.refuse_result = false;
+            faults.lifecycle = None;
+            faults.refuse_payloads = 1 + rng.below(3);
+            faults.inline_holds = if spec.k > 0 { 1 + rng.below(2) } else { 0 };
+        }
         let mut queue = VecDeque::new();
         if let Some((fault, id)) = &faults.lifecycle {
             queue.push_back(format!("fault {fault} {id}"));
@@ -1302,6 +1957,7 @@ impl Generator {
             idle_advances: 0,
             drain_advances: 0,
             next_payload: 0,
+            resent: BTreeSet::new(),
         }
     }
 
@@ -1344,6 +2000,21 @@ impl Generator {
             || !handle.publishing.is_empty()
     }
 
+    /// Whether script `index` waits for an answer before its next op: a
+    /// pipelined script does not wait for its PUBACKs.
+    fn blocked(&self, index: usize, wire: &Wire) -> bool {
+        if !self.scripts[index].pipelined {
+            return self.waits(index, wire);
+        }
+        let Some(handle) = wire.handles.get(&self.scripts[index].name) else {
+            return false;
+        };
+        !handle.eof
+            && handle.left.is_none()
+            && ((handle.open.is_some() && handle.connack.is_none())
+                || !handle.subscribing.is_empty())
+    }
+
     fn started(&self, index: usize, wire: &Wire) -> bool {
         match self.scripts[index].start {
             Start::Now => true,
@@ -1355,6 +2026,15 @@ impl Generator {
                         .get(&self.scripts[other].name)
                         .and_then(|handle| handle.connack)
                         .is_some_and(|(reason, _, _)| reason == 0)
+            }
+            Start::AfterSubscribed(other) => {
+                self.done(other, wire)
+                    || wire.subscriptions.iter().any(|subscription| {
+                        subscription.handle == self.scripts[other].name
+                            && subscription
+                                .granted
+                                .is_some_and(|(reason, _)| reason < 0x80)
+                    })
             }
         }
     }
@@ -1395,20 +2075,26 @@ impl Generator {
                 }
             }
             if let Some(handle) = handle
-                && let Some(pid) = handle.owed.front()
+                && let Some((pid, kind)) = handle.owed.front()
                 && !handle.eof
                 && handle.left.is_none()
             {
+                let verb = match kind {
+                    5 => "pubrec",
+                    6 => "pubrel",
+                    7 => "pubcomp",
+                    _ => "puback",
+                };
                 candidates.push(vec![
-                    format!("puback {name} {pid}"),
-                    format!("expect queued {name} puback"),
+                    format!("{verb} {name} {pid}"),
+                    format!("expect queued {name} {verb}"),
                     "settle".into(),
                 ]);
             }
             if self.phase != Phase::Run || !self.started(index, wire) || self.done(index, wire) {
                 continue;
             }
-            if self.waits(index, wire) {
+            if self.blocked(index, wire) {
                 continue;
             }
             if !self.connected[index] {
@@ -1430,11 +2116,15 @@ impl Generator {
                     clean,
                     persistent,
                     will,
+                    receive_max,
                 } if accepted => {
-                    let will = will
+                    let mut will = will
                         .as_ref()
                         .map(|(topic, payload)| format!(" {topic}={payload}"))
                         .unwrap_or_default();
+                    if let Some(max) = receive_max {
+                        will.push_str(&format!(" rm:{max}"));
+                    }
                     vec![
                         format!(
                             "open {name} {} {} {}{will}",
@@ -1454,8 +2144,53 @@ impl Generator {
                         "settle".into(),
                     ]
                 }
-                Op::Publish { topic, qos } if open_ok => {
-                    let pid = if *qos > 0 { self.pid(index) } else { 0 };
+                Op::Resume if open_ok => {
+                    let present = handle
+                        .and_then(|handle| handle.connack)
+                        .is_some_and(|(_, present, _)| present);
+                    let next = wire
+                        .outbound2
+                        .iter()
+                        .find(|((id, pid), (_, phase))| {
+                            *id == script.client_id
+                                && *phase <= 2
+                                && !self.resent.contains(&(index, *pid))
+                        })
+                        .filter(|_| present);
+                    match next {
+                        Some(((_, pid), (_, 0))) => vec![
+                            format!("republish {name} {pid}"),
+                            format!("expect queued {name} publish"),
+                            "settle".into(),
+                        ],
+                        Some(((_, pid), _)) => vec![
+                            format!("pubrel {name} {pid}"),
+                            format!("expect queued {name} pubrel"),
+                            "settle".into(),
+                        ],
+                        None => {
+                            self.pc[index] += 1;
+                            continue;
+                        }
+                    }
+                }
+                Op::Publish { topic, qos, reuse } if open_ok => {
+                    // The identifier of a completed exchange, if any.
+                    let reused = (*reuse && *qos == 2)
+                        .then(|| {
+                            wire.outbound2
+                                .iter()
+                                .find(|((id, _), (_, phase))| {
+                                    *id == script.client_id && *phase >= 3
+                                })
+                                .map(|((_, pid), _)| *pid)
+                        })
+                        .flatten();
+                    let pid = match reused {
+                        Some(pid) => pid,
+                        None if *qos > 0 => self.pid(index),
+                        None => 0,
+                    };
                     let payload = format!("m{}", self.next_payload);
                     vec![
                         format!("publish {name} {pid} {topic} {qos} {payload}"),
@@ -1463,6 +2198,7 @@ impl Generator {
                         "settle".into(),
                     ]
                 }
+                Op::Leave | Op::Close if open_ok && !self.may_leave(index, wire) => continue,
                 Op::Leave if open_ok => vec![
                     format!("leave {name}"),
                     format!("expect queued {name} disconnect"),
@@ -1478,6 +2214,23 @@ impl Generator {
             candidates.push(lines);
         }
         candidates
+    }
+
+    /// Whether script `index` may leave now: it acknowledged a delivery,
+    /// or every script that does not wait for it is done.
+    fn may_leave(&self, index: usize, wire: &Wire) -> bool {
+        let script = &self.scripts[index];
+        !script.ack_before_leave
+            || wire
+                .handles
+                .get(&script.name)
+                .is_some_and(|handle| handle.acks.iter().any(|ack| ack.2))
+            || (0..self.scripts.len())
+                .filter(|other| {
+                    *other != index
+                        && !matches!(self.scripts[*other].start, Start::AfterDone(o) if o == index)
+                })
+                .all(|other| self.done(other, wire))
     }
 
     /// The packet identifiers of a script, from 1, each used once.
@@ -1499,7 +2252,16 @@ impl Generator {
         };
         let sends = matches!(
             verb,
-            "open" | "subscribe" | "publish" | "puback" | "leave" | "shut"
+            "open"
+                | "subscribe"
+                | "publish"
+                | "republish"
+                | "puback"
+                | "pubrec"
+                | "pubrel"
+                | "pubcomp"
+                | "leave"
+                | "shut"
         );
         if sends && self.input_held[index] {
             self.held_fact[index] = lines.get(1).cloned();
@@ -1518,6 +2280,11 @@ impl Generator {
             "publish" => {
                 self.pc[index] += 1;
                 self.next_payload += 1;
+            }
+            "republish" | "pubrel" => {
+                if let Some(pid) = words.get(2).and_then(|pid| pid.parse::<u16>().ok()) {
+                    self.resent.insert((index, pid));
+                }
             }
             _ => {}
         }
@@ -1612,6 +2379,29 @@ impl Generator {
             {
                 candidates.push(vec![format!("fault shard-panic {shard}")]);
             }
+            if self.faults.refuse_payloads > 0
+                && wire.refusing.is_none()
+                && world
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.force_result_capacity.is_none())
+            {
+                for (_, payload) in &wire.last_payloads {
+                    if !wire.refused.contains(payload) && payload.starts_with('m') {
+                        candidates.push(vec![format!("fault refuse-payload {payload}")]);
+                    }
+                }
+            }
+            let subscribed = wire
+                .subscriptions
+                .iter()
+                .any(|s| s.granted.is_some_and(|(reason, _)| reason < 0x80));
+            if self.faults.inline_holds > 0 && !wire.inline_held && subscribed {
+                candidates.push(vec!["fault hold-inline".into()]);
+            }
+            if wire.inline_held && inline_pending(world) && self.rng.chance(1, 4) {
+                candidates.push(vec!["fault release-inline".into(), "settle".into()]);
+            }
             if self.faults.time
                 && let Some(advance) = Self::advance(world)
             {
@@ -1638,6 +2428,11 @@ impl Generator {
         let mut chosen = candidates.swap_remove(self.rng.below(candidates.len()));
         match chosen[0].as_str() {
             "fault refuse-result" => self.faults.refuse_result = false,
+            line if line.starts_with("fault refuse-payload") => {
+                self.faults.refuse_payloads -= 1;
+            }
+            "fault hold-inline" => self.faults.inline_holds -= 1,
+            "fault release-inline" => {}
             line if line.starts_with("fault shard-panic") => self.faults.shard_panic = None,
             _ => chosen = self.chose_client(chosen),
         }
@@ -1650,6 +2445,14 @@ impl Generator {
     /// Nothing is enabled: time advances, the drain ends, or the run is
     /// stuck.
     fn idle(&mut self, world: &World, wire: &Wire) -> String {
+        // Held inline claims are released before time moves for them.
+        if wire.inline_held
+            && world.runtime.is_some()
+            && (inline_pending(world) || self.phase == Phase::Drain)
+        {
+            self.queue.push_back("settle".into());
+            return "fault release-inline".into();
+        }
         // A hold is released before time moves for it.
         if let Some(index) = (0..self.scripts.len())
             .find(|index| self.input_held[*index] || self.output_held[*index])
@@ -1716,8 +2519,18 @@ pub(super) fn watch_commits(wire: &SharedWire) {
     WRITER_STEPS.with(|seam| {
         *seam.borrow_mut() = Some(Box::new(move |step: WriterStep<'_>| {
             if let WriterStep::Committed(members) = step {
-                wire.borrow_mut().last_commit =
-                    members.iter().map(|member| member.operation()).collect();
+                let mut wire = wire.borrow_mut();
+                wire.last_commit = members.iter().map(|member| member.operation()).collect();
+                wire.last_payloads = members
+                    .iter()
+                    .filter_map(|member| {
+                        let payload = member.command().payload.as_ref()?;
+                        Some((
+                            member.operation(),
+                            String::from_utf8_lossy(payload.as_slice()).into_owned(),
+                        ))
+                    })
+                    .collect();
             }
         }));
     });

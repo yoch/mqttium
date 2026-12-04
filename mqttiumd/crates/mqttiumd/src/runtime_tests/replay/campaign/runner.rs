@@ -19,7 +19,7 @@ pub(in super::super) enum Mutant {
 }
 
 /// The named transitions a campaign records per seed.
-pub(super) const TRANSITIONS: [&str; 19] = [
+pub(super) const TRANSITIONS: [&str; 36] = [
     "group of more than one committed",
     "undecided answer",
     "resolution applied",
@@ -39,6 +39,23 @@ pub(super) const TRANSITIONS: [&str; 19] = [
     "redelivered with DUP",
     "held input released",
     "packet lost with its connection",
+    "publication sent before the last one's answer",
+    "publication sent, a subscriber's quota full",
+    "delivery read, a later one waiting for the quota",
+    "refused admission result, a later publication sent",
+    "inline claims held",
+    "publication sent behind a held inline claim",
+    "held inline claim released",
+    "delivery read while an inline claim is held",
+    "acknowledged, then left",
+    "resumed after an acknowledgement known to the broker",
+    "qos2 delivered",
+    "left owing a PUBACK or PUBREC",
+    "left owing a PUBCOMP",
+    "PUBREL sent again on resume",
+    "publisher resumed before its PUBREC",
+    "publisher resumed after its PUBREC",
+    "packet id reused after its exchange completed",
 ];
 
 /// What one seed did.
@@ -298,7 +315,20 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     if !stored.is_empty() {
         outcome.transitions.insert("stored at stop");
     }
-    let mut violations = Vec::new();
+    let mut violations = wire.violations.clone();
+    for (client_id, payloads) in &stored {
+        let mut seen = BTreeSet::new();
+        for payload in payloads {
+            if !seen.insert(payload) {
+                violations.push(format!(
+                    "the store holds two obligations of {payload} for {client_id}"
+                ));
+            }
+        }
+    }
+    order_oracle(&wire, &mut violations);
+    resume_oracle(&wire, &mut violations, &mut outcome.transitions);
+    acknowledged_oracle(&wire, &mut violations, &mut outcome.transitions);
     connack_oracle(&wire, &state, &mut violations);
     delivery_oracle(&wire, &stored, &mut violations);
     foreign_oracle(&wire, &mut violations);
@@ -448,7 +478,7 @@ fn delivery_oracle(
             }
         } else {
             match publication.acked {
-                Some((0x00 | 0x10, _)) if publication.qos == 1 => publication.sent,
+                Some((0x00 | 0x10, _)) if publication.qos >= 1 => publication.sent,
                 _ => continue,
             }
         };
@@ -495,6 +525,183 @@ fn delivery_oracle(
     }
 }
 
+/// MQTT-4.6.0-5 and MQTT-4.6.0-6: the QoS 1 messages one client
+/// published on one topic reach each subscriber in the order the broker
+/// received them. A redelivery may repeat an earlier message, but no
+/// message is read for the first time before an earlier one of its
+/// stream that the subscriber also reads.
+fn order_oracle(wire: &Wire, violations: &mut Vec<String>) {
+    // The first read of each payload by each client id: the client
+    // event, then the place among the frames of its connection.
+    let mut first: BTreeMap<(&str, &str), (u64, usize)> = BTreeMap::new();
+    for handle in wire.handles.values() {
+        for (index, (at, frame)) in handle.frames.iter().enumerate() {
+            if let Frame::Publish { payload, qos, .. } = frame
+                && *qos > 0
+            {
+                let place = first
+                    .entry((handle.client_id.as_str(), payload.as_str()))
+                    .or_insert((*at, index));
+                *place = (*place).min((*at, index));
+            }
+        }
+    }
+    let readers: BTreeSet<&str> = wire
+        .handles
+        .values()
+        .map(|h| h.client_id.as_str())
+        .collect();
+    let publisher = |p: &Publication| wire.handles[&p.handle].client_id.as_str();
+    for (index, earlier) in wire.publications.iter().enumerate() {
+        if earlier.will || earlier.qos == 0 {
+            continue;
+        }
+        for later in &wire.publications[index + 1..] {
+            if later.will
+                || later.qos != earlier.qos
+                || later.topic != earlier.topic
+                || publisher(later) != publisher(earlier)
+            {
+                continue;
+            }
+            for reader in &readers {
+                if let (Some(a), Some(b)) = (
+                    first.get(&(*reader, earlier.payload.as_str())),
+                    first.get(&(*reader, later.payload.as_str())),
+                ) && b < a
+                {
+                    violations.push(format!(
+                        "{reader} read {} before {}, which {} published before it on {}",
+                        later.payload,
+                        earlier.payload,
+                        publisher(earlier),
+                        earlier.topic
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// MQTT-4.4.0-1: what a connection left unanswered is sent again to the
+/// next connection that resumes its session and stays: a QoS 1 or QoS 2
+/// PUBLISH the client did not answer, again; a PUBREL it did not answer
+/// with a PUBCOMP, again.
+fn resume_oracle(wire: &Wire, violations: &mut Vec<String>, reached: &mut BTreeSet<&'static str>) {
+    for (name, handle) in &wire.handles {
+        if handle.left.is_none() && !handle.eof {
+            continue;
+        }
+        let opened = handle.open.map(|(_, _, at)| at).unwrap_or_default();
+        if handle.owed.iter().any(|(_, kind)| matches!(kind, 4 | 5)) {
+            reached.insert("left owing a PUBACK or PUBREC");
+        }
+        if handle.owed.iter().any(|(_, kind)| *kind == 7) {
+            reached.insert("left owing a PUBCOMP");
+        }
+        // The next connection of the client id that the broker took: it
+        // must have resumed the session and still be open.
+        let Some((next_name, next)) =
+            handles_of(wire, &handle.client_id)
+                .into_iter()
+                .find(|(other, h)| {
+                    *other != name
+                        && h.open.is_some_and(|(_, _, at)| at > opened)
+                        && h.connack.is_some_and(|(r, _, _)| r == 0)
+                })
+        else {
+            continue;
+        };
+        if next.connack.is_none_or(|(_, present, _)| !present)
+            || next.left.is_some()
+            || next.eof
+            || next.open.is_some_and(|(clean, _, _)| clean)
+        {
+            continue;
+        }
+        for (pid, kind) in &handle.owed {
+            let payload = handle
+                .outstanding
+                .get(pid)
+                .or_else(|| handle.releasing.get(pid));
+            let again = match kind {
+                4 | 5 => payload.is_some_and(|payload| {
+                    next.frames.iter().any(|(_, f)| {
+                        matches!(f, Frame::Publish { payload: p, dup: true, .. } if p == payload)
+                    })
+                }),
+                7 => next
+                    .frames
+                    .iter()
+                    .any(|(_, f)| matches!(f, Frame::Pubrel { pid: p } if p == pid)),
+                _ => true,
+            };
+            if !again {
+                violations.push(format!(
+                    "{next_name} resumed the session of {} and was not sent again the {} {pid}{} {name} left unanswered",
+                    handle.client_id,
+                    if *kind == 7 { "PUBREL" } else { "PUBLISH" },
+                    payload.map(|p| format!(" ({p})")).unwrap_or_default()
+                ));
+            }
+        }
+    }
+}
+
+/// MQTT-4.4.0-1: a delivery whose PUBACK the broker is known to have
+/// received is not sent again. Known: the client's DISCONNECT, sent after
+/// the PUBACK on the same connection, was taken; or, with Receive Maximum
+/// 1, another new QoS 1 delivery was read on that connection after it.
+fn acknowledged_oracle(
+    wire: &Wire,
+    violations: &mut Vec<String>,
+    reached: &mut BTreeSet<&'static str>,
+) {
+    for (name, handle) in &wire.handles {
+        for (payload, acked_at, seen) in &handle.acks {
+            if *seen && (wire.shut.contains(name) || wire.disconnected.contains(name)) {
+                reached.insert("acknowledged, then left");
+            }
+            let known = if *seen && wire.disconnected.contains(name) {
+                handle.left
+            } else if handle.receive_max == Some(1) {
+                handle
+                    .frames
+                    .iter()
+                    .find(|(at, frame)| {
+                        *at > *acked_at
+                            && matches!(frame, Frame::Publish { qos, dup: false, payload: p, .. }
+                                if *qos > 0 && p != payload)
+                    })
+                    .map(|(at, _)| *at)
+            } else {
+                None
+            };
+            let Some(known) = known else {
+                continue;
+            };
+            for (other_name, other) in handles_of(wire, &handle.client_id) {
+                if other_name == name || other.open.is_none_or(|(_, _, opened)| opened <= known) {
+                    continue;
+                }
+                if other
+                    .connack
+                    .is_some_and(|(r, present, _)| r == 0 && present)
+                {
+                    reached.insert("resumed after an acknowledgement known to the broker");
+                }
+                if other.frames.iter().any(
+                    |(_, frame)| matches!(frame, Frame::Publish { payload: p, .. } if p == payload),
+                ) {
+                    violations.push(format!(
+                        "{other_name} read {payload} again, though {name} acknowledged it at event {acked_at} and the broker had that PUBACK by event {known}"
+                    ));
+                }
+            }
+        }
+    }
+}
+
 fn shut_by_client(wire: &Wire, name: &str) -> bool {
     wire.shut.contains(name)
 }
@@ -514,7 +721,7 @@ fn foreign_oracle(wire: &Wire, violations: &mut Vec<String>) {
         if let Frame::Publish {
             payload, qos, dup, ..
         } = frame
-            && *qos == 1
+            && *qos >= 1
             && !seen.insert((handle.client_id.clone(), payload.clone()))
             && !dup
         {
@@ -663,9 +870,17 @@ fn judge_reopen(run: &Run, before: &DurableState, outcome: &mut SeedOutcome) {
             )),
         }
         for payload in stored.get(&handle.client_id).into_iter().flatten() {
-            let read = handle.frames.iter().any(
-                |(_, frame)| matches!(frame, Frame::Publish { payload: p, .. } if p == payload),
-            );
+            // A QoS 2 delivery whose PUBREC the broker had is released
+            // again, not published again.
+            let exchange = wire
+                .inbound2
+                .get(&(handle.client_id.clone(), payload.clone()))
+                .map(|(pid, _, _)| *pid);
+            let read = handle.frames.iter().any(|(_, frame)| match frame {
+                Frame::Publish { payload: p, .. } => p == payload,
+                Frame::Pubrel { pid } => exchange == Some(*pid),
+                _ => false,
+            });
             if !read {
                 outcome.failures.push(format!(
                     "reopen: {payload} kept for {} was not redelivered",
@@ -762,6 +977,71 @@ fn transitions(
     }
     if wire.routed_acks > 0 {
         reached.insert("ack routed to a shard");
+    }
+    reached.extend(wire.reached.iter().copied());
+    if !wire.inbound2.is_empty() {
+        reached.insert("qos2 delivered");
+    }
+    for handle in wire.handles.values() {
+        let fresh: BTreeSet<u16> = handle
+            .frames
+            .iter()
+            .filter_map(|(_, f)| match f {
+                Frame::Publish { pid, qos: 2, .. } => Some(*pid),
+                _ => None,
+            })
+            .collect();
+        if handle.connack.is_some_and(|(_, present, _)| present)
+            && handle
+                .frames
+                .iter()
+                .any(|(_, f)| matches!(f, Frame::Pubrel { pid } if !fresh.contains(pid)))
+        {
+            reached.insert("PUBREL sent again on resume");
+        }
+    }
+    if executed.lines().any(|l| l.starts_with("republish ")) {
+        reached.insert("publisher resumed before its PUBREC");
+    }
+    // QoS 2 publications by client id and packet id; the packet ids each
+    // connection published.
+    let mut published: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut own: BTreeSet<(String, String)> = BTreeSet::new();
+    for line in executed.lines() {
+        let words: Vec<&str> = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let client_id = |name: &str| {
+            wire.handles
+                .get(name)
+                .map(|h| h.client_id.clone())
+                .unwrap_or_default()
+        };
+        match words.as_slice() {
+            ["publish", name, pid, _, "2", ..] => {
+                let count = published
+                    .entry((client_id(name), (*pid).to_owned()))
+                    .or_default();
+                *count += 1;
+                if *count > 1 {
+                    reached.insert("packet id reused after its exchange completed");
+                }
+                own.insert(((*name).to_owned(), (*pid).to_owned()));
+            }
+            ["republish", name, pid] => {
+                own.insert(((*name).to_owned(), (*pid).to_owned()));
+            }
+            ["pubrel", name, pid] if !own.contains(&((*name).to_owned(), (*pid).to_owned())) => {
+                reached.insert("publisher resumed after its PUBREC");
+            }
+            _ => {}
+        }
+    }
+    if executed.lines().any(|l| l.starts_with("fault hold-inline")) {
+        reached.insert("inline claims held");
     }
     if matches!(&world.coord_exit, Some(Err(f)) if f.code == "delivery_shard_panicked") {
         reached.insert("shard panic reported");
