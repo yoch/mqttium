@@ -7384,3 +7384,43 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
     apply(&mut owner, input());
     assert!(owner.pubsub.retained.is_none());
 }
+
+/// The coordinator's cache (K = 0) as a shard's: TARGET, offline with m0
+/// sent and not acknowledged, gives m0's bytes way to a page that needs
+/// them, and owes a scan. Resumed, it reads m0 back and is handed it
+/// again, a repeat, with its packet identifier and payload.
+#[test]
+fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
+    let mut owner = world();
+    let (packet_id, store) = sent_and_next(&mut owner);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    let loaded = owner.pubsub.loaded_bytes();
+    assert_eq!(loaded, b"payload".len() as u64);
+    let page = owner.pubsub.payload_limit.get() - loaded + 1;
+    assert_eq!(owner.evict_detached_payloads(page), loaded);
+    assert_eq!(owner.pubsub.loaded_bytes(), 0);
+    assert!(owner.pubsub.discovery_owed.contains(&TARGET));
+    let row = owner.pubsub.delivery(store[0].delivery).unwrap();
+    assert!(
+        owner.pubsub.deliveries.row(row).claim.is_some(),
+        "the row lost its claim"
+    );
+    let fresh = ConnectionGeneration::new(11);
+    resume(&mut owner, fresh);
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let mut resent = Vec::new();
+    run_resumed(&mut owner, connack, &store, &mut resent);
+    assert!(
+        resent.iter().any(|frame| matches!(frame,
+            Resent::Publish { delivery, packet_id: pi, dup: true, payload, .. }
+                if *delivery == store[0].delivery
+                    && *pi == packet_id.get()
+                    && payload.as_slice() == b"payload")),
+        "m0 was not handed again: {resent:?}"
+    );
+}

@@ -1326,6 +1326,52 @@ impl Deliveries {
         drained
     }
 
+    /// Drops the topic, payload and properties of rows whose bytes the
+    /// store holds, of the sessions `detached` names, until `need` bytes
+    /// are freed: a QoS 1 or 2 row, queued or awaiting its PUBACK or
+    /// PUBREC, with no operation in flight. Each row keeps its identity,
+    /// claim, phase and DUP state, as a recovered row does; each session
+    /// that lost bytes is pushed to `owed`. Returns the bytes freed.
+    /// O(rows), on a refusal for the payload cache only.
+    pub(super) fn evict_detached_payloads(
+        &mut self,
+        need: u64,
+        detached: impl Fn(SessionId) -> bool,
+        owed: &mut alloc::vec::Vec<SessionId>,
+    ) -> u64 {
+        let mut freed = 0u64;
+        let mut chosen = alloc::vec::Vec::new();
+        for (index, d) in self.rows.iter() {
+            if freed >= need {
+                break;
+            }
+            let durable = d.qos != Qos::AtMostOnce
+                && !d.retired
+                && d.in_flight().is_none()
+                && (matches!(d.phase, Phase::Queued)
+                    || (matches!(d.phase, Phase::AwaitPuback) && !d.awaits_pubcomp()));
+            if let Some(payload) = &d.payload
+                && durable
+                && detached(d.target)
+            {
+                freed = freed.saturating_add(payload.len() as u64);
+                chosen.push(index);
+            }
+        }
+        for index in chosen {
+            let target = self.rows[index].target;
+            self.rewrite(index, |d| {
+                d.topic = None;
+                d.payload = None;
+                d.properties = None;
+            });
+            if !owed.contains(&target) {
+                owed.push(target);
+            }
+        }
+        freed
+    }
+
     pub(super) fn evict_expired(&mut self, now: MessageTime) {
         if self.expiring.is_empty() {
             return;

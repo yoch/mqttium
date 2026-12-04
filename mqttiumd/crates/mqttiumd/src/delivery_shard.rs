@@ -3626,10 +3626,18 @@ impl DeliveryShardWorker {
                             if need.wake
                                 == mqttiumd_contract::capacity::WakeCondition::ResourceReleased =>
                         {
+                            // The bytes of sessions offline, durable in the
+                            // store, give way: a release the page waits for.
+                            let evicted = need.resource
+                                == mqttiumd_contract::capacity::Resource::PayloadBytes
+                                && self.owner.evict_detached_payloads(page_bytes(&input)) > 0;
                             if self.parked_pages.is_empty() {
                                 self.parked_at = self.progress;
                             }
                             self.parked_pages.push_back(input);
+                            if evicted {
+                                self.progress = self.progress.wrapping_add(1);
+                            }
                         }
                         Input::StoreResult { .. }
                         | Input::WorkPage { .. }
@@ -3821,6 +3829,18 @@ fn shard_frame_info(frame: OutboundFrame) -> (&'static str, u16) {
         OutboundFrame::Suback { packet_id, .. } => ("SUBACK", packet_id.get()),
         OutboundFrame::Unsuback { packet_id, .. } => ("UNSUBACK", packet_id.get()),
         OutboundFrame::Pingresp => ("PINGRESP", 0),
+    }
+}
+
+/// The payload bytes of a work page's items.
+pub(crate) fn page_bytes(input: &Input) -> u64 {
+    match input {
+        Input::WorkPage { items, .. } => items
+            .as_slice()
+            .iter()
+            .map(|item| item.payload.len() as u64)
+            .sum(),
+        _ => 0,
     }
 }
 

@@ -2650,6 +2650,96 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
         "B's page waits for bytes that offline A holds"
     );
 
+    // B's delivery is claimed, sent, acknowledged and finished: its bytes
+    // leave the cache.
+    let (claim_effect, b_claim, b_pi) = seen
+        .iter()
+        .find_map(|effect| match effect.effect() {
+            Effect::Persist { command } => match command.recipe.get() {
+                Recipe::ClaimDelivery(c) if c.delivery == b_item.delivery => {
+                    Some((effect.id(), c.operation, c.packet_id))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    reply
+        .send(Response::Store {
+            effect: claim_effect,
+            operation: b_claim,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryClaimed {
+                delivery: b_item.delivery,
+                target: b,
+                packet_id: b_pi,
+                claim: b_claim,
+            })),
+            targets: Vec::new(),
+        })
+        .unwrap();
+    let b_key = ConnectionKey {
+        session: b,
+        generation: ConnectionGeneration::new(12),
+    };
+    assert!(
+        pass_until(&mut worker, &|w| w
+            .owner
+            .puback_target(b_key, b_pi)
+            .is_some()),
+        "B's delivery was not sent"
+    );
+    let b_target = worker.owner.puback_target(b_key, b_pi).unwrap();
+    assert!(matches!(
+        worker.owner.step(
+            Input::ObservedPuback {
+                connection: b_key,
+                packet_id: b_pi,
+                reason: 0,
+                target: Some(b_target)
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(1024)
+            }
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    worker.dispatch().unwrap();
+    let b_finish = requests
+        .try_iter()
+        .find_map(|request| match request {
+            Request::Effect(effect) => match effect.effect() {
+                Effect::Persist { command }
+                    if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == b_item.delivery) =>
+                {
+                    Some((effect.id(), command.recipe.operation()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("B's finish was submitted");
+    reply
+        .send(Response::Store {
+            effect: b_finish.0,
+            operation: b_finish.1,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
+                delivery: b_item.delivery,
+                target: b,
+                packet_id: b_pi,
+                claim: b_claim,
+            })),
+            targets: Vec::new(),
+        })
+        .unwrap();
+    assert!(
+        pass_until(&mut worker, &|w| w
+            .owner
+            .puback_target(b_key, b_pi)
+            .is_none()
+            && w.store_inputs.is_empty()),
+        "B's finish was not applied"
+    );
+
     // A resumes: its read hands its row back, and A receives it again.
     commands
         .send(CoordToShard::Attach {

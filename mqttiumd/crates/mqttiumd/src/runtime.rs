@@ -4166,6 +4166,15 @@ impl Runtime<'_> {
                 }
                 self.inputs.push_front(result);
             }
+            // The bytes of sessions offline, durable in the store, give
+            // way to a page that does not fit the payload cache: no
+            // finish may ever release them.
+            page @ Input::WorkPage { .. } if need.resource == Resource::PayloadBytes => {
+                let _ = self
+                    .owner
+                    .evict_detached_payloads(crate::delivery_shard::page_bytes(&page));
+                self.inputs.push_back(page);
+            }
             other => {
                 if let Input::WorkAvailable { session } = &other {
                     self.queued_work_sessions.insert(*session);

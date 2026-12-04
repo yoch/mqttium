@@ -3751,6 +3751,39 @@ impl Owner {
         }
     }
 
+    /// A work page of `page_bytes` did not fit the payload cache: the
+    /// bytes of durable rows of sessions without a connection are dropped
+    /// until it would (`Deliveries::evict_detached_payloads`), and each
+    /// such session owes a scan, which reads them back on its next
+    /// connection, as after a recovery. Returns the bytes freed: nonzero,
+    /// a release the page may be retried after.
+    pub fn evict_detached_payloads(&mut self, page_bytes: u64) -> u64 {
+        let need = self
+            .pubsub
+            .loaded_bytes()
+            .saturating_add(page_bytes)
+            .saturating_sub(self.pubsub.payload_limit.get());
+        if need == 0 {
+            return 0;
+        }
+        let sessions = &self.sessions;
+        let session_by_id = &self.session_by_id;
+        let detached = |session| {
+            session_by_id
+                .get(&session)
+                .is_some_and(|&index| sessions.as_slice()[index].connection.is_none())
+        };
+        let mut owed = alloc::vec::Vec::new();
+        let freed = self
+            .pubsub
+            .deliveries
+            .evict_detached_payloads(need, detached, &mut owed);
+        for session in owed {
+            self.pubsub.discovery_owed.insert(session);
+        }
+        freed
+    }
+
     /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
     /// is answered by a SUBACK, and its retained values follow it. An
     /// UNSUBSCRIBE's is not.
