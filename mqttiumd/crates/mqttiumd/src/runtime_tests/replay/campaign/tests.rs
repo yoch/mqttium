@@ -667,3 +667,38 @@ fn an_undecided_pubrel_ready_answer_lets_the_broker_rest() {
         outcome.failures
     );
 }
+
+/// Kept seed of the ordered family with an undecided store answer
+/// (`s6-uniform/6`, K = 0, no other fault, seed 142): S reads m0,
+/// answers PUBACK and leaves, its DISCONNECT applied; the finish of m0 is
+/// not executed and answered PendingOrUnknown, and its resolution fences
+/// it. The broker had the PUBACK: m0 must not be sent again
+/// (MQTT-4.4.0-1), and S2, which resumed and acknowledged the rest, must
+/// stay connected.
+#[test]
+fn a_fenced_finish_does_not_forget_the_puback() {
+    let spec = Spec {
+        undecided: true,
+        ..spec(Family::Ordered, 0, false)
+    };
+    let outcome = run_seed(spec, 142, Mutant::None);
+    assert!(
+        outcome
+            .faults
+            .iter()
+            .any(|f| f == "store finish withhold 0"),
+        "{:?}",
+        outcome.faults
+    );
+    assert!(
+        !outcome.executed[0]
+            .lines()
+            .any(|l| l.starts_with("read S2 ") && l.contains("DISCONNECT 0x97")),
+        "S2 was disconnected with 0x97 when the finish was fenced"
+    );
+    assert!(
+        outcome.failures.is_empty(),
+        "ordered+undecided k=0 seed 142: {:?}",
+        outcome.failures
+    );
+}
