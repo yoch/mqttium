@@ -914,6 +914,19 @@ impl Owner {
         self.ready_work_generation(session).is_some()
     }
 
+    /// The first queued row of `session`, for a test that reports work
+    /// left without a turn: no product decision reads it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn first_queued_row(&self, session: SessionId) -> Option<DeliveryId> {
+        let sd = self.pubsub.deliveries.session(session)?;
+        sd.all
+            .iter()
+            .map(|idx| self.pubsub.deliveries.row(idx))
+            .find(|d| matches!(d.phase, Phase::Queued))
+            .map(|d| d.id)
+    }
+
     /// Returns the active connection generation of `session` when a bounded
     /// work wake-up can advance already known online work, avoiding duplicate
     /// session-binding lookups in the runtime.

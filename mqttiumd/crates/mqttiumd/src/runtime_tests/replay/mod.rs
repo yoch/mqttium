@@ -678,6 +678,15 @@ impl World {
 
     /// Records an executed line and its outcome; a failed outcome fails.
     fn record(&mut self, line: &str, outcome: ActionResult) -> Result<(), String> {
+        // At rest, no connected session holds ready work without a work
+        // turn queued or a wake pending (`Runtime::stranded_work`).
+        let outcome = match outcome {
+            Ok(text) => match self.stranded_at_rest() {
+                Some(stranded) => Err(format!("{text}; stranded work: {stranded}")),
+                None => Ok(text),
+            },
+            failed => failed,
+        };
         let record = match &outcome {
             Ok(outcome) => outcome.clone(),
             Err(reason) => format!("FAILED: {reason}"),
@@ -693,6 +702,21 @@ impl World {
             *log = self.executed_text();
         }
         outcome.map(|_| ())
+    }
+
+    /// When no actor is enabled: the first connected session, of the
+    /// coordinator or of a shard, with ready work and neither a work turn
+    /// queued nor a wake pending.
+    pub(super) fn stranded_at_rest(&self) -> Option<String> {
+        let runtime = self.runtime.as_ref()?;
+        let mut actors = vec![Actor::Coord, Actor::Writer];
+        actors.extend((0..self.shards.len()).map(Actor::Shard));
+        if actors.into_iter().any(|actor| self.enabled(actor)) {
+            return None;
+        }
+        runtime
+            .stranded_work()
+            .or_else(|| self.shards.iter().find_map(SteppedShard::stranded_work))
     }
 
     /// What the coordinator's stop path takes from the run: the shards, the

@@ -4975,6 +4975,54 @@ impl Runtime<'_> {
             self.queue_work_front(session);
         }
     }
+    /// The invariant of liveness beside "no invisible obligation": a
+    /// connected session whose work is ready has a work turn queued or a
+    /// wake pending (a turn deferred for room, a read of its work in
+    /// flight, a page waiting). The first session that breaks it, with its
+    /// connection and its first queued row. With delivery shards the
+    /// shards own the work turns (`DeliveryShard::stranded_work`). Tests.
+    #[cfg(test)]
+    pub(crate) fn stranded_work(&self) -> Option<String> {
+        if self.shards.is_some() {
+            return None;
+        }
+        for session in self.sessions.values().map(|s| s.id) {
+            let Some(generation) = self.owner.connection_of(session) else {
+                continue;
+            };
+            if !self
+                .peers
+                .get(&generation)
+                .is_some_and(|p| p.connected && !p.pending && p.closing().is_none())
+                || !self.owner.has_ready_work(session)
+            {
+                continue;
+            }
+            #[cfg(feature = "test-hooks")]
+            let held_page = self.deferred_work.iter().any(
+                |r| matches!(r, Response::Work { session: s, .. } if s.get() == session.get()),
+            );
+            #[cfg(not(feature = "test-hooks"))]
+            let held_page = false;
+            let woken = held_page
+                || self.queued_work_sessions.contains(&session)
+                || self.pending_work_set.contains(&session)
+                || self.work_reads.values().any(|s| *s == session)
+                || self.parked_pages.iter().chain(self.inputs.iter()).any(|input| {
+                    matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
+                });
+            if !woken {
+                return Some(format!(
+                    "session {} on connection {} has ready work (first queued row {:?}) and no work turn or wake",
+                    session.get(),
+                    generation.get(),
+                    self.owner.first_queued_row(session),
+                ));
+            }
+        }
+        None
+    }
+
     fn queue_work_front(&mut self, session: SessionId) {
         if self.shards.is_some() {
             let pending = self.owner.pending_delegated_inline_count(session);

@@ -79,6 +79,7 @@ enum TestWriter {
     /// Delivery shards on the log store.
     ShardedLog(NonZeroUsize),
     /// Delivery shards on the durable store, with this session clock.
+    #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
     ShardedClock(NonZeroUsize, Arc<dyn SessionClock>),
 }
 

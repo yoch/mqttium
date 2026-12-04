@@ -658,6 +658,12 @@ pub(crate) struct SteppedShard {
 
 #[cfg(test)]
 impl SteppedShard {
+    /// `DeliveryShardWorker::stranded_work` of this shard, once it runs.
+    #[cfg(test)]
+    pub(crate) fn stranded_work(&self) -> Option<String> {
+        self.worker.as_ref()?.stranded_work()
+    }
+
     fn new(start: ShardStart, ready: mpsc::Receiver<Result<(), Failure>>) -> Self {
         Self {
             exit_cell: Arc::clone(&start.exit),
@@ -2190,6 +2196,41 @@ impl DeliveryShardWorker {
         if self.queued_work_sessions.insert(session) {
             self.inputs.push_back(Input::WorkAvailable { session });
         }
+    }
+
+    /// `Runtime::stranded_work` for the sessions of this shard: a
+    /// connected session with ready work has a work turn queued or a wake
+    /// pending (a read of its work in flight, a page waiting). Tests.
+    #[cfg(test)]
+    pub(crate) fn stranded_work(&self) -> Option<String> {
+        for (session, _) in self.sessions.iter() {
+            let session = *session;
+            let Some(generation) = self.owner.connection_of(session) else {
+                continue;
+            };
+            if !self.owner.has_ready_work(session) {
+                continue;
+            }
+            let woken = self.queued_work_sessions.contains(&session)
+                || self.work_reads.values().any(|s| *s == session)
+                || self
+                    .parked_pages
+                    .iter()
+                    .chain(self.inputs.iter())
+                    .chain(self.store_inputs.iter())
+                    .any(|input| {
+                        matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
+                    });
+            if !woken {
+                return Some(format!(
+                    "shard session {} on connection {} has ready work (first queued row {:?}) and no work turn or wake",
+                    session.get(),
+                    generation.get(),
+                    self.owner.first_queued_row(session),
+                ));
+            }
+        }
+        None
     }
 
     /// Queues a work turn for every session the last step of the owner

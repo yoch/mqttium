@@ -207,6 +207,9 @@ fn publishes_turning(
     let mut first = [0u8; 1];
     while !done(&read) && Instant::now() < deadline {
         runtime.turn_at(Instant::now()).unwrap();
+        if let Some(stranded) = runtime.stranded_work() {
+            panic!("{stranded}");
+        }
         client
             .set_read_timeout(Some(Duration::from_millis(2)))
             .unwrap();
@@ -304,7 +307,7 @@ fn expired_claims_of_two_sessions_free_both_windows() {
             // m0 may have been sent before it expired, when its claim
             // was committed first.
             assert!(
-                read.ends_with(&[b'B']),
+                read.ends_with(b"B"),
                 "{case}: subscriber {index}: m1 stayed stranded: {reads:?}"
             );
         }

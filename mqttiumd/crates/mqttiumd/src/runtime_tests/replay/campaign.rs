@@ -2544,6 +2544,9 @@ fn quiescent(world: &World, unfinished: usize) -> ActionResult {
             }
         }
     }
+    if let Some(stranded) = world.stranded_at_rest() {
+        left.push(format!("stranded work: {stranded}"));
+    }
     if left.is_empty() {
         Ok(format!(
             "quiescent: {} sessions, {} outgoing",
