@@ -1594,6 +1594,91 @@ fn recipient_puback_preceding_disconnect_is_applied_before_generation_closes() {
     });
 }
 
+/// MQTT-4.3.2-3, MQTT-4.4.0-1: a PUBACK read before a DISCONNECT is
+/// received even when the failed write of a later PUBLISH to the same
+/// connection was collected before it is applied. The resumed session
+/// receives the second message only.
+#[test]
+fn a_puback_read_before_a_disconnect_survives_a_failed_write_collected_first() {
+    const CLIENT: &[u8] = b"failed-write-sub";
+    with_runtime(128, |runtime, _| {
+        let (subscriber, mut receiver) = connected(runtime, CLIENT);
+        let (publisher, mut sender) = connected(runtime, b"failed-write-pub");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        assert_eq!(
+            served_frame(runtime, &mut receiver),
+            (0x90, vec![0, 1, 0, 1])
+        );
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, 7])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut sender), (0x40, vec![0, 1]));
+        let (kind, body) = served_frame(runtime, &mut receiver);
+        assert_eq!(kind & 0xf6, 0x32, "not a QoS 1 PUBLISH: {kind:#x}");
+        assert_eq!(body[6..], [7]);
+        let first_id = [body[3], body[4]];
+        // The second PUBLISH stays in the transport's output.
+        runtime.peers[&subscriber].io.hold_output(true);
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 2, 0, 8])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut sender), (0x40, vec![0, 2]));
+        until(runtime, |r| {
+            r.frames.iter().any(|(_, frame)| {
+                frame.connection.generation == subscriber
+                    && frame.kind == FrameKind::Publish
+                    && frame
+                        .packet_id
+                        .is_some_and(|id| id != u16::from_be_bytes(first_id))
+            })
+        });
+        let (effect, connection) = runtime
+            .frames
+            .iter()
+            .find(|(_, frame)| {
+                frame.connection.generation == subscriber && frame.kind == FrameKind::Publish
+            })
+            .map(|(effect, frame)| (effect, frame.connection))
+            .unwrap();
+        // The PUBACK is read, then the failure of the second write is
+        // collected, then the DISCONNECT is read.
+        runtime.packet(subscriber, 0x40, first_id.to_vec()).unwrap();
+        assert!(
+            runtime
+                .ack_inputs
+                .iter()
+                .any(|input| matches!(input, Input::ObservedPuback { .. })),
+            "the PUBACK was applied at once"
+        );
+        runtime.peers[&subscriber]
+            .io
+            .publish_written_for_test(net::Written::Failed {
+                correlation: Some((effect, connection)),
+                code: "write_io",
+            });
+        runtime.collect_written(subscriber).unwrap();
+        assert!(!runtime.terminal_inputs.is_empty(), "no failure collected");
+        runtime.packet(subscriber, 0xe0, vec![]).unwrap();
+        until(runtime, |r| !r.peers.contains_key(&subscriber));
+        drop(receiver);
+        let (second, mut resumed) = peer(runtime);
+        runtime.connect(second, connect_packet(CLIENT)).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        let (kind, body) = served_frame(runtime, &mut resumed);
+        assert_eq!((kind, &body[..2]), (0x20, &[1, 0][..]), "not resumed");
+        let (kind, body) = served_frame(runtime, &mut resumed);
+        assert_eq!(kind & 0xf0, 0x30, "not a PUBLISH: {kind:#x}");
+        assert_eq!(
+            body[6..],
+            [8],
+            "the acknowledged first message was delivered again (dup: {})",
+            kind & 0x08 != 0
+        );
+    });
+}
+
 /// MQTT-3.1.2-25 on the wire: a QoS 1 delivery larger than the subscriber's
 /// Maximum Packet Size is discarded, and the persistent session keeps its
 /// connection, receives what fits and resumes without the discarded message.

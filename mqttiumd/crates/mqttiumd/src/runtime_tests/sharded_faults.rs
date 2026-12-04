@@ -4,9 +4,13 @@ use crate::delivery_shard::ShardTest;
 use std::sync::mpsc;
 
 fn sharded(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
+    sharded_on(2, test);
+}
+
+fn sharded_on(shards: usize, test: impl FnOnce(&mut Runtime<'_>, &Path)) {
     with_runtime_layout(
         128,
-        TestWriter::Sharded(NonZeroUsize::new(2).unwrap()),
+        TestWriter::Sharded(NonZeroUsize::new(shards).unwrap()),
         Hooks::default(),
         test,
     );
@@ -518,4 +522,99 @@ fn a_committed_inline_claim_held_at_stop_is_delivered_once_after_reopen() {
             }
         },
     );
+}
+
+/// Serves the runtime until `condition` holds, waiting between passes on
+/// the coordinator's wake-up, which the transports and the shards signal.
+#[track_caller]
+fn served_until(runtime: &mut Runtime<'_>, condition: impl Fn(&Runtime<'_>) -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        pump(runtime);
+        if condition(runtime) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the runtime never got there");
+        runtime.wake.wait(Duration::from_millis(20));
+    }
+}
+
+/// MQTT-4.3.2-3, MQTT-4.4.0-1: a PUBACK the subscriber sent before its
+/// DISCONNECT is received, whatever the shard does with a later delivery
+/// it can no longer write. The shard is held while the next message is
+/// committed for the subscriber, the subscriber acknowledges the first
+/// and disconnects, and the coordinator closes the connection; released,
+/// the shard fails the write of the second PUBLISH before it reads the
+/// acknowledgement. The acknowledgement still finishes the first
+/// delivery before the detach completes: the resumed session receives
+/// the second message only.
+#[test]
+fn a_puback_routed_before_a_disconnect_survives_a_later_failed_publish() {
+    const CLIENT: &[u8] = b"routed-ack-sub";
+    sharded_on(1, |runtime, _| {
+        let (first, mut subscribed) = connected(runtime, CLIENT);
+        let (publisher, mut publishing) = connected(runtime, b"routed-ack-pub");
+        runtime
+            .packet(first, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        assert_eq!(
+            served_frame(runtime, &mut subscribed),
+            (0x90, vec![0, 1, 0, 1])
+        );
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, 7])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 1]));
+        let (kind, body) = served_frame(runtime, &mut subscribed);
+        assert_eq!(kind & 0xf6, 0x32, "not a QoS 1 PUBLISH: {kind:#x}");
+        assert_eq!(body[6..], [7]);
+        let packet_id = [body[3], body[4]];
+        let (reached, at_hold) = mpsc::sync_channel(1);
+        let (release, held) = mpsc::channel();
+        runtime.shards.as_mut().unwrap().send_for_test(
+            0,
+            ShardTest::Hold {
+                reached,
+                release: held,
+            },
+        );
+        at_hold.recv_timeout(PATIENCE).unwrap();
+        // The second message is committed for the subscriber while the
+        // shard is held: its delivery waits on the shard's lane.
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 2, 0, 8])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing), (0x40, vec![0, 2]));
+        for _ in 0..20 {
+            pump(runtime);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The PUBACK reaches the shard's inbox before the DISCONNECT
+        // reaches the coordinator: the task reads them in this order.
+        subscribed
+            .write_all(&[0x40, 2, packet_id[0], packet_id[1], 0xe0, 0])
+            .unwrap();
+        served_until(runtime, |r| {
+            r.peers.get(&first).is_none_or(|peer| {
+                peer.cold
+                    .as_ref()
+                    .is_some_and(|cold| cold.shard_detached.is_some())
+            })
+        });
+        release.send(()).unwrap();
+        served_until(runtime, |r| !r.peers.contains_key(&first));
+        let (second, mut resumed) = peer(runtime);
+        runtime.connect(second, connect_packet(CLIENT)).unwrap();
+        served_until(runtime, |r| r.session_requests.is_empty());
+        let (kind, body) = served_frame(runtime, &mut resumed);
+        assert_eq!((kind, &body[..2]), (0x20, &[1, 0][..]), "not resumed");
+        let (kind, body) = served_frame(runtime, &mut resumed);
+        assert_eq!(kind & 0xf0, 0x30, "not a PUBLISH: {kind:#x}");
+        assert_eq!(
+            body[6..],
+            [8],
+            "the acknowledged first message was delivered again (dup: {})",
+            kind & 0x08 != 0
+        );
+    });
 }
