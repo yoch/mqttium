@@ -266,3 +266,131 @@ fn a_lone_qos2_row_waiting_for_its_pubrel_ready_answer_rests() {
     sent.extend(frames(&others));
     assert_eq!((reads, sent), (0, alloc::vec![("PUBREL", p0.get())]));
 }
+
+/// QoS 1 with a Receive Maximum of one: m0 sent and not acknowledged, m1
+/// queued behind the window. Nothing can leave before m0's PUBACK: no
+/// read, no offer that changes nothing; the PUBACK's finish sends m1.
+#[test]
+fn a_qos1_row_behind_the_receive_maximum_rests() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    queued_qos(&mut owner, 0, Qos::AtLeastOnce);
+    queued_qos(&mut owner, 1, Qos::AtLeastOnce);
+    let published = publish_all(&mut owner);
+    let [p0] = published[..] else {
+        panic!("one PUBLISH within the window: {published:?}");
+    };
+    let (reads, others) = rest(&mut owner);
+    assert_eq!((reads, frames(&others)), (0, Vec::new()));
+    let finish = persisted(&message_puback(&mut owner, key(), p0));
+    let [(effect, command)] = &finish[..] else {
+        panic!("m0's finish");
+    };
+    let (reads, others) = rest(&mut owner);
+    assert_eq!((reads, frames(&others)), (0, Vec::new()));
+    let _ = known(&mut owner, *effect, command);
+    assert_eq!(publish_all(&mut owner).len(), 1, "m1 after m0's finish");
+}
+
+/// Inline claims: two QoS 1 publications claimed in their admissions, the
+/// second committed first. Its PUBLISH waits behind the first, whose
+/// admission is not answered: no read, no offer that changes nothing.
+#[test]
+fn an_inline_claim_held_behind_an_earlier_one_rests() {
+    let mut owner = world();
+    owner.enable_inline_claims();
+    let publisher = ConnectionGeneration::new(11);
+    let _ = apply(
+        &mut owner,
+        Input::Packet {
+            connection: publisher,
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume {
+                client_id: bytes(b"other"),
+            },
+        },
+    );
+    let filters = crate::contract::pubsub::FilterList::copy_from(&[
+        crate::contract::pubsub::SubscriptionFilter {
+            filter: bytes(b"fast/topic"),
+            qos: Qos::AtLeastOnce,
+            options: crate::contract::pubsub::SubscriptionOptions::DEFAULT,
+        },
+    ])
+    .unwrap();
+    let subscribed = persisted(&apply(
+        &mut owner,
+        Input::Packet {
+            connection: CONNECTION,
+            ingress_order: 1,
+            packet: InboundPacket::Subscribe {
+                denied: 0,
+                packet_id: InboundPacketId::new(1).unwrap(),
+                filters,
+            },
+        },
+    ));
+    let [(effect, command)] = &subscribed[..] else {
+        panic!("the subscription");
+    };
+    let _ = apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: *effect,
+            operation: command.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                CommitFacts::SubscriptionsChanged {
+                    session: TARGET,
+                    route_revision: Revision::new(1),
+                },
+            )),
+        },
+    );
+    let (reads, _) = rest(&mut owner);
+    assert_eq!(reads, 1, "the scan the subscription owes");
+    let publish = |owner: &mut Owner, order: u64, id: u16| {
+        persisted(&apply(
+            owner,
+            Input::Packet {
+                connection: publisher,
+                ingress_order: order,
+                packet: InboundPacket::Publish {
+                    qos: Qos::AtLeastOnce,
+                    retain: false,
+                    dup: false,
+                    packet_id: Some(InboundPacketId::new(id).unwrap()),
+                    topic: bytes(b"fast/topic"),
+                    payload: bytes(b"m"),
+                    expiry: None,
+                    properties: None,
+                },
+            },
+        ))
+    };
+    let first = publish(&mut owner, 2, 1);
+    let second = publish(&mut owner, 3, 2);
+    let ([(_, first)], [(effect2, second)]) = (&first[..], &second[..]) else {
+        panic!("two admissions");
+    };
+    assert!(matches!(first.recipe.get(), Recipe::ClaimedPublication(_)));
+    let Recipe::ClaimedPublication(claimed) = second.recipe.get() else {
+        panic!("an inline claim");
+    };
+    let committed = apply(
+        &mut owner,
+        Input::StoreResult {
+            effect: *effect2,
+            operation: second.recipe.operation(),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::PublicationAdmitted {
+                publication: claimed.admission.publication,
+                exchange: claimed.admission.source.exchange,
+            })),
+        },
+    );
+    assert!(
+        frames(&committed).is_empty(),
+        "the second waits for the first"
+    );
+    let (reads, others) = rest(&mut owner);
+    assert_eq!((reads, frames(&others)), (0, Vec::new()));
+}
