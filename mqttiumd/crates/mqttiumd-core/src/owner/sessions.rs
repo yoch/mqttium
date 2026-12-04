@@ -66,6 +66,33 @@ pub(super) struct Flight {
     pub(super) in_flight: InFlight,
 }
 
+/// A session end whose operation its resolution fenced: certain never to
+/// execute, while the end itself is still owed. The owner keeps the exact
+/// action (its guard, Will disposition, expiry and observation time) and
+/// issues it again under a fresh operation at `deadline`, one resolution
+/// delay later: the medium that left the first answer undecided may still
+/// be failing. A session whose end is kept here admits no other lifecycle
+/// command until that end is decided.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct FencedEnd {
+    pub(super) action: SessionAction,
+    pub(super) client_id: SharedBytes,
+    pub(super) connection: ConnectionGeneration,
+    pub(super) deadline: DeadlineToken,
+}
+
+impl FencedEnd {
+    fn guard(&self) -> Option<SessionGuard> {
+        match &self.action {
+            SessionAction::Close { guard, .. }
+            | SessionAction::Detach { guard, .. }
+            | SessionAction::Expire { guard, .. }
+            | SessionAction::EndWill { guard, .. } => Some(*guard),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum Change {
     Submit(Flight),
@@ -90,6 +117,18 @@ pub(super) enum Change {
         operation: OperationId,
         finished: Finished,
         followup: Option<Flight>,
+    },
+    /// The end's operation was fenced: the end is kept to be issued again.
+    Fenced {
+        operation: OperationId,
+        finished: Finished,
+        end: FencedEnd,
+    },
+    /// The fenced end of `deadline` leaves its place: issued again as
+    /// `flight`, or no longer owed.
+    Reissued {
+        deadline: DeadlineToken,
+        flight: Option<Flight>,
     },
 }
 
@@ -188,6 +227,18 @@ impl Owner {
         self.lifecycle
             .iter()
             .any(|f| f.in_flight.deadline() == Some(token))
+            || self.fenced_ends.iter().any(|end| end.deadline == token)
+    }
+    /// Whether a fenced end of `session` waits to be issued again.
+    fn end_fenced(&self, session: SessionId) -> bool {
+        self.fenced_ends
+            .iter()
+            .any(|end| end.guard().is_some_and(|g| g.session == session))
+    }
+    /// A new lifecycle command waits while the fenced ends fill their
+    /// bound: each command can leave at most one.
+    fn fenced_ends_full(&self) -> bool {
+        self.fenced_ends.len() >= MAX_CONCURRENT_SESSION_OPENS
     }
     #[must_use]
     pub fn session_status(&self) -> SessionStatus {
@@ -203,7 +254,7 @@ impl Owner {
             inbound: self.slots.len(),
             outgoing: self.pubsub.deliveries.len() + self.pubsub.volatile.len(),
             closed_generations: self.closed.len(),
-            lifecycle_pending: !self.lifecycle.is_empty(),
+            lifecycle_pending: !self.lifecycle.is_empty() || !self.fenced_ends.is_empty(),
         }
     }
     pub(super) fn session_work_bound(&self, input: &Input) -> u64 {
@@ -309,6 +360,11 @@ impl Owner {
             // An old untimed interface cannot turn an unobserved expiry into
             // a resume, even when the requested replacement policy is Never.
             return Err(IMPOSSIBLE);
+        }
+        // The fenced end of the session this CONNECT names is decided
+        // first: the old Will disposition precedes any successor.
+        if self.fenced_ends_full() || known.is_some_and(|s| self.end_fenced(s.id)) {
+            return Err(waiting());
         }
         let creates_session = known.is_none();
         let non_destructive_resume = known.is_some_and(|s| {
@@ -433,7 +489,10 @@ impl Owner {
         if expiry.deadline(observed_at).is_none() {
             return Err(IMPOSSIBLE);
         }
-        if !self.lifecycle.is_empty() || self.pubsub.control_pending() {
+        if self.end_fenced(session.id) {
+            return Ok(super::Change::Nothing);
+        }
+        if !self.lifecycle.is_empty() || self.pubsub.control_pending() || self.fenced_ends_full() {
             return Err(waiting());
         }
         draft.end(connection.generation)?;
@@ -478,7 +537,10 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle.is_empty() || self.pubsub.control_pending() {
+        if self.end_fenced(session.id) {
+            return Ok(super::Change::Nothing);
+        }
+        if !self.lifecycle.is_empty() || self.pubsub.control_pending() || self.fenced_ends_full() {
             return Err(waiting());
         }
         draft.end(connection.generation)?;
@@ -526,7 +588,10 @@ impl Owner {
         if expiry == SessionExpiry::OnDisconnect || expiry.deadline(observed_at).is_none() {
             return Err(IMPOSSIBLE);
         }
-        if !self.lifecycle.is_empty() || self.pubsub.control_pending() {
+        if self.end_fenced(session.id) {
+            return Ok(super::Change::Nothing);
+        }
+        if !self.lifecycle.is_empty() || self.pubsub.control_pending() || self.fenced_ends_full() {
             return Err(waiting());
         }
         draft.end(connection.generation)?;
@@ -566,10 +631,11 @@ impl Owner {
             || session.connection.is_some()
             || session.detached() != Some(detached)
             || !detached.deadline.is_some_and(|deadline| now >= deadline)
+            || self.end_fenced(session.id)
         {
             return Ok(super::Change::Nothing);
         }
-        if !self.lifecycle.is_empty() || self.pubsub.control_pending() {
+        if !self.lifecycle.is_empty() || self.pubsub.control_pending() || self.fenced_ends_full() {
             return Err(waiting());
         }
         // This transportless flight never emits a frame/close or exposes the
@@ -614,7 +680,10 @@ impl Owner {
         else {
             return Ok(None);
         };
-        if session.will_managed || session.expiry != SessionExpiry::OnDisconnect {
+        if session.will_managed
+            || session.expiry != SessionExpiry::OnDisconnect
+            || self.end_fenced(session.id)
+        {
             return Ok(None);
         }
         if !self.lifecycle.is_empty() {
@@ -849,6 +918,30 @@ impl Owner {
                     CommandPhase::RejectedCertain,
                     None,
                 );
+                // A fenced end never executed, and the end is still owed:
+                // it is kept, exactly, and issued again after the
+                // resolution delay. A fenced open keeps its refusal.
+                if reason == RejectReason::Fenced
+                    && matches!(
+                        flight.command.action,
+                        SessionAction::Close { .. }
+                            | SessionAction::Detach { .. }
+                            | SessionAction::Expire { .. }
+                            | SessionAction::EndWill { .. }
+                    )
+                {
+                    let deadline = self.arm_deadline(draft)?;
+                    return Ok(Some(changed(Change::Fenced {
+                        operation,
+                        finished,
+                        end: FencedEnd {
+                            action: flight.command.action.clone(),
+                            client_id: flight.client_id.clone(),
+                            connection: flight.connection,
+                            deadline,
+                        },
+                    })));
+                }
                 if matches!(
                     flight.command.action,
                     SessionAction::Open { .. }
@@ -1086,6 +1179,9 @@ impl Owner {
         token: DeadlineToken,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
+        if let Some(end) = self.fenced_ends.iter().find(|end| end.deadline == token) {
+            return self.plan_fenced_reissue(end, draft).map(Some);
+        }
         let Some(flight) = self
             .lifecycle
             .iter()
@@ -1118,6 +1214,60 @@ impl Owner {
             // holds a place among the prompt ones.
             prompt: matches!(flight.prompt, Prompt::Probing(_)).then_some(Prompt::Spent),
         })))
+    }
+    /// Issues a fenced end again, under a fresh operation, if the session
+    /// still is as it was when the end was decided; for an expiry, the same
+    /// detachment and a deadline reached at the original observation.
+    /// Otherwise the end is no longer owed. It waits, as any end, for the
+    /// lifecycle and the subscription control to be idle and for a place
+    /// among the control receipts: the deadline is handed back.
+    fn plan_fenced_reissue(
+        &self,
+        end: &FencedEnd,
+        draft: &mut Draft,
+    ) -> Result<super::Change, Stop> {
+        let owed = end.guard().is_some_and(|guard| {
+            self.session_by_id
+                .get(&guard.session)
+                .and_then(|&idx| self.sessions.as_slice().get(idx))
+                .is_some_and(|s| {
+                    s.opened_by == guard.opened_by
+                        && match &end.action {
+                            SessionAction::Expire { detached, now, .. } => {
+                                s.connection.is_none()
+                                    && s.detached() == Some(*detached)
+                                    && detached.deadline.is_some_and(|deadline| *now >= deadline)
+                            }
+                            SessionAction::Detach { .. } | SessionAction::EndWill { .. } => {
+                                s.detached.is_none()
+                                    && s.connection.is_none_or(|g| g == end.connection)
+                            }
+                            _ => s.connection.is_none_or(|g| g == end.connection),
+                        }
+                })
+        });
+        if !owed {
+            return Ok(changed(Change::Reissued {
+                deadline: end.deadline,
+                flight: None,
+            }));
+        }
+        if !self.lifecycle.is_empty() || self.pubsub.control_pending() {
+            return Err(waiting());
+        }
+        let flight = self.session_flight(
+            end.action.clone(),
+            end.client_id.clone(),
+            end.connection,
+            true,
+            false,
+            false,
+            draft,
+        )?;
+        Ok(changed(Change::Reissued {
+            deadline: end.deadline,
+            flight: Some(flight),
+        }))
     }
     pub(super) fn apply_session(&mut self, change: Change) -> Result<(), CoreFault> {
         self.lifecycle_dispatch_dirty = true;
@@ -1254,6 +1404,34 @@ impl Owner {
                 self.remember_finished(finished)?;
                 if let Some(next_flight) = followup {
                     self.lifecycle.push(next_flight);
+                }
+            }
+            Change::Fenced {
+                operation,
+                finished,
+                end,
+            } => {
+                let pos = self
+                    .lifecycle
+                    .iter()
+                    .position(|f| f.in_flight.operation == operation)
+                    .ok_or(CoreFault::StalePlan)?;
+                self.fenced_ends
+                    .try_reserve(1)
+                    .map_err(|_| CoreFault::AllocationFailed)?;
+                self.lifecycle.remove(pos);
+                self.remember_finished(finished)?;
+                self.fenced_ends.push(end);
+            }
+            Change::Reissued { deadline, flight } => {
+                let pos = self
+                    .fenced_ends
+                    .iter()
+                    .position(|end| end.deadline == deadline)
+                    .ok_or(CoreFault::StalePlan)?;
+                self.fenced_ends.remove(pos);
+                if let Some(flight) = flight {
+                    self.lifecycle.push(flight);
                 }
             }
         }

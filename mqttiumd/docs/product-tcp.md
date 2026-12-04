@@ -762,9 +762,13 @@ detached session with a finite deadline has one entry in the session expiry
 timer map, bounded by the 4,096 live sessions. Each reactor turn queues at
 most four due sessions and marks them queued to avoid duplicate expiry
 inputs. The separate message expiry scan is described below.
-Unknown lifecycle commands retain their OperationId. A known certain failure
-of Detach/Expire stops with `session_detach_rejected`/`session_expire_rejected`,
-so unavailable continuation is observable instead of silently losing expiry.
+Unknown lifecycle commands retain their OperationId. A session end (Detach,
+Expire, Close, the Will end) whose resolution fences it never executed and is
+still owed: the core keeps the exact end and issues it again under a fresh
+OperationId one resolution delay later, until it is decided (ADR 0071). Any
+other certain refusal of Detach/Expire stops with
+`session_detach_rejected`/`session_expire_rejected`, so unavailable
+continuation is observable instead of silently losing expiry.
 
 See proposed [0030](decisions/0030-finite-session-expiry.md),
 [the continuation journal](reception/finite-expiry-journal.md), and

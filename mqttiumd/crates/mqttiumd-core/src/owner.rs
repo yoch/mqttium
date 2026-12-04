@@ -1272,6 +1272,10 @@ pub struct Owner {
     receipts: receipts::State,
     wills: will::State,
     lifecycle: alloc::vec::Vec<sessions::Flight>,
+    /// Session ends whose operation was fenced, each issued again at its
+    /// deadline under a fresh operation (at most
+    /// [`sessions::MAX_CONCURRENT_SESSION_OPENS`]).
+    fenced_ends: alloc::vec::Vec<sessions::FencedEnd>,
     lifecycle_enabled: bool,
     inline_claim_enabled: bool,
     delegated_deliveries: bool,
@@ -1509,6 +1513,7 @@ impl Owner {
             receipts,
             wills: will::State::new(),
             lifecycle: alloc::vec::Vec::new(),
+            fenced_ends: alloc::vec::Vec::new(),
             lifecycle_enabled: false,
             inline_claim_enabled: false,
             delegated_deliveries: false,

@@ -3337,11 +3337,24 @@ impl Runtime<'_> {
                         ..
                     }
                 );
+                // A fenced end is kept by the owner and issued again: no
+                // refusal of the store's own.
+                let fenced = matches!(
+                    &*input,
+                    Input::StoreResult {
+                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                            mqttiumd_contract::outcome::RejectReason::Fenced
+                        )),
+                        ..
+                    }
+                );
                 let control_refusal =
-                    lifecycle_result.and_then(|op| match self.owner.lifecycle_action_of(op) {
-                        Some(SessionAction::Detach { .. }) => Some("session_detach_rejected"),
-                        Some(SessionAction::Expire { .. }) => Some("session_expire_rejected"),
-                        _ => None,
+                    lifecycle_result.filter(|_| !fenced).and_then(|op| {
+                        match self.owner.lifecycle_action_of(op) {
+                            Some(SessionAction::Detach { .. }) => Some("session_detach_rejected"),
+                            Some(SessionAction::Expire { .. }) => Some("session_expire_rejected"),
+                            _ => None,
+                        }
                     });
                 let previous_lifecycle =
                     opening.and_then(|conn| self.owner.lifecycle_op_for_connection(conn));
