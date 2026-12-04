@@ -6725,3 +6725,54 @@ fn a_reopened_session_sends_its_queued_qos1_delivery_behind_a_recovered_pubrel()
 fn a_reopened_session_sends_again_its_unanswered_qos1_publish_behind_a_recovered_pubrel() {
     a_recovered_pubrel_does_not_strand_the_next_delivery(Qos::AtLeastOnce, true);
 }
+
+/// The page reads a connection takes from the CONNACK's notification
+/// until its session is idle, each page answered from `store`.
+fn reads_until_idle(owner: &mut Owner, store: &[WorkItem]) -> usize {
+    let mut reads = 0;
+    let mut effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    for _ in 0..64 {
+        while !effects.is_empty() {
+            let (effect, item) = effects.remove(0);
+            match item {
+                Effect::LoadWork { after, .. } => {
+                    reads += 1;
+                    let items: Vec<WorkItem> = store
+                        .iter()
+                        .filter(|item| after.is_none_or(|after| item.delivery > after))
+                        .cloned()
+                        .collect();
+                    effects.extend(apply(
+                        owner,
+                        Input::WorkPage {
+                            effect,
+                            session: TARGET,
+                            items: BoundedVec::from_slice(&items, items.len().max(1)).unwrap(),
+                            next: None,
+                        },
+                    ));
+                }
+                Effect::Persist { command } => effects.extend(known(owner, effect, &command)),
+                _ => {}
+            }
+        }
+        if !owner.has_ready_work(TARGET) {
+            return reads;
+        }
+        effects = apply(owner, Input::WorkAvailable { session: TARGET });
+    }
+    panic!("the session never went idle");
+}
+
+/// The read that hydrates recovered deliveries costs nothing where there
+/// is nothing to hydrate: a connection whose session holds no delivery
+/// takes the one read its first turn always took, and one whose
+/// deliveries already hold their bytes, none.
+#[test]
+fn a_new_connection_with_nothing_to_hydrate_takes_no_extra_read() {
+    let mut empty = world();
+    assert_eq!(reads_until_idle(&mut empty, &[]), 1);
+    let mut cached = world();
+    queued(&mut cached, 0);
+    assert_eq!(reads_until_idle(&mut cached, &[]), 0);
+}

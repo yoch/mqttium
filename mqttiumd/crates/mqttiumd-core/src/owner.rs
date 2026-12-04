@@ -1870,8 +1870,14 @@ impl Owner {
             self.session_by_conn.remove(&old);
         }
         held.connection = connection;
+        let session = held.id;
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
+            // Settings installed before the binding: a session with
+            // recovered metadata-only deliveries rescans once.
+            if self.needs_hydration(session) {
+                self.mark_session_dirty(session, true);
+            }
         }
         Ok(())
     }

@@ -1199,10 +1199,17 @@ impl Owner {
                                 SessionAction::OpenWillAt { .. }
                             ),
                         };
+                        let bound = value.connection.is_some();
                         if let Some(&index) = self.session_by_id.get(&session) {
                             self.replace_session(index, value)?;
                         } else {
                             self.push_session(value)?;
+                        }
+                        // The connection's settings came with its CONNECT:
+                        // a resumed session with recovered metadata-only
+                        // deliveries rescans once (`needs_hydration`).
+                        if bound && self.needs_hydration(session) {
+                            self.mark_session_dirty(session, true);
                         }
                         self.route_revision = Some(route_revision);
                     }

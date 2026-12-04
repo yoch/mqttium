@@ -1802,12 +1802,19 @@ impl Owner {
             draft.close(connection, CloseReason::CapacityExceeded)?;
             return Ok(super::Change::Nothing);
         }
+        // A delivery recovered from the store holds its metadata only:
+        // its session's connection reads its bytes once (see
+        // `needs_hydration`), here when the session is bound before the
+        // settings arrive.
+        let hydrate = self
+            .session_for_connection(connection)
+            .is_some_and(|session| self.needs_hydration(session));
         let mut value = Connection {
             generation: connection,
             last_qos0_ingress: 0,
             maximum_packet_size,
             receive_maximum: receive_maximum.min(MAX_OUTGOING_WINDOW),
-            rescan_needed: false,
+            rescan_needed: hydrate,
             caught_up: false,
             dirty_during_load: false,
         };
@@ -3649,6 +3656,22 @@ impl Owner {
                     .then_some(d.target)
             })
             .collect()
+    }
+
+    /// Whether `session` holds a delivery recovered from the store with
+    /// its metadata only whose next frame is a PUBLISH: its bytes must be
+    /// read. The first turn of a resumed connection may spend the
+    /// CONNACK's notification on a resumed PUBREL and return before any
+    /// read; nothing else would wake the read, so the connection of such a
+    /// session starts with a rescan. A session whose rows hold their
+    /// bytes, or that has none, takes no extra read.
+    pub(super) fn needs_hydration(&self, session: SessionId) -> bool {
+        self.pubsub.deliveries.session(session).is_some_and(|sd| {
+            sd.all.iter().any(|idx| {
+                let delivery = self.pubsub.deliveries.row(idx);
+                delivery.payload.is_none() && !delivery.awaits_pubcomp()
+            })
+        })
     }
 
     pub(super) fn mark_session_dirty(&mut self, session: SessionId, rescan: bool) {
