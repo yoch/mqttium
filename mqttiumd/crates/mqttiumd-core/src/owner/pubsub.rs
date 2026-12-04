@@ -835,8 +835,24 @@ fn blocked() -> Stop {
     })
 }
 
+/// The work of marking `targets` stored targets on a commit
+/// (`Owner::stored_targets_committed`): a session lookup, a scan owed and
+/// a readiness hint each.
+pub(super) fn stored_targets_work(targets: usize) -> u64 {
+    capacity_of(targets).saturating_mul(4)
+}
+
 impl Owner {
     pub(super) fn retained_work_bound(&self, input: &Input) -> u64 {
+        if let Input::StoreResult { operation, .. } = input {
+            // Its commit visits each of its targets.
+            return self
+                .pubsub
+                .retained
+                .as_ref()
+                .filter(|flight| flight.in_flight.operation == *operation)
+                .map_or(0, |flight| stored_targets_work(flight.targets.len()));
+        }
         if (self.lifecycle_enabled || self.message_now.is_some())
             && matches!(
                 input,

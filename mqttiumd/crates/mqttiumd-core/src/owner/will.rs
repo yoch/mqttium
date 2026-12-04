@@ -102,6 +102,17 @@ impl Owner {
             .is_some_and(|flight| flight.in_flight.operation == operation)
     }
     pub(super) fn will_work_bound(&self, input: &Input) -> u64 {
+        if let Input::StoreResult { operation, .. } = input {
+            // Its commit visits each of its targets.
+            return self
+                .wills
+                .flight
+                .as_ref()
+                .filter(|flight| flight.in_flight.operation == *operation)
+                .map_or(0, |flight| {
+                    super::pubsub::stored_targets_work(flight.targets.len())
+                });
+        }
         if !matches!(input, Input::WillPage { .. }) {
             return 0;
         }
