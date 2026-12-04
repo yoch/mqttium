@@ -57,7 +57,7 @@ python ../tools/formal/run_tlc.py --models-dir models/scan-frontier
 | `StoreCommit` | store worker committing `AdmitPublication` | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
 | `ApplyCommit` | `Owner::apply_draft`, `Connections::mark_dirty_from` (`DirtyDuringLoad::Pubs`) | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
 | `LowReplayCommit` | `Owner::apply_pubsub` (`ControlEnd` / `RetainedDone`), `Owner::shard_notify_dirty`, `Connections::mark_dirty` (`DirtyDuringLoad::Any`) | `a_read_started_before_an_older_obligation_revisits_the_lower_range` |
-| `BeginScan` | `Owner::plan_work`, `Connections::begin_scan` | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through` |
+| `BeginScan` | `Owner::plan_work`, `Connections::begin_scan`; the runtime offers the session again only while `Owner::ready_work_generation` holds, which, when no frame can leave, holds only under the guard of the action (a rescan asked for or a cursor) | `higher_publication_commit_during_load_preserves_page_cursor_and_known_through`, `a_qos2_session_waiting_for_a_pubrel_ready_answer_rests` |
 | `StoreSnapshot` | store worker answering `Effect::LoadWork` with bounded `WorkPage` | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
 | `CompletePage` | `Owner::apply_pubsub` (`Change::Page`), `Connections::complete_page`, `Connections::advance_known_through` | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
 | `FinishDelivery` | `Owner::apply_pubsub` (`Change::Finished`), `Connections::invalidate_reads_for` | `a_read_started_before_an_older_obligation_revisits_the_lower_range` |

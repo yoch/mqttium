@@ -954,7 +954,15 @@ impl Owner {
                     // Held until a write of the connection ends (record 0063).
                     return None;
                 }
-                if delivery.ready_to_send(generation, room) {
+                // A claimed PUBLISH behind an earlier row still to be sent
+                // waits for it, as `plan_delivery_emit` holds it: calling it
+                // ready would plan the session again and again with nothing
+                // to send, each plan a read of an empty page.
+                if delivery.ready_to_send(generation, room)
+                    && !(matches!(delivery.phase, Phase::AwaitPuback)
+                        && !delivery.awaits_pubcomp()
+                        && self.has_earlier_unsent(delivery, generation))
+                {
                     return Some(generation);
                 }
                 if matches!(
