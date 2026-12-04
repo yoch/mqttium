@@ -7424,3 +7424,187 @@ fn an_offline_session_gives_its_payload_way_and_reads_it_back() {
         "m0 was not handed again: {resent:?}"
     );
 }
+
+/// A delivery command the owner issues on its own behalf, fenced by its
+/// resolution, never executed; what it stands for is still owed. The
+/// acknowledgement a client sent (PUBACK, PUBREC, PUBCOMP) is the
+/// broker's to make durable: the fenced command is issued again under a
+/// fresh operation one resolution delay later, and the delivery is not
+/// sent again meanwhile (MQTT-4.4.0-1). No fenced command closes a client:
+/// it says nothing about what the client did.
+mod fenced_delivery {
+    use super::*;
+    use crate::contract::ids::LogicalTime;
+
+    fn key() -> ConnectionKey {
+        ConnectionKey {
+            session: TARGET,
+            generation: CONNECTION,
+        }
+    }
+    fn persisted(effects: &[(EffectId, Effect)]) -> Option<(EffectId, Command)> {
+        effects.iter().find_map(|(id, effect)| match effect {
+            Effect::Persist { command } => Some((*id, command.clone())),
+            _ => None,
+        })
+    }
+    fn closes(effects: &[(EffectId, Effect)]) -> bool {
+        effects
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::CloseConnection { .. }))
+    }
+    fn fence(owner: &mut Owner, effect: EffectId, command: &Command) -> Vec<(EffectId, Effect)> {
+        apply(
+            owner,
+            Input::StoreResult {
+                effect,
+                operation: command.recipe.operation(),
+                reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+            },
+        )
+    }
+    /// The first emission of one queued delivery of `qos`: its packet
+    /// identifier.
+    fn sent(owner: &mut Owner, qos: Qos) -> OutboundPacketId {
+        queued(owner, 0);
+        owner.pubsub.deliveries.row_mut(0).qos = qos;
+        let claim = apply(owner, Input::WorkAvailable { session: TARGET });
+        let (effect, command) = persisted(&claim).expect("claim");
+        known(owner, effect, &command)
+            .into_iter()
+            .find_map(|(_, e)| match e {
+                Effect::EmitPublish { packet_id, .. } => Some(packet_id),
+                _ => None,
+            })
+            .expect("first emission")
+    }
+    fn qos2_ack(
+        owner: &mut Owner,
+        kind: Qos2Ack,
+        packet_id: OutboundPacketId,
+    ) -> Vec<(EffectId, Effect)> {
+        let target = owner.qos2_ack_target(key(), packet_id, kind);
+        apply(
+            owner,
+            Input::ObservedQos2Ack {
+                connection: key(),
+                kind,
+                packet_id,
+                reason: 0,
+                target,
+            },
+        )
+    }
+    /// Fences `command`, then checks that it is kept: no close, nothing
+    /// issued at once, nothing sent again; at the deadline armed for it,
+    /// the same command under a fresh operation.
+    fn issued_again(owner: &mut Owner, effect: EffectId, command: &Command) -> (EffectId, Command) {
+        let fenced = fence(owner, effect, command);
+        assert!(
+            !closes(&fenced),
+            "a fenced delivery command closed a client: {fenced:?}"
+        );
+        assert!(
+            persisted(&fenced).is_none(),
+            "issued again at once: {fenced:?}"
+        );
+        let token = fenced
+            .iter()
+            .find_map(|(_, e)| match e {
+                Effect::ArmDeadline { token, .. } => Some(*token),
+                _ => None,
+            })
+            .expect("fenced_delivery_command_forgotten");
+        let meanwhile = apply(owner, Input::WorkAvailable { session: TARGET });
+        assert!(
+            !meanwhile.iter().any(|(_, e)| matches!(
+                e,
+                Effect::EmitPublish { .. } | Effect::EmitFrame { .. } | Effect::Persist { .. }
+            )),
+            "{meanwhile:?}"
+        );
+        let again = apply(
+            owner,
+            Input::Deadline {
+                token,
+                now: LogicalTime::new(5),
+            },
+        );
+        let (id, reissued) = persisted(&again).expect("the fenced command is issued again");
+        assert!(reissued.recipe.operation() > command.recipe.operation());
+        let same = |recipe: &Recipe| match recipe {
+            Recipe::FinishDelivery(f) | Recipe::PreparePubrel(f) => {
+                (f.delivery, f.target, f.packet_id, f.claim)
+            }
+            _ => panic!("{recipe:?}"),
+        };
+        assert_eq!(
+            core::mem::discriminant(reissued.recipe.get()),
+            core::mem::discriminant(command.recipe.get())
+        );
+        assert_eq!(same(reissued.recipe.get()), same(command.recipe.get()));
+        // A late repeat of the fenced answer changes nothing.
+        assert!(fence(owner, effect, command).is_empty());
+        (id, reissued)
+    }
+
+    #[test]
+    fn a_fenced_finish_after_a_puback_is_issued_again_and_closes_no_client() {
+        let mut owner = world();
+        let packet_id = sent(&mut owner, Qos::AtLeastOnce);
+        let target = owner.puback_target(key(), packet_id);
+        let puback = apply(
+            &mut owner,
+            Input::ObservedPuback {
+                connection: key(),
+                packet_id,
+                reason: 0,
+                target,
+            },
+        );
+        let (effect, finish) = persisted(&puback).expect("finish");
+        assert!(matches!(finish.recipe.get(), Recipe::FinishDelivery(_)));
+        let (effect, again) = issued_again(&mut owner, effect, &finish);
+        known(&mut owner, effect, &again);
+        assert!(owner.pubsub.deliveries.is_empty());
+        assert_eq!(owner.pubsub.free_packet_id(TARGET, 1), Some(packet_id));
+    }
+
+    #[test]
+    fn a_fenced_pubrel_readiness_after_a_pubrec_is_issued_again() {
+        let mut owner = world();
+        let packet_id = sent(&mut owner, Qos::ExactlyOnce);
+        let pubrec = qos2_ack(&mut owner, Qos2Ack::Pubrec, packet_id);
+        let (effect, prepare) = persisted(&pubrec).expect("PUBREL readiness");
+        assert!(matches!(prepare.recipe.get(), Recipe::PreparePubrel(_)));
+        let (effect, again) = issued_again(&mut owner, effect, &prepare);
+        known(&mut owner, effect, &again);
+        let release = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        assert!(release.iter().any(|(_, e)| matches!(e, Effect::EmitFrame {
+                frame: OutboundFrame::Pubrel { packet_id: observed }, ..
+            } if *observed == packet_id)));
+        let pubcomp = qos2_ack(&mut owner, Qos2Ack::Pubcomp, packet_id);
+        let (effect, finish) = persisted(&pubcomp).expect("finish after PUBCOMP");
+        let (effect, again) = issued_again(&mut owner, effect, &finish);
+        known(&mut owner, effect, &again);
+        assert!(owner.pubsub.deliveries.is_empty());
+    }
+
+    /// A fenced claim is claimed again by a later work turn, as before;
+    /// it closes no client.
+    #[test]
+    fn a_fenced_claim_closes_no_client() {
+        let mut owner = world();
+        queued(&mut owner, 0);
+        let claim = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        let (effect, command) = persisted(&claim).expect("claim");
+        let fenced = fence(&mut owner, effect, &command);
+        assert!(
+            !closes(&fenced),
+            "a fenced claim closed a client: {fenced:?}"
+        );
+        let again = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+        let (_, reclaim) = persisted(&again).expect("claimed again");
+        assert!(matches!(reclaim.recipe.get(), Recipe::ClaimDelivery(_)));
+    }
+}
