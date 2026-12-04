@@ -324,3 +324,65 @@ fn a_session_waiting_for_an_unknown_pubrel_ready_answer_reads_nothing() {
         );
     });
 }
+
+/// Without delivery shards, a page of work that does not fit the payload
+/// cache waits for a release, not for the next pass. A's QoS 1 delivery
+/// of ten bytes, sent and not acknowledged, holds ten of the sixteen bytes
+/// of the cache; B's page of ten bytes is refused, and A, connected, has no
+/// bytes that may give way. No pass takes the page up again until A's
+/// PUBACK releases the bytes; then B receives its delivery.
+#[test]
+fn a_page_refused_for_the_payload_cache_waits_for_a_release() {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+    with_runtime(128, |runtime, _| {
+        let (a, mut a_client) = silent(runtime, b"room-a");
+        let (b, mut b_client) = silent(runtime, b"room-b");
+        let (publisher, mut publishing) = silent(runtime, b"room-publisher");
+        for (session, client, topic) in [(a, &mut a_client, b'a'), (b, &mut b_client, b'b')] {
+            runtime
+                .packet(session, 0x82, vec![0, 1, 0, 0, 1, topic, 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, client).0, 0x90);
+        }
+        let mut publish = |runtime: &mut Runtime<'_>, id: u8, topic: u8| {
+            let body = [&[0, 1, topic, 0, id, 0][..], b"0123456789"].concat();
+            runtime.packet(publisher, 0x32, body).unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+        };
+        publish(runtime, 1, b'a');
+        let (kind, body) = served_frame(runtime, &mut a_client);
+        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
+        let a_packet_id = [body[3], body[4]];
+        publish(runtime, 2, b'b');
+        let mut passes = 0;
+        let mut retried = 0;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            runtime.turn_at(Instant::now()).unwrap();
+            passes += 1;
+            if runtime
+                .inputs
+                .iter()
+                .any(|input| matches!(input, Input::WorkPage { .. }))
+            {
+                retried += 1;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            retried, 0,
+            "passes that left B's refused page to the next pass, of {passes}"
+        );
+        a_client
+            .write_all(&[0x40, 2, a_packet_id[0], a_packet_id[1]])
+            .unwrap();
+        let read = frames_turning(runtime, &mut b_client, PATIENCE, |read| !read.is_empty());
+        assert_eq!(
+            read.first()
+                .map(|(kind, body)| (*kind & 0xf6, body.last().copied())),
+            Some((0x32, Some(b'9'))),
+            "B's delivery after A's PUBACK: {read:x?}"
+        );
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+}

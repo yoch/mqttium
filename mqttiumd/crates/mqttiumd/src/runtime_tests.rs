@@ -23,6 +23,12 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+thread_local! {
+    /// The payload cache of the runtimes this thread builds, when a test
+    /// sets one: 4 MiB otherwise.
+    static PAYLOAD_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
@@ -179,7 +185,11 @@ fn with_runtime_at(
             max_exchanges: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
-            payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
+            payload_bytes: PayloadBytes::new(
+                PAYLOAD_BYTES
+                    .with(std::cell::Cell::get)
+                    .unwrap_or(4 * 1024 * 1024),
+            ),
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
@@ -10173,7 +10183,11 @@ fn direct_runtime<'a>(
             max_exchanges: nz(max_exchanges),
             session_qos2_exchanges: nz(crate::receiving::MAXIMUM as u32),
             account: AccountId::new(1),
-            payload_bytes: PayloadBytes::new(4 * 1024 * 1024),
+            payload_bytes: PayloadBytes::new(
+                PAYLOAD_BYTES
+                    .with(std::cell::Cell::get)
+                    .unwrap_or(4 * 1024 * 1024),
+            ),
             resolution_delay: LogicalDuration::new(10000),
             retained_operations: nz(128),
             remembered_connections: nz(8),
