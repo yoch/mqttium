@@ -76,7 +76,7 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 /// The long campaign: `MQTTIUMD_CAMPAIGN_FAMILY` (pubsub, opens,
-/// takeover, will, ordered, qos2 or all), `MQTTIUMD_CAMPAIGN_K` (0 or 2),
+/// takeover, will, ordered, qos2, offline or all), `MQTTIUMD_CAMPAIGN_K` (0 or 2),
 /// `MQTTIUMD_CAMPAIGN_FAULTS` (true or false) and
 /// `MQTTIUMD_CAMPAIGN_SEEDS` (`a..b`).
 #[test]
@@ -95,6 +95,7 @@ fn long_campaign() {
         Family::Will,
         Family::Ordered,
         Family::Qos2,
+        Family::Offline,
     ]
     .into_iter()
     .filter(|f| family == "all" || f.name() == family)
@@ -463,6 +464,28 @@ fn a_session_reopened_offline_gets_what_was_committed_before_it_resumed() {
     assert!(
         outcome.failures.is_empty(),
         "qos2 k=0 seed 78: {:?}",
+        outcome.failures
+    );
+}
+
+/// Kept seed of the offline family (`s6-uniform/5`, K = 0, no fault, seed
+/// 60): m0 and m1 reach S, which closes without answering; a Will and m2
+/// are committed for s while it is offline; S2 resumes, is handed m0
+/// again and acknowledges it; S3 takes the session over: the Will and m2
+/// must reach S3 before the end of the drain. It failed at 0e863416, the
+/// discovery handed to S2 dying with it.
+#[test]
+fn a_takeover_keeps_what_was_committed_while_the_session_was_offline() {
+    let outcome = run_seed(spec(Family::Offline, 0, false), 60, Mutant::None);
+    let run = &outcome.executed[0];
+    assert!(run.lines().any(|l| l.starts_with("shut W ")));
+    assert!(
+        run.lines()
+            .any(|l| l.starts_with("read S2 ") && l.contains("DISCONNECT 0x8e"))
+    );
+    assert!(
+        outcome.failures.is_empty(),
+        "offline k=0 seed 60: {:?}",
         outcome.failures
     );
 }

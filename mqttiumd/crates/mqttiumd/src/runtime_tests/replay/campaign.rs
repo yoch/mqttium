@@ -118,6 +118,10 @@ pub(super) enum Family {
     /// QoS 2 exchanges in both directions, the subscriber and the
     /// publisher each leaving in the middle of one and resuming it.
     Qos2,
+    /// Publications and a Will for a persistent subscriber while it is
+    /// offline, then resumes that may end before their discovery does:
+    /// a second resume, a takeover.
+    Offline,
 }
 
 impl Family {
@@ -130,6 +134,7 @@ impl Family {
             Self::Reopen => "reopen",
             Self::Ordered => "ordered",
             Self::Qos2 => "qos2",
+            Self::Offline => "offline",
         }
     }
 }
@@ -439,6 +444,7 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
             .collect(),
         Family::Ordered => ordered_workload(rng),
         Family::Qos2 => qos2_workload(rng),
+        Family::Offline => offline_workload(rng),
     }
 }
 
@@ -610,6 +616,125 @@ fn qos2_workload(rng: &mut Rng) -> Vec<Script> {
             pipelined: false,
             ack_before_leave: false,
         });
+    }
+    scripts
+}
+
+/// The offline family: a persistent subscriber reads part of its
+/// deliveries and goes away; while it is offline a publisher sends QoS 1
+/// messages and a client with a Will is lost; the subscriber resumes, and
+/// that connection may itself end, by a close or a takeover, at any
+/// point of its discovery, before a last one resumes.
+fn offline_workload(rng: &mut Rng) -> Vec<Script> {
+    let receive_max = [Some(1), Some(2), None][rng.below(3)];
+    let subscriber = |ops: Vec<Op>, name: &str, start: Start, ack: bool| Script {
+        name: name.into(),
+        client_id: "s".into(),
+        start,
+        ops,
+        pipelined: false,
+        ack_before_leave: ack,
+    };
+    let resume = Op::Open {
+        clean: false,
+        persistent: true,
+        will: None,
+        receive_max,
+    };
+    let mut scripts = vec![subscriber(
+        vec![
+            resume.clone(),
+            Op::Subscribe {
+                filter: "f/#".into(),
+                qos: 1,
+            },
+            if rng.chance(1, 2) {
+                Op::Leave
+            } else {
+                Op::Close
+            },
+        ],
+        "S",
+        Start::Now,
+        false,
+    )];
+    // Before the subscriber leaves: deliveries it may leave unanswered.
+    let mut before = vec![open(false)];
+    for _ in 0..rng.below(3) {
+        before.push(Op::Publish {
+            topic: "f/a".into(),
+            qos: 1,
+            reuse: false,
+        });
+    }
+    scripts.push(Script {
+        name: "B".into(),
+        client_id: "b".into(),
+        start: Start::AfterSubscribed(0),
+        ops: before,
+        pipelined: true,
+        ack_before_leave: false,
+    });
+    // While it is offline.
+    let mut publisher = vec![open(false)];
+    for _ in 0..1 + rng.below(3) {
+        publisher.push(Op::Publish {
+            topic: "f/a".into(),
+            qos: 1,
+            reuse: false,
+        });
+    }
+    scripts.push(Script {
+        name: "P".into(),
+        client_id: "p".into(),
+        start: Start::AfterDone(0),
+        ops: publisher,
+        pipelined: rng.chance(1, 2),
+        ack_before_leave: false,
+    });
+    if rng.chance(1, 2) {
+        scripts.push(Script {
+            name: "W".into(),
+            client_id: "w".into(),
+            start: Start::AfterDone(0),
+            ops: vec![
+                Op::Open {
+                    clean: false,
+                    persistent: false,
+                    will: Some(("f/w".into(), "will-w".into())),
+                    receive_max: None,
+                },
+                Op::Close,
+            ],
+            pipelined: false,
+            ack_before_leave: false,
+        });
+    }
+    // The first resume, which may end before its discovery does.
+    let ends = rng.chance(2, 3);
+    let mut first = vec![resume.clone()];
+    if ends && rng.chance(1, 2) {
+        first.push(if rng.chance(1, 2) {
+            Op::Leave
+        } else {
+            Op::Close
+        });
+    }
+    let first_index = scripts.len();
+    scripts.push(subscriber(
+        first,
+        "S2",
+        Start::AfterDone(2),
+        rng.chance(1, 2),
+    ));
+    if ends {
+        // A last resume: once the first ended, or as a takeover.
+        let start = if scripts[first_index].ops.len() > 1 && rng.chance(2, 3) {
+            Start::AfterDone(first_index)
+        } else {
+            Start::AfterConnected(first_index)
+        };
+        scripts.push(subscriber(vec![resume], "S3", start, false));
     }
     scripts
 }
