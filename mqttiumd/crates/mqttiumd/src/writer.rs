@@ -2919,6 +2919,9 @@ pub(crate) struct StoreFaultFired {
     pub(crate) operation: OperationId,
     pub(crate) fault: LifecycleFault,
     pub(crate) resolutions: Vec<&'static str>,
+    /// For a retained QoS 0 command, its topic and payload length: what
+    /// ties the fault to its publication.
+    pub(crate) retained0: Option<(Vec<u8>, u64)>,
 }
 
 #[cfg(test)]
@@ -2943,6 +2946,20 @@ pub(crate) fn store_fault_label(recipe: &Recipe) -> &'static str {
         },
         other => store_fault_label_plain(other),
     }
+}
+
+/// The topic and payload length of a retained QoS 0 command.
+#[cfg(test)]
+fn store_fault_retained0(recipe: &Recipe) -> Option<(Vec<u8>, u64)> {
+    let value = match recipe.inner_publication() {
+        Recipe::RetainedQos0(value) => value,
+        Recipe::ExpiringPublication(expiring) => match &expiring.admission {
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(value) => value,
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => return None,
+        },
+        _ => return None,
+    };
+    Some((value.topic.as_slice().to_vec(), value.payload.length.get()))
 }
 
 #[cfg(test)]
@@ -2995,6 +3012,7 @@ fn store_fault_in<'r>(
                     operation: recipe.operation(),
                     fault: fault.fault,
                     resolutions: Vec::new(),
+                    retained0: store_fault_retained0(recipe),
                 },
                 fault.late,
             ));

@@ -5309,6 +5309,11 @@ thread_local! {
     /// while reported written.
     pub(crate) static LOSE_NEXT_QOS1_PUBLISH: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// A defect a test plants in the same transports: every PUBLISH with
+    /// RETAIN set, a retained message sent to a new subscription, is
+    /// written as a PINGRESP: lost on the wire while reported written.
+    pub(crate) static LOSE_RETAINED_PUBLISH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// A defect a test plants in the same transports: every PUBLISH is
     /// written with its DUP flag cleared, a redelivery included.
     pub(crate) static CLEAR_DUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -5391,7 +5396,8 @@ fn misplace_qos1_publish(mut frame: Write) -> Write {
     frame
 }
 
-/// The planted `LOSE_NEXT_QOS1_PUBLISH`, taken once, and `CLEAR_DUP`.
+/// The planted `LOSE_NEXT_QOS1_PUBLISH`, taken once, `LOSE_RETAINED_PUBLISH`
+/// and `CLEAR_DUP`.
 #[cfg(test)]
 fn lose_qos1_publish(mut frame: Write) -> Write {
     let qos1_publish = frame
@@ -5403,6 +5409,11 @@ fn lose_qos1_publish(mut frame: Write) -> Write {
         frame.payload = None;
     }
     let publish = frame.bytes.first().is_some_and(|first| first >> 4 == 3);
+    if publish && frame.bytes[0] & 1 == 1 && LOSE_RETAINED_PUBLISH.with(std::cell::Cell::get) {
+        frame.bytes = FrameBytes::from(vec![0xd0, 0x00]);
+        frame.payload = None;
+        return frame;
+    }
     if publish && CLEAR_DUP.with(std::cell::Cell::get) {
         frame.bytes[0] &= !0x08;
     }

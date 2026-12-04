@@ -1,6 +1,6 @@
 //! The campaigns' own tests: replayability, the oracles' bite, the smoke
 //! campaign and the long campaign.
-use super::runner::{Mutant, SeedOutcome, campaign, replay_kept, run_seed};
+use super::runner::{Mutant, SeedOutcome, campaign, replay_kept, retained_read_oracle, run_seed};
 use super::*;
 
 fn spec(family: Family, k: usize, faults: bool) -> Spec {
@@ -767,5 +767,102 @@ fn a_lease_published_over_a_qos0_row_returns_to_zero_in_flight() {
         outcome.failures.is_empty(),
         "retained k=2 seed 1: {:?}",
         outcome.failures
+    );
+}
+
+/// The retained oracle judges each publication on its own: a withheld
+/// retained QoS 0 command on `r/a` excuses `m0`, the publication it
+/// carried, and not `m1`, retained at QoS 0 on `r/b` and known processed
+/// (a later PUBACK of its connection) before L subscribed to `r/+`. L read
+/// no retained message: the replay of `m1` was lost.
+#[test]
+fn a_withheld_retained_command_excuses_only_its_own_publication() {
+    use mqttiumd_contract::ids::{LogicalOwnerId, OperationSeq, RunEpoch, StoreIncarnation};
+    let publication = |topic: &str, qos, payload: &str, sent, acked, retain| Publication {
+        handle: "P".into(),
+        topic: topic.into(),
+        qos,
+        payload: payload.into(),
+        sent,
+        acked,
+        will: false,
+        retain,
+    };
+    let mut wire = Wire::default();
+    for (name, client_id) in [("P", "p"), ("L", "l")] {
+        wire.handles.insert(
+            name.into(),
+            Handle {
+                client_id: client_id.into(),
+                ..Handle::default()
+            },
+        );
+    }
+    wire.publications = vec![
+        publication("r/a", 0, "m0", 1, None, true),
+        publication("r/b", 0, "m1", 2, None, true),
+        publication("t", 1, "m2", 3, Some((0, 4)), false),
+    ];
+    wire.subscriptions = vec![Subscription {
+        handle: "L".into(),
+        client_id: "l".into(),
+        filter: "r/+".into(),
+        sent: 5,
+        granted: Some((0, 6)),
+        unsubscribed: None,
+    }];
+    wire.store_fired = vec![crate::writer::StoreFaultFired {
+        label: "retained0",
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(0),
+            OperationSeq::new(1),
+        ),
+        fault: LifecycleFault::Withhold,
+        resolutions: Vec::new(),
+        retained0: Some((b"r/a".to_vec(), 2)),
+    }];
+    let mut violations = Vec::new();
+    retained_read_oracle(&wire, &mut violations);
+    assert_eq!(
+        violations,
+        ["L subscribed to r/+ after m1 was retained on r/b and did not read it"]
+    );
+}
+
+/// Kept seed of the retained family with an undecided store answer
+/// (`s6-uniform/6`, K = 0, seed 25): a retained QoS 0 command is withheld,
+/// and L subscribes to `r/+` after m1 was retained on `r/b`. With every
+/// retained message lost on the wire (`Mutant::LoseRetained`), the oracle
+/// sees that L never read m1; the same seed passes with no defect.
+#[test]
+fn the_retained_oracle_catches_a_lost_retained_message_beside_a_withheld_command() {
+    let spec = Spec {
+        undecided: true,
+        ..spec(Family::Retained, 0, false)
+    };
+    let clean = run_seed(spec, 25, Mutant::None);
+    assert!(
+        clean.failures.is_empty(),
+        "retained+undecided k=0 seed 25: {:?}",
+        clean.failures
+    );
+    let planted = run_seed(spec, 25, Mutant::LoseRetained);
+    assert!(
+        planted
+            .faults
+            .iter()
+            .any(|f| f.starts_with("store retained0 withhold")),
+        "{:?}",
+        planted.faults
+    );
+    assert!(
+        planted
+            .failures
+            .iter()
+            .any(|f| f.contains("after m1 was retained on r/b and did not read it")),
+        "{:?}",
+        planted.failures
     );
 }

@@ -27,6 +27,9 @@ pub(in super::super) enum Mutant {
     /// In the reopen run only, the first QoS 1 PUBLISH is lost on the
     /// wire while reported written.
     LoseQos1AtReopen,
+    /// Every retained message sent to a new subscription is lost on the
+    /// wire while reported written.
+    LoseRetained,
 }
 
 /// The named transitions a campaign records per seed.
@@ -102,6 +105,7 @@ impl Drop for Planted {
         super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(false));
         crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(false));
         crate::net::CLEAR_DUP.with(|planted| planted.set(false));
+        crate::net::LOSE_RETAINED_PUBLISH.with(|planted| planted.set(false));
         crate::net::REORDER_QOS1.with(|planted| planted.set(false));
         crate::net::DOUBLE_QOS1.with(|planted| planted.set(false));
         crate::net::MISROUTE_QOS1.with(|planted| planted.set(false));
@@ -122,6 +126,9 @@ fn plant(mutant: Mutant, world: &Shared) {
         }
         Mutant::StoppedWriteFails => world.borrow().events.fail_next_write_for_test("stopped"),
         Mutant::ClearDup => crate::net::CLEAR_DUP.with(|planted| planted.set(true)),
+        Mutant::LoseRetained => {
+            crate::net::LOSE_RETAINED_PUBLISH.with(|planted| planted.set(true));
+        }
         Mutant::LoseQos1Publish => {
             crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(true))
         }
@@ -719,12 +726,47 @@ fn processed_before(wire: &Wire, index: usize, at: u64) -> bool {
 /// The store, at the stop, holds the last value of each topic acknowledged
 /// to its publisher.
 fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>) {
-    let topics: BTreeSet<&str> = wire
-        .publications
+    retained_read_oracle(wire, violations);
+    let topics = retained_topics(wire);
+    for topic in &topics {
+        let Some(last) = wire
+            .publications
+            .iter()
+            .rfind(|p| p.retain && p.topic == *topic)
+        else {
+            continue;
+        };
+        let Some((reason, _)) = last.acked else {
+            continue;
+        };
+        if reason >= 0x80 {
+            continue;
+        }
+        let held = state.retained.get(topic.as_bytes()).and_then(|record| {
+            let publication = state.publications.get(&record.publication)?;
+            let payload = state.payloads.get(&publication.payload)?;
+            Some(String::from_utf8_lossy(&payload.bytes).into_owned())
+        });
+        let expected = (!last.payload.is_empty()).then(|| last.payload.clone());
+        if held != expected {
+            violations.push(format!(
+                "the store retains {held:?} on {topic}, {expected:?} acknowledged last"
+            ));
+        }
+    }
+}
+
+fn retained_topics(wire: &Wire) -> BTreeSet<&str> {
+    wire.publications
         .iter()
         .filter(|p| p.retain)
         .map(|p| p.topic.as_str())
-        .collect();
+        .collect()
+}
+
+/// The part of `retained_oracle` that judges what each subscription read.
+pub(super) fn retained_read_oracle(wire: &Wire, violations: &mut Vec<String>) {
+    let topics = retained_topics(wire);
     for subscription in &wire.subscriptions {
         let Some((reason, granted)) = subscription.granted else {
             continue;
@@ -780,32 +822,6 @@ fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<Strin
                     subscription.handle, subscription.filter, value.payload
                 ));
             }
-        }
-    }
-    for topic in &topics {
-        let Some(last) = wire
-            .publications
-            .iter()
-            .rfind(|p| p.retain && p.topic == *topic)
-        else {
-            continue;
-        };
-        let Some((reason, _)) = last.acked else {
-            continue;
-        };
-        if reason >= 0x80 {
-            continue;
-        }
-        let held = state.retained.get(topic.as_bytes()).and_then(|record| {
-            let publication = state.publications.get(&record.publication)?;
-            let payload = state.payloads.get(&publication.payload)?;
-            Some(String::from_utf8_lossy(&payload.bytes).into_owned())
-        });
-        let expected = (!last.payload.is_empty()).then(|| last.payload.clone());
-        if held != expected {
-            violations.push(format!(
-                "the store retains {held:?} on {topic}, {expected:?} acknowledged last"
-            ));
         }
     }
 }
