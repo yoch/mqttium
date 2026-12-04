@@ -901,6 +901,13 @@ struct Runtime<'a> {
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
+    /// Work pages refused for room (`Resource::PayloadBytes`) that no
+    /// eviction could make fit, and the room (`Owner::work_page_room`) at
+    /// the last refusal. They wait for a release, not for the next pass:
+    /// a step that lowers the room or ends a connection (whose session's
+    /// bytes may then give way) takes them up again.
+    parked_pages: Vec<Input>,
+    parked_room: (usize, u64),
     /// A packet waits in `deferred_inputs` for room in the effect box.
     effects_awaited: bool,
     /// How many deferred packets may be tried again, from the oldest,
@@ -3706,6 +3713,9 @@ impl Runtime<'_> {
                         }
                     }
                 }
+                if applied && !self.parked_pages.is_empty() {
+                    self.release_parked_pages(may_change_bindings);
+                }
                 if applied && self.inputs.len() > inputs_before_dispatch {
                     step_budget = step_budget
                         .saturating_add(self.inputs.len() - inputs_before_dispatch)
@@ -4052,6 +4062,15 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// Takes the parked work pages up again after a step that released
+    /// room or ended a connection (`ended`). Called only while one waits.
+    #[cold]
+    fn release_parked_pages(&mut self, ended: bool) {
+        let (rows, bytes) = self.owner.work_page_room();
+        if ended || rows < self.parked_room.0 || bytes < self.parked_room.1 {
+            self.inputs.extend(self.parked_pages.drain(..));
+        }
+    }
     /// An input the core handed back for want of capacity waits where it
     /// can be taken up again (cold: the pairs and bursts loads never wait).
     #[cold]
@@ -4183,10 +4202,16 @@ impl Runtime<'_> {
             // way to a page that does not fit the payload cache: no
             // finish may ever release them.
             page @ Input::WorkPage { .. } if need.resource == Resource::PayloadBytes => {
-                let _ = self
+                if self
                     .owner
-                    .evict_detached_payloads(crate::delivery_shard::page_bytes(&page));
-                self.inputs.push_back(page);
+                    .evict_detached_payloads(crate::delivery_shard::page_bytes(&page))
+                    > 0
+                {
+                    self.inputs.push_back(page);
+                } else {
+                    self.parked_room = self.owner.work_page_room();
+                    self.parked_pages.push(page);
+                }
             }
             other => {
                 if let Input::WorkAvailable { session } = &other {

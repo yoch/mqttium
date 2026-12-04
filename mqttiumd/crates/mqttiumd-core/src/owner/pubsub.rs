@@ -3847,6 +3847,17 @@ impl Owner {
         }
     }
 
+    /// The room a work page needs: the rows of the delivery table and the
+    /// bytes of the payload cache in use. A page refused for room
+    /// (`Resource::PayloadBytes`) can fit only once one of them is lower,
+    /// or once a session goes offline and its bytes can give way
+    /// (`Owner::evict_detached_payloads`): until then a retry is refused
+    /// again. O(1).
+    #[must_use]
+    pub fn work_page_room(&self) -> (usize, u64) {
+        (self.pubsub.deliveries.len(), self.pubsub.loaded_bytes())
+    }
+
     /// A work page of `page_bytes` did not fit the payload cache: the
     /// bytes of durable rows of sessions without a connection are dropped
     /// until it would (`Deliveries::evict_detached_payloads`), and each

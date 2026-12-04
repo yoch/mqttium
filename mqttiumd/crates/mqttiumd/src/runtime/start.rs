@@ -1530,6 +1530,8 @@ pub(super) fn runtime_on_boot<'a>(
         terminal_inputs: VecDeque::new(),
         terminal_effects: ScopedSeqMap::with_scope((epoch, LogicalOwnerId::new(0))),
         deferred_inputs: VecDeque::new(),
+        parked_pages: Vec::new(),
+        parked_room: (0, 0),
         deferred_by_conn: FlatMap::new(),
         effects_awaited: false,
         deferred_retries: 0,
