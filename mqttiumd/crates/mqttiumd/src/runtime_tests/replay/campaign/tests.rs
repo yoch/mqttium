@@ -232,7 +232,8 @@ fn search_takeover_over_an_unread_puback() {
     }
 }
 
-/// Each oracle bites: a planted defect, a seed of `s6-uniform/4` that
+/// Each oracle bites: a planted defect, a seed of `s6-uniform/5` (the same run as in
+/// `s6-uniform/4` for these families) that
 /// meets it, and the oracle's words in the failure. The same seed without
 /// the defect passes every oracle.
 const BITES: [(Mutant, Family, usize, bool, u64, &str); 11] = [
@@ -382,24 +383,86 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
     }
 }
 
-/// Kept seeds of the qos2 family (`s6-uniform/4`, K = 0) where the store
+/// Kept seeds of the qos2 family (`s6-uniform/5`, K = 0) where the store
 /// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
 /// with no fault (the next delivery queued, never sent), seed 200 with
-/// faults (the next one sent before the stop and unanswered). The
+/// faults (the next one sent before the stop and unanswered). Both runs
+/// execute; the store at the stop holds m0 claimed (its PUBREL due: the
+/// reopened connection reads PUBREL 1) and m1, never read or read and
+/// unanswered before the stop; the
 /// resumed connection must get the PUBREL, then the next PUBLISH.
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
-    let failing: Vec<String> = [(false, 266), (true, 200)]
-        .into_iter()
-        .filter_map(|(faults, seed)| {
-            let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
-            (!outcome.failures.is_empty()).then(|| {
-                format!(
-                    "qos2 k=0 faults={faults} seed {seed}: {:?}",
-                    outcome.failures
-                )
-            })
-        })
-        .collect();
+    let mut failing = Vec::new();
+    for (faults, seed, m1_sent) in [(false, 266, false), (true, 200, true)] {
+        let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
+        let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
+        assert_eq!(outcome.executed.len(), 2, "seed {seed}: the reopen ran");
+        assert!(
+            held.contains(&"m0".to_owned()) && held.contains(&"m1".to_owned()),
+            "seed {seed}: the store held {held:?}"
+        );
+        assert!(outcome.claimed_at_stop.contains("m0"), "seed {seed}");
+        let m1_read = outcome.executed[0]
+            .lines()
+            .any(|line| line.starts_with("read S ") && line.contains(" m1"));
+        assert_eq!(m1_read, m1_sent, "seed {seed}: m1 read before the stop");
+        assert!(
+            outcome.executed[1]
+                .lines()
+                .any(|line| line.starts_with("read R0 ") && line.contains("PUBREL 1")),
+            "seed {seed}: the reopened connection got m0's PUBREL"
+        );
+        if !outcome.failures.is_empty() {
+            failing.push(format!(
+                "qos2 k=0 faults={faults} seed {seed}: {:?}",
+                outcome.failures
+            ));
+        }
+    }
     assert!(failing.is_empty(), "{failing:#?}");
+}
+
+/// Kept seed of the pubsub family (`s6-uniform/5`, K = 0, no fault, seed
+/// 100), no reopen involved: m0 reaches S's transport, S closes without
+/// reading it, m1 and m2 are committed for s while it is offline, S2
+/// resumes, reads m0 again with DUP and acknowledges it; m1 and m2 must
+/// follow before the end of the drain.
+#[test]
+fn a_resumed_session_gets_what_was_committed_while_it_was_offline() {
+    let outcome = run_seed(spec(Family::PubSub, 0, false), 100, Mutant::None);
+    let run = &outcome.executed[0];
+    assert!(
+        run.lines()
+            .any(|l| l.starts_with("read S2 ") && l.contains(" dup m0"))
+    );
+    assert!(
+        outcome.failures.is_empty(),
+        "pubsub k=0 seed 100: {:?}",
+        outcome.failures
+    );
+}
+
+/// Kept seed of the qos2 family (`s6-uniform/5`, K = 0, no fault, seed
+/// 78): after the reopen, m0's PUBREL is due; a fresh publisher sends m1
+/// while s is still offline; R0 resumes and reads PUBREL 1: m1 must
+/// follow.
+#[test]
+fn a_session_reopened_offline_gets_what_was_committed_before_it_resumed() {
+    let outcome = run_seed(spec(Family::Qos2, 0, false), 78, Mutant::None);
+    assert_eq!(outcome.executed.len(), 2);
+    let reopen = &outcome.executed[1];
+    let published = reopen.lines().position(|l| l.starts_with("publish Q "));
+    let resumed = reopen.lines().position(|l| l.starts_with("open R0 "));
+    assert!(published.is_some() && published < resumed, "{reopen}");
+    assert!(
+        reopen
+            .lines()
+            .any(|l| l.starts_with("read R0 ") && l.contains("PUBREL 1"))
+    );
+    assert!(
+        outcome.failures.is_empty(),
+        "qos2 k=0 seed 78: {:?}",
+        outcome.failures
+    );
 }

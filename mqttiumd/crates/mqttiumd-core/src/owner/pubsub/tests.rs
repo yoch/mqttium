@@ -145,6 +145,11 @@ fn world_with_exchanges(max_exchanges: u32) -> Owner {
 /// `world_with_exchanges`, its recovery holding `outbound` after the
 /// sessions: the subscriber resumes a session the store kept.
 fn world_recovered(max_exchanges: u32, outbound: &[RecoveredFact]) -> Owner {
+    world_recovered_at(max_exchanges, outbound, None)
+}
+/// `world_recovered`, the message clock set to `clock` seconds before the
+/// recovery.
+fn world_recovered_at(max_exchanges: u32, outbound: &[RecoveredFact], clock: Option<u64>) -> Owner {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -204,6 +209,14 @@ fn world_recovered(max_exchanges: u32, outbound: &[RecoveredFact]) -> Owner {
         },
     ];
     facts.extend_from_slice(outbound);
+    if let Some(seconds) = clock {
+        apply(
+            &mut owner,
+            Input::MessageClock {
+                now: message_time(seconds),
+            },
+        );
+    }
     assert!(
         apply(
             &mut owner,
@@ -214,10 +227,16 @@ fn world_recovered(max_exchanges: u32, outbound: &[RecoveredFact]) -> Owner {
         )
         .is_empty()
     );
+    resume(&mut owner, CONNECTION);
+    owner
+}
+/// The subscriber resumes its session on `connection`, then its settings
+/// are installed.
+fn resume(owner: &mut Owner, connection: ConnectionGeneration) {
     let _ = apply(
-        &mut owner,
+        owner,
         Input::Packet {
-            connection: CONNECTION,
+            connection,
             ingress_order: 0,
             packet: InboundPacket::ConnectResume {
                 client_id: bytes(b"subscriber"),
@@ -226,16 +245,15 @@ fn world_recovered(max_exchanges: u32, outbound: &[RecoveredFact]) -> Owner {
     );
     assert!(
         apply(
-            &mut owner,
+            owner,
             Input::ConnectionSettings {
-                connection: CONNECTION,
+                connection,
                 receive_maximum: 8,
                 maximum_packet_size: 65536
             }
         )
         .is_empty()
     );
-    owner
 }
 #[test]
 fn a_work_notification_during_a_read_survives_the_old_empty_page() {
@@ -6764,15 +6782,188 @@ fn reads_until_idle(owner: &mut Owner, store: &[WorkItem]) -> usize {
     panic!("the session never went idle");
 }
 
-/// The read that hydrates recovered deliveries costs nothing where there
-/// is nothing to hydrate: a connection whose session holds no delivery
-/// takes the one read its first turn always took, and one whose
-/// deliveries already hold their bytes, none.
+/// The discovery a resumed connection may owe costs nothing where there
+/// is nothing to discover: a connection whose session holds no delivery
+/// takes the one read its first turn always took; a session whose
+/// deliveries, 32 of them, hold their bytes in the cache, rebound to a
+/// fresh connection with nothing committed while it was offline, takes
+/// none, and its binding visits none of them.
 #[test]
 fn a_new_connection_with_nothing_to_hydrate_takes_no_extra_read() {
     let mut empty = world();
     assert_eq!(reads_until_idle(&mut empty, &[]), 1);
-    let mut cached = world();
-    queued(&mut cached, 0);
+    let mut cached = world_with_exchanges(32);
+    for index in 0..32 {
+        queued(&mut cached, index);
+    }
+    apply(
+        &mut cached,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    resume(&mut cached, ConnectionGeneration::new(11));
     assert_eq!(reads_until_idle(&mut cached, &[]), 0);
+}
+
+/// A recovered queued row already expired when its session binds is
+/// quarantined: the page that answers the connection's read does not give
+/// it bytes the page's plan did not charge.
+#[test]
+fn an_expired_recovered_row_acquires_no_bytes_from_a_page() {
+    let fact = RecoveredFact::OutboundDelivery {
+        delivery: delivery(0),
+        target: TARGET,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        claim: None,
+        expiry: Some(message_expiry()),
+        started: false,
+    };
+    let mut owner = world_recovered_at(8, &[fact], Some(13));
+    let (_, mut item) = recovered(0, Qos::AtLeastOnce, None, b"expired payload");
+    item.expiry = Some(message_expiry());
+    let loaded = owner.pubsub.loaded_bytes();
+    let _ = reads_until_idle(&mut owner, &[item]);
+    let row = owner
+        .pubsub
+        .deliveries
+        .slot_of(delivery(0))
+        .map(|slot| owner.pubsub.deliveries.row(slot).payload.is_some());
+    assert_ne!(row, Some(true), "expired_row_acquired_unbudgeted_bytes");
+    assert_eq!(owner.pubsub.loaded_bytes(), loaded);
+}
+
+/// What a session that was offline while `m1` was committed for it gets
+/// when it resumes on a new connection: `m1`'s commit found no
+/// connection to notify (`mark_session_dirty_from`), so only the resumed
+/// connection's own discovery can find it. `store` answers each page
+/// read. Returns the frames handed to the new connection, its PUBREL or
+/// PUBACK for `pending` sent when asked.
+fn resume_after_offline_commit(
+    mut owner: Owner,
+    store: &[WorkItem],
+    pending: Option<(OutboundPacketId, bool)>,
+) -> (Owner, Vec<Resent>) {
+    let fresh = ConnectionGeneration::new(11);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    // The commit of m1 while TARGET has no connection.
+    owner.mark_session_dirty_from(TARGET, store[1].delivery.publication);
+    resume(&mut owner, fresh);
+    let mut resent = Vec::new();
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    run_resumed(&mut owner, connack, store, &mut resent);
+    let m1_sent = resent.iter().any(
+        |frame| matches!(frame, Resent::Publish { delivery: d, .. } if *d == store[1].delivery),
+    );
+    if !m1_sent && let Some((packet_id, qos2)) = pending {
+        let key = ConnectionKey {
+            session: TARGET,
+            generation: fresh,
+        };
+        let finished = if qos2 {
+            let target = owner.qos2_ack_target(key, packet_id, Qos2Ack::Pubcomp);
+            apply(
+                &mut owner,
+                Input::ObservedQos2Ack {
+                    connection: key,
+                    kind: Qos2Ack::Pubcomp,
+                    packet_id,
+                    reason: 0,
+                    target,
+                },
+            )
+        } else {
+            apply(
+                &mut owner,
+                Input::Packet {
+                    connection: fresh,
+                    ingress_order: 1,
+                    packet: InboundPacket::Puback {
+                        packet_id,
+                        reason: 0,
+                    },
+                },
+            )
+        };
+        run_resumed(&mut owner, finished, store, &mut resent);
+    }
+    (owner, resent)
+}
+
+/// After a reopen, m0 recovered awaiting its PUBCOMP; the subscriber goes
+/// offline, m1 is committed for it, it resumes: after m0's PUBREL (and
+/// PUBCOMP if need be), m1's PUBLISH comes with no other traffic.
+#[test]
+fn a_delivery_committed_offline_after_a_reopen_is_sent_on_resume() {
+    let claim = DeliveryClaim {
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(100),
+        ),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        started: false,
+        await_pubcomp: true,
+    };
+    let (fact0, item0) = recovered(0, Qos::ExactlyOnce, Some(claim), b"m0");
+    let (_, item1) = recovered(1, Qos::ExactlyOnce, None, b"m1");
+    let owner = world_recovered(8, &[fact0]);
+    let (_, resent) = resume_after_offline_commit(
+        owner,
+        &[item0, item1.clone()],
+        Some((claim.packet_id, true)),
+    );
+    assert!(resent.contains(&Resent::Pubrel(1)), "{resent:?}");
+    assert!(
+        resent.iter().any(|frame| matches!(frame, Resent::Publish { delivery: d, payload, .. } if *d == item1.delivery && payload == b"m1")),
+        "offline_commit_stranded_after_reopen: {resent:?}"
+    );
+}
+
+/// With no reopen: the subscriber read m0 and went offline without its
+/// PUBACK, m1 was committed for it, it resumes: m0 again with DUP, then
+/// m1, with no other traffic.
+#[test]
+fn a_delivery_committed_offline_is_sent_on_resume_behind_a_redelivery() {
+    let mut owner = world();
+    queued(&mut owner, 0);
+    let claim = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let (effect, Effect::Persist { command }) = &claim[0] else {
+        panic!("claim submission")
+    };
+    let Recipe::ClaimDelivery(claimed) = command.recipe.get() else {
+        panic!("claim")
+    };
+    let claimed = *claimed;
+    let emitted = known(&mut owner, *effect, command);
+    assert!(matches!(emitted[0].1, Effect::EmitPublish { .. }));
+    let row = DeliveryClaim {
+        operation: claimed.operation,
+        packet_id: claimed.packet_id,
+        started: false,
+        await_pubcomp: false,
+    };
+    let (_, mut item0) = recovered(0, Qos::AtLeastOnce, Some(row), b"payload");
+    item0.topic = bytes(b"topic");
+    let (_, item1) = recovered(1, Qos::AtLeastOnce, None, b"m1");
+    let (_, resent) = resume_after_offline_commit(
+        owner,
+        &[item0, item1.clone()],
+        Some((claimed.packet_id, false)),
+    );
+    assert!(
+        resent.iter().any(|frame| matches!(frame, Resent::Publish { delivery: d, dup: true, .. } if *d == delivery(0))),
+        "{resent:?}"
+    );
+    assert!(
+        resent.iter().any(|frame| matches!(frame, Resent::Publish { delivery: d, payload, .. } if *d == item1.delivery && payload == b"m1")),
+        "offline_commit_stranded_behind_a_redelivery: {resent:?}"
+    );
 }

@@ -54,7 +54,7 @@ mod tests;
 
 /// The version of the generator and of its choice rules: a kept schedule
 /// names it, and a change to either gives the same seed another run.
-pub(super) const SCHEDULER: &str = "s6-uniform/4";
+pub(super) const SCHEDULER: &str = "s6-uniform/5";
 
 /// The most lines a generated run executes before it fails as stuck.
 pub(super) const STEP_BUDGET: usize = 4000;
@@ -1883,6 +1883,33 @@ impl Generator {
     pub(super) fn new(spec: Spec, seed: u64, wire: &SharedWire, reopen_ids: &[String]) -> Self {
         let mut rng = Rng::new(seed);
         let mut scripts = workload(&spec, &mut rng, reopen_ids);
+        // After a reopen of the QoS 2 family, a fresh publisher may send a
+        // QoS 2 message while every reopened session is still offline:
+        // they connect once it is done.
+        if spec.family == Family::Reopen
+            && wire.borrow().publications.iter().any(|p| p.qos == 2)
+            && rng.chance(1, 2)
+        {
+            let publisher = scripts.len();
+            for script in &mut scripts {
+                script.start = Start::AfterDone(publisher);
+            }
+            scripts.push(Script {
+                name: "Q".into(),
+                client_id: "q".into(),
+                start: Start::Now,
+                ops: vec![
+                    open(false),
+                    Op::Publish {
+                        topic: "q/t".into(),
+                        qos: 2,
+                        reuse: false,
+                    },
+                ],
+                pipelined: false,
+                ack_before_leave: false,
+            });
+        }
         // A reopened session resumes the QoS 2 exchanges its publisher
         // left unfinished.
         for script in &mut scripts {
@@ -1956,7 +1983,7 @@ impl Generator {
             lines: 0,
             idle_advances: 0,
             drain_advances: 0,
-            next_payload: 0,
+            next_payload: wire.borrow().publications.len(),
             resent: BTreeSet::new(),
         }
     }

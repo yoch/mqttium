@@ -78,6 +78,11 @@ pub(super) struct SeedOutcome {
     pub(super) failures: Vec<String>,
     pub(super) transitions: BTreeSet<&'static str>,
     pub(super) faults: Vec<String>,
+    /// What the store held at the stop, before the reopen: the payloads
+    /// of each client id's obligations, and the payloads of those claimed
+    /// (sent, or whose PUBREL is due).
+    pub(super) stored_at_stop: BTreeMap<String, Vec<String>>,
+    pub(super) claimed_at_stop: BTreeSet<String>,
 }
 
 /// Clears what a seed planted on this thread.
@@ -194,6 +199,8 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         failures: Vec::new(),
         transitions: BTreeSet::new(),
         faults: Vec::new(),
+        stored_at_stop: BTreeMap::new(),
+        claimed_at_stop: BTreeSet::new(),
     };
     let run = one_run(&dir.0, spec, seed, None, (&[], Wire::default()), mutant);
     outcome.executed.push(run.executed.clone());
@@ -211,6 +218,16 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
             .push("the store cannot be inspected after the stop".into());
         return outcome;
     };
+    outcome.stored_at_stop = stored_payloads(&state);
+    outcome.claimed_at_stop = state
+        .outbound
+        .keys()
+        .filter_map(|delivery| {
+            let publication = state.publications.get(&delivery.publication)?;
+            let payload = state.payloads.get(&publication.payload)?;
+            Some(String::from_utf8_lossy(&payload.bytes).into_owned())
+        })
+        .collect();
     let ids = persistent_ids(&state);
     if ids.is_empty() {
         return outcome;
@@ -527,9 +544,24 @@ fn delivery_oracle(
                 .get(client_id)
                 .is_some_and(|payloads| payloads.contains(&publication.payload));
             let connected = handle.left.is_none() && !handle.eof;
+            // A persistent session's last connection, open at the end of
+            // the drain, that resumed it (or created it) with an answer:
+            // what it holds is sent to it, not only kept (MQTT-4.5.0-1).
+            let resumed_and_open = persistent
+                && handles_of(wire, client_id).last().is_some_and(|(_, last)| {
+                    last.left.is_none()
+                        && !last.eof
+                        && last.connack.is_some_and(|(r, _, _)| r == 0)
+                        && last.open.is_some_and(|(clean, p, _)| !clean && p)
+                });
             if persistent && !kept {
                 violations.push(format!(
                     "{} ({}) to {client_id}: neither delivered nor stored",
+                    publication.payload, publication.topic
+                ));
+            } else if resumed_and_open {
+                violations.push(format!(
+                    "{} ({}) to {client_id}, resumed and connected: kept but not delivered after the drain",
                     publication.payload, publication.topic
                 ));
             } else if !persistent && connected {
