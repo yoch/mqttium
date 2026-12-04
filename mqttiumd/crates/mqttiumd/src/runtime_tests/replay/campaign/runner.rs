@@ -744,7 +744,16 @@ fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<Strin
                 {
                     continue;
                 }
-                if processed_before(wire, index, subscription.sent) {
+                // A QoS 0 retained publication whose store command was
+                // withheld is dropped by the fence of its resolution: it
+                // has no answer to say so.
+                let maybe_dropped = publication.qos == 0
+                    && wire.store_fired.iter().any(|fired| {
+                        fired.label == "retained0" && fired.fault == LifecycleFault::Withhold
+                    });
+                if maybe_dropped {
+                    ambiguous = true;
+                } else if processed_before(wire, index, subscription.sent) {
                     value = Some(publication);
                 } else {
                     ambiguous = true;
