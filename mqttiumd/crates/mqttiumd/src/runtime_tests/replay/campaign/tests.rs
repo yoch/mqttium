@@ -580,3 +580,38 @@ fn a_takeover_keeps_what_was_committed_while_the_session_was_offline() {
         outcome.failures
     );
 }
+
+/// Kept seed of the offline family with an undecided store answer
+/// (`s6-uniform/6`, K = 0, seed 130): W, with a Will, shuts its socket;
+/// the session end that publishes its Will (`EndWill`) is not executed
+/// and answered PendingOrUnknown; its resolution fences it, certain it
+/// never ran. The Will must still reach the subscriber's session, and
+/// W's session, which ends with its connection, must end: nothing may
+/// wait for a restart of the broker.
+#[test]
+fn a_fenced_session_end_still_publishes_the_will() {
+    let spec = Spec {
+        undecided: true,
+        ..spec(Family::Offline, 0, false)
+    };
+    let outcome = run_seed(spec, 130, Mutant::None);
+    assert!(
+        outcome
+            .faults
+            .iter()
+            .any(|f| f == "store will-end withhold 0"),
+        "{:?}",
+        outcome.faults
+    );
+    assert!(
+        outcome
+            .transitions
+            .contains("undecided will-end (withheld) resolved RejectedCertain")
+    );
+    assert!(outcome.executed[0].lines().any(|l| l.starts_with("shut W ")));
+    assert!(
+        outcome.failures.is_empty(),
+        "offline+undecided k=0 seed 130: {:?}",
+        outcome.failures
+    );
+}
