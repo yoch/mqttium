@@ -2607,7 +2607,8 @@ fn a_detached_session_does_not_pin_the_payload_cache() {
             completed: Arc::clone(&completed),
         })
         .unwrap();
-    let pass_until = |worker: &mut DeliveryShardWorker, done: &dyn Fn(&DeliveryShardWorker) -> bool| {
+    let pass_until = |worker: &mut DeliveryShardWorker,
+                      done: &dyn Fn(&DeliveryShardWorker) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !done(worker) && Instant::now() < deadline {
             let _ = worker.pass().unwrap();

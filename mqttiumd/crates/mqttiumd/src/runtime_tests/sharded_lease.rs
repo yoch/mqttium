@@ -109,9 +109,14 @@ fn last_results_and_frames(directory: &Path) -> Vec<String> {
     let mut lines: Vec<String> = journal
         .lines()
         .filter(|line| {
-            ["\"store_result\"", "\"store_resolved\"", "\"frame_queued\"", "\"delivery_discarded\""]
-                .iter()
-                .any(|event| line.contains(event))
+            [
+                "\"store_result\"",
+                "\"store_resolved\"",
+                "\"frame_queued\"",
+                "\"delivery_discarded\"",
+            ]
+            .iter()
+            .any(|event| line.contains(event))
         })
         .map(str::to_owned)
         .collect();

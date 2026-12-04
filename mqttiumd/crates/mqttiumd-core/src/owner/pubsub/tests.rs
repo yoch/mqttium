@@ -7372,7 +7372,9 @@ fn a_retained_qos0_commit_charges_its_targets_to_the_turn() {
         .collect();
     owner.pubsub.rebuild_indices();
     match owner.step_checked(input(), grant) {
-        StepOutcome::NeedCapacity { input: back, need, .. } => {
+        StepOutcome::NeedCapacity {
+            input: back, need, ..
+        } => {
             assert_eq!(need.resource, Resource::Work);
             assert_eq!(back, input(), "the result came back changed");
         }

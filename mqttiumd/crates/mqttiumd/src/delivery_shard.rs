@@ -1548,7 +1548,7 @@ impl ShardPool {
     /// The dirty barrier of `session` as the coordinator sees it: the
     /// lease's `dirty_seq`, `acked_dirty_seq` and `eligible_gen`, and the
     /// barrier held back for its pending inline claims, if any.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-hooks"))]
     pub(crate) fn barrier_for_test(&self, session: SessionId) -> String {
         let lease = self.leases.get(&session).map(|lease| {
             (

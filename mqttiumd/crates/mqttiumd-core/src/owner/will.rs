@@ -638,7 +638,7 @@ mod tests {
         let input = || Input::StoreResult {
             effect,
             operation,
-            reply: StoreReply::Outcome(StoreOutcome::Committed(facts.clone())),
+            reply: StoreReply::Outcome(StoreOutcome::Committed(facts)),
         };
         owner.wills.flight.as_mut().unwrap().targets =
             alloc::boxed::Box::new([(SessionId::new(1), Revision::new(1))]);
@@ -657,7 +657,10 @@ mod tests {
             }
             other => panic!("a wide fan-out ran on the grant of one target: {other:?}"),
         }
-        assert!(owner.will_operation_is_live(operation), "the flight was taken");
+        assert!(
+            owner.will_operation_is_live(operation),
+            "the flight was taken"
+        );
         apply(&mut owner, input());
         assert!(!owner.will_operation_is_live(operation));
     }

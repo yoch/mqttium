@@ -189,13 +189,21 @@ fn an_unsubscribe_leaves_no_suback_notification_pending() {
             .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
             .unwrap();
         let read = frames_turning(runtime, &mut subscribed, PATIENCE, |read| !read.is_empty());
-        assert_eq!(read.first().map(|(kind, _)| *kind & 0xf0), Some(0x90), "{case}");
+        assert_eq!(
+            read.first().map(|(kind, _)| *kind & 0xf0),
+            Some(0x90),
+            "{case}"
+        );
         assert!(runtime.pending_suback_notify.is_empty(), "{case}");
         runtime
             .packet(subscriber, 0xa2, vec![0, 2, 0, 0, 1, b't'])
             .unwrap();
         let read = frames_turning(runtime, &mut subscribed, PATIENCE, |read| !read.is_empty());
-        assert_eq!(read.first().map(|(kind, _)| *kind & 0xf0), Some(0xb0), "{case}");
+        assert_eq!(
+            read.first().map(|(kind, _)| *kind & 0xf0),
+            Some(0xb0),
+            "{case}"
+        );
         assert!(
             runtime.pending_suback_notify.is_empty(),
             "{case}: the UNSUBACK left a SUBACK notification pending: {:?}",
