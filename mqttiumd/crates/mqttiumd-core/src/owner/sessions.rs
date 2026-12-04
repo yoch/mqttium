@@ -3668,4 +3668,401 @@ mod tests {
             assert!(resolutions(&undecided).is_empty(), "{undecided:?}");
         }
     }
+
+    /// A session end fenced by its resolution never executed, but the end
+    /// itself is still owed: the owner keeps it and issues it again, under
+    /// a fresh operation and with the exact disposition, after the
+    /// resolution delay (the medium that left it undecided may still be
+    /// failing).
+    mod fenced_end {
+        use super::super::Flight;
+        use super::*;
+
+        fn fenced(owner: &mut Owner) -> (Flight, Vec<(EffectId, Effect)>) {
+            let flight = owner.lifecycle.first().unwrap().clone();
+            let effects = answer(owner, StoreOutcome::PendingOrUnknown);
+            assert!(effects.is_empty(), "{effects:?}");
+            let resolve = apply(
+                owner,
+                Input::Deadline {
+                    token: flight.in_flight.deadline().expect("armed"),
+                    now: LogicalTime::new(DELAY),
+                },
+            );
+            let effect = resolve
+                .iter()
+                .find_map(|(id, e)| match e {
+                    Effect::ResolveAndFence { operation }
+                        if *operation == flight.command.operation =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("the original operation is resolved");
+            let effects = apply(
+                owner,
+                Input::StoreResult {
+                    effect,
+                    operation: flight.command.operation,
+                    reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+                },
+            );
+            (flight, effects)
+        }
+
+        /// Fences the end in flight and returns the one issued again in
+        /// its place: not at once, after the full resolution delay, under
+        /// a fresh operation, with the same action.
+        fn issued_again(owner: &mut Owner) -> Flight {
+            let (original, effects) = fenced(owner);
+            assert!(
+                !effects
+                    .iter()
+                    .any(|(_, e)| matches!(e, Effect::Persist { .. })),
+                "a fenced end is issued again at once: {effects:?}"
+            );
+            let token = effects
+                .iter()
+                .find_map(|(_, e)| match e {
+                    Effect::ArmDeadline { token, after } if after.get() == DELAY => Some(*token),
+                    _ => None,
+                })
+                .expect("fenced_session_end_forgotten");
+            let effects = apply(
+                owner,
+                Input::Deadline {
+                    token,
+                    now: LogicalTime::new(2 * DELAY),
+                },
+            );
+            let command = effects
+                .iter()
+                .find_map(|(_, e)| match e {
+                    Effect::Persist { command } => match command.recipe.get() {
+                        Recipe::SessionLifecycle(command) => Some(command.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .expect("the fenced end is issued again");
+            assert_ne!(command.operation, original.command.operation);
+            assert!(command.operation > original.command.operation);
+            assert_eq!(
+                command.action, original.command.action,
+                "the disposition is kept"
+            );
+            let flight = owner.lifecycle.first().unwrap().clone();
+            assert_eq!(flight.command, command);
+            assert_eq!(flight.connection, original.connection);
+            assert_eq!(owner.lifecycle.len(), 1);
+            flight
+        }
+
+        fn will_session(owner: &mut Owner, expiry: SessionExpiry) -> OperationId {
+            let effects = apply(
+                owner,
+                Input::OpenSessionWillAt {
+                    connection: ConnectionGeneration::new(1),
+                    client_id: bytes(b"w"),
+                    clean_start: false,
+                    expiry,
+                    now: 10,
+                    will: None,
+                },
+            );
+            known(owner, &effects, opened(1, expiry)).0
+        }
+
+        fn end_will(
+            owner: &mut Owner,
+            opened_by: OperationId,
+            expiry: SessionExpiry,
+            publish: bool,
+        ) {
+            let effects = apply(
+                owner,
+                Input::EndSessionWill {
+                    connection: ConnectionKey {
+                        session: SessionId::new(1),
+                        generation: ConnectionGeneration::new(1),
+                    },
+                    opened_by: Some(opened_by),
+                    expiry,
+                    observed_at: 11,
+                    publish,
+                },
+            );
+            assert!(
+                effects
+                    .iter()
+                    .any(|(_, e)| matches!(e, Effect::Persist { .. }))
+            );
+        }
+
+        #[test]
+        fn a_fenced_will_end_on_loss_is_issued_again_and_publishes_once() {
+            let mut owner = prompt_world(2);
+            let opened_by = will_session(&mut owner, SessionExpiry::OnDisconnect);
+            end_will(&mut owner, opened_by, SessionExpiry::OnDisconnect, true);
+            let again = issued_again(&mut owner);
+            assert!(matches!(
+                again.command.action,
+                SessionAction::EndWill { publish: true, observed_at: 11, guard, .. }
+                    if guard.opened_by == Some(opened_by)
+            ));
+            let effects = answer(
+                &mut owner,
+                StoreOutcome::Committed(CommitFacts::SessionLifecycle(closed(1))),
+            );
+            assert!(effects.iter().any(|(_, e)| matches!(
+                e,
+                Effect::SessionChanged { operation, .. } if *operation == again.command.operation
+            )));
+            assert!(owner.sessions.is_empty());
+            assert!(owner.lifecycle.is_empty());
+        }
+
+        #[test]
+        fn a_fenced_normal_disconnect_keeps_the_cancellation_and_the_expiry_override() {
+            let mut owner = prompt_world(2);
+            let opened_by = will_session(&mut owner, SessionExpiry::Never);
+            end_will(&mut owner, opened_by, SessionExpiry::After(5), false);
+            let again = issued_again(&mut owner);
+            assert!(matches!(
+                again.command.action,
+                SessionAction::EndWill {
+                    publish: false,
+                    expiry: SessionExpiry::After(5),
+                    observed_at: 11,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn a_fenced_close_of_an_ephemeral_session_is_issued_again() {
+            let mut owner = prompt_world(2);
+            let first = submit(&mut owner, 1, b"ephemeral", SessionExpiry::OnDisconnect);
+            let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::OnDisconnect));
+            apply(
+                &mut owner,
+                Input::ConnectionClosed {
+                    connection: ConnectionGeneration::new(1),
+                },
+            );
+            let again = issued_again(&mut owner);
+            assert!(matches!(
+                again.command.action,
+                SessionAction::Close { guard, reason: SessionEndReason::TransportLost }
+                    if guard.opened_by == Some(opened_by)
+            ));
+            assert_eq!(
+                owner.sessions.len(),
+                1,
+                "nothing is guessed before the commit"
+            );
+        }
+
+        #[test]
+        fn a_fenced_detach_keeps_its_observation_time_and_expiry() {
+            let mut owner = prompt_world(2);
+            let first = submit_at(&mut owner, 1, b"finite", SessionExpiry::After(1), 9);
+            let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::After(1)));
+            apply(
+                &mut owner,
+                Input::DetachSession {
+                    connection: ConnectionKey {
+                        session: SessionId::new(1),
+                        generation: ConnectionGeneration::new(1),
+                    },
+                    opened_by: Some(opened_by),
+                    expiry: SessionExpiry::After(7),
+                    observed_at: 123,
+                },
+            );
+            let again = issued_again(&mut owner);
+            assert!(matches!(
+                again.command.action,
+                SessionAction::Detach {
+                    expiry: SessionExpiry::After(7),
+                    observed_at: 123,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn a_fenced_expiry_is_issued_again_for_the_same_detachment() {
+            let mut owner = prompt_world(2);
+            let first = submit_at(&mut owner, 1, b"finite", SessionExpiry::After(1), 0);
+            let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::After(1)));
+            let detached = detach_at(&mut owner, 1, opened_by, SessionExpiry::After(1), 0);
+            apply(
+                &mut owner,
+                Input::ExpireSession {
+                    guard: SessionGuard {
+                        session: SessionId::new(1),
+                        opened_by: Some(opened_by),
+                    },
+                    detached,
+                    now: 1_000_000_000,
+                },
+            );
+            let again = issued_again(&mut owner);
+            assert!(matches!(
+                again.command.action,
+                SessionAction::Expire { detached: d, now: 1_000_000_000, .. } if d == detached
+            ));
+        }
+
+        #[test]
+        fn a_fenced_close_after_a_refused_takeover_is_issued_again() {
+            let mut owner = prompt_world(2);
+            let first = submit(&mut owner, 1, b"ephemeral", SessionExpiry::OnDisconnect);
+            let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::OnDisconnect));
+            submit(&mut owner, 2, b"ephemeral", SessionExpiry::Never);
+            let refused = answer(
+                &mut owner,
+                StoreOutcome::RejectedCertain(RejectReason::Fenced),
+            );
+            assert!(
+                refused
+                    .iter()
+                    .any(|(_, e)| matches!(e, Effect::SessionRefused { .. }))
+            );
+            let again = issued_again(&mut owner);
+            assert!(matches!(
+                again.command.action,
+                SessionAction::Close { guard, .. } if guard.opened_by == Some(opened_by)
+            ));
+        }
+
+        /// Two fences in a row, then a commit: one end committed, its
+        /// disposition unchanged; meanwhile a successor waits, and the
+        /// original operation's late answers are absorbed.
+        #[test]
+        fn two_fences_then_a_commit_end_the_session_once_before_a_successor_opens() {
+            let mut owner = prompt_world(2);
+            let opened_by = will_session(&mut owner, SessionExpiry::OnDisconnect);
+            end_will(&mut owner, opened_by, SessionExpiry::OnDisconnect, true);
+            let original = owner.lifecycle.first().unwrap().clone();
+            let first = issued_again(&mut owner);
+            // A successor of the same client waits for the old disposition.
+            let successor = owner.step(
+                Input::OpenSessionWillAt {
+                    connection: ConnectionGeneration::new(2),
+                    client_id: bytes(b"w"),
+                    clean_start: false,
+                    expiry: SessionExpiry::OnDisconnect,
+                    now: 30_000,
+                    will: None,
+                },
+                TURN,
+            );
+            assert!(
+                matches!(successor, StepOutcome::NeedCapacity { .. }),
+                "{successor:?}"
+            );
+            let second = issued_again(&mut owner);
+            assert!(second.command.operation > first.command.operation);
+            assert_eq!(second.command.action, original.command.action);
+            // A late repeat of the first fence changes nothing.
+            assert!(
+                apply(
+                    &mut owner,
+                    Input::StoreResult {
+                        effect: original.in_flight.answers.persist_id(),
+                        operation: original.command.operation,
+                        reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                            RejectReason::Fenced
+                        )),
+                    },
+                )
+                .is_empty()
+            );
+            let effects = answer(
+                &mut owner,
+                StoreOutcome::Committed(CommitFacts::SessionLifecycle(closed(1))),
+            );
+            let ends = effects
+                .iter()
+                .filter(|(_, e)| {
+                    matches!(
+                        e,
+                        Effect::SessionChanged {
+                            change: SessionChange::Closed { .. },
+                            ..
+                        }
+                    )
+                })
+                .count();
+            assert_eq!(ends, 1);
+            assert!(owner.sessions.is_empty());
+            assert!(owner.lifecycle.is_empty());
+            let successor = apply(
+                &mut owner,
+                Input::OpenSessionWillAt {
+                    connection: ConnectionGeneration::new(2),
+                    client_id: bytes(b"w"),
+                    clean_start: false,
+                    expiry: SessionExpiry::OnDisconnect,
+                    now: 30_000,
+                    will: None,
+                },
+            );
+            assert!(
+                successor
+                    .iter()
+                    .any(|(_, e)| matches!(e, Effect::Persist { .. }))
+            );
+        }
+
+        /// An end issued again and left undecided is resolved under its own
+        /// operation, never the fenced one.
+        #[test]
+        fn an_undecided_reissue_is_resolved_under_its_own_operation() {
+            let mut owner = prompt_world(2);
+            let opened_by = will_session(&mut owner, SessionExpiry::OnDisconnect);
+            end_will(&mut owner, opened_by, SessionExpiry::OnDisconnect, true);
+            let again = issued_again(&mut owner);
+            answer(&mut owner, StoreOutcome::PendingOrUnknown);
+            let resolve = apply(
+                &mut owner,
+                Input::Deadline {
+                    token: again.in_flight.deadline().expect("armed"),
+                    now: LogicalTime::new(3 * DELAY),
+                },
+            );
+            assert!(resolve.iter().any(|(_, e)| matches!(
+                e,
+                Effect::ResolveAndFence { operation } if *operation == again.command.operation
+            )));
+        }
+
+        /// A refusal other than a fence is the store's decision: the end is
+        /// not issued again.
+        #[test]
+        fn a_refusal_other_than_a_fence_is_not_issued_again() {
+            let mut owner = prompt_world(2);
+            let first = submit(&mut owner, 1, b"ephemeral", SessionExpiry::OnDisconnect);
+            known(&mut owner, &first, opened(1, SessionExpiry::OnDisconnect));
+            apply(
+                &mut owner,
+                Input::ConnectionClosed {
+                    connection: ConnectionGeneration::new(1),
+                },
+            );
+            let effects = answer(
+                &mut owner,
+                StoreOutcome::RejectedCertain(RejectReason::SessionCapacityExceeded),
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|(_, e)| matches!(e, Effect::ArmDeadline { .. }))
+            );
+            assert!(owner.lifecycle.is_empty());
+        }
+    }
 }
