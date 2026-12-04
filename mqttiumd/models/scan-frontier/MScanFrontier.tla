@@ -22,7 +22,7 @@ EXTENDS Integers, FiniteSets
  * - "recovered"                : the store reopened; obligation 0 was recovered
  *                                with its metadata only, and the session's new
  *                                connection starts with a rescan
- *                                (`Owner::needs_hydration`), no other notification
+ *                                (`Owner::hand_discovery_owed`), no other notification
  * - "mut_no_rescan_on_bind"    : the same recovery, the new connection starting
  *                                with no rescan (the defect of 8848d6f6)
  *)
