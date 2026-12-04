@@ -31,6 +31,16 @@ fn harness(name: &str) -> Harness {
 
 /// `harness` with a payload cache of `payload_bytes`.
 fn harness_with(name: &str, payload_bytes: PayloadBytes) -> Harness {
+    harness_sized(name, payload_bytes, 2, Limits::BOUNDED)
+}
+
+/// `harness_with` for `max_sessions` sessions, under `limits`.
+fn harness_sized(
+    name: &str,
+    payload_bytes: PayloadBytes,
+    max_sessions: u32,
+    limits: Limits,
+) -> Harness {
     let incarnation = StoreIncarnation::new(1);
     let epoch = RunEpoch::new(2);
     let mut opening = EpochOpening::new(incarnation, StartupNonce::new([7; 16]));
@@ -52,9 +62,9 @@ fn harness_with(name: &str, payload_bytes: PayloadBytes) -> Harness {
         .unwrap();
     let owner = Owner::new_delivery_shard(
         OwnerConfig {
-            max_sessions: nz(2),
+            max_sessions: nz(max_sessions),
             max_routes: nz(2),
-            max_exchanges: nz(4),
+            max_exchanges: nz(4.max(2 * max_sessions)),
             session_qos2_exchanges: nz(2),
             account: AccountId::new(1),
             payload_bytes,
@@ -98,7 +108,7 @@ fn harness_with(name: &str, payload_bytes: PayloadBytes) -> Harness {
         Arc::new(Notices::new(wake)),
         events,
         Arc::new(crate::session_time::SystemClock::new().unwrap()),
-        Limits::BOUNDED,
+        limits,
         Arc::default(),
         SyncArc::new(SyncAtomicBool::new(false)),
     );
@@ -2120,6 +2130,255 @@ fn a_page_that_does_not_fit_lets_the_finish_that_releases_its_bytes_through() {
     assert!(
         worker.owner.connection_of(a).is_some() && worker.owner.connection_of(b).is_some(),
         "a session was ended"
+    );
+    socket.close();
+}
+
+/// Attaches `sessions` (generation `10 + id`) to `worker` on `socket` and
+/// returns the work read each attach submitted.
+fn attach_all(
+    worker: &mut DeliveryShardWorker,
+    commands: &Signalled<CoordToShard>,
+    requests: &crate::wake::LaneReceiver<Request>,
+    socket: &net::Connection,
+    sessions: &[SessionId],
+) -> std::collections::BTreeMap<SessionId, EffectId> {
+    let mut loads = std::collections::BTreeMap::new();
+    for chunk in sessions.chunks(4) {
+        for &session in chunk {
+            commands
+                .send(CoordToShard::Attach {
+                    session,
+                    revision: Revision::new(1),
+                    generation: ConnectionGeneration::new(10 + session.get()),
+                    receive_maximum: 4,
+                    maximum_packet_size: 1024,
+                    version: Version::V5,
+                    outgoing: socket.outgoing_handle(),
+                    lease: InlineClaimLease::new(),
+                    dirty_seq: 1,
+                })
+                .unwrap();
+        }
+        worker.drain_coord_messages().unwrap();
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && let Effect::LoadWork { session, .. } = effect.effect()
+            {
+                loads.insert(*session, effect.id());
+            }
+        }
+    }
+    loads
+}
+
+/// A work item of `session` for publication `seq` of owner 0.
+fn work_item(
+    incarnation: StoreIncarnation,
+    epoch: RunEpoch,
+    session: SessionId,
+    seq: u64,
+    payload: &[u8],
+) -> mqttiumd_contract::pubsub::WorkItem {
+    mqttiumd_contract::pubsub::WorkItem {
+        delivery: DeliveryId {
+            publication: PublicationId::new(
+                incarnation,
+                epoch,
+                LogicalOwnerId::new(0),
+                PublicationSeq::new(seq),
+            ),
+            index: 0,
+        },
+        target: session,
+        target_revision: Revision::new(1),
+        qos: Qos::AtLeastOnce,
+        cause: DeliveryCause::LiveExact,
+        retain: false,
+        expiry: None,
+        properties: None,
+        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
+        payload: SharedBytes::copy_from(payload, 1024).unwrap(),
+        claim: None,
+    }
+}
+
+/// A page of the one `item`, the last of its session.
+fn one_page(
+    item: &mqttiumd_contract::pubsub::WorkItem,
+) -> Result<mqttiumd_store_api::WorkPage, mqttiumd_store_api::ReadError> {
+    Ok(mqttiumd_store_api::WorkPage {
+        items: BoundedVec::from_slice(std::slice::from_ref(item), 1).unwrap(),
+        next: None,
+    })
+}
+
+/// Two pages set aside in one drain, with the release the first one needs
+/// between them: B's page of two bytes, the finish of A's delivery of
+/// three, C's page of four. The finish makes room for B's page, not for
+/// C's: B's page applies on the next drain, with no other input to start
+/// it, although C's page was set aside after the release.
+#[test]
+fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_sized("two-parked-pages", PayloadBytes::new(8), 3, Limits::BOUNDED);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let bytes = |s| SharedBytes::copy_from(s, 1024).unwrap();
+    let a = SessionId::new(1);
+    let b = SessionId::new(2);
+    let c = SessionId::new(3);
+    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a, b, c]);
+    let (Some(&a_load), Some(&b_load), Some(&c_load)) =
+        (loads.get(&a), loads.get(&b), loads.get(&c))
+    else {
+        panic!("the attaches read {loads:?}");
+    };
+    reply
+        .send(Response::Work {
+            effect: a_load,
+            session: a,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::with_capacity(0).unwrap(),
+                next: None,
+            }),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+
+    // A's two deliveries, claimed inline, hold three and five bytes: the
+    // cache is full.
+    let source = LogicalOwnerId::new(0);
+    let a_generation = ConnectionGeneration::new(11);
+    let claims: Vec<DelegatedClaim> = [(1, b"aaa".as_slice()), (2, b"aaaaa".as_slice())]
+        .into_iter()
+        .map(|(n, payload)| {
+            let claim = DelegatedClaim {
+                delivery: DeliveryId {
+                    publication: PublicationId::new(
+                        incarnation,
+                        epoch,
+                        source,
+                        PublicationSeq::new(n),
+                    ),
+                    index: 0,
+                },
+                target: a,
+                target_revision: Revision::new(1),
+                qos: Qos::AtLeastOnce,
+                claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(n)),
+                packet_id: OutboundPacketId::new(u16::try_from(n).unwrap()).unwrap(),
+                generation: a_generation,
+            };
+            worker.pending_inline.push_back(PendingInlineItem {
+                claim,
+                topic: bytes(b"t"),
+                payload: bytes(payload),
+                properties: None,
+            });
+            claim
+        })
+        .collect();
+    worker.drain_pending_inline().unwrap();
+    let claim = claims[0];
+    let key = ConnectionKey {
+        session: a,
+        generation: a_generation,
+    };
+    let target = worker
+        .owner
+        .puback_target(key, claim.packet_id)
+        .expect("A's delivery was emitted");
+    assert!(matches!(
+        worker.owner.step(
+            Input::ObservedPuback {
+                connection: key,
+                packet_id: claim.packet_id,
+                reason: 0,
+                target: Some(target)
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(1024)
+            }
+        ),
+        StepOutcome::Applied { .. }
+    ));
+    worker.dispatch().unwrap();
+    let finish = requests
+        .try_iter()
+        .find_map(|request| match request {
+            Request::Effect(effect) => match effect.effect() {
+                Effect::Persist { command }
+                    if matches!(command.recipe.get(), Recipe::FinishDelivery(f) if f.delivery == claim.delivery) =>
+                {
+                    Some((effect.id(), command.recipe.operation()))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("A's finish was submitted");
+
+    // In one drain: B's page, A's finish, C's page.
+    let b_item = work_item(incarnation, epoch, b, 3, b"bb");
+    let c_item = work_item(incarnation, epoch, c, 4, b"cccc");
+    reply
+        .send(Response::Work {
+            effect: b_load,
+            session: b,
+            result: one_page(&b_item),
+        })
+        .unwrap();
+    reply
+        .send(Response::Store {
+            effect: finish.0,
+            operation: finish.1,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::DeliveryFinished {
+                delivery: claim.delivery,
+                target: a,
+                packet_id: claim.packet_id,
+                claim: claim.claim_operation,
+            })),
+            targets: Vec::new(),
+        })
+        .unwrap();
+    reply
+        .send(Response::Work {
+            effect: c_load,
+            session: c,
+            result: one_page(&c_item),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+    worker.dispatch().unwrap();
+    assert!(
+        worker.store_inputs.is_empty() && worker.inputs.is_empty(),
+        "the drain left inputs behind"
+    );
+
+    // No input arrives: the next drain applies B's page.
+    worker.drain_inputs().unwrap();
+    worker.dispatch().unwrap();
+    let claimed_b = requests.try_iter().any(|request| {
+        matches!(request, Request::Effect(effect) if matches!(effect.effect(),
+            Effect::Persist { command } if matches!(command.recipe.get(),
+                Recipe::ClaimDelivery(c) if c.delivery == b_item.delivery)))
+    });
+    assert!(
+        claimed_b,
+        "B's page waits for a release that came before C's page was set aside"
     );
     socket.close();
 }
