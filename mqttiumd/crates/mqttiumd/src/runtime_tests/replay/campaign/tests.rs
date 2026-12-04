@@ -702,3 +702,32 @@ fn a_fenced_finish_does_not_forget_the_puback() {
         outcome.failures
     );
 }
+
+/// Kept seed of the Will family with an undecided store answer
+/// (`s6-uniform/6`, K = 0, no other fault, seed 78): W, with a Will,
+/// sends DISCONNECT 0x00, which discards its Will (MQTT-3.1.2-10); the
+/// session end that discards it is not executed and answered
+/// PendingOrUnknown, and its resolution fences it. The Will must never be
+/// published: not in the run, nor after the store reopens.
+#[test]
+fn a_fenced_session_end_after_a_normal_disconnect_never_publishes_the_will() {
+    let spec = Spec {
+        undecided: true,
+        ..spec(Family::Will, 0, false)
+    };
+    let outcome = run_seed(spec, 78, Mutant::None);
+    assert!(
+        outcome
+            .faults
+            .iter()
+            .any(|f| f == "store will-end withhold 0"),
+        "{:?}",
+        outcome.faults
+    );
+    assert!(outcome.executed[0].lines().any(|l| l.starts_with("leave W")));
+    assert!(
+        outcome.failures.is_empty(),
+        "will+undecided k=0 seed 78: {:?}",
+        outcome.failures
+    );
+}
