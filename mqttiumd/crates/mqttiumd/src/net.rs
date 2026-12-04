@@ -3450,6 +3450,15 @@ impl Connection {
             || matches!(self.wire_progress.receiver, InboundRx::Std(_))
     }
 
+    /// The packets its task framed that wait for the coordinator.
+    #[cfg(test)]
+    pub(crate) fn framed_waiting(&self) -> usize {
+        self.core
+            .to_core
+            .lock()
+            .map_or(0, |state| state.incoming.len())
+    }
+
     #[inline]
     pub fn has_pending_incoming(&self) -> bool {
         #[cfg(test)]

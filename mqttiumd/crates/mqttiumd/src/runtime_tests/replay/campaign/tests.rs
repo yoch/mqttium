@@ -619,3 +619,32 @@ fn a_fenced_session_end_still_publishes_the_will() {
         outcome.failures
     );
 }
+
+/// Kept seed of the offline family with faults and an undecided store
+/// answer (`s6-uniform/6`, K = 0, seed 51): S2 sends PUBACK for m0, then
+/// a normal DISCONNECT; both are framed and wait for the coordinator when
+/// S3's CONNECT of the same client takes the session over. They precede
+/// that CONNECT: m0 is retired, and S3 does not read it again.
+#[test]
+fn a_takeover_applies_the_packets_the_old_connection_sent_before_it() {
+    let spec = Spec {
+        undecided: true,
+        ..spec(Family::Offline, 0, true)
+    };
+    let outcome = run_seed(spec, 51, Mutant::None);
+    let executed = &outcome.executed[0];
+    let queued = executed
+        .lines()
+        .position(|l| l.starts_with("expect queued S2 disconnect"))
+        .expect("S2's DISCONNECT framed");
+    let open = executed
+        .lines()
+        .position(|l| l.starts_with("open S3 "))
+        .expect("S3 connects");
+    assert!(queued < open, "{executed}");
+    assert!(
+        outcome.failures.is_empty(),
+        "offline+faults+undecided k=0 seed 51: {:?}",
+        outcome.failures
+    );
+}
