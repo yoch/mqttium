@@ -636,3 +636,34 @@ fn a_fenced_session_end_still_publishes_the_will() {
         outcome.failures
     );
 }
+
+/// Kept seed of the qos2 family with an undecided store answer
+/// (`s6-uniform/6`, K = 0, no other fault, seed 36): S2 answers PUBREC
+/// for m0 and m1; the answer of m0's PUBREL-ready command is lost. Until
+/// its resolution's deadline the session has nothing to send, yet the
+/// coordinator and the writer must come to rest: the run must reach that
+/// deadline on the virtual clock, which moves only when no actor is
+/// enabled. It spins instead, the owner reading the same empty page of
+/// the session's work (`LoadWork` after its `known_through`) again and
+/// again.
+#[test]
+fn an_undecided_pubrel_ready_answer_lets_the_broker_rest() {
+    let spec = Spec {
+        undecided: true,
+        ..spec(Family::Qos2, 0, false)
+    };
+    let outcome = run_seed(spec, 36, Mutant::None);
+    assert!(
+        outcome
+            .faults
+            .iter()
+            .any(|f| f == "store pubrel-ready lose 0"),
+        "{:?}",
+        outcome.faults
+    );
+    assert!(
+        outcome.failures.is_empty(),
+        "qos2+undecided k=0 seed 36: {:?}",
+        outcome.failures
+    );
+}
