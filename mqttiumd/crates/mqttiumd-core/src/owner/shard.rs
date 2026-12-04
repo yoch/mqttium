@@ -260,10 +260,12 @@ impl Owner {
 
     /// Whether the step of the commit of `operation` names the stored
     /// targets of its publication (`Self::last_inline_ready_target`): an
-    /// admission whose targets were not all claimed inline.
+    /// admission whose targets were not all claimed inline, or a retained
+    /// QoS 0 publication.
     #[must_use]
     pub fn names_stored_targets_at_commit(&self, operation: OperationId) -> bool {
         self.non_inline_targets_by_op.contains_key(&operation)
+            || self.retained_qos0_operation() == Some(operation)
     }
 
     /// Number of in-flight delegated inline-claimed admissions currently

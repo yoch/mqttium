@@ -39,6 +39,11 @@ pub(super) struct RetainedFlight {
     origin: VolatilePublicationId,
     in_flight: InFlight,
     retired: bool,
+    /// The sessions its recipe stores a delivery for, at the revision it
+    /// matched: on its commit, those that still exist at that revision
+    /// owe a scan, and the step names them, also when the commit is known
+    /// from a resolution, which names no target.
+    targets: alloc::boxed::Box<[(SessionId, Revision)]>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1148,6 +1153,10 @@ impl Owner {
                 },
                 in_flight,
                 retired: false,
+                targets: selected
+                    .iter()
+                    .map(|target| (target.session, target.revision))
+                    .collect(),
             }),
         }))
     }
@@ -3734,6 +3743,37 @@ impl Owner {
         }
     }
 
+    /// The operation of the retained QoS 0 publication in flight, if any.
+    pub(super) fn retained_qos0_operation(&self) -> Option<OperationId> {
+        self.pubsub
+            .retained
+            .as_ref()
+            .map(|flight| flight.in_flight.operation)
+    }
+
+    /// A publication that stores a delivery for each of `targets` is
+    /// committed: each target that still exists at the revision it matched
+    /// owes a scan from `publication`, and the step names it so that the
+    /// runtime wakes it (`Owner::last_inline_ready_target`), whether the
+    /// commit was answered or resolved. O(targets).
+    pub(super) fn stored_targets_committed(
+        &mut self,
+        publication: PublicationId,
+        targets: &[(SessionId, Revision)],
+    ) {
+        for &(session, revision) in targets {
+            let survives = self
+                .session_by_id
+                .get(&session)
+                .is_some_and(|&index| self.sessions.as_slice()[index].revision == revision);
+            if survives {
+                self.mark_session_dirty_from(session, publication);
+                self.push_inline_ready_target(session);
+                self.last_step_may_unblock_work = true;
+            }
+        }
+    }
+
     /// `generation` of `session` ends or is replaced: the discovery it
     /// left unfinished goes back to the session.
     pub(super) fn keep_discovery_of(
@@ -4067,8 +4107,11 @@ impl Owner {
                 self.pubsub.retained = Some(*flight);
             }
             Change::RetainedDone { finished } => {
-                self.pubsub.retained.take().ok_or(stale)?;
+                let flight = self.pubsub.retained.take().ok_or(stale)?;
                 self.mark_all_sessions_dirty(true);
+                if finished.facts.is_some() {
+                    self.stored_targets_committed(flight.publication, &flight.targets);
+                }
                 self.remember_finished(finished)?;
             }
             Change::Qos0Admit {
