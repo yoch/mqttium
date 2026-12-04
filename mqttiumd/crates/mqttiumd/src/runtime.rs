@@ -2055,7 +2055,7 @@ impl Runtime<'_> {
             input,
             Input::DiscoverWills | Input::ReceiptsCollected { .. } | Input::MaintainReceipts
         ) || matches!(input, Input::StoreResult { operation, .. } if self.owner.lifecycle_operation_is_live(*operation) || self.owner.will_operation_is_live(*operation))
-            || matches!(input,Input::Deadline {token,..} if self.owner.collection_deadline_is_live(*token) || self.owner.lifecycle_deadline_is_live(*token) || self.owner.will_dispatch().is_some_and(|(_,deadline)| deadline == *token))
+            || matches!(input,Input::Deadline {token,..} if self.owner.collection_deadline_is_live(*token) || self.owner.lifecycle_deadline_is_live(*token) || self.owner.will_deadline_is_live(*token))
     }
     fn close(
         &mut self,
@@ -4076,6 +4076,7 @@ impl Runtime<'_> {
     #[inline(never)]
     fn continue_will_discovery(&mut self) -> Result<(), Failure> {
         if !self.owner.will_status().admission_pending
+            && self.owner.will_discovery_owed()
             && !self
                 .control_inputs
                 .iter()
@@ -5075,7 +5076,10 @@ impl Runtime<'_> {
         self.discover_work_at(crate::mono::now());
     }
     fn discover_work_at(&mut self, now: Instant) {
+        // A read of the Will inventory is asked for only while one is owed
+        // (`will_discovery_owed`): an idle broker reads none.
         if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
+            && self.owner.will_discovery_owed()
             && self.control_inputs.len() < crate::writer::CONTROL_QUEUE
             && !self
                 .control_inputs

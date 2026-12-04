@@ -33,6 +33,7 @@ fn an_idle_broker_with_no_will_owed_reads_no_will_inventory() {
         // The inventory read the start owes, done.
         until(runtime, |r| {
             r.will_reads.is_none()
+                && !r.owner.will_discovery_owed()
                 && !r
                     .control_inputs
                     .iter()

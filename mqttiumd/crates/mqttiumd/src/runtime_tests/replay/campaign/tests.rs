@@ -524,8 +524,9 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 /// Kept seeds of the qos2 family (`s6-uniform/6`, the run of
 /// `s6-uniform/5`, K = 0) where the store
 /// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
-/// with no fault (the next delivery queued, never sent), seed 200 with
-/// faults (the next one sent before the stop and unanswered). Both runs
+/// with no fault (the next delivery queued, never sent), seed 199 with
+/// faults (the next one sent before the stop and unanswered; seed 200
+/// until the Will inventory was read only when owed). Both runs
 /// execute; the store at the stop holds m0 claimed (its PUBREL due: the
 /// reopened connection reads PUBREL 1) and m1, never read or read and
 /// unanswered before the stop; the
@@ -533,7 +534,7 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     let mut failing = Vec::new();
-    for (faults, seed, m1_sent) in [(false, 266, false), (true, 200, true)] {
+    for (faults, seed, m1_sent) in [(false, 266, false), (true, 199, true)] {
         let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
         let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
         assert_eq!(outcome.executed.len(), 2, "seed {seed}: the reopen ran");
