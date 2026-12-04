@@ -23,6 +23,14 @@ EXTENDS Integers, FiniteSets
  *                                with its metadata only, and the session's new
  *                                connection starts with a rescan
  *                                (`Owner::hand_discovery_owed`), no other notification
+ * - "session_debt"             : the connection may end before a scan, during a
+ *                                read or between pages, and the session resume
+ *                                on a new one; a commit (a publication, a Will)
+ *                                while it is offline marks the session; what a
+ *                                generation left undiscovered goes back to the
+ *                                session (`Owner::keep_discovery_of`)
+ * - "mut_debt_dropped"         : the same, the generation's unfinished discovery
+ *                                dropped at its end (the defect of 0e863416)
  * - "mut_no_rescan_on_bind"    : the same recovery, the new connection starting
  *                                with no rescan (the defect of 8848d6f6)
  *)
@@ -54,13 +62,15 @@ VARIABLES
     page_ready,
     page_items,
     page_next,
-    rewound_on_next
+    rewound_on_next,
+    connected,
+    owed
 
 vars == <<
     next_pub, pending, committed, notified, low_done, loaded, finished,
     rescan_needed, after, known_through, dirty_any, dirty_pubs,
     loading, read_after, read_invalidated, page_ready, page_items, page_next,
-    rewound_on_next
+    rewound_on_next, connected, owed
 >>
 
 None == -1
@@ -100,6 +110,8 @@ Init ==
     /\ page_items = {}
     /\ page_next = None
     /\ rewound_on_next = FALSE
+    /\ connected = TRUE
+    /\ owed = FALSE
 
 TypeOK ==
     /\ next_pub \in 1..(N + 1)
@@ -121,6 +133,8 @@ TypeOK ==
     /\ page_items \subseteq AllIds
     /\ page_next \in CursorDomain
     /\ rewound_on_next \in BOOLEAN
+    /\ connected \in BOOLEAN
+    /\ owed \in BOOLEAN
 
 Admit ==
     /\ next_pub <= N
@@ -130,7 +144,7 @@ Admit ==
         committed, notified, low_done, loaded, finished,
         rescan_needed, after, known_through, dirty_any, dirty_pubs,
         loading, read_after, read_invalidated, page_ready, page_items, page_next,
-        rewound_on_next
+        rewound_on_next, connected, owed
        >>
 
 StoreCommit ==
@@ -141,7 +155,7 @@ StoreCommit ==
             next_pub, pending, notified, low_done, loaded, finished,
             rescan_needed, after, known_through, dirty_any, dirty_pubs,
             loading, read_after, read_invalidated, page_ready, page_items, page_next,
-            rewound_on_next
+            rewound_on_next, connected, owed
            >>
 
 ApplyCommit ==
@@ -149,7 +163,8 @@ ApplyCommit ==
         /\ (AllowOutOfOrder \/ (\A q \in (pending \cap committed) : p <= q))
         /\ pending' = pending \ {p}
         /\ notified' = notified \cup {p}
-        /\ rescan_needed' = TRUE
+        /\ rescan_needed' = IF connected THEN TRUE ELSE rescan_needed
+        /\ owed' = IF connected THEN owed ELSE TRUE
         /\ dirty_pubs' = IF loading THEN dirty_pubs \cup {p} ELSE dirty_pubs
         /\ after' = IF Mode \in {"dirty_floor", "mut_no_floor_check",
                                  "mut_no_rescan_on_empty", "mut_advance_under_pending"}
@@ -160,7 +175,7 @@ ApplyCommit ==
         /\ UNCHANGED <<
             next_pub, committed, low_done, loaded, finished,
             dirty_any, loading, read_after, read_invalidated, page_ready, page_items, page_next,
-            rewound_on_next
+            rewound_on_next, connected
            >>
 
 LowReplayCommit ==
@@ -168,17 +183,19 @@ LowReplayCommit ==
     /\ ~low_done
     /\ low_done' = TRUE
     /\ committed' = committed \cup {0}
-    /\ rescan_needed' = TRUE
+    /\ rescan_needed' = IF connected THEN TRUE ELSE rescan_needed
+    /\ owed' = IF connected THEN owed ELSE TRUE
     /\ dirty_any' = IF loading THEN TRUE ELSE dirty_any
     /\ after' = None
     /\ known_through' = None
     /\ UNCHANGED <<
         next_pub, pending, notified, loaded, finished, dirty_pubs,
         loading, read_after, read_invalidated, page_ready, page_items, page_next,
-        rewound_on_next
+        rewound_on_next, connected
        >>
 
 BeginScan ==
+    /\ connected
     /\ ~loading
     /\ (rescan_needed \/ after # None)
     /\ LET cursor == IF after # None THEN after ELSE known_through IN
@@ -193,7 +210,7 @@ BeginScan ==
         /\ dirty_pubs' = {}
         /\ UNCHANGED <<
             next_pub, pending, committed, notified, low_done, loaded, finished,
-            after, known_through, rewound_on_next
+            after, known_through, rewound_on_next, connected, owed
            >>
 
 StoreSnapshot ==
@@ -210,7 +227,7 @@ StoreSnapshot ==
         /\ UNCHANGED <<
             next_pub, pending, committed, notified, low_done, loaded, finished,
             rescan_needed, after, known_through, dirty_any, dirty_pubs,
-            loading, read_after, read_invalidated, rewound_on_next
+            loading, read_after, read_invalidated, rewound_on_next, connected, owed
            >>
 
 CompletePage ==
@@ -300,7 +317,7 @@ CompletePage ==
                         /\ known_through' =
                             IF pending_ok THEN Max2(known_through, high)
                             ELSE known_through
-        /\ UNCHANGED << next_pub, pending, committed, notified, low_done, finished >>
+        /\ UNCHANGED << next_pub, pending, committed, notified, low_done, finished, connected, owed >>
 
 FinishDelivery ==
     /\ AllowInvalidate
@@ -316,10 +333,51 @@ FinishDelivery ==
             next_pub, pending, committed, notified, low_done,
             rescan_needed, known_through, dirty_any, dirty_pubs,
             loading, read_after, page_ready, page_items, page_next,
-            rewound_on_next
+            rewound_on_next, connected, owed
            >>
 
+DisconnectModes == {"session_debt", "mut_debt_dropped"}
+
+\* The connection ends, before a scan, during a read or between pages:
+\* its read is abandoned and its generation's discovery state (rescan,
+\* cursor, known_through) dies with it. What it left unfinished goes back
+\* to the session (`keep_discovery_of`), except in the mutant.
+Disconnect ==
+    /\ Mode \in DisconnectModes
+    /\ connected
+    /\ connected' = FALSE
+    /\ owed' = (owed \/ (Mode = "session_debt"
+                        /\ (rescan_needed \/ after # None \/ loading \/ dirty_any \/ dirty_pubs # {})))
+    /\ rescan_needed' = FALSE
+    /\ after' = None
+    /\ known_through' = None
+    /\ loading' = FALSE
+    /\ read_after' = None
+    /\ read_invalidated' = FALSE
+    /\ page_ready' = FALSE
+    /\ page_items' = {}
+    /\ page_next' = None
+    /\ dirty_any' = FALSE
+    /\ dirty_pubs' = {}
+    /\ UNCHANGED << next_pub, pending, committed, notified, low_done, loaded, finished, rewound_on_next >>
+
+\* The session resumes on a new connection, which takes the session's debt
+\* as its rescan (`hand_discovery_owed`).
+Rebind ==
+    /\ Mode \in DisconnectModes
+    /\ ~connected
+    /\ connected' = TRUE
+    /\ rescan_needed' = owed
+    /\ owed' = FALSE
+    /\ UNCHANGED <<
+        next_pub, pending, committed, notified, low_done, loaded, finished,
+        after, known_through, dirty_any, dirty_pubs,
+        loading, read_after, read_invalidated, page_ready, page_items, page_next,
+        rewound_on_next
+       >>
+
 Terminal ==
+    /\ connected
     /\ next_pub = N + 1
     /\ pending = {}
     /\ (~AllowLowReplay \/ low_done)
@@ -340,6 +398,8 @@ Next ==
     \/ StoreSnapshot
     \/ CompletePage
     \/ FinishDelivery
+    \/ Disconnect
+    \/ Rebind
     \/ Done
 
 Spec == Init /\ [][Next]_vars

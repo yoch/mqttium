@@ -1,7 +1,7 @@
 {
   "module": "MScanFrontier.tla",
   "status": "refinement",
-  "summary": "Scan-frontier pagination and DirtyDuringLoad invalidation for one subscriber session (R1 / commit 76af3a54): live non-inline publications 1..N admit monotonically while store commits and StoreResult notifications can arrive out of order, an arbitrary-low obligation (0) models retained replay / Will / shard clear, and bounded LoadWork pages advance after and known_through. Configurations reproduce Lot 9's lost wake-up (NoInvisibleObligation violated), 76af3a54's unconditional fan-in cursor rewind (MonotoneFanInProgress violated), the repaired DirtyDuringLoad frontier passing safety (with out-of-order commits, low replay, and finish invalidation) and monotone progress (N=4, Page=2), and three mutants removing each safety guard. Two configurations start from a reopened store whose obligation 0 was recovered with its metadata only and no notification: the new connection's rescan (`recovered`, alone and with N=2 publications) passes safety, and its mutant `mut-no-rescan-on-bind` (the defect of 8848d6f6) violates NoInvisibleObligation.",
+  "summary": "Scan-frontier pagination and DirtyDuringLoad invalidation for one subscriber session (R1 / commit 76af3a54): live non-inline publications 1..N admit monotonically while store commits and StoreResult notifications can arrive out of order, an arbitrary-low obligation (0) models retained replay / Will / shard clear, and bounded LoadWork pages advance after and known_through. Configurations reproduce Lot 9's lost wake-up (NoInvisibleObligation violated), 76af3a54's unconditional fan-in cursor rewind (MonotoneFanInProgress violated), the repaired DirtyDuringLoad frontier passing safety (with out-of-order commits, low replay, and finish invalidation) and monotone progress (N=4, Page=2), and three mutants removing each safety guard. Two configurations start from a reopened store whose obligation 0 was recovered with its metadata only and no notification: the new connection's rescan (`recovered`, alone and with N=2 publications) passes safety, and its mutant `mut-no-rescan-on-bind` (the defect of 8848d6f6) violates NoInvisibleObligation. The session_debt mode adds the connection's end (before a scan, during a read, between pages) and the session's resume on a new connection, with commits (a publication, a Will as the low obligation) while it is offline: passes safety (N=2, Page=1, out-of-order commits, low replay, invalidation); its mutant mut_debt_dropped, the generation's unfinished discovery dropped at its end (the defect of 0e863416), violates NoInvisibleObligation.",
   "issues": [
     685
   ],
@@ -32,9 +32,21 @@
     {
       "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
       "test": "a_reopened_session_sends_its_queued_qos1_delivery_behind_a_recovered_pubrel"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+      "test": "the_discovery_owed_to_a_session_survives_a_second_resume"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+      "test": "the_discovery_owed_to_a_connected_session_survives_its_disconnection"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+      "test": "a_completion_for_every_session_reaches_an_offline_session"
     }
   ],
-  "not_replayed": "Every safety and progress configuration is replayed by deterministic unit tests in owner/pubsub/tests.rs: a_read_started_before_an_older_obligation_revisits_the_lower_range replays DirtyFloor::Any; lower_publication_commit_during_load_rewinds_page_cursor replays mut-no-floor-check and mut-advance-under-pending; higher_publication_commit_during_load_preserves_page_cursor_and_known_through replays 76af3a5-rewind and monotone-no-rewind; higher_publication_commit_during_terminal_page_still_rescans_above_known_through replays lot9-lost-wakeup and mut-no-rescan-on-empty. a_reopened_session_sends_its_queued_qos2_delivery_behind_a_recovered_pubrel and a_reopened_session_sends_its_queued_qos1_delivery_behind_a_recovered_pubrel replay recovered, recovered-alone and mut-no-rescan-on-bind; the model has no PUBREL: the notification the PUBREL spends is the one the recovery lacks.",
+  "not_replayed": "Every safety and progress configuration is replayed by deterministic unit tests in owner/pubsub/tests.rs: a_read_started_before_an_older_obligation_revisits_the_lower_range replays DirtyFloor::Any; lower_publication_commit_during_load_rewinds_page_cursor replays mut-no-floor-check and mut-advance-under-pending; higher_publication_commit_during_load_preserves_page_cursor_and_known_through replays 76af3a5-rewind and monotone-no-rewind; higher_publication_commit_during_terminal_page_still_rescans_above_known_through replays lot9-lost-wakeup and mut-no-rescan-on-empty. a_reopened_session_sends_its_queued_qos2_delivery_behind_a_recovered_pubrel and a_reopened_session_sends_its_queued_qos1_delivery_behind_a_recovered_pubrel replay recovered, recovered-alone and mut-no-rescan-on-bind; the model has no PUBREL: the notification the PUBREL spends is the one the recovery lacks. the_discovery_owed_to_a_session_survives_a_second_resume, the_discovery_owed_to_a_connected_session_survives_its_disconnection and a_completion_for_every_session_reaches_an_offline_session replay session-debt and mut-debt-dropped.",
   "configs": [
     {
       "config": "MScanFrontier-safety.cfg",
@@ -100,6 +112,20 @@
     },
     {
       "config": "MScanFrontier-mut-no-rescan-on-bind.cfg",
+      "expect": "violation",
+      "invariant": "NoInvisibleObligation"
+    },
+    {
+      "config": "MScanFrontier-session-debt.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "KnownThroughSound",
+        "NoInvisibleObligation"
+      ]
+    },
+    {
+      "config": "MScanFrontier-mut-debt-dropped.cfg",
       "expect": "violation",
       "invariant": "NoInvisibleObligation"
     }

@@ -36,6 +36,8 @@ mutants removing each safety guard.
 | `recovered` | `recovered`: obligation 0 recovered with metadata only, the new connection starting with a rescan; N = 2, out-of-order commits, invalidation | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
 | `recovered-alone` | `recovered`, N = 0: no publication, no notification after the reopen | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
 | `mut-no-rescan-on-bind` | `mut_no_rescan_on_bind`, N = 0: the new connection starts with no rescan (8848d6f6) | `NoInvisibleObligation` violated |
+| `session-debt` | `session_debt`: disconnects and resumes at any point, commits and a Will while offline; N = 2, Page = 1, out-of-order commits, low replay, invalidation | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
+| `mut-debt-dropped` | `mut_debt_dropped`, N = 1: the generation's unfinished discovery dropped at its end (0e863416) | `NoInvisibleObligation` violated |
 
 ## Running
 
@@ -58,4 +60,6 @@ python ../tools/formal/run_tlc.py --models-dir models/scan-frontier
 | `StoreSnapshot` | store worker answering `Effect::LoadWork` with bounded `WorkPage` | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
 | `CompletePage` | `Owner::apply_pubsub` (`Change::Page`), `Connections::complete_page`, `Connections::advance_known_through` | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
 | `FinishDelivery` | `Owner::apply_pubsub` (`Change::Finished`), `Connections::invalidate_reads_for` | `a_read_started_before_an_older_obligation_revisits_the_lower_range` |
+| `Disconnect` | `Owner::apply_draft` (`draft.closed`), `Owner::set_session_connection`, `Owner::keep_discovery_of`, `Connections::discovery_unfinished` | `the_discovery_owed_to_a_connected_session_survives_its_disconnection` |
+| `Rebind` | `Owner::hand_discovery_owed`, `Connections::mark_dirty` | `the_discovery_owed_to_a_session_survives_a_second_resume` |
 | `Done` | quiescent state (no pending work) | `higher_publication_commit_during_terminal_page_still_rescans_above_known_through` |
