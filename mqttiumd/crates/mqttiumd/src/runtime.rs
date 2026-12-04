@@ -5223,6 +5223,8 @@ impl Runtime<'_> {
     /// held for capacity, a publication behind its window, a SUBSCRIBE
     /// being served, a packet other than DISCONNECT without two ordinary
     /// input places), at a transport event, or once the connection closes.
+    /// A refused header within the prefix is answered as on the ordinary
+    /// path, and the connection closes with its cause.
     #[cold]
     #[inline(never)]
     fn apply_framed_before_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
@@ -5248,22 +5250,34 @@ impl Runtime<'_> {
             },
             _ => return Ok(()),
         }
-        while let Some(net::Incoming::Packet {
-            first,
-            body,
-            observed,
-        }) = framed.pop_front()
-        {
-            // A DISCONNECT queues no ordinary input: the end it records
-            // takes the closing lane, as the takeover's own close would.
-            if self.peers.get(&old).is_none_or(waits)
-                || (first >> 4 != 14 && self.ordinary_room() < 2)
-                || (business_header(first) && self.business_waits(old))
-            {
+        while let Some(incoming) = framed.pop_front() {
+            if self.peers.get(&old).is_none_or(waits) {
                 break;
             }
-            self.progress = self.progress.wrapping_add(1);
-            self.packet_at(old, first, body, observed)?;
+            match incoming {
+                net::Incoming::Packet {
+                    first,
+                    body,
+                    observed,
+                } => {
+                    // A DISCONNECT queues no ordinary input: the end it records
+                    // takes the closing lane, as the takeover's own close would.
+                    if (first >> 4 != 14 && self.ordinary_room() < 2)
+                        || (business_header(first) && self.business_waits(old))
+                    {
+                        break;
+                    }
+                    self.progress = self.progress.wrapping_add(1);
+                    self.packet_at(old, first, body, observed)?;
+                }
+                // A refused header ends the connection as on the ordinary
+                // path, with its own cause and reason code.
+                net::Incoming::Refused { code } => {
+                    self.progress = self.progress.wrapping_add(1);
+                    return self.header_refused(old, code);
+                }
+                _ => break,
+            }
         }
         Ok(())
     }
