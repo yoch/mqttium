@@ -164,6 +164,62 @@ retirement of the `OperationId` and proof that no queued/replayable copy exists
 in the writer), and only if persistent outages demonstrate a material benefit
 over Option III + I.
 
+### 4. A fence ends the operation, not the intent (4 December 2026)
+
+A resolution that answers `RejectedCertain(Fenced)` proves that the store
+never executes that operation. It decides the operation, not what the
+operation was for. The rule implemented since:
+
+- **Broker-owned intents are kept and issued again.** A session end (`Close`,
+  `Detach`, `Expire`, `EndWill`, and the close after a refused takeover), a
+  delivery `Finish` and a PUBREL preparation (`PreparePubrel`), and a retained
+  QoS 0 mutation are parked when their operation is fenced, then issued again
+  one `resolution_delay` later under a fresh `OperationId`. A late answer of
+  the fenced operation is judged as finished. The parked sets are bounded:
+  sixteen session ends (a new lifecycle command waits while they are full; a
+  reissue does not), one delivery command per delivery row, one retained
+  QoS 0 mutation. A session end is reissued only against the session it was
+  for: the session, its `opened_by`, and for `Expire` the exact detachment and
+  due time; an open of the same client waits for the end, so the old Will
+  disposition is ordered before its successor. A delivery command whose
+  session ended meanwhile goes with its row.
+- **Retained mutations keep their admission order.** While the owner holds a
+  retained QoS 0 command, in flight or parked, a later retained QoS 0
+  publication, a retained QoS 1 or 2 admission and a retained Will wait for
+  it, so its reissue cannot overwrite a newer retained value. A fenced clear
+  still removes the old value ([MQTT-3.3.1-6]); a fenced non-empty value is
+  reissued too. A decided refusal (capacity) still drops a QoS 0 retained
+  value and leaves the previous one, as before; a reissue the store refuses
+  for a reason other than a fence, or whose source session is gone, is
+  dropped the same way.
+- **Client-driven operations keep their refusal.** A fenced open answers
+  `0x88` / `0x03` (section 2); a fenced SUBSCRIBE, UNSUBSCRIBE or PUBLISH
+  admission is refused to its client, who may send it again.
+- **A fenced delivery command closes no client.** The fence says nothing of
+  what the client did: the delivery is not sent again meanwhile
+  (MQTT-4.4.0-1), and a fenced claim or consumption is claimed again by a
+  later work turn of its session.
+- **A fenced `Detach` or `Expire` no longer stops the runtime**; it is
+  issued again like the other ends.
+- **The retry intent is volatile.** A parked intent lives in the owner only.
+  A crash or an orderly stop before its reissue commits loses it, and
+  recovery applies its own policy: an Armed Will becomes Pending on the next
+  epoch and is published ([0034](0034-durable-will.md)), even where the lost
+  intent was a normal DISCONNECT's cancellation, which recovery cannot
+  reconstruct; a detached session keeps its durable deadline; a retained
+  QoS 0 mutation not committed is lost, like any QoS 0 message. An orderly
+  shutdown that ends with a session end still owed reports itself
+  incomplete.
+
+The four-preparation bound of a fenced inbound release (record
+[0013](0013-broker-behaviours-left-open.md), behaviour 4) is unchanged: beyond
+it the owner still stops.
+
+The model `models/session-lifecycle` checks the session-end case: the owed end
+survives every fence (`DebtRetained`) and, under fair scheduling and eventual
+store progress, is eventually decided or superseded (`DebtDecided`); its
+mutation `ForgetFencedEnd` is the released behaviour.
+
 ## Verification
 
 - `Applied` / `Settled` / `UnknownCause` invariants, precedence, and triage:
@@ -191,6 +247,13 @@ over Option III + I.
     failing-medium burst bounding, and **both Will orderings** (open committed
     before close and queued open committed after close) against a subscriber
     and a same-`ClientID` reconnect.
+- Fenced intents (section 4):
+  - Runtime tests in `crates/mqttiumd/src/runtime_tests/fenced_end.rs` (two
+    fences in a row then a commit, before and after a reopen; a fenced
+    `Detach`), `crates/mqttiumd/src/runtime_tests/fenced_retained.rs` (a
+    fenced retained clear), and the core tests of
+    `crates/mqttiumd-core/src/owner/pubsub/tests.rs` and
+    `crates/mqttiumd-core/src/owner/sessions.rs`.
 
 ## Consequences
 
