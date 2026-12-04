@@ -3023,6 +3023,11 @@ impl Member {
     pub(crate) fn operation(&self) -> OperationId {
         self.command.recipe.get().operation()
     }
+
+    /// Its command.
+    pub(crate) fn command(&self) -> &mqttiumd_contract::command::Command {
+        &self.command
+    }
 }
 
 /// Applies the commands in one transaction (record 0045) and routes each

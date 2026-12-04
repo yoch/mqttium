@@ -348,6 +348,9 @@ pub(crate) enum ShardTest {
     /// Hold every committed inline claim the shard receives from now on
     /// in `pending_inline`, behind `NeedCapacity`.
     HoldInlineBehindNeedCapacity,
+    /// Stop holding the committed inline claims: those held are applied
+    /// from the next pass.
+    ReleaseHeldInline,
     /// Send the packet identifiers of the claims in `pending_inline`.
     PendingInline(mpsc::SyncSender<Vec<u16>>),
     /// Offer a request (`Request::Stop`, which commits nothing) to the
@@ -391,6 +394,7 @@ impl ShardTest {
             Self::ParkQos0BehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::ParkInlineBehindNeedCapacity { .. } => unreachable!("handled by worker"),
             Self::HoldInlineBehindNeedCapacity => unreachable!("handled by worker"),
+            Self::ReleaseHeldInline => unreachable!("handled by worker"),
             Self::PendingInline(_) => unreachable!("handled by worker"),
             Self::IgnoreFinishInFlight => unreachable!("handled by worker"),
             #[cfg(feature = "test-hooks")]
@@ -767,6 +771,13 @@ impl SteppedShard {
     /// What the shard's thread returned, once it exited.
     pub(crate) fn exit(&self) -> Option<&Result<(), Failure>> {
         self.exit.as_ref()
+    }
+
+    /// The committed inline claims the shard holds in `pending_inline`.
+    pub(crate) fn pending_inline_for_test(&self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(0, |worker| worker.pending_inline.len())
     }
 }
 
@@ -2972,6 +2983,9 @@ impl DeliveryShardWorker {
                 }
                 ShardTest::HoldInlineBehindNeedCapacity => {
                     self.force_inline_need_capacity = true;
+                }
+                ShardTest::ReleaseHeldInline => {
+                    self.force_inline_need_capacity = false;
                 }
                 ShardTest::IgnoreFinishInFlight => {
                     self.planted_ignore_finish = true;
