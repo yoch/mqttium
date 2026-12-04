@@ -1545,6 +1545,24 @@ impl ShardPool {
         self.shards[shard_idx].owner_id.get()
     }
 
+    /// The dirty barrier of `session` as the coordinator sees it: the
+    /// lease's `dirty_seq`, `acked_dirty_seq` and `eligible_gen`, and the
+    /// barrier held back for its pending inline claims, if any.
+    #[cfg(test)]
+    pub(crate) fn barrier_for_test(&self, session: SessionId) -> String {
+        let lease = self.leases.get(&session).map(|lease| {
+            (
+                lease.dirty_seq.load(SyncOrdering::Acquire),
+                lease.acked_dirty_seq.load(SyncOrdering::Acquire),
+                lease.eligible_gen.load(SyncOrdering::Acquire),
+            )
+        });
+        format!(
+            "lease (dirty, acked, eligible) {lease:?}, barrier held {:?}",
+            self.pending_dirty_barriers.get(&session)
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn send_for_test(&mut self, shard_idx: usize, test: ShardTest) {
         self.send_to(shard_idx, CoordToShard::Test(test));

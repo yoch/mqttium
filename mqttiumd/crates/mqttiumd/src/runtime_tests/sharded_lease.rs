@@ -102,6 +102,24 @@ fn resolved(directory: &Path) -> bool {
         .any(|line| line.contains("\"store_resolved\""))
 }
 
+/// The last store results and frames of the journal, newest last.
+#[cfg(feature = "test-hooks")]
+fn last_results_and_frames(directory: &Path) -> Vec<String> {
+    let journal = std::fs::read_to_string(directory.join("events.jsonl")).unwrap();
+    let mut lines: Vec<String> = journal
+        .lines()
+        .filter(|line| {
+            ["\"store_result\"", "\"store_resolved\"", "\"frame_queued\"", "\"delivery_discarded\""]
+                .iter()
+                .any(|event| line.contains(event))
+        })
+        .map(str::to_owned)
+        .collect();
+    let keep = lines.len().saturating_sub(8);
+    lines.drain(..keep);
+    lines
+}
+
 /// The payloads of the PUBLISH packets read.
 fn payloads(read: &[(u8, u8)]) -> Vec<u8> {
     read.iter()
@@ -235,7 +253,7 @@ fn a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes() {
         pause: vec![],
     };
     sharded(hooks, |runtime, directory| {
-        let (_, mut subscribed, publisher, _publishing) = subscribed_pair(runtime);
+        let (session, mut subscribed, publisher, _publishing) = subscribed_pair(runtime);
         std::fs::write(&hold, []).unwrap();
         runtime
             .packet(publisher, 0x32, publication(7, b'A'))
@@ -251,17 +269,25 @@ fn a_read_of_the_store_does_not_deliver_a_claim_the_coordinator_still_owes() {
             |_| false,
         );
         std::fs::remove_file(&hold).unwrap();
+        // A wait: A then B, both within PATIENCE of the release.
         let deadline = Instant::now() + PATIENCE;
-        while !resolved(directory) && Instant::now() < deadline {
+        while !(resolved(directory) && payloads(&read).len() >= 2) && Instant::now() < deadline {
             read.extend(read_acknowledging(
                 runtime,
                 &mut subscribed,
                 Duration::from_millis(100),
                 turn,
-                |_| false,
+                |later| payloads(&read).len() + payloads(later).len() >= 2,
             ));
         }
         assert!(resolved(directory), "the admission was never resolved");
+        assert!(
+            payloads(&read).len() >= 2,
+            "A then B never reached the subscriber: {read:x?}; B's session: {}; last results \
+             and frames: {:?}",
+            runtime.shards.as_ref().unwrap().barrier_for_test(session),
+            last_results_and_frames(directory),
+        );
         // A whole window, not a wait: a second copy of a publication must show here.
         read.extend(read_acknowledging(
             runtime,
