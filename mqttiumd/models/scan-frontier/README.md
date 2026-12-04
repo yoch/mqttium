@@ -33,6 +33,9 @@ mutants removing each safety guard.
 | `mut-no-floor-check` | `dirty_floor` without checking missed dirty pubs `<= bound` | `NoInvisibleObligation` violated |
 | `mut-no-rescan-on-empty` | `dirty_floor` clearing `rescan_needed` on terminal page (`next = None`) | `NoInvisibleObligation` violated |
 | `mut-advance-under-pending` | `dirty_floor` ignoring `pending_non_inline_pubs` | `KnownThroughSound` violated |
+| `recovered` | `recovered`: obligation 0 recovered with metadata only, the new connection starting with a rescan; N = 2, out-of-order commits, invalidation | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
+| `recovered-alone` | `recovered`, N = 0: no publication, no notification after the reopen | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
+| `mut-no-rescan-on-bind` | `mut_no_rescan_on_bind`, N = 0: the new connection starts with no rescan (8848d6f6) | `NoInvisibleObligation` violated |
 
 ## Running
 

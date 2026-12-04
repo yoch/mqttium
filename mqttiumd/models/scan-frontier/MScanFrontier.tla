@@ -19,6 +19,12 @@ EXTENDS Integers, FiniteSets
  * - "mut_no_floor_check"       : ignores missed dirty publications <= page_next
  * - "mut_no_rescan_on_empty"   : clears rescan_needed when page_next = -1 even if dirty > high
  * - "mut_advance_under_pending": advances known_through past a pending lower publication
+ * - "recovered"                : the store reopened; obligation 0 was recovered
+ *                                with its metadata only, and the session's new
+ *                                connection starts with a rescan
+ *                                (`Owner::needs_hydration`), no other notification
+ * - "mut_no_rescan_on_bind"    : the same recovery, the new connection starting
+ *                                with no rescan (the defect of 8848d6f6)
  *)
 
 CONSTANTS
@@ -72,15 +78,17 @@ SmallestPage(S) ==
         /\ Cardinality(T) = Page
         /\ \A x \in T, y \in (S \ T) : x < y
 
+RecoveredModes == {"recovered", "mut_no_rescan_on_bind"}
+
 Init ==
     /\ next_pub = 1
     /\ pending = {}
-    /\ committed = {}
+    /\ committed = IF Mode \in RecoveredModes THEN {0} ELSE {}
     /\ notified = {}
     /\ low_done = FALSE
     /\ loaded = {}
     /\ finished = {}
-    /\ rescan_needed = FALSE
+    /\ rescan_needed = (Mode = "recovered")
     /\ after = None
     /\ known_through = None
     /\ dirty_any = FALSE
@@ -145,6 +153,7 @@ ApplyCommit ==
         /\ dirty_pubs' = IF loading THEN dirty_pubs \cup {p} ELSE dirty_pubs
         /\ after' = IF Mode \in {"dirty_floor", "mut_no_floor_check",
                                  "mut_no_rescan_on_empty", "mut_advance_under_pending"}
+                                \cup RecoveredModes
                     THEN IF after # None /\ after >= p THEN None ELSE after
                     ELSE after
         /\ known_through' = IF known_through # None /\ known_through >= p THEN None ELSE known_through
