@@ -3158,6 +3158,14 @@ impl Runtime<'_> {
                                 CommitFacts::RetainedQos0Stored { .. } => {}
                                 CommitFacts::SubscriptionsChanged { session, .. } => {
                                     ready_work = Some((*session, false));
+                                    if self.shards.is_some() && self.session_ids.contains(session) {
+                                        // The committed session, answered or
+                                        // resolved: its shard is notified once
+                                        // its SUBACK enters the connection's
+                                        // output, so retained replays never
+                                        // overtake it (MQTT-3.8.4-1).
+                                        self.pending_suback_notify.insert(*session);
+                                    }
                                 }
                                 CommitFacts::WillPublished { .. } => {
                                     will_progress = true;
@@ -4763,23 +4771,18 @@ impl Runtime<'_> {
                             for target in targets {
                                 self.notify_work(target)?;
                             }
-                        } else if matches!(
-                            reply,
-                            StoreReply::Outcome(StoreOutcome::Committed(
-                                CommitFacts::SubscriptionsChanged { .. }
-                            ))
-                        ) {
-                            if self.shards.is_some() {
-                                // Defer shard work notification until SUBACK enters
-                                // ConnCore::outgoing so retained replays never
-                                // overtake SUBACK on the wire (MQTT-3.8.4-1).
-                                for target in targets {
-                                    self.pending_suback_notify.insert(target);
-                                }
-                            } else {
-                                for target in targets {
-                                    self.notify_work(target)?;
-                                }
+                        } else if self.shards.is_none()
+                            && matches!(
+                                reply,
+                                StoreReply::Outcome(StoreOutcome::Committed(
+                                    CommitFacts::SubscriptionsChanged { .. }
+                                ))
+                            )
+                        {
+                            // With shards, the step of the commit arms the
+                            // notification that follows its SUBACK.
+                            for target in targets {
+                                self.notify_work(target)?;
                             }
                         }
                     }
