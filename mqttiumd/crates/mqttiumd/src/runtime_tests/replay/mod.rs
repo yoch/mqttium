@@ -426,8 +426,14 @@ pub(super) fn world_on(dir: &Path, schedule: &str, limits: Limits) -> Shared {
     };
     let events = Events::open_at(&dir.join("events.jsonl"), crate::events::Level::Audit).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
-    let session_clock: Arc<dyn SessionClock> =
-        Arc::new(crate::session_time::SystemClock::new().unwrap());
+    // A campaign of session time gives its own clock, which its schedule
+    // moves (`session-advance`); every other replay reads the system's.
+    let session_clock: Arc<dyn SessionClock> = campaign::SESSION_CLOCK
+        .with(|clock| clock.borrow().clone())
+        .map_or_else(
+            || Arc::new(crate::session_time::SystemClock::new().unwrap()) as Arc<dyn SessionClock>,
+            |fake| fake as Arc<dyn SessionClock>,
+        );
     let (writer, start) = Writer::stepped(
         dir.join("store.sqlite"),
         events.clone(),

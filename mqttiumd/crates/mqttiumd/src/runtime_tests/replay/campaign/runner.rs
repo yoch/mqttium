@@ -30,6 +30,9 @@ pub(in super::super) enum Mutant {
     /// Every retained message sent to a new subscription is lost on the
     /// wire while reported written.
     LoseRetained,
+    /// The broker's session clock stands still while the schedule moves
+    /// it: no session or message ever expires.
+    SessionClockStopped,
 }
 
 /// The named transitions a campaign records per seed.
@@ -111,12 +114,15 @@ impl Drop for Planted {
         crate::net::MISROUTE_QOS1.with(|planted| planted.set(false));
         crate::net::PANIC_ON_QOS1.with(|planted| planted.set(false));
         crate::net::HELD_QOS1.with(|held| held.borrow_mut().take());
+        super::SESSION_CLOCK.with(|clock| clock.borrow_mut().take());
+        super::SESSION_CLOCK_STOPPED.with(|stopped| stopped.set(false));
     }
 }
 
 fn plant(mutant: Mutant, world: &Shared) {
     match mutant {
         Mutant::None | Mutant::LoseQos1AtReopen => {}
+        Mutant::SessionClockStopped => super::SESSION_CLOCK_STOPPED.with(|s| s.set(true)),
         Mutant::ReorderQos1 => crate::net::REORDER_QOS1.with(|planted| planted.set(true)),
         Mutant::DoubleQos1 => crate::net::DOUBLE_QOS1.with(|planted| planted.set(true)),
         Mutant::MisrouteQos1 => crate::net::MISROUTE_QOS1.with(|planted| planted.set(true)),
@@ -215,6 +221,9 @@ fn reopen_seed(seed: u64) -> u64 {
 /// of that run.
 pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     let _planted = Planted;
+    if spec.family == Family::Expiry {
+        super::install_session_clock();
+    }
     let dir = Directory::new("campaign");
     let mut outcome = SeedOutcome {
         seed,
@@ -231,10 +240,19 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     outcome.wakes.push(run.wakes.clone());
     judge(&run, &dir.0, &mut outcome);
     let stopped_clean = run.result.is_ok() && run.world.borrow().stop_result.is_some();
-    let carried = run.wire.borrow().carried();
+    let mut carried = run.wire.borrow().carried();
     drop(run);
     if !stopped_clean {
         return outcome;
+    }
+    // Session time passes while the broker is stopped: none, a little,
+    // or more than every interval of the run.
+    if spec.family == Family::Expiry {
+        let seconds = [0, 3, 100_000][Rng::new(reopen_seed(seed)).below(3)];
+        if let Err(error) = downtime(&mut carried, seconds) {
+            outcome.failures.push(error);
+            return outcome;
+        }
     }
     // The reopen: each persistent session the store holds resumes.
     let Ok(state) = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.0.join("store.sqlite")) else {
@@ -253,8 +271,18 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
             Some(String::from_utf8_lossy(&payload.bytes).into_owned())
         })
         .collect();
-    let ids = persistent_ids(&state);
-    if ids.is_empty() {
+    // The expiry family resumes some of its sessions, maybe none: the
+    // others stay offline through the reopen, which must end them.
+    let ids = if spec.family == Family::Expiry {
+        let mut draw = Rng::new(reopen_seed(seed) ^ 0x1d5);
+        active_ids(&state)
+            .into_iter()
+            .filter(|_| draw.chance(1, 2))
+            .collect()
+    } else {
+        persistent_ids(&state)
+    };
+    if ids.is_empty() && spec.family != Family::Expiry {
         return outcome;
     }
     let reopen = Spec {
@@ -279,7 +307,323 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
     outcome.wakes.push(run.wakes.clone());
     judge(&run, &dir.0, &mut outcome);
     judge_reopen(&run, &state, &mut outcome);
+    if spec.family == Family::Expiry {
+        expired_left_oracle(&run, &dir.0, &mut outcome);
+    }
     outcome
+}
+
+/// Moves the session clock `seconds` between a run and its reopen, as a
+/// line of the run would.
+fn downtime(carried: &mut Wire, seconds: u64) -> Result<(), String> {
+    if seconds == 0 {
+        return Ok(());
+    }
+    super::advance_session_clock(seconds)?;
+    carried.event += 1;
+    carried.advances.push((carried.event, seconds));
+    Ok(())
+}
+
+/// The client ids of the active sessions, whatever their expiry.
+fn active_ids(state: &DurableState) -> Vec<String> {
+    state
+        .sessions
+        .values()
+        .filter(|session| {
+            session.state == SessionState::Active
+                && session.expiry != mqttiumd_contract::session::SessionExpiry::OnDisconnect
+        })
+        .map(|session| String::from_utf8_lossy(&session.client_id).into_owned())
+        .collect()
+}
+
+/// Whether the session of `client_id` may have ended by its expiry: one
+/// of its connections ended with a finite interval in force (from its
+/// CONNECT, or its DISCONNECT) and the session clock moved at least that
+/// much after.
+pub(super) fn may_have_expired(wire: &Wire, client_id: &str) -> bool {
+    handles_of(wire, client_id).iter().any(|(_, handle)| {
+        // The reopen's carried wire stamps the stop as the leave of every
+        // connection: the end read before it comes first.
+        let ended = match (handle.left, handle.eof_at) {
+            (Some(left), Some(eof)) => left.min(eof),
+            (left, eof) => match left.or(eof) {
+                Some(ended) => ended,
+                None => return false,
+            },
+        };
+        handle
+            .leave_expiry
+            .or(handle.finite)
+            .is_some_and(|interval| wire.time_end() - wire.time_at(ended) >= u64::from(interval))
+    })
+}
+
+/// Whether the publication of `payload` may have expired: it has an
+/// interval and the session clock moved at least that much after it.
+pub(super) fn message_may_have_expired(wire: &Wire, payload: &str) -> bool {
+    wire.publications.iter().any(|p| {
+        p.payload == payload
+            && p.expiry.is_some_and(|interval| {
+                wire.time_end() - wire.time_at(p.sent) >= u64::from(interval)
+            })
+    })
+}
+
+/// The bounds, in seconds of the session clock, of when the broker
+/// observed the end of `handle`'s connection: from the client's leave
+/// (or its open, for an end the broker chose), to the step at which the
+/// connection was seen gone from the coordinator.
+fn ended_between(wire: &Wire, handle: &Handle) -> (u64, Option<u64>) {
+    let opened = handle.open.map(|(_, _, at)| at).unwrap_or_default();
+    // A leave stamped after the end read is the reopen's carried stop.
+    let from = match (handle.left, handle.eof_at) {
+        (Some(left), Some(eof)) if left > eof => opened,
+        (Some(left), _) => left,
+        (None, _) => opened,
+    };
+    (
+        wire.time_at(from),
+        handle.gone_at.map(|at| wire.time_at(at)),
+    )
+}
+
+/// Session and message expiry (MQTT-3.1.2-23, MQTT-3.3.2-5, MQTT-3.3.2-6;
+/// ADR 0030, ADR 0033), on the wire, the session clock's moves known:
+/// - a resume certainly past the deadline of the session it would resume
+///   gets Session Present 0, one certainly before it gets 1;
+/// - a connection that got Session Present 0 reads no PUBLISH it did not
+///   subscribe for itself;
+/// - a PUBLISH carries a Message Expiry Interval if and only if its
+///   publication did, never larger than what is left of it nor smaller,
+///   and a new PUBLISH is never written once its message expired.
+pub(super) fn expiry_oracle(
+    wire: &Wire,
+    violations: &mut Vec<String>,
+    reached: &mut BTreeSet<&'static str>,
+) {
+    for (name, handle) in &wire.handles {
+        let (Some((clean, _, opened)), Some((0, present, answered))) =
+            (handle.open, handle.connack)
+        else {
+            continue;
+        };
+        let handles = handles_of(wire, &handle.client_id);
+        let earlier: Vec<_> = handles
+            .iter()
+            .filter(|(_, h)| h.open.is_some_and(|(_, _, at)| at < opened))
+            .collect();
+        // The connection just before it, answered 0x00, with a finite
+        // interval in force at its end; no other open between them.
+        let Some((prev_name, prev)) = earlier.last() else {
+            continue;
+        };
+        if clean || prev.connack.is_none_or(|(r, _, _)| r != 0) {
+            continue;
+        }
+        let Some(interval) = prev.leave_expiry.or(prev.finite) else {
+            continue;
+        };
+        if prev.leave_expiry.is_some() {
+            reached.insert("expiry override in DISCONNECT");
+        }
+        let interval = u64::from(interval);
+        let (ended_from, ended_by) = ended_between(wire, prev);
+        let (now_from, now_by) = (wire.time_at(opened), wire.time_at(answered));
+        if let Some(ended_by) = ended_by
+            && now_from >= ended_by + interval
+        {
+            if present {
+                violations.push(format!(
+                    "{name} resumed {} with Session Present, its session ended by {ended_by}s and expired {interval}s after (open at {now_from}s; {prev_name} before it)",
+                    handle.client_id
+                ));
+            } else {
+                reached.insert("session expired before its resume");
+            }
+        } else if now_by < ended_from + interval && prev.leave_expiry != Some(0) {
+            if !present {
+                violations.push(format!(
+                    "{name} resumed {} without Session Present, its session ended at {ended_from}s or later and expires {interval}s after (answered at {now_by}s; {prev_name} before it)",
+                    handle.client_id
+                ));
+            } else if now_by > ended_from {
+                reached.insert("session resumed before its deadline, time moved");
+            }
+        }
+        // A session that expired gives nothing of its own.
+        if !present {
+            for (read_at, frame) in &handle.frames {
+                if let Frame::Publish {
+                    payload,
+                    retain: false,
+                    ..
+                } = frame
+                    && !wire
+                        .subscriptions
+                        .iter()
+                        .any(|s| &s.handle == name && s.sent < *read_at)
+                {
+                    violations.push(format!(
+                        "{name} got Session Present 0 and read {payload}, subscribed by an earlier session of {}",
+                        handle.client_id
+                    ));
+                }
+            }
+        }
+    }
+    for (name, handle) in &wire.handles {
+        let opened = handle.open.map(|(_, _, at)| at).unwrap_or_default();
+        for (read_at, frame) in &handle.frames {
+            let Frame::Publish {
+                topic,
+                payload,
+                dup,
+                expiry: remaining,
+                ..
+            } = frame
+            else {
+                continue;
+            };
+            let Some(publication) = wire
+                .publications
+                .iter()
+                .find(|p| &p.payload == payload && &p.topic == topic)
+            else {
+                continue;
+            };
+            let Some(interval) = publication.expiry else {
+                if remaining.is_some() {
+                    violations.push(format!(
+                        "{name} read {payload} with a Message Expiry Interval its publisher did not give"
+                    ));
+                }
+                continue;
+            };
+            let Some(remaining) = *remaining else {
+                violations.push(format!(
+                    "{name} read {payload} without the Message Expiry Interval {interval} its publisher gave"
+                ));
+                continue;
+            };
+            let interval = u64::from(interval);
+            let remaining = u64::from(remaining);
+            // The reception: after the PUBLISH was sent, before its answer
+            // was read or the copy read. The write: after the reception and
+            // this connection's open, before the read.
+            let received_from = wire.time_at(publication.sent);
+            let received_by = wire.time_at(
+                publication
+                    .acked
+                    .map_or(*read_at, |(_, at)| at.min(*read_at)),
+            );
+            let written_from = received_from.max(wire.time_at(opened));
+            let written_by = wire.time_at(*read_at);
+            let least_elapsed = written_from.saturating_sub(received_by);
+            let most_elapsed = written_by - received_from;
+            if remaining > interval.saturating_sub(least_elapsed) {
+                violations.push(format!(
+                    "{name} read {payload} with {remaining}s of its {interval}s left, though {least_elapsed}s or more had passed (event {read_at})"
+                ));
+            }
+            if remaining < interval.saturating_sub(most_elapsed) {
+                violations.push(format!(
+                    "{name} read {payload} with {remaining}s of its {interval}s left, though {most_elapsed}s or less had passed (event {read_at})"
+                ));
+            }
+            if !dup && (remaining == 0 || least_elapsed >= interval) {
+                violations.push(format!(
+                    "{name} read {payload}, a new PUBLISH of a message expired ({least_elapsed}s or more of its {interval}s passed, {remaining}s said left; event {read_at})"
+                ));
+            }
+            if remaining < interval {
+                reached.insert("message delivered with less of its interval left");
+            }
+        }
+    }
+    // Coverage: a message that may have expired before a subscriber that
+    // held a subscription for it read it.
+    for publication in &wire.publications {
+        if message_may_have_expired(wire, &publication.payload)
+            && publication.acked.is_some_and(|(r, _)| r == 0)
+        {
+            reached.insert("message acknowledged, then its interval passed");
+            if publication.retain {
+                reached.insert("retained message whose interval passed");
+            }
+        }
+    }
+}
+
+/// Nothing stays in the store for ever after its expiry: once the reopen
+/// drained, no offline session past its deadline is active, and no
+/// retained value or unclaimed copy of a message past its interval is
+/// held (ADR 0030, ADR 0033).
+fn expired_left_oracle(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
+    if run.result.is_err() || run.world.borrow().stop_result.is_none() {
+        return;
+    }
+    let Ok(state) = mqttiumd_store_sqlite::SqliteStore::inspect(&dir.join("store.sqlite")) else {
+        outcome
+            .failures
+            .push("the store cannot be inspected after the reopen".into());
+        return;
+    };
+    // Now, as the schedule moved the session clock.
+    let tick = super::SESSION_TICK0 + run.wire.borrow().time_end() * 1_000_000_000;
+    let Some(anchor) = state.session_clock else {
+        return;
+    };
+    let logical = anchor.logical + tick.saturating_sub(anchor.reading.tick);
+    for session in state.sessions.values() {
+        if session.state == SessionState::Active
+            && let Some(deadline) = session.detached.and_then(|d| d.deadline)
+            && deadline <= logical
+        {
+            outcome.failures.push(format!(
+                "reopen: the session of {} is active {}s after its deadline",
+                String::from_utf8_lossy(&session.client_id),
+                (logical - deadline) / 1_000_000_000
+            ));
+        }
+        if session.state == SessionState::Active && session.detached.is_some() {
+            outcome
+                .transitions
+                .insert("offline session left at the reopen's end");
+        }
+    }
+    let expired = |publication: &mqttiumd_store_api::PublicationRecord| {
+        publication
+            .expiry
+            .and_then(|e| e.deadline().ok())
+            .is_some_and(|deadline| deadline <= tick)
+    };
+    for (topic, retained) in &state.retained {
+        if state
+            .publications
+            .get(&retained.publication)
+            .is_some_and(expired)
+        {
+            outcome.failures.push(format!(
+                "reopen: the retained value of {} is held past its interval",
+                String::from_utf8_lossy(topic)
+            ));
+        }
+    }
+    for delivery in state.obligations.keys() {
+        if !state.outbound.contains_key(delivery)
+            && state
+                .publications
+                .get(&delivery.publication)
+                .is_some_and(expired)
+        {
+            outcome.failures.push(format!(
+                "reopen: an unclaimed copy of publication {:?} is held past its interval",
+                delivery.publication
+            ));
+        }
+    }
 }
 
 /// Replays kept schedules (a run and its reopen) on a fresh store, with no
@@ -290,9 +634,13 @@ pub(super) fn replay_kept(
     kept: &[String],
 ) -> Vec<(Result<(), String>, String)> {
     let _planted = Planted;
+    if spec.family == Family::Expiry {
+        super::install_session_clock();
+    }
     let dir = Directory::new("campaign-kept");
     let mut done = Vec::new();
     let mut carried = Wire::default();
+    let expiry = spec.family == Family::Expiry;
     for (index, text) in kept.iter().enumerate() {
         let spec = if index == 0 {
             spec
@@ -306,6 +654,13 @@ pub(super) fn replay_kept(
         };
         let run = one_run(&dir.0, spec, seed, Some(text), (&[], carried), Mutant::None);
         carried = run.wire.borrow().carried();
+        if index == 0 && expiry {
+            let seconds = [0, 3, 100_000][Rng::new(reopen_seed(seed)).below(3)];
+            if let Err(error) = downtime(&mut carried, seconds) {
+                done.push((Err(error), String::new()));
+                return done;
+            }
+        }
         done.push((run.result.clone(), run.executed.clone()));
     }
     done
@@ -410,6 +765,7 @@ fn judge(run: &Run, dir: &Path, outcome: &mut SeedOutcome) {
     }
     refused_oracle(&wire, &mut violations);
     retained_oracle(&wire, &state, &mut violations);
+    expiry_oracle(&wire, &mut violations, &mut outcome.transitions);
     if wire.early_stop {
         outcome.transitions.insert("stopped while the scripts ran");
         if !wire.store_fired.is_empty()
@@ -501,7 +857,7 @@ fn connack_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String
                 kept = other_persistent;
             }
         }
-        if !present && !clean && kept {
+        if !present && !clean && kept && !may_have_expired(wire, &handle.client_id) {
             violations.push(format!(
                 "{name} resumed {} without Session Present though its session was kept",
                 handle.client_id
@@ -559,6 +915,10 @@ fn delivery_oracle(
         if publication.will && wire.early_stop {
             continue;
         }
+        // What may have expired is judged by `expiry_oracle`.
+        if message_may_have_expired(wire, &publication.payload) {
+            continue;
+        }
         let sent = if publication.will {
             // A Will is published when its connection, once established,
             // is lost without a DISCONNECT: the generator loses it by
@@ -582,6 +942,7 @@ fn delivery_oracle(
         for subscription in &wire.subscriptions {
             if !matches(&subscription.filter, &publication.topic)
                 || !held_at(wire, subscription, sent)
+                || may_have_expired(wire, &subscription.client_id)
             {
                 continue;
             }
@@ -666,6 +1027,9 @@ fn obligation_oracle(
             continue;
         }
         for payload in payloads {
+            if message_may_have_expired(wire, payload) {
+                continue;
+            }
             let sent = last.frames.iter().any(|(_, frame)| match frame {
                 Frame::Publish { payload: p, .. } => p == payload,
                 Frame::Pubrel { pid } => wire
@@ -748,7 +1112,7 @@ fn retained_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<Strin
             Some(String::from_utf8_lossy(&payload.bytes).into_owned())
         });
         let expected = (!last.payload.is_empty()).then(|| last.payload.clone());
-        if held != expected {
+        if held != expected && !(held.is_none() && message_may_have_expired(wire, &last.payload)) {
             violations.push(format!(
                 "the store retains {held:?} on {topic}, {expected:?} acknowledged last"
             ));
@@ -817,7 +1181,10 @@ pub(super) fn retained_read_oracle(wire: &Wire, violations: &mut Vec<String>) {
             let Some(value) = value.filter(|_| !ambiguous) else {
                 continue;
             };
-            if value.payload.is_empty() || value.acked.is_some_and(|(r, _)| r >= 0x80) {
+            if value.payload.is_empty()
+                || value.acked.is_some_and(|(r, _)| r >= 0x80)
+                || message_may_have_expired(wire, &value.payload)
+            {
                 continue;
             }
             let read = handle.frames.iter().any(|(_, f)| {
@@ -1095,7 +1462,9 @@ fn store_oracle(wire: &Wire, state: &DurableState, violations: &mut Vec<String>)
         else {
             continue;
         };
-        if !last.open.is_some_and(|(_, persistent, _)| persistent) {
+        if !last.open.is_some_and(|(_, persistent, _)| persistent)
+            || may_have_expired(wire, client_id)
+        {
             continue;
         }
         // An open sent after the last answered one may have changed it.
@@ -1183,6 +1552,10 @@ fn judge_reopen(run: &Run, before: &DurableState, outcome: &mut SeedOutcome) {
         .iter()
         .filter(|(name, _)| name.starts_with('R'))
     {
+        // A session that may have expired is judged by `expiry_oracle`.
+        if may_have_expired(&wire, &handle.client_id) {
+            continue;
+        }
         match handle.connack {
             Some((0, true, _)) => {
                 outcome.transitions.insert("reopen resumed a session");
@@ -1193,6 +1566,9 @@ fn judge_reopen(run: &Run, before: &DurableState, outcome: &mut SeedOutcome) {
             )),
         }
         for payload in stored.get(&handle.client_id).into_iter().flatten() {
+            if message_may_have_expired(&wire, payload) {
+                continue;
+            }
             // A QoS 2 delivery whose PUBREC the broker had is released
             // again, not published again.
             let exchange = wire

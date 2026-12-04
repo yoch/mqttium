@@ -63,6 +63,50 @@ mod tests;
 /// names it, and a change to either gives the same seed another run.
 pub(super) const SCHEDULER: &str = "s6-uniform/6";
 
+thread_local! {
+    /// The session clock of a campaign of session time: the replay world
+    /// reads it instead of the system's, and `session-advance` moves it.
+    /// It lives across a run and the reopen of its store.
+    pub(super) static SESSION_CLOCK: RefCell<Option<Arc<crate::session_time::testing::FakeClock>>> =
+        const { RefCell::new(None) };
+    /// A planted defect: the broker's session clock does not move when
+    /// the schedule says it does.
+    pub(super) static SESSION_CLOCK_STOPPED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// The domain and first tick of a campaign's session clock.
+const SESSION_DOMAIN: [u8; 32] = [0x5e; 32];
+pub(super) const SESSION_TICK0: u64 = 1_000_000_000_000;
+
+/// Installs a fresh session clock for a campaign of session time.
+pub(super) fn install_session_clock() {
+    SESSION_CLOCK.with(|clock| {
+        *clock.borrow_mut() = Some(Arc::new(crate::session_time::testing::FakeClock::new(
+            mqttiumd_store_api::SessionClockReading {
+                domain: SESSION_DOMAIN,
+                tick: SESSION_TICK0,
+            },
+        )));
+    });
+}
+
+/// Moves the campaign's session clock `seconds` forward; none installed,
+/// an error.
+fn advance_session_clock(seconds: u64) -> Result<u64, String> {
+    use crate::session_time::SessionClock;
+    SESSION_CLOCK.with(|clock| {
+        let clock = clock.borrow();
+        let clock = clock.as_ref().ok_or("no session clock installed")?;
+        let mut reading = clock.read().map_err(|error| format!("{error:?}"))?;
+        reading.tick += seconds * 1_000_000_000;
+        if !SESSION_CLOCK_STOPPED.with(std::cell::Cell::get) {
+            clock.set(reading);
+        }
+        Ok(reading.tick)
+    })
+}
+
 /// The most lines a generated run executes before it fails as stuck.
 pub(super) const STEP_BUDGET: usize = 4000;
 
@@ -96,7 +140,7 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 
-    fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+    pub(super) fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
         self.next() % denominator < numerator
     }
 }
@@ -133,6 +177,11 @@ pub(super) enum Family {
     /// before and after them, one of them persistent and offline while
     /// they are published.
     Retained,
+    /// Session time: finite Session Expiry Intervals, overridden or not
+    /// by the DISCONNECT, publications with a Message Expiry Interval,
+    /// some retained, a subscriber with a small Receive Maximum, and the
+    /// session clock moved while they wait.
+    Expiry,
 }
 
 impl Family {
@@ -147,6 +196,7 @@ impl Family {
             Self::Qos2 => "qos2",
             Self::Offline => "offline",
             Self::Retained => "retained",
+            Self::Expiry => "expiry",
         }
     }
 }
@@ -200,6 +250,24 @@ enum Op {
     Leave,
     /// The client shuts its socket with no DISCONNECT.
     Close,
+    /// An open of a session that outlives its connection by `expiry`
+    /// seconds.
+    OpenFor {
+        expiry: u32,
+        receive_max: Option<u16>,
+    },
+    /// DISCONNECT, reason 0x00, its Session Expiry Interval set to
+    /// `expiry`.
+    LeaveFor {
+        expiry: u32,
+    },
+    /// A publication with a Message Expiry Interval, retained or not.
+    PublishFor {
+        topic: String,
+        qos: u8,
+        expiry: Option<u32>,
+        retain: bool,
+    },
 }
 
 /// When a script may start.
@@ -504,7 +572,126 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
         Family::Qos2 => qos2_workload(rng),
         Family::Offline => offline_workload(rng),
         Family::Retained => retained_workload(rng),
+        Family::Expiry => expiry_workload(rng),
     }
+}
+
+/// The expiry family: a subscriber of `x/#` whose session outlives its
+/// connection by a few seconds, possibly with Receive Maximum 1, which
+/// leaves (by a close, a DISCONNECT, or a DISCONNECT that changes the
+/// interval, to zero included) and resumes, once or twice; a publisher of
+/// one to four messages, QoS 0 or 1, most with a Message Expiry Interval,
+/// some retained; sometimes a late subscriber of the retained values.
+fn expiry_workload(rng: &mut Rng) -> Vec<Script> {
+    let expiry = [1, 2, 5, 30][rng.below(4)];
+    let receive_max = if rng.chance(1, 2) { Some(1) } else { None };
+    let leave = |rng: &mut Rng| match rng.below(4) {
+        0 => Op::Close,
+        1 => Op::Leave,
+        _ => Op::LeaveFor {
+            expiry: [0, 1, 3, 60][rng.below(4)],
+        },
+    };
+    let mut sub = vec![
+        Op::OpenFor {
+            expiry,
+            receive_max,
+        },
+        Op::Subscribe {
+            filter: "x/#".into(),
+            qos: 1,
+        },
+    ];
+    let leaves_early = rng.chance(2, 3);
+    if leaves_early {
+        sub.push(leave(rng));
+    }
+    let mut publisher = vec![open(false)];
+    for _ in 0..1 + rng.below(4) {
+        publisher.push(Op::PublishFor {
+            topic: ["x/a", "x/b"][rng.below(2)].into(),
+            qos: u8::from(rng.chance(3, 4)),
+            expiry: [None, Some(1), Some(2), Some(4), Some(30)][rng.below(5)],
+            retain: rng.chance(1, 4),
+        });
+    }
+    let mut scripts = vec![
+        Script {
+            name: "S".into(),
+            client_id: "s".into(),
+            start: Start::Now,
+            ops: sub,
+            pipelined: false,
+            ack_before_leave: false,
+        },
+        Script {
+            name: "P".into(),
+            client_id: "p".into(),
+            start: if leaves_early && rng.chance(1, 2) {
+                Start::AfterDone(0)
+            } else {
+                Start::AfterSubscribed(0)
+            },
+            ops: publisher,
+            pipelined: rng.chance(1, 2),
+            ack_before_leave: false,
+        },
+    ];
+    // The resume, once the publisher is done or at once; it may itself
+    // leave, and a last one resume.
+    let mut resume = vec![Op::OpenFor {
+        expiry: [1, 5, 30][rng.below(3)],
+        receive_max,
+    }];
+    let again = rng.chance(1, 3);
+    if again {
+        resume.push(leave(rng));
+    }
+    if leaves_early || rng.chance(1, 2) {
+        scripts.push(Script {
+            name: "S2".into(),
+            client_id: "s".into(),
+            start: if leaves_early && rng.chance(1, 2) {
+                Start::AfterDone(1)
+            } else {
+                Start::AfterDone(0)
+            },
+            ops: resume,
+            pipelined: false,
+            ack_before_leave: false,
+        });
+        if again {
+            let index = scripts.len() - 1;
+            scripts.push(Script {
+                name: "S3".into(),
+                client_id: "s".into(),
+                start: Start::AfterDone(index),
+                ops: vec![Op::OpenFor {
+                    expiry: 30,
+                    receive_max,
+                }],
+                pipelined: false,
+                ack_before_leave: false,
+            });
+        }
+    }
+    if rng.chance(1, 3) {
+        scripts.push(Script {
+            name: "L".into(),
+            client_id: "l".into(),
+            start: Start::AfterDone(1),
+            ops: vec![
+                open(false),
+                Op::Subscribe {
+                    filter: "x/#".into(),
+                    qos: 1,
+                },
+            ],
+            pipelined: false,
+            ack_before_leave: false,
+        });
+    }
+    scripts
 }
 
 /// The retained family: an early subscriber, persistent, which may leave
@@ -935,6 +1122,8 @@ pub(super) enum Frame {
         payload: String,
         /// The RETAIN flag: a retained value sent for a subscription.
         retain: bool,
+        /// The Message Expiry Interval it carries.
+        expiry: Option<u32>,
     },
     Unsuback {
         pid: u16,
@@ -980,6 +1169,17 @@ pub(super) struct Handle {
     pub(super) acks: Vec<(String, u64, bool)>,
     /// The client sent DISCONNECT or closed its socket, at which event.
     pub(super) left: Option<u64>,
+    /// The Session Expiry Interval of a session that outlives its
+    /// connection by a finite time, from its CONNECT.
+    pub(super) finite: Option<u32>,
+    /// The Session Expiry Interval its DISCONNECT set.
+    pub(super) leave_expiry: Option<u32>,
+    /// The event at which it read the end of its connection.
+    pub(super) eof_at: Option<u64>,
+    /// The last client event before its connection, ended, was seen gone
+    /// from the coordinator: the coordinator had observed its end, and
+    /// read the session clock for it, by then.
+    pub(super) gone_at: Option<u64>,
     /// What `expect queued` compares with: the packets of each kind its
     /// transport had queued, and the acknowledgements routed to a shard,
     /// when the last packet was sent.
@@ -998,6 +1198,8 @@ pub(super) struct Publication {
     pub(super) acked: Option<(u8, u64)>,
     pub(super) will: bool,
     pub(super) retain: bool,
+    /// Its Message Expiry Interval.
+    pub(super) expiry: Option<u32>,
 }
 
 /// A subscription a client asked for.
@@ -1068,11 +1270,27 @@ pub(super) struct Wire {
     /// publication and its phase (0 PUBLISH sent, 1 PUBREC read, 2 PUBREL
     /// sent, 3 PUBCOMP read, 4 refused by its PUBREC).
     pub(super) outbound2: BTreeMap<(String, u16), (usize, u8)>,
+    /// The moves of the session clock: the event and the seconds.
+    pub(super) advances: Vec<(u64, u64)>,
 }
 
 pub(super) type SharedWire = Rc<RefCell<Wire>>;
 
 impl Wire {
+    /// The seconds the session clock moved up to event `at`, included.
+    pub(super) fn time_at(&self, at: u64) -> u64 {
+        self.advances
+            .iter()
+            .filter(|(event, _)| *event <= at)
+            .map(|(_, seconds)| seconds)
+            .sum()
+    }
+
+    /// The seconds the session clock moved in the whole run.
+    pub(super) fn time_end(&self) -> u64 {
+        self.advances.iter().map(|(_, seconds)| seconds).sum()
+    }
+
     /// What a reopen of the store carries over from the run before it: the
     /// clients, their publications and subscriptions, the event count.
     pub(super) fn carried(&self) -> Self {
@@ -1097,6 +1315,7 @@ impl Wire {
             },
             inbound2: self.inbound2.clone(),
             outbound2: self.outbound2.clone(),
+            advances: self.advances.clone(),
             ..Self::default()
         }
     }
@@ -1145,6 +1364,7 @@ fn connect(
     persistent: bool,
     will: Option<(&str, &str)>,
     receive_max: Option<u16>,
+    finite: Option<u32>,
 ) -> Vec<u8> {
     let mut flags = if clean { 0x02 } else { 0x00 };
     if will.is_some() {
@@ -1152,7 +1372,10 @@ fn connect(
     }
     let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', 5, flags, 0, 0];
     let mut properties = Vec::new();
-    if persistent {
+    if let Some(seconds) = finite {
+        properties.push(0x11);
+        properties.extend_from_slice(&seconds.to_be_bytes());
+    } else if persistent {
         properties.extend_from_slice(&[0x11, 0xff, 0xff, 0xff, 0xff]);
     }
     if let Some(receive_max) = receive_max {
@@ -1185,10 +1408,6 @@ fn subscribe(pid: u16, filter: &str, qos: u8) -> Vec<u8> {
     packet(0x82, &body)
 }
 
-fn publish(pid: u16, topic: &str, qos: u8, payload: &str, dup: bool) -> Vec<u8> {
-    publish_retained(pid, topic, qos, payload, dup, false)
-}
-
 fn publish_retained(
     pid: u16,
     topic: &str,
@@ -1196,13 +1415,20 @@ fn publish_retained(
     payload: &str,
     dup: bool,
     retain: bool,
+    expiry: Option<u32>,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     string(&mut body, topic.as_bytes());
     if qos > 0 {
         body.extend_from_slice(&pid.to_be_bytes());
     }
-    body.push(0);
+    match expiry {
+        Some(seconds) => {
+            body.extend_from_slice(&[5, 0x02]);
+            body.extend_from_slice(&seconds.to_be_bytes());
+        }
+        None => body.push(0),
+    }
     body.extend_from_slice(payload.as_bytes());
     packet(
         0x30 | (qos << 1) | if dup { 0x08 } else { 0 } | u8::from(retain),
@@ -1279,6 +1505,7 @@ fn parse(first: u8, body: &[u8]) -> Result<Frame, String> {
                 0
             };
             let properties = varint(body, &mut at).ok_or("PUBLISH properties")?;
+            let expiry = message_expiry(body.get(at..at + properties).ok_or("properties")?)?;
             let payload = String::from_utf8_lossy(body.get(at + properties..).unwrap_or_default())
                 .into_owned();
             Frame::Publish {
@@ -1288,6 +1515,7 @@ fn parse(first: u8, body: &[u8]) -> Result<Frame, String> {
                 dup: first & 0x08 != 0,
                 payload,
                 retain: first & 0x01 != 0,
+                expiry,
             }
         }
         11 => Frame::Unsuback { pid: u16_at(0)? },
@@ -1296,6 +1524,33 @@ fn parse(first: u8, body: &[u8]) -> Result<Frame, String> {
         },
         _ => Frame::Other(first),
     })
+}
+
+/// The Message Expiry Interval among the properties of a PUBLISH.
+fn message_expiry(mut properties: &[u8]) -> Result<Option<u32>, String> {
+    let mut expiry = None;
+    while let Some((&id, rest)) = properties.split_first() {
+        let length = match id {
+            0x01 => 1,
+            0x02 | 0x23 => {
+                if id == 0x02 {
+                    let bytes = rest.get(..4).ok_or("short Message Expiry")?;
+                    expiry = Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                    4
+                } else {
+                    2
+                }
+            }
+            0x0b => {
+                let mut at = 0;
+                varint(rest, &mut at).ok_or("Subscription Identifier")?;
+                at
+            }
+            other => return Err(format!("PUBLISH property {other:#04x} not read")),
+        };
+        properties = rest.get(length..).ok_or("short PUBLISH property")?;
+    }
+    Ok(expiry)
 }
 
 fn describe_frame(frame: &Frame) -> String {
@@ -1315,10 +1570,12 @@ fn describe_frame(frame: &Frame) -> String {
             dup,
             payload,
             retain,
+            expiry,
         } => format!(
-            "PUBLISH {topic} q{qos} {pid}{}{} {}",
+            "PUBLISH {topic} q{qos} {pid}{}{}{} {}",
             if *dup { " dup" } else { "" },
             if *retain { " retained" } else { "" },
+            expiry.map(|e| format!(" expiry {e}")).unwrap_or_default(),
             if payload.is_empty() { "-" } else { payload }
         ),
         Frame::Unsuback { pid } => format!("UNSUBACK {pid}"),
@@ -1406,16 +1663,35 @@ pub(super) fn actions(wire: &SharedWire) -> Actions {
 
 fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<ActionResult> {
     let event = wire.event + 1;
+    // A connection that ended and left the coordinator's peers since the
+    // last client event: its end was observed by then.
+    if let Some(runtime) = world.runtime.as_ref() {
+        for (name, handle) in &mut wire.handles {
+            if handle.gone_at.is_none()
+                && (handle.left.is_some() || handle.eof)
+                && let Some(generation) = world.clients.get(name).and_then(|c| c.generation)
+                && !runtime.peers.contains_key(&generation)
+            {
+                handle.gone_at = Some(wire.event);
+            }
+        }
+    }
     let result = match words {
         ["open", name, id, clean, persistent, rest @ ..] => {
             let mut will = None;
             let mut receive_max = None;
+            let mut finite = None;
             for field in rest {
                 if let Some(value) = field.strip_prefix("rm:") {
                     let Ok(value) = value.parse::<u16>() else {
                         return Some(Err("open: rm".into()));
                     };
                     receive_max = Some(value);
+                } else if let Some(value) = field.strip_prefix("se:") {
+                    let Ok(value) = value.parse::<u32>() else {
+                        return Some(Err("open: se".into()));
+                    };
+                    finite = Some(value);
                 } else if will.is_none() {
                     will = field.split_once('=');
                 } else {
@@ -1423,12 +1699,14 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 }
             }
             let clean = *clean == "clean";
-            let persistent = *persistent == "never";
-            let packet = connect(id, clean, persistent, will, receive_max);
+            // A finite session outlives its connection, for a time.
+            let persistent = *persistent == "never" || finite.is_some_and(|f| f > 0);
+            let packet = connect(id, clean, persistent, will, receive_max, finite);
             let handle = wire.handles.entry((*name).to_owned()).or_default();
             handle.client_id = (*id).to_owned();
             handle.open = Some((clean, persistent, event));
             handle.receive_max = receive_max;
+            handle.finite = finite;
             if let Some((topic, payload)) = will {
                 wire.publications.push(Publication {
                     handle: (*name).to_owned(),
@@ -1439,6 +1717,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                     acked: None,
                     will: true,
                     retain: false,
+                    expiry: None,
                 });
             }
             send(world, wire, name, 1, &packet)
@@ -1465,11 +1744,17 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             let (Ok(pid), Ok(qos)) = (pid.parse::<u16>(), qos.parse::<u8>()) else {
                 return Some(Err("publish fields".into()));
             };
-            let retain = match flags {
-                [] => false,
-                ["retain"] => true,
-                _ => return Some(Err("publish flags".into())),
-            };
+            let mut retain = false;
+            let mut expiry = None;
+            for flag in flags {
+                if *flag == "retain" {
+                    retain = true;
+                } else if let Some(Ok(seconds)) = flag.strip_prefix("me:").map(str::parse::<u32>) {
+                    expiry = Some(seconds);
+                } else {
+                    return Some(Err("publish flags".into()));
+                }
+            }
             // `-` is the empty payload, which clears a retained value.
             let payload = if *payload == "-" { "" } else { *payload };
             let index = wire.publications.len();
@@ -1485,6 +1770,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 acked: None,
                 will: false,
                 retain,
+                expiry,
             });
             let handle = wire.handles.entry((*name).to_owned()).or_default();
             if qos > 0 {
@@ -1499,7 +1785,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 wire,
                 name,
                 3,
-                &publish_retained(pid, topic, qos, payload, false, retain),
+                &publish_retained(pid, topic, qos, payload, false, retain, expiry),
             )
         }
         ["unsubscribe", name, pid, filter] => {
@@ -1534,7 +1820,15 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             };
             handle.publishing.insert(pid, index);
             let publication = &wire.publications[index];
-            let packet = publish(pid, &publication.topic, 2, &publication.payload, true);
+            let packet = publish_retained(
+                pid,
+                &publication.topic,
+                2,
+                &publication.payload,
+                true,
+                false,
+                publication.expiry,
+            );
             send(world, wire, name, 3, &packet)
         }
         [
@@ -1582,6 +1876,28 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
         ["leave", name] => {
             wire.handles.entry((*name).to_owned()).or_default().left = Some(event);
             send(world, wire, name, 14, &[0xe0, 0x00])
+        }
+        ["leave", name, field] => {
+            let Some(Ok(seconds)) = field.strip_prefix("se:").map(str::parse::<u32>) else {
+                return Some(Err("leave: se".into()));
+            };
+            let handle = wire.handles.entry((*name).to_owned()).or_default();
+            handle.left = Some(event);
+            handle.leave_expiry = Some(seconds);
+            let mut packet = vec![0xe0, 0x07, 0x00, 0x05, 0x11];
+            packet.extend_from_slice(&seconds.to_be_bytes());
+            send(world, wire, name, 14, &packet)
+        }
+        ["session-advance", seconds] => {
+            let Ok(seconds) = seconds.parse::<u64>() else {
+                return Some(Err("session-advance seconds".into()));
+            };
+            // The session clock and the monotonic one move together, as
+            // they do on a machine.
+            world.clock.advance(Duration::from_secs(seconds));
+            wire.advances.push((event, seconds));
+            advance_session_clock(seconds)
+                .map(|tick| format!("session clock +{seconds}s, tick {tick}"))
         }
         ["shut", name] => {
             wire.handles.entry((*name).to_owned()).or_default().left = Some(event);
@@ -2152,6 +2468,7 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
     let handle = wire.handles.get_mut(name).unwrap();
     if ended {
         handle.eof = true;
+        handle.eof_at = Some(event);
         seen.push("end".into());
     }
     if !handle.buffer.is_empty() {
@@ -2280,6 +2597,16 @@ fn store_fault_labels(family: Family) -> Vec<&'static str> {
     match family {
         Family::Qos2 => labels.extend(["release", "pubrel-ready"]),
         Family::Retained => labels.extend(["retained", "retained0", "subscribe-replay"]),
+        Family::Expiry => labels.extend([
+            "expire",
+            "message-expire",
+            "detach",
+            "detach",
+            "expire",
+            "retained",
+            "retained0",
+            "subscribe-replay",
+        ]),
         _ => {}
     }
     labels
@@ -2313,6 +2640,8 @@ pub(super) struct Generator {
     /// The run stops at this line while the scripts still run: a stop
     /// with an answer undecided, a hold or work in flight.
     early_stop: Option<usize>,
+    /// The moves of the session clock left to draw.
+    session_advances: usize,
 }
 
 impl Generator {
@@ -2449,7 +2778,14 @@ impl Generator {
             resent: BTreeSet::new(),
             undecided: spec.undecided,
             early_stop,
+            session_advances: if spec.family == Family::Expiry { 4 } else { 0 },
         }
+    }
+
+    /// A move of the session clock, drawn.
+    fn session_advance(&mut self) -> String {
+        self.session_advances -= 1;
+        format!("session-advance {}", [1, 1, 2, 4, 30][self.rng.below(5)])
     }
 
     /// The header of the run.
@@ -2713,7 +3049,46 @@ impl Generator {
                         "settle".into(),
                     ]
                 }
-                Op::Leave | Op::Close if open_ok && !self.may_leave(index, wire) => continue,
+                Op::OpenFor {
+                    expiry,
+                    receive_max,
+                } if accepted => vec![
+                    format!(
+                        "open {name} {} keep end se:{expiry}{}",
+                        script.client_id,
+                        receive_max.map(|m| format!(" rm:{m}")).unwrap_or_default()
+                    ),
+                    format!("expect queued {name} connect"),
+                    "settle".into(),
+                ],
+                Op::PublishFor {
+                    topic,
+                    qos,
+                    expiry,
+                    retain,
+                } if open_ok => {
+                    let pid = if *qos > 0 { self.pid(index) } else { 0 };
+                    vec![
+                        format!(
+                            "publish {name} {pid} {topic} {qos} m{}{}{}",
+                            self.next_payload,
+                            if *retain { " retain" } else { "" },
+                            expiry.map(|e| format!(" me:{e}")).unwrap_or_default()
+                        ),
+                        format!("expect queued {name} publish"),
+                        "settle".into(),
+                    ]
+                }
+                Op::Leave | Op::Close | Op::LeaveFor { .. }
+                    if open_ok && !self.may_leave(index, wire) =>
+                {
+                    continue;
+                }
+                Op::LeaveFor { expiry } if open_ok => vec![
+                    format!("leave {name} se:{expiry}"),
+                    format!("expect queued {name} disconnect"),
+                    "settle".into(),
+                ],
                 Op::Leave if open_ok => vec![
                     format!("leave {name}"),
                     format!("expect queued {name} disconnect"),
@@ -2963,6 +3338,14 @@ impl Generator {
             {
                 candidates.push(vec![advance]);
             }
+            // The session clock moves once a client is connected, at one
+            // decision in three.
+            if self.session_advances > 0
+                && wire.handles.values().any(|h| h.connack.is_some())
+                && self.rng.chance(1, 3)
+            {
+                candidates.push(vec!["session-advance".into(), "settle".into()]);
+            }
             // Time jumps to the first deadline the coordinator armed: no
             // actor runs in between, as when the machine stalls.
             if self.faults.time
@@ -2989,6 +3372,7 @@ impl Generator {
                 self.faults.refuse_payloads -= 1;
             }
             "fault hold-inline" => self.faults.inline_holds -= 1,
+            "session-advance" => chosen[0] = self.session_advance(),
             "fault release-inline" => {}
             line if line.starts_with("fault shard-panic") => self.faults.shard_panic = None,
             _ => chosen = self.chose_client(chosen),
@@ -3029,6 +3413,12 @@ impl Generator {
             return first;
         }
         if self.phase == Phase::Drain {
+            // The session clock may move once the scripts are done: what
+            // it ends is seen by the drain.
+            if self.session_advances > 0 && world.runtime.is_some() && self.rng.chance(1, 2) {
+                self.queue.push_back("settle".into());
+                return self.session_advance();
+            }
             if self.drain_advances < DRAIN_ADVANCES
                 && let Some(advance) = self.idle_advance(world)
             {

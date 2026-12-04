@@ -13,7 +13,7 @@ fn spec(family: Family, k: usize, faults: bool) -> Spec {
 }
 
 /// Every family of the campaigns, in the order of `long_campaign`.
-const FAMILIES: [Family; 8] = [
+const FAMILIES: [Family; 9] = [
     Family::PubSub,
     Family::Opens,
     Family::Takeover,
@@ -22,6 +22,7 @@ const FAMILIES: [Family; 8] = [
     Family::Qos2,
     Family::Offline,
     Family::Retained,
+    Family::Expiry,
 ];
 
 /// Where two runs of one seed first differ, with who set each actor's wake
@@ -157,7 +158,7 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 /// The long campaign: `MQTTIUMD_CAMPAIGN_FAMILY` (pubsub, opens,
-/// takeover, will, ordered, qos2, offline or all), `MQTTIUMD_CAMPAIGN_K` (0 or 2),
+/// takeover, will, ordered, qos2, offline, retained, expiry or all), `MQTTIUMD_CAMPAIGN_K` (0 or 2),
 /// `MQTTIUMD_CAMPAIGN_FAULTS` (true or false) and
 /// `MQTTIUMD_CAMPAIGN_SEEDS` (`a..b`).
 #[test]
@@ -179,6 +180,7 @@ fn long_campaign() {
         Family::Qos2,
         Family::Offline,
         Family::Retained,
+        Family::Expiry,
     ]
     .into_iter()
     .filter(|f| family == "all" || f.name() == family)
@@ -268,6 +270,21 @@ fn search_mutant_seeds() {
             spec(Family::PubSub, 0, false),
             "was not redelivered",
         ),
+        (
+            Mutant::SessionClockStopped,
+            spec(Family::Expiry, 0, false),
+            "with Session Present, its session ended",
+        ),
+        (
+            Mutant::SessionClockStopped,
+            spec(Family::Expiry, 0, false),
+            "though 1s or more had passed",
+        ),
+        (
+            Mutant::SessionClockStopped,
+            spec(Family::Expiry, 0, false),
+            "after its deadline",
+        ),
     ] {
         eprintln!("{mutant:?}: {:?}", caught(mutant, spec, 0..400, oracle));
     }
@@ -324,7 +341,7 @@ fn search_takeover_over_an_unread_puback() {
 /// run as in `s6-uniform/5` and `s6-uniform/4` for these families) that
 /// meets it, and the oracle's words in the failure. The same seed without
 /// the defect passes every oracle.
-const BITES: [(Mutant, Family, usize, bool, u64, &str); 11] = [
+const BITES: [(Mutant, Family, usize, bool, u64, &str); 14] = [
     // Session Present and refusals against the store.
     (
         Mutant::UndecidedAsRefused,
@@ -423,6 +440,33 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 11] = [
         false,
         22,
         "was not redelivered",
+    ),
+    // Session Present 0 once a session's interval passed offline.
+    (
+        Mutant::SessionClockStopped,
+        Family::Expiry,
+        0,
+        false,
+        4,
+        "with Session Present, its session ended",
+    ),
+    // The remaining Message Expiry Interval, and no expired message sent.
+    (
+        Mutant::SessionClockStopped,
+        Family::Expiry,
+        0,
+        false,
+        96,
+        "a new PUBLISH of a message expired",
+    ),
+    // Nothing left in the store after its expiry.
+    (
+        Mutant::SessionClockStopped,
+        Family::Expiry,
+        0,
+        false,
+        0,
+        "after its deadline",
     ),
 ];
 
@@ -787,6 +831,7 @@ fn a_withheld_retained_command_excuses_only_its_own_publication() {
         acked,
         will: false,
         retain,
+        expiry: None,
     };
     let mut wire = Wire::default();
     for (name, client_id) in [("P", "p"), ("L", "l")] {
