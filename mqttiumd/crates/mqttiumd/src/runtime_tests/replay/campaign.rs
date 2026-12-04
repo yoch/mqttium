@@ -436,7 +436,28 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
             } else {
                 Op::Leave
             });
-            vec![
+            // With a store fault: a second subscriber, persistent or not,
+            // whose subscription races the Will's admission and commit,
+            // or who connects once it is published.
+            let late = (undecided && rng.chance(2, 3)).then(|| Script {
+                name: "T".into(),
+                client_id: "t".into(),
+                start: if rng.chance(1, 2) {
+                    Start::AfterConnected(1)
+                } else {
+                    Start::AfterDone(1)
+                },
+                ops: vec![
+                    open(rng.chance(1, 2)),
+                    Op::Subscribe {
+                        filter: ["w/#", "w/x"][rng.below(2)].into(),
+                        qos: 1,
+                    },
+                ],
+                pipelined: false,
+                ack_before_leave: false,
+            });
+            let mut scripts = vec![
                 Script {
                     name: "S".into(),
                     client_id: "s".into(),
@@ -463,7 +484,9 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                     pipelined: false,
                     ack_before_leave: false,
                 },
-            ]
+            ];
+            scripts.extend(late);
+            scripts
         }
         Family::Reopen => reopen_ids
             .iter()
