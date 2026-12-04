@@ -16,6 +16,17 @@ pub(in super::super) enum Mutant {
     LoseQos1Publish,
     /// Every PUBLISH is written with DUP cleared, a redelivery included.
     ClearDup,
+    /// The first QoS 1 PUBLISH is written after the next one.
+    ReorderQos1,
+    /// The first QoS 1 PUBLISH is written twice in a row.
+    DoubleQos1,
+    /// A copy of the first QoS 1 PUBLISH follows the next CONNACK.
+    MisrouteQos1,
+    /// The hand-over of a QoS 1 PUBLISH panics.
+    PanicOnQos1,
+    /// In the reopen run only, the first QoS 1 PUBLISH is lost on the
+    /// wire while reported written.
+    LoseQos1AtReopen,
 }
 
 /// The named transitions a campaign records per seed.
@@ -79,12 +90,21 @@ impl Drop for Planted {
         super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(false));
         crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(false));
         crate::net::CLEAR_DUP.with(|planted| planted.set(false));
+        crate::net::REORDER_QOS1.with(|planted| planted.set(false));
+        crate::net::DOUBLE_QOS1.with(|planted| planted.set(false));
+        crate::net::MISROUTE_QOS1.with(|planted| planted.set(false));
+        crate::net::PANIC_ON_QOS1.with(|planted| planted.set(false));
+        crate::net::HELD_QOS1.with(|held| held.borrow_mut().take());
     }
 }
 
 fn plant(mutant: Mutant, world: &Shared) {
     match mutant {
-        Mutant::None => {}
+        Mutant::None | Mutant::LoseQos1AtReopen => {}
+        Mutant::ReorderQos1 => crate::net::REORDER_QOS1.with(|planted| planted.set(true)),
+        Mutant::DoubleQos1 => crate::net::DOUBLE_QOS1.with(|planted| planted.set(true)),
+        Mutant::MisrouteQos1 => crate::net::MISROUTE_QOS1.with(|planted| planted.set(true)),
+        Mutant::PanicOnQos1 => crate::net::PANIC_ON_QOS1.with(|planted| planted.set(true)),
         Mutant::UndecidedAsRefused => {
             super::super::super::UNDECIDED_LIFECYCLE_AS_REFUSED.with(|planted| planted.set(true));
         }
@@ -201,6 +221,9 @@ pub(super) fn run_seed(spec: Spec, seed: u64, mutant: Mutant) -> SeedOutcome {
         faults: false,
     };
     let _planted_again = Planted;
+    if mutant == Mutant::LoseQos1AtReopen {
+        crate::net::LOSE_NEXT_QOS1_PUBLISH.with(|planted| planted.set(true));
+    }
     let run = one_run(
         &dir.0,
         reopen,

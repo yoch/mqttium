@@ -150,6 +150,36 @@ fn search_mutant_seeds() {
             spec(Family::PubSub, 0, false),
             "a run with no failure stopped with",
         ),
+        (
+            Mutant::ReorderQos1,
+            spec(Family::Ordered, 0, false),
+            "published before it on",
+        ),
+        (
+            Mutant::DoubleQos1,
+            spec(Family::Ordered, 0, false),
+            "twice on one connection",
+        ),
+        (
+            Mutant::DoubleQos1,
+            spec(Family::Ordered, 0, false),
+            "still in use by",
+        ),
+        (
+            Mutant::MisrouteQos1,
+            spec(Family::Opens, 0, false),
+            "with no subscription",
+        ),
+        (
+            Mutant::PanicOnQos1,
+            spec(Family::PubSub, 0, false),
+            "run: panic:",
+        ),
+        (
+            Mutant::LoseQos1AtReopen,
+            spec(Family::PubSub, 0, false),
+            "was not redelivered",
+        ),
     ] {
         eprintln!("{mutant:?}: {:?}", caught(mutant, spec, 0..400, oracle));
     }
@@ -205,7 +235,7 @@ fn search_takeover_over_an_unread_puback() {
 /// Each oracle bites: a planted defect, a seed of `s6-uniform/4` that
 /// meets it, and the oracle's words in the failure. The same seed without
 /// the defect passes every oracle.
-const BITES: [(Mutant, Family, usize, bool, u64, &str); 5] = [
+const BITES: [(Mutant, Family, usize, bool, u64, &str); 11] = [
     // Session Present and refusals against the store.
     (
         Mutant::UndecidedAsRefused,
@@ -250,6 +280,60 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 5] = [
         false,
         0,
         "a run with no failure stopped with",
+    ),
+    // Per-stream order of first reads (MQTT-4.6.0-5).
+    (
+        Mutant::ReorderQos1,
+        Family::Ordered,
+        0,
+        false,
+        0,
+        "published before it on",
+    ),
+    // No PUBLISH sent twice on one connection (MQTT-4.4.0-1).
+    (
+        Mutant::DoubleQos1,
+        Family::Ordered,
+        0,
+        false,
+        0,
+        "twice on one connection",
+    ),
+    // No identifier reused while live (MQTT-2.2.1-4).
+    (
+        Mutant::DoubleQos1,
+        Family::Ordered,
+        0,
+        false,
+        0,
+        "still in use by",
+    ),
+    // No delivery without a subscription.
+    (
+        Mutant::MisrouteQos1,
+        Family::Opens,
+        0,
+        false,
+        1,
+        "with no subscription",
+    ),
+    // No panic of the test thread.
+    (
+        Mutant::PanicOnQos1,
+        Family::PubSub,
+        0,
+        false,
+        0,
+        "run: panic:",
+    ),
+    // The reopen redelivers what the store kept.
+    (
+        Mutant::LoseQos1AtReopen,
+        Family::PubSub,
+        0,
+        false,
+        22,
+        "was not redelivered",
     ),
 ];
 
