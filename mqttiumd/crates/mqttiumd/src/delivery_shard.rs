@@ -1885,11 +1885,12 @@ struct DeliveryShardWorker {
     inputs: VecDeque<Input>,
     store_inputs: VecDeque<Input>,
     /// Work pages that did not fit the payload cache, in their order of
-    /// arrival, and the progress at which the last of them was set aside.
+    /// arrival, and the progress at which the first of them was set aside.
     /// They wait apart from `store_inputs`, whose results (a finish among
     /// them) may be what releases their bytes, and go back to its head
     /// once the shard has made progress since (as the coordinator defers
-    /// a page until a release).
+    /// a page until a release). A page set aside later keeps that mark:
+    /// a release between the two would otherwise be lost for the first.
     parked_pages: VecDeque<Input>,
     parked_at: u64,
     ack_inputs: VecDeque<(Input, net::ShardAckCredit)>,
@@ -3590,8 +3591,10 @@ impl DeliveryShardWorker {
                             if need.wake
                                 == mqttiumd_contract::capacity::WakeCondition::ResourceReleased =>
                         {
+                            if self.parked_pages.is_empty() {
+                                self.parked_at = self.progress;
+                            }
                             self.parked_pages.push_back(input);
-                            self.parked_at = self.progress;
                         }
                         Input::StoreResult { .. }
                         | Input::WorkPage { .. }
