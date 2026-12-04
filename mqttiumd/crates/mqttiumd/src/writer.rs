@@ -945,6 +945,29 @@ impl Writer {
         )
     }
 
+    /// `spawn_with_clock` with `extra_owners` delivery shards (tests).
+    #[cfg(test)]
+    pub(crate) fn spawn_sharded_with_clock(
+        path: PathBuf,
+        events: Events,
+        hooks: Hooks,
+        cancel: Arc<AtomicBool>,
+        clock: Arc<dyn SessionClock>,
+        extra_owners: usize,
+    ) -> Result<Self, Failure> {
+        Self::spawn_bound(
+            path,
+            events,
+            hooks,
+            cancel,
+            clock,
+            None,
+            false,
+            StorageMode::Durable,
+            extra_owners,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_configured_sharded(
         path: PathBuf,

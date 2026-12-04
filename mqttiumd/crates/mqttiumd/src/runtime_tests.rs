@@ -78,6 +78,8 @@ enum TestWriter {
     Sharded(NonZeroUsize),
     /// Delivery shards on the log store.
     ShardedLog(NonZeroUsize),
+    /// Delivery shards on the durable store, with this session clock.
+    ShardedClock(NonZeroUsize, Arc<dyn SessionClock>),
 }
 
 fn with_runtime_layout(
@@ -161,6 +163,17 @@ fn with_runtime_at(
                 None,
                 false,
                 crate::writer::StorageMode::Log,
+                count.get(),
+            ),
+            count.get(),
+        ),
+        TestWriter::ShardedClock(count, clock) => (
+            Writer::spawn_sharded_with_clock(
+                path,
+                events.clone(),
+                hooks.clone(),
+                cancel.clone(),
+                clock,
                 count.get(),
             ),
             count.get(),
@@ -10652,6 +10665,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     });
 }
 
+#[path = "runtime_tests/expiry_wake.rs"]
+mod expiry_wake;
 #[path = "runtime_tests/fenced_end.rs"]
 mod fenced_end;
 #[path = "runtime_tests/fenced_retained.rs"]
