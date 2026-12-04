@@ -4040,6 +4040,18 @@ fn effect_response(
                             };
                         }
             }
+            // A test can count the reads of the work of sessions.
+            #[cfg(feature = "test-hooks")]
+            if hooks
+                .directory
+                .as_ref()
+                .is_some_and(|directory| directory.join("journal-work-reads").exists())
+            {
+                let _ = events.emit(
+                    "work_read",
+                    json!({"details": {"session": session.get().to_string()}}),
+                );
+            }
             Response::Work {
                 effect,
                 session,

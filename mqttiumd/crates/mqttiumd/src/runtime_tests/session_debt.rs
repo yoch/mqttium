@@ -211,3 +211,116 @@ fn an_unsubscribe_leaves_no_suback_notification_pending() {
         );
     });
 }
+
+/// The reads of the work of sessions the store has served so far, while
+/// `journal-work-reads` exists.
+fn work_reads(directory: &Path) -> usize {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("\"work_read\""))
+        .count()
+}
+
+/// A subscriber at QoS 2 answers PUBREC for m0 and m1; the answer of m0's
+/// PUBREL-ready command stays unknown to the core until its resolution
+/// (`hold-pubrel-ready-result`), m1's is committed, so m1's PUBREL waits
+/// behind m0's (MQTT-4.6.0-4); m2 is claimed (its PUBLISH may wait behind
+/// m1's PUBREL, as the coordinator orders them). Nothing new is committed
+/// for the session: until the resolution, nothing reads its work again.
+/// Then the PUBRELs leave in the order of the PUBRECs, and m2 once.
+#[test]
+fn a_session_waiting_for_an_unknown_pubrel_ready_answer_reads_nothing() {
+    each_layout(|case, runtime, directory, controls| {
+        let (subscriber, mut subscribed) = silent(runtime, b"rest-subscriber");
+        let (publisher, mut publishing) = silent(runtime, b"rest-publisher");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut subscribed).0, 0x90, "{case}");
+        let mut publish = |runtime: &mut Runtime<'_>, id: u8, payload: u8| {
+            runtime
+                .packet(publisher, 0x34, vec![0, 1, b't', 0, id, 0, payload])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x50, "{case}");
+            runtime.packet(publisher, 0x62, vec![0, id]).unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x70, "{case}");
+        };
+        let mut delivered = Vec::new();
+        for (id, payload) in [(7u8, b'A'), (8, b'B')] {
+            publish(runtime, id, payload);
+            let (kind, body) = served_frame(runtime, &mut subscribed);
+            assert_eq!(kind & 0xf6, 0x34, "{case}: a QoS 2 PUBLISH");
+            assert_eq!(*body.last().unwrap(), payload, "{case}");
+            delivered.push(vec![body[3], body[4]]);
+        }
+        std::fs::write(controls.join("hold-pubrel-ready-result"), []).unwrap();
+        // On the wire: with delivery shards, the shard that owns the
+        // subscriber reads its acknowledgements.
+        for id in &delivered {
+            subscribed.write_all(&[0x50, 2, id[0], id[1]]).unwrap();
+        }
+        publish(runtime, 9, b'C');
+        // Long enough for m1's preparation and m2's claim to be answered.
+        let mut read = frames_turning(runtime, &mut subscribed, Duration::from_millis(400), |_| {
+            false
+        });
+        std::fs::write(controls.join("journal-work-reads"), []).unwrap();
+        read.extend(frames_turning(
+            runtime,
+            &mut subscribed,
+            Duration::from_millis(400),
+            |_| false,
+        ));
+        let reads = work_reads(directory);
+        std::fs::remove_file(controls.join("journal-work-reads")).unwrap();
+        assert!(
+            read.iter().all(|(kind, _)| *kind != 0x62),
+            "{case}: a PUBREL left before m0's was known: {read:x?}"
+        );
+        assert_eq!(
+            reads, 0,
+            "{case}: reads of the session's work with nothing committed for it"
+        );
+
+        std::fs::remove_file(controls.join("hold-pubrel-ready-result")).unwrap();
+        let published = |read: &[(u8, Vec<u8>)]| read.iter().any(|(kind, _)| kind & 0xf0 == 0x30);
+        let released =
+            |read: &[(u8, Vec<u8>)]| read.iter().filter(|(kind, _)| *kind == 0x62).count();
+        let more = frames_turning(runtime, &mut subscribed, PATIENCE, |more| {
+            released(more) >= 2 && (published(more) || published(&read))
+        });
+        read.extend(more);
+        assert!(
+            resolved(directory),
+            "{case}: the outcome was never resolved: {read:x?}"
+        );
+        let order: Vec<_> = read
+            .iter()
+            .map(|(kind, body)| {
+                if *kind == 0x62 {
+                    (0x62, body[..2].to_vec())
+                } else {
+                    (
+                        *kind & 0xf0,
+                        body.last().map(|b| vec![*b]).unwrap_or_default(),
+                    )
+                }
+            })
+            .collect();
+        let pubrels: Vec<_> = order.iter().filter(|(kind, _)| *kind == 0x62).collect();
+        assert_eq!(
+            pubrels,
+            [&(0x62, delivered[0].clone()), &(0x62, delivered[1].clone())],
+            "{case}: the PUBRELs in the order of the PUBRECs: {order:x?}"
+        );
+        assert_eq!(
+            order
+                .iter()
+                .filter(|frame| **frame == (0x30, vec![b'C']))
+                .count(),
+            1,
+            "{case}: m2 once: {order:x?}"
+        );
+    });
+}
