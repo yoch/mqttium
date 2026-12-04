@@ -1,12 +1,13 @@
 {
   "module": "MShardDetach.tla",
   "status": "refinement",
-  "summary": "Generation closure, closing-connection fence (D7), and O(1) shard detach fence (D9) across the coordinator, I/O task, and delivery shard (--delivery-shards K >= 1, ADR 0066). Proves that a shard cannot write to a generation once the coordinator marks ConnCore::closing, that DeliveryShardWorker::finish_detaches signals completion only once I/O queues, the O(1) terminal_by_conn counter, and in-flight FinishDelivery/PreparePubrel work have all settled, that the coordinator removes the old peer only once its detach is complete, and that a replacement generation never overlaps an un-detached generation or attaches before that peer left the table. Refutes three mutants removing each fence. With Unpublished, the I/O task publishes the ACK and the write report into the shard's inbox before it finishes (the start of a recorded run, models/shard-detach/trace/).",
+  "summary": "Generation closure, closing-connection fence (D7), and O(1) shard detach fence (D9) across the coordinator, I/O task, and delivery shard (--delivery-shards K >= 1, ADR 0066). Proves that a shard cannot write to a generation once the coordinator marks ConnCore::closing, that DeliveryShardWorker::finish_detaches signals completion only once I/O queues, the O(1) terminal_by_conn counter, and in-flight FinishDelivery/PreparePubrel work have all settled, that the coordinator removes the old peer only once its detach is complete, and that a replacement generation never overlaps an un-detached generation or attaches before that peer left the table. Proves that every ACK the shard took is finished before the detach completes. Refutes three mutants removing each fence, and AckWithoutFinish, where a failed write's terminal step unbinds the generation on the shard's owner and a later ACK is consumed with no finish. With Unpublished, the I/O task publishes the ACK and the write report into the shard's inbox before it finishes (the start of a recorded run, models/shard-detach/trace/).",
   "issues": [
     685
   ],
   "tests": [
-    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs"
+    "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs"
   ],
   "replays": [
     {
@@ -20,6 +21,10 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/delivery_shard/fence_tests.rs",
       "test": "shard_sink_refuses_writes_to_closing_connection_and_oversize_publish"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
+      "test": "a_puback_routed_before_a_disconnect_survives_a_later_failed_publish"
     }
   ],
   "not_replayed": "All safety invariants and mutant counterexamples are replayed by deterministic unit tests in delivery_shard/fence_tests.rs.",
@@ -34,7 +39,8 @@
         "NoDetachWithPendingWork",
         "NoOverlapWithNextGen",
         "NoRemovalBeforeDetach",
-        "TerminalConsistent"
+        "TerminalConsistent",
+        "AckFinishedBeforeDetach"
       ]
     },
     {
@@ -47,7 +53,8 @@
         "NoDetachWithPendingWork",
         "NoOverlapWithNextGen",
         "NoRemovalBeforeDetach",
-        "TerminalConsistent"
+        "TerminalConsistent",
+        "AckFinishedBeforeDetach"
       ]
     },
     {
@@ -69,6 +76,11 @@
       "config": "MShardDetach-mut-ignore-finish-inflight-unpublished.cfg",
       "expect": "violation",
       "invariant": "NoDetachWithPendingWork"
+    },
+    {
+      "config": "MShardDetach-mut-ack-without-finish.cfg",
+      "expect": "violation",
+      "invariant": "AckFinishedBeforeDetach"
     }
   ]
 }

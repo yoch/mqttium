@@ -16,6 +16,17 @@ and generation detach fence (`Runtime::finish_close`,
   (`NoDetachWithPendingWork`)
 - Can a replacement generation attach before the previous generation completes
   detach? (`NoOverlapWithNextGen`, `TerminalConsistent`)
+- Is every ACK the shard took finished before the detach completes, whatever
+  write report it stepped before it? (`AckFinishedBeforeDetach`)
+  `Owner::plan_observed_puback` plans the finish only while the shard's owner
+  binds the session to the ACK's generation (`ownerBound`); a failed write is
+  terminal for its frame only, and the detach alone unbinds the generation.
+  The three fence mutants could not show the released behaviour: each removes
+  a fence, while every ACK still produced a finish (`ShardDrainIoAck` always
+  incremented `finishInFlight`), and no invariant related the ACKs taken to
+  the finishes committed. `AckWithoutFinish` is that behaviour: the terminal
+  step of a failed write unbinds the generation on the shard's owner, the
+  later ACK is consumed with no finish, and the detach completes.
 
 A committed QoS 0 delivery held in `Qos0Ready` for the generation is
 pending work too while the shard's effect box has no room for the
@@ -44,6 +55,7 @@ invariants above are unaffected. Replay:
 | `mut-ignore-terminal` | `IgnoreTerminal` | `NoDetachWithPendingWork` violated |
 | `mut-ignore-finish-inflight` | `IgnoreFinishInFlight` | `NoDetachWithPendingWork` violated |
 | `mut-ignore-finish-inflight-unpublished` | `IgnoreFinishInFlight`, `Unpublished` | `NoDetachWithPendingWork` violated |
+| `mut-ack-without-finish` | `AckWithoutFinish` | `AckFinishedBeforeDetach` violated |
 
 `Unpublished` (`FALSE` in the other configurations) starts the run before
 the I/O task published the ACK and the write report: it publishes each
@@ -70,9 +82,9 @@ python ../tools/formal/run_tlc.py --models-dir models/shard-detach
 | `IoFinish` | I/O task publishes final shard events and exits | `submitted_ack_precedes_detach_even_when_the_writer_withholds_credit` |
 | `CoordSendDetach` | `Runtime::finish_close` -> `ShardPool::detach_session` | `submitted_ack_precedes_detach_even_when_the_writer_withholds_credit` |
 | `ShardTryWrite` | `ShardSink::try_submit` + `ConnCore::try_send` closing guard | `shard_sink_refuses_writes_to_closing_connection_and_oversize_publish` |
-| `ShardDrainIoAck` | `DeliveryShardWorker::drain_io_events` -> `ObservedPuback` | `submitted_ack_precedes_detach_even_when_the_writer_withholds_credit` |
+| `ShardDrainIoAck` | `DeliveryShardWorker::drain_io_events` -> `ObservedPuback` -> `Owner::plan_observed_puback` | `submitted_ack_precedes_detach_even_when_the_writer_withholds_credit`, `a_puback_routed_before_a_disconnect_survives_a_later_failed_publish` (`AckWithoutFinish`) |
 | `ShardDrainIoWritten` | `DeliveryShardWorker::handle_written` -> `push_terminal_back` | `finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order` |
-| `ShardStepTerminal` | `DeliveryShardWorker::drain_inputs` -> `pop_terminal_front` | `finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order` |
+| `ShardStepTerminal` | `DeliveryShardWorker::drain_inputs` -> `pop_terminal_front` -> `Owner::plan_frame_result` | `finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order` |
 | `ShardFinishCommit` | `DeliveryShardWorker::drain_store_replies` + `Owner::step` | `submitted_ack_precedes_detach_even_when_the_writer_withholds_credit` |
 | `ShardFinishDetach` | `DeliveryShardWorker::finish_detaches` setting `completed` | `finish_detaches_tracks_terminal_inputs_per_connection_and_finishes_in_order` |
 | `CoordRemovePeer` | `Runtime::finish_close`: the peer removed once its detach's `completed` loads true | `detach_records_the_planted_removal_before_the_detach_completed` (`runtime_tests/sharded_detach.rs`, trace check) |

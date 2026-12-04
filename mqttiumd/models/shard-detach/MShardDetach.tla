@@ -17,6 +17,10 @@
 (*    detach is complete (`finish_close`), and attaches generation 2 only  *)
 (*    once that peer has left the table (a takeover waits for it).         *)
 (*                                                                         *)
+(* 5. An ACK the shard took is finished before the detach completes: the  *)
+(*    shard's owner keeps generation 1 bound until the detach, whatever   *)
+(*    write report it steps first (MQTT-4.3.2-3, MQTT-4.4.0-1).            *)
+(*                                                                         *)
 (* With Unpublished, the ACK and the write report are not yet published    *)
 (* at the start: the I/O task publishes each into the shard's inbox        *)
 (* (IoPublishAck, IoPublishWritten) before it finishes, as                 *)
@@ -25,7 +29,8 @@
 EXTENDS Integers
 
 CONSTANTS
-    Mutation, \* "None", "WriteWhileClosing", "IgnoreTerminal", "IgnoreFinishInFlight"
+    Mutation, \* "None", "WriteWhileClosing", "IgnoreTerminal", "IgnoreFinishInFlight",
+              \* "AckWithoutFinish"
     Unpublished \* the I/O events are published by the task, after Init
 
 VARIABLES
@@ -43,15 +48,22 @@ VARIABLES
     shardGen,
     ackToPublish,
     writtenToPublish,
-    peerRemoved \* Runtime::finish_close removed generation 1's peer
+    peerRemoved, \* Runtime::finish_close removed generation 1's peer
+    ownerBound,  \* the shard's owner binds the session to generation 1
+    acksTaken,   \* ACKs the shard stepped
+    acksFinished \* FinishDelivery commands of those ACKs committed
 
 vars == << coordClosing, ioFinished, detachSent, completed, gen2Attached,
            pendingIoAcks, pendingIoWritten, terminalQueue, terminalByConn,
            finishInFlight, wroteAfterClosing, shardGen,
-           ackToPublish, writtenToPublish, peerRemoved >>
+           ackToPublish, writtenToPublish, peerRemoved,
+           ownerBound, acksTaken, acksFinished >>
 
 \* What every action but the task's publications and the removal keeps.
-toPublish == << ackToPublish, writtenToPublish, peerRemoved >>
+toPublish == << ackToPublish, writtenToPublish, peerRemoved,
+                ownerBound, acksTaken, acksFinished >>
+
+B(x) == IF x THEN 1 ELSE 0
 
 Init ==
     /\ coordClosing = FALSE
@@ -69,6 +81,9 @@ Init ==
     /\ wroteAfterClosing = FALSE
     /\ shardGen = 1
     /\ peerRemoved = FALSE
+    /\ ownerBound = TRUE
+    /\ acksTaken = 0
+    /\ acksFinished = 0
 
 \* Coordinator Peer::set_closing / Runtime::close sets ConnCore::closing.
 CoordMarkClosing ==
@@ -88,7 +103,7 @@ IoPublishAck ==
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoWritten, terminalQueue, terminalByConn,
                     finishInFlight, wroteAfterClosing, shardGen, writtenToPublish,
-                    peerRemoved >>
+                    peerRemoved, ownerBound, acksTaken, acksFinished >>
 
 \* The I/O task publishes the write report into the shard's inbox.
 IoPublishWritten ==
@@ -99,7 +114,7 @@ IoPublishWritten ==
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoAcks, terminalQueue, terminalByConn,
                     finishInFlight, wroteAfterClosing, shardGen, ackToPublish,
-                    peerRemoved >>
+                    peerRemoved, ownerBound, acksTaken, acksFinished >>
 
 \* I/O task finishes after publishing final ACK and Written events.
 IoFinish ==
@@ -140,15 +155,20 @@ ShardTryWrite ==
     /\ UNCHANGED toPublish
 
 \* DeliveryShardWorker::drain_io_events processes ACK -> emits FinishDelivery.
+\* Owner::plan_observed_puback plans the finish only while the owner binds
+\* the session to the ACK's generation; otherwise the ACK is applied as
+\* nothing and its credit given back.
 ShardDrainIoAck ==
     /\ shardGen = 1
     /\ pendingIoAcks > 0
     /\ pendingIoAcks' = pendingIoAcks - 1
-    /\ finishInFlight' = finishInFlight + 1
+    /\ acksTaken' = acksTaken + 1
+    /\ finishInFlight' = finishInFlight + B(ownerBound)
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoWritten, terminalQueue, terminalByConn,
                     wroteAfterClosing, shardGen >>
-    /\ UNCHANGED toPublish
+    /\ UNCHANGED << ackToPublish, writtenToPublish, peerRemoved, ownerBound,
+                    acksFinished >>
 
 \* DeliveryShardWorker::handle_written enqueues terminal input and updates terminal_by_conn.
 ShardDrainIoWritten ==
@@ -162,23 +182,30 @@ ShardDrainIoWritten ==
     /\ UNCHANGED toPublish
 
 \* DeliveryShardWorker::drain_inputs steps terminal input and decrements terminal_by_conn.
+\* A failed write is terminal for its frame only (Owner::plan_frame_result);
+\* AckWithoutFinish is the released behaviour, where the failure ended the
+\* generation and unbound the session on the shard's owner.
 ShardStepTerminal ==
     /\ terminalQueue > 0
     /\ terminalQueue' = terminalQueue - 1
     /\ terminalByConn' = terminalByConn - 1
+    /\ ownerBound' = (ownerBound /\ Mutation # "AckWithoutFinish")
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoAcks, pendingIoWritten, finishInFlight,
                     wroteAfterClosing, shardGen >>
-    /\ UNCHANGED toPublish
+    /\ UNCHANGED << ackToPublish, writtenToPublish, peerRemoved, acksTaken,
+                    acksFinished >>
 
 \* Writer commits and shard applies FinishDelivery store result.
 ShardFinishCommit ==
     /\ finishInFlight > 0
     /\ finishInFlight' = finishInFlight - 1
+    /\ acksFinished' = acksFinished + 1
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoAcks, pendingIoWritten, terminalQueue,
                     terminalByConn, wroteAfterClosing, shardGen >>
-    /\ UNCHANGED toPublish
+    /\ UNCHANGED << ackToPublish, writtenToPublish, peerRemoved, ownerBound,
+                    acksTaken >>
 
 \* DeliveryShardWorker::finish_detaches checks I/O, O(1) terminal_by_conn, and shard_ack_progress.
 ShardFinishDetach ==
@@ -190,10 +217,12 @@ ShardFinishDetach ==
     /\ (Mutation = "IgnoreFinishInFlight" \/ finishInFlight = 0)
     /\ completed' = TRUE
     /\ shardGen' = 0
+    /\ ownerBound' = FALSE
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, gen2Attached,
                     pendingIoAcks, pendingIoWritten, terminalQueue,
                     terminalByConn, finishInFlight, wroteAfterClosing >>
-    /\ UNCHANGED toPublish
+    /\ UNCHANGED << ackToPublish, writtenToPublish, peerRemoved, acksTaken,
+                    acksFinished >>
 
 \* Runtime::finish_close removes generation 1's peer once its detach
 \* completed (the `completed` load before the removal).
@@ -204,7 +233,8 @@ CoordRemovePeer ==
     /\ UNCHANGED << coordClosing, ioFinished, detachSent, completed, gen2Attached,
                     pendingIoAcks, pendingIoWritten, terminalQueue,
                     terminalByConn, finishInFlight, wroteAfterClosing, shardGen,
-                    ackToPublish, writtenToPublish >>
+                    ackToPublish, writtenToPublish, ownerBound, acksTaken,
+                    acksFinished >>
 
 \* Coordinator attaches replacement generation 2 after gen 1 detach completes
 \* and its peer left the table.
@@ -263,6 +293,9 @@ TypeOK ==
     /\ ackToPublish \in 0..1
     /\ writtenToPublish \in 0..1
     /\ peerRemoved \in BOOLEAN
+    /\ ownerBound \in BOOLEAN
+    /\ acksTaken \in 0..1
+    /\ acksFinished \in 0..1
 
 NoWriteAfterClosing == ~wroteAfterClosing
 
@@ -282,5 +315,8 @@ NoOverlapWithNextGen == gen2Attached => completed
 NoRemovalBeforeDetach == peerRemoved => completed
 
 TerminalConsistent == Terminal => shardGen = 2
+
+\* Every ACK the shard took is finished once the detach completes.
+AckFinishedBeforeDetach == completed => acksFinished = acksTaken
 
 =============================================================================

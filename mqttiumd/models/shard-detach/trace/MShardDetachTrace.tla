@@ -50,8 +50,6 @@ VARIABLES
 
 traceVars == << cursor, witnessed >>
 
-B(x) == IF x THEN 1 ELSE 0
-
 Witness(r) ==
     CASE r.label = "MarkClosing" -> {"CoordMarkClosing"}
       [] r.label = "IoIncoming" ->
