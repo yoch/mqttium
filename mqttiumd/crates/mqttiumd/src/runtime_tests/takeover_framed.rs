@@ -195,3 +195,71 @@ fn packets_after_the_takeover_cutoff_are_not_applied() {
         until(runtime, |_| published(directory, world.will) == 1);
     });
 }
+
+/// Fills the ordinary input lane with PINGREQs of an idle connection until
+/// exactly one place remains.
+fn leave_one_ordinary_place(runtime: &mut Runtime<'_>) {
+    let (filler, mut client) = peer(runtime);
+    runtime
+        .connect(filler, connect_packet(b"framed-filler"))
+        .unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut client).0, 0x20);
+    let mut order = 100;
+    while runtime.ordinary_room() > 1 {
+        runtime
+            .queue(Input::Packet {
+                connection: filler,
+                ingress_order: order,
+                packet: InboundPacket::Pingreq,
+            })
+            .unwrap();
+        order += 1;
+    }
+    assert_eq!(runtime.ordinary_room(), 1);
+}
+
+/// A DISCONNECT 0x00 with a Session Expiry Interval, framed before the
+/// takeover while one ordinary input place remains. The DISCONNECT needs
+/// no ordinary place: it is applied, its expiry override is kept for the
+/// session's end, and the Will the client cancelled is not published.
+#[test]
+fn a_framed_disconnect_is_applied_before_a_takeover_with_one_ordinary_place() {
+    with_runtime(128, |runtime, directory| {
+        let mut world = world(runtime);
+        leave_one_ordinary_place(runtime);
+        // DISCONNECT 0x00, Session Expiry Interval 100 s.
+        framed(
+            runtime,
+            &mut world,
+            &[0xe0, 7, 0x00, 5, 0x11, 0, 0, 0, 100],
+            1,
+        );
+        let old = world.old;
+        let (_, mut client) = connect_again(runtime);
+        let override_kept = runtime
+            .peers
+            .get(&old)
+            .and_then(|peer| peer.cold.as_deref())
+            .is_some_and(|cold| cold.disconnect_expiry == Some(SessionExpiry::After(100)))
+            || runtime.closing_inputs.iter().any(|input| {
+                matches!(input,
+                    Input::EndSessionWill {
+                        connection,
+                        expiry: SessionExpiry::After(100),
+                        publish: false,
+                        ..
+                    } if connection.generation == old)
+            });
+        let _ = after_connack(runtime, &world, &mut client);
+        assert_eq!(
+            published(directory, world.will),
+            0,
+            "a Will cancelled by a DISCONNECT read before the takeover is published"
+        );
+        assert!(
+            override_kept,
+            "the Session Expiry Interval of the DISCONNECT is lost"
+        );
+    });
+}
