@@ -89,6 +89,7 @@ SmallestPage(S) ==
         /\ \A x \in T, y \in (S \ T) : x < y
 
 RecoveredModes == {"recovered", "mut_no_rescan_on_bind"}
+DisconnectModes == {"session_debt", "mut_debt_dropped"}
 
 Init ==
     /\ next_pub = 1
@@ -166,9 +167,12 @@ ApplyCommit ==
         /\ rescan_needed' = IF connected THEN TRUE ELSE rescan_needed
         /\ owed' = IF connected THEN owed ELSE TRUE
         /\ dirty_pubs' = IF loading THEN dirty_pubs \cup {p} ELSE dirty_pubs
+        \* The owner clears a page cursor at or above the publication a
+        \* commit names (`Connections::mark_dirty_from`), in every mode but
+        \* the two releases that did not.
         /\ after' = IF Mode \in {"dirty_floor", "mut_no_floor_check",
                                  "mut_no_rescan_on_empty", "mut_advance_under_pending"}
-                                \cup RecoveredModes
+                                \cup RecoveredModes \cup DisconnectModes
                     THEN IF after # None /\ after >= p THEN None ELSE after
                     ELSE after
         /\ known_through' = IF known_through # None /\ known_through >= p THEN None ELSE known_through
@@ -335,8 +339,6 @@ FinishDelivery ==
             loading, read_after, page_ready, page_items, page_next,
             rewound_on_next, connected, owed
            >>
-
-DisconnectModes == {"session_debt", "mut_debt_dropped"}
 
 \* The connection ends, before a scan, during a read or between pages:
 \* its read is abandoned and its generation's discovery state (rescan,

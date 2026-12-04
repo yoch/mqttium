@@ -37,6 +37,7 @@ mutants removing each safety guard.
 | `recovered-alone` | `recovered`, N = 0: no publication, no notification after the reopen | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
 | `mut-no-rescan-on-bind` | `mut_no_rescan_on_bind`, N = 0: the new connection starts with no rescan (8848d6f6) | `NoInvisibleObligation` violated |
 | `session-debt` | `session_debt`: disconnects and resumes at any point, commits and a Will while offline; N = 2, Page = 1, out-of-order commits, low replay, invalidation | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
+| `session-debt-rewind` | `session_debt`: N = 3, Page = 1, out-of-order commits; publication 1 pending, 2 and 3 committed, the page ending at 2 completes, then 1 commits and clears the cursor (`Connections::mark_dirty_from`) | `TypeOK`, `KnownThroughSound`, `NoInvisibleObligation` hold |
 | `mut-debt-dropped` | `mut_debt_dropped`, N = 1: the generation's unfinished discovery dropped at its end (0e863416) | `NoInvisibleObligation` violated |
 
 ## Running
