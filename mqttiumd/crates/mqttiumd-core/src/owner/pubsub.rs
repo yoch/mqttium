@@ -4255,7 +4255,11 @@ impl Owner {
                     };
                     for item in items.as_slice() {
                         if let Some(i) = self.pubsub.delivery(item.delivery) {
-                            if self.pubsub.deliveries.row(i).topic.is_none() {
+                            // As `plan_work_page` charged it: an expired,
+                            // unclaimed item stays quarantined, without bytes.
+                            if self.pubsub.deliveries.row(i).topic.is_none()
+                                && !self.expired_unclaimed_item(item)
+                            {
                                 self.pubsub.deliveries.rewrite(i, |d| {
                                     d.cause = item.cause;
                                     d.retain = item.retain;
