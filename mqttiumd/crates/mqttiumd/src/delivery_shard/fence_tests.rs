@@ -2382,3 +2382,106 @@ fn a_second_page_set_aside_does_not_hide_the_release_the_first_one_waits_for() {
     );
     socket.close();
 }
+
+/// The pages a shard holds, read or set aside, stay within its read
+/// credits: with the payload cache full, more sessions than credits each
+/// receive a page that does not fit. The reads outstanding, the pages
+/// received and not applied and the pages set aside never exceed the
+/// credits together.
+#[test]
+fn pages_set_aside_keep_their_read_credit() {
+    let mut limits = Limits::BOUNDED;
+    limits.in_flight = 2;
+    let Harness {
+        incarnation,
+        epoch,
+        mut worker,
+        commands,
+        events,
+        _lanes: (requests, reply, _control, _control_reply),
+    } = harness_sized("parked-page-credits", PayloadBytes::new(8), 6, limits);
+    std::fs::remove_file(&events).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let socket = net::spawn(listener.accept().unwrap().0).unwrap();
+    let a = SessionId::new(1);
+    let loads = attach_all(&mut worker, &commands, &requests, &socket, &[a]);
+    reply
+        .send(Response::Work {
+            effect: loads[&a],
+            session: a,
+            result: Ok(mqttiumd_store_api::WorkPage {
+                items: BoundedVec::with_capacity(0).unwrap(),
+                next: None,
+            }),
+        })
+        .unwrap();
+    worker.drain_store_replies().unwrap();
+    worker.drain_inputs().unwrap();
+
+    // A's delivery, claimed inline, fills the cache.
+    let source = LogicalOwnerId::new(0);
+    worker.pending_inline.push_back(PendingInlineItem {
+        claim: DelegatedClaim {
+            delivery: DeliveryId {
+                publication: PublicationId::new(incarnation, epoch, source, PublicationSeq::new(1)),
+                index: 0,
+            },
+            target: a,
+            target_revision: Revision::new(1),
+            qos: Qos::AtLeastOnce,
+            claim_operation: OperationId::new(incarnation, epoch, source, OperationSeq::new(1)),
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            generation: ConnectionGeneration::new(11),
+        },
+        topic: SharedBytes::copy_from(b"t", 1024).unwrap(),
+        payload: SharedBytes::copy_from(b"aaaaaaaa", 1024).unwrap(),
+        properties: None,
+    });
+    worker.drain_pending_inline().unwrap();
+
+    // Five sessions more, each with a page of one byte.
+    let others: Vec<SessionId> = (2..=6).map(SessionId::new).collect();
+    let mut loads = attach_all(&mut worker, &commands, &requests, &socket, &others);
+    let held = |worker: &DeliveryShardWorker| {
+        worker.work_reads.len()
+            + worker.parked_pages.len()
+            + worker
+                .store_inputs
+                .iter()
+                .filter(|input| matches!(input, Input::WorkPage { .. }))
+                .count()
+    };
+    let mut high_water = held(&worker);
+    let mut seq = 10;
+    for _ in 0..16 {
+        for (session, effect) in std::mem::take(&mut loads) {
+            seq += 1;
+            reply
+                .send(Response::Work {
+                    effect,
+                    session,
+                    result: one_page(&work_item(incarnation, epoch, session, seq, b"x")),
+                })
+                .unwrap();
+        }
+        worker.drain_store_replies().unwrap();
+        high_water = high_water.max(held(&worker));
+        worker.drain_inputs().unwrap();
+        worker.dispatch().unwrap();
+        high_water = high_water.max(held(&worker));
+        for request in requests.try_iter() {
+            if let Request::Effect(effect) = request
+                && let Effect::LoadWork { session, .. } = effect.effect()
+            {
+                loads.insert(*session, effect.id());
+            }
+        }
+    }
+    assert!(
+        high_water <= limits.in_flight,
+        "{high_water} pages read or held for {} read credits",
+        limits.in_flight
+    );
+    socket.close();
+}
