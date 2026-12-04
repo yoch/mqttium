@@ -599,6 +599,11 @@ pub(super) enum Change {
         slot: usize,
         in_flight: InFlight,
     },
+    /// A kept fenced claim or consumption: the delivery waits again, and a
+    /// work turn of its session claims it.
+    Requeued {
+        slot: usize,
+    },
 }
 
 impl State {
@@ -3450,9 +3455,16 @@ impl Owner {
                 // the acknowledgement the client sent is still to be made
                 // durable: the command is kept and issued again one
                 // resolution delay later. The delivery is not sent again
-                // meanwhile (MQTT-4.4.0-1).
+                // meanwhile (MQTT-4.4.0-1). A fenced claim or consumption
+                // is kept as long, then claimed again by a work turn.
                 if reason == RejectReason::Fenced
-                    && matches!(d.phase, Phase::FinishPending(_) | Phase::PubrelPending(_))
+                    && matches!(
+                        d.phase,
+                        Phase::FinishPending(_)
+                            | Phase::PubrelPending(_)
+                            | Phase::ClaimPending(_)
+                            | Phase::ConsumePending(_, _)
+                    )
                 {
                     let deadline = self.arm_deadline(draft)?;
                     return Ok(Some(changed(Change::FenceKept {
@@ -3582,13 +3594,33 @@ impl Owner {
     }
 
     /// Issues a kept fenced finish or PUBREL readiness again, under a fresh
-    /// operation, from the delivery's own claim: the command it was.
+    /// operation, from the delivery's own claim: the command it was. A kept
+    /// claim or consumption waits again for a work turn; the row of a
+    /// session that ended meanwhile goes, nothing being owed to it.
     fn plan_fenced_delivery_reissue(
         &self,
         slot: usize,
         draft: &mut Draft,
     ) -> Result<super::Change, Stop> {
         let d = self.pubsub.deliveries.row(slot);
+        if d.retired {
+            let fenced = d.in_flight().ok_or(IMPOSSIBLE)?;
+            return Ok(changed(Change::Finished {
+                slot,
+                finished: Finished::new(
+                    fenced.operation,
+                    fenced.answers.clone(),
+                    CommandPhase::RejectedCertain,
+                    None,
+                ),
+            }));
+        }
+        if matches!(
+            d.phase,
+            Phase::ClaimPending(_) | Phase::ConsumePending(_, _)
+        ) {
+            return Ok(changed(Change::Requeued { slot }));
+        }
         let operation = self.operation(draft)?;
         let guarded = self.finish_recipe(d, operation)?;
         let recipe = match d.phase {
@@ -4808,6 +4840,18 @@ impl Owner {
                     }
                 });
                 self.remember_finished(finished)?;
+            }
+            Change::Requeued { slot } => {
+                let Some(target) = self.pubsub.deliveries.get(slot).map(|d| d.target) else {
+                    return Err(stale);
+                };
+                self.pubsub.deliveries.mutate(slot, |d| {
+                    d.window = None;
+                    d.claim = None;
+                    d.phase = Phase::Queued;
+                });
+                self.push_inline_ready_target(target);
+                self.last_step_may_unblock_work = true;
             }
             Change::Reissued { slot, in_flight } => {
                 if self.pubsub.deliveries.get(slot).is_none() {

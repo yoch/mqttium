@@ -7609,8 +7609,8 @@ mod fenced_delivery {
         assert!(owner.pubsub.deliveries.is_empty());
     }
 
-    /// A fenced claim is claimed again by a later work turn, as before;
-    /// it closes no client.
+    /// A fenced claim closes no client; it is kept one resolution delay,
+    /// then claimed again by a work turn.
     #[test]
     fn a_fenced_claim_closes_no_client() {
         let mut owner = world();
@@ -7622,8 +7622,25 @@ mod fenced_delivery {
             !closes(&fenced),
             "a fenced claim closed a client: {fenced:?}"
         );
+        let token = fenced
+            .iter()
+            .find_map(|(_, e)| match e {
+                Effect::ArmDeadline { token, .. } => Some(*token),
+                _ => None,
+            })
+            .expect("the fenced claim is kept");
+        assert!(persisted(&apply(&mut owner, Input::WorkAvailable { session: TARGET })).is_none());
+        apply(
+            &mut owner,
+            Input::Deadline {
+                token,
+                now: LogicalTime::new(5),
+            },
+        );
+        assert!(owner.last_step_may_unblock_work);
         let again = apply(&mut owner, Input::WorkAvailable { session: TARGET });
         let (_, reclaim) = persisted(&again).expect("claimed again");
         assert!(matches!(reclaim.recipe.get(), Recipe::ClaimDelivery(_)));
+        assert!(reclaim.recipe.operation() > command.recipe.operation());
     }
 }

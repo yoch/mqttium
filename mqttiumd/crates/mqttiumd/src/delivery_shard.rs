@@ -3592,7 +3592,11 @@ impl DeliveryShardWorker {
                     {
                         self.outgoing_bindings.remove(&(conn, pi));
                     }
-                    if let Some(session) = ready_hint {
+                    // A step its input does not name, a fenced claim
+                    // waiting again at its deadline, names its session.
+                    if let Some(session) =
+                        ready_hint.or_else(|| self.owner.last_inline_ready_target())
+                    {
                         if self.owner.last_step_may_unblock_work()
                             && self.owner.has_ready_work(session)
                         {
