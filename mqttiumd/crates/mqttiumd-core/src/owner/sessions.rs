@@ -1206,10 +1206,9 @@ impl Owner {
                             self.push_session(value)?;
                         }
                         // The connection's settings came with its CONNECT:
-                        // a resumed session with recovered metadata-only
-                        // deliveries rescans once (`needs_hydration`).
-                        if bound && self.needs_hydration(session) {
-                            self.mark_session_dirty(session, true);
+                        // the scan owed to the session goes to them now.
+                        if bound {
+                            self.hand_discovery_owed(session);
                         }
                         self.route_revision = Some(route_revision);
                     }

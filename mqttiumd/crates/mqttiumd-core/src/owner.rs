@@ -1873,11 +1873,7 @@ impl Owner {
         let session = held.id;
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
-            // Settings installed before the binding: a session with
-            // recovered metadata-only deliveries rescans once.
-            if self.needs_hydration(session) {
-                self.mark_session_dirty(session, true);
-            }
+            self.hand_discovery_owed(session);
         }
         Ok(())
     }
@@ -1905,6 +1901,7 @@ impl Owner {
             self.slots_by_session.remove(&removed.id);
         }
         self.pubsub.drop_session_cache(removed.id);
+        self.pubsub.discovery_owed.remove(&removed.id);
         if index != last {
             self.index_session(index);
         }

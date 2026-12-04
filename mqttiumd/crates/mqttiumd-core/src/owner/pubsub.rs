@@ -394,6 +394,12 @@ pub(super) struct State {
     pub(super) connections: Connections,
     pub(super) deliveries: Deliveries,
     pub(super) non_inline_by_session: FlatMap<SessionId, u32>,
+    /// Sessions owed a scan of their stored work that no connection's
+    /// settings could take yet: an obligation committed or recovered for
+    /// them while they had no connection, or no installed settings. The
+    /// mark is handed to the settings of their next connection when both
+    /// exist (`hand_discovery_owed`). At most one entry per session.
+    pub(super) discovery_owed: BTreeSet<SessionId>,
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
     pub(super) retained: Option<RetainedFlight>,
@@ -581,6 +587,7 @@ impl State {
             connections: Connections::new(config.max_sessions)?,
             deliveries: Deliveries::new(config.max_exchanges)?,
             non_inline_by_session: FlatMap::new(),
+            discovery_owed: BTreeSet::new(),
             pending_non_inline_pubs: BTreeSet::new(),
             control: None,
             retained: None,
@@ -1802,19 +1809,12 @@ impl Owner {
             draft.close(connection, CloseReason::CapacityExceeded)?;
             return Ok(super::Change::Nothing);
         }
-        // A delivery recovered from the store holds its metadata only:
-        // its session's connection reads its bytes once (see
-        // `needs_hydration`), here when the session is bound before the
-        // settings arrive.
-        let hydrate = self
-            .session_for_connection(connection)
-            .is_some_and(|session| self.needs_hydration(session));
         let mut value = Connection {
             generation: connection,
             last_qos0_ingress: 0,
             maximum_packet_size,
             receive_maximum: receive_maximum.min(MAX_OUTGOING_WINDOW),
-            rescan_needed: hydrate,
+            rescan_needed: false,
             caught_up: false,
             dirty_during_load: false,
         };
@@ -3627,6 +3627,17 @@ impl Owner {
         kind: (Qos, Option<DeliveryClaim>, Option<MessageExpiry>, bool),
     ) -> Result<(), CoreFault> {
         let (qos, claim, expiry, _) = kind;
+        // A recovered row holds its metadata only: its session's next
+        // connection reads its bytes, unless it is already expired and
+        // unclaimed, quarantined.
+        let quarantined = claim.is_none()
+            && expiry.is_some_and(|expiry| {
+                self.message_now
+                    .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
+            });
+        if !quarantined {
+            self.pubsub.discovery_owed.insert(target);
+        }
         let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
         delivery.expiry = expiry.map(alloc::boxed::Box::new);
         self.pubsub.deliveries.push(delivery)
@@ -3658,25 +3669,35 @@ impl Owner {
             .collect()
     }
 
-    /// Whether `session` holds a delivery recovered from the store with
-    /// its metadata only whose next frame is a PUBLISH: its bytes must be
-    /// read. The first turn of a resumed connection may spend the
-    /// CONNACK's notification on a resumed PUBREL and return before any
-    /// read; nothing else would wake the read, so the connection of such a
-    /// session starts with a rescan. A session whose rows hold their
-    /// bytes, or that has none, takes no extra read.
-    pub(super) fn needs_hydration(&self, session: SessionId) -> bool {
-        self.pubsub.deliveries.session(session).is_some_and(|sd| {
-            sd.all.iter().any(|idx| {
-                let delivery = self.pubsub.deliveries.row(idx);
-                delivery.payload.is_none() && !delivery.awaits_pubcomp()
-            })
-        })
+    /// The connection of `session` whose settings are installed, if any.
+    fn settled_connection(&self, session: SessionId) -> Option<ConnectionGeneration> {
+        self.connection_of(session)
+            .filter(|generation| self.pubsub.connection(*generation).is_some())
+    }
+
+    /// Hands the scan owed to `session` (`State::discovery_owed`) to its
+    /// connection's settings, once both exist: the first turn of a resumed
+    /// connection may send a cached redelivery or a recovered PUBREL and
+    /// return before any read, and nothing else would wake the read of
+    /// what the store holds for it. O(log S); a session owed nothing
+    /// costs no read.
+    pub(super) fn hand_discovery_owed(&mut self, session: SessionId) {
+        if self.pubsub.discovery_owed.is_empty() {
+            return;
+        }
+        if let Some(generation) = self.settled_connection(session)
+            && self.pubsub.discovery_owed.remove(&session)
+        {
+            self.pubsub.connections.mark_dirty(generation, true);
+        }
     }
 
     pub(super) fn mark_session_dirty(&mut self, session: SessionId, rescan: bool) {
-        if let Some(generation) = self.connection_of(session) {
-            self.pubsub.connections.mark_dirty(generation, rescan);
+        match self.settled_connection(session) {
+            Some(generation) => self.pubsub.connections.mark_dirty(generation, rescan),
+            None => {
+                self.pubsub.discovery_owed.insert(session);
+            }
         }
     }
 
@@ -3685,10 +3706,14 @@ impl Owner {
         session: SessionId,
         publication: PublicationId,
     ) {
-        if let Some(generation) = self.connection_of(session) {
-            self.pubsub
+        match self.settled_connection(session) {
+            Some(generation) => self
+                .pubsub
                 .connections
-                .mark_dirty_from(generation, publication);
+                .mark_dirty_from(generation, publication),
+            None => {
+                self.pubsub.discovery_owed.insert(session);
+            }
         }
     }
 
@@ -4140,10 +4165,17 @@ impl Owner {
                     .connections
                     .invalidate_reads_for(target, delivery_id);
             }
-            Change::Settings { index, value } => match index {
-                Some(i) => self.pubsub.connections.replace(i, value)?,
-                None => self.pubsub.connections.push(value)?,
-            },
+            Change::Settings { index, value } => {
+                match index {
+                    Some(i) => self.pubsub.connections.replace(i, value)?,
+                    None => self.pubsub.connections.push(value)?,
+                }
+                if index.is_none()
+                    && let Some(session) = self.session_for_connection(value.generation)
+                {
+                    self.hand_discovery_owed(session);
+                }
+            }
             Change::Control(control) => self.pubsub.control = Some(*control),
             Change::ControlEnd { revision, finished } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
