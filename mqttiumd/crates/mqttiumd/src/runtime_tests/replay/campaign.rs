@@ -50,7 +50,10 @@
 //! (`reopen_spec`).
 use super::*;
 use crate::delivery_shard::ShardTest;
-use crate::writer::{LIFECYCLE_FAULT, LifecycleFault, WRITER_STEPS, WriterStep};
+use crate::writer::{
+    LIFECYCLE_FAULT, LifecycleFault, STORE_FAULT, STORE_FAULT_FIRED, StoreFault, WRITER_STEPS,
+    WriterStep,
+};
 use std::collections::BTreeSet;
 
 mod runner;
@@ -126,6 +129,10 @@ pub(super) enum Family {
     /// offline, then resumes that may end before their discovery does:
     /// a second resume, a takeover.
     Offline,
+    /// Retained messages of QoS 0, 1 and 2, a value cleared, subscribers
+    /// before and after them, one of them persistent and offline while
+    /// they are published.
+    Retained,
 }
 
 impl Family {
@@ -139,6 +146,7 @@ impl Family {
             Self::Ordered => "ordered",
             Self::Qos2 => "qos2",
             Self::Offline => "offline",
+            Self::Retained => "retained",
         }
     }
 }
@@ -149,6 +157,9 @@ pub(super) struct Spec {
     pub(super) family: Family,
     pub(super) k: usize,
     pub(super) faults: bool,
+    /// The answer of one store command of a drawn kind is undecided, then
+    /// resolved at a later seeded step (`fault store`).
+    pub(super) undecided: bool,
 }
 
 /// One client action of a script.
@@ -171,6 +182,16 @@ enum Op {
         /// It takes the packet identifier of an exchange of its client id
         /// that completed, as soon as one has.
         reuse: bool,
+    },
+    /// A retained publication; with no payload, it clears the topic's
+    /// retained value.
+    Retain {
+        topic: String,
+        qos: u8,
+        clear: bool,
+    },
+    Unsubscribe {
+        filter: String,
     },
     /// A resumed session sends again what its QoS 2 exchanges left
     /// undone: the PUBLISH not answered, with DUP, or the PUBREL.
@@ -219,6 +240,7 @@ fn open(persistent: bool) -> Op {
 
 /// The scripts of a seed's workload.
 fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
+    let undecided = spec.undecided;
     let topic = |rng: &mut Rng| -> String { ["t/a", "t/b", "u/a"][rng.below(3)].to_owned() };
     let qos = |rng: &mut Rng| -> u8 { u8::from(rng.chance(3, 4)) };
     match spec.family {
@@ -231,6 +253,15 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
                 },
             ];
             let resumes = rng.chance(1, 2);
+            // With a fault of the store, the subscriber may unsubscribe.
+            if undecided && rng.chance(1, 4) {
+                sub.push(Op::Unsubscribe {
+                    filter: match &sub[1] {
+                        Op::Subscribe { filter, .. } => filter.clone(),
+                        _ => unreachable!(),
+                    },
+                });
+            }
             if resumes {
                 sub.push(if rng.chance(1, 2) {
                     Op::Leave
@@ -449,7 +480,110 @@ fn workload(spec: &Spec, rng: &mut Rng, reopen_ids: &[String]) -> Vec<Script> {
         Family::Ordered => ordered_workload(rng),
         Family::Qos2 => qos2_workload(rng),
         Family::Offline => offline_workload(rng),
+        Family::Retained => retained_workload(rng),
     }
+}
+
+/// The retained family: an early subscriber, persistent, which may leave
+/// before the retained messages are published and resume after; a
+/// publisher of one to four retained messages of QoS 0, 1 or 2 on two
+/// topics, the last possibly clearing a value; a late subscriber, which
+/// subscribes once they are published or while they are, and may
+/// unsubscribe and subscribe again.
+fn retained_workload(rng: &mut Rng) -> Vec<Script> {
+    let mut early = vec![
+        open(true),
+        Op::Subscribe {
+            filter: "r/#".into(),
+            qos: 1 + u8::from(rng.chance(1, 2)),
+        },
+    ];
+    let early_leaves = rng.chance(1, 2);
+    if early_leaves {
+        early.push(if rng.chance(1, 2) {
+            Op::Leave
+        } else {
+            Op::Close
+        });
+    }
+    let mut publisher = vec![open(false)];
+    let mut topics = Vec::new();
+    for _ in 0..1 + rng.below(4) {
+        let topic = ["r/a", "r/b"][rng.below(2)].to_owned();
+        topics.push(topic.clone());
+        publisher.push(Op::Retain {
+            topic,
+            qos: u8::try_from(rng.below(3)).unwrap(),
+            clear: false,
+        });
+    }
+    if rng.chance(1, 3) {
+        publisher.push(Op::Retain {
+            topic: topics[rng.below(topics.len())].clone(),
+            qos: 1,
+            clear: true,
+        });
+    }
+    let filter = ["r/+", "r/a", "r/#"][rng.below(3)].to_owned();
+    let mut late = vec![
+        open(rng.chance(1, 2)),
+        Op::Subscribe {
+            filter: filter.clone(),
+            qos: u8::try_from(rng.below(3)).unwrap(),
+        },
+    ];
+    if rng.chance(1, 3) {
+        late.push(Op::Unsubscribe {
+            filter: filter.clone(),
+        });
+        late.push(Op::Subscribe { filter, qos: 1 });
+    }
+    let mut scripts = vec![
+        Script {
+            name: "E".into(),
+            client_id: "e".into(),
+            start: Start::Now,
+            ops: early,
+            pipelined: false,
+            ack_before_leave: false,
+        },
+        Script {
+            name: "P".into(),
+            client_id: "p".into(),
+            // Once the early subscriber is offline, or once it subscribed.
+            start: if early_leaves && rng.chance(1, 2) {
+                Start::AfterDone(0)
+            } else {
+                Start::AfterSubscribed(0)
+            },
+            ops: publisher,
+            pipelined: rng.chance(1, 2),
+            ack_before_leave: false,
+        },
+        Script {
+            name: "L".into(),
+            client_id: "l".into(),
+            start: if rng.chance(2, 3) {
+                Start::AfterDone(1)
+            } else {
+                Start::AfterConnected(1)
+            },
+            ops: late,
+            pipelined: false,
+            ack_before_leave: false,
+        },
+    ];
+    if early_leaves {
+        scripts.push(Script {
+            name: "E2".into(),
+            client_id: "e".into(),
+            start: Start::AfterDone(1),
+            ops: vec![open(true)],
+            pipelined: false,
+            ack_before_leave: false,
+        });
+    }
+    scripts
 }
 
 /// The ordered family: a persistent subscriber with Receive Maximum 1, 2
@@ -776,6 +910,11 @@ pub(super) enum Frame {
         pid: u16,
         dup: bool,
         payload: String,
+        /// The RETAIN flag: a retained value sent for a subscription.
+        retain: bool,
+    },
+    Unsuback {
+        pid: u16,
     },
     Disconnect {
         reason: u8,
@@ -796,6 +935,8 @@ pub(super) struct Handle {
     buffer: Vec<u8>,
     /// SUBSCRIBEs not answered: packet id, filter.
     subscribing: BTreeMap<u16, String>,
+    /// UNSUBSCRIBEs not answered: packet id, filter.
+    unsubscribing: BTreeMap<u16, String>,
     /// QoS 1 PUBLISHes not answered: packet id, publication index.
     publishing: BTreeMap<u16, usize>,
     /// What the client owes the broker, in the order it became owed: a
@@ -833,6 +974,7 @@ pub(super) struct Publication {
     /// The PUBACK reason and when it was read.
     pub(super) acked: Option<(u8, u64)>,
     pub(super) will: bool,
+    pub(super) retain: bool,
 }
 
 /// A subscription a client asked for.
@@ -844,6 +986,8 @@ pub(super) struct Subscription {
     pub(super) sent: u64,
     /// The SUBACK reason and when it was read.
     pub(super) granted: Option<(u8, u64)>,
+    /// When its UNSUBSCRIBE was sent, and when the UNSUBACK was read.
+    pub(super) unsubscribed: Option<(u64, Option<u64>)>,
 }
 
 /// The wire log of a run, written by the client actions as they execute,
@@ -881,6 +1025,9 @@ pub(super) struct Wire {
     last_payloads: Vec<(OperationId, String)>,
     /// The payloads whose admission result was refused once.
     pub(super) refused: BTreeSet<String>,
+    /// The store faults that fired (`fault store`), with the answers of
+    /// their resolutions.
+    pub(super) store_fired: Vec<crate::writer::StoreFaultFired>,
     /// The payload whose admission result is refused, until it fires.
     refusing_payload: Option<String>,
     /// The transitions a client or fault action saw as it ran.
@@ -991,6 +1138,13 @@ fn connect(
     packet(0x10, &body)
 }
 
+fn unsubscribe(pid: u16, filter: &str) -> Vec<u8> {
+    let mut body = pid.to_be_bytes().to_vec();
+    body.push(0);
+    string(&mut body, filter.as_bytes());
+    packet(0xa2, &body)
+}
+
 fn subscribe(pid: u16, filter: &str, qos: u8) -> Vec<u8> {
     let mut body = pid.to_be_bytes().to_vec();
     body.push(0);
@@ -1000,6 +1154,17 @@ fn subscribe(pid: u16, filter: &str, qos: u8) -> Vec<u8> {
 }
 
 fn publish(pid: u16, topic: &str, qos: u8, payload: &str, dup: bool) -> Vec<u8> {
+    publish_retained(pid, topic, qos, payload, dup, false)
+}
+
+fn publish_retained(
+    pid: u16,
+    topic: &str,
+    qos: u8,
+    payload: &str,
+    dup: bool,
+    retain: bool,
+) -> Vec<u8> {
     let mut body = Vec::new();
     string(&mut body, topic.as_bytes());
     if qos > 0 {
@@ -1007,7 +1172,10 @@ fn publish(pid: u16, topic: &str, qos: u8, payload: &str, dup: bool) -> Vec<u8> 
     }
     body.push(0);
     body.extend_from_slice(payload.as_bytes());
-    packet(0x30 | (qos << 1) | if dup { 0x08 } else { 0 }, &body)
+    packet(
+        0x30 | (qos << 1) | if dup { 0x08 } else { 0 } | u8::from(retain),
+        &body,
+    )
 }
 
 fn varint(bytes: &[u8], at: &mut usize) -> Option<usize> {
@@ -1087,8 +1255,10 @@ fn parse(first: u8, body: &[u8]) -> Result<Frame, String> {
                 pid,
                 dup: first & 0x08 != 0,
                 payload,
+                retain: first & 0x01 != 0,
             }
         }
+        11 => Frame::Unsuback { pid: u16_at(0)? },
         14 => Frame::Disconnect {
             reason: body.first().copied().unwrap_or(0),
         },
@@ -1112,10 +1282,14 @@ fn describe_frame(frame: &Frame) -> String {
             pid,
             dup,
             payload,
+            retain,
         } => format!(
-            "PUBLISH {topic} q{qos} {pid}{} {payload}",
-            if *dup { " dup" } else { "" }
+            "PUBLISH {topic} q{qos} {pid}{}{} {}",
+            if *dup { " dup" } else { "" },
+            if *retain { " retained" } else { "" },
+            if payload.is_empty() { "-" } else { payload }
         ),
+        Frame::Unsuback { pid } => format!("UNSUBACK {pid}"),
         Frame::Disconnect { reason } => format!("DISCONNECT {reason:#04x}"),
         Frame::Other(first) => format!("frame {first:#04x}"),
     }
@@ -1148,6 +1322,7 @@ fn kind_code(kind: &str) -> Option<u8> {
         "pubrel" => 6,
         "pubcomp" => 7,
         "subscribe" => 8,
+        "unsubscribe" => 10,
         "disconnect" => 14,
         _ => return None,
     })
@@ -1231,6 +1406,7 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                     sent: event,
                     acked: None,
                     will: true,
+                    retain: false,
                 });
             }
             send(world, wire, name, 1, &packet)
@@ -1249,13 +1425,21 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 filter: (*filter).to_owned(),
                 sent: event,
                 granted: None,
+                unsubscribed: None,
             });
             send(world, wire, name, 8, &subscribe(pid, filter, qos))
         }
-        ["publish", name, pid, topic, qos, payload] => {
+        ["publish", name, pid, topic, qos, payload, flags @ ..] => {
             let (Ok(pid), Ok(qos)) = (pid.parse::<u16>(), qos.parse::<u8>()) else {
                 return Some(Err("publish fields".into()));
             };
+            let retain = match flags {
+                [] => false,
+                ["retain"] => true,
+                _ => return Some(Err("publish flags".into())),
+            };
+            // `-` is the empty payload, which clears a retained value.
+            let payload = if *payload == "-" { "" } else { *payload };
             let index = wire.publications.len();
             if qos > 0 {
                 publication_reached(world, wire, name);
@@ -1264,10 +1448,11 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 handle: (*name).to_owned(),
                 topic: (*topic).to_owned(),
                 qos,
-                payload: (*payload).to_owned(),
+                payload: payload.to_owned(),
                 sent: event,
                 acked: None,
                 will: false,
+                retain,
             });
             let handle = wire.handles.entry((*name).to_owned()).or_default();
             if qos > 0 {
@@ -1282,8 +1467,26 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
                 wire,
                 name,
                 3,
-                &publish(pid, topic, qos, payload, false),
+                &publish_retained(pid, topic, qos, payload, false, retain),
             )
+        }
+        ["unsubscribe", name, pid, filter] => {
+            let filter = &filter.replace('~', "#");
+            let Ok(pid) = pid.parse::<u16>() else {
+                return Some(Err("unsubscribe fields".into()));
+            };
+            let handle = wire.handles.entry((*name).to_owned()).or_default();
+            handle.unsubscribing.insert(pid, (*filter).to_owned());
+            let client_id = handle.client_id.clone();
+            for subscription in &mut wire.subscriptions {
+                if subscription.client_id == client_id
+                    && subscription.filter == *filter
+                    && subscription.unsubscribed.is_none()
+                {
+                    subscription.unsubscribed = Some((event, None));
+                }
+            }
+            send(world, wire, name, 10, &unsubscribe(pid, filter))
         }
         ["republish", name, pid] => {
             let Ok(pid) = pid.parse::<u16>() else {
@@ -1388,6 +1591,27 @@ fn client_action(world: &mut World, wire: &mut Wire, words: &[&str]) -> Option<A
             });
             wire.planted.push(format!("{} {id}", words[1]));
             Ok("planted".into())
+        }
+        ["fault", "store", label, mode, late] => {
+            let fault = match *mode {
+                "lose" => LifecycleFault::LoseAnswer,
+                "withhold" => LifecycleFault::Withhold,
+                _ => return Some(Err(format!("unknown store fault {mode}"))),
+            };
+            let Ok(late) = late.parse::<usize>() else {
+                return Some(Err("fault store: late".into()));
+            };
+            STORE_FAULT.with(|planted| {
+                *planted.borrow_mut() = Some(StoreFault {
+                    label: (*label).to_owned(),
+                    fault,
+                    late,
+                });
+            });
+            wire.planted.push(format!("store {label} {mode} {late}"));
+            Ok(format!(
+                "the next {label} command's answer is undecided, then {late} resolutions"
+            ))
         }
         ["fault", "refuse-payload", payload] => {
             let Some(runtime) = world.runtime.as_mut() else {
@@ -1731,6 +1955,19 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
                     }
                 }
             }
+            Frame::Unsuback { pid } => {
+                if let Some(filter) = handle.unsubscribing.remove(pid) {
+                    let client_id = handle.client_id.clone();
+                    for subscription in &mut wire.subscriptions {
+                        if subscription.client_id == client_id
+                            && subscription.filter == filter
+                            && let Some((_, answered @ None)) = &mut subscription.unsubscribed
+                        {
+                            *answered = Some(event);
+                        }
+                    }
+                }
+            }
             Frame::Puback { pid, reason } => {
                 if let Some(index) = handle.publishing.remove(pid) {
                     wire.publications[index].acked = Some((*reason, event));
@@ -1780,6 +2017,7 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
                 pid,
                 dup,
                 payload,
+                retain,
                 ..
             } if *qos > 0 => {
                 if inline_pending(world) {
@@ -1787,11 +2025,12 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
                         .insert("delivery read while an inline claim is held");
                 }
                 // MQTT-4.4.0-1: a PUBLISH is sent again only on a later
-                // connection of its session.
-                if handle
-                    .frames
-                    .iter()
-                    .any(|(_, f)| matches!(f, Frame::Publish { payload: p, .. } if p == payload))
+                // connection of its session; a retained value is sent
+                // again for each SUBSCRIBE (MQTT-3.3.1-9).
+                if !retain
+                    && handle.frames.iter().any(
+                        |(_, f)| matches!(f, Frame::Publish { payload: p, .. } if p == payload),
+                    )
                 {
                     wire.violations.push(format!(
                         "{name} read {payload} twice on one connection (event {event})"
@@ -1799,7 +2038,7 @@ fn read(world: &mut World, wire: &mut Wire, name: &str, event: u64) -> ActionRes
                 }
                 // Exactly once: a QoS 2 message is received in one exchange,
                 // its PUBLISH not sent again once the PUBREL is.
-                if *qos == 2 {
+                if *qos == 2 && !retain {
                     let key = (handle.client_id.clone(), payload.clone());
                     match wire.inbound2.get(&key) {
                         None => {
@@ -1982,6 +2221,32 @@ struct FaultPlan {
     /// Holds of the shards' committed inline claims left, each released
     /// later.
     inline_holds: usize,
+    /// The `fault store` line not planted yet.
+    store: Option<String>,
+}
+
+/// The kinds of store command a `fault store` of a family may name.
+fn store_fault_labels(family: Family) -> Vec<&'static str> {
+    let mut labels = vec![
+        "admission",
+        "admission-claimed",
+        "subscriptions",
+        "finish",
+        "started",
+        "claim",
+        "open",
+        "detach",
+        "close",
+        "will",
+        "will-end",
+        "consume",
+    ];
+    match family {
+        Family::Qos2 => labels.extend(["release", "pubrel-ready"]),
+        Family::Retained => labels.extend(["retained", "retained0", "subscribe-replay"]),
+        _ => {}
+    }
+    labels
 }
 
 pub(super) struct Generator {
@@ -2006,6 +2271,9 @@ pub(super) struct Generator {
     next_payload: usize,
     /// The QoS 2 exchanges each script resumed: script, packet id.
     resent: BTreeSet<(usize, u16)>,
+    /// An undecided answer's resolution waits for a deadline the
+    /// coordinator armed: with nothing enabled, time goes to it.
+    undecided: bool,
 }
 
 impl Generator {
@@ -2071,6 +2339,7 @@ impl Generator {
                 holds: rng.chance(2, 3),
                 refuse_payloads: 0,
                 inline_holds: 0,
+                store: None,
             }
         } else {
             FaultPlan {
@@ -2081,6 +2350,7 @@ impl Generator {
                 holds: false,
                 refuse_payloads: 0,
                 inline_holds: 0,
+                store: None,
             }
         };
         // The ordered family's own faults: refusals aimed at publications,
@@ -2094,6 +2364,26 @@ impl Generator {
             faults.inline_holds = if spec.k > 0 { 1 + rng.below(2) } else { 0 };
         }
         let mut queue = VecDeque::new();
+        // One store command's answer undecided, then resolved: drawn from
+        // a stream of its own, planted at the start or at a seeded step.
+        if spec.undecided {
+            faults.lifecycle = None;
+            let mut draw = Rng::new(seed ^ 0x0dec_1ded_5eed);
+            let labels = store_fault_labels(spec.family);
+            let label = labels[draw.below(labels.len())];
+            let mode = if draw.chance(2, 3) {
+                "lose"
+            } else {
+                "withhold"
+            };
+            let late = [0, 0, 1, 2][draw.below(4)];
+            let line = format!("fault store {label} {mode} {late}");
+            if draw.chance(1, 3) {
+                queue.push_back(line);
+            } else {
+                faults.store = Some(line);
+            }
+        }
         if let Some((fault, id)) = &faults.lifecycle {
             queue.push_back(format!("fault {fault} {id}"));
         }
@@ -2114,15 +2404,17 @@ impl Generator {
             drain_advances: 0,
             next_payload: wire.borrow().publications.len(),
             resent: BTreeSet::new(),
+            undecided: spec.undecided,
         }
     }
 
     /// The header of the run.
     pub(super) fn header(spec: &Spec, seed: u64) -> String {
         format!(
-            "{VERSION} scenario={}{} k={} store=sqlite seed={seed} scheduler={SCHEDULER}",
+            "{VERSION} scenario={}{}{} k={} store=sqlite seed={seed} scheduler={SCHEDULER}",
             spec.family.name(),
             if spec.faults { "+faults" } else { "" },
+            if spec.undecided { "+undecided" } else { "" },
             spec.k
         )
     }
@@ -2153,6 +2445,7 @@ impl Generator {
         }
         (handle.open.is_some() && handle.connack.is_none())
             || !handle.subscribing.is_empty()
+            || !handle.unsubscribing.is_empty()
             || !handle.publishing.is_empty()
     }
 
@@ -2168,7 +2461,8 @@ impl Generator {
         !handle.eof
             && handle.left.is_none()
             && ((handle.open.is_some() && handle.connack.is_none())
-                || !handle.subscribing.is_empty())
+                || !handle.subscribing.is_empty()
+                || !handle.unsubscribing.is_empty())
     }
 
     fn started(&self, index: usize, wire: &Wire) -> bool {
@@ -2354,6 +2648,27 @@ impl Generator {
                         "settle".into(),
                     ]
                 }
+                Op::Retain { topic, qos, clear } if open_ok => {
+                    let pid = if *qos > 0 { self.pid(index) } else { 0 };
+                    let payload = if *clear {
+                        "-".to_owned()
+                    } else {
+                        format!("m{}", self.next_payload)
+                    };
+                    vec![
+                        format!("publish {name} {pid} {topic} {qos} {payload} retain"),
+                        format!("expect queued {name} publish"),
+                        "settle".into(),
+                    ]
+                }
+                Op::Unsubscribe { filter } if open_ok => {
+                    let pid = self.pid(index);
+                    vec![
+                        format!("unsubscribe {name} {pid} {}", filter_in_line(filter)),
+                        format!("expect queued {name} unsubscribe"),
+                        "settle".into(),
+                    ]
+                }
                 Op::Leave | Op::Close if open_ok && !self.may_leave(index, wire) => continue,
                 Op::Leave if open_ok => vec![
                     format!("leave {name}"),
@@ -2410,6 +2725,7 @@ impl Generator {
             verb,
             "open"
                 | "subscribe"
+                | "unsubscribe"
                 | "publish"
                 | "republish"
                 | "puback"
@@ -2432,7 +2748,7 @@ impl Generator {
             }
             "release-output" => self.output_held[index] = false,
             "connect" => self.connected[index] = true,
-            "open" | "subscribe" | "leave" | "shut" => self.pc[index] += 1,
+            "open" | "subscribe" | "unsubscribe" | "leave" | "shut" => self.pc[index] += 1,
             "publish" => {
                 self.pc[index] += 1;
                 self.next_payload += 1;
@@ -2459,6 +2775,24 @@ impl Generator {
             .as_millis()
             .max(1);
         Some(format!("advance {ms}"))
+    }
+
+    /// With nothing enabled: the advance to the first deadline the
+    /// coordinator armed, in a run with an undecided answer; else to the
+    /// next instant time alone changes.
+    fn idle_advance(&self, world: &World) -> Option<String> {
+        if self.undecided
+            && let Some(runtime) = world.runtime.as_ref()
+            && let Some(due) = runtime.timers.values().min()
+            && *due > crate::mono::now()
+        {
+            let ms = due
+                .saturating_duration_since(crate::mono::now())
+                .as_millis()
+                .max(1);
+            return Some(format!("advance {ms}"));
+        }
+        Self::advance(world)
     }
 
     /// The next line of the run.
@@ -2530,6 +2864,9 @@ impl Generator {
             {
                 candidates.push(vec!["fault refuse-result".into()]);
             }
+            if let Some(line) = &self.faults.store {
+                candidates.push(vec![line.clone()]);
+            }
             if let Some(shard) = self.faults.shard_panic
                 && wire.panicked.is_empty()
             {
@@ -2584,6 +2921,7 @@ impl Generator {
         let mut chosen = candidates.swap_remove(self.rng.below(candidates.len()));
         match chosen[0].as_str() {
             "fault refuse-result" => self.faults.refuse_result = false,
+            line if line.starts_with("fault store") => self.faults.store = None,
             line if line.starts_with("fault refuse-payload") => {
                 self.faults.refuse_payloads -= 1;
             }
@@ -2629,7 +2967,7 @@ impl Generator {
         }
         if self.phase == Phase::Drain {
             if self.drain_advances < DRAIN_ADVANCES
-                && let Some(advance) = Self::advance(world)
+                && let Some(advance) = self.idle_advance(world)
             {
                 self.drain_advances += 1;
                 return advance;
@@ -2643,7 +2981,7 @@ impl Generator {
             .map(|index| self.scripts[index].name.clone())
             .collect();
         if self.idle_advances < IDLE_ADVANCES
-            && let Some(advance) = Self::advance(world)
+            && let Some(advance) = self.idle_advance(world)
         {
             self.idle_advances += 1;
             return advance;

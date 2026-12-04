@@ -1581,18 +1581,33 @@ impl WriterLoop {
                         });
                         #[cfg(test)]
                         let withheld = lifecycle_withheld(&mut lc_batch);
-                        lifecycle_group_responses_into(
-                            store,
-                            &lc_batch,
-                            events,
-                            cancel,
-                            &mut lane.pending_control,
-                        );
+                        #[cfg(test)]
+                        let (fault_withheld, fault_lost) = store_fault_lifecycle(&mut lc_batch);
+                        // A batch whose only command a test withheld is
+                        // not applied.
+                        if cfg!(not(test)) || !lc_batch.is_empty() {
+                            lifecycle_group_responses_into(
+                                store,
+                                &lc_batch,
+                                events,
+                                cancel,
+                                &mut lane.pending_control,
+                            );
+                        }
                         #[cfg(test)]
                         lifecycle_answered(
                             store,
                             &lc_batch,
                             withheld,
+                            &mut lane.pending_control,
+                            events,
+                            cancel,
+                        );
+                        #[cfg(test)]
+                        store_fault_answered(
+                            &lc_batch,
+                            fault_withheld,
+                            fault_lost,
                             &mut lane.pending_control,
                             events,
                             cancel,
@@ -2880,6 +2895,186 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// A fault a test plants on the next store command of one kind of its
+/// thread's writer (`STORE_FAULT`): its answer is lost after the commit
+/// (`LoseAnswer`) or it is not executed (`Withhold`); either way the owner
+/// reads `PendingOrUnknown`, and the next `late` resolutions of its
+/// operation are answered `PendingOrUnknown` too, the store's own
+/// resolution done.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct StoreFault {
+    /// The kind of the command, as `store_fault_label` names it.
+    pub(crate) label: String,
+    pub(crate) fault: LifecycleFault,
+    pub(crate) late: usize,
+}
+
+/// What a planted `StoreFault` did: the label of the command it took, its
+/// operation, the fault, and each answer of a resolution of it.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct StoreFaultFired {
+    pub(crate) label: &'static str,
+    pub(crate) operation: OperationId,
+    pub(crate) fault: LifecycleFault,
+    pub(crate) resolutions: Vec<&'static str>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fault of the next store command of a kind of this thread's
+    /// writer, in a business group, a lifecycle group or alone.
+    pub(crate) static STORE_FAULT: std::cell::RefCell<Option<StoreFault>> =
+        const { std::cell::RefCell::new(None) };
+    /// The faults of `STORE_FAULT` that fired, with the resolutions of
+    /// their operations, and how many resolutions are still to be lost.
+    pub(crate) static STORE_FAULT_FIRED: std::cell::RefCell<Vec<(StoreFaultFired, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The kind of a store command as a `StoreFault` names it.
+#[cfg(test)]
+pub(crate) fn store_fault_label(recipe: &Recipe) -> &'static str {
+    match recipe.inner_publication() {
+        Recipe::ExpiringPublication(value) => match value.admission {
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos12(_) => "admission",
+            mqttiumd_contract::message_expiry::ExpiringAdmission::Qos0(_) => "retained0",
+        },
+        other => store_fault_label_plain(other),
+    }
+}
+
+#[cfg(test)]
+fn store_fault_label_plain(recipe: &Recipe) -> &'static str {
+    match recipe {
+        Recipe::AdmitPublication(_) => "admission",
+        Recipe::ClaimedPublication(_) | Recipe::MultiClaimedPublication(_) => "admission-claimed",
+        Recipe::RetainedPublication(_) => "retained",
+        Recipe::RetainedQos0(_) => "retained0",
+        Recipe::WillPublication(_) => "will",
+        Recipe::SessionLifecycle(change) => match change.action {
+            SessionAction::Open { .. }
+            | SessionAction::OpenAt { .. }
+            | SessionAction::OpenWillAt { .. } => "open",
+            SessionAction::EndWill { .. } => "will-end",
+            SessionAction::Detach { .. } => "detach",
+            SessionAction::Expire { .. } => "expire",
+            SessionAction::Close { .. } => "close",
+        },
+        Recipe::ReplaySubscriptions(_) | Recipe::TimedReplaySubscriptions(_) => "subscribe-replay",
+        Recipe::ChangeSubscriptions(_) | Recipe::UpdateSubscriptions(_) => "subscriptions",
+        Recipe::MarkDeliveryStarted(_) => "started",
+        Recipe::PreparePubrel(_) => "pubrel-ready",
+        Recipe::ExpireDelivery(_) => "message-expire",
+        Recipe::ReleaseInbound(_) => "release",
+        Recipe::ClaimDelivery(_) => "claim",
+        Recipe::FinishDelivery(_) => "finish",
+        Recipe::ConsumeDelivery(_) => "consume",
+        _ => "other",
+    }
+}
+
+/// The index of the first command of `recipes` the planted `StoreFault`
+/// names, the fault taken and recorded as fired.
+#[cfg(test)]
+fn store_fault_in<'r>(
+    recipes: impl Iterator<Item = &'r Recipe>,
+) -> Option<(usize, LifecycleFault)> {
+    STORE_FAULT.with(|planted| {
+        let mut planted = planted.borrow_mut();
+        let wanted = planted.as_ref()?.label.clone();
+        let (index, recipe) = recipes
+            .enumerate()
+            .find(|(_, recipe)| store_fault_label(recipe) == wanted)?;
+        let fault = planted.take()?;
+        STORE_FAULT_FIRED.with(|fired| {
+            fired.borrow_mut().push((
+                StoreFaultFired {
+                    label: store_fault_label(recipe),
+                    operation: recipe.operation(),
+                    fault: fault.fault,
+                    resolutions: Vec::new(),
+                },
+                fault.late,
+            ));
+        });
+        Some((index, fault.fault))
+    })
+}
+
+/// The answer of a resolution of `operation`: lost while its planted
+/// fault has resolutions left to lose, recorded either way.
+#[cfg(test)]
+fn store_fault_resolution(operation: OperationId, reply: StoreReply) -> StoreReply {
+    STORE_FAULT_FIRED.with(|fired| {
+        let mut fired = fired.borrow_mut();
+        let Some((record, late)) = fired.iter_mut().find(|(r, _)| r.operation == operation) else {
+            return reply;
+        };
+        record.resolutions.push(outcome_name(reply));
+        if *late > 0 {
+            *late -= 1;
+            record.resolutions.push("lost");
+            return StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown);
+        }
+        reply
+    })
+}
+
+/// A lifecycle batch's member a planted `StoreFault` withholds, taken out
+/// of the batch, or the index of the one whose answer it loses.
+#[cfg(test)]
+fn store_fault_lifecycle(
+    batch: &mut Vec<(EffectId, mqttiumd_contract::command::Command)>,
+) -> (Option<Withheld>, Option<usize>) {
+    match store_fault_in(batch.iter().map(|(_, command)| command.recipe.get())) {
+        Some((index, LifecycleFault::Withhold)) => {
+            let (effect, command) = batch.remove(index);
+            (Some((index, effect, command)), None)
+        }
+        Some((index, LifecycleFault::LoseAnswer)) => (None, Some(index)),
+        None => (None, None),
+    }
+}
+
+/// After a lifecycle batch's answers: the answer of the member a planted
+/// `StoreFault` loses is `PendingOrUnknown`, and a member it withheld is
+/// answered so in its place; both are recorded undecided.
+#[cfg(test)]
+fn store_fault_answered(
+    batch: &[(EffectId, mqttiumd_contract::command::Command)],
+    withheld: Option<Withheld>,
+    lost: Option<usize>,
+    out: &mut VecDeque<ControlResponse>,
+    events: &Events,
+    cancel: &AtomicBool,
+) {
+    use mqttiumd_contract::outcome::StoreOutcome;
+    let first = out.len() - batch.len();
+    if let Some((index, effect, command)) = withheld {
+        let recipe = command.recipe.get();
+        let kind = Some(CommandKind::of(recipe));
+        record_undecided(events, cancel, recipe.operation(), kind, WITHHELD, true);
+        out.insert(
+            first + index,
+            ControlResponse::Lifecycle {
+                effect,
+                operation: recipe.operation(),
+                reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+            },
+        );
+    }
+    if let Some(index) = lost {
+        let recipe = batch[index].1.recipe.get();
+        let kind = Some(CommandKind::of(recipe));
+        record_undecided(events, cancel, recipe.operation(), kind, WITHHELD, true);
+        if let Some(ControlResponse::Lifecycle { reply, .. }) = out.get_mut(first + index) {
+            *reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+        }
+    }
+}
+
 /// The client id of a session open, if `recipe` is one.
 #[cfg(test)]
 fn opened_client(recipe: &Recipe) -> Option<&[u8]> {
@@ -3040,7 +3235,16 @@ fn group_responses_into(
     cancel: &AtomicBool,
     lanes: &mut [OwnerLane],
 ) {
-    let commands: Vec<_> = members.iter().map(|member| &member.command).collect();
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut commands: Vec<_> = members.iter().map(|member| &member.command).collect();
+    // A test's planted fault: the member it withholds is not executed, the
+    // one whose answer it loses is, both answered `PendingOrUnknown`.
+    #[cfg(test)]
+    let fault = store_fault_in(members.iter().map(|member| member.command.recipe.get()));
+    #[cfg(test)]
+    if let Some((index, LifecycleFault::Withhold)) = fault {
+        commands.remove(index);
+    }
     let count = commands.len();
     if events
         .emit_with("store_group", || json!({"details":{"commands":count}}))
@@ -3053,7 +3257,12 @@ fn group_responses_into(
     before_group_commit(members, lanes);
     #[cfg(feature = "model-trace")]
     crate::model_trace::emit(|| trace_group_call("StoreCall"));
-    let (applied, group) = match store.apply_group(&commands) {
+    let grouped = if cfg!(test) && commands.is_empty() {
+        Ok(Vec::new())
+    } else {
+        store.apply_group(&commands)
+    };
+    let (applied, group) = match grouped {
         Ok(applied) => {
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit(|| trace_group_returned(store, members, &applied));
@@ -3073,8 +3282,35 @@ fn group_responses_into(
             )
         }
     };
-    for (member, applied) in members.iter().zip(applied) {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut applied = applied.into_iter();
+    #[cfg(test)]
+    let fault = fault.map(|(index, fault)| (members[index].effect, fault));
+    for member in members {
         let recipe = member.command.recipe.get();
+        #[cfg(test)]
+        if let Some((effect, fault)) = fault
+            && effect == member.effect
+        {
+            let operation = recipe.operation();
+            let kind = Some(CommandKind::of(recipe));
+            if fault == LifecycleFault::LoseAnswer {
+                let _ = applied.next();
+            }
+            record_undecided(events, cancel, operation, kind, WITHHELD, group);
+            lanes[member.owner_idx].pending.push_back(Response::Store {
+                effect: member.effect,
+                operation,
+                reply: StoreReply::Outcome(
+                    mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown,
+                ),
+                targets: targets_of(recipe),
+            });
+            continue;
+        }
+        let Some(applied) = applied.next() else {
+            break;
+        };
         record_applied(recipe, &applied, events, cancel);
         record_result(recipe, &applied, events, cancel);
         if let Some(cause) = applied.unknown_cause() {
@@ -3725,6 +3961,8 @@ fn effect_response(
         }
         Effect::ResolveAndFence { operation: id } => {
             let reply = StoreReply::Outcome(store.resolve_and_fence(id).outcome);
+            #[cfg(test)]
+            let reply = store_fault_resolution(id, reply);
             let undecided =
                 StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown);
             if reply == undecided {
