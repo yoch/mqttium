@@ -1088,7 +1088,13 @@ impl Wire {
             publications: self.publications.clone(),
             subscriptions: self.subscriptions.clone(),
             shut: self.shut.clone(),
-            disconnected: self.disconnected.clone(),
+            // A stop while the scripts ran may overtake a DISCONNECT its
+            // transport queued: the reopen cannot count it as taken.
+            disconnected: if self.early_stop {
+                BTreeSet::new()
+            } else {
+                self.disconnected.clone()
+            },
             inbound2: self.inbound2.clone(),
             outbound2: self.outbound2.clone(),
             ..Self::default()
