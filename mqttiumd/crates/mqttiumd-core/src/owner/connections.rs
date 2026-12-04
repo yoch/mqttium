@@ -185,6 +185,17 @@ impl Connections {
         }
     }
 
+    /// Whether `generation` has discovery left to do: a rescan asked for,
+    /// a page cursor, a read in flight, or a notification during one. Only
+    /// a clean terminal page clears all four.
+    pub(super) fn discovery_unfinished(&self, generation: ConnectionGeneration) -> bool {
+        self.index_of(generation).is_some_and(|index| {
+            let c = &self.rows.as_slice()[index];
+            c.rescan_needed || c.dirty_during_load
+        }) || self.has_after(generation)
+            || self.is_loading(generation)
+    }
+
     pub(super) fn is_loading(&self, generation: ConnectionGeneration) -> bool {
         !self.loading_by_gen.is_empty() && self.loading_by_gen.contains_key(&generation)
     }

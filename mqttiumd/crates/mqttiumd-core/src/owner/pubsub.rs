@@ -395,10 +395,13 @@ pub(super) struct State {
     pub(super) deliveries: Deliveries,
     pub(super) non_inline_by_session: FlatMap<SessionId, u32>,
     /// Sessions owed a scan of their stored work that no connection's
-    /// settings could take yet: an obligation committed or recovered for
-    /// them while they had no connection, or no installed settings. The
+    /// settings hold: an obligation committed or recovered for them while
+    /// they had no connection, or no installed settings, or a connection
+    /// that ended with its discovery unfinished (`keep_discovery_of`). The
     /// mark is handed to the settings of their next connection when both
-    /// exist (`hand_discovery_owed`). At most one entry per session.
+    /// exist (`hand_discovery_owed`), and comes back if that connection
+    /// ends before a clean terminal page: the debt is the session's. At
+    /// most one entry per session.
     pub(super) discovery_owed: BTreeSet<SessionId>,
     pub(super) pending_non_inline_pubs: BTreeSet<PublicationId>,
     pub(super) control: Option<Control>,
@@ -3629,13 +3632,14 @@ impl Owner {
         let (qos, claim, expiry, _) = kind;
         // A recovered row holds its metadata only: its session's next
         // connection reads its bytes, unless it is already expired and
-        // unclaimed, quarantined.
+        // unclaimed, quarantined, or awaits its PUBCOMP, whose PUBREL
+        // needs no bytes.
         let quarantined = claim.is_none()
             && expiry.is_some_and(|expiry| {
                 self.message_now
                     .is_some_and(|now| expiry.state(now) == Ok(ExpiryState::Expired))
             });
-        if !quarantined {
+        if !quarantined && !claim.is_some_and(|claim| claim.await_pubcomp) {
             self.pubsub.discovery_owed.insert(target);
         }
         let mut delivery = Delivery::metadata(id, target, revision, qos, claim);
@@ -3670,7 +3674,7 @@ impl Owner {
     }
 
     /// The connection of `session` whose settings are installed, if any.
-    fn settled_connection(&self, session: SessionId) -> Option<ConnectionGeneration> {
+    pub(super) fn settled_connection(&self, session: SessionId) -> Option<ConnectionGeneration> {
         self.connection_of(session)
             .filter(|generation| self.pubsub.connection(*generation).is_some())
     }
@@ -3717,8 +3721,29 @@ impl Owner {
         }
     }
 
+    /// Every session may have a new obligation (a Will, a retained QoS 0
+    /// replay): the connected ones rescan, the others owe a scan. O(S),
+    /// once per such completion.
     pub(super) fn mark_all_sessions_dirty(&mut self, rescan: bool) {
         self.pubsub.connections.mark_all_dirty(rescan);
+        for index in 0..self.sessions.len() {
+            let session = self.sessions.as_slice()[index].id;
+            if self.settled_connection(session).is_none() {
+                self.pubsub.discovery_owed.insert(session);
+            }
+        }
+    }
+
+    /// `generation` of `session` ends or is replaced: the discovery it
+    /// left unfinished goes back to the session.
+    pub(super) fn keep_discovery_of(
+        &mut self,
+        session: SessionId,
+        generation: ConnectionGeneration,
+    ) {
+        if self.pubsub.connections.discovery_unfinished(generation) {
+            self.pubsub.discovery_owed.insert(session);
+        }
     }
 
     pub(super) fn inline_claims_globally_allowed(&self) -> bool {

@@ -1866,11 +1866,15 @@ impl Owner {
             .as_mut_slice()
             .get_mut(index)
             .ok_or(CoreFault::StalePlan)?;
+        let session = held.id;
+        let replaced = held.connection.filter(|old| Some(*old) != connection);
         if let Some(old) = held.connection {
             self.session_by_conn.remove(&old);
         }
         held.connection = connection;
-        let session = held.id;
+        if let Some(old) = replaced {
+            self.keep_discovery_of(session, old);
+        }
         if let Some(new) = connection {
             self.session_by_conn.insert(new, index);
             self.hand_discovery_owed(session);
@@ -4686,6 +4690,10 @@ impl Owner {
             // ACKs, even if the adapter never accepted their Outbox effect.
             // Uncertain admissions are deliberately kept for reconciliation.
             self.finish_closed_acks(connection)?;
+            if let Some(index) = self.session_of(connection) {
+                let session = self.sessions.as_slice()[index].id;
+                self.keep_discovery_of(session, connection);
+            }
             for (_, _, done) in self.pubsub.close(connection) {
                 self.remember_finished(done)?;
             }

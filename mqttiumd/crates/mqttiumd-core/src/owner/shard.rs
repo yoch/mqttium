@@ -541,6 +541,7 @@ impl Owner {
             .and_then(|&idx| self.sessions.as_slice()[idx].connection);
         self.check_shard_drop_room(Some(session), live)?;
         self.scan_fences.remove(&session);
+        self.pubsub.discovery_owed.remove(&session);
         let dropped = self.pubsub.retire_session(session);
         self.finish_shard_dropped_qos0(dropped)?;
         if let Some(&idx) = self.session_by_id.get(&session) {
@@ -564,7 +565,11 @@ impl Owner {
         if clear_known_through && let Some(generation) = self.connection_of(session) {
             self.pubsub.connections.clear_known_through(generation);
         }
-        self.mark_session_dirty(session, true);
+        // A shard rescans every session it attaches: it keeps no
+        // discovery for a detached one.
+        if let Some(generation) = self.settled_connection(session) {
+            self.pubsub.connections.mark_dirty(generation, true);
+        }
     }
 
     /// Whether this delivery shard may read `session` from the store. While
