@@ -3751,6 +3751,17 @@ impl Owner {
         }
     }
 
+    /// Whether `operation` is that of the SUBSCRIBE in flight: its commit
+    /// is answered by a SUBACK, and its retained values follow it. An
+    /// UNSUBSCRIBE's is not.
+    #[must_use]
+    pub fn subscribe_in_flight(&self, operation: OperationId) -> bool {
+        self.pubsub.control.as_ref().is_some_and(|control| {
+            control.in_flight.operation == operation
+                && matches!(control.packet, InboundPacket::Subscribe { .. })
+        })
+    }
+
     /// The operation of the retained QoS 0 publication in flight, if any.
     pub(super) fn retained_qos0_operation(&self) -> Option<OperationId> {
         self.pubsub

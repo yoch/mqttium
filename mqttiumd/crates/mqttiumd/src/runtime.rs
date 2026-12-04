@@ -3153,12 +3153,16 @@ impl Runtime<'_> {
                                 CommitFacts::RetainedQos0Stored { .. } => {}
                                 CommitFacts::SubscriptionsChanged { session, .. } => {
                                     ready_work = Some((*session, false));
-                                    if self.shards.is_some() && self.session_ids.contains(session) {
+                                    if self.shards.is_some()
+                                        && self.session_ids.contains(session)
+                                        && self.owner.subscribe_in_flight(*operation)
+                                    {
                                         // The committed session, answered or
                                         // resolved: its shard is notified once
                                         // its SUBACK enters the connection's
                                         // output, so retained replays never
-                                        // overtake it (MQTT-3.8.4-1).
+                                        // overtake it (MQTT-3.8.4-1). An
+                                        // UNSUBACK consumes no notification.
                                         self.pending_suback_notify.insert(*session);
                                     }
                                 }
