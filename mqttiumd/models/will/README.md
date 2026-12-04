@@ -176,6 +176,8 @@ runs are separate evidence, and neither can be replaced by these configs.
 | `reach-recovery` | Intentionally violate `NoRecoveryWitness` after a committed Will is discovered pending at startup. |
 | `reach-retired-live` | Intentionally violate `NoRetiredLiveWitness` after same-operation resolution, receipt retirement and source cleanup, with the independent obligation still owning the payload. |
 | `reach-independent-intent` | Intentionally violate `NoIndependentIntentWitness` with a pending Will and its reference surviving removal of its source before admission. |
+| `live` | `OwedWillPublished` holds under `FairSpec` for one occurrence: a pending Will is eventually published, whatever the fences (at most `MaxFences` per occurrence). |
+| `live-forget-fenced` | `OwedWillPublished` fails when a fenced admission is forgotten until a restart instead of issued again (the released behaviour of record 0071 before the Will publication joined it). |
 | `reach-takeover` | Intentionally violate `NoTakeoverWitness` with the old source cleaned up, its independent obligation live, the new Will installed and the saved old Close ignored. |
 
 A negative configuration must violate its exact declared invariant. Parse
@@ -198,6 +200,7 @@ The table states implementation obligations, not completed Rust trace replays.
 | `CommitClose` | EndWill cancels on normal zero; loss, takeover or 0x04 leaves an independently owned pending intention. | Both-store EndWill and early DISCONNECT tests; `mut-publish-normal`. |
 | `SubmitAdmission`, `AdmissionUnknown` | Submit the stable WillPublication operation and exact canonical bytes; temporary incapacity retains the pending row. | Capacity/lost-result tests and transaction barriers; `safety`. |
 | `CommitAdmission` | Atomically consume the exact pending Will while admitting its frozen publication and obligations. | Both-store WillPublication and actual crash boundaries; `AtMostOneAdmission`. |
+| `FenceAdmission`, `ReissueAdmission` | A resolution that fences the admission ends its operation, not the Will: the owner arms one retry deadline (`will.rs`, `retry_deadline`) and reads the inventory again at it, admitting the still Pending Will under a fresh operation. | Core tests `a_fenced_will_publication_is_issued_again_after_the_delay_and_published_once` and `a_will_publication_fenced_twice_is_published_once_on_its_third_issue` (`owner/will.rs`); runtime `a_fenced_will_publication_is_published_once_before_any_restart` (`runtime_tests/fenced_will.rs`); `live`, `live-forget-fenced`. |
 | `ResolveAdmission`, `ApplyAdmission` | Resolve the same operation; result application does not repeat admission or require a live source. | Delayed/lost-result runtime tests; `reach-retired-live`. |
 | `CollectReceipt`, `RepeatAdmission` | Result consumption/retirement forbids reexecution without retaining Will terminal rows. | Existing receipt gates plus Will replay tests; `mut-readmit-lost-result`. |
 | `CleanupSource` | Session termination preserves an independent pending Will and other targets' admitted references. | Expiry-zero/explicit-source-end fanout tests; `IndependentResponsibility`. |
@@ -205,4 +208,4 @@ The table states implementation obligations, not completed Rust trace replays.
 | `ReleasePressure` | Independent completion restores capacity; maintenance cannot silently discard a pending Will. | Bounded saturation/capacity-recovery tests; `CapacityBounded`. |
 | `OldClose` | An already attributed old attachment fact cannot be looked up against the current ClientID binding. | Actual old-generation runtime input tests; `mut-rebind-old-close`. |
 | `Crash`, `Recover` | Lose volatile transports, rediscover exact pending intentions and preserve admitted obligations on the same file. | Separate process/signal witnesses; `mut-forget-on-crash`, `reach-recovery`. On the executable: `a_kill_before_the_commit_publishes_the_will_a_normal_disconnect_cancelled` and `a_kill_after_the_commit_keeps_the_will_cancelled` (`crates/mqttiumd/tests/disconnect_durability.rs`). |
-| `Idle` | Safety does not assume a fair scheduler or a bounded publication delay. | All configurations; no liveness declaration. |
+| `Idle` | Safety does not assume a fair scheduler or a bounded publication delay; only `live` states fairness (`FairSpec`). | All configurations. |

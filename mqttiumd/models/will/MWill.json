@@ -1,7 +1,7 @@
 {
   "module": "MWill.tla",
   "status": "specification",
-  "summary": "Finite durable Will occurrence: accepted installation, normal cancellation, takeover/loss intention, atomic idempotent admission, retained unknown results, restart discovery and independent target ownership.",
+  "summary": "Finite durable Will occurrence: accepted installation, normal cancellation, takeover/loss intention, atomic idempotent admission, retained unknown results, restart discovery and independent target ownership, a fenced admission kept and issued again until the Will is published.",
   "issues": [
     648
   ],
@@ -89,6 +89,16 @@
       "config": "MWill-reach-independent-intent.cfg",
       "expect": "violation",
       "invariant": "NoIndependentIntentWitness"
+    },
+    {
+      "config": "MWill-live.cfg",
+      "expect": "pass",
+      "property": "OwedWillPublished"
+    },
+    {
+      "config": "MWill-live-forget-fenced.cfg",
+      "expect": "liveness",
+      "property": "OwedWillPublished"
     }
   ]
 }

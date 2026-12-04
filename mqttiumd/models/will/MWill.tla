@@ -11,6 +11,8 @@ Other == 2
 Targets == {Own, Other}
 Pairs == Occurrences \X Targets
 ReferenceCapacity == 3
+\* The fences a store resolution may give one occurrence's admissions.
+MaxFences == 2
 Bit(b) == IF b THEN 1 ELSE 0
 Row(w) == w \in {"installed", "pending"}
 Rows(ws) == {o \in Occurrences : Row(ws[o])}
@@ -35,6 +37,7 @@ Init ==
              close |-> [o \in Occurrences |-> "none"],
              admission |-> [o \in Occurrences |-> "idle"],
              repeat |-> [o \in Occurrences |-> FALSE],
+             fences |-> [o \in Occurrences |-> 0],
              oldCloseHandled |-> FALSE]
     /\ h = [accepted |-> {}, cancelled |-> {}, connack |-> {},
              admissions |-> [o \in Occurrences |-> 0],
@@ -157,6 +160,25 @@ CommitAdmission(o) ==
     /\ v' = [v EXCEPT !.admission[o] = "unknown"]
     /\ h' = [h EXCEPT !.admissions[o] = @ + 1]
 
+\* A resolution fences the admission's operation before it executed: the
+\* store never executes it and the pending row stays. The operation is
+\* over, not the Will: the owner parks it for a reissue (record 0071).
+\* The mutation forgets it until a restart.
+FenceAdmission(o) ==
+    /\ v.running /\ v.admission[o] \in {"submitted", "unknown"}
+    /\ d.admissionReceipt[o] = "none" /\ v.fences[o] < MaxFences
+    /\ v' = [v EXCEPT !.admission[o] =
+                 IF Mutation = "forget-fenced" THEN "forgotten" ELSE "parked",
+                 !.fences[o] = @ + 1]
+    /\ UNCHANGED <<d, h>>
+
+\* At the retry deadline the inventory is read again: the Will, still
+\* pending, is submitted under a fresh operation.
+ReissueAdmission(o) ==
+    /\ v.running /\ v.admission[o] = "parked"
+    /\ v' = [v EXCEPT !.admission[o] = "idle"]
+    /\ UNCHANGED <<d, h>>
+
 ResolveAdmission(o) ==
     /\ v.running /\ v.admission[o] \in {"submitted", "unknown"}
     /\ d.admissionReceipt[o] = "committed"
@@ -253,10 +275,20 @@ Next == (\E o \in Occurrences : SubmitOpen(o) \/ OpenUnknown(o) \/ CommitOpen(o)
            \/ (\E mode \in {"normal", "abnormal"} : ObserveClose(o, mode))
            \/ CommitClose(o) \/ SubmitAdmission(o) \/ AdmissionUnknown(o)
            \/ CommitAdmission(o) \/ ResolveAdmission(o) \/ ApplyAdmission(o)
+           \/ FenceAdmission(o) \/ ReissueAdmission(o)
            \/ CollectReceipt(o) \/ RepeatAdmission(o) \/ CleanupSource(o)
            \/ (\E t \in Targets : FinishTarget(o, t)))
         \/ ReleasePressure \/ OldClose \/ Crash \/ Recover \/ Idle
 Spec == Init /\ [][Next]_vars
+\* Fair scheduling and eventual store progress: every enabled step of the
+\* owner and of the store happens; a fence is the adversary's, bounded by
+\* `MaxFences`.
+FairSpec == /\ Spec
+            /\ \A o \in Occurrences :
+                 /\ WF_vars(SubmitAdmission(o)) /\ WF_vars(CommitAdmission(o))
+                 /\ WF_vars(ReissueAdmission(o))
+                 /\ \A t \in Targets : WF_vars(FinishTarget(o, t))
+            /\ WF_vars(ReleasePressure)
 
 TypeOK ==
     /\ d.current \in 0..MaxOpens
@@ -272,7 +304,9 @@ TypeOK ==
     /\ v.alive \in [Occurrences -> BOOLEAN]
     /\ v.close \in [Occurrences -> {"none", "normal", "abnormal"}]
     /\ v.admission \in [Occurrences ->
-         {"idle", "submitted", "unknown", "known", "applied"}]
+         {"idle", "submitted", "unknown", "known", "applied", "parked",
+          "forgotten"}]
+    /\ v.fences \in [Occurrences -> 0..MaxFences]
     /\ v.repeat \in [Occurrences -> BOOLEAN] /\ v.oldCloseHandled \in BOOLEAN
     /\ h.accepted \subseteq Occurrences /\ h.cancelled \subseteq Occurrences
     /\ h.connack \subseteq Occurrences /\ h.admissions \in [Occurrences -> 0..2]
@@ -309,4 +343,8 @@ NoIndependentIntentWitness == ~(\E o \in h.sourceClosed :
 NoTakeoverWitness == ~(MaxOpens = 2 /\ d.current = 2 /\ h.ignoredOld
     /\ h.admissions[1] = 1 /\ 1 \in h.sourceClosed
     /\ <<1, Other>> \in d.obligations /\ d.will[2] = "installed")
+\* An owed Will is eventually published (its pending row consumed by its
+\* admission) or superseded, whatever the fences (MQTT-3.1.2-8).
+OwedWillPublished == \A o \in Occurrences :
+    d.will[o] = "pending" ~> d.will[o] # "pending"
 =====================================================================
