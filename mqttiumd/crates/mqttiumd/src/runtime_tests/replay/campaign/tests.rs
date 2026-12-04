@@ -922,10 +922,9 @@ fn the_retained_oracle_catches_a_lost_retained_message_beside_a_withheld_command
 /// removed it first) leaves the next obligation of the connected session
 /// to be sent: here m1, committed with m0 for a session resumed with
 /// Receive Maximum 1, stays in the store unclaimed while its connection is
-/// open (MQTT-4.5.0-1, ADR 0033). Fails until the refused claim wakes the
-/// session's work.
+/// open (MQTT-4.5.0-1, ADR 0033), unless the step that frees the window
+/// names the session.
 #[test]
-#[ignore = "defect: a claim refused for an expired copy does not wake the session's next delivery"]
 fn a_refused_claim_of_an_expired_copy_lets_the_next_delivery_go() {
     let outcome = run_seed(spec(Family::Expiry, 0, false), 1163, Mutant::None);
     assert!(
