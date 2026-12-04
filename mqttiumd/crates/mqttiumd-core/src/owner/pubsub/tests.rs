@@ -7091,9 +7091,10 @@ fn the_discovery_owed_to_a_connected_session_survives_its_disconnection() {
     );
 }
 
-/// A completion that marks every session dirty (a Will, a retained
-/// QoS 0 replay: `mark_all_sessions_dirty`) reaches an offline session:
-/// it resumes, is handed m0 again, acknowledges it, and m1 follows.
+/// The commit of a publication whose recipe stores a delivery for an
+/// offline session (a Will, a retained QoS 0 publication:
+/// `stored_targets_committed`) reaches it: it resumes, is handed m0
+/// again, acknowledges it, and m1 follows.
 #[test]
 fn a_completion_for_every_session_reaches_an_offline_session() {
     let mut owner = world();
@@ -7104,7 +7105,7 @@ fn a_completion_for_every_session_reaches_an_offline_session() {
             connection: CONNECTION,
         },
     );
-    owner.mark_all_sessions_dirty(true);
+    owner.stored_targets_committed(store[1].delivery.publication, &[(TARGET, Revision::new(1))]);
     let fresh = ConnectionGeneration::new(11);
     resume(&mut owner, fresh);
     let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });

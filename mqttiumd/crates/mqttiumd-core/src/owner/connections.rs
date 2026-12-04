@@ -20,7 +20,7 @@ const DIRTY_SET_CAP: usize = 16;
 #[derive(Clone, Debug)]
 enum DirtyDuringLoad {
     /// Unbounded invalidation (retained replay, Will, Subscribe, shard dirty
-    /// without publication identity, or `mark_all_dirty`).
+    /// without publication identity).
     Any,
     /// Bounded ascending set of the smallest distinct `PublicationId`s
     /// committed while this read was in flight, plus whether larger
@@ -262,12 +262,6 @@ impl Connections {
         }
     }
 
-    pub(super) fn clear_all_known_through(&mut self) {
-        if !self.known_through_by_gen.is_empty() {
-            self.known_through_by_gen.clear();
-        }
-    }
-
     fn index(&mut self, index: usize) {
         let c = self.rows.as_slice()[index];
         self.by_generation.insert(c.generation, index);
@@ -493,26 +487,6 @@ impl Connections {
                 c.rescan_needed = true;
             }
         }
-    }
-
-    pub(super) fn mark_all_dirty(&mut self, rescan: bool) {
-        let has_any_loading = !self.loading_by_gen.is_empty();
-        for c in self.rows.as_mut_slice() {
-            c.caught_up = false;
-            if has_any_loading && self.loading_by_gen.contains_key(&c.generation) {
-                c.dirty_during_load = true;
-                if rescan {
-                    self.dirty_by_gen.insert(c.generation, DirtyDuringLoad::Any);
-                }
-            }
-            if rescan {
-                c.rescan_needed = true;
-            }
-        }
-        if rescan {
-            self.after_by_gen.clear();
-        }
-        self.clear_all_known_through();
     }
 
     pub(super) fn remove_generation(&mut self, generation: ConnectionGeneration) {

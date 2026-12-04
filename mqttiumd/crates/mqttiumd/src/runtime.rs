@@ -3022,11 +3022,6 @@ impl Runtime<'_> {
                     None;
                 let mut ready_work: Option<(SessionId, bool)> = None;
                 let mut will_progress = false;
-                // The input is a committed `WillPublished` answer: once the
-                // owner applies it, every session is woken for its
-                // deliveries. Local to this step: a step nested in its
-                // dispatch has its own.
-                let mut will_published = false;
                 let mut opening: Option<ConnectionGeneration> = None;
                 let mut lifecycle_result: Option<OperationId> = None;
                 let mut business: Option<ConnectionGeneration> = None;
@@ -3169,7 +3164,6 @@ impl Runtime<'_> {
                                 }
                                 CommitFacts::WillPublished { .. } => {
                                     will_progress = true;
-                                    will_published = true;
                                 }
                                 CommitFacts::SessionLifecycle(_) => {
                                     may_change_bindings = true;
@@ -3679,15 +3673,9 @@ impl Runtime<'_> {
                 }
                 // Only a transition the owner applied moves the Wills on.
                 if will_progress && applied && !absorbed {
+                    // A committed Will's step names the sessions it stored a
+                    // delivery for (`last_inline_ready_target`), woken below.
                     self.continue_will_discovery()?;
-                    if will_published {
-                        // The Will's deliveries are committed.
-                        let targets: Vec<_> =
-                            self.sessions.values().map(|session| session.id).collect();
-                        for session in targets {
-                            self.queue_work(session);
-                        }
-                    }
                 }
                 if applied && may_unblock_work {
                     if self.shards.is_some() {

@@ -3735,19 +3735,6 @@ impl Owner {
         }
     }
 
-    /// Every session may have a new obligation (a Will, a retained QoS 0
-    /// replay): the connected ones rescan, the others owe a scan. O(S),
-    /// once per such completion.
-    pub(super) fn mark_all_sessions_dirty(&mut self, rescan: bool) {
-        self.pubsub.connections.mark_all_dirty(rescan);
-        for index in 0..self.sessions.len() {
-            let session = self.sessions.as_slice()[index].id;
-            if self.settled_connection(session).is_none() {
-                self.pubsub.discovery_owed.insert(session);
-            }
-        }
-    }
-
     /// The operation of the retained QoS 0 publication in flight, if any.
     pub(super) fn retained_qos0_operation(&self) -> Option<OperationId> {
         self.pubsub
@@ -4113,7 +4100,6 @@ impl Owner {
             }
             Change::RetainedDone { finished } => {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
-                self.mark_all_sessions_dirty(true);
                 if finished.facts.is_some() {
                     self.stored_targets_committed(flight.publication, &flight.targets);
                 }

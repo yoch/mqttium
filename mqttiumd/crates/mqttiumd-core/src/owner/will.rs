@@ -29,6 +29,9 @@ pub(super) struct Flight {
     publication: PublicationId,
     next: Option<OperationId>,
     in_flight: InFlight,
+    /// The sessions its recipe stores a delivery for, at the revision
+    /// each matched: on its commit, those that survive owe a scan.
+    targets: alloc::boxed::Box<[(SessionId, Revision)]>,
 }
 #[derive(Debug)]
 pub(super) struct State {
@@ -261,6 +264,10 @@ impl Owner {
             publication,
             next,
             in_flight,
+            targets: selected
+                .iter()
+                .map(|target| (target.session, target.revision))
+                .collect(),
         })))
     }
     pub(super) fn plan_will_result(
@@ -388,7 +395,7 @@ impl Owner {
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
                 if !deferred {
-                    self.mark_all_sessions_dirty(true);
+                    self.stored_targets_committed(flight.publication, &flight.targets);
                 }
                 self.remember_finished(finished)?;
             }
