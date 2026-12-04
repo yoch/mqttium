@@ -5170,9 +5170,74 @@ impl Runtime<'_> {
         {
             return Ok(());
         }
+        // What the old connection sent before this CONNECT precedes it;
+        // a DISCONNECT among it ends the connection itself.
+        let present = self.peers.contains_key(&old);
+        self.apply_framed_before_takeover(old)?;
+        if present
+            && self
+                .peers
+                .get(&old)
+                .is_none_or(|peer| peer.closing().is_some())
+        {
+            return Ok(());
+        }
         #[cfg(feature = "model-trace")]
         self.trace_takeover(old, "NewConnect", serde_json::json!({}));
         self.start_takeover(old)
+    }
+    /// Applies, in their order, the packets of `old` its task had already
+    /// framed when a CONNECT of the same client takes its session over:
+    /// they precede that CONNECT. A PUBACK retires its delivery; a
+    /// DISCONNECT 0x00 cancels the Will (MQTT-3.14.4-3) and closes the
+    /// connection itself. The cutoff is what the task framed until now, at
+    /// most its input slots: what it frames later is not read, so later
+    /// arrivals cannot postpone the takeover, and a delivery they would
+    /// have acknowledged is sent again with DUP. The applied packets are a
+    /// prefix: it ends at the first one that would wait (a business packet
+    /// held for capacity, a publication behind its window, a SUBSCRIBE
+    /// being served), at a transport event, or once the connection closes.
+    #[cold]
+    #[inline(never)]
+    fn apply_framed_before_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
+        fn waits(peer: &Peer) -> bool {
+            !peer.connected
+                || peer.pending
+                || peer.cold.as_deref().is_some_and(|c| {
+                    c.closing.is_some()
+                        || c.requests.is_some()
+                        || c.held_packet.is_some()
+                        || c.deferred_publish.is_some()
+                        || !c.behind.is_empty()
+                })
+        }
+        let mut framed = VecDeque::new();
+        match self.peers.get(&old) {
+            Some(peer) if !waits(peer) => loop {
+                let room = net::INPUT_SLOTS.saturating_sub(framed.len());
+                if room == 0 || peer.io.drain_incoming(&mut framed, room) != net::DrainStatus::More
+                {
+                    break;
+                }
+            },
+            _ => return Ok(()),
+        }
+        while let Some(net::Incoming::Packet {
+            first,
+            body,
+            observed,
+        }) = framed.pop_front()
+        {
+            if self.peers.get(&old).is_none_or(waits)
+                || self.ordinary_room() < 2
+                || (business_header(first) && self.business_waits(old))
+            {
+                break;
+            }
+            self.progress = self.progress.wrapping_add(1);
+            self.packet_at(old, first, body, observed)?;
+        }
+        Ok(())
     }
     fn start_takeover(&mut self, old: ConnectionGeneration) -> Result<(), Failure> {
         // The old transport closes before the new Will/Open can be accepted.

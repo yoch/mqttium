@@ -358,7 +358,7 @@ const BITES: [(Mutant, Family, usize, bool, u64, &str); 11] = [
         Family::Takeover,
         0,
         true,
-        4,
+        75,
         "again without DUP",
     ),
     // A named shutdown, clean when nothing failed.
