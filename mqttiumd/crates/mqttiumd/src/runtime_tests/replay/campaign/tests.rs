@@ -934,3 +934,24 @@ fn a_refused_claim_of_an_expired_copy_lets_the_next_delivery_go() {
         outcome.failures
     );
 }
+
+/// A Will whose publication command was withheld, then fenced by its
+/// resolution, is published while the run lasts, not only after a restart:
+/// here the drain passes with the Will deferred and the subscriber never
+/// reads it (MQTT-3.1.2-8, ADR 0034). Fails until a fenced Will
+/// publication is tried again.
+#[test]
+#[ignore = "defect: a fenced Will publication is deferred until the next restart"]
+fn a_fenced_will_publication_is_published_before_the_stop() {
+    let spec = Spec {
+        undecided: true,
+        stops: true,
+        ..spec(Family::Will, 0, true)
+    };
+    let outcome = run_seed(spec, 410, Mutant::None);
+    assert!(
+        outcome.failures.is_empty(),
+        "seed 410: {:?}",
+        outcome.failures
+    );
+}
