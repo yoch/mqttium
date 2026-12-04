@@ -361,11 +361,6 @@ impl Owner {
             // a resume, even when the requested replacement policy is Never.
             return Err(IMPOSSIBLE);
         }
-        // The fenced end of the session this CONNECT names is decided
-        // first: the old Will disposition precedes any successor.
-        if self.fenced_ends_full() || known.is_some_and(|s| self.end_fenced(s.id)) {
-            return Err(waiting());
-        }
         let creates_session = known.is_none();
         let non_destructive_resume = known.is_some_and(|s| {
             !clean_start
@@ -376,6 +371,11 @@ impl Owner {
                     .and_then(|d| d.deadline)
                     .is_some_and(|deadline| now.is_some_and(|now| now >= deadline))
         });
+        // The fenced end of the session this CONNECT names is decided
+        // first: the old Will disposition precedes any successor.
+        if self.fenced_ends_full() || known.is_some_and(|s| self.end_fenced(s.id)) {
+            return Err(waiting());
+        }
         let no_close_followup = will.is_some() || expiry != SessionExpiry::OnDisconnect;
         let batch_safe = no_close_followup && (creates_session || non_destructive_resume);
         if !self.lifecycle.is_empty() {
