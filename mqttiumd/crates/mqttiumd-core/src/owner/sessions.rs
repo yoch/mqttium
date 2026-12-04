@@ -1321,6 +1321,22 @@ impl Owner {
                     .position(|f| f.in_flight.operation == operation)
                     .ok_or(CoreFault::StalePlan)?;
                 let flight = self.lifecycle.remove(pos);
+                // An end that publishes the Will, a close, or the session an
+                // open retires may leave a Will Pending: the inventory owes
+                // a read.
+                if matches!(
+                    flight.command.action,
+                    SessionAction::EndWill { publish: true, .. }
+                ) || matches!(
+                    change,
+                    SessionChange::Closed { .. }
+                        | SessionChange::Opened {
+                            retired: Some(_),
+                            ..
+                        }
+                ) {
+                    self.wills.rescan = true;
+                }
                 match change {
                     SessionChange::Opened {
                         session,

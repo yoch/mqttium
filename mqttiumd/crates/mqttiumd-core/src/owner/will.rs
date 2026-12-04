@@ -39,6 +39,15 @@ pub(super) struct State {
     read: Option<Read>,
     flight: Option<Flight>,
     deferred: Option<(OperationId, WillDeferredReason)>,
+    /// A read of the inventory from its start is owed: set when a Will
+    /// may have become Pending (the start, a session end, a retry
+    /// deadline), cleared when such a read begins. With no cursor either,
+    /// nothing is read: an idle owner reads no inventory.
+    pub(super) rescan: bool,
+    /// The one deadline at which the deferred Wills are read again: after
+    /// a fence (record 0071) or a decided refusal, one resolution delay
+    /// later, never at once.
+    retry: Option<DeadlineToken>,
 }
 impl State {
     pub(super) const fn new() -> Self {
@@ -47,15 +56,22 @@ impl State {
             read: None,
             flight: None,
             deferred: None,
+            rescan: true,
+            retry: None,
         }
+    }
+    fn owed(&self) -> bool {
+        self.rescan || self.after.is_some()
     }
     pub(super) fn has_flight(&self) -> bool {
         self.flight.is_some()
     }
     pub(super) fn deadline_is_live(&self, token: DeadlineToken) -> bool {
-        self.flight
-            .as_ref()
-            .is_some_and(|flight| flight.in_flight.deadline() == Some(token))
+        self.retry == Some(token)
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| flight.in_flight.deadline() == Some(token))
     }
 }
 #[derive(Debug)]
@@ -64,6 +80,9 @@ pub(super) enum Change {
     Page {
         next: Option<OperationId>,
         deferred: Option<(OperationId, WillDeferredReason)>,
+        /// The Will is read again from the same place.
+        again: bool,
+        retry: Option<DeadlineToken>,
     },
     Submit(Flight),
     Await {
@@ -73,7 +92,10 @@ pub(super) enum Change {
     Done {
         finished: Finished,
         deferred: bool,
+        retry: Option<DeadlineToken>,
     },
+    /// The retry deadline: the inventory is read again from its start.
+    Retry,
 }
 fn changed(change: Change) -> super::Change {
     super::Change::Will(alloc::boxed::Box::new(change))
@@ -86,6 +108,17 @@ impl Owner {
             admission_pending: self.wills.flight.is_some(),
             deferred: self.wills.deferred,
         }
+    }
+    /// Whether a read of the Will inventory is owed: the runtime asks for
+    /// one only then.
+    #[must_use]
+    pub fn will_discovery_owed(&self) -> bool {
+        self.wills.owed()
+    }
+    /// Whether `token` is a deadline of the Wills.
+    #[must_use]
+    pub fn will_deadline_is_live(&self, token: DeadlineToken) -> bool {
+        self.wills.deadline_is_live(token)
     }
     #[must_use]
     pub fn will_dispatch(&self) -> Option<(OperationId, DeadlineToken)> {
@@ -127,6 +160,7 @@ impl Owner {
     pub(super) fn plan_will_discover(&self, draft: &mut Draft) -> Result<super::Change, Stop> {
         if self.wills.read.is_some()
             || self.wills.flight.is_some()
+            || !self.wills.owed()
             || !self.lifecycle.is_empty()
             || self.pubsub.control_pending()
         {
@@ -158,6 +192,8 @@ impl Owner {
             return Ok(changed(Change::Page {
                 next: None,
                 deferred: None,
+                again: false,
+                retry: None,
             }));
         };
         if intent.state != WillState::Pending
@@ -184,22 +220,33 @@ impl Owner {
             return Ok(changed(Change::Page {
                 next: read.after,
                 deferred: None,
+                again: true,
+                retry: None,
             }));
         }
-        let defer = |reason| {
-            changed(Change::Page {
+        // A deferred Will is read again at the retry deadline; one refused
+        // for the run's limits waits for a restart with other limits.
+        let mut defer = |reason| -> Result<super::Change, Stop> {
+            let retry = if reason == WillDeferredReason::PayloadLimit {
+                None
+            } else {
+                self.retry_deadline(draft)?
+            };
+            Ok(changed(Change::Page {
                 next,
                 deferred: Some((intent.id, reason)),
-            })
+                again: false,
+                retry,
+            }))
         };
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
         if intent.spec.topic.len() > limits.max_topic_bytes as usize
             || intent.spec.payload.len() as u64 > limits.max_payload_bytes.get()
         {
-            return Ok(defer(WillDeferredReason::PayloadLimit));
+            return defer(WillDeferredReason::PayloadLimit);
         }
         if !self.receipts.control_available() {
-            return Ok(defer(WillDeferredReason::ReceiptCapacity));
+            return defer(WillDeferredReason::ReceiptCapacity);
         }
         let selected = match self.route_index.select_client(
             self.routes.as_slice(),
@@ -211,7 +258,7 @@ impl Owner {
             limits.max_targets.min(super::routing::MAX_TARGETS as u32),
         ) {
             Ok(selected) => selected,
-            Err(super::routing::Refusal::Capacity) => return Ok(defer(WillDeferredReason::Fanout)),
+            Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
             Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
         };
         let operation = self.operation(draft)?;
@@ -351,17 +398,37 @@ impl Owner {
             // A receipt cannot retire before this owner consumed its known result.
             _ => return Err(IMPOSSIBLE),
         };
+        // A refusal, a fence included, admitted nothing and the Will is
+        // still owed: it is read again, under a fresh operation, at the
+        // retry deadline (record 0071).
+        let retry = if deferred {
+            self.retry_deadline(draft)?
+        } else {
+            None
+        };
         draft.receipt_consumed = Some(operation);
         Ok(Some(changed(Change::Done {
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
             deferred,
+            retry,
         })))
+    }
+    /// A new retry deadline, one resolution delay away, unless one is
+    /// armed: it reads every deferred Will again.
+    fn retry_deadline(&self, draft: &mut Draft) -> Result<Option<DeadlineToken>, Stop> {
+        if self.wills.retry.is_some() {
+            return Ok(None);
+        }
+        self.arm_deadline(draft).map(Some)
     }
     pub(super) fn plan_will_deadline(
         &self,
         token: DeadlineToken,
         draft: &mut Draft,
     ) -> Result<Option<super::Change>, Stop> {
+        if self.wills.retry == Some(token) {
+            return Ok(Some(changed(Change::Retry)));
+        }
         let Some(flight) = self
             .wills
             .flight
@@ -389,11 +456,25 @@ impl Owner {
     }
     pub(super) fn apply_will(&mut self, change: Change) -> Result<(), CoreFault> {
         match change {
-            Change::Scan(read) => self.wills.read = Some(read),
-            Change::Page { next, deferred } => {
+            Change::Scan(read) => {
+                if read.after.is_none() {
+                    self.wills.rescan = false;
+                }
+                self.wills.read = Some(read);
+            }
+            Change::Page {
+                next,
+                deferred,
+                again,
+                retry,
+            } => {
                 self.wills.read = None;
                 self.wills.after = next;
                 self.wills.deferred = deferred;
+                self.wills.rescan |= again && next.is_none();
+                if retry.is_some() {
+                    self.wills.retry = retry;
+                }
             }
             Change::Submit(flight) => {
                 self.wills.read = None;
@@ -410,8 +491,15 @@ impl Owner {
                     flight.in_flight.answers = prev.with(effect);
                 }
             }
-            Change::Done { finished, deferred } => {
+            Change::Done {
+                finished,
+                deferred,
+                retry,
+            } => {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
+                if retry.is_some() {
+                    self.wills.retry = retry;
+                }
                 self.wills.after = flight.next;
                 self.wills.deferred =
                     deferred.then_some((flight.will, WillDeferredReason::StoreRefusal));
@@ -419,6 +507,10 @@ impl Owner {
                     self.stored_targets_committed(flight.publication, &flight.targets);
                 }
                 self.remember_finished(finished)?;
+            }
+            Change::Retry => {
+                self.wills.retry = None;
+                self.wills.rescan = true;
             }
         }
         Ok(())
@@ -852,16 +944,17 @@ mod tests {
         owner.limits.as_mut().unwrap().max_targets = 1;
         let value = intent(9);
         let read = apply(&mut owner, Input::DiscoverWills)[0].0;
+        let deferred = apply(
+            &mut owner,
+            Input::WillPage {
+                effect: read,
+                items: BoundedVec::from_slice(core::slice::from_ref(&value), 1).unwrap(),
+                next: Some(value.id),
+            },
+        );
         assert!(
-            apply(
-                &mut owner,
-                Input::WillPage {
-                    effect: read,
-                    items: BoundedVec::from_slice(core::slice::from_ref(&value), 1).unwrap(),
-                    next: Some(value.id)
-                }
-            )
-            .is_empty()
+            matches!(deferred.as_slice(), [(_, Effect::ArmDeadline { .. })]),
+            "the deferred Will has its retry deadline: {deferred:?}"
         );
         assert_eq!(
             owner.will_status().deferred,
@@ -889,13 +982,18 @@ mod tests {
         );
         assert!(!owner.will_status().reading);
         assert_eq!(owner.will_status().deferred, None);
+        assert!(!owner.will_discovery_owed());
+        assert!(
+            apply(&mut owner, Input::DiscoverWills).is_empty(),
+            "an inventory read to its end owes no other"
+        );
     }
     #[test]
     fn certain_will_refusal_does_not_mean_the_intent_is_cancelled() {
         let mut owner = world();
         let effects = page(&mut owner, &intent(9));
         let (effect, operation, _) = submitted(&effects);
-        let _ = apply(
+        let refused = apply(
             &mut owner,
             Input::StoreResult {
                 effect,
@@ -908,6 +1006,13 @@ mod tests {
         assert_eq!(
             owner.will_status().deferred,
             Some((intent(9).id, WillDeferredReason::StoreRefusal))
+        );
+        apply(
+            &mut owner,
+            Input::Deadline {
+                token: armed(&refused).unwrap(),
+                now: LogicalTime::new(100),
+            },
         );
         let next = page(&mut owner, &intent(9));
         let (_, next_operation, _) = submitted(&next);
