@@ -6967,3 +6967,179 @@ fn a_delivery_committed_offline_is_sent_on_resume_behind_a_redelivery() {
         "offline_commit_stranded_behind_a_redelivery: {resent:?}"
     );
 }
+
+/// m0 claimed and sent on CONNECTION (QoS 1, unanswered), its page item
+/// and m1's: the session's cache and store for the resume tests below.
+fn sent_and_next(owner: &mut Owner) -> (OutboundPacketId, [WorkItem; 2]) {
+    queued(owner, 0);
+    let claim = apply(owner, Input::WorkAvailable { session: TARGET });
+    let (effect, Effect::Persist { command }) = &claim[0] else {
+        panic!("claim submission")
+    };
+    let Recipe::ClaimDelivery(claimed) = command.recipe.get() else {
+        panic!("claim")
+    };
+    let claimed = *claimed;
+    let emitted = known(owner, *effect, command);
+    assert!(matches!(emitted[0].1, Effect::EmitPublish { .. }));
+    let row = DeliveryClaim {
+        operation: claimed.operation,
+        packet_id: claimed.packet_id,
+        started: false,
+        await_pubcomp: false,
+    };
+    let (_, mut item0) = recovered(0, Qos::AtLeastOnce, Some(row), b"payload");
+    item0.topic = bytes(b"topic");
+    let (_, item1) = recovered(1, Qos::AtLeastOnce, None, b"m1");
+    (claimed.packet_id, [item0, item1])
+}
+
+/// The connection `fresh` of TARGET acknowledges `packet_id`, then runs
+/// until idle; returns whether m1 (`store[1]`) was handed to it.
+fn ack_and_find_m1(
+    owner: &mut Owner,
+    fresh: ConnectionGeneration,
+    packet_id: OutboundPacketId,
+    store: &[WorkItem],
+    mut resent: Vec<Resent>,
+) -> Vec<Resent> {
+    let finished = apply(
+        owner,
+        Input::Packet {
+            connection: fresh,
+            ingress_order: 1,
+            packet: InboundPacket::Puback {
+                packet_id,
+                reason: 0,
+            },
+        },
+    );
+    run_resumed(owner, finished, store, &mut resent);
+    resent
+}
+
+fn handed(resent: &[Resent], item: &WorkItem) -> bool {
+    resent
+        .iter()
+        .any(|frame| matches!(frame, Resent::Publish { delivery: d, .. } if *d == item.delivery))
+}
+
+/// The discovery a session owes survives a second resume: m1 committed
+/// while TARGET was offline; A resumes, is handed m0 again, and closes
+/// before its PUBACK; B resumes and acknowledges m0: m1 follows, with no
+/// other traffic.
+#[test]
+fn the_discovery_owed_to_a_session_survives_a_second_resume() {
+    let mut owner = world();
+    let (packet_id, store) = sent_and_next(&mut owner);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    owner.mark_session_dirty_from(TARGET, store[1].delivery.publication);
+    let a = ConnectionGeneration::new(11);
+    resume(&mut owner, a);
+    let mut resent = Vec::new();
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    run_resumed(&mut owner, connack, &store[..1], &mut resent);
+    apply(&mut owner, Input::ConnectionClosed { connection: a });
+    let b = ConnectionGeneration::new(12);
+    resume(&mut owner, b);
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let mut resent = Vec::new();
+    run_resumed(&mut owner, connack, &store, &mut resent);
+    let resent = ack_and_find_m1(&mut owner, b, packet_id, &store, resent);
+    assert!(
+        handed(&resent, &store[1]),
+        "discovery_lost_on_second_resume: {resent:?}"
+    );
+}
+
+/// The discovery a connected session owes survives its disconnection: m1
+/// is committed while m0, sent, fills TARGET's Receive Maximum of 1; the
+/// connection closes; the session resumes and acknowledges m0: m1
+/// follows.
+#[test]
+fn the_discovery_owed_to_a_connected_session_survives_its_disconnection() {
+    let mut owner = world();
+    owner.pubsub.connections.as_mut_slice()[0].receive_maximum = 1;
+    let (packet_id, store) = sent_and_next(&mut owner);
+    owner.mark_session_dirty_from(TARGET, store[1].delivery.publication);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    let fresh = ConnectionGeneration::new(11);
+    resume(&mut owner, fresh);
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let mut resent = Vec::new();
+    run_resumed(&mut owner, connack, &store, &mut resent);
+    let resent = ack_and_find_m1(&mut owner, fresh, packet_id, &store, resent);
+    assert!(
+        handed(&resent, &store[1]),
+        "discovery_lost_on_disconnection: {resent:?}"
+    );
+}
+
+/// A completion that marks every session dirty (a Will, a retained
+/// QoS 0 replay: `mark_all_sessions_dirty`) reaches an offline session:
+/// it resumes, is handed m0 again, acknowledges it, and m1 follows.
+#[test]
+fn a_completion_for_every_session_reaches_an_offline_session() {
+    let mut owner = world();
+    let (packet_id, store) = sent_and_next(&mut owner);
+    apply(
+        &mut owner,
+        Input::ConnectionClosed {
+            connection: CONNECTION,
+        },
+    );
+    owner.mark_all_sessions_dirty(true);
+    let fresh = ConnectionGeneration::new(11);
+    resume(&mut owner, fresh);
+    let connack = apply(&mut owner, Input::WorkAvailable { session: TARGET });
+    let mut resent = Vec::new();
+    run_resumed(&mut owner, connack, &store, &mut resent);
+    let resent = ack_and_find_m1(&mut owner, fresh, packet_id, &store, resent);
+    assert!(
+        handed(&resent, &store[1]),
+        "offline_session_missed_a_completion: {resent:?}"
+    );
+}
+
+/// A delivery shard keeps no detached discovery: a session it has no row
+/// for, notified then retired, leaves nothing behind, whatever their
+/// number.
+#[test]
+fn a_shard_keeps_no_discovery_for_sessions_it_never_attached() {
+    let mut owner = world();
+    for id in 100..164 {
+        owner.shard_notify_dirty(SessionId::new(id), true);
+        owner.shard_retire_session(SessionId::new(id)).unwrap();
+    }
+    assert!(owner.pubsub.discovery_owed.is_empty());
+}
+
+/// A recovery whose only row awaits its PUBCOMP reads nothing: the
+/// PUBREL needs no bytes.
+#[test]
+fn a_pubrel_only_recovery_reads_no_page() {
+    let claim = DeliveryClaim {
+        operation: OperationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            OperationSeq::new(100),
+        ),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        started: false,
+        await_pubcomp: true,
+    };
+    let (fact, item) = recovered(0, Qos::ExactlyOnce, Some(claim), b"m0");
+    let mut owner = world_recovered(8, &[fact]);
+    assert_eq!(reads_until_idle(&mut owner, &[item]), 0);
+}
