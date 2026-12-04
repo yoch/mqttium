@@ -937,12 +937,10 @@ fn a_refused_claim_of_an_expired_copy_lets_the_next_delivery_go() {
 
 /// A Will whose publication command was withheld, then fenced by its
 /// resolution, is published while the run lasts (MQTT-3.1.2-8, ADR 0034).
-/// The product finds the deferred Will again by its 100 ms Will discovery,
-/// which arms no timer: the campaign's drain, which advances only to armed
-/// timers, stops first. It passes once a deferred Will has a retry deadline
-/// of its own.
+/// The deferred Will has a retry deadline of its own, one resolution delay
+/// later, to which the drain advances; the product no longer reads the
+/// Will inventory periodically.
 #[test]
-#[ignore = "depends on a retry deadline for a deferred Will: the drain does not model the 100 ms Will discovery"]
 fn a_fenced_will_publication_is_published_before_the_stop() {
     let spec = Spec {
         undecided: true,
