@@ -4079,9 +4079,16 @@ impl Owner {
             return Err(IMPOSSIBLE);
         };
         // A fenced release kept for its reissue is finished: a late answer
-        // of it is judged as such.
+        // of it is judged as such, by the phase and the answers its slot
+        // holds, whether or not the finished history still holds it.
         if in_flight.phase == CommandPhase::RejectedCertain {
-            return self.plan_late_result(effect, operation, reply);
+            let kept = Finished::new(
+                operation,
+                in_flight.answers.clone(),
+                CommandPhase::RejectedCertain,
+                None,
+            );
+            return self.judge_late_result(&kept, effect, operation, reply);
         }
         // Only the effects emitted for this operation answer it. The answer
         // to a resolution the owner no longer retains is absorbed: the next
@@ -4291,6 +4298,19 @@ impl Owner {
         let Some(known) = known else {
             return Ok(Change::Nothing);
         };
+        self.judge_late_result(known, effect, operation, reply)
+    }
+
+    /// Judges a late answer of `known`, an operation that finished: one
+    /// it did not ask for is absorbed, one that contradicts how it
+    /// finished is a fault.
+    fn judge_late_result(
+        &self,
+        known: &Finished,
+        effect: EffectId,
+        operation: OperationId,
+        reply: &StoreReply,
+    ) -> Result<Change, Stop> {
         if !known.answers.names(effect) {
             return Ok(Change::Nothing);
         }
