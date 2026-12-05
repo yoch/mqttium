@@ -930,7 +930,8 @@ fn serve_single_owner(
     Ok(())
 }
 
-/// `run_inner_with` for a run whose stop no signal handler raises.
+/// `run_inner_with` for a run whose stop no signal handler raises (tests).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_inner(
     listen: &SocketAddr,
