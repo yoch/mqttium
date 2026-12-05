@@ -1,7 +1,7 @@
 {
   "module": "MReactorWake.tla",
   "status": "refinement",
-  "summary": "How a thread gets a reactor thread to run a task (net/reactor.rs): Link::notify marks `dirty` once and pushes a Run message, Shared::send records a wake-up debt and pays it unless a hold is active, Shared::release clears the hold and then pays, and the reactor sets `sleeping`, re-checks its queue, then polls; every published frame is taken without readiness, tick or timeout once the holds are released. In the default single-owner runtime the core thread alone sends and holds, and releases at the end of each pass. With --delivery-shards K >= 1 the shard workers hold as well and, since the validation of the lot 10 head, release before they wait. At 9dfd568 a shard kept its hold through its wait: no invariant was broken, but the release the liveness property assumes came as late as the timeout of that wait (hold-kept-liveness, kept as the counterexample of that behaviour).",
+  "summary": "How a thread gets a reactor thread to run a task (net/reactor.rs): Link::notify marks `dirty` with who asked the run (ASKED, or the mark of a producer asking under its own hold) and pushes a Run message, or pushes one of its own when it finds another producer's held mark; Shared::send records a wake-up debt and pays it unless the sending thread itself holds; Shared::release pays what its thread's sends owe; the reactor sets `sleeping`, re-checks its queue, then polls with no timeout. Every published frame is taken without readiness, tick or timeout once the holds are released, and a frame published by a producer that holds nothing is taken without any release (NonHolderFrameTaken). The released behaviour (HoldScope global, DirtyScope flag: one `held` flag per reactor for every holder, a boolean `dirty`) violates it, and so does the intermediate state with a per-thread hold and a boolean `dirty`; with the reactor's poll unbounded since fecd9445 this kept a coordinator frame unsent while a delivery shard held its pass. hold-kept-liveness keeps the counterexample of a holder that keeps its own hold.",
   "issues": [
     648
   ],
@@ -25,9 +25,21 @@
     {
       "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
       "test": "an_idle_shard_waits_without_holding_the_reactors_wake_ups"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
+      "test": "a_hold_of_another_thread_does_not_defer_a_signal"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
+      "test": "a_run_asked_under_another_threads_hold_does_not_absorb_a_signal"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/sharded_faults.rs",
+      "test": "a_puback_routed_before_a_disconnect_survives_a_later_failed_publish"
     }
   ],
-  "not_replayed": "The lost-message counterexamples (mut-*) need a chosen schedule of two or three threads; no deterministic test replays them. The two debt mutants need a second sending thread beside the one that holds, which the default runtime does not have. The premise of hold-kept-liveness, a holder that waits with its hold, is replayed by an_idle_shard_waits_without_holding_the_reactors_wake_ups, which fails on 9dfd568; the delay it caused is not measured. The cited tests show a notification running an idle task once, a held wake-up given at the release, and an idle task resting, on real threads.",
+  "not_replayed": "The lost-message counterexamples (mut-*) need a chosen schedule of two or three threads; no deterministic test replays them. The two debt mutants (mut-debt-read-before-release, mut-hold-read-before-debt) are mutants of the released global flag, checked with HoldScope global: with a per-thread hold the order of the debt and the hold is the program order of one thread. The premise of hold-kept-liveness, a holder that waits with its hold, is replayed by an_idle_shard_waits_without_holding_the_reactors_wake_ups, which fails on 9dfd568. The two released-behaviour counterexamples of NonHolderFrameTaken are replayed on real threads, a hold kept by one thread while another notifies: a_hold_of_another_thread_does_not_defer_a_signal (global flag, fails at 5d0f89ab) and a_run_asked_under_another_threads_hold_does_not_absorb_a_signal (boolean dirty, fails at 806cb1aa), and in the runtime by a_puback_routed_before_a_disconnect_survives_a_later_failed_publish (fails from fecd9445 to 5d0f89ab).",
   "configs": [
     {
       "config": "MReactorWake-safety.cfg",
@@ -36,6 +48,7 @@
         "TypeOK",
         "LaneBounded",
         "RunOnce",
+        "RunsBounded",
         "DirtyHasRun",
         "NoStrandedFrame",
         "DebtHasPayer",
@@ -49,6 +62,7 @@
         "TypeOK",
         "LaneBounded",
         "RunOnce",
+        "RunsBounded",
         "DirtyHasRun",
         "NoStrandedFrame",
         "DebtHasPayer",
@@ -62,6 +76,7 @@
         "TypeOK",
         "LaneBounded",
         "RunOnce",
+        "RunsBounded",
         "DirtyHasRun",
         "NoStrandedFrame",
         "DebtHasPayer",
@@ -82,6 +97,50 @@
       "config": "MReactorWake-hold-kept-liveness.cfg",
       "expect": "liveness",
       "property": "EveryFrameTaken"
+    },
+    {
+      "config": "MReactorWake-safety-released.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "LaneBounded",
+        "RunOnce",
+        "RunsBounded",
+        "DirtyHasRun",
+        "NoStrandedFrame",
+        "DebtHasPayer",
+        "NoLostWake"
+      ]
+    },
+    {
+      "config": "MReactorWake-released-hold-kept-liveness.cfg",
+      "expect": "liveness",
+      "property": "NonHolderFrameTaken"
+    },
+    {
+      "config": "MReactorWake-global-hold-kept-liveness.cfg",
+      "expect": "liveness",
+      "property": "NonHolderFrameTaken"
+    },
+    {
+      "config": "MReactorWake-thread-hold-kept-liveness.cfg",
+      "expect": "pass",
+      "property": "NonHolderFrameTaken"
+    },
+    {
+      "config": "MReactorWake-dirty-flag-hold-kept-liveness.cfg",
+      "expect": "liveness",
+      "property": "NonHolderFrameTaken"
+    },
+    {
+      "config": "MReactorWake-dirty-owner-hold-kept-liveness.cfg",
+      "expect": "pass",
+      "property": "NonHolderFrameTaken"
+    },
+    {
+      "config": "MReactorWake-reach-foreign-mark.cfg",
+      "expect": "violation",
+      "invariant": "NoForeignMarkWitness"
     },
     {
       "config": "MReactorWake-reach-wake-of-blocked.cfg",

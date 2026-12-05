@@ -32,7 +32,10 @@ the models were not extended to them:
 - `MReactorWake`: the shard workers send to the reactors and hold as well,
   and release their hold before they wait. At `9dfd568` a shard kept it
   through its wait; the section "A hold kept through a wait" below says
-  what that broke and how it is checked now.
+  what that broke and how it is checked now. Up to 5d0f89ab a shard's hold
+  deferred the sends of the coordinator as well; the section "A signal
+  deferred by another thread's hold" says what that broke once the poll
+  had no timeout.
 - `MLaneOwed`: the acknowledgements of a subscriber (PUBACK, PUBREC,
   PUBCOMP) and the write receipts of frames a shard emitted do not take
   the lanes of the model. They go to the `ShardInbox` of the shard, under
@@ -53,8 +56,8 @@ python ../tools/formal/run_tlc.py --models-dir models/reactor-wake --list
 python ../tools/formal/run_tlc.py --models-dir models/reactor-wake
 ```
 
-53 configurations, the whole directory in about a minute and a half; the
-largest explores 52,150 states.
+60 configurations; the largest explore 520,225 states (`safety` and
+`dirty-owner-hold-kept-liveness` of MReactorWake).
 
 ## MWake
 
@@ -149,67 +152,115 @@ again. The passing and `reach-` configurations take one value per pass
 
 ## MReactorWake
 
-`ConnCore::try_send_outgoing` publishes a frame, then `Link::notify` marks
-the link with `dirty.swap(true)` and, when it was clear, `Shared::send`
-pushes `Message::Run`, records a debt with `owing.store(true)`, and calls
-`kick` unless `held` reads set. `Shared::kick` takes the debt with
-`owing.swap(false)` and, if it took one, wakes the mio waker when
-`sleeping` reads set. `Reactors::hold` sets `held` on every reactor thread
-(`Shared::hold`); the drop of its guard calls `Shared::release`, which
-clears `held` and then calls `kick`. `Runtime::turn` holds for the length
-of one pass, so each reactor thread is woken once per pass. The reactor
+`ConnCore::try_send_outgoing` publishes a frame, then `Link::notify`
+reads `dirty`. A link not marked is marked with a compare-and-swap that
+writes who asks the run: `ASKED` for a thread that holds nothing, or the
+mark of the thread (`thread_mark`) when it holds the pool. On success, or
+when the mark it finds is neither `ASKED` nor its own, it calls
+`Link::ask_run`: `Shared::send` pushes `Message::Run`, records a debt with
+`owing.store(true)`, and calls `kick` unless the sending thread itself
+holds the pool (the thread-local `HOLDING`). `Shared::kick` takes the debt
+with `owing.swap(false)` and, if it took one, wakes the mio waker when
+`sleeping` reads set. `Reactors::hold` marks the pool in `HOLDING` for its
+thread; the drop of its guard restores the outer hold and calls
+`Shared::release`, which kicks. `Runtime::turn` and
+`DeliveryShardWorker::pass` hold for the length of one pass, so each
+reactor thread is woken once per pass for that thread's sends. The reactor
 takes its queue (`Shared::take`), clears `dirty` for each `Run` before it
 queues the task, runs the tasks, and in `Shared::sleep` sets `sleeping`,
 looks at its queue again, polls with a zero timeout if a message is
-there, and clears `sleeping`.
+there, and otherwise with no timeout when no task holds a deadline
+(since fecd9445), and clears `sleeping`.
+
+Two constants select the predicates. `HoldScope = "thread"` is the hold
+above; `"global"` is the released one, one `held` flag per reactor thread
+set by every hold, cleared by every release and read by every send.
+`DirtyScope = "owner"` is the mark above; `"flag"` is the released
+boolean, which any mark satisfies. The released behaviour, up to 5d0f89ab,
+is `global` with `flag`; `thread` with `flag` is the state between the two
+fixes (806cb1aa); the current code is `thread` with `owner`. Every
+configuration names both.
 
 Modelled: several links on one reactor thread, several producers of which
 some hold, every producer step from the publication to the wake, the hold
 and its release, the seven reactor steps, the waker as one bit a poll
-consumes. `held` is one flag whoever holds, as in the code: the release of
-one holder ends the hold of all (`safety-two-holders`).
+consumes. The load of `dirty` and its compare-and-swap are two steps: a
+notification decides on a marked value it read even if the reactor clears
+it before the decision.
 
 Abstracted away: socket readiness, the tick of a waiting task and the
 timeout of the poll are absent, so a frame that would need one of them is
-a violation here. A hold is released under fairness: the model assumes it
-lasts one pass of its producer, which is what `Runtime::turn` does. A
-message queued under a hold waits for the release or, in the code, for
-the reactor's next timeout if that comes first; only the release is in
-the model. One reactor thread stands for the pool: `hold` and its release
-go over each thread in turn with the same two steps. A turn of a task is
-one step that takes every frame of its lane. `Register` and `Stop`, the
-fairness bound `TURNS`, panics, and a reactor thread that left its loop
-(`dead`, `Shared::abandon`) are absent.
+a violation here; since fecd9445 the code has no such timeout either when
+no task holds a deadline. `FairSpec` releases every hold, which is what
+`Runtime::turn` and `DeliveryShardWorker::pass` do; `FairSpecHoldKept`
+lets a holder keep its hold for ever, as a pass held up inside its hold
+does (a test's `ShardTest::Hold`). One reactor thread stands for the pool:
+`hold` and its release go over each thread in turn with the same two
+steps. A turn of a task is one step that takes every frame of its lane.
+`Register` and `Stop`, the fairness bound `TURNS`, panics, a reactor
+thread that left its loop (`dead`, `Shared::abandon`), nested holds and
+several pools are absent.
 
 | Property | Meaning |
 | - | - |
-| `RunOnce`, `DirtyHasRun` | A marked link has exactly one `Run` on its way: `notify` is idempotent until the task runs, and the queue is bounded by the number of links. |
+| `RunOnce`, `RunsBounded`, `DirtyHasRun` | A marked link has a `Run` on its way. With the boolean mark it has exactly one and the queue is bounded by the number of links (`RunOnce`); with the owner's mark a notification that finds another producer's held mark asks one of its own, and the runs on their way are bounded by the frames published (`RunsBounded`). |
 | `NoStrandedFrame` | A frame in a lane has a `Run` queued or taken, its task in `ready`, or a producer still notifying. |
 | `DebtHasPayer` | A recorded debt has someone who will pay it: a producer between its record and its look at the hold, a kick that has not taken the debt yet, or a live hold. |
 | `NoLostWake` | A reactor blocked in its poll with a message in its queue has a wake on its way: a kick that took the debt, a producer that has not settled its debt, or a debt with a payer. |
 | `EveryFrameTaken` | Under weak fairness of the reactor, of the steps that finish a notification and of the release of a hold, every published frame is taken. |
+| `NonHolderFrameTaken` | Under `FairSpecHoldKept`, with no release assumed: every frame published by a producer outside `Holders`, which notifies with no hold of its own, is taken. |
 
 | Mutant | Change | Counterexample |
 | - | - | - |
 | `mut-check-before-push` | The producer reads `sleeping` before it pushes its message. | It reads clear; the reactor sets `sleeping`, finds its queue empty and blocks; the message is pushed with no wake. |
 | `mut-poll-without-recheck` | The reactor polls right after it set `sleeping`. | A producer pushed and read `sleeping` clear just before; nothing ends the poll. |
 | `mut-clear-dirty-after-run` | `dirty` is cleared after the tasks ran. | A frame published after its task took its turn finds the link still marked and sends nothing; the mark is then erased. |
-| `mut-debt-read-before-release` | The release kicks, then clears `held`. | The kick finds no debt; a second producer pushes, records its debt and reads `held` still set; the hold is then cleared and nobody pays. |
-| `mut-hold-read-before-debt` | `send` reads `held` before it records the debt. | It reads the hold set; the holder releases and its kick finds no debt; the debt is recorded after, with no hold left to pay it. |
+| `mut-debt-read-before-release` (released `global` hold) | The release kicks, then clears `held`. | The kick finds no debt; a second producer pushes, records its debt and reads `held` still set; the hold is then cleared and nobody pays. |
+| `mut-hold-read-before-debt` (released `global` hold) | `send` reads `held` before it records the debt. | It reads the hold set; the holder releases and its kick finds no debt; the debt is recorded after, with no hold left to pay it. |
 
 Each mutant has a safety and a liveness configuration. The two debt
-mutants lose a message only when a second thread sends while another
-holds: with one sending thread the steps of `send` and of the release
-cannot interleave. In the default runtime the core thread is the only one
-that sends and holds, so the order the code keeps is a margin there. It
-is needed as soon as two threads share a pool: the unit tests of the
-crate do through `Reactors::shared`, and so do the shard workers of the
-sharded mode.
+mutants are mutants of the released `global` hold and are checked with
+it: they lose a message only when a second thread sends while another
+holds. With the per-thread hold, a send reads only its own thread's hold
+and the release is a later step of that same thread, so the order of the
+debt and the hold within `send` and within the release no longer decides
+anything; `safety` and `safety-two-holders` check the current order.
+`safety-released` checks the released `global`/`flag` protocol against
+the same invariants, which it satisfies.
 
 The `reach-` configurations show a wake of a blocked reactor, the re-check
 of the queue saving a message whose producer read `sleeping` clear, a
-coalesced notification, a second `Run` sent while the tasks run, and a
-message queued under a hold whose wake-up is given at the release.
+coalesced notification, a second `Run` sent while the tasks run, a
+message queued under a hold whose wake-up is given at the release, and
+(`reach-foreign-mark`) a producer that holds nothing finding the mark
+another producer set under its hold and pushing a `Run` of its own.
+
+### A signal deferred by another thread's hold
+
+No invariant names this defect: `DebtHasPayer` and `NoLostWake` count a
+live hold as a payer whoever holds, and say nothing of how long it lives.
+It is a liveness defect once the poll has no timeout and a holder can be
+held up inside its hold. `NonHolderFrameTaken` states the rule: a signal
+published by a thread that holds nothing is served without any release.
+
+| Configuration | Constants | Outcome | Counterexample or meaning |
+| - | - | - | - |
+| `released-hold-kept-liveness` | `global`, `flag` | violated | Producer 1 takes its hold and keeps it. Producer 2 publishes, marks the link, pushes its `Run`, records its debt and reads `held` set: it leaves the wake-up to a release that never comes, and the reactor stays blocked. |
+| `global-hold-kept-liveness` | `global`, `owner` | violated | The global flag alone, with the current mark: the same counterexample, producer 2's compare-and-swap writes `ASKED` and its send still reads `held` set. |
+| `thread-hold-kept-liveness` | `thread`, `owner` | passes | The same shape with the current predicates: producer 2 holds nothing and kicks after its push. |
+| `dirty-flag-hold-kept-liveness` | `thread`, `flag` | violated | Producer 1, under its kept hold, publishes, marks the link and pushes a `Run` whose wake-up its hold defers. Producer 2 publishes, finds the link marked and sends nothing: its frame waits for producer 1's release. |
+| `dirty-owner-hold-kept-liveness` | `thread`, `owner` | passes | Two frames per producer: producer 2 finds producer 1's mark, not `ASKED` nor its own, and asks a run of its own, which it wakes. |
+
+The replays on real threads keep a hold on one thread while another
+notifies: `a_hold_of_another_thread_does_not_defer_a_signal` fails on
+5d0f89ab (the `global` flag) and
+`a_run_asked_under_another_threads_hold_does_not_absorb_a_signal` fails
+on 806cb1aa (the boolean `dirty`), both in `net/reactor.rs`. In the
+runtime, `a_puback_routed_before_a_disconnect_survives_a_later_failed_publish`
+(`runtime_tests/sharded_faults.rs`) failed alone on every run from
+fecd9445 to 5d0f89ab: a delivery shard held up by `ShardTest::Hold`
+inside its pass kept the coordinator's PUBACK to another client unsent
+until that client's Keep Alive closed it.
 
 ### A hold kept through a wait
 
@@ -224,9 +275,9 @@ could not place. The hold ended when that wait returned.
 What this broke, in the terms of the model:
 
 - **No invariant.** `DebtHasPayer` and `NoLostWake` count a live hold as
-  a payer and say nothing of how long it lives. `Shared::release` clears
-  the hold before it reads the debt, whoever set the hold, and every
-  release kicks: no wake-up was lost.
+  a payer and say nothing of how long it lives. In the code of that time
+  `Shared::release` cleared the hold before it read the debt, whoever set
+  the hold, and every release kicked: no wake-up was lost.
 - **The premise of `EveryFrameTaken`.** The property is checked under
   weak fairness of the release, which the shard discharged only by the
   timeout of its wait. The configuration `hold-kept-liveness` checks the
@@ -441,8 +492,13 @@ notified wait refused for coverage only.
 the alert), `Wake::take`, `try_recv`, `drain_into_deque`, `try_send_drain`,
 the blocking `send`, a time-out or a spurious return of the condvar
 (refused, not accepted), a pass that leaves residue (PassBudget is above
-the values), the runtime's loops that wait on a `Wake`; MReactorWake (held
-debt, the dirty flag, the poll's re-check) and MLaneOwed (both send
+the values), the runtime's loops that wait on a `Wake`, the end of a lane
+(since db3a8a4f the drop of its last sender, `LaneSender::drop`, sets
+`has_items` and signals the consumer: MWake does not model it, and the
+fixture keeps a third sender until after `Final`, so that no producer's
+drop ends the lane inside the run); MReactorWake (the
+per-thread hold and its debt, the owner's mark in `dirty`, the poll's
+re-check) and MLaneOwed (both send
 attempts) have no trace check.
 
 ## Correspondence
@@ -450,19 +506,20 @@ attempts) have no trace check.
 | Model action | Module | Code | Replay |
 | - | - | - | - |
 | `ProducerPublish` | `MWake`, `MReactorWake` | `Signalled::try_send` before its `wake` (`wake.rs`); the enqueue of `ConnCore::try_send_outgoing` before its `notify` (`net.rs`) | `no_published_item_waits_for_the_timeout` (`wake.rs`), a stress run; `a_publication_is_delivered_without_waiting_for_a_timer` (`tests/reactor_wake.rs`) on the executable |
-| `ProducerSwap` | `MWake`, `MReactorWake` | `pending.swap(true)` in `Wake::wake`; `dirty.swap(true)` in `Link::notify` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` (two signals, one consumed); `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked` (two notifications, at most two turns) |
+| `ProducerSwap` | `MWake`, `MReactorWake` | `pending.swap(true)` in `Wake::wake`; `dirty.load()` and the decision on a marked link in `Link::notify` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` (two signals, one consumed); `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked` (two notifications, at most two turns); `a_run_asked_under_another_threads_hold_does_not_absorb_a_signal` (another producer's held mark) |
+| `ProducerCas` | `MReactorWake` | `dirty.compare_exchange(0, mark)` in `Link::notify`, the mark from `HOLDING` and `thread_mark` | `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked`; `a_run_asked_under_another_threads_hold_does_not_absorb_a_signal` (the holder's mark) |
 | `ProducerNotify` | `MWake` | lock, `notify_one`, unlock in `Wake::wake` | `a_signal_from_another_thread_ends_the_wait_early` |
 | `ProducerLate` | `MWake` | None: only the mutant `WakeBeforePublish` reaches it | No deterministic replay: the counterexample needs a chosen thread schedule |
 | `ConsumerPass` | `MWake` | `runtime.turn()`, the `progress` counter and `Runtime::after_pass` (with `Runtime::settled`) in `run_inner`; the request lanes of the worker loop in `writer.rs` | `no_published_item_waits_for_the_timeout`; the guard of the settled wait: `a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait` and `a_message_expiry_page_left_eligible_is_started_before_a_wait` (`runtime_tests/settled_wait.rs`) |
 | `ConsumerClear` | `MWake` | None: only the mutant `ClearAfterPass` reaches it (`Wake::take` exists and is not called by the loops) | No deterministic replay |
 | `ConsumerLock`, `ConsumerCheck` | `MWake` | `lock.lock()` and `pending.swap(false)` in `Wake::wait` | `a_signal_raised_before_the_wait_is_consumed_without_waiting` |
 | `ConsumerRelock` | `MWake` | The return of `ready.wait_timeout` in `Wake::wait` | `a_signal_from_another_thread_ends_the_wait_early` |
-| `ProducerHold` | `MReactorWake` | `Reactors::hold`: `Shared::hold`, `held.store(true)`; `hold_wakes` of `net.rs`, called by `Runtime::turn` | `a_held_wake_up_is_given_when_the_hold_ends` (`net/reactor.rs`) |
+| `ProducerHold` | `MReactorWake` | `Reactors::hold`: the thread-local `HOLDING` set to the pool (released: `held.store(true)`); `hold_wakes` of `net.rs`, called by `Runtime::turn` and `DeliveryShardWorker::pass` | `a_held_wake_up_is_given_when_the_hold_ends`; `a_hold_of_another_thread_does_not_defer_a_signal` (`net/reactor.rs`) |
 | `ProducerPreload` | `MReactorWake` | None: only the mutant `CheckBeforePush` reaches it | No deterministic replay |
-| `ProducerPush`, `ProducerOwe`, `ProducerReadHeld` | `MReactorWake` | `Shared::send`: push under the queue lock, `owing.store(true)`, `held.load()` | `a_held_wake_up_is_given_when_the_hold_ends`: a notification under a hold; the lost-message interleavings have no deterministic replay |
-| `ProducerRelease` | `MReactorWake` | The drop of the guard of `Reactors::hold`: `Shared::release`, `held.store(false)`, then `kick` | `a_held_wake_up_is_given_when_the_hold_ends`; no holder waits before its release: `an_idle_shard_waits_without_holding_the_reactors_wake_ups` (`hold-kept-liveness` is the earlier behaviour) |
+| `ProducerPush`, `ProducerOwe`, `ProducerReadHeld` | `MReactorWake` | `Link::ask_run`, `Shared::send`: push under the queue lock, `owing.store(true)`, `HOLDING.get() != self.pool` (released: `held.load()`) | `a_held_wake_up_is_given_when_the_hold_ends`: a notification under a hold; `a_hold_of_another_thread_does_not_defer_a_signal`: a send that holds nothing while another thread holds; the lost-message interleavings have no deterministic replay |
+| `ProducerRelease` | `MReactorWake` | The drop of the guard of `Reactors::hold` (`Held`): `HOLDING` restored (released: `held.store(false)`), then `Shared::release`, which kicks | `a_held_wake_up_is_given_when_the_hold_ends`; no holder waits before its release: `an_idle_shard_waits_without_holding_the_reactors_wake_ups` (`hold-kept-liveness` is the earlier behaviour) |
 | `ProducerKick`, `ProducerLoad`, `ProducerWake` | `MReactorWake` | `Shared::kick`: `owing.swap(false)`, `sleeping.load()`, `waker.wake()` | `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked`; `a_held_wake_up_is_given_when_the_hold_ends` |
-| `ProducerUnhold` | `MReactorWake` | None: only the mutant `DebtReadBeforeRelease` reaches it | No deterministic replay: it needs a second sending thread |
+| `ProducerUnhold` | `MReactorWake` | None: only the mutant `DebtReadBeforeRelease` of the released `global` hold reaches it | No deterministic replay: it needs a second sending thread |
 | `ReactorTake`, `ReactorHandle` | `MReactorWake` | `Shared::take` and the `Message::Run` arm of `run` | `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked` |
 | `ReactorRun` | `MReactorWake` | The `ready` loop of `run` and `Driven::turn` | `a_task_runs_on_readiness_and_rests_between_events` |
 | `ReactorLateClear` | `MReactorWake` | None: only the mutant `ClearDirtyAfterRun` reaches it | No deterministic replay |
