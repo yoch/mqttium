@@ -284,3 +284,33 @@ fn a_connect_with_a_will_is_opened_before_a_wait() {
         assert_eq!(read_frame(&mut client).0, 0x20);
     });
 }
+
+/// A packet refused for want of receipt slots asks for receipt maintenance
+/// in a pass that applied nothing: the pass queues `MaintainReceipts` after
+/// its drain. Nothing announces that input, so the pass must be followed
+/// by another, not by a wait: with the tick, maintenance came a tick late;
+/// without it, never.
+#[test]
+fn maintenance_queued_by_a_pass_without_progress_is_taken_before_a_wait() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        runtime.receipt_pressure_blocked = true;
+        runtime.maintenance_needed = true;
+        let before = runtime.progress;
+        let now = Instant::now();
+        runtime.turn_at(now).unwrap();
+        assert_eq!(runtime.progress, before, "the pass applied nothing");
+        assert!(
+            runtime
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::MaintainReceipts)),
+            "the pass queued the maintenance"
+        );
+        let end = runtime.after_pass(true, true, now);
+        assert!(
+            end.is_none(),
+            "a queued maintenance waits for a signal nothing raises: {end:?}"
+        );
+    });
+}
