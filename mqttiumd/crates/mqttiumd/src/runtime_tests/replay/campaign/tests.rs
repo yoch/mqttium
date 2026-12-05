@@ -1048,3 +1048,29 @@ fn an_end_lost_at_a_crash_like_stop_is_resumed() {
         );
     }
 }
+
+/// Model `MReadyWork`, `mut-keep-flag-after-pop`, replayed by kept seeds
+/// of the pubsub family (`s6-uniform/6`, no fault, seed 0), K = 0 and
+/// K = 2: the pop of a work turn leaves the session's once-only flag set,
+/// so the next report of the session queues no turn. The checker of
+/// stranded work reads the turn in the lanes and reports the session; a
+/// checker that took the flag for a turn would see nothing. The same
+/// seeds run clean without the defect.
+#[test]
+fn a_work_flag_left_set_with_no_turn_behind_it_is_reported_as_stranded() {
+    for k in [0, 2] {
+        let spec = spec(Family::PubSub, k, false);
+        let clean = run_seed(spec, 0, Mutant::None);
+        assert!(
+            clean.failures.is_empty(),
+            "k={k}: fails with no defect: {:?}",
+            clean.failures
+        );
+        let planted = run_seed(spec, 0, Mutant::KeepWorkFlagAfterPop);
+        assert!(
+            planted.failures.iter().any(|f| f.contains("stranded work")),
+            "k={k}: a flag with no turn behind it is not reported: {:?}",
+            planted.failures
+        );
+    }
+}

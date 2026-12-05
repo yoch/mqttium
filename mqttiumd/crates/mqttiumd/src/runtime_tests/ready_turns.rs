@@ -1,0 +1,177 @@
+//! Work turns of the coordinator's adapter (`--delivery-shards 0`), as the
+//! model `MReadyWork` (`models/ready-deadline`) states them.
+//!
+//! `reach-shared-slot`: two sessions made sendable by one report and one
+//! place of room in the ordinary lane. The first rearmed gets the place,
+//! the other is parked in `pending_work`; the place that returns serves the
+//! parked one, without another report, scan or client packet. The step that
+//! names both sessions is stood in for by the owner's steps of their two
+//! PUBACKs and of the store's two finishes, applied without the adapter,
+//! then the adapter's fold over the names (`Runtime::rearm_ready_work` once
+//! per session), as the model's `StepSweep` and `RearmAll` do.
+use super::*;
+
+/// A connected client with no Keep Alive, a session that outlives its
+/// connections and a Receive Maximum of one.
+fn one_slot_subscriber(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut client) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        receive_maximum: 1,
+        ..connect_packet(client_id)
+    };
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut client).0, 0x20, "CONNACK");
+    runtime
+        .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+        .unwrap();
+    assert_eq!(served_frame(runtime, &mut client).0, 0x90, "SUBACK");
+    (generation, client)
+}
+
+/// The payload of the QoS 1 PUBLISH `client` reads, and its packet
+/// identifier.
+fn delivered(runtime: &mut Runtime<'_>, client: &mut TcpStream) -> (u8, [u8; 2]) {
+    let (kind, body) = served_frame(runtime, client);
+    assert_eq!(kind & 0xf0, 0x30, "a PUBLISH");
+    let at = 2 + usize::from(body[1]);
+    (*body.last().unwrap(), [body[at], body[at + 1]])
+}
+
+#[test]
+fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
+    with_runtime(128, |runtime, _| {
+        let (a_generation, mut a) = one_slot_subscriber(runtime, b"shared-slot-a");
+        let (b_generation, mut b) = one_slot_subscriber(runtime, b"shared-slot-b");
+        let a_session = runtime.peers[&a_generation].session.unwrap();
+        let b_session = runtime.peers[&b_generation].session.unwrap();
+        let (publisher, mut publishing) = connected(runtime, b"shared-slot-publisher");
+        for (packet_id, payload) in [(1u8, b'1'), (2, b'2')] {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b't', 0, packet_id, 0, payload])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
+        }
+        // Each window holds m1; m2 waits behind it.
+        let (first_a, a_id) = delivered(runtime, &mut a);
+        let (first_b, b_id) = delivered(runtime, &mut b);
+        assert_eq!((first_a, first_b), (b'1', b'1'));
+        until(runtime, |r| {
+            !r.inputs
+                .iter()
+                .any(|input| matches!(input, Input::WorkAvailable { .. }))
+                && r.pending_work.is_empty()
+        });
+        assert!(!runtime.owner.has_ready_work(a_session));
+        assert!(!runtime.owner.has_ready_work(b_session));
+        // Both PUBACKs are read, then stepped by the owner alone: both
+        // windows are free, m2 is sendable for both, no turn is queued.
+        a.write_all(&[0x40, 2, a_id[0], a_id[1]]).unwrap();
+        b.write_all(&[0x40, 2, b_id[0], b_id[1]]).unwrap();
+        read_until(runtime, |r| r.ack_inputs.len() == 2);
+        let acks: Vec<Input> = runtime.ack_inputs.drain(..).collect();
+        for ack in acks {
+            let outcome = runtime.owner.step(
+                ack,
+                TurnGrant {
+                    work_limit: WorkUnits::new(65536),
+                },
+            );
+            assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+        }
+        runtime.prune_outgoing_bindings();
+        runtime.dispatch().unwrap();
+        // The store's two finishes, stepped by the owner alone too: each
+        // frees its window when it is applied.
+        let deadline = Instant::now() + PATIENCE;
+        let mut finished = 0;
+        while finished < 2 {
+            assert!(Instant::now() < deadline, "{finished} finish(es) answered");
+            runtime.writer_results().unwrap();
+            let mut kept = VecDeque::new();
+            for input in std::mem::take(&mut runtime.inputs) {
+                if matches!(
+                    &input,
+                    Input::StoreResult {
+                        reply: StoreReply::Outcome(StoreOutcome::Committed(
+                            CommitFacts::DeliveryFinished { .. }
+                        )),
+                        ..
+                    }
+                ) {
+                    let outcome = runtime.owner.step(
+                        input,
+                        TurnGrant {
+                            work_limit: WorkUnits::new(65536),
+                        },
+                    );
+                    assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+                    finished += 1;
+                } else {
+                    kept.push_back(input);
+                }
+            }
+            runtime.inputs = kept;
+            runtime.prune_outgoing_bindings();
+            runtime.dispatch().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.owner.has_ready_work(a_session));
+        assert!(runtime.owner.has_ready_work(b_session));
+        assert!(
+            runtime.stranded_work().is_some(),
+            "two sendable sessions with no turn are stranded until the report is rearmed"
+        );
+        // One place of room in the ordinary lane, then the report.
+        let mut order = 1000;
+        while runtime.ordinary_room() > 1 {
+            order += 1;
+            runtime
+                .queue(Input::Packet {
+                    connection: publisher,
+                    ingress_order: order,
+                    packet: InboundPacket::Pingreq,
+                })
+                .unwrap();
+        }
+        runtime.rearm_ready_work(a_session, false);
+        runtime.rearm_ready_work(b_session, false);
+        let turned = |session| {
+            runtime
+                .inputs
+                .iter()
+                .any(|input| matches!(input, Input::WorkAvailable { session: s } if *s == session))
+        };
+        assert!(turned(a_session), "the first session takes the place");
+        assert!(!turned(b_session));
+        assert_eq!(
+            runtime.pending_work,
+            [b_session],
+            "the second is parked for the place that returns"
+        );
+        assert_eq!(runtime.stranded_work(), None);
+        // Nothing else happens: the lane drains, its place returns, and
+        // both sessions get m2.
+        let deadline = Instant::now() + PATIENCE;
+        let mut got = (None, None);
+        a.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        b.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        while got.0.is_none() || got.1.is_none() {
+            assert!(Instant::now() < deadline, "m2 reached {got:?}");
+            pump(runtime);
+            if let Some(stranded) = runtime.stranded_work() {
+                panic!("{stranded}");
+            }
+            for (client, slot) in [(&mut a, &mut got.0), (&mut b, &mut got.1)] {
+                if slot.is_none()
+                    && let Ok((kind, body)) = try_read_frame(client)
+                {
+                    assert_eq!(kind & 0xf0, 0x30, "a PUBLISH");
+                    *slot = body.last().copied();
+                }
+            }
+        }
+        assert_eq!(got, (Some(b'2'), Some(b'2')));
+    });
+}

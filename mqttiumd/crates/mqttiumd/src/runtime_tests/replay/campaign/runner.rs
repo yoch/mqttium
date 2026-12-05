@@ -33,6 +33,9 @@ pub(in super::super) enum Mutant {
     /// The broker's session clock stands still while the schedule moves
     /// it: no session or message ever expires.
     SessionClockStopped,
+    /// The pop of a work turn leaves its session's once-only flag set
+    /// (model `MReadyWork`, `mut-keep-flag-after-pop`).
+    KeepWorkFlagAfterPop,
 }
 
 /// The named transitions a campaign records per seed.
@@ -116,6 +119,7 @@ impl Drop for Planted {
         crate::net::HELD_QOS1.with(|held| held.borrow_mut().take());
         super::SESSION_CLOCK.with(|clock| clock.borrow_mut().take());
         super::SESSION_CLOCK_STOPPED.with(|stopped| stopped.set(false));
+        crate::runtime::KEEP_WORK_FLAG_AFTER_POP.with(|planted| planted.set(false));
         crate::writer::GROUP_OF_ONE.with(|single| single.set(false));
     }
 }
@@ -124,6 +128,9 @@ fn plant(mutant: Mutant, world: &Shared) {
     match mutant {
         Mutant::None | Mutant::LoseQos1AtReopen => {}
         Mutant::SessionClockStopped => super::SESSION_CLOCK_STOPPED.with(|s| s.set(true)),
+        Mutant::KeepWorkFlagAfterPop => {
+            crate::runtime::KEEP_WORK_FLAG_AFTER_POP.with(|planted| planted.set(true));
+        }
         Mutant::ReorderQos1 => crate::net::REORDER_QOS1.with(|planted| planted.set(true)),
         Mutant::DoubleQos1 => crate::net::DOUBLE_QOS1.with(|planted| planted.set(true)),
         Mutant::MisrouteQos1 => crate::net::MISROUTE_QOS1.with(|planted| planted.set(true)),
