@@ -4838,22 +4838,6 @@ impl Owner {
                 inline_claims,
                 dirty_targets,
             } => {
-                // A retained admission made after the first attempt of a
-                // retained Will of its topic: the Will waits for it.
-                if !self.wills.retained_order.is_empty()
-                    && let Some(Input::Packet {
-                        packet:
-                            InboundPacket::Publish {
-                                retain: true,
-                                topic,
-                                ..
-                            },
-                        ..
-                    }) = input.as_ref()
-                {
-                    let topic = topic.clone();
-                    self.retained_admission_made(&topic, in_flight.operation);
-                }
                 // The plan checked the account and the table.
                 let lease = self.leases.reserve(cost).map_err(|_| STALE)?;
                 let op = in_flight.operation;

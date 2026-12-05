@@ -207,7 +207,7 @@ pub(super) fn publish(
     }
     let source_session = intent.session;
     let source_client = intent.client_id.clone();
-    let retain = intent.spec.retain && !value.retained_superseded;
+    let retain = intent.spec.retain;
     state.stage_publication(
         Admission {
             expiry: None,

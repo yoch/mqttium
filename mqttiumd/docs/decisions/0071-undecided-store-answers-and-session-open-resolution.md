@@ -195,22 +195,6 @@ operation was for. The rule implemented since:
   value and leaves the previous one, as before; a reissue the store refuses
   for a reason other than a fence, or whose source session is gone, is
   dropped the same way.
-- **A retained Will keeps its place among the retained mutations of its
-  topic** (5 December 2026). The place is fixed at the Will's first
-  admission attempt, the moment the broker publishes it (MQTT-3.1.2-8),
-  as a retained QoS 0 mutation keeps the place of its admission across
-  its reissues: a retained value or clear of the same topic admitted after
-  that attempt is newer (MQTT-3.3.1-5: the retained message is the last
-  one published on the topic). When such a mutation committed before the
-  Will's retry, the retry is admitted with `retained_superseded`: it is
-  delivered to its live targets once, RETAIN kept for Retain As Published,
-  and the store does not replace the retained message. A retained QoS 1
-  or 2 admission of the topic still undecided at the retry holds the Will
-  (deferred, `retained_order`) until the next retry deadline; no
-  publication waits, and other topics are not concerned. An admission no
-  longer known to the owner is taken as committed. The place is volatile:
-  a crash before the retry commits loses it, and recovery publishes the
-  Pending Will as before, retained value included.
 - **Client-driven operations keep their refusal.** A fenced open answers
   `0x88` / `0x03` (section 2); a fenced SUBSCRIBE, UNSUBSCRIBE or PUBLISH
   admission is refused to its client, who may send it again.
@@ -281,10 +265,7 @@ mutation `ForgetFencedEnd` is the released behaviour.
     `Detach`), `crates/mqttiumd/src/runtime_tests/fenced_retained.rs` (a
     fenced retained clear), `crates/mqttiumd/src/runtime_tests/fenced_will.rs`
     (a fenced Will publication), `crates/mqttiumd/src/runtime_tests/fenced_release.rs`
-    (a release fenced five times, then committed),
-    `crates/mqttiumd/src/runtime_tests/will_retained_order.rs` (a retained
-    Will's retry after a newer retained value or clear, before and after a
-    restart), and the core tests of
+    (a release fenced five times, then committed), and the core tests of
     `crates/mqttiumd-core/src/owner/pubsub/tests.rs` and
     `crates/mqttiumd-core/src/owner/sessions.rs` and
     `crates/mqttiumd-core/src/owner/will.rs`.

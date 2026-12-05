@@ -11134,5 +11134,3 @@ mod takeover_framed;
 #[cfg(feature = "model-trace")]
 #[path = "runtime_tests/takeover_trace.rs"]
 mod takeover_trace;
-#[path = "runtime_tests/will_retained_order.rs"]
-mod will_retained_order;

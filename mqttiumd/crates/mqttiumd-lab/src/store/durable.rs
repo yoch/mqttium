@@ -892,11 +892,8 @@ impl Staging for DurableState {
         // costs of what the recipe admits: the store releases exactly
         // what it charged, row by row.
         let exactly_once = admit.qos == Qos::ExactlyOnce;
-        // A Will superseded on its topic keeps RETAIN for its live targets
-        // (the mask) without replacing the retained message (`admit.retain`).
-        let mutates_retained = retained_mask.is_some() && admit.retain;
         let reference_count = u64::try_from(targets.len()).map_err(|_| failed)?
-            + u64::from(mutates_retained && length > 0);
+            + u64::from(retained_mask.is_some() && length > 0);
         if admit.costs.payload_bytes != admit.payload.length
             || admit.costs.references.get() != reference_count
             || admit.costs.exchange_slots.get() != u64::from(exactly_once)
@@ -918,7 +915,7 @@ impl Staging for DurableState {
         {
             return Err(failed);
         }
-        if mutates_retained {
+        if retained_mask.is_some() {
             retained_memory::prepare_mutation(
                 self,
                 admit.topic.as_slice(),
@@ -1061,7 +1058,7 @@ impl Staging for DurableState {
                 .checked_sub(admit.costs.payload_bytes)
                 .ok_or(failed)?;
         }
-        if mutates_retained && length > 0 && !expired {
+        if retained_mask.is_some() && length > 0 && !expired {
             retained_memory::install(
                 self,
                 admit.topic.as_slice(),

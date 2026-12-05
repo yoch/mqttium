@@ -1092,10 +1092,6 @@ fn stage_publication_with_claim(
     // The costs are part of the frozen recipe and must be the costs of
     // what it admits: the store releases exactly what it charged.
     let exactly_once = admit.qos == Qos::ExactlyOnce;
-    // A Will superseded on its topic keeps RETAIN for its live targets
-    // (`live_mask`) without replacing the retained message (`admit.retain`).
-    let live_mask = retained_mask;
-    let retained_mask = retained_mask.filter(|_| admit.retain);
     let reference_count = u64::try_from(targets.len()).map_err(|_| Abort::Refused(failed))?
         + u64::from(retained_mask.is_some() && length > 0);
     if admit.costs.payload_bytes != admit.payload.length
@@ -1223,7 +1219,7 @@ fn stage_publication_with_claim(
             qos_code(target.effective_qos),
             cause_code(target.cause),
             obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
-            i64::from(live_mask.is_some_and(|mask| mask.is_set(target_index))),
+            i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
         ])?;
     }
     let mut claimed_count = 0u64;

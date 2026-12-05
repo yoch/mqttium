@@ -4390,12 +4390,6 @@ impl Owner {
                 let flight = self.pubsub.retained.take().ok_or(stale)?;
                 if finished.facts.is_some() {
                     self.stored_targets_committed(flight.publication, &flight.targets);
-                    // Newer than every retained Will attempted before it.
-                    if !self.wills.retained_order.is_empty()
-                        && let InboundPacket::Publish { topic, .. } = &flight.packet
-                    {
-                        self.retained_topic_changed(topic);
-                    }
                 }
                 self.remember_finished(finished)?;
             }
