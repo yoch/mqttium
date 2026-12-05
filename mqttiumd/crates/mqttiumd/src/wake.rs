@@ -11,11 +11,13 @@
 //! clear to pending takes the lock and notifies.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SendError, TryRecvError, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+// Loom's primitives under `cfg(all(loom, test))` (ADR 0072): a wait on a
+// `Wake` is a Loom condvar wait, which never times out, so a harness that
+// loses a signal deadlocks.
+use crate::sync::{Arc, AtomicBool, Condvar, Mutex, Ordering};
 use crate::sync::{
     Arc as LaneArc, AtomicBool as LaneAtomicBool, Condvar as LaneCondvar, Mutex as LaneMutex,
     Ordering as LaneOrdering,
@@ -63,7 +65,7 @@ struct Inner {
     swaps: std::sync::atomic::AtomicU64,
     /// Tests: who set this signal since the last `take_sets_for_test`.
     #[cfg(test)]
-    sets: Mutex<Vec<WakeSet>>,
+    sets: std::sync::Mutex<Vec<WakeSet>>,
 }
 
 /// Tests: one call of `Wake::wake`, by the site that called it (through
@@ -144,7 +146,7 @@ thread_local! {
 }
 
 #[derive(Default)]
-struct Alert(std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>);
+struct Alert(std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>>);
 
 impl std::fmt::Debug for Alert {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -228,7 +230,7 @@ impl Wake {
 
     /// Ties the waiter's `epoll_wait` to this signal (single-owner mode).
     /// Set once; a second call is ignored.
-    pub(crate) fn set_alert(&self, alert: Arc<dyn Fn() + Send + Sync>) {
+    pub(crate) fn set_alert(&self, alert: std::sync::Arc<dyn Fn() + Send + Sync>) {
         let _ = self.0.alert.0.set(alert);
     }
 
@@ -396,6 +398,27 @@ impl Wake {
                 return false;
             }
         }
+    }
+}
+
+/// The waiter a stop request must reach: the coordinator's `Wake`, once
+/// the run has one. A stop sets the run's cancel flag, which every thread
+/// reads where it decides to go on.
+#[derive(Clone, Debug, Default)]
+pub struct StopWaiter(std::sync::Arc<std::sync::Mutex<Option<Wake>>>);
+
+impl StopWaiter {
+    /// Raises the stop: sets `cancel`.
+    pub fn stop(&self, cancel: &std::sync::atomic::AtomicBool) {
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Installs `wake` as the waiter. The caller reads its cancel flag
+    /// after this returns: a stop raised before, which found no waiter, is
+    /// seen there.
+    pub fn install(&self, wake: &Wake) {
+        let mut waiter = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *waiter = Some(wake.clone());
     }
 }
 

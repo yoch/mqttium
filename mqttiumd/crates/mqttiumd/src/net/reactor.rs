@@ -1999,6 +1999,45 @@ mod tests {
         );
     }
 
+    /// Single-owner mode: a stop raised while the owner sleeps in its
+    /// `epoll_wait`, as the signal handler raises it (`StopWaiter`), ends
+    /// the wait at once, whatever bound the wait had.
+    #[test]
+    fn a_stop_ends_the_single_owner_wait() {
+        let poll = Poll::new().unwrap();
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let wake = Wake::new();
+        let alert = shared.clone();
+        wake.set_alert(Arc::new(move || alert.alert()));
+        OWNED.with(|owned| {
+            *owned.borrow_mut() = Some(Owned {
+                lp: Loop::new(poll),
+                shared,
+                wake: wake.clone(),
+            });
+        });
+        let stop = crate::wake::StopWaiter::default();
+        stop.install(&wake);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let raiser = {
+            let (stop, cancel) = (stop.clone(), cancel.clone());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                stop.stop(&cancel);
+            })
+        };
+        let started = Instant::now();
+        let waited = inline_wait(Duration::from_secs(30)).map(|_| started.elapsed());
+        raiser.join().unwrap();
+        OWNED.with(|owned| owned.borrow_mut().take());
+        assert!(cancel.load(Ordering::SeqCst));
+        let waited = waited.unwrap();
+        assert!(
+            waited < Duration::from_millis(500),
+            "the owner slept {waited:?} through the stop"
+        );
+    }
+
     /// Single-owner mode: a signal of the owner's `Wake` raised at any
     /// instant around the owner's final check and its `epoll_wait` is never
     /// lost. The owner waits with a long timeout; a producer signals once

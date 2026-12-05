@@ -11129,6 +11129,8 @@ mod sharded_faults;
 mod sharded_lease;
 #[path = "runtime_tests/sharded_retained.rs"]
 mod sharded_retained;
+#[path = "runtime_tests/stop_wake.rs"]
+mod stop_wake;
 #[path = "runtime_tests/takeover_framed.rs"]
 mod takeover_framed;
 #[cfg(feature = "model-trace")]
