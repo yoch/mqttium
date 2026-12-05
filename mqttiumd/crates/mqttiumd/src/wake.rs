@@ -1262,7 +1262,8 @@ mod tests {
         let ticked = Wake::new();
         ticked.plant_no_notify_for_test();
         let waiter = ticked.clone();
-        let sleeper = thread::spawn(move || waiter.wait_from(Instant::now(), Duration::from_millis(200)));
+        let sleeper =
+            thread::spawn(move || waiter.wait_from(Instant::now(), Duration::from_millis(200)));
         thread::sleep(Duration::from_millis(50));
         ticked.wake();
         assert!(sleeper.join().unwrap(), "the bounded wait found the signal");

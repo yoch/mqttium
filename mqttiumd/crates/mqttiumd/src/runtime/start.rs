@@ -1370,7 +1370,8 @@ pub(super) fn run_inner_with(
                 // A transport held for close credit is taken by the pass
                 // after the one that returned the credit.
                 if !(held && !runtime.accept_waits_for_close_credit())
-                    && let Some(timeout) = runtime.after_pass(idle, accepts_drained, now).timeout(now)
+                    && let Some(timeout) =
+                        runtime.after_pass(idle, accepts_drained, now).timeout(now)
                 {
                     // Nothing was runnable. Every producer signals after it
                     // publishes, and every resource an input waits for
