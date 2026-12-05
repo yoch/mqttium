@@ -5066,7 +5066,7 @@ impl ShardPool {
 #[cfg(test)]
 mod fence_tests;
 #[cfg(all(loom, test))]
-mod loom_tests;
+pub(crate) mod loom_tests;
 #[cfg(test)]
 mod notice_tests;
 #[cfg(test)]

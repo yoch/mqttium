@@ -22,7 +22,7 @@ use super::*;
 /// skipped. `LOOM_LOG` and `LOOM_LOCATION` only add diagnostics and are left
 /// alone. A value that does not parse still makes `Builder::new` panic,
 /// which fails the harness: a mutant witness expects its own message.
-fn model<F>(f: F)
+pub(crate) fn model<F>(f: F)
 where
     F: Fn() + Sync + Send + 'static,
 {

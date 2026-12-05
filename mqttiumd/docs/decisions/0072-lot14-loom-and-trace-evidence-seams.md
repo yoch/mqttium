@@ -104,6 +104,29 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
      at `crates/mqttiumd/src/wake.rs` across a capacity-1 lane (enqueue between
      first `Empty` and `stop.store(true, Release)`) and a capacity-2 lane with
      `budget = 1` across multiple passes.
+- Waits with no time bound (Lot 15, in `crates/mqttiumd/src/wake.rs`,
+  `wake::loom_tests`; `Wake` takes its primitives from `crate::sync` too).
+  Loom's condvar wait never times out, so a lost signal is a Loom deadlock.
+  Each harness runs through the same `model` helper:
+  4. A consumer's unbounded `Wake::wait_for(None)` against one publication
+     on a `signalled` lane (`loom_indefinite_wait_sees_a_publication`,
+     paired with MWake's CheckOutsideLock mutant
+     `loom_indefinite_wait_check_outside_lock_mutant_fails`).
+  5. Space returned on a full reply lane (`bounded_with_space`): the
+     refused writer waits on its requests `Wake` with no bound and the
+     owner's receive signals it (`loom_reply_space_wakes_the_refused_writer`,
+     paired with the late-registration mutant
+     `loom_reply_space_late_registration_mutant_fails`: the refused send owes
+     the space in a second lock section without looking at the lane again).
+  6. The same on a full request lane (`signalled_with_space`), the owner
+     waiting and the writer's drain signalling it
+     (`loom_request_space_wakes_the_refused_owner`, paired with
+     `loom_request_space_late_registration_mutant_fails`).
+  A deadlock's panic unwinds through the blocked thread's lock guard and
+  aborts the process, which `should_panic` cannot observe: each of these
+  three mutant witnesses runs its scenario in a child process of the test
+  binary, requires it to end on Loom's deadlock report, then panics with
+  `lost signal`. Bounds: two threads, lanes of one place, two values.
 
 ### 4. Trace format versioning and model mapping (Slice 5)
 
@@ -290,10 +313,10 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
   - Loom suite and non-test guard:
     `python3 mqttiumd/tools/run_loom.py` (which verifies the non-test
     `cfg(loom)` `compile_error!` guard, matches `--list` against the manifest
-    of all six harnesses, and runs each with
+    of all twelve harnesses, and runs each with
     `RUSTFLAGS="--cfg loom" cargo test -p mqttiumd --lib --locked -- --exact <harness_test_name>`,
     requiring exact `1 passed; 0 failed; 0 ignored` and `- should panic ... ok`
-    on the three mutant witnesses; run sequentially under the single build slot
+    on the six mutant witnesses; run sequentially under the single build slot
     on constrained hosts).
   - Exploration overrides cannot shorten the search. Loom 0.7.3's
     `loom::model` takes its bounds from the environment: `LOOM_MAX_PERMUTATIONS`,
@@ -301,7 +324,7 @@ The Lot 14 mission requires a decision record before either seam lands, stating:
     `LOOM_CHECKPOINT_FILE` resumes it, `LOOM_CHECKPOINT_INTERVAL` paces those
     checks and the checkpoint, and `LOOM_MAX_BRANCHES` sizes each execution.
     No harness calls `loom::model`: each runs through one helper in
-    `delivery_shard/loom_tests.rs` that builds a `loom::model::Builder` and sets
+    `delivery_shard/loom_tests.rs` (`model`, which `wake::loom_tests` uses too) that builds a `loom::model::Builder` and sets
     every one of these fields in code (no permutation, duration or preemption
     bound, no checkpoint file, Loom's own default of 1 000 branches, past which
     an execution panics rather than being skipped), whatever the environment of
