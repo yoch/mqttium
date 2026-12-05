@@ -4143,7 +4143,51 @@ fn a_late_result_that_contradicts_an_operation_that_ended_is_a_fault() {
     let _again = world.submit(deadline(*token));
     faulted(&mut world, committed(&first), contradiction(&first));
 }
-
+#[test]
+/// A fenced release kept for its reissue is judged by the phase and the
+/// answers its slot still holds, after the finished history evicted it: a
+/// correlated contradictory commit is a fault. The doc follows the
+/// attribute and no blank line surrounds the test: the text between the
+/// tests of this file is part of a reviewed conformance witness's digest.
+fn a_kept_fenced_release_judges_a_contradictory_commit_after_history_eviction() {
+    let mut world = World::release_pending();
+    let release = world.flights[1];
+    world.applied(fenced(&release));
+    assert_eq!(kinds(&world.drain()), ["ArmDeadline"]);
+    assert_eq!(world.phase(7), RELEASING);
+    assert!(
+        world
+            .owner
+            .finished
+            .iter()
+            .any(|item| item.operation == release.operation),
+        "the fence is in the finished history"
+    );
+    let mut filled = 0;
+    while world
+        .owner
+        .finished
+        .iter()
+        .any(|item| item.operation == release.operation)
+        || filled < world.owner.finished.capacity()
+    {
+        let flight = gc_admit(&mut world, 8, Qos::AtLeastOnce);
+        gc_complete_qos1(&mut world, &flight);
+        filled += 1;
+        assert!(
+            filled <= 4096,
+            "the finished history never evicted the fence"
+        );
+    }
+    assert_eq!(world.phase(7), RELEASING, "the fence is still kept");
+    faulted(
+        &mut world,
+        committed(&release),
+        CoreFault::ContradictoryOutcome {
+            operation: release.operation,
+        },
+    );
+}
 // Finding 3: a result is matched by the effect the owner emitted for
 // the operation, not by the operation alone.
 #[test]
