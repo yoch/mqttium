@@ -11104,6 +11104,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
 mod expiry_wake;
 #[path = "runtime_tests/fenced_end.rs"]
 mod fenced_end;
+#[path = "runtime_tests/fenced_release.rs"]
+mod fenced_release;
 #[path = "runtime_tests/fenced_retained.rs"]
 mod fenced_retained;
 #[path = "runtime_tests/fenced_will.rs"]
