@@ -66,6 +66,21 @@ struct Inner {
     /// Tests: who set this signal since the last `take_sets_for_test`.
     #[cfg(test)]
     sets: std::sync::Mutex<Vec<WakeSet>>,
+    /// Tests: the waits on this signal since the last `take_waits_for_test`.
+    #[cfg(test)]
+    waits: std::sync::Mutex<Vec<WaitRecord>>,
+}
+
+/// Tests: one wait on a `Wake`, by the thread that waited: what it waited
+/// for and what ended it. The signal's setters are `WakeSet`s.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WaitRecord {
+    pub(crate) thread: Option<String>,
+    /// For a signal only (`None`), or for a signal or at most this long.
+    pub(crate) bound: Option<Duration>,
+    /// A signal ended it; otherwise its bound did.
+    pub(crate) signalled: bool,
 }
 
 /// Tests: one call of `Wake::wake`, by the site that called it (through
@@ -171,6 +186,27 @@ impl Wake {
         std::mem::take(&mut *self.0.sets.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Tests: the waits on this signal since the last call, oldest first
+    /// (at most `KEPT_SETS`).
+    #[cfg(test)]
+    pub(crate) fn take_waits_for_test(&self) -> Vec<WaitRecord> {
+        std::mem::take(&mut *self.0.waits.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(test)]
+    fn record_wait(&self, timeout: Duration, signalled: bool) {
+        let wait = WaitRecord {
+            thread: std::thread::current().name().map(str::to_owned),
+            bound: (timeout != Duration::MAX).then_some(timeout),
+            signalled,
+        };
+        let mut waits = self.0.waits.lock().unwrap_or_else(|e| e.into_inner());
+        if waits.len() == KEPT_SETS {
+            waits.remove(0);
+        }
+        waits.push(wait);
+    }
+
     #[cfg(test)]
     #[track_caller]
     fn record_set(&self, raised: bool) {
@@ -249,6 +285,13 @@ impl Wake {
     /// return that was neither a signal nor the timeout. The wait may end
     /// later than `now + timeout` by the time the caller took since `now`.
     pub fn wait_from(&self, now: Instant, timeout: Duration) -> bool {
+        let signalled = self.wait_from_unrecorded(now, timeout);
+        #[cfg(test)]
+        self.record_wait(timeout, signalled);
+        signalled
+    }
+
+    fn wait_from_unrecorded(&self, now: Instant, timeout: Duration) -> bool {
         let Ok(mut guard) = self.0.lock.lock() else {
             return true;
         };
@@ -307,9 +350,25 @@ impl Wake {
     /// caller makes another pass and observes the failure at its source.
     pub fn wait(&self, timeout: Duration) -> bool {
         #[cfg(test)]
-        if PLANTED_CHECK_OUTSIDE_LOCK.with(std::cell::Cell::get) {
-            return self.wait_checked_outside_lock(timeout);
-        }
+        let signalled = if PLANTED_CHECK_OUTSIDE_LOCK.with(std::cell::Cell::get) {
+            self.wait_checked_outside_lock(timeout)
+        } else {
+            self.wait_unrecorded(timeout)
+        };
+        #[cfg(not(test))]
+        let signalled = self.wait_unrecorded(timeout);
+        #[cfg(test)]
+        self.record_wait(timeout, signalled);
+        signalled
+    }
+
+    /// `wait` with `None` for a wait that only a signal ends: no time
+    /// bound at all.
+    pub fn wait_for(&self, bound: Option<Duration>) -> bool {
+        self.wait(bound.unwrap_or(Duration::MAX))
+    }
+
+    fn wait_unrecorded(&self, timeout: Duration) -> bool {
         let deadline = Instant::now().checked_add(timeout);
         let Ok(mut guard) = self.0.lock.lock() else {
             return true;
@@ -444,6 +503,11 @@ struct LaneInner<T> {
     closed: bool,
     send_waiters: usize,
     recv_waiters: usize,
+    /// A non-blocking send found the lane full and its sender waits on
+    /// `LaneShared::space` for a place: the next receive that frees one,
+    /// or the end of the lane, signals it. Set under the lock of the
+    /// refusal itself, so no receive can fall between the refusal and it.
+    space_owed: bool,
     /// `model-trace`: the holdings of the lane's lock its recorded holders
     /// counted (a section `ll:<n>` of a record).
     #[cfg(feature = "model-trace")]
@@ -467,6 +531,33 @@ struct LaneShared<T> {
     inner: LaneMutex<LaneInner<T>>,
     not_full: LaneCondvar,
     not_empty: LaneCondvar,
+    /// The waiter of a sender refused for want of room (`space_owed`).
+    space: Option<Wake>,
+    /// Tests: the planted defect of the space hand-off: a refused send
+    /// owes the space in a second section of the lock, after the refusal,
+    /// without looking at the lane again.
+    #[cfg(test)]
+    planted_late_space: std::sync::atomic::AtomicBool,
+}
+
+impl<T> LaneShared<T> {
+    /// A refused send, under the lane's lock: its sender waits for space.
+    #[inline]
+    fn owe_space(&self, inner: &mut LaneInner<T>) {
+        if self.space.is_some() {
+            inner.space_owed = true;
+        }
+    }
+
+    /// After the lock of a receive that freed a place or of the lane's
+    /// end: signals the refused sender, if it waits.
+    #[inline]
+    #[cfg_attr(test, track_caller)]
+    fn space_freed(&self, owed: bool) {
+        if owed && let Some(space) = &self.space {
+            space.wake();
+        }
+    }
 }
 
 /// Bounded sender without `std::sync::mpmc`'s per-message `SyncWaker` overhead.
@@ -510,6 +601,17 @@ impl<T> LaneSender<T> {
             return Err(TrySendError::Disconnected(value));
         }
         if inner.queue.len() >= inner.capacity {
+            #[cfg(test)]
+            if self
+                .shared
+                .planted_late_space
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                drop(inner);
+                self.owe_space_late();
+                return Err(TrySendError::Full(value));
+            }
+            self.shared.owe_space(&mut inner);
             return Err(TrySendError::Full(value));
         }
         inner.queue.push_back(value);
@@ -568,6 +670,9 @@ impl<T> LaneSender<T> {
         }
         let room = inner.capacity.saturating_sub(inner.queue.len());
         let take = room.min(pending.len());
+        if take < pending.len() {
+            self.shared.owe_space(&mut inner);
+        }
         if take == 0 {
             return Some(0);
         }
@@ -586,6 +691,26 @@ impl<T> LaneSender<T> {
     }
 }
 
+#[cfg(test)]
+impl<T> LaneSender<T> {
+    /// The planted defect (`planted_late_space`): the refused sender owes
+    /// the space in a section of the lock of its own, after the refusal,
+    /// and does not look at the lane again.
+    fn owe_space_late(&self) {
+        if let Ok(mut inner) = self.shared.inner.lock() {
+            self.shared.owe_space(&mut inner);
+        }
+    }
+
+    /// Plants the late registration of space (`planted_late_space`).
+    #[cfg(loom)]
+    pub(crate) fn plant_late_space_for_test(&self) {
+        self.shared
+            .planted_late_space
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Receiving half paired with [`LaneSender`] or [`Signalled`].
 #[derive(Debug)]
 pub struct LaneReceiver<T> {
@@ -594,13 +719,17 @@ pub struct LaneReceiver<T> {
 
 impl<T> Drop for LaneReceiver<T> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.shared.inner.lock() {
+        let owed = if let Ok(mut inner) = self.shared.inner.lock() {
             inner.receiver_alive = false;
             inner.queue.clear();
             if inner.send_waiters > 0 {
                 self.shared.not_full.notify_all();
             }
-        }
+            std::mem::take(&mut inner.space_owed)
+        } else {
+            false
+        };
+        self.shared.space_freed(owed);
     }
 }
 
@@ -617,10 +746,12 @@ impl<T> LaneReceiver<T> {
             let more = !inner.queue.is_empty() || inner.senders == 0;
             self.shared.has_items.store(more, LaneOrdering::Release);
             let notify = inner.send_waiters > 0;
+            let owed = std::mem::take(&mut inner.space_owed);
             drop(inner);
             if notify {
                 self.shared.not_full.notify_one();
             }
+            self.shared.space_freed(owed);
             Ok(value)
         } else if inner.senders == 0 {
             Err(TryRecvError::Disconnected)
@@ -684,10 +815,12 @@ impl<T> LaneReceiver<T> {
             .sync(inner.section())
         });
         let notify = inner.send_waiters > 0;
+        let owed = std::mem::take(&mut inner.space_owed);
         drop(inner);
         if notify {
             self.shared.not_full.notify_all();
         }
+        self.shared.space_freed(owed);
         (take, false)
     }
 
@@ -718,10 +851,12 @@ impl<T> LaneReceiver<T> {
         let more = !inner.queue.is_empty() || inner.senders == 0;
         self.shared.has_items.store(more, LaneOrdering::Release);
         let notify = inner.send_waiters > 0;
+        let owed = std::mem::take(&mut inner.space_owed);
         drop(inner);
         if notify {
             self.shared.not_full.notify_all();
         }
+        self.shared.space_freed(owed);
         (take, false)
     }
 
@@ -757,10 +892,12 @@ impl<T> LaneReceiver<T> {
                     let more = !inner.queue.is_empty() || inner.senders == 0;
                     self.shared.has_items.store(more, LaneOrdering::Release);
                     let notify = inner.send_waiters > 0;
+                    let owed = std::mem::take(&mut inner.space_owed);
                     drop(inner);
                     if notify {
                         self.shared.not_full.notify_one();
                     }
+                    self.shared.space_freed(owed);
                     return Ok(value);
                 }
                 if inner.senders == 0 {
@@ -800,12 +937,16 @@ pub struct LaneCloser<T> {
 
 impl<T> LaneCloser<T> {
     pub fn close(&self) {
-        if let Ok(mut inner) = self.shared.inner.lock() {
+        let owed = if let Ok(mut inner) = self.shared.inner.lock() {
             inner.closed = true;
             if inner.send_waiters > 0 {
                 self.shared.not_full.notify_all();
             }
-        }
+            std::mem::take(&mut inner.space_owed)
+        } else {
+            false
+        };
+        self.shared.space_freed(owed);
     }
 
     /// Whether the lane refuses its senders (`model-trace` records).
@@ -817,6 +958,18 @@ impl<T> LaneCloser<T> {
 /// A bounded FIFO lane without per-message `mpsc` waker overhead.
 #[must_use]
 pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
+    lane(slots, None)
+}
+
+/// `bounded`, whose sender, refused for want of room by `try_send` or
+/// `try_send_drain`, is signalled on `space` once a receive frees a place
+/// or the lane ends: it may wait for that with no time bound.
+#[must_use]
+pub fn bounded_with_space<T>(slots: usize, space: &Wake) -> (LaneSender<T>, LaneReceiver<T>) {
+    lane(slots, Some(space.clone()))
+}
+
+fn lane<T>(slots: usize, space: Option<Wake>) -> (LaneSender<T>, LaneReceiver<T>) {
     let shared = LaneArc::new(LaneShared {
         has_items: LaneAtomicBool::new(false),
         inner: LaneMutex::new(LaneInner {
@@ -827,11 +980,15 @@ pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
             closed: false,
             send_waiters: 0,
             recv_waiters: 0,
+            space_owed: false,
             #[cfg(feature = "model-trace")]
             sections: 0,
         }),
         not_full: LaneCondvar::new(),
         not_empty: LaneCondvar::new(),
+        space,
+        #[cfg(test)]
+        planted_late_space: std::sync::atomic::AtomicBool::new(false),
     });
     (
         LaneSender {
@@ -943,6 +1100,24 @@ pub fn signalled<T>(slots: usize, wake: &Wake) -> (Signalled<T>, LaneReceiver<T>
     )
 }
 
+/// `signalled`, whose producer, refused for want of room, is signalled on
+/// `space` once the consumer frees a place (`bounded_with_space`).
+#[must_use]
+pub fn signalled_with_space<T>(
+    slots: usize,
+    wake: &Wake,
+    space: &Wake,
+) -> (Signalled<T>, LaneReceiver<T>) {
+    let (sender, receiver) = bounded_with_space(slots, space);
+    (
+        Signalled {
+            sender,
+            wake: wake.clone(),
+        },
+        receiver,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,6 +1215,73 @@ mod tests {
         for producer in producers {
             producer.join().unwrap();
         }
+    }
+
+    /// A sender refused for want of room is signalled on its space `Wake`
+    /// by the receive that frees a place, once; a receive that frees a
+    /// place nobody waited for signals nothing.
+    #[test]
+    fn a_refused_sender_is_signalled_once_a_place_is_freed() {
+        let space = Wake::new();
+        let (sender, receiver) = bounded_with_space::<u32>(2, &space);
+        sender.try_send(1).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(1));
+        assert!(!space.is_pending(), "nobody was refused");
+        sender.try_send(2).unwrap();
+        sender.try_send(3).unwrap();
+        assert!(matches!(sender.try_send(4), Err(TrySendError::Full(4))));
+        assert!(!space.is_pending(), "the refusal itself signals nothing");
+        let mut taken = Vec::new();
+        assert_eq!(receiver.drain_into(&mut taken, 1), (1, false));
+        assert!(space.take(), "the freed place signals the refused sender");
+        assert_eq!(receiver.try_recv(), Ok(3));
+        assert!(!space.is_pending(), "the debt was paid once");
+        // A partial batch owes the space too.
+        let mut pending: VecDeque<u32> = (5..8).collect();
+        assert_eq!(sender.try_send_drain(&mut pending), Some(2));
+        let mut taken = VecDeque::new();
+        assert_eq!(receiver.drain_into_deque(&mut taken, 2), (2, false));
+        assert!(space.take(), "the drained batch signals the batch's sender");
+    }
+
+    /// The end of the lane pays the debt too: a refused sender learns it
+    /// can no longer send, from a closer or from the receiver's drop.
+    #[test]
+    fn a_refused_sender_is_signalled_when_its_lane_ends() {
+        let space = Wake::new();
+        let (sender, receiver) = bounded_with_space::<u32>(1, &space);
+        sender.try_send(1).unwrap();
+        assert!(sender.try_send(2).is_err());
+        receiver.closer().close();
+        assert!(space.take(), "the close signals the refused sender");
+        let (sender, receiver) = bounded_with_space::<u32>(1, &space);
+        sender.try_send(1).unwrap();
+        assert!(sender.try_send(2).is_err());
+        drop(receiver);
+        assert!(
+            space.take(),
+            "the receiver's drop signals the refused sender"
+        );
+        assert!(matches!(
+            sender.try_send(2),
+            Err(TrySendError::Disconnected(2))
+        ));
+    }
+
+    /// A wait records what it waited for and what ended it.
+    #[test]
+    fn a_wait_records_its_bound_and_its_end() {
+        let wake = Wake::new();
+        assert!(!wake.wait(Duration::from_millis(1)));
+        wake.wake();
+        assert!(wake.wait_for(None));
+        let waits = wake.take_waits_for_test();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(
+            (waits[0].bound, waits[0].signalled),
+            (Some(Duration::from_millis(1)), false)
+        );
+        assert_eq!((waits[1].bound, waits[1].signalled), (None, true));
     }
 
     /// Runs on real threads, recorded for the trace check of MWake
@@ -1248,5 +1490,173 @@ mod tests {
                 ]
             );
         }
+    }
+}
+
+/// Loom harnesses of the waits with no time bound (ADR 0072). A Loom
+/// condvar wait never times out, so a signal lost between a waiter's last
+/// check and its sleep is a deadlock, which Loom reports. Bounds: two
+/// threads, lanes of one place, two values at most; each harness has its
+/// missing-recheck mutant.
+#[cfg(all(loom, test))]
+mod loom_tests {
+    use super::*;
+    use crate::delivery_shard::loom_tests::model;
+
+    /// Set in the child process of a mutant harness (`lost_signal`).
+    const CHILD: &str = "MQTTIUMD_LOOM_DEADLOCK_CHILD";
+
+    /// A mutant harness: runs `scenario` under Loom in a child process of
+    /// this test binary, which must end on Loom's deadlock report, and then
+    /// panics with "lost signal". In process, the deadlock's panic unwinds
+    /// through the blocked thread's lock guard, whose release needs a
+    /// running thread: the process aborts, which `should_panic` cannot see.
+    fn lost_signal(test: &str, scenario: fn()) {
+        if std::env::var_os(CHILD).is_some() {
+            scenario();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("deadlock; threads"),
+            "the mutant's child did not end on a Loom deadlock: {:?}\n{stderr}",
+            output.status
+        );
+        panic!("lost signal: Loom found the deadlock");
+    }
+
+    /// A consumer that finds its lane empty waits on the lane's `Wake`
+    /// with no bound; the producer publishes one value and signals.
+    fn indefinite_wait(planted: bool) {
+        model(move || {
+            let wake = Wake::new();
+            let (lane, receiver) = signalled::<u32>(1, &wake);
+            let producer = loom::thread::spawn(move || {
+                lane.try_send(7).unwrap();
+            });
+            PLANTED_CHECK_OUTSIDE_LOCK.with(|cell| cell.set(planted));
+            let mut taken = Vec::new();
+            while taken.is_empty() {
+                receiver.drain_into(&mut taken, 1);
+                if taken.is_empty() {
+                    wake.wait_for(None);
+                }
+            }
+            PLANTED_CHECK_OUTSIDE_LOCK.with(|cell| cell.set(false));
+            producer.join().unwrap();
+            assert_eq!(taken, [7]);
+        });
+    }
+
+    #[test]
+    fn loom_indefinite_wait_sees_a_publication() {
+        indefinite_wait(false);
+    }
+
+    /// MWake's CheckOutsideLock: the signal tested before the lock is
+    /// taken is lost to the wait under it.
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_indefinite_wait_check_outside_lock_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_indefinite_wait_check_outside_lock_mutant_fails",
+            || indefinite_wait(true),
+        );
+    }
+
+    /// The writer's direction: its reply lane is full, the refused send
+    /// owes the space, the writer waits on its requests `Wake` with no
+    /// bound, and the owner's receive of one reply signals it.
+    fn reply_space(planted: bool) {
+        model(move || {
+            let requests = Wake::new();
+            let (replies, owner) = bounded_with_space::<u32>(1, &requests);
+            if planted {
+                replies.plant_late_space_for_test();
+            }
+            replies.try_send(1).unwrap();
+            let writer = loom::thread::spawn(move || {
+                loop {
+                    match replies.try_send(2) {
+                        Ok(()) => return,
+                        Err(TrySendError::Full(_)) => {
+                            requests.wait_for(None);
+                        }
+                        Err(TrySendError::Disconnected(_)) => panic!("the owner left"),
+                    }
+                }
+            });
+            assert_eq!(owner.try_recv(), Ok(1));
+            writer.join().unwrap();
+            assert_eq!(owner.try_recv(), Ok(2));
+        });
+    }
+
+    #[test]
+    fn loom_reply_space_wakes_the_refused_writer() {
+        reply_space(false);
+    }
+
+    /// The space owed in a section of the lock after the refusal, without
+    /// a second look at the lane: the receive between the two frees the
+    /// place unseen, and the writer sleeps for good.
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_reply_space_late_registration_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_reply_space_late_registration_mutant_fails",
+            || reply_space(true),
+        );
+    }
+
+    /// The owner's direction: the owner's request lane of one place holds a
+    /// request; the owner submits a second one and waits on its own `Wake`
+    /// with no bound when refused; the writer's drain of the first frees
+    /// the place and signals it. (The writer's own wait for a request is
+    /// `indefinite_wait`.)
+    fn request_space(planted: bool) {
+        model(move || {
+            let (requests, owner_wake) = (Wake::new(), Wake::new());
+            let (lane, writer) = signalled_with_space::<u32>(1, &requests, &owner_wake);
+            if planted {
+                lane.sender.plant_late_space_for_test();
+            }
+            lane.try_send(1).unwrap();
+            let owner = loom::thread::spawn(move || {
+                loop {
+                    match lane.try_send(2) {
+                        Ok(()) => return,
+                        Err(TrySendError::Full(_)) => {
+                            owner_wake.wait_for(None);
+                        }
+                        Err(TrySendError::Disconnected(_)) => panic!("the writer left"),
+                    }
+                }
+            });
+            let mut taken = VecDeque::new();
+            assert_eq!(writer.drain_into_deque(&mut taken, 1), (1, false));
+            owner.join().unwrap();
+            assert_eq!(writer.drain_into_deque(&mut taken, 1), (1, false));
+            assert_eq!(taken, [1, 2]);
+        });
+    }
+
+    #[test]
+    fn loom_request_space_wakes_the_refused_owner() {
+        request_space(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "lost signal")]
+    fn loom_request_space_late_registration_mutant_fails() {
+        lost_signal(
+            "wake::loom_tests::loom_request_space_late_registration_mutant_fails",
+            || request_space(true),
+        );
     }
 }
