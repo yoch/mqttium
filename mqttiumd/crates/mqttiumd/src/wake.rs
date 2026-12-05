@@ -533,6 +533,9 @@ struct LaneShared<T> {
     not_empty: LaneCondvar,
     /// The waiter of a sender refused for want of room (`space_owed`).
     space: Option<Wake>,
+    /// The `Wake` a signalled lane's consumer waits on: the lane's end is
+    /// news it must read, as a value is.
+    consumer: Option<Wake>,
     /// Tests: the planted defect of the space hand-off: a refused send
     /// owes the space in a second section of the lock, after the refusal,
     /// without looking at the lane again.
@@ -579,7 +582,7 @@ impl<T> Clone for LaneSender<T> {
 
 impl<T> Drop for LaneSender<T> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.shared.inner.lock() {
+        let ended = if let Ok(mut inner) = self.shared.inner.lock() {
             inner.senders = inner.senders.saturating_sub(1);
             if inner.senders == 0 {
                 self.shared.has_items.store(true, LaneOrdering::Release);
@@ -587,6 +590,13 @@ impl<T> Drop for LaneSender<T> {
                     self.shared.not_empty.notify_all();
                 }
             }
+            inner.senders == 0
+        } else {
+            false
+        };
+        // After the lock: the consumer's next pass reads the lane ended.
+        if ended && let Some(consumer) = &self.shared.consumer {
+            consumer.wake();
         }
     }
 }
@@ -958,7 +968,7 @@ impl<T> LaneCloser<T> {
 /// A bounded FIFO lane without per-message `mpsc` waker overhead.
 #[must_use]
 pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
-    lane(slots, None)
+    lane(slots, None, None)
 }
 
 /// `bounded`, whose sender, refused for want of room by `try_send` or
@@ -966,10 +976,14 @@ pub fn bounded<T>(slots: usize) -> (LaneSender<T>, LaneReceiver<T>) {
 /// or the lane ends: it may wait for that with no time bound.
 #[must_use]
 pub fn bounded_with_space<T>(slots: usize, space: &Wake) -> (LaneSender<T>, LaneReceiver<T>) {
-    lane(slots, Some(space.clone()))
+    lane(slots, Some(space.clone()), None)
 }
 
-fn lane<T>(slots: usize, space: Option<Wake>) -> (LaneSender<T>, LaneReceiver<T>) {
+fn lane<T>(
+    slots: usize,
+    space: Option<Wake>,
+    consumer: Option<Wake>,
+) -> (LaneSender<T>, LaneReceiver<T>) {
     let shared = LaneArc::new(LaneShared {
         has_items: LaneAtomicBool::new(false),
         inner: LaneMutex::new(LaneInner {
@@ -987,6 +1001,7 @@ fn lane<T>(slots: usize, space: Option<Wake>) -> (LaneSender<T>, LaneReceiver<T>
         not_full: LaneCondvar::new(),
         not_empty: LaneCondvar::new(),
         space,
+        consumer,
         #[cfg(test)]
         planted_late_space: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1090,7 +1105,7 @@ impl<T> Clone for Signalled<T> {
 /// A bounded lane whose consumer waits on `wake`.
 #[must_use]
 pub fn signalled<T>(slots: usize, wake: &Wake) -> (Signalled<T>, LaneReceiver<T>) {
-    let (sender, receiver) = bounded(slots);
+    let (sender, receiver) = lane(slots, None, Some(wake.clone()));
     (
         Signalled {
             sender,
@@ -1108,7 +1123,7 @@ pub fn signalled_with_space<T>(
     wake: &Wake,
     space: &Wake,
 ) -> (Signalled<T>, LaneReceiver<T>) {
-    let (sender, receiver) = bounded_with_space(slots, space);
+    let (sender, receiver) = lane(slots, Some(space.clone()), Some(wake.clone()));
     (
         Signalled {
             sender,
