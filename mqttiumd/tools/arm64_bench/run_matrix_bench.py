@@ -199,6 +199,7 @@ def run_case(
                 *eff_args,
             ]
             timeout_s = max(45.0, (eff_warmup + eff_dur) / 1000.0 + 35.0)
+            threads: dict = {}
             (
                 rc,
                 stdout,
@@ -208,7 +209,7 @@ def run_case(
                 gen_proc_cpu,
                 synced,
                 clock_source,
-            ) = run_driver_with_sync(gen_cmd, proc.pid, timeout_s=timeout_s, watch=watch)
+            ) = run_driver_with_sync(gen_cmd, proc.pid, timeout_s=timeout_s, watch=watch, threads=threads)
             if rc != 0:
                 raise RuntimeError(f"matrix driver failed ({rc}): {stderr}")
             data = json.loads(stdout.strip().splitlines()[-1])
@@ -231,6 +232,8 @@ def run_case(
             data["broker_cpu_synced"] = synced
             data["broker_cpu_clock_source"] = clock_source
             data["generator_cpu_process_s"] = gen_proc_cpu
+            # Per broker thread over [MEAS_START, MEAS_END]; absent when unsynced.
+            data["broker_threads_window"] = threads.get("window")
             data["run_params"] = {
                 **resolved,
                 "case": case_name,

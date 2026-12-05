@@ -20,6 +20,14 @@ Reproducible C/Python load generator and idle-memory harness used for
 - `idle_rss_bench.py` — Idle connection footprint benchmark (`VmRSS`,
   `RssAnon`, `Private_Dirty`, `Pss`, thread count, FD count) for Plain TCP
   (0..768 connections) and TLS 1.3 mTLS (0..400 connections).
+- `idle_thread_bench.py` — Idle broker cost per thread: for N idle clients
+  (with or without a Will, Keep Alive K including 0, PINGREQ every K/2 s), CPU
+  ms/s from `/proc/<pid>/task/<tid>/schedstat` and voluntary / involuntary
+  context switches per second of each broker thread (named by `comm`), plus
+  `/proc/<pid>/io` rates; storage modes, `--io-threads` and
+  `--delivery-shards` passed through; targets interleaved; JSON lines out.
+  The pairs and matrix runners record the same per-thread breakdown over
+  their measured window as `broker_threads_window`.
 
 ## Reproduce
 
@@ -41,6 +49,12 @@ python3 tools/arm64_bench/idle_rss_bench.py \
   --binary target/dist/mqttiumd \
   --mosquitto /tmp/load-reference/mosquitto-2.1.4/src/mosquitto \
   --out /tmp/idle_rss_results.json
+
+# Idle cost per broker thread (two 60 s windows per broker, after 10 s)
+python3 tools/arm64_bench/idle_thread_bench.py \
+  --target head=target/dist/mqttiumd \
+  --modes log,durable --counts 1,200 --wills off --keep-alives 0 \
+  --out /tmp/idle_threads.jsonl
 ```
 
 The active load reference is Mosquitto 2.1.4. Its builder verifies the source

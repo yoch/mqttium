@@ -82,6 +82,57 @@ def process_cpu_with_source(pid: int) -> tuple[float, str]:
     return ((int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), "proc_stat")
 
 
+def thread_sample(pid: int) -> dict[int, dict]:
+    """Per thread of a live process: name (`comm`), run time (ns, from
+    `schedstat`), voluntary and involuntary context switches."""
+    threads: dict[int, dict] = {}
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return threads
+    for tid_text in tids:
+        base = f"/proc/{pid}/task/{tid_text}"
+        try:
+            comm = Path(f"{base}/comm").read_text().strip()
+            run_ns = int(Path(f"{base}/schedstat").read_text().split()[0])
+            vol = inv = 0
+            for line in Path(f"{base}/status").read_text().splitlines():
+                if line.startswith("voluntary_ctxt_switches"):
+                    vol = int(line.split()[1])
+                elif line.startswith("nonvoluntary_ctxt_switches"):
+                    inv = int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            continue  # the thread ended between the listing and the read
+        threads[int(tid_text)] = {"comm": comm, "run_ns": run_ns, "vol": vol, "inv": inv}
+    return threads
+
+
+def thread_window(before: dict[int, dict], after: dict[int, dict], seconds: float) -> dict:
+    """Rates between two `thread_sample`s of the threads alive at both ends;
+    the threads that started or ended in between are named."""
+    rows = []
+    for tid in sorted(before.keys() & after.keys()):
+        a, b = before[tid], after[tid]
+        rows.append(
+            {
+                "tid": tid,
+                "comm": b["comm"],
+                "cpu_ms_per_s": round((b["run_ns"] - a["run_ns"]) / 1e6 / seconds, 4),
+                "vol_cs_per_s": round((b["vol"] - a["vol"]) / seconds, 3),
+                "inv_cs_per_s": round((b["inv"] - a["inv"]) / seconds, 3),
+            }
+        )
+    return {
+        "window_s": round(seconds, 4),
+        "threads": rows,
+        "total_cpu_ms_per_s": round(sum(r["cpu_ms_per_s"] for r in rows), 4),
+        "total_vol_cs_per_s": round(sum(r["vol_cs_per_s"] for r in rows), 3),
+        "total_inv_cs_per_s": round(sum(r["inv_cs_per_s"] for r in rows), 3),
+        "threads_started": sorted(after[t]["comm"] for t in after.keys() - before.keys()),
+        "threads_ended": sorted(before[t]["comm"] for t in before.keys() - after.keys()),
+    }
+
+
 def process_cpu_seconds(pid: int) -> float:
     """User and system CPU seconds of a live process (all threads)."""
     return process_cpu_with_source(pid)[0]
@@ -98,12 +149,16 @@ def run_driver_with_sync(
     broker_pid: int,
     timeout_s: float = 45.0,
     watch: "HostWatch | None" = None,
+    threads: dict | None = None,
 ) -> tuple[int, str, str, float, float, float, bool, str]:
     """Run a C driver with --sync-fd so broker CPU brackets [MEAS_START, MEAS_END] before drain.
 
     Returns (rc, stdout, stderr, broker_cpu_window_s, broker_cpu_with_drain_s,
-    gen_proc_cpu_s, synced, clock_source).
+    gen_proc_cpu_s, synced, clock_source). When `threads` is a dict, it
+    receives the broker's per-thread window (`thread_window`) under "window"
+    once both marks were seen.
     """
+    thread_start: tuple[float, dict] | None = None
     r_fd, w_fd = os.pipe()
     os.set_inheritable(w_fd, True)
     broker_fallback_before, clock_source = process_cpu_with_source(broker_pid)
@@ -144,10 +199,16 @@ def run_driver_with_sync(
                 tag = raw_line.decode("ascii", errors="ignore").strip()
                 if tag == "MEAS_START":
                     broker_meas_before, clock_source = process_cpu_with_source(broker_pid)
+                    if threads is not None:
+                        thread_start = (time.monotonic(), thread_sample(broker_pid))
                     if watch is not None:
                         watch.window_start()
                 elif tag == "MEAS_END":
                     broker_meas_after, _ = process_cpu_with_source(broker_pid)
+                    if threads is not None and thread_start is not None:
+                        threads["window"] = thread_window(
+                            thread_start[1], thread_sample(broker_pid), time.monotonic() - thread_start[0]
+                        )
                     if watch is not None:
                         watch.window_end()
                 elif tag == "DRAIN_END":
@@ -666,6 +727,7 @@ def run_one(
                 if gen_cpus:
                     dcmd = ["taskset", "-c", gen_cpus, *dcmd]
                 timeout_s = max(45.0, (eff_wu + duration_ms) / 1000.0 + 35.0)
+                threads: dict = {}
                 (
                     rc,
                     stdout,
@@ -675,7 +737,7 @@ def run_one(
                     gen_proc_cpu,
                     synced,
                     clock_source,
-                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s, watch=watch)
+                ) = run_driver_with_sync(dcmd, proc.pid, timeout_s=timeout_s, watch=watch, threads=threads)
                 if rc != 0:
                     raise RuntimeError(f"driver failed ({rc}): {stderr}\n{log.read_text()}")
                 row = json.loads(stdout.strip())
@@ -694,6 +756,8 @@ def run_one(
                 row["broker_cpu_synced"] = synced
                 row["broker_cpu_clock_source"] = clock_source
                 row["generator_cpu_process_s"] = gen_proc_cpu
+                # Per broker thread over [MEAS_START, MEAS_END]; absent when unsynced.
+                row["broker_threads_window"] = threads.get("window")
                 row["run_params"] = {
                     **resolved,
                     "pairs": pairs,
