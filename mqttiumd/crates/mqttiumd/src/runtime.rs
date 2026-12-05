@@ -113,6 +113,25 @@ thread_local! {
     /// keeping every confirming pass: set only by the tests of the wait
     /// decision, which use no std-channel peer.
     static SETTLES_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the coordinator of this thread skips a message-expiry sweep
+    /// its store reports empty, as the product does: set only by the tests
+    /// of that decision. Other tests keep every sweep.
+    static SKIPS_EMPTY_SWEEPS_IN_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether an empty message-expiry sweep may be skipped: always in the
+/// product, and in a test only when it asked for the product's decision.
+#[inline(always)]
+fn skips_empty_message_expiry_sweeps() -> bool {
+    #[cfg(test)]
+    {
+        SKIPS_EMPTY_SWEEPS_IN_TESTS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        !cfg!(feature = "test-hooks")
+    }
 }
 #[cfg(test)]
 const TERMINAL_INPUTS: usize = Limits::BOUNDED.terminal_inputs;
@@ -1130,7 +1149,7 @@ impl Runtime<'_> {
                 self.message_expiry_scan = now_instant;
                 return Ok(());
             }
-            if !cfg!(any(test, feature = "test-hooks"))
+            if skips_empty_message_expiry_sweeps()
                 && now.domain == self.clock_anchor.reading.domain
                 && !self.owner.has_expiring_messages()
                 && self.writer.skip_empty_message_expiry_sweep()
