@@ -69,6 +69,11 @@ struct Inner {
     /// Tests: the waits on this signal since the last `take_waits_for_test`.
     #[cfg(test)]
     waits: std::sync::Mutex<Vec<WaitRecord>>,
+    /// Tests: the planted defect of model `MDeadlineWait`,
+    /// `mut-flag-no-notify`: a signal sets `pending` and notifies no
+    /// waiter.
+    #[cfg(test)]
+    planted_no_notify: std::sync::atomic::AtomicBool,
 }
 
 /// Tests: one wait on a `Wake`, by the thread that waited: what it waited
@@ -245,7 +250,13 @@ impl Wake {
             // only by waiting, so the notification cannot fall between its
             // check and its wait.
             let guard = self.0.lock.lock();
-            self.0.ready.notify_one();
+            #[cfg(test)]
+            let notify = !self.0.planted_no_notify.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let notify = true;
+            if notify {
+                self.0.ready.notify_one();
+            }
             #[cfg(feature = "model-trace")]
             crate::model_trace::emit_in("wake", || {
                 wake_record("Notify", serde_json::json!({})).sync(self.0.section())
@@ -262,6 +273,21 @@ impl Wake {
                 wake_record("Swap", serde_json::json!({ "pending": true })).send(self.0.swap())
             });
         }
+    }
+
+    /// Plants `mut-flag-no-notify` in this signal (`planted_no_notify`).
+    #[cfg(test)]
+    pub(crate) fn plant_no_notify_for_test(&self) {
+        self.0.planted_no_notify.store(true, Ordering::SeqCst);
+    }
+
+    /// Notifies the waiter as a signal would, without touching `pending`:
+    /// frees a waiter a planted defect left blocked.
+    #[cfg(test)]
+    pub(crate) fn notify_for_test(&self) {
+        let guard = self.0.lock.lock();
+        self.0.ready.notify_all();
+        drop(guard);
     }
 
     /// Ties the waiter's `epoll_wait` to this signal (single-owner mode).
@@ -1195,6 +1221,51 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         producer.join().unwrap();
         assert!(!wake.wait_from(Instant::now(), Duration::ZERO));
+    }
+
+    /// Model `MDeadlineWait`, `mut-flag-no-notify`: a waiter whose wait no
+    /// time bounds (the coordinator with no deadline and no tick) is ended
+    /// by a signal of another thread only because the signal notifies it.
+    /// The planted defect sets `pending` and notifies nobody: the waiter
+    /// sleeps over the signal; a 20 ms tick would have hidden it.
+    #[test]
+    fn a_waiter_with_no_time_bound_is_ended_only_by_the_notification_of_a_signal() {
+        for planted in [false, true] {
+            let wake = Wake::new();
+            if planted {
+                wake.plant_no_notify_for_test();
+            }
+            let waiter = wake.clone();
+            let (done, ended) = std::sync::mpsc::channel();
+            let sleeper = thread::spawn(move || {
+                let signalled = waiter.wait_from(Instant::now(), Duration::MAX);
+                let _ = done.send(signalled);
+            });
+            // The waiter is parked before the signal is raised.
+            thread::sleep(Duration::from_millis(50));
+            wake.wake();
+            let outcome = ended.recv_timeout(Duration::from_secs(2));
+            if planted {
+                assert!(
+                    outcome.is_err(),
+                    "the planted defect is not caught: the waiter returned {outcome:?}"
+                );
+                wake.notify_for_test();
+                assert_eq!(ended.recv_timeout(Duration::from_secs(5)), Ok(true));
+            } else {
+                assert_eq!(outcome, Ok(true), "the signal did not end the wait");
+            }
+            sleeper.join().unwrap();
+        }
+        // With a time bound, the same defect costs the bound only: the
+        // check after the time-out finds the signal.
+        let ticked = Wake::new();
+        ticked.plant_no_notify_for_test();
+        let waiter = ticked.clone();
+        let sleeper = thread::spawn(move || waiter.wait_from(Instant::now(), Duration::from_millis(200)));
+        thread::sleep(Duration::from_millis(50));
+        ticked.wake();
+        assert!(sleeper.join().unwrap(), "the bounded wait found the signal");
     }
 
     /// Every published item is consumed although the consumer waits with a

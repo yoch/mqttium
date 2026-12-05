@@ -1370,11 +1370,13 @@ pub(super) fn run_inner_with(
                 // A transport held for close credit is taken by the pass
                 // after the one that returned the credit.
                 if !(held && !runtime.accept_waits_for_close_credit())
-                    && let Some(timeout) = runtime.after_pass(idle, accepts_drained, now)
+                    && let Some(timeout) = runtime.after_pass(idle, accepts_drained, now).timeout(now)
                 {
                     // Nothing was runnable. Every producer signals after it
-                    // publishes; the timeout only bounds the wall-clock
-                    // checks that have no producer.
+                    // publishes, and every resource an input waits for
+                    // signals its release; the timeout bounds the core's
+                    // deadlines and the wall-clock checks that have no
+                    // producer.
                     runtime.wake.wait_from(now, timeout);
                 }
             }
@@ -1537,6 +1539,8 @@ pub(super) fn runtime_on_boot<'a>(
         message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
+        refused_since_progress: 0,
+        last_refusal: None,
         keep_alive_due: std::collections::BinaryHeap::new(),
         scratch_keep_alive: Vec::new(),
         shrink_due: Vec::new(),

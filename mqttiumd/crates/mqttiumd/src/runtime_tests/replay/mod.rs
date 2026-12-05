@@ -102,6 +102,7 @@ mod r1;
 #[cfg(feature = "test-hooks")]
 mod r2;
 mod selftests;
+mod uncapped;
 
 /// The version line every schedule starts with.
 const VERSION: &str = "mqttiumd-replay/v1";
@@ -1536,7 +1537,7 @@ impl World {
             return self.coord_fails(failure);
         }
         let idle = runtime.progress == before;
-        let wait = runtime.after_pass(idle, accepts_drained, now);
+        let end = runtime.after_pass(idle, accepts_drained, now);
         let mut outcome = String::new();
         for (client, generation) in accepted {
             outcome.push_str(&format!("accepted {client} as {}; ", generation.get()));
@@ -1544,12 +1545,17 @@ impl World {
                 entry.generation = Some(generation);
             }
         }
-        match wait {
-            Some(timeout) => {
-                self.coord_state = State::Waiting {
-                    until: Some(now + timeout),
-                };
-                outcome.push_str(&format!("wait {}ms", timeout.as_millis()));
+        match end.timeout(now) {
+            Some(_) => {
+                let until = end.until();
+                self.coord_state = State::Waiting { until };
+                match until {
+                    Some(until) => outcome.push_str(&format!(
+                        "wait {}ms",
+                        until.saturating_duration_since(now).as_millis()
+                    )),
+                    None => outcome.push_str("wait for a signal"),
+                }
             }
             None => {
                 self.coord_state = State::Ready;

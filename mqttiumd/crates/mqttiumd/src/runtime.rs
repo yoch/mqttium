@@ -100,6 +100,77 @@ const PASS_FACTS: usize = 16;
 /// Upper bound of an idle wait: connection deadlines and expiry scans are
 /// wall-clock checks without a producer to signal them.
 const IDLE_TICK: Duration = Duration::from_millis(20);
+
+/// How a pass of the coordinator's served loop ends (`Runtime::after_pass`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassEnd {
+    /// Something runnable is left: another pass at once.
+    Again(Runnable),
+    /// Every input left waits for a resource whose release signals the
+    /// coordinator's `Wake`, the first named; the wait ends at a signal or
+    /// at the instant, if any.
+    WaitFor(Blocked, Option<Instant>),
+    /// Nothing is left: the wait ends at a signal or at the instant.
+    WaitUntil(Option<Instant>),
+}
+
+impl PassEnd {
+    /// The wait from `now`: `None` for another pass at once,
+    /// `Duration::MAX` for a wait only a signal ends.
+    pub(crate) fn timeout(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Again(_) => None,
+            Self::WaitFor(_, until) | Self::WaitUntil(until) => Some(
+                until.map_or(Duration::MAX, |until| until.saturating_duration_since(now)),
+            ),
+        }
+    }
+
+    /// The instant the wait ends without a signal; `None` for another pass
+    /// or for a wait only a signal ends.
+    pub(crate) fn until(self) -> Option<Instant> {
+        match self {
+            Self::Again(_) => None,
+            Self::WaitFor(_, until) | Self::WaitUntil(until) => until,
+        }
+    }
+}
+
+/// Why a pass is followed by another at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Runnable {
+    /// A message-expiry page or a session-expiry batch can go on.
+    ScanLeft,
+    /// The pass made progress and left work.
+    Progress,
+    /// An input no attempt refused since the last productive pass.
+    Untried,
+}
+
+/// What the work a waiting pass left waits for, the first found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Blocked {
+    /// The core refused an input for this resource.
+    Core(Resource),
+    /// Inputs behind one refused, or packets deferred for a credit.
+    Inputs,
+    /// Replies of the store the lane of the writer's inputs has no room
+    /// for.
+    WriterReplies,
+    /// Effects an adapter refused (a writer lane, an output queue, a limit
+    /// of requests in flight).
+    Submission,
+    /// Retained output waiting for its connection's output queue.
+    Output,
+    /// Work turns waiting for room in the ordinary lane.
+    OrdinaryRoom,
+    /// Connections with input or work left (`pending_peers`).
+    Peers,
+    /// CONNECTs waiting for their Will barrier.
+    WillBarrier,
+    /// Frames of closed connections to fail.
+    StaleFrames,
+}
 /// How long a packet may wait for a credit while the broker returns none
 /// and applies no answer of the store, before its connection is closed
 /// with `input_capacity`: as long as the budget of a partial packet.
@@ -113,6 +184,13 @@ thread_local! {
     /// keeping every confirming pass: set only by the tests of the wait
     /// decision, which use no std-channel peer.
     static SETTLES_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the coordinator of this thread waits without the 20 ms
+    /// tick while no obligation only the tick discovers is live
+    /// (`Runtime::tick_obligation`): the tick then hides no missing wake
+    /// of event-driven work. Set by `MQTTIUMD_UNCAPPED_IDLE=1` or by the
+    /// tests of that mode.
+    pub(crate) static UNCAPPED_IDLE: std::cell::Cell<bool> =
+        std::cell::Cell::new(std::env::var_os("MQTTIUMD_UNCAPPED_IDLE").is_some_and(|v| v == "1"));
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
     /// of that decision. Other tests keep every sweep.
@@ -850,6 +928,13 @@ struct Runtime<'a> {
     /// The clock reading of the pass in progress (`turn_at`), which the
     /// pass's own interval checks use instead of reading the clock again.
     pass_now: Option<Instant>,
+    /// Inputs handed back by the core since the last productive pass, and
+    /// those behind a refused store result, which keeps its place: while
+    /// the lanes hold more inputs than this, one of them was not tried
+    /// since anything changed (`Runtime::after_pass`).
+    refused_since_progress: usize,
+    /// The resource of the last input the core handed back.
+    last_refusal: Option<Resource>,
     /// Keep Alive deadlines, earliest first: one entry per connection with
     /// a Keep Alive, never later than its deadline (the last packet only
     /// moves it later). The 100 ms sweep takes the entries due and visits
@@ -1348,8 +1433,13 @@ impl Runtime<'_> {
     /// reuses it for its own interval checks.
     fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
         self.pass_now = Some(now);
+        let before = self.progress;
         let turned = self.turn_from(now);
         self.pass_now = None;
+        if self.progress != before {
+            self.refused_since_progress = 0;
+            self.last_refusal = None;
+        }
         turned
     }
 
@@ -1541,40 +1631,175 @@ impl Runtime<'_> {
             && self.retained_output.is_empty()
     }
 
-    /// What the served loop does after a pass: `None` makes another pass at
-    /// once, `Some(timeout)` waits at most that long for a signal. A pass
-    /// that made no progress waits; so does a productive pass that took
-    /// every accepted transport and left nothing behind (`settled`). An
-    /// expiry scan that can go on at once has no producer to announce it,
-    /// so it makes another pass whatever the pass achieved: the scan itself
-    /// clears the flag on its next step, so this cannot spin.
-    /// `now` is the clock reading of the pass.
-    fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> Option<Duration> {
+    /// How the pass that just ran ends (model `MDeadlineWait`, repaired
+    /// decision). Another pass at once while something is runnable: a
+    /// productive pass that left work, an expiry scan that can go on (no
+    /// producer announces it), or an input no attempt refused since the
+    /// last productive pass (a budget of the drain left it untried, or it
+    /// was queued after the drain). Otherwise a wait that a signal ends:
+    /// every input left was refused for a resource whose release signals
+    /// the coordinator's `Wake` (`WaitFor`, the first such remainder
+    /// named), or nothing is left (`WaitUntil`); the earliest core
+    /// deadline bounds both, and so does the tick (`tick_cap`) while an
+    /// obligation only the tick discovers may be live. `idle`: the pass
+    /// made no progress; `now` is its clock reading.
+    pub(super) fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> PassEnd {
         if self.message_scan_left || self.session_scan_left {
-            return None;
+            return PassEnd::Again(Runnable::ScanLeft);
         }
-        (idle || (accepts_drained && self.settled())).then(|| self.idle_wait_at(now))
+        if !idle && !(accepts_drained && self.settled()) {
+            return PassEnd::Again(Runnable::Progress);
+        }
+        if self.untried_inputs() > self.refused_since_progress {
+            return PassEnd::Again(Runnable::Untried);
+        }
+        let until = self.wait_until(now);
+        match self.remainder() {
+            Some(blocked) => PassEnd::WaitFor(blocked, until),
+            None => PassEnd::WaitUntil(until),
+        }
     }
 
-    /// How long an idle reactor may wait for a signal, from `now`, the
-    /// clock reading of the pass. A due core deadline bounds it, late by at
-    /// most the time since `now`. The connection deadlines, the expiry scans
-    /// and the file-polled test controls have no producer and are bounded
-    /// by a tick.
-    fn idle_wait_at(&self, now: Instant) -> Duration {
+    /// The inputs of the core's lanes a pass would take: none of them may
+    /// be left after a pass that made no progress unless an attempt since
+    /// the last productive pass refused it (`refused_since_progress`). The
+    /// deferred packets wait for a retry their release grants.
+    fn untried_inputs(&self) -> usize {
+        self.inputs.len()
+            + self.ack_inputs.len()
+            + self.control_inputs.len()
+            + self.closing_inputs.len()
+            + self.terminal_inputs.len()
+            + self.expiry_inputs.len()
+            + usize::from(self.message_expiry_input.is_some())
+            + self.deferred_retries.min(self.deferred_inputs.len())
+    }
+
+    /// The first kind of work a pass left, whatever the test overrides of
+    /// `settled` say: `None` when nothing is left.
+    fn remainder(&self) -> Option<Blocked> {
+        if let Some(resource) = self.last_refusal
+            && self.untried_inputs() != 0
+        {
+            return Some(Blocked::Core(resource));
+        }
+        if self.untried_inputs() != 0 || !self.deferred_inputs.is_empty() {
+            return Some(Blocked::Inputs);
+        }
+        if self.writer.results_pending() {
+            return Some(Blocked::WriterReplies);
+        }
+        if !self.owner.outbox_is_empty() {
+            return Some(Blocked::Submission);
+        }
+        if !self.retained_output.is_empty() {
+            return Some(Blocked::Output);
+        }
+        if !self.pending_work.is_empty() {
+            return Some(Blocked::OrdinaryRoom);
+        }
+        if !self.pending_peers.is_empty() {
+            return Some(Blocked::Peers);
+        }
+        if !self.will_connects.is_empty() {
+            return Some(Blocked::WillBarrier);
+        }
+        if self.stale_frames_dirty {
+            return Some(Blocked::StaleFrames);
+        }
+        None
+    }
+
+    /// The instant a wait after a pass at `now` ends without a signal: the
+    /// earliest core deadline, and the tick while it applies.
+    fn wait_until(&self, now: Instant) -> Option<Instant> {
+        let due = self.timers.values().min().copied();
+        let capped = self.tick_cap().and_then(|cap| now.checked_add(cap));
+        match (due, capped) {
+            (Some(due), Some(capped)) => Some(due.min(capped)),
+            (due, capped) => due.or(capped),
+        }
+    }
+
+    /// The bound of a wait for the work only a tick of the clock finds:
+    /// the file-polled test controls (1 ms), and the 20 ms tick for the
+    /// obligations no producer announces yet (connection deadlines, Keep
+    /// Alive, the expiry scans, the Will barriers, receipt maintenance).
+    /// The product always applies the tick; a test that removes it applies
+    /// it only while such an obligation is live (`tick_obligation`).
+    fn tick_cap(&self) -> Option<Duration> {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
-            return Duration::from_millis(1);
+            return Some(Duration::from_millis(1));
         }
-        if self.timers.is_empty() {
-            return IDLE_TICK;
+        #[cfg(test)]
+        if UNCAPPED_IDLE.with(std::cell::Cell::get) && self.tick_obligation().is_none() {
+            return None;
         }
-        self.timers
-            .values()
-            .map(|due| due.saturating_duration_since(now))
-            .min()
-            .unwrap_or(IDLE_TICK)
-            .min(IDLE_TICK)
+        Some(IDLE_TICK)
+    }
+
+    /// The first live obligation of the coordinator that only a tick of
+    /// the clock discovers today, by name: `None` when every wait is for
+    /// an event or a core deadline (`Runtime::timers`). Left out: idle
+    /// queue shrinking (`shrink_due`, memory only, no protocol outcome),
+    /// the counters summary (`COUNTERS_INTERVAL`, a record), and the
+    /// message clock's refresh (read before a step that needs it).
+    #[cfg(test)]
+    pub(super) fn tick_obligation(&self) -> Option<&'static str> {
+        if !self.keep_alive_due.is_empty() {
+            return Some("keep_alive");
+        }
+        for peer in self.peers.values() {
+            if peer.closing().is_some() {
+                return Some("close_flush");
+            }
+            if peer.pending || !peer.connected {
+                return Some("connect_deadline");
+            }
+            if peer.deferred_publish().is_some() {
+                return Some("deferred_publish");
+            }
+        }
+        if self.capacity_waiters != 0 {
+            return Some("capacity_wait");
+        }
+        if !self.expiry_timers.is_empty() {
+            return Some("session_expiry");
+        }
+        if self.message_expiry_request.is_some()
+            || self.message_expiry_after.is_some()
+            || self.owner.has_expiring_messages()
+            || !self.writer.skip_empty_message_expiry_sweep()
+        {
+            return Some("message_expiry");
+        }
+        // A Will barrier still blocked retries 100 ms later; one sent, or
+        // waiting for the connection it takes over, waits for an event.
+        let now = crate::mono::now();
+        if self.owner.will_discovery_owed()
+            || self
+                .will_connects
+                .values()
+                .any(|pending| !pending.awaiting && pending.retry_at > now)
+        {
+            return Some("will");
+        }
+        if self.maintenance_needed {
+            return Some("maintenance");
+        }
+        if self.writer.is_direct() {
+            return Some("direct_snapshot");
+        }
+        None
+    }
+
+    /// How long the single-owner loop's `epoll_wait` may block after a
+    /// pass at `now` that left nothing to poll: until the wait of
+    /// `after_pass` ends, `Duration::MAX` for a wait only a signal ends.
+    pub(super) fn idle_wait_at(&self, now: Instant) -> Duration {
+        self.wait_until(now)
+            .map_or(Duration::MAX, |until| until.saturating_duration_since(now))
     }
 
     /// Whether another transport may start its handshake now. While the
@@ -3671,10 +3896,16 @@ impl Runtime<'_> {
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
                         let keeps_place = matches!(input, Input::StoreResult { .. });
+                        self.refused_since_progress = self.refused_since_progress.saturating_add(1);
+                        self.last_refusal = Some(need.resource);
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
                         if keeps_place {
                             // The result waits at the head of its lane for
-                            // the dispatch that ends this pass.
+                            // the dispatch that ends this pass, and the
+                            // ordinary inputs behind it wait for it.
+                            self.refused_since_progress = self
+                                .refused_since_progress
+                                .saturating_add(self.inputs.len().saturating_sub(1));
                             break;
                         }
                     }
