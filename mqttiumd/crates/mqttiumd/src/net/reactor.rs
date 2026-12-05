@@ -129,7 +129,11 @@ pub(crate) struct Link {
     /// Packed `(generation << 32) | slot`, or `UNREGISTERED_GEN` while not
     /// registered. Enables zero-`Arc` wake messages on the hot path.
     slot_gen: AtomicU64,
-    dirty: AtomicBool,
+    /// The run asked and not taken yet: 0 for none, `ASKED` when the
+    /// thread that asked it woke the reactor after its push, otherwise the
+    /// mark of the thread that asked it under its hold (`thread_mark`),
+    /// whose wake-up waits for the end of that hold.
+    dirty: AtomicU64,
     owed: AtomicBool,
     finished: AtomicBool,
     /// The runs of the task completed so far, whether one is queued or in
@@ -239,7 +243,7 @@ impl Link {
     #[cfg(test)]
     pub(crate) fn rests(&self) -> bool {
         let runs = self.runs.load(Ordering::SeqCst);
-        !self.dirty.load(Ordering::SeqCst) && runs & 0b11 == 0b01
+        self.dirty.load(Ordering::SeqCst) == 0 && runs & 0b11 == 0b01
     }
 
     /// The reactor queued a run of the task, or is about to: set before it
@@ -255,16 +259,40 @@ impl Link {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
-    /// Asks the reactor to run the task. Idempotent until it runs.
+    /// Asks the reactor to run the task. Idempotent until it runs, for a
+    /// run whose wake-up is given or that this thread's own hold defers:
+    /// a run another thread asked under its hold waits for that hold, and
+    /// this thread asks one of its own.
     #[inline]
     pub fn notify(self: &Arc<Self>) {
-        if !self.dirty.load(Ordering::SeqCst) && !self.dirty.swap(true, Ordering::SeqCst) {
-            let packed = self.slot_gen.load(Ordering::Acquire);
-            if packed != UNREGISTERED_GEN && (packed >> 32) != 0 {
-                self.shared.send(Message::RunSlot(packed));
-            } else {
-                self.shared.send(Message::Run(self.clone()));
+        let mark = if HOLDING.get() == self.shared.pool {
+            thread_mark()
+        } else {
+            ASKED
+        };
+        let mut seen = self.dirty.load(Ordering::SeqCst);
+        if seen == 0 {
+            match self
+                .dirty
+                .compare_exchange(0, mark, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return self.ask_run(),
+                Err(now) => seen = now,
             }
+        }
+        if seen != ASKED && seen != mark {
+            self.ask_run();
+        }
+    }
+
+    /// Queues a run of the task; `Shared::send` gives the wake-up, unless
+    /// this thread holds it.
+    fn ask_run(self: &Arc<Self>) {
+        let packed = self.slot_gen.load(Ordering::Acquire);
+        if packed != UNREGISTERED_GEN && (packed >> 32) != 0 {
+            self.shared.send(Message::RunSlot(packed));
+        } else {
+            self.shared.send(Message::Run(self.clone()));
         }
     }
 
@@ -506,6 +534,27 @@ thread_local! {
 /// The identities of the pools; 0 is no pool.
 static POOLS: AtomicUsize = AtomicUsize::new(1);
 
+/// `Link::dirty` of a run whose wake-up its thread gave after the push.
+const ASKED: u64 = 1;
+
+thread_local! {
+    /// This thread's mark in `Link::dirty`, 0 until it is first needed.
+    static MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The marks of the threads that ask runs under a hold, after `ASKED`.
+static MARKS: AtomicU64 = AtomicU64::new(ASKED + 1);
+
+/// This thread's mark in `Link::dirty`: a run it asked under its hold.
+fn thread_mark() -> u64 {
+    MARK.with(|mark| {
+        if mark.get() == 0 {
+            mark.set(MARKS.fetch_add(1, Ordering::Relaxed));
+        }
+        mark.get()
+    })
+}
+
 /// While it lives, the messages this thread sends to the reactors of the
 /// pool are queued without a wake-up; the sends of other threads wake as
 /// usual. Dropping it wakes each reactor that was sent something meanwhile
@@ -627,7 +676,7 @@ impl Reactors {
             shared: self.threads[index].0.clone(),
             wake,
             slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-            dirty: AtomicBool::new(false),
+            dirty: AtomicU64::new(0),
             owed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             #[cfg(test)]
@@ -785,7 +834,7 @@ fn apply_message(
             if link.slot_gen.load(Ordering::SeqCst) != UNREGISTERED_GEN {
                 link.mark_busy();
             }
-            link.dirty.store(false, Ordering::SeqCst);
+            link.dirty.store(0, Ordering::SeqCst);
             let packed = link.slot_gen.load(Ordering::SeqCst);
             if packed != UNREGISTERED_GEN {
                 let raw_slot = (packed as u32) as usize;
@@ -807,7 +856,7 @@ fn apply_message(
             {
                 #[cfg(test)]
                 entry.link.mark_busy();
-                entry.link.dirty.store(false, Ordering::SeqCst);
+                entry.link.dirty.store(0, Ordering::SeqCst);
                 if !entry.queued {
                     entry.queued = true;
                     ready.push_back(raw_slot);
@@ -1429,7 +1478,7 @@ impl InlineHarness {
             shared: shared.clone(),
             wake: Wake::new(),
             slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-            dirty: AtomicBool::new(false),
+            dirty: AtomicU64::new(0),
             owed: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             #[cfg(test)]
@@ -1758,7 +1807,7 @@ mod tests {
                 shared: shared.clone(),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicBool::new(false),
+                dirty: AtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
@@ -1820,7 +1869,7 @@ mod tests {
         ));
         ready.clear();
         slots[0].as_mut().unwrap().queued = false;
-        link3.dirty.store(true, Ordering::SeqCst);
+        link3.dirty.store(ASKED, Ordering::SeqCst);
 
         // 3. Delivering the stale RunSlot from connection 1 must NOT touch the
         //    replacement's dirty flag, queued flag, or ready queue.
@@ -1833,7 +1882,7 @@ mod tests {
             &mut next_gen,
         ));
         assert!(
-            link3.dirty.load(Ordering::SeqCst),
+            link3.dirty.load(Ordering::SeqCst) != 0,
             "stale wake must not clear replacement dirty flag"
         );
         assert!(
@@ -1846,7 +1895,7 @@ mod tests {
         );
 
         // 4. The replacement itself must still be wakeable via Link::notify().
-        link3.dirty.store(false, Ordering::SeqCst);
+        link3.dirty.store(0, Ordering::SeqCst);
         link3.notify();
         let mut msgs = Vec::new();
         assert!(shared.take(&mut msgs));
@@ -1969,7 +2018,7 @@ mod tests {
                 shared: shared.clone(),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicBool::new(false),
+                dirty: AtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
@@ -2037,7 +2086,7 @@ mod tests {
                 shared: shared.clone(),
                 wake: Wake::new(),
                 slot_gen: AtomicU64::new(UNREGISTERED_GEN),
-                dirty: AtomicBool::new(false),
+                dirty: AtomicU64::new(0),
                 owed: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
                 #[cfg(test)]
