@@ -7635,6 +7635,227 @@ fn real_accept_reserves_both_future_close_facts_behind_a_held_lifecycle() {
     });
 }
 
+/// A transport the listener accepted, waiting in the acceptor's lane; the
+/// client end is returned.
+fn laned(lane: &std::sync::mpsc::SyncSender<Result<TcpStream, ()>>) -> TcpStream {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(PATIENCE)).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    lane.try_send(Ok(socket)).unwrap();
+    client
+}
+
+fn refusals(directory: &Path) -> usize {
+    std::fs::read_to_string(directory.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"] == "connection_refused"
+        })
+        .count()
+}
+
+#[test]
+fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle() {
+    with_runtime(128, |runtime, directory| {
+        let mut confirmed = Vec::new();
+        let mut clients = Vec::new();
+        for index in 0..CONNECTIONS {
+            let (generation, mut client) = peer(runtime);
+            let mut connect = connect_packet(format!("close-wait-{index}").as_bytes());
+            connect.expiry = SessionExpiry::OnDisconnect;
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            confirmed.push(generation);
+            clients.push(client);
+        }
+        until(runtime, |r| {
+            r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+        });
+        runtime.close(confirmed[0], "test_hold_close").unwrap();
+        runtime.drain_inputs().unwrap();
+        let committed = next_control_reply(runtime);
+        assert!(
+            matches!(
+                committed,
+                ControlResponse::Lifecycle {
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(
+                        CommitFacts::SessionLifecycle(SessionChange::Closed { .. })
+                    )),
+                    ..
+                }
+            ),
+            "hold an authentic committed lifecycle result"
+        );
+        for generation in &confirmed[1..8] {
+            runtime.close(*generation, "test_closing_backlog").unwrap();
+        }
+        assert_eq!(runtime.closing_inputs.len(), 14);
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.retiring.is_empty() && Instant::now() < deadline {
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.retiring.is_empty());
+        // Eight live peers and fourteen queued facts leave the close credit
+        // of exactly one more transport; the hard limit leaves eight.
+        let (lane, accepted) = std::sync::mpsc::sync_channel(4);
+        let acceptor = super::start::Acceptor::from_lane(accepted);
+        let cancel = AtomicBool::new(false);
+        let first = laned(&lane);
+        let mut waiting = laned(&lane);
+        let drained = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        assert_eq!(
+            runtime.peers.len(),
+            9,
+            "the first newcomer takes the credit"
+        );
+        assert_eq!(
+            refusals(directory),
+            0,
+            "transient_close_credit_pressure_refused_a_newcomer"
+        );
+        assert_eq!(
+            drained,
+            Some(true),
+            "a transport waiting for close credit does not keep the loop busy"
+        );
+        assert!(runtime.closing_inputs.len() + 2 * runtime.peers.len() <= CLOSING_INPUTS);
+        let independent = confirmed[8];
+        runtime.packet(independent, 0xc0, vec![]).unwrap();
+        runtime.drain_inputs().unwrap();
+        assert_eq!(
+            read_frame(&mut clients[8]).0,
+            0xd0,
+            "independent control progresses while the newcomer waits"
+        );
+        relay_control_reply(runtime, committed);
+        until(runtime, |r| {
+            r.closing_inputs.is_empty() && !r.owner.session_status().lifecycle_pending
+        });
+        let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        assert_eq!(runtime.peers.len(), 10, "the returned credit admits it");
+        let newcomer = runtime.generation;
+        runtime
+            .connect(newcomer, connect_packet(b"close-wait-newcomer"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(
+            read_frame(&mut waiting).0,
+            0x20,
+            "CONNACK on the socket that waited"
+        );
+        assert_eq!(refusals(directory), 0);
+        drop((first, clients));
+    });
+}
+
+#[test]
+fn a_departed_peer_keeps_its_close_credit_until_its_late_open_commit() {
+    with_runtime(128, |runtime, directory| {
+        let mut live = Vec::new();
+        let mut clients = Vec::new();
+        for index in 0..CONNECTIONS - 1 {
+            let (generation, mut client) = peer(runtime);
+            let mut connect = connect_packet(format!("late-credit-{index}").as_bytes());
+            connect.expiry = SessionExpiry::OnDisconnect;
+            runtime.connect(generation, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client).0, 0x20);
+            live.push(generation);
+            clients.push(client);
+        }
+        until(runtime, |r| {
+            r.frames.is_empty() && r.inputs.is_empty() && r.work_reads.is_empty()
+        });
+        let (departed, client) = peer(runtime);
+        let mut connect = connect_packet(b"late-credit-departed");
+        connect.expiry = SessionExpiry::OnDisconnect;
+        runtime.connect(departed, connect).unwrap();
+        runtime.drain_inputs().unwrap();
+        let opened = next_control_reply(runtime);
+        assert!(
+            matches!(
+                opened,
+                ControlResponse::Lifecycle {
+                    reply: StoreReply::Outcome(StoreOutcome::Committed(
+                        CommitFacts::SessionLifecycle(SessionChange::Opened { .. })
+                    )),
+                    ..
+                }
+            ),
+            "hold an authentic committed Open"
+        );
+        drop(client);
+        until(runtime, |r| {
+            !r.peers.contains_key(&departed) && r.closing_inputs.is_empty()
+        });
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime.retiring.is_empty() && Instant::now() < deadline {
+            runtime.connections().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(runtime.retiring.is_empty());
+        assert!(
+            runtime
+                .session_requests
+                .values()
+                .any(|pending| pending.connection == departed && pending.operation.is_some()),
+            "the departed peer's Open is still outstanding"
+        );
+        // Fifteen live peers hold thirty places; the late commit owes two.
+        let (lane, accepted) = std::sync::mpsc::sync_channel(4);
+        let acceptor = super::start::Acceptor::from_lane(accepted);
+        let cancel = AtomicBool::new(false);
+        let mut newcomer = laned(&lane);
+        let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        assert_eq!(refusals(directory), 0, "close_credit_refused_a_newcomer");
+        // A newcomer the runtime took establishes its session: its close
+        // then owes both of its facts.
+        if runtime.peers.len() == CONNECTIONS {
+            let admitted = runtime.generation;
+            let mut connect = connect_packet(b"late-credit-newcomer");
+            connect.expiry = SessionExpiry::OnDisconnect;
+            runtime.connect(admitted, connect).unwrap();
+            until(runtime, |r| r.peers[&admitted].session.is_some());
+            assert_eq!(read_frame(&mut newcomer).0, 0x20);
+        }
+        relay_control_reply(runtime, opened);
+        runtime.drain_inputs().unwrap();
+        assert!(
+            !runtime
+                .session_requests
+                .values()
+                .any(|p| p.connection == departed)
+        );
+        let peers: Vec<_> = runtime.peers.keys().copied().collect();
+        for generation in peers {
+            let closed = runtime.close(generation, "test_close_after_late_open");
+            assert!(
+                closed.is_ok(),
+                "late_open_commit_overflowed_the_closing_lane: {closed:?} queued={}",
+                runtime.closing_inputs.len()
+            );
+        }
+        assert!(runtime.closing_inputs.len() <= CLOSING_INPUTS);
+        until(runtime, |r| {
+            r.closing_inputs.is_empty() && !r.owner.session_status().lifecycle_pending
+        });
+        let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
+        assert_eq!(runtime.peers.len(), 1, "the returned credit admits it");
+        let admitted = runtime.generation;
+        runtime
+            .connect(admitted, connect_packet(b"late-credit-newcomer"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut newcomer).0, 0x20);
+        assert_eq!(refusals(directory), 0);
+        drop(clients);
+    });
+}
+
 #[test]
 fn accepted_frames_reserve_their_terminal_fact_before_reactor_backpressure() {
     with_runtime(128, |runtime, _| {
