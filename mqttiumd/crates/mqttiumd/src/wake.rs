@@ -408,9 +408,20 @@ impl Wake {
 pub struct StopWaiter(std::sync::Arc<std::sync::Mutex<Option<Wake>>>);
 
 impl StopWaiter {
-    /// Raises the stop: sets `cancel`.
+    /// Raises the stop: sets `cancel`, then signals the installed waiter,
+    /// whose wait may have no time bound. Before `install` there is none:
+    /// the installer reads the flag after it (`Self::install`).
     pub fn stop(&self, cancel: &std::sync::atomic::AtomicBool) {
         cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let waiter = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned();
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
     }
 
     /// Installs `wake` as the waiter. The caller reads its cancel flag

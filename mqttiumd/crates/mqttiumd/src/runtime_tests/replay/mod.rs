@@ -1064,6 +1064,8 @@ impl World {
         let turn_number = self.writer_turn.get() + 1;
         self.writer_turn.set(turn_number);
         let turn = writer_loop.turn();
+        // What the thread's loop does after each pass.
+        writer_loop.announce_cancel();
         if self.writer_stop_turn.is_none() && writer_loop.stopping() {
             self.writer_stop_turn = Some(turn_number);
         }

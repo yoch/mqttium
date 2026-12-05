@@ -112,6 +112,7 @@ impl Stepped {
             self.writer_loop.requests().take();
         }
         let turn = self.writer_loop.turn();
+        self.writer_loop.announce_cancel();
         self.writer_waiting = matches!(turn, WriterTurn::Wait { .. });
         turn
     }

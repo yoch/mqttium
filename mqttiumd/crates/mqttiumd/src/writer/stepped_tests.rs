@@ -502,6 +502,8 @@ impl GroupRun {
             self.writer_loop.requests.take();
         }
         let turn = self.writer_loop.turn();
+        // What the thread's loop does after each pass.
+        self.writer_loop.announce_cancel();
         self.waiting = matches!(turn, WriterTurn::Wait { .. });
         let mut observed = self.observed.borrow_mut();
         let pass = observed.passes.len() + 1;
