@@ -31,7 +31,10 @@ fn a_place_freed_in_a_full_output_queue_signals_the_refused_coordinator() {
             io.try_send_outgoing(unreported()).unwrap();
         }
         assert!(
-            matches!(io.try_send_outgoing(unreported()), Err(TrySendError::Full(_))),
+            matches!(
+                io.try_send_outgoing(unreported()),
+                Err(TrySendError::Full(_))
+            ),
             "the queue is full"
         );
         let _ = runtime.wake.take();

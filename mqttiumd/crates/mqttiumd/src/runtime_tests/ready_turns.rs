@@ -13,7 +13,10 @@ use super::*;
 
 /// A connected client with no Keep Alive, a session that outlives its
 /// connections and a Receive Maximum of one.
-fn one_slot_subscriber(runtime: &mut Runtime<'_>, client_id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+fn one_slot_subscriber(
+    runtime: &mut Runtime<'_>,
+    client_id: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
     let (generation, mut client) = peer(runtime);
     let connect = codec::Connect {
         keep_alive: 0,
@@ -78,7 +81,10 @@ fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
                     work_limit: WorkUnits::new(65536),
                 },
             );
-            assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+            assert!(
+                matches!(outcome, StepOutcome::Applied { .. }),
+                "{outcome:?}"
+            );
         }
         runtime.prune_outgoing_bindings();
         runtime.dispatch().unwrap();
@@ -106,7 +112,10 @@ fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
                             work_limit: WorkUnits::new(65536),
                         },
                     );
-                    assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+                    assert!(
+                        matches!(outcome, StepOutcome::Applied { .. }),
+                        "{outcome:?}"
+                    );
                     finished += 1;
                 } else {
                     kept.push_back(input);
