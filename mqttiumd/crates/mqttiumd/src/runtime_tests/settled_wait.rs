@@ -77,8 +77,10 @@ fn pass_then_waits(runtime: &mut Runtime<'_>) -> bool {
     runtime.turn_at(Instant::now()).unwrap();
     let idle = runtime.progress == before;
     let _ = runtime.wake.take();
+    let now = Instant::now();
     runtime
-        .after_pass(idle, true, Instant::now())
+        .after_pass(idle, true, now)
+        .timeout(now)
         .is_some_and(|timeout| !timeout.is_zero())
 }
 
@@ -309,7 +311,7 @@ fn maintenance_queued_by_a_pass_without_progress_is_taken_before_a_wait() {
         );
         let end = runtime.after_pass(true, true, now);
         assert!(
-            end.is_none(),
+            matches!(end, PassEnd::Again(_)),
             "a queued maintenance waits for a signal nothing raises: {end:?}"
         );
     });
