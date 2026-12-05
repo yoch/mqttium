@@ -302,6 +302,23 @@ fn an_idle_writer_with_file_controls_polls_them_every_millisecond() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The coordinator's senders gone without a Stop (its `Writer` dropped):
+/// the last sender's drop signals the writer, which may wait for a signal
+/// only, and its next pass finds the lane ended and exits.
+#[test]
+fn an_owner_that_drops_its_senders_signals_the_writer_which_exits() {
+    let dir = directory("dropped-owner");
+    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let _ = writer_loop.requests.take();
+    drop(writer);
+    assert!(
+        writer_loop.requests.is_pending(),
+        "the owner's last sender went away and left the writer unsignalled"
+    );
+    assert!(matches!(writer_loop.turn(), WriterTurn::Exit(Ok(()))));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Runs passes, consuming the signal of each wait as `Wake::wait` does,
 /// until one asks for a wait; returns it.
 fn until_wait(writer_loop: &mut WriterLoop) -> WriterTurn {
