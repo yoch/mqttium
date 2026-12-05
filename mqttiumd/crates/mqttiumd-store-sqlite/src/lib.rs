@@ -2156,65 +2156,155 @@ pub struct SqliteStore {
     _writer_lock: WriterLease,
 }
 
-/// The publications a message-expiry sweep must visit, summarised. The
-/// writer's lease makes this connection the only one that writes, so the
-/// summary read at opening stays exact while every commit applies what its
-/// transaction staged in `Meta::expiring_staged`.
-#[derive(Clone, Copy, Debug)]
-struct ExpirySummary {
-    /// Stored publications with a Message Expiry Interval.
-    publications: u64,
-    /// A data set opened with publications has not yet been visited by one
-    /// complete pass of the sweep, which checks every stored publication.
-    opening_pass: OpeningPass,
-}
+/// The rows the recount that ends a pass of the sweep reads, at most: a
+/// larger data set stays `Owed` and is swept as if something could expire.
+const EXPIRY_RECOUNT_ROWS: usize = MAX_RECOVERY_INVENTORY_ROWS;
 
+/// Whether a message-expiry sweep can find anything, without a query. The
+/// writer's lease makes this connection the only one that writes, so an
+/// exact count stays exact while every commit applies what its transaction
+/// staged in `Meta::expiring_staged`. Whenever the count is not known (at
+/// opening, after a commit whose call failed, on an impossible step) the
+/// summary owes one complete, contiguous pass of the sweep: the pass checks
+/// every stored publication, and the transaction of its last page counts
+/// them again, within `EXPIRY_RECOUNT_ROWS`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum OpeningPass {
-    /// No pass has started from the first publication since opening.
-    Owed,
-    /// A pass started from the first publication and has a cursor.
-    Started,
-    /// One pass visited every publication, or there was none to visit.
-    Done,
+enum ExpirySummary {
+    /// The stored publications with a Message Expiry Interval.
+    Exact(u64),
+    /// Not known. `through` is the last publication visited by a pass that
+    /// started from the first one, page after page; `None` before it.
+    Owed { through: Option<PublicationId> },
 }
 
 impl ExpirySummary {
-    /// Counts what the file holds; the only query of the summary.
-    fn read(conn: &Connection) -> rusqlite::Result<Self> {
-        let (all, expiring): (i64, i64) = conn.query_row(
-            "SELECT count(*), count(expiry_interval) FROM publications",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(Self {
-            publications: u64::try_from(expiring).unwrap_or(u64::MAX),
-            opening_pass: if all == 0 {
-                OpeningPass::Done
+    const UNKNOWN: Self = Self::Owed { through: None };
+
+    /// At opening: exact only for a data set without publications, whose
+    /// test reads at most one row.
+    fn opened(conn: &Connection) -> rusqlite::Result<Self> {
+        let any: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM publications)", [], |row| {
+            row.get(0)
+        })?;
+        Ok(if any { Self::UNKNOWN } else { Self::Exact(0) })
+    }
+
+    /// After a `COMMIT` was called with `staged` expiring rows: applied
+    /// when it returned success; when it failed the transaction may be
+    /// durable, and a change it staged is no longer known.
+    fn settle(&mut self, staged: i64, committed: bool) {
+        if let Self::Exact(count) = *self {
+            *self = if committed {
+                count
+                    .checked_add_signed(staged)
+                    .map_or(Self::UNKNOWN, Self::Exact)
+            } else if staged != 0 {
+                Self::UNKNOWN
             } else {
-                OpeningPass::Owed
+                Self::Exact(count)
+            };
+        }
+    }
+
+    /// Whether a page that starts `after` continues the owed pass.
+    fn continues(self, after: Option<PublicationId>) -> bool {
+        match self {
+            Self::Exact(_) => false,
+            Self::Owed { through } => after.is_none() || after == through,
+        }
+    }
+
+    /// Records a page read to its end; `recount` is what the transaction
+    /// of a page that ends a contiguous pass counted, if it could.
+    fn swept(
+        &mut self,
+        after: Option<PublicationId>,
+        next: Option<PublicationId>,
+        recount: Option<u64>,
+    ) {
+        if !self.continues(after) {
+            return;
+        }
+        *self = match (next, recount) {
+            (Some(next), _) => Self::Owed {
+                through: Some(next),
             },
-        })
-    }
-
-    /// Applies what a committed transaction staged.
-    fn commit(&mut self, staged: i64) {
-        self.publications = self.publications.saturating_add_signed(staged);
-    }
-
-    /// Records a page of the sweep that was read to its end.
-    fn swept(&mut self, after: Option<PublicationId>, more: bool) {
-        self.opening_pass = match (self.opening_pass, after, more) {
-            (OpeningPass::Done, _, _) => OpeningPass::Done,
-            (_, None, false) | (OpeningPass::Started, Some(_), false) => OpeningPass::Done,
-            (_, None, true) => OpeningPass::Started,
-            (pass, Some(_), true) => pass,
-            (OpeningPass::Owed, Some(_), false) => OpeningPass::Owed,
+            (None, Some(count)) => Self::Exact(count),
+            (None, None) => Self::UNKNOWN,
         };
     }
 
     fn can_expire(self) -> bool {
-        self.publications != 0 || self.opening_pass != OpeningPass::Done
+        self != Self::Exact(0)
+    }
+}
+
+/// The publications with a Message Expiry Interval, when the data set holds
+/// at most `limit` publications; read in the transaction of a sweep.
+fn recount_expiring(conn: &Connection, limit: usize) -> Option<u64> {
+    let bound = i64::try_from(limit.checked_add(1)?).ok()?;
+    let (all, expiring): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*), count(expiry_interval) \
+             FROM (SELECT expiry_interval FROM publications LIMIT ?1)",
+            [bound],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()?;
+    if all >= bound {
+        return None;
+    }
+    u64::try_from(expiring).ok()
+}
+
+#[cfg(test)]
+mod expiry_summary_tests {
+    use super::{ExpirySummary, recount_expiring};
+    use rusqlite::Connection;
+
+    fn table(rows: &[Option<i64>]) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE publications (expiry_interval INTEGER)")
+            .unwrap();
+        for row in rows {
+            conn.execute("INSERT INTO publications VALUES (?1)", [row])
+                .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn the_recount_reads_at_most_its_bound() {
+        let conn = table(&[Some(1), None, None]);
+        assert_eq!(recount_expiring(&conn, 2), None, "one row above the bound");
+        assert_eq!(recount_expiring(&conn, 3), Some(1));
+        assert_eq!(recount_expiring(&table(&[]), 0), Some(0));
+    }
+
+    #[test]
+    fn opening_counts_nothing_and_owes_a_pass_when_publications_exist() {
+        assert_eq!(
+            ExpirySummary::opened(&table(&[])).unwrap(),
+            ExpirySummary::Exact(0)
+        );
+        assert_eq!(
+            ExpirySummary::opened(&table(&[None])).unwrap(),
+            ExpirySummary::UNKNOWN
+        );
+    }
+
+    #[test]
+    fn an_uncertain_or_impossible_step_owes_a_pass() {
+        let settled = |start, staged, committed| {
+            let mut summary = ExpirySummary::Exact(start);
+            summary.settle(staged, committed);
+            summary
+        };
+        assert_eq!(settled(1, 1, true), ExpirySummary::Exact(2));
+        assert_eq!(settled(1, -1, true), ExpirySummary::Exact(0));
+        assert_eq!(settled(0, -1, true), ExpirySummary::UNKNOWN, "underflow");
+        assert_eq!(settled(2, 1, false), ExpirySummary::UNKNOWN, "ambiguous");
+        assert_eq!(settled(2, 0, false), ExpirySummary::Exact(2));
     }
 }
 
@@ -2392,7 +2482,7 @@ impl SqliteStore {
             return Err(OpenError::SchemaVersion(settings.user_version));
         }
         read_meta(&conn).map_err(|fault| OpenError::Read(fault.read_error()))?;
-        let expiry = ExpirySummary::read(&conn)?;
+        let expiry = ExpirySummary::opened(&conn)?;
         Ok(Self {
             conn,
             caches: RefCell::new(StoreCaches::default()),
@@ -2623,7 +2713,7 @@ impl SqliteStore {
         prepare: impl FnOnce(&Connection, &mut Meta) -> Result<T, Abort<E>>,
     ) -> Txn<T, E> {
         let failing = self.durability == Durability::Failing;
-        let mut staged = 0;
+        let mut staged = None;
         let result = (|| {
             let tx: Transaction<'_> = self
                 .conn
@@ -2648,12 +2738,14 @@ impl SqliteStore {
             if failing {
                 return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
+            staged = Some(meta.expiring_staged);
             tx.commit()
                 .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
-            staged = meta.expiring_staged;
             Ok(Ok(value))
         })();
-        self.expiry.commit(staged);
+        if let Some(staged) = staged {
+            self.expiry.settle(staged, result.is_ok());
+        }
         match result {
             Ok(Ok(value)) => Txn::Committed(value),
             Ok(Err(refusal)) => Txn::Refused(refusal),
@@ -2675,7 +2767,7 @@ impl SqliteStore {
         let failing = self.durability == Durability::Failing;
         let caches = self.caches.get_mut();
         let mut delta = TxDelta::default();
-        let mut staged = 0;
+        let mut staged = None;
         let result = (|| {
             let tx: Transaction<'_> = self
                 .conn
@@ -2703,12 +2795,14 @@ impl SqliteStore {
             if failing {
                 return Err(Halt::Unwritten(UnknownCause::FailingMedium));
             }
+            staged = Some(meta.expiring_staged);
             tx.commit()
                 .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
-            staged = meta.expiring_staged;
             Ok(Ok(value))
         })();
-        self.expiry.commit(staged);
+        if let Some(staged) = staged {
+            self.expiry.settle(staged, result.is_ok());
+        }
         match result {
             Ok(Ok(value)) => {
                 delta.commit_into(caches);
@@ -3457,10 +3551,13 @@ impl SqliteStore {
     }
 
     /// The stored publications with a Message Expiry Interval, as the
-    /// summary counts them.
+    /// summary counts them; `None` while it owes a pass of the sweep.
     #[must_use]
-    pub fn expiring_publications(&self) -> u64 {
-        self.expiry.publications
+    pub fn expiring_publications(&self) -> Option<u64> {
+        match self.expiry {
+            ExpirySummary::Exact(count) => Some(count),
+            ExpirySummary::Owed { .. } => None,
+        }
     }
 
     /// The same count read from the file, for a check of the summary.
@@ -3500,17 +3597,22 @@ impl DurableStore for SqliteStore {
         after: Option<PublicationId>,
         limit: u32,
     ) -> Result<MessageExpirySweep, ReadError> {
+        let ends_pass = self.expiry.continues(after);
         match self.transact(|conn, meta| {
             let result = message_expiry::sweep(conn, meta, now, after, limit)
                 .map_err(|fault| Abort::Read(fault.read_error()))?;
+            // The count after this page's own deletions, as it commits.
+            let recount = (ends_pass && !result.more)
+                .then(|| recount_expiring(conn, EXPIRY_RECOUNT_ROWS))
+                .flatten();
             if result.removed.is_empty() && result.retained_removed == 0 {
-                Err(Abort::Refused(result))
+                Err(Abort::Refused((result, recount)))
             } else {
-                Ok(result)
+                Ok((result, recount))
             }
         }) {
-            Txn::Committed(result) | Txn::Refused(result) => {
-                self.expiry.swept(after, result.more);
+            Txn::Committed((result, recount)) | Txn::Refused((result, recount)) => {
+                self.expiry.swept(after, result.next, recount);
                 Ok(result)
             }
             Txn::ReadFailed(error) => Err(error),

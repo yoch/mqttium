@@ -144,13 +144,14 @@ impl SqliteStore {
         let committed = if failing {
             Err(UnknownCause::FailingMedium)
         } else {
-            tx.commit().map_err(|_| UnknownCause::Commit)
+            let committed = tx.commit().map_err(|_| UnknownCause::Commit);
+            self.expiry.settle(meta.expiring_staged, committed.is_ok());
+            committed
         };
         if let Err(cause) = committed {
             caches.clear_receipt_caches();
             return Ok(unknown(cause));
         }
-        self.expiry.commit(meta.expiring_staged);
         group_delta.commit_into(caches);
         Ok(replies)
     }
