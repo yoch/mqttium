@@ -5505,51 +5505,55 @@ impl Runtime<'_> {
             .take(LIFECYCLE_IN_FLIGHT)
             .map(|(id, _)| *id)
             .collect();
+        // The barriers are enqueued without a signal; the writer is
+        // signalled once for them on every exit, an error included.
         let mut sent = false;
-        for connection in ready {
-            let current = self
-                .will_connects
-                .get(&connection)
-                .and_then(|pending| self.sessions.get(pending.connect.client_id.as_slice()))
-                .and_then(|session| self.owner.connection_of(session.id))
-                .filter(|old| *old != connection && self.peers.contains_key(old));
-            if let Some(old) = current {
-                self.will_connects
-                    .get_mut(&connection)
-                    .expect("pending connect")
-                    .previous = Some(old);
-                self.ensure_takeover_closing(old)?;
-                continue;
-            }
-            let pending = self
-                .will_connects
-                .get_mut(&connection)
-                .expect("selected pending connect");
-            let request = ControlRequest::WillBarrier {
-                connection,
-                client: pending.connect.client_id.clone(),
-            };
-            match self.writer.try_send_control_quiet(request) {
-                Ok(()) => {
-                    pending.awaiting = true;
-                    sent = true;
-                    self.progress = self.progress.wrapping_add(1);
-                    #[cfg(feature = "model-trace")]
-                    self.trace_open_new(connection);
-                }
-                Err(TrySendError::Full(_)) => break,
-                Err(TrySendError::Disconnected(_)) => {
-                    if sent {
-                        self.writer.wake_control();
+        let result = 'pump: {
+            for connection in ready {
+                let current = self
+                    .will_connects
+                    .get(&connection)
+                    .and_then(|pending| self.sessions.get(pending.connect.client_id.as_slice()))
+                    .and_then(|session| self.owner.connection_of(session.id))
+                    .filter(|old| *old != connection && self.peers.contains_key(old));
+                if let Some(old) = current {
+                    self.will_connects
+                        .get_mut(&connection)
+                        .expect("pending connect")
+                        .previous = Some(old);
+                    if let Err(failure) = self.ensure_takeover_closing(old) {
+                        break 'pump Err(failure);
                     }
-                    return Err(Failure::plain("writer_control_disconnected"));
+                    continue;
+                }
+                let pending = self
+                    .will_connects
+                    .get_mut(&connection)
+                    .expect("selected pending connect");
+                let request = ControlRequest::WillBarrier {
+                    connection,
+                    client: pending.connect.client_id.clone(),
+                };
+                match self.writer.try_send_control_quiet(request) {
+                    Ok(()) => {
+                        pending.awaiting = true;
+                        sent = true;
+                        self.progress = self.progress.wrapping_add(1);
+                        #[cfg(feature = "model-trace")]
+                        self.trace_open_new(connection);
+                    }
+                    Err(TrySendError::Full(_)) => break,
+                    Err(TrySendError::Disconnected(_)) => {
+                        break 'pump Err(Failure::plain("writer_control_disconnected"));
+                    }
                 }
             }
-        }
+            Ok(())
+        };
         if sent {
             self.writer.wake_control();
         }
-        Ok(())
+        result
     }
     #[cfg(test)]
     fn packet(
