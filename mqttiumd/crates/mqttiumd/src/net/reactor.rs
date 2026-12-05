@@ -351,6 +351,10 @@ struct Shared {
     /// wake-up, otherwise by the bound), oldest first.
     #[cfg(test)]
     waits: Mutex<Vec<crate::wake::WaitRecord>>,
+    /// Tests: the blocking waits so far that their bound ended (no event,
+    /// no wake-up): the timed wake-ups of the thread.
+    #[cfg(test)]
+    timed_out: AtomicUsize,
 }
 
 impl Shared {
@@ -367,6 +371,8 @@ impl Shared {
             blocked: Mutex::new(None),
             #[cfg(test)]
             waits: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            timed_out: AtomicUsize::new(0),
         }
     }
 
@@ -482,6 +488,9 @@ impl Shared {
             return;
         };
         *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if events.is_empty() {
+            self.timed_out.fetch_add(1, Ordering::SeqCst);
+        }
         let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
         if waits.len() == 64 {
             waits.remove(0);
@@ -1430,6 +1439,59 @@ pub(crate) const INLINE_BUDGET: Budget = Budget {
 };
 // A burst that ends on its time ends the pass budget too (`run_ready`).
 const _: () = assert!(INLINE_BUDGET.time.as_nanos() == BURST_TIME.as_nanos());
+
+/// Tests: the timed wake-ups of a pool's threads, and a pool whose only
+/// loop the test thread owns, as the single owner does.
+#[cfg(test)]
+impl Reactors {
+    /// The blocking waits of the pool's threads so far that their bound
+    /// ended, not an event or a wake-up.
+    pub(crate) fn timed_wakes_for_test(&self) -> usize {
+        self.threads
+            .iter()
+            .map(|(shared, _)| shared.timed_out.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    /// A pool of one loop, owned by the calling thread as `install_inline`
+    /// makes the coordinator its owner: its tasks run in `inline_pass_for_test`.
+    /// Dropped, it finishes them, cancelled, and gives the loop up.
+    pub(crate) fn inline_for_test() -> InlinePool {
+        let shared = install_test_owner();
+        InlinePool(Self {
+            threads: vec![(shared.clone(), None)],
+            next: AtomicUsize::new(0),
+            id: shared.pool,
+        })
+    }
+}
+
+/// Tests: a pool whose loop the test thread owns (`Reactors::inline_for_test`).
+#[cfg(test)]
+pub(crate) struct InlinePool(pub(crate) Reactors);
+
+#[cfg(test)]
+impl InlinePool {
+    /// One pass of the owner: its wait, at most `bound` and at most until
+    /// the earliest deadline of its tasks, then its tasks within the pass
+    /// budget.
+    pub(crate) fn pass(&self, bound: Duration) {
+        let now = inline_wait(bound).expect("the owner's poll");
+        let _ = inline_drive(&inline_pass_start(now));
+    }
+}
+
+#[cfg(test)]
+impl Drop for InlinePool {
+    fn drop(&mut self) {
+        if let Some(owned) = OWNED.with(|owned| owned.borrow_mut().take()) {
+            let Owned { mut lp, .. } = owned;
+            for entry in lp.slots.drain(..).flatten() {
+                retire(&lp.poll, entry, "cancelled");
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {

@@ -898,3 +898,244 @@ impl Driven for Task {
         task.core.finish_task(task.stalled, code, active);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::{HANDSHAKE_TIMEOUT, Security, TlsFiles};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+
+    /// Demo credentials made for one test, removed with it.
+    struct Pki(PathBuf);
+
+    impl Drop for Pki {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pki() -> Pki {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mqttiumd-tls-deadline-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let status = std::process::Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/demo-pki.py"))
+            .arg(&path)
+            .output()
+            .expect("local demo credential generator");
+        assert!(
+            status.status.success(),
+            "local TLS fixture generation failed"
+        );
+        Pki(path)
+    }
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, peer)
+    }
+
+    /// A TLS transport of `pool` on `server`, as `spawn_tls` makes one.
+    fn spawn_on(pool: &Reactors, pki: &Pki, server: TcpStream) -> Connection {
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        let (core, connection) = open_on(pool, server, Wake::new(), None, true).unwrap();
+        let mut task = Task {
+            core: Arc::clone(&core),
+            state: ServerConnection::new(security.tls).unwrap(),
+            clock: Arc::new(SystemClock::new().unwrap()),
+            policy: security.policy,
+            stalled: None,
+            machine: Machine::new(),
+            #[cfg(feature = "test-hooks")]
+            trace: (
+                crate::writer::Hooks::default(),
+                crate::events::Events::open(&pki.0.join("events.jsonl")).unwrap(),
+            ),
+        };
+        task.state
+            .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+        pool.register(&core.link, Box::new(task));
+        connection
+    }
+
+    /// A client of the demo credentials past its handshake with the
+    /// transport of `pool`, which has authenticated it.
+    fn established(
+        pool: &Reactors,
+        pki: &Pki,
+    ) -> (
+        Connection,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    ) {
+        let (server, socket) = socket_pair();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let connection = spawn_on(pool, pki, server);
+        let certs = |name: &str| {
+            rustls_pemfile::certs(&mut std::io::Cursor::new(
+                std::fs::read(pki.0.join(name)).unwrap(),
+            ))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in certs("ca.crt") {
+            roots.add(certificate).unwrap();
+        }
+        let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(
+            std::fs::read(pki.0.join("sensor.key")).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+        let config =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_client_auth_cert(certs("sensor.crt"), key)
+                .unwrap();
+        let client =
+            rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap())
+                .unwrap();
+        let mut client = rustls::StreamOwned::new(client, socket);
+        while client.conn.is_handshaking() {
+            client.conn.complete_io(&mut client.sock).unwrap();
+        }
+        within("the transport never authenticated the client", || {
+            connection.queued_incoming() != 0
+        });
+        (connection, client)
+    }
+
+    /// Fills the socket of `connection` towards a peer that reads nothing,
+    /// until it takes no more bytes. The bytes are no TLS records: the peer
+    /// never reads them.
+    fn fill(connection: &Connection) {
+        let chunk = vec![0u8; 64 * 1024];
+        let mut quiet = 0;
+        while quiet < 3 {
+            let mut took = 0usize;
+            loop {
+                match (&connection.core.stream).write(&chunk) {
+                    Ok(count) => took += count,
+                    Err(error) if retryable(&error) => break,
+                    Err(error) => panic!("filling the socket: {error}"),
+                }
+            }
+            quiet = if took == 0 { quiet + 1 } else { 0 };
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn within(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits for the end of `connection` and returns its reason, the time
+    /// since `started` and the timed wake-ups of `pool` since `before`.
+    fn ended(
+        pool: &Reactors,
+        connection: &Connection,
+        started: Instant,
+        before: usize,
+    ) -> (Option<&'static str>, Duration, usize) {
+        within("the transport never ended", || connection.is_finished());
+        (
+            connection.terminal_reason(),
+            started.elapsed(),
+            pool.timed_wakes_for_test() - before,
+        )
+    }
+
+    /// A client that sends nothing is closed at the end of the handshake
+    /// budget, and the reactor is not woken for it before.
+    #[test]
+    fn a_silent_handshake_ends_at_its_deadline_and_is_not_woken_for_before() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (server, _client) = socket_pair();
+        let before = pool.timed_wakes_for_test();
+        let started = Instant::now();
+        let connection = spawn_on(&pool, &pki, server);
+        let (reason, took, timed) = ended(&pool, &connection, started, before);
+        assert_eq!(reason, Some("tls_handshake_deadline"));
+        assert!(
+            took >= HANDSHAKE_TIMEOUT && took < HANDSHAKE_TIMEOUT + Duration::from_secs(1),
+            "closed after {took:?}"
+        );
+        assert!(
+            timed <= 2,
+            "{timed} timed wake-ups for one handshake deadline"
+        );
+    }
+
+    /// A key update the peer asks for, whose answer the socket does not
+    /// take, ends the transport at the control output's deadline, and the
+    /// reactor is not woken for it before.
+    #[test]
+    fn a_stalled_control_write_ends_at_its_deadline_and_is_not_woken_for_before() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        fill(&connection);
+        let before = pool.timed_wakes_for_test();
+        let started = Instant::now();
+        client.conn.refresh_traffic_keys().unwrap();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        let (reason, took, timed) = ended(&pool, &connection, started, before);
+        assert_eq!(reason, Some("tls_control_write_timeout"));
+        assert!(
+            took >= WRITE_TIMEOUT && took < Duration::from_secs(1),
+            "closed after {took:?}"
+        );
+        assert!(
+            timed <= 2,
+            "{timed} timed wake-ups for one control deadline"
+        );
+    }
+
+    /// A sealed frame the socket does not take ends the transport at its
+    /// write deadline, and the reactor is not woken for it before.
+    #[test]
+    fn a_stalled_ciphertext_write_ends_at_its_deadline_and_is_not_woken_for_before() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, _client) = established(&pool, &pki);
+        fill(&connection);
+        let before = pool.timed_wakes_for_test();
+        let started = Instant::now();
+        connection
+            .try_send_outgoing(Write {
+                correlation: None,
+                bytes: FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::Complete,
+            })
+            .unwrap();
+        let (reason, took, timed) = ended(&pool, &connection, started, before);
+        assert_eq!(reason, Some("tls_write_timeout"));
+        assert!(
+            took >= WRITE_TIMEOUT && took < Duration::from_secs(1),
+            "closed after {took:?}"
+        );
+        assert!(timed <= 2, "{timed} timed wake-ups for one write deadline");
+    }
+}

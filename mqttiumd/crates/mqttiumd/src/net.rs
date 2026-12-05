@@ -3194,11 +3194,22 @@ fn open(
     ready: Option<(Arc<ReadyQueue>, u64)>,
     is_tls: bool,
 ) -> io::Result<(Arc<ConnCore>, Connection)> {
+    open_on(Reactors::shared()?, stream, wake, ready, is_tls)
+}
+
+/// `open`, for a task of `pool`.
+fn open_on(
+    pool: &Reactors,
+    stream: TcpStream,
+    wake: Wake,
+    ready: Option<(Arc<ReadyQueue>, u64)>,
+    is_tls: bool,
+) -> io::Result<(Arc<ConnCore>, Connection)> {
     stream.set_nodelay(true)?;
     stream.set_nonblocking(true)?;
     let socket = socket2::SockRef::from(&stream);
     let send_buffer = u32::try_from(socket.send_buffer_size()?).unwrap_or(u32::MAX);
-    let link = Reactors::shared()?.link(wake.clone());
+    let link = pool.link(wake.clone());
     let core = ConnCore::new(stream, send_buffer, link, wake, ready, is_tls);
     let connection = Connection {
         #[cfg(test)]
@@ -7753,6 +7764,263 @@ mod tests {
             woken,
             "draining a saturated socket did not signal the waiting delivery shard (D7)"
         );
+    }
+
+    /// How a deadline witness drives its transport: on the one reactor
+    /// thread of a pool of its own, or on the test thread as the single
+    /// owner does (`--io-threads 0`). Either way the pool counts the waits
+    /// of its loop that their bound ended: its timed wake-ups.
+    enum Driver {
+        Threads(Reactors),
+        Owner(reactor::InlinePool),
+    }
+
+    impl Driver {
+        fn both() -> [Self; 2] {
+            [
+                Self::Threads(Reactors::new(1).unwrap()),
+                Self::Owner(Reactors::inline_for_test()),
+            ]
+        }
+
+        fn pool(&self) -> &Reactors {
+            match self {
+                Self::Threads(pool) => pool,
+                Self::Owner(owner) => &owner.0,
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            match self {
+                Self::Threads(_) => "reactor thread",
+                Self::Owner(_) => "single owner",
+            }
+        }
+
+        fn timed_wakes(&self) -> usize {
+            self.pool().timed_wakes_for_test()
+        }
+
+        /// Runs the transports until `done`, for at most `patience`: the
+        /// owner makes its passes, each bound by what is left of it.
+        fn until(&self, patience: Duration, mut done: impl FnMut() -> bool) -> bool {
+            let end = Instant::now() + patience;
+            loop {
+                if done() {
+                    return true;
+                }
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                match self {
+                    Self::Threads(_) => thread::sleep(left.min(Duration::from_millis(1))),
+                    Self::Owner(owner) => owner.pass(left),
+                }
+            }
+        }
+
+        /// A plain transport of this driver's pool on `server`.
+        fn spawn(&self, server: TcpStream) -> Connection {
+            let (core, connection) =
+                open_on(self.pool(), server, Wake::new(), None, false).unwrap();
+            let task = Task {
+                core: Arc::clone(&core),
+                clock: Arc::new(SystemClock::new().unwrap()),
+                leftover: None,
+                parser: Parser::default(),
+                stalled: None,
+                active: None,
+                read_owed: true,
+                short_rests: matches!(self, Self::Owner(_)),
+                paused: None,
+            };
+            self.pool().register(&core.link, Box::new(task));
+            connection
+        }
+    }
+
+    /// A partial packet whose peer goes silent ends the connection at its
+    /// five seconds, and its loop is not woken before: it sleeps until the
+    /// deadline, in both I/O modes.
+    #[test]
+    fn a_silent_partial_packet_is_closed_at_its_deadline_and_not_woken_for_before() {
+        for driver in Driver::both() {
+            let (server, mut peer) = socket_pair();
+            peer.write_all(&[0x34, 127]).unwrap();
+            let before = driver.timed_wakes();
+            let started = Instant::now();
+            let connection = driver.spawn(server);
+            assert!(
+                driver.until(PARTIAL_PACKET_TIMEOUT + Duration::from_secs(2), || {
+                    connection.is_finished()
+                }),
+                "{}: the partial packet was never closed",
+                driver.name()
+            );
+            let took = started.elapsed();
+            assert_eq!(
+                connection.terminal_reason(),
+                Some("partial_packet_timeout"),
+                "{}",
+                driver.name()
+            );
+            assert!(
+                took >= PARTIAL_PACKET_TIMEOUT
+                    && took < PARTIAL_PACKET_TIMEOUT + Duration::from_secs(1),
+                "{}: closed after {took:?}",
+                driver.name()
+            );
+            let timed = driver.timed_wakes() - before;
+            assert!(
+                timed <= 2,
+                "{}: {timed} timed wake-ups for one deadline",
+                driver.name()
+            );
+        }
+    }
+
+    /// A write the peer does not read fails at the end of its budget, and
+    /// the loop is not woken for it before, in both I/O modes.
+    #[test]
+    fn a_stalled_write_fails_at_its_deadline_and_is_not_woken_for_before() {
+        for driver in Driver::both() {
+            let (server, peer) = socket_pair();
+            socket2::SockRef::from(&peer)
+                .set_recv_buffer_size(4096)
+                .unwrap();
+            let before = driver.timed_wakes();
+            let started = Instant::now();
+            let connection = driver.spawn(server);
+            for _ in 0..OUTPUT_SLOTS {
+                connection
+                    .try_send_outgoing(Write {
+                        correlation: None,
+                        bytes: FrameBytes::from(vec![0; 65_536]),
+                        payload: None,
+                        expiry: None,
+                        report: WriteReport::Complete,
+                    })
+                    .unwrap();
+            }
+            let mut written = Vec::new();
+            assert!(
+                driver.until(Duration::from_secs(3), || {
+                    connection.drain_written(&mut written, WRITTEN_SLOTS);
+                    connection.is_finished()
+                }),
+                "{}: the stalled write never failed",
+                driver.name()
+            );
+            let took = started.elapsed();
+            assert_eq!(
+                connection.terminal_reason(),
+                Some("write_timeout"),
+                "{}",
+                driver.name()
+            );
+            assert!(
+                took >= WRITE_TIMEOUT && took < Duration::from_secs(1),
+                "{}: failed after {took:?}",
+                driver.name()
+            );
+            let timed = driver.timed_wakes() - before;
+            assert!(
+                timed <= 2,
+                "{}: {timed} timed wake-ups for one write deadline",
+                driver.name()
+            );
+            drop(peer);
+        }
+    }
+
+    /// A receipt the core leaves no room for ends the transport after its
+    /// wait, and the loop is not woken for it before, in both I/O modes.
+    #[test]
+    fn a_full_report_lane_ends_the_transport_at_its_deadline_and_is_not_woken_for_before() {
+        for driver in Driver::both() {
+            let (server, _peer) = socket_pair();
+            let connection = driver.spawn(server);
+            fill_written_lane(&connection);
+            let before = driver.timed_wakes();
+            let started = Instant::now();
+            connection.try_send_outgoing(pingresp(1)).unwrap();
+            assert!(
+                driver.until(Duration::from_secs(2), || connection.is_finished()),
+                "{}: the refused receipt never ended the transport",
+                driver.name()
+            );
+            let took = started.elapsed();
+            assert_eq!(
+                connection.terminal_reason(),
+                Some("write_result_queue_full"),
+                "{}",
+                driver.name()
+            );
+            assert!(
+                took >= RESULT_WAIT && took < RESULT_WAIT + Duration::from_millis(500),
+                "{}: ended after {took:?}",
+                driver.name()
+            );
+            let timed = driver.timed_wakes() - before;
+            assert!(
+                timed <= 2,
+                "{}: {timed} timed wake-ups for one receipt deadline",
+                driver.name()
+            );
+        }
+    }
+
+    /// A reader parked solely for shard credit (an acknowledgement read
+    /// without it) has no deadline: its loop sleeps until the credit
+    /// returns, and that return runs it, in both I/O modes.
+    #[test]
+    fn a_reader_parked_for_credit_has_no_timed_wake_up_and_resumes_on_its_return() {
+        const PARKED: Duration = Duration::from_millis(300);
+        for driver in Driver::both() {
+            let (server, mut peer) = socket_pair();
+            let connection = driver.spawn(server);
+            let (effect, key) = correlation(9).unwrap();
+            let inbox = ShardInbox::new(Wake::new(), 1, 1);
+            assert!(connection.install_shard_route(ShardIoRoute::new(
+                effect.owner,
+                key,
+                Arc::clone(&inbox)
+            )));
+            let spent = connection.core.reserve_shard_read(1).unwrap();
+            assert_eq!(spent.remaining, 1);
+            let before = driver.timed_wakes();
+            let started = Instant::now();
+            peer.write_all(&[0x40, 2, 0, 9]).unwrap();
+            let releaser = thread::spawn(move || {
+                thread::sleep(PARKED);
+                drop(spent);
+            });
+            let mut shard = VecDeque::new();
+            assert!(
+                driver.until(Duration::from_secs(5), || inbox.drain_into(&mut shard, 4)
+                    != 0),
+                "{}: the returned credit did not run the parked reader",
+                driver.name()
+            );
+            let took = started.elapsed();
+            releaser.join().unwrap();
+            assert!(
+                took >= PARKED,
+                "{}: the acknowledgement passed without credit",
+                driver.name()
+            );
+            assert!(matches!(shard.pop_front(), Some(ShardIoEvent::AckPacket {
+                first: 0x40, body, ..
+            }) if body.as_slice() == [0, 9]));
+            assert_eq!(
+                driver.timed_wakes() - before,
+                0,
+                "{}: a reader waiting for credit was woken on a timer",
+                driver.name()
+            );
+            assert!(!connection.is_finished());
+        }
     }
 
     /// A run on real threads recorded for the trace check of
