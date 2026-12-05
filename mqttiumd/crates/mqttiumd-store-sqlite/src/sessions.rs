@@ -310,14 +310,22 @@ pub(super) fn erase(
             code_qos(row.get(1)?)?;
         }
     }
-    conn.prepare_cached(
-        "DELETE FROM publications WHERE id IN (SELECT publication \
-         FROM inbound WHERE session=?1) AND NOT EXISTS (SELECT 1 \
-         FROM obligations WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
-         FROM retained WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
-         FROM inbound WHERE publication=publications.id AND session!=?1)",
-    )?
-    .execute([key.as_slice()])?;
+    {
+        let mut statement = conn.prepare_cached(
+            "DELETE FROM publications WHERE id IN (SELECT publication \
+             FROM inbound WHERE session=?1) AND NOT EXISTS (SELECT 1 \
+             FROM obligations WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
+             FROM retained WHERE publication=publications.id) AND NOT EXISTS (SELECT 1 \
+             FROM inbound WHERE publication=publications.id AND session!=?1) \
+             RETURNING expiry_interval IS NOT NULL",
+        )?;
+        let mut deleted = statement.query([key.as_slice()])?;
+        while let Some(row) = deleted.next()? {
+            if row.get::<_, bool>(0)? {
+                meta.expiring_staged -= 1;
+            }
+        }
+    }
     let removed = conn
         .prepare_cached("DELETE FROM inbound WHERE session=?1")?
         .execute([key.as_slice()])?;
