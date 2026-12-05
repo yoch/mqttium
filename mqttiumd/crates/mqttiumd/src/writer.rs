@@ -104,7 +104,7 @@ impl StoreBackend {
     #[inline]
     fn has_expiring_publications(&self) -> bool {
         match self {
-            Self::Durable(_) => true,
+            Self::Durable(s) => s.has_expiring_publications(),
             Self::Log(s) => s.store().has_expiring_publications(),
             Self::Volatile { handle, .. } => handle.has_expiring_publications(),
         }

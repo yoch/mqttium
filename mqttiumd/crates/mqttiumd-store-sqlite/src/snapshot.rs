@@ -179,6 +179,7 @@ fn write_snapshot_file(
         accounts: state.accounts,
         next_session: state.next_session,
         route_revision: state.route_revision,
+        expiring_staged: 0,
     };
     write_meta(&tx, &meta).map_err(fault_to_open)?;
 

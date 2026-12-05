@@ -150,6 +150,7 @@ impl SqliteStore {
             caches.clear_receipt_caches();
             return Ok(unknown(cause));
         }
+        self.expiry.commit(meta.expiring_staged);
         group_delta.commit_into(caches);
         Ok(replies)
     }

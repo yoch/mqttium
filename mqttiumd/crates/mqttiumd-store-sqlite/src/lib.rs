@@ -540,6 +540,11 @@ struct Meta {
     accounts: Accounts,
     next_session: SessionId,
     route_revision: Revision,
+    /// The publications with a Message Expiry Interval this transaction
+    /// inserted, less those it deleted. Not a column: zero when read, kept
+    /// or dropped with the transaction or savepoint that carries this copy,
+    /// and applied to `SqliteStore::expiry` once its commit returned.
+    expiring_staged: i64,
 }
 
 type Guard<T> = Result<T, Abort<RejectReason>>;
@@ -621,6 +626,7 @@ fn read_meta(conn: &Connection) -> Result<Meta, Fault> {
             exchange_slots: ExchangeSlots::new(blob_u64(b[18])?),
             receipt_slots: ReceiptSlots::new(blob_u64(b[19])?),
         },
+        expiring_staged: 0,
     })
 }
 
@@ -957,14 +963,24 @@ fn exists(conn: &Connection, sql: &str, key: &[u8]) -> Result<bool, Fault> {
 /// either incoming identity; collected scopes can never execute again.
 /// Metadata is live while either the inbound exchange or an obligation needs
 /// it. Payload bytes are released separately with their final obligation.
-fn discard_completed_publication(conn: &Connection, publication: &[u8]) -> Result<(), Fault> {
-    conn.prepare_cached(
+fn discard_completed_publication(
+    conn: &Connection,
+    meta: &mut Meta,
+    publication: &[u8],
+) -> Result<(), Fault> {
+    let mut statement = conn.prepare_cached(
         "DELETE FROM publications WHERE id = ?1
            AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
            AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
-           AND NOT EXISTS (SELECT 1 FROM retained WHERE publication = ?1)",
-    )?
-    .execute([publication])?;
+           AND NOT EXISTS (SELECT 1 FROM retained WHERE publication = ?1)
+         RETURNING expiry_interval IS NOT NULL",
+    )?;
+    let mut deleted = statement.query([publication])?;
+    while let Some(row) = deleted.next()? {
+        if row.get::<_, bool>(0)? {
+            meta.expiring_staged -= 1;
+        }
+    }
     Ok(())
 }
 
@@ -1156,6 +1172,9 @@ fn stage_publication_with_claim(
         admit.expiry.map(|e| i64::from(e.interval)),
         props_blob.as_deref(),
     ])?;
+    if admit.expiry.is_some() {
+        meta.expiring_staged += 1;
+    }
     // Its bytes are kept while an obligation refers to them, and only then
     // charged. Without a target they are charged and released in this same
     // transaction.
@@ -1335,7 +1354,7 @@ fn stage_publication_with_claim(
             admit.will_source,
         )?;
     }
-    discard_completed_publication(conn, &publication)?;
+    discard_completed_publication(conn, meta, &publication)?;
     Ok(match admit.inbound {
         Some((_, exchange)) => CommitFacts::PublicationAdmitted {
             publication: admit.publication,
@@ -1386,7 +1405,7 @@ fn stage_release(
         .ok_or(Abort::Refused(failed))?;
     // The receipt of the release holds a slot like every receipt.
     charge(meta, Accounts::RECEIPT)?;
-    discard_completed_publication(conn, &publication)?;
+    discard_completed_publication(conn, meta, &publication)?;
     Ok(CommitFacts::InboundReleased {
         exchange: release.exchange,
     })
@@ -1448,7 +1467,7 @@ fn end_obligation(
         conn.prepare_cached("UPDATE payloads SET refs = ?2 WHERE id = ?1")?
             .execute(params![payload.as_slice(), u64_blob(refs).as_slice()])?;
     }
-    discard_completed_publication(conn, publication)?;
+    discard_completed_publication(conn, meta, publication)?;
     Ok(())
 }
 
@@ -2122,6 +2141,9 @@ pub struct SqliteStore {
     caches: RefCell<StoreCaches>,
     settings: Settings,
     durability: Durability,
+    /// Whether a message-expiry sweep can find anything, known without a
+    /// query: read at opening, then moved only by committed transactions.
+    expiry: ExpirySummary,
     /// The writer's lock, held while the store lives. Declared last: the
     /// fields drop in order, so the connection is closed, and its last
     /// checkpoint done, before another writer can take the lock.
@@ -2132,6 +2154,68 @@ pub struct SqliteStore {
     #[cfg(feature = "kill-points")]
     autocheckpoint_before_hook: Option<i64>,
     _writer_lock: WriterLease,
+}
+
+/// The publications a message-expiry sweep must visit, summarised. The
+/// writer's lease makes this connection the only one that writes, so the
+/// summary read at opening stays exact while every commit applies what its
+/// transaction staged in `Meta::expiring_staged`.
+#[derive(Clone, Copy, Debug)]
+struct ExpirySummary {
+    /// Stored publications with a Message Expiry Interval.
+    publications: u64,
+    /// A data set opened with publications has not yet been visited by one
+    /// complete pass of the sweep, which checks every stored publication.
+    opening_pass: OpeningPass,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpeningPass {
+    /// No pass has started from the first publication since opening.
+    Owed,
+    /// A pass started from the first publication and has a cursor.
+    Started,
+    /// One pass visited every publication, or there was none to visit.
+    Done,
+}
+
+impl ExpirySummary {
+    /// Counts what the file holds; the only query of the summary.
+    fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        let (all, expiring): (i64, i64) = conn.query_row(
+            "SELECT count(*), count(expiry_interval) FROM publications",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(Self {
+            publications: u64::try_from(expiring).unwrap_or(u64::MAX),
+            opening_pass: if all == 0 {
+                OpeningPass::Done
+            } else {
+                OpeningPass::Owed
+            },
+        })
+    }
+
+    /// Applies what a committed transaction staged.
+    fn commit(&mut self, staged: i64) {
+        self.publications = self.publications.saturating_add_signed(staged);
+    }
+
+    /// Records a page of the sweep that was read to its end.
+    fn swept(&mut self, after: Option<PublicationId>, more: bool) {
+        self.opening_pass = match (self.opening_pass, after, more) {
+            (OpeningPass::Done, _, _) => OpeningPass::Done,
+            (_, None, false) | (OpeningPass::Started, Some(_), false) => OpeningPass::Done,
+            (_, None, true) => OpeningPass::Started,
+            (pass, Some(_), true) => pass,
+            (OpeningPass::Owed, Some(_), false) => OpeningPass::Owed,
+        };
+    }
+
+    fn can_expire(self) -> bool {
+        self.publications != 0 || self.opening_pass != OpeningPass::Done
+    }
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -2192,6 +2276,7 @@ impl SqliteStore {
             accounts: Accounts::default(),
             next_session: SessionId::new(1),
             route_revision: Revision::new(0),
+            expiring_staged: 0,
         };
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(schema::CREATE)?;
@@ -2307,11 +2392,13 @@ impl SqliteStore {
             return Err(OpenError::SchemaVersion(settings.user_version));
         }
         read_meta(&conn).map_err(|fault| OpenError::Read(fault.read_error()))?;
+        let expiry = ExpirySummary::read(&conn)?;
         Ok(Self {
             conn,
             caches: RefCell::new(StoreCaches::default()),
             settings,
             durability: Durability::Available,
+            expiry,
             #[cfg(feature = "kill-points")]
             kill_hook: kill_points::Shared::default(),
             #[cfg(feature = "kill-points")]
@@ -2536,6 +2623,7 @@ impl SqliteStore {
         prepare: impl FnOnce(&Connection, &mut Meta) -> Result<T, Abort<E>>,
     ) -> Txn<T, E> {
         let failing = self.durability == Durability::Failing;
+        let mut staged = 0;
         let result = (|| {
             let tx: Transaction<'_> = self
                 .conn
@@ -2562,8 +2650,10 @@ impl SqliteStore {
             }
             tx.commit()
                 .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
+            staged = meta.expiring_staged;
             Ok(Ok(value))
         })();
+        self.expiry.commit(staged);
         match result {
             Ok(Ok(value)) => Txn::Committed(value),
             Ok(Err(refusal)) => Txn::Refused(refusal),
@@ -2585,6 +2675,7 @@ impl SqliteStore {
         let failing = self.durability == Durability::Failing;
         let caches = self.caches.get_mut();
         let mut delta = TxDelta::default();
+        let mut staged = 0;
         let result = (|| {
             let tx: Transaction<'_> = self
                 .conn
@@ -2614,8 +2705,10 @@ impl SqliteStore {
             }
             tx.commit()
                 .map_err(|_| Halt::Unwritten(UnknownCause::Commit))?;
+            staged = meta.expiring_staged;
             Ok(Ok(value))
         })();
+        self.expiry.commit(staged);
         match result {
             Ok(Ok(value)) => {
                 delta.commit_into(caches);
@@ -3354,6 +3447,35 @@ fn read_snapshot(conn: &Connection, budget: ReadBudget) -> Result<DurableState, 
 }
 
 impl SqliteStore {
+    /// Whether a message-expiry sweep can find anything: a stored
+    /// publication with a Message Expiry Interval, or a data set not yet
+    /// checked by one complete pass. Read from memory, without a query.
+    #[inline]
+    #[must_use]
+    pub fn has_expiring_publications(&self) -> bool {
+        self.expiry.can_expire()
+    }
+
+    /// The stored publications with a Message Expiry Interval, as the
+    /// summary counts them.
+    #[must_use]
+    pub fn expiring_publications(&self) -> u64 {
+        self.expiry.publications
+    }
+
+    /// The same count read from the file, for a check of the summary.
+    pub fn expiring_publications_in_file(&self) -> Result<u64, ReadError> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(expiry_interval) FROM publications",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| reader::sql_error(&error))?;
+        u64::try_from(count).map_err(|_| ReadError::InvalidData)
+    }
+
     /// Bounded attachment barrier, independent of mutable ClientID caches.
     pub fn has_will_for_client(&self, client: &[u8]) -> Result<bool, ReadError> {
         let meta = read_meta(&self.conn).map_err(|e| e.read_error())?;
@@ -3387,7 +3509,10 @@ impl DurableStore for SqliteStore {
                 Ok(result)
             }
         }) {
-            Txn::Committed(result) | Txn::Refused(result) => Ok(result),
+            Txn::Committed(result) | Txn::Refused(result) => {
+                self.expiry.swept(after, result.more);
+                Ok(result)
+            }
             Txn::ReadFailed(error) => Err(error),
             Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
