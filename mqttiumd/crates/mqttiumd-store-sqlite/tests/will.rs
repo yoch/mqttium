@@ -135,6 +135,7 @@ fn will_publication(
     Command {
         recipe: FrozenRecipe::freeze(Recipe::WillPublication(WillPublication {
             live_retain: live_retain.map(mqttiumd_contract::retained::RetainMask::from_u16),
+            retained_superseded: false,
             operation: op,
             will,
             publication: p,
@@ -401,6 +402,7 @@ fn lifecycle_and_independent_responsibilities(mut world: World<impl DurableStore
         Command {
             recipe: FrozenRecipe::freeze(Recipe::WillPublication(WillPublication {
                 live_retain: None,
+                retained_superseded: false,
                 operation,
                 will: newer.opened_by.unwrap(),
                 publication: publication_id(world.epoch, pubseq),

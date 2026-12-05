@@ -18,6 +18,11 @@ Kind 18 publishes a retained Will. Its body follows kind 17 and appends a
 big-endian u16 bitmap of the live destinations whose eligible subscription
 contributions request Retain As Published. Unused bits are zero. All kind
 17 and earlier lifecycle encodings keep their meaning and exact bytes.
+Since 5 December 2026, kind 26 has the body of kind 18 for a retained Will
+superseded on its topic (a retained value or clear admitted after its first
+attempt committed): its live destinations keep the bitmap, and the store
+does not install or clear the retained value (record 0071, section 4; the
+wide kind 22 writes 2 in its retain byte).
 Both Open subtypes use the same bounded Will receipt-byte reserve.
 
 The store checks the Pending intent, original topic and payload, and the

@@ -454,7 +454,7 @@ pub(super) fn publish(
         inbound: None,
         route_revision: value.route_revision,
         qos: Qos::AtLeastOnce,
-        retain: intent.spec.retain,
+        retain: intent.spec.retain && !value.retained_superseded,
         topic: &value.topic,
         payload: value.payload,
         costs: value.costs,

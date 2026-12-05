@@ -91,9 +91,11 @@ pub struct WillIntent {
     pub state: WillState,
 }
 
-/// Kind17 (nonretained) or kind18 (retained) for up to 16 targets, or kind22
-/// for 17..=1024 targets: conditional consumption of one Pending intent and
-/// atomic publication admission.
+/// Kind17 (nonretained), kind18 (retained) or kind26 (retained, superseded on
+/// its topic: the body of kind18) for up to 16 targets, or kind22 for
+/// 17..=1024 targets, whose retain byte is 0, 1 or 2 (superseded):
+/// conditional consumption of one Pending intent and atomic publication
+/// admission.
 /// No MQTT inbound Packet Identifier or fabricated exchange is required.
 #[derive(PartialEq, Eq, Debug)]
 pub struct WillPublication {
@@ -107,6 +109,12 @@ pub struct WillPublication {
     pub targets: BoundedVec<Target>,
     /// Present for a retained Will. Bit i preserves RETAIN on live target i.
     pub live_retain: Option<RetainMask>,
+    /// A retained Will whose topic received a retained mutation (a value or
+    /// a clear) accepted after the Will's first admission attempt: the
+    /// publication still reaches its live targets, RETAIN preserved, but
+    /// it does not replace the retained message of its topic, which is
+    /// newer. Only with `live_retain`.
+    pub retained_superseded: bool,
 }
 impl WillPublication {
     pub(crate) fn check(&self) -> Result<(), RecipeError> {
@@ -127,6 +135,8 @@ impl WillPublication {
         }
         if let Some(mask) = &self.live_retain {
             mask.check(self.targets.len(), "will_live_retain")?;
+        } else if self.retained_superseded {
+            return Err(RecipeError::InvalidField("will_retained_superseded"));
         }
         let mut last = None;
         for (index, target) in self.targets.as_slice().iter().enumerate() {
@@ -149,6 +159,8 @@ impl WillPublication {
         let wide = self.targets.len() > LEGACY_MAX_TARGETS;
         out.push(if wide {
             22
+        } else if self.live_retain.is_some() && self.retained_superseded {
+            26
         } else if self.live_retain.is_some() {
             18
         } else {
@@ -183,7 +195,8 @@ impl WillPublication {
             out.push(target.cause as u8);
         }
         if wide {
-            out.push(u8::from(self.live_retain.is_some()));
+            // 0: not retained; 1: retained; 2: retained, superseded.
+            out.push(u8::from(self.live_retain.is_some()) + u8::from(self.retained_superseded));
             if let Some(mask) = &self.live_retain {
                 mask.encode_wide(self.targets.len(), out);
             }
@@ -260,16 +273,19 @@ impl WillPublication {
                 .try_push(target)
                 .map_err(|_| RecipeError::AllocationFailed)?;
         }
-        let live_retain = if wide {
-            if r.boolean("will_live_retain")? {
-                Some(RetainMask::decode_wide(r, count, "will_live_retain")?)
-            } else {
-                None
+        let (live_retain, retained_superseded) = if wide {
+            match r.u8()? {
+                0 => (None, false),
+                retained @ (1 | 2) => (
+                    Some(RetainMask::decode_wide(r, count, "will_live_retain")?),
+                    retained == 2,
+                ),
+                _ => return Err(RecipeError::InvalidField("will_live_retain")),
             }
-        } else if tag == 18 {
-            Some(RetainMask::from_u16(r.u16()?))
+        } else if tag == 18 || tag == 26 {
+            (Some(RetainMask::from_u16(r.u16()?)), tag == 26)
         } else {
-            None
+            (None, false)
         };
         Ok(Self {
             operation,
@@ -281,6 +297,7 @@ impl WillPublication {
             costs,
             targets,
             live_retain,
+            retained_superseded,
         })
     }
 }

@@ -717,7 +717,11 @@ Kind8 action7 has the body of action5 and requires the descriptor. It
 declares `WillSpec.retain`. Kind18 has the body of kind17 followed by a u16
 live RETAIN mask in big-endian order. Bit i is the frozen RAP decision for
 canonical target i. Unused bits are invalid. Kind17 and kind8 actions0–6
-keep their exact bytes. Retained Will admission and consumption of its intent
+keep their exact bytes. Kind26 has the body of kind18 and marks a retained Will
+superseded on its topic: a retained value or clear admitted after the Will's
+first attempt committed, so the publication keeps its live RETAIN mask but
+does not replace the retained message (record 0071, section 4). In kind22 the
+retain byte is 0 (not retained), 1 (retained) or 2 (retained, superseded). Retained Will admission and consumption of its intent
 share the transaction that adds the live obligations and retained reference.
 
 Snapshot `wills` entries can carry the boolean `retain`. Historical omission

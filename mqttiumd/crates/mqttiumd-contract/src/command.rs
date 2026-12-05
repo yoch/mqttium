@@ -975,12 +975,9 @@ impl Recipe {
                 max_targets,
                 max_topic_len,
             )?),
-            tag @ (17 | 18 | 22) => Self::WillPublication(crate::will::WillPublication::decode(
-                &mut reader,
-                max_targets,
-                max_topic_len,
-                tag,
-            )?),
+            tag @ (17 | 18 | 22 | 26) => Self::WillPublication(
+                crate::will::WillPublication::decode(&mut reader, max_targets, max_topic_len, tag)?,
+            ),
             13 => Self::ExpiringPublication(ExpiringPublication::decode(
                 &mut reader,
                 max_targets,
@@ -2291,6 +2288,7 @@ mod tests {
             },
             targets: will_targets,
             live_retain: Some(mask),
+            retained_superseded: false,
         });
         let will_bytes = encode(&wide_will);
         assert_eq!(will_bytes[6], 22);

@@ -1732,8 +1732,11 @@ impl VolatileStore {
             return Err(failed);
         }
         let exactly_once = admit.qos == Qos::ExactlyOnce;
+        // A Will superseded on its topic keeps RETAIN for its live targets
+        // (the mask) without replacing the retained message (`admit.retain`).
+        let mutates_retained = retained_mask.is_some() && admit.retain;
         let raw_ref_count = u64::try_from(targets.len()).map_err(|_| failed)?
-            + u64::from(retained_mask.is_some() && length > 0);
+            + u64::from(mutates_retained && length > 0);
         if admit.costs.payload_bytes != admit.payload.length
             || admit.costs.references.get() != raw_ref_count
             || admit.costs.exchange_slots.get() != u64::from(exactly_once)
@@ -1778,7 +1781,7 @@ impl VolatileStore {
         // Retained preflight & release simulation.
         let mut accounts_after_release = self.accounts;
         let mut release_old_retained = false;
-        if retained_mask.is_some() {
+        if mutates_retained {
             if !self.validated {
                 read::validate_retained(self, ReadBudget::SNAPSHOT).map_err(|_| failed)?;
             }
@@ -1935,26 +1938,24 @@ impl VolatileStore {
         } else {
             charged
         };
-        let retained_producer: Option<Vec<u8>> =
-            if retained_mask.is_some() && length > 0 && !expired {
-                let client = if let Some(client) = admit.will_source {
-                    client.to_vec()
-                } else {
-                    self.sessions
-                        .get(&admit.source_session)
-                        .ok_or(failed)?
-                        .client_id
-                        .as_slice()
-                        .to_vec()
-                };
-                if client.is_empty() || client.contains(&0) || std::str::from_utf8(&client).is_err()
-                {
-                    return Err(failed);
-                }
-                Some(client)
+        let retained_producer: Option<Vec<u8>> = if mutates_retained && length > 0 && !expired {
+            let client = if let Some(client) = admit.will_source {
+                client.to_vec()
             } else {
-                None
+                self.sessions
+                    .get(&admit.source_session)
+                    .ok_or(failed)?
+                    .client_id
+                    .as_slice()
+                    .to_vec()
             };
+            if client.is_empty() || client.contains(&0) || std::str::from_utf8(&client).is_err() {
+                return Err(failed);
+            }
+            Some(client)
+        } else {
+            None
+        };
         if let Some(will_id) = remove_will
             && !self.wills.contains_key(&will_id)
         {
@@ -2162,7 +2163,7 @@ impl VolatileStore {
         }
         let source_session = intent.session;
         let source_client = intent.client_id.clone();
-        let retain = intent.spec.retain;
+        let retain = intent.spec.retain && !value.retained_superseded;
         self.exec_publication(
             Admission {
                 expiry: None,

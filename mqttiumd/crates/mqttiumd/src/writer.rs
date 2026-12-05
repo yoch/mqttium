@@ -5454,6 +5454,7 @@ mod tests {
             recipe: FrozenRecipe::freeze(Recipe::WillPublication(
                 mqttiumd_contract::will::WillPublication {
                     live_retain: None,
+                    retained_superseded: false,
                     operation: operation(7),
                     will: operation(3),
                     publication,

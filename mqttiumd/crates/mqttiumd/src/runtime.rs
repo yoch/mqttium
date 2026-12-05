@@ -3998,6 +3998,7 @@ impl Runtime<'_> {
                 mqttiumd_core::owner::WillDeferredReason::ReceiptCapacity => "receipt_capacity",
                 mqttiumd_core::owner::WillDeferredReason::PayloadLimit => "payload_limit",
                 mqttiumd_core::owner::WillDeferredReason::StoreRefusal => "store_refusal",
+                mqttiumd_core::owner::WillDeferredReason::RetainedOrder => "retained_order",
             };
             self.events
                 .emit(

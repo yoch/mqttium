@@ -11,6 +11,10 @@ pub enum WillDeferredReason {
     ReceiptCapacity,
     PayloadLimit,
     StoreRefusal,
+    /// A retained admission of the same topic, made after the Will's first
+    /// admission attempt, is not decided yet: whether the Will may still
+    /// replace the retained message depends on it.
+    RetainedOrder,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WillStatus {
@@ -32,6 +36,23 @@ pub(super) struct Flight {
     /// The sessions its recipe stores a delivery for, at the revision
     /// each matched: on its commit, those that survive owe a scan.
     targets: alloc::boxed::Box<[(SessionId, Revision)]>,
+    /// The topic of a retained Will: its first admission attempt fixes its
+    /// place in the order of the topic's retained mutations.
+    retained_topic: Option<SharedBytes>,
+}
+/// The order of a retained Will among the retained mutations of its topic,
+/// fixed at its first admission attempt (MQTT-3.3.1-5: the retained
+/// message of a topic is the last one published on it). Kept until the
+/// Will is published or gone; volatile, like every retry intent (ADR 0071).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct RetainedOrder {
+    topic: SharedBytes,
+    /// A retained mutation of the topic accepted after that attempt has
+    /// committed: the Will no longer replaces the retained message.
+    superseded: bool,
+    /// Retained QoS 1 or 2 admissions of the topic made after that attempt
+    /// and not decided yet: the Will waits for them.
+    undecided: BTreeSet<OperationId>,
 }
 #[derive(Debug)]
 pub(super) struct State {
@@ -48,6 +69,9 @@ pub(super) struct State {
     /// a fence (record 0071) or a decided refusal, one resolution delay
     /// later, never at once.
     retry: Option<DeadlineToken>,
+    /// The place of each retained Will attempted and not yet published
+    /// among the retained mutations of its topic.
+    pub(super) retained_order: BTreeMap<OperationId, RetainedOrder>,
 }
 impl State {
     pub(super) const fn new() -> Self {
@@ -58,6 +82,7 @@ impl State {
             deferred: None,
             rescan: true,
             retry: None,
+            retained_order: BTreeMap::new(),
         }
     }
     fn owed(&self) -> bool {
@@ -92,6 +117,9 @@ pub(super) enum Change {
     Done {
         finished: Finished,
         deferred: bool,
+        /// The intent is no longer Pending (published or gone): its place
+        /// among the retained mutations is forgotten.
+        gone: bool,
         retry: Option<DeadlineToken>,
     },
     /// The retry deadline: the inventory is read again from its start.
@@ -239,6 +267,19 @@ impl Owner {
                 retry,
             }))
         };
+        // A retained admission of the topic made after this Will's first
+        // attempt and still undecided: the Will waits for its outcome, read
+        // again at the retry deadline. Other topics are not held.
+        let (retained_superseded, undecided) = self
+            .wills
+            .retained_order
+            .get(&intent.id)
+            .filter(|_| intent.spec.retain)
+            .map(|order| self.retained_order_now(order))
+            .unwrap_or_default();
+        if !undecided.is_empty() {
+            return defer(WillDeferredReason::RetainedOrder);
+        }
         let limits = self.limits.ok_or(IMPOSSIBLE)?;
         if intent.spec.topic.len() > limits.max_topic_bytes as usize
             || intent.spec.payload.len() as u64 > limits.max_payload_bytes.get()
@@ -317,13 +358,17 @@ impl Owner {
             costs: Costs {
                 payload_bytes: length,
                 references: References::new(
-                    selected.len() as u64 + u64::from(intent.spec.retain && length.get() != 0),
+                    selected.len() as u64
+                        + u64::from(
+                            intent.spec.retain && !retained_superseded && length.get() != 0,
+                        ),
                 ),
                 exchange_slots: ExchangeSlots::ZERO,
                 receipt_slots: ReceiptSlots::new(1),
             },
             targets,
             live_retain,
+            retained_superseded,
         });
         let in_flight =
             self.plan_submission(operation, recipe, Some(intent.spec.payload.clone()), draft)?;
@@ -336,6 +381,7 @@ impl Owner {
                 .iter()
                 .map(|target| (target.session, target.revision))
                 .collect(),
+            retained_topic: intent.spec.retain.then(|| intent.spec.topic.clone()),
         })))
     }
     pub(super) fn plan_will_result(
@@ -366,7 +412,7 @@ impl Owner {
             .in_flight
             .phase
             .on(CommandEvent::StoreResult(OutcomeClass::of(&outcome)));
-        let (phase, facts, deferred) = match (verdict, outcome) {
+        let (phase, facts, deferred, gone) = match (verdict, outcome) {
             (Verdict::Transition(CommandPhase::Committed), StoreOutcome::Committed(facts)) => {
                 if facts
                     != (CommitFacts::WillPublished {
@@ -376,12 +422,17 @@ impl Owner {
                 {
                     return Err(Stop::Fatal(CoreFault::ContradictoryOutcome { operation }));
                 }
-                (CommandPhase::Consumed, Some(facts), false)
+                (CommandPhase::Consumed, Some(facts), false, true)
             }
             (
                 Verdict::Transition(CommandPhase::RejectedCertain),
-                StoreOutcome::RejectedCertain(_),
-            ) => (CommandPhase::RejectedCertain, None, true),
+                StoreOutcome::RejectedCertain(reason),
+            ) => (
+                CommandPhase::RejectedCertain,
+                None,
+                true,
+                reason == RejectReason::PreconditionFailed,
+            ),
             // Undecided again: the phase stays and no deadline or
             // resolution changes, so the answer is absorbed.
             (Verdict::Transition(CommandPhase::Indeterminate), _)
@@ -410,6 +461,7 @@ impl Owner {
         Ok(Some(changed(Change::Done {
             finished: Finished::new(operation, flight.in_flight.answers.clone(), phase, facts),
             deferred,
+            gone,
             retry,
         })))
     }
@@ -454,6 +506,80 @@ impl Owner {
             resolution: Some((deadline, effect)),
         })))
     }
+    /// A retained mutation of `topic` committed: every retained Will
+    /// attempted before it no longer replaces the retained message.
+    pub(super) fn retained_topic_changed(&mut self, topic: &SharedBytes) {
+        for order in self.wills.retained_order.values_mut() {
+            if order.topic == *topic {
+                order.superseded = true;
+            }
+        }
+    }
+    /// A retained QoS 1 or 2 admission of `topic`, under `operation`, made
+    /// now: after the first attempt of every retained Will of the topic
+    /// that has one. The admissions already decided are settled first, so
+    /// that the set holds only undecided ones.
+    pub(super) fn retained_admission_made(&mut self, topic: &SharedBytes, operation: OperationId) {
+        let mut orders = core::mem::take(&mut self.wills.retained_order);
+        for order in orders.values_mut() {
+            if order.topic != *topic {
+                continue;
+            }
+            let (superseded, undecided) = self.retained_order_now(order);
+            order.superseded = superseded;
+            order
+                .undecided
+                .retain(|operation| undecided.contains(operation));
+            order.undecided.insert(operation);
+        }
+        self.wills.retained_order = orders;
+    }
+    /// Whether the retained admission `operation` is decided, and then
+    /// whether it committed. An admission an exchange still awaits is
+    /// undecided; one that committed is held by its exchange or known
+    /// finished. One no longer known is taken as committed: the newer
+    /// value it may have stored is never overwritten.
+    fn retained_admission_outcome(&self, operation: OperationId) -> Option<bool> {
+        if let Some(index) = self.slot_by_op.get(&operation).copied()
+            && self.slots[index]
+                .in_flight()
+                .is_some_and(|in_flight| in_flight.operation == operation)
+        {
+            return None;
+        }
+        if self.slots.values().any(|slot| {
+            slot.admission
+                .as_ref()
+                .is_some_and(|finished| finished.operation == operation)
+        }) {
+            return Some(true);
+        }
+        let phase = match self.finished_by_op.as_ref() {
+            Some(index) => index.get(&operation).map(|(finished, _)| finished.phase),
+            None => self
+                .finished
+                .iter()
+                .filter(|finished| finished.operation == operation)
+                .last()
+                .map(|finished| finished.phase),
+        };
+        Some(phase != Some(CommandPhase::RejectedCertain))
+    }
+    /// The place of a retained Will now: whether a newer retained mutation
+    /// of its topic committed, and the admissions it still waits for.
+    fn retained_order_now(&self, order: &RetainedOrder) -> (bool, BTreeSet<OperationId>) {
+        let mut superseded = order.superseded;
+        let mut undecided = BTreeSet::new();
+        for &operation in &order.undecided {
+            match self.retained_admission_outcome(operation) {
+                None => {
+                    undecided.insert(operation);
+                }
+                Some(committed) => superseded |= committed,
+            }
+        }
+        (superseded, undecided)
+    }
     pub(super) fn apply_will(&mut self, change: Change) -> Result<(), CoreFault> {
         match change {
             Change::Scan(read) => {
@@ -478,6 +604,16 @@ impl Owner {
             }
             Change::Submit(flight) => {
                 self.wills.read = None;
+                if let Some(topic) = &flight.retained_topic {
+                    self.wills
+                        .retained_order
+                        .entry(flight.will)
+                        .or_insert_with(|| RetainedOrder {
+                            topic: topic.clone(),
+                            superseded: false,
+                            undecided: BTreeSet::new(),
+                        });
+                }
                 self.wills.flight = Some(flight);
                 self.wills.deferred = None;
             }
@@ -494,9 +630,18 @@ impl Owner {
             Change::Done {
                 finished,
                 deferred,
+                gone,
                 retry,
             } => {
                 let flight = self.wills.flight.take().ok_or(CoreFault::StalePlan)?;
+                if gone {
+                    self.wills.retained_order.remove(&flight.will);
+                }
+                // A retained Will published replaces the retained message:
+                // a Will attempted before it no longer may.
+                if !deferred && let Some(topic) = &flight.retained_topic {
+                    self.retained_topic_changed(topic);
+                }
                 if retry.is_some() {
                     self.wills.retry = retry;
                 }
