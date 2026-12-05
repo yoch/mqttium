@@ -422,3 +422,26 @@ fn a_close_behind_a_packet_that_waits_for_a_result_waits_with_it() {
         );
     });
 }
+
+/// A pass that crosses the deadline it ends with: the wait of the served
+/// loop, the wake clear, does not block. A wait computed from the pass's
+/// start would sleep the whole interval again after the deadline.
+#[test]
+fn a_wait_after_a_pass_that_crossed_its_deadline_does_not_block() {
+    let wake = crate::wake::Wake::new();
+    let start = Instant::now();
+    let end = PassEnd::WaitUntil(Some(start + Duration::from_millis(30)));
+    // The pass takes longer than the time left to its deadline.
+    thread::sleep(Duration::from_millis(40));
+    let _ = wake.take_waits_for_test();
+    let before = Instant::now();
+    super::start::served_wait(&wake, end, start);
+    let waited = before.elapsed();
+    let waits = wake.take_waits_for_test();
+    assert_eq!(
+        waits.first().and_then(|wait| wait.bound),
+        Some(Duration::ZERO),
+        "the first wait after a crossed deadline was not zero ({waited:?})"
+    );
+    assert!(waited < Duration::from_millis(10), "waited {waited:?}");
+}

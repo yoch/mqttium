@@ -930,6 +930,17 @@ fn serve_single_owner(
     Ok(())
 }
 
+/// The wait of the threaded served loop after a pass at `now` that ended
+/// in `end`; none when something is runnable. Every producer signals after
+/// it publishes, and every resource an input waits for signals its
+/// release; the instant bounds the core's deadlines and the wall-clock
+/// checks that have no producer.
+pub(super) fn served_wait(wake: &crate::wake::Wake, end: PassEnd, now: Instant) {
+    if let Some(timeout) = end.timeout(now) {
+        wake.wait_from(now, timeout);
+    }
+}
+
 /// `run_inner_with` for a run whose stop no signal handler raises (tests).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -1369,16 +1380,12 @@ pub(super) fn run_inner_with(
                 // confirming pass (`Runtime::after_pass`).
                 // A transport held for close credit is taken by the pass
                 // after the one that returned the credit.
-                if !(held && !runtime.accept_waits_for_close_credit())
-                    && let Some(timeout) =
-                        runtime.after_pass(idle, accepts_drained, now).timeout(now)
-                {
-                    // Nothing was runnable. Every producer signals after it
-                    // publishes, and every resource an input waits for
-                    // signals its release; the timeout bounds the core's
-                    // deadlines and the wall-clock checks that have no
-                    // producer.
-                    runtime.wake.wait_from(now, timeout);
+                if !(held && !runtime.accept_waits_for_close_credit()) {
+                    served_wait(
+                        &runtime.wake,
+                        runtime.after_pass(idle, accepts_drained, now),
+                        now,
+                    );
                 }
             }
             Ok(())
