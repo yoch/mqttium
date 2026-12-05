@@ -544,3 +544,38 @@ fn ending_the_publisher_before_its_release_leaves_nothing_to_expire() {
     assert!(!w.store.has_expiring_publications());
 }
 
+#[test]
+fn the_opening_pass_is_discharged_only_by_a_contiguous_pass() {
+    use mqttiumd_lab::store::conformance::publication_id;
+    use mqttiumd_store_api::DurableStore;
+    let path = scratch("contiguous");
+    let mut w = expiring_world(&path);
+    for n in 1..=3u16 {
+        let plain = w.admission(u64::from(n), n, b"payload", &[w.b]);
+        assert!(w.store.apply(&plain).committed_now());
+    }
+    let epoch = w.epoch;
+    drop(w);
+    let mut reopened = SqliteStore::open(&path).unwrap();
+    assert!(
+        reopened.has_expiring_publications(),
+        "an opening pass is owed"
+    );
+    let first = reopened.expire_messages(expiry::at(1), None, 1).unwrap();
+    assert!(first.more);
+    // A page after the third publication skips the second.
+    let last = reopened
+        .expire_messages(expiry::at(1), Some(publication_id(epoch, 3)), 4)
+        .unwrap();
+    assert!(!last.more);
+    assert!(
+        reopened.has_expiring_publications(),
+        "a discontinuous page discharged the opening pass"
+    );
+    // The pass continued from its cursor reaches the end.
+    let rest = reopened
+        .expire_messages(expiry::at(1), first.next, 4)
+        .unwrap();
+    assert!(!rest.more);
+    assert_eq!(summary(&reopened), 0);
+}
