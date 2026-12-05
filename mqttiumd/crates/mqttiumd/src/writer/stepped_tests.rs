@@ -255,6 +255,292 @@ fn a_full_reply_lane_is_retried_on_the_short_timer_without_a_kick() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An idle writer whose store owes nothing on a timer (a durable store, a
+/// clean volatile one) waits for a request only: no periodic wake-up.
+#[test]
+fn an_idle_writer_on_a_clean_store_waits_for_a_request_only() {
+    let dir = directory("idle-clean");
+    let (_writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let _ = writer_loop.requests.take();
+    assert_eq!(
+        writer_loop.turn().wait_bound(),
+        Some(None),
+        "an idle durable writer wakes on a timer"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// File-polled test controls have no producer to signal the writer: with
+/// a hooks directory, an idle writer keeps its 1 ms poll.
+#[test]
+fn an_idle_writer_with_file_controls_polls_them_every_millisecond() {
+    let dir = directory("idle-hooks");
+    let hooks = dir.join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let (writer, start) = Writer::stepped(
+        dir.join("store.sqlite"),
+        Events::open(&dir.join("events.jsonl")).unwrap(),
+        Hooks {
+            directory: Some(hooks),
+            pause: Vec::new(),
+        },
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(SystemClock::new().unwrap()),
+        None,
+        false,
+        StorageMode::Durable,
+        0,
+    )
+    .unwrap();
+    let mut writer_loop = start.boot().expect("the store opens");
+    let _boot = writer.boot.try_recv().unwrap().unwrap();
+    assert_eq!(
+        writer_loop.turn().wait_bound(),
+        Some(Some(Duration::from_millis(1)))
+    );
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Runs passes, consuming the signal of each wait as `Wake::wait` does,
+/// until one asks for a wait; returns it.
+fn until_wait(writer_loop: &mut WriterLoop) -> WriterTurn {
+    loop {
+        match writer_loop.turn() {
+            WriterTurn::Again => {}
+            turn @ WriterTurn::Wait { .. } => {
+                let _ = writer_loop.requests.take();
+                return turn;
+            }
+            WriterTurn::Exit(result) => panic!("the writer exited: {result:?}"),
+        }
+    }
+}
+
+/// The coordinator's control reply lane is full and one answer more is
+/// parked. The owner frees exactly one place and sends nothing: that read
+/// signals the writer, whose next pass publishes the parked answer.
+#[test]
+fn a_parked_control_answer_is_published_once_its_owner_frees_one_place() {
+    let dir = directory("parked-control");
+    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    for _ in 0..=CONTROL_QUEUE {
+        while writer
+            .control_sender
+            .try_send(ControlRequest::Barrier)
+            .is_err()
+        {
+            let _ = until_wait(&mut writer_loop);
+        }
+    }
+    let parked = until_wait(&mut writer_loop);
+    assert!(
+        matches!(parked, WriterTurn::Wait { stalled: true, .. }),
+        "the answer beyond the lane's places is parked"
+    );
+    let _ = writer_loop.requests.take();
+    assert!(matches!(
+        writer.control_receiver.try_recv(),
+        Ok(ControlResponse::Barrier)
+    ));
+    assert!(
+        writer_loop.requests.is_pending(),
+        "the place the owner freed did not signal the parked writer"
+    );
+    let _ = until_wait(&mut writer_loop);
+    let mut answers = 1;
+    while let Ok(ControlResponse::Barrier) = writer.control_receiver.try_recv() {
+        answers += 1;
+    }
+    assert_eq!(answers, CONTROL_QUEUE + 1, "every barrier answered once");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same on the ordinary reply lane: one answer more than its places
+/// is parked; one read by the owner, and no request, publishes it.
+#[test]
+fn a_parked_answer_is_published_once_its_owner_frees_one_place() {
+    let dir = directory("parked-ordinary");
+    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let client = SharedBytes::copy_from(b"parked", MAX_CLIENT).unwrap();
+    let total = 2 * QUEUE as u64 + 1;
+    let mut sent = 0;
+    let parked = loop {
+        while sent < total
+            && writer
+                .sender
+                .try_send(Request::Session {
+                    request: sent,
+                    client: client.clone(),
+                })
+                .is_ok()
+        {
+            sent += 1;
+        }
+        let turn = until_wait(&mut writer_loop);
+        if matches!(turn, WriterTurn::Wait { stalled: true, .. }) || sent == total {
+            break turn;
+        }
+    };
+    assert_eq!(sent, total);
+    assert!(
+        matches!(parked, WriterTurn::Wait { stalled: true, .. }),
+        "the answer beyond the lane's places is parked"
+    );
+    assert!(matches!(
+        writer.receiver.try_recv(),
+        Ok(Response::Session { .. })
+    ));
+    assert!(
+        writer_loop.requests.is_pending(),
+        "the place the owner freed did not signal the parked writer"
+    );
+    let _ = until_wait(&mut writer_loop);
+    let mut answers = 1;
+    while let Ok(Response::Session { .. }) = writer.receiver.try_recv() {
+        answers += 1;
+    }
+    assert_eq!(answers, total, "every request answered once");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The reverse: the owner's request lane refuses it for want of room, and
+/// the writer's pass that takes requests from the lane signals the owner,
+/// with no answer published yet.
+#[test]
+fn a_full_request_lane_signals_its_owner_once_the_writer_takes_from_it() {
+    let dir = directory("full-requests");
+    let (writer, mut writer_loop, _boot) = booted(&dir, 0);
+    let client = SharedBytes::copy_from(b"full", MAX_CLIENT).unwrap();
+    let mut sent = 0;
+    while writer
+        .sender
+        .try_send(Request::Session {
+            request: sent,
+            client: client.clone(),
+        })
+        .is_ok()
+    {
+        sent += 1;
+    }
+    assert_eq!(sent, QUEUE as u64, "the lane refused its owner once full");
+    let _ = writer.wake.take();
+    let _ = writer_loop.requests.take();
+    assert!(matches!(writer_loop.turn(), WriterTurn::Again));
+    assert!(
+        matches!(writer.receiver.try_recv(), Err(TryRecvError::Empty)),
+        "no answer is published by the pass that took the requests"
+    );
+    assert!(
+        writer.wake.is_pending(),
+        "the places the writer freed did not signal the refused owner"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A volatile store with a snapshot interval owes its snapshot only while
+/// dirty, at its last snapshot plus the interval: the idle writer waits
+/// until then, takes the snapshot when the wait ends on its bound, and,
+/// clean again, waits for a request only. Virtual time on this thread.
+#[test]
+fn a_dirty_volatile_snapshot_is_taken_at_its_deadline_and_a_clean_store_sleeps() {
+    let interval = Duration::from_secs(10);
+    let clock = crate::mono::Frozen::at(Instant::now());
+    let dir = directory("volatile-snapshot");
+    let (writer, start) = Writer::stepped(
+        dir.join("store.sqlite"),
+        Events::open(&dir.join("events.jsonl")).unwrap(),
+        Hooks::default(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(SystemClock::new().unwrap()),
+        None,
+        false,
+        StorageMode::Volatile {
+            snapshot_interval: Some(interval),
+        },
+        0,
+    )
+    .unwrap();
+    let mut writer_loop = start.boot().expect("the store opens");
+    let boot = writer.boot.try_recv().unwrap().unwrap();
+    let snapshots = || {
+        std::fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .matches("\"volatile_snapshot_saved\"")
+            .count()
+    };
+    // A fresh store owes its first snapshot an interval after its boot.
+    assert_eq!(
+        until_wait(&mut writer_loop).wait_bound(),
+        Some(Some(interval)),
+        "a fresh store's writer waits until its first snapshot is owed"
+    );
+    clock.advance(interval);
+    assert_eq!(
+        until_wait(&mut writer_loop).wait_bound(),
+        Some(None),
+        "a clean volatile store owes nothing on a timer"
+    );
+    assert_eq!(
+        snapshots(),
+        1,
+        "the first snapshot was taken at its deadline"
+    );
+    // One write makes the store dirty, 4 s into the next interval.
+    clock.advance(Duration::from_secs(4));
+    let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
+    let owner = LogicalOwnerId::new(0);
+    let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(1));
+    let command = Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation,
+            action: SessionAction::OpenWillAt {
+                client_id: SharedBytes::copy_from(b"dirty", MAX_CLIENT).unwrap(),
+                expected: None,
+                clean_start: true,
+                expiry: SessionExpiry::OnDisconnect,
+                now: 0,
+                will: None,
+            },
+        }))
+        .unwrap(),
+        payload: None,
+    };
+    assert!(
+        writer
+            .sender
+            .try_send(Request::Effect(OwnedEffect::new(
+                EffectId {
+                    epoch,
+                    owner,
+                    sequence: EffectSeq::new(1),
+                },
+                Effect::Persist { command },
+            )))
+            .is_ok()
+    );
+    assert_eq!(
+        until_wait(&mut writer_loop).wait_bound(),
+        Some(Some(Duration::from_secs(6))),
+        "a dirty store's writer waits until its snapshot is owed"
+    );
+    assert!(matches!(
+        writer.receiver.try_recv(),
+        Ok(Response::Store { .. })
+    ));
+    assert_eq!(snapshots(), 1);
+    // The wait ends on its bound: the pass takes the snapshot.
+    clock.advance(Duration::from_secs(6));
+    assert_eq!(
+        until_wait(&mut writer_loop).wait_bound(),
+        Some(None),
+        "a store clean again owes nothing on a timer"
+    );
+    assert_eq!(snapshots(), 2, "the snapshot was taken at its deadline");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // R3: the writer alone, with two delivery shard lanes, on a real SQLite
 // store and no hooks directory, so its groups are the product's.
 //
