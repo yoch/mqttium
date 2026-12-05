@@ -731,3 +731,123 @@ fn a_mixed_open_group_whose_durable_commit_returns_an_error_is_resolved_from_its
     drop(reference);
     std::fs::remove_dir_all(directory).expect("cleanup");
 }
+
+/// A store with its message clock at `at(0)`, for expiring admissions.
+fn expiring_world(name: &str) -> (PathBuf, World<SqliteStore>) {
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    use mqttiumd_store_api::SessionClockReading;
+    let path = fresh_directory(name).join("store.sqlite");
+    let mut world = World::with_limits(
+        &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("a store"),
+        fixture_limits(),
+    );
+    let now = at(0);
+    world
+        .store
+        .checkpoint_session_clock(
+            None,
+            SessionClockReading {
+                domain: now.domain,
+                tick: now.tick,
+            },
+        )
+        .expect("the clock");
+    (path, world)
+}
+
+/// A retained QoS 2 admission of `sequence` with no target, alive for
+/// one second from `at(0)`.
+fn expiring_retained(world: &World<SqliteStore>, sequence: u64, packet: u16) -> Command {
+    use mqttiumd_contract::capacity::References;
+    use mqttiumd_contract::message_expiry::{
+        ExpiringAdmission, ExpiringPublication, MessageExpiry,
+    };
+    use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    let plain = world.admission(sequence, packet, b"payload", &[]);
+    let mut canonical = Vec::new();
+    plain
+        .recipe
+        .get()
+        .encode_canonical(&mut canonical)
+        .expect("encoded");
+    let Ok(Recipe::AdmitPublication(mut admission)) = Recipe::decode_canonical(&canonical, 16, 256)
+    else {
+        panic!("an admission")
+    };
+    admission.retain = true;
+    admission.costs.references = References::new(1);
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ExpiringPublication(ExpiringPublication {
+            admission: ExpiringAdmission::Qos12(RetainedPublication {
+                admission,
+                retain_targets: RetainMask::EMPTY,
+            }),
+            expiry: MessageExpiry {
+                observed: at(0),
+                interval: 1,
+            },
+        }))
+        .expect("well formed"),
+        payload: plain.payload,
+    }
+}
+
+/// After a durable commit whose call failed and a retry the store
+/// recognises, the store still says that something can expire, and its
+/// sweep removes the retained value at its deadline.
+fn the_durable_expiring_commit_is_swept(world: &mut World<SqliteStore>) {
+    use mqttiumd_lab::store::retained_conformance::expiry::at;
+    assert_eq!(
+        world.store.try_snapshot().expect("decodes").retained.len(),
+        1
+    );
+    assert!(
+        world.store.has_expiring_publications(),
+        "a durable expiring publication is reported as nothing to expire"
+    );
+    let swept = world.store.expire_messages(at(1), None, 4).expect("swept");
+    assert_eq!(swept.retained_removed, 1);
+    assert!(
+        world
+            .store
+            .try_snapshot()
+            .expect("decodes")
+            .retained
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_expiring_commit_that_is_durable_and_whose_call_failed_is_still_swept() {
+    let (_path, mut world) = expiring_world("expiring-apply");
+    assert!(!world.store.has_expiring_publications());
+    let command = expiring_retained(&world, 1, 1);
+    fail_logged_commits(&mut world.store);
+    assert_eq!(world.store.apply(&command), COMMIT_FAILED);
+    heal(&mut world.store);
+    let retried = world.store.apply(&command);
+    assert!(!retried.wrote(), "recognised: {retried:?}");
+    the_durable_expiring_commit_is_swept(&mut world);
+}
+
+#[test]
+fn an_expiring_group_that_is_durable_and_whose_call_failed_is_still_swept() {
+    let (_path, mut world) = expiring_world("expiring-group");
+    assert!(!world.store.has_expiring_publications());
+    let expiring = expiring_retained(&world, 1, 1);
+    let plain = world.admission(2, 2, b"payload", &[world.b]);
+    let members = [&expiring, &plain];
+    fail_logged_commits(&mut world.store);
+    assert_eq!(
+        world.store.apply_group(&members),
+        Ok(vec![COMMIT_FAILED; 2])
+    );
+    heal(&mut world.store);
+    let retried = world.store.apply_group(&members).expect("a group");
+    assert!(
+        retried.iter().all(|applied| !applied.wrote()),
+        "{retried:?}"
+    );
+    the_durable_expiring_commit_is_swept(&mut world);
+}
