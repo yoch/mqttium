@@ -1655,7 +1655,8 @@ impl World {
         actors
             .into_iter()
             .filter_map(|actor| match self.state(actor) {
-                State::Waiting { until } | State::Sleeping { until } => Some(until),
+                State::Waiting { until } => until,
+                State::Sleeping { until } => Some(until),
                 State::Receiving { deadline, .. } => Some(deadline),
                 _ => None,
             })

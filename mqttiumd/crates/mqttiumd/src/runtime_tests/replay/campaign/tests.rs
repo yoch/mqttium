@@ -524,9 +524,10 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 /// Kept seeds of the qos2 family (`s6-uniform/6`, the run of
 /// `s6-uniform/5`, K = 0) where the store
 /// reopens on a session whose first delivery awaits its PUBCOMP: seed 266
-/// with no fault (the next delivery queued, never sent), seed 199 with
+/// with no fault (the next delivery queued, never sent), seed 14 with
 /// faults (the next one sent before the stop and unanswered; seed 200
-/// until the Will inventory was read only when owed). Both runs
+/// until the Will inventory was read only when owed, 199 until the writer
+/// waited for a signal only). Both runs
 /// execute; the store at the stop holds m0 claimed (its PUBREL due: the
 /// reopened connection reads PUBREL 1) and m1, never read or read and
 /// unanswered before the stop; the
@@ -534,7 +535,7 @@ fn the_generator_reaches_a_takeover_over_an_unread_puback() {
 #[test]
 fn a_reopened_session_gets_its_next_delivery_after_a_recovered_pubrel() {
     let mut failing = Vec::new();
-    for (faults, seed, m1_sent) in [(false, 266, false), (true, 199, true)] {
+    for (faults, seed, m1_sent) in [(false, 266, false), (true, 14, true)] {
         let outcome = run_seed(spec(Family::Qos2, 0, faults), seed, Mutant::None);
         let held = outcome.stored_at_stop.get("s").cloned().unwrap_or_default();
         assert_eq!(outcome.executed.len(), 2, "seed {seed}: the reopen ran");
@@ -672,7 +673,8 @@ fn a_fenced_session_end_still_publishes_the_will() {
 }
 
 /// Kept seed of the offline family with faults and an undecided store
-/// answer (`s6-uniform/6`, K = 0, seed 51): S2 sends PUBACK for m0, then
+/// answer (`s6-uniform/6`, K = 0, seed 3; 51 until the writer waited for a
+/// signal only): S2 sends PUBACK for m0, then
 /// a normal DISCONNECT; both are framed and wait for the coordinator when
 /// S3's CONNECT of the same client takes the session over. They precede
 /// that CONNECT: m0 is retired, and S3 does not read it again.
@@ -682,7 +684,7 @@ fn a_takeover_applies_the_packets_the_old_connection_sent_before_it() {
         undecided: true,
         ..spec(Family::Offline, 0, true)
     };
-    let outcome = run_seed(spec, 51, Mutant::None);
+    let outcome = run_seed(spec, 3, Mutant::None);
     let executed = &outcome.executed[0];
     let queued = executed
         .lines()
@@ -695,7 +697,7 @@ fn a_takeover_applies_the_packets_the_old_connection_sent_before_it() {
     assert!(queued < open, "{executed}");
     assert!(
         outcome.failures.is_empty(),
-        "offline+faults+undecided k=0 seed 51: {:?}",
+        "offline+faults+undecided k=0 seed 3: {:?}",
         outcome.failures
     );
 }
@@ -1014,8 +1016,10 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
     );
 }
 
-/// Expiry family, undecided answers, K = 0, seeds 192, 985 and 1091, and
-/// K = 2 with faults, seed 2596: the run stops early while a session's end
+/// Expiry family, undecided answers, K = 0, seed 192, and K = 2 with
+/// faults, seeds 310 and 387 (985, 1091 and 2596 until the writer waited
+/// for a signal only; no other seed below 2400 at K = 0 reaches it now):
+/// the run stops early while a session's end
 /// (a Detach, or the Close of a DISCONNECT with Session Expiry Interval 0)
 /// is not committed, its answer withheld or its command not yet issued.
 /// The campaign's stop is crash-like (the replay leaves out
@@ -1025,12 +1029,7 @@ fn a_disconnect_overtaken_by_a_takeover_keeps_the_connect_interval() {
 /// with Session Present.
 #[test]
 fn an_end_lost_at_a_crash_like_stop_is_resumed() {
-    for (seed, k, faults) in [
-        (192, 0, false),
-        (985, 0, false),
-        (1091, 0, false),
-        (2596, 2, true),
-    ] {
+    for (seed, k, faults) in [(192, 0, false), (310, 2, true), (387, 2, true)] {
         let spec = Spec {
             undecided: true,
             ..spec(Family::Expiry, k, faults)

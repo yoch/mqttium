@@ -36,10 +36,10 @@ const START_UP_OUTCOMES: [&str; 15] = [
     "coord # booted",
     "coord # recovery asked",
     "writer # again",
-    "writer # wait 100ms",
+    "writer # wait",
     "coord # recovered",
     "coord # registration asked; registering; pause 1ms",
-    "writer # by signal; wait 100ms",
+    "writer # by signal; wait",
     "advance 1 # virtual +1ms",
     "coord # registering; pause 1ms",
     "advance 1 # virtual +1ms",
@@ -120,16 +120,12 @@ fn an_actor_is_enabled_at_its_time_out_and_not_just_before() {
     assert!(world.enabled(Actor::Coord), "at expiry");
     let outcome = world.step(Actor::Coord).unwrap();
     assert!(outcome.starts_with("by time-out; "), "{outcome}");
-    // The writer waits 100 ms from its last pass, during the coordinator's
-    // registration: 2 ms and 20 ms ago.
-    assert!(!world.enabled(Actor::Writer), "78 ms to go");
-    world.clock.advance(Duration::from_millis(77));
-    assert!(!world.enabled(Actor::Writer), "1 ms to go");
-    world.clock.advance(Duration::from_millis(1));
-    assert!(world.enabled(Actor::Writer), "at expiry");
-    assert_eq!(
-        world.step(Actor::Writer).unwrap(),
-        "by time-out; wait 100ms"
+    // The writer, idle on a durable store, waits for a signal only: time
+    // alone never enables it.
+    world.clock.advance(Duration::from_secs(3600));
+    assert!(
+        !world.enabled(Actor::Writer),
+        "time alone enabled a writer that waits for a signal"
     );
 }
 
@@ -169,7 +165,7 @@ fn a_quiet_enqueue_leaves_the_writer_asleep_and_its_kick_enables_it() {
                 .iter()
                 .rfind(|outcome| outcome.starts_with("writer"))
                 .unwrap(),
-            "writer # by signal; wait 100ms",
+            "writer # by signal; wait",
             "the writer took its last signal and sleeps"
         );
         assert!(
@@ -270,17 +266,17 @@ const K2_START_AND_STOP_OUTCOMES: [&str; 26] = [
     "coord # booted",
     "coord # recovery asked",
     "writer # again",
-    "writer # wait 100ms",
+    "writer # wait",
     "coord # recovered",
     "coord # registration asked; registering; pause 1ms",
-    "writer # by signal; wait 100ms",
+    "writer # by signal; wait",
     "advance 1 # virtual +1ms",
     "coord # registering; pause 1ms",
     "advance 1 # virtual +1ms",
     "coord # registered; 2 shards built",
     "shard 0 # registering; wait 2ms",
     "shard 1 # registering; wait 2ms",
-    "writer # by signal; wait 100ms",
+    "writer # by signal; wait",
     "shard 0 # by signal; registered; readiness sent",
     "shard 1 # by signal; registered; readiness sent",
     "coord # shards ready; listening",
@@ -403,7 +399,7 @@ const HELD_REGISTRATION_OUTCOMES: [&str; 22] = [
     "coord # booted",
     "coord # recovery asked",
     "writer # again",
-    "writer # wait 100ms",
+    "writer # wait",
     "coord # recovered",
     "coord # registration asked; registering; pause 1ms",
     "advance 1 # virtual +1ms",
@@ -414,7 +410,7 @@ const HELD_REGISTRATION_OUTCOMES: [&str; 22] = [
     "coord # registering; pause 1ms",
     "check-unregistered # registering, its request unanswered on the writer's lane",
     "connect A # FAILED: A cannot connect: the run does not listen (Register)",
-    "writer # by signal; wait 100ms",
+    "writer # by signal; wait",
     "advance 1 # virtual +1ms",
     "coord # registering; pause 1ms",
     "advance 1 # virtual +1ms",

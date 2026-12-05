@@ -155,8 +155,8 @@ impl std::fmt::Display for Actor {
 enum State {
     /// Its next step runs at once.
     Ready,
-    /// Waiting on its `Wake` for a signal or until `until`.
-    Waiting { until: Instant },
+    /// Waiting on its `Wake` for a signal or until `until`, if it has one.
+    Waiting { until: Option<Instant> },
     /// Paused, with nothing to wake it, until `until`.
     Sleeping { until: Instant },
     /// Blocked receiving on a lane until `deadline` (the coordinator's
@@ -915,7 +915,8 @@ impl World {
             State::Exited => false,
             State::Held => self.hold_released,
             State::Waiting { until } => {
-                self.wake_of(actor).is_some_and(Wake::is_pending) || crate::mono::now() >= until
+                self.wake_of(actor).is_some_and(Wake::is_pending)
+                    || until.is_some_and(|until| crate::mono::now() >= until)
             }
             State::Sleeping { until } => crate::mono::now() >= until,
             State::Receiving { deadline, polls } => {
@@ -1036,9 +1037,9 @@ impl World {
     }
 
     /// The state after a step that asked to wait `timeout` from now.
-    fn wait_for(timeout: Duration) -> State {
+    fn wait_for(timeout: Option<Duration>) -> State {
         State::Waiting {
-            until: crate::mono::now() + timeout,
+            until: timeout.map(|timeout| crate::mono::now() + timeout),
         }
     }
 
@@ -1077,8 +1078,11 @@ impl World {
             WriterTurn::Wait { timeout, stalled } => {
                 self.writer_state = Self::wait_for(timeout);
                 format!(
-                    "wait {}ms{}",
-                    timeout.as_millis(),
+                    "wait{}{}",
+                    timeout.map_or(String::new(), |timeout| format!(
+                        " {}ms",
+                        timeout.as_millis()
+                    )),
                     if stalled { " stalled" } else { "" }
                 )
             }
@@ -1108,7 +1112,7 @@ impl World {
                     "held".into()
                 }
                 Ok(Registration::Wait(wait)) => {
-                    self.shard_states[index] = Self::wait_for(wait);
+                    self.shard_states[index] = Self::wait_for(Some(wait));
                     format!("registering; wait {}ms", wait.as_millis())
                 }
                 Ok(Registration::Ready) => {
@@ -1128,7 +1132,7 @@ impl World {
                 "again".into()
             }
             Ok(ShardPass::Wait(wait)) => {
-                self.shard_states[index] = Self::wait_for(wait);
+                self.shard_states[index] = Self::wait_for(Some(wait));
                 format!("wait {}ms", wait.as_millis())
             }
             Ok(ShardPass::Exit) => {
@@ -1543,7 +1547,7 @@ impl World {
         match wait {
             Some(timeout) => {
                 self.coord_state = State::Waiting {
-                    until: now + timeout,
+                    until: Some(now + timeout),
                 };
                 outcome.push_str(&format!("wait {}ms", timeout.as_millis()));
             }
@@ -1862,7 +1866,8 @@ impl Drop for World {
 fn describe(state: State) -> String {
     let to_go = |at: Instant| at.saturating_duration_since(crate::mono::now()).as_millis();
     match state {
-        State::Waiting { until } => format!("waiting, {}ms to go", to_go(until)),
+        State::Waiting { until: Some(until) } => format!("waiting, {}ms to go", to_go(until)),
+        State::Waiting { until: None } => "waiting for a signal".to_owned(),
         State::Sleeping { until } => format!("paused, {}ms to go", to_go(until)),
         State::Receiving { deadline, .. } => {
             format!("receiving, its deadline {}ms away", to_go(deadline))
