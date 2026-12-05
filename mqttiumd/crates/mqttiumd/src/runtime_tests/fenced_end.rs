@@ -231,3 +231,99 @@ fn a_fenced_detach_is_issued_again_instead_of_stopping_the_broker() {
         );
     });
 }
+
+/// A fenced Detach whose retry waits for an unrelated SUBSCRIBE to finish
+/// is not retried ahead of the result that finishes it. The retry is due on
+/// the control lane, the SUBSCRIBE's committed result waits on the ordinary
+/// lane: one drain applies the result, whatever the retry answers, and the
+/// Detach then commits. Selecting the retry for every step of the pass, and
+/// again in the next, would leave the result unapplied for ever.
+#[test]
+fn a_fenced_detach_retry_leaves_its_turn_to_the_result_it_waits_for() {
+    with_runtime(128, |runtime, directory| {
+        let (generation, mut client) = peer(runtime);
+        let mut connect = connect_packet(b"fenced-detach-waits");
+        connect.expiry = SessionExpiry::After(60);
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        read_frame(&mut client);
+        let (other, mut other_client) = peer(runtime);
+        runtime
+            .connect(other, connect_packet(b"fenced-detach-other"))
+            .unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        read_frame(&mut other_client);
+        let cached = runtime.sessions[b"fenced-detach-waits".as_slice()].clone();
+        let observed_at = runtime.session_now().unwrap();
+        step(
+            runtime,
+            Input::DetachSession {
+                connection: ConnectionKey {
+                    session: cached.id,
+                    generation,
+                },
+                opened_by: cached.opened_by,
+                expiry: SessionExpiry::After(60),
+                observed_at,
+            },
+        );
+        fence_pending_end(runtime);
+        // The unrelated SUBSCRIBE reaches the store; its committed result
+        // is collected on the ordinary lane, not applied.
+        runtime
+            .packet(other, 0x82, vec![0, 1, 0, 0, 1, b'u', 1])
+            .unwrap();
+        runtime.drain_inputs().unwrap();
+        runtime.dispatch().unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while !runtime
+            .inputs
+            .iter()
+            .any(|input| matches!(input, Input::StoreResult { .. }))
+        {
+            assert!(Instant::now() < deadline, "the SUBSCRIBE committed");
+            runtime.writer_results().unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let token = runtime
+            .timers
+            .keys()
+            .copied()
+            .find(|token| runtime.owner.lifecycle_deadline_is_live(*token))
+            .expect("fenced_session_end_forgotten");
+        runtime
+            .queue(Input::Deadline {
+                token,
+                now: LogicalTime::new(0),
+            })
+            .unwrap();
+        assert!(
+            runtime
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::Deadline { .. })),
+            "the retry is due on the control lane"
+        );
+        runtime.drain_inputs().unwrap();
+        assert!(
+            !runtime
+                .inputs
+                .iter()
+                .any(|input| matches!(input, Input::StoreResult { .. })),
+            "one drain applies the SUBSCRIBE's result: inputs={:?} control={:?}",
+            runtime.inputs,
+            runtime.control_inputs
+        );
+        until(runtime, |r| !r.owner.session_status().lifecycle_pending);
+        let durable =
+            mqttiumd_store_sqlite::SqliteStore::inspect(&directory.join("store.sqlite")).unwrap();
+        let detached = durable.sessions[&cached.id]
+            .detached
+            .expect("the session is detached");
+        assert_eq!(
+            Some(detached.deadline),
+            SessionExpiry::After(60).deadline(observed_at)
+        );
+        assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
+    });
+}
