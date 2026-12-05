@@ -47,3 +47,51 @@ fn an_idle_broker_with_no_will_owed_reads_no_will_inventory() {
         assert!(runtime.peers[&generation].connected, "the client stays");
     });
 }
+
+/// The message-expiry sweeps an idle coordinator submits over `seconds` of
+/// virtual time, passes 20 ms apart, deciding as the product decides
+/// whether an empty sweep is skipped.
+fn message_expiry_sweeps_over(runtime: &mut Runtime<'_>, seconds: u64) -> usize {
+    let clock = crate::mono::Frozen::at(Instant::now());
+    let mut sweeps = Vec::new();
+    for _ in 0..seconds * 50 {
+        clock.advance(Duration::from_millis(20));
+        runtime.turn_at(clock.now()).unwrap();
+        if let Some(sweep) = runtime.message_expiry_request
+            && !sweeps.contains(&sweep)
+        {
+            sweeps.push(sweep);
+        }
+        // The writer's answer, if any, is collected by the next pass.
+        thread::sleep(Duration::from_micros(200));
+    }
+    sweeps.len()
+}
+
+/// An idle broker whose store holds no publication with a Message Expiry
+/// Interval sweeps nothing, once its first pass over the store is done.
+fn idle_broker_sweeps_no_message_expiry(runtime: &mut Runtime<'_>) {
+    SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(true));
+    // The opening pass may visit every stored publication once.
+    message_expiry_sweeps_over(runtime, 1);
+    let sweeps = message_expiry_sweeps_over(runtime, 10);
+    SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(false));
+    assert_eq!(
+        sweeps, 0,
+        "{sweeps} message-expiry sweeps in 10 s of idle time with nothing that can expire"
+    );
+}
+
+#[test]
+fn an_idle_log_broker_with_nothing_to_expire_sweeps_no_message_expiry() {
+    with_runtime_layout(128, TestWriter::Log, Hooks::default(), |runtime, _| {
+        idle_broker_sweeps_no_message_expiry(runtime);
+    });
+}
+
+#[test]
+fn an_idle_durable_broker_with_nothing_to_expire_sweeps_no_message_expiry() {
+    with_runtime(128, |runtime, _| {
+        idle_broker_sweeps_no_message_expiry(runtime)
+    });
+}
