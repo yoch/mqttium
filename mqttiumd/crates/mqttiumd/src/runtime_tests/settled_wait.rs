@@ -321,7 +321,7 @@ fn maintenance_queued_by_a_pass_without_progress_is_taken_before_a_wait() {
 /// nothing else to do: the pass queues `MaintainReceipts` after its drain.
 /// The refusal of the packet, which waits in the deferred lane for a retry
 /// its release grants, says nothing of that maintenance, which no attempt
-/// refused: the pass is followed by another, which submits it, with no
+/// refused: the pass is followed by another, which takes it, with no
 /// signal and no clock advance in between.
 #[test]
 fn maintenance_asked_by_a_refused_packet_is_taken_before_a_wait() {
@@ -350,14 +350,14 @@ fn maintenance_asked_by_a_refused_packet_is_taken_before_a_wait() {
             matches!(end, PassEnd::Again(_)),
             "the maintenance no attempt refused waits for a signal nothing raises: {end:?}"
         );
-        runtime.turn_at(now).unwrap();
-        assert!(
-            !runtime
-                .control_inputs
-                .iter()
-                .any(|input| matches!(input, Input::MaintainReceipts)),
-            "the next pass did not submit the maintenance"
-        );
+        // The next pass takes it first. This store keeps no receipts, so
+        // its core would refuse the maintenance as a fault: it is taken
+        // out here instead.
+        assert_eq!(runtime.control_inputs.untried(), 1);
+        assert!(matches!(
+            runtime.control_inputs.pop_front(),
+            Some(Input::MaintainReceipts)
+        ));
         runtime.force_packet_capacity = None;
     });
 }

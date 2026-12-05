@@ -121,7 +121,7 @@ fn one_returned_slot_serves_two_sessions_one_report_made_ready() {
                     kept.push_back(input);
                 }
             }
-            runtime.inputs = kept;
+            runtime.inputs = kept.into();
             runtime.prune_outgoing_bindings();
             runtime.dispatch().unwrap();
             thread::sleep(Duration::from_millis(1));

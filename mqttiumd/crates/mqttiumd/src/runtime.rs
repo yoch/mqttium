@@ -934,11 +934,10 @@ struct Runtime<'a> {
     /// The clock reading of the pass in progress (`turn_at`), which the
     /// pass's own interval checks use instead of reading the clock again.
     pass_now: Option<Instant>,
-    /// Inputs handed back by the core since the last productive pass, and
-    /// those behind a refused store result, which keeps its place: while
-    /// the lanes hold more inputs than this, one of them was not tried
-    /// since anything changed (`Runtime::after_pass`).
-    refused_since_progress: usize,
+    /// The message expiry was handed back by the core since the last
+    /// productive pass or its last queueing; the lanes count their own
+    /// refusals (`lane::Lane`, `Runtime::after_pass`).
+    message_expiry_refused: bool,
     /// The resource of the last input the core handed back.
     last_refusal: Option<Resource>,
     /// Keep Alive deadlines, earliest first: one entry per connection with
@@ -960,7 +959,7 @@ struct Runtime<'a> {
     last_clock_checkpoint: Instant,
     checkpoint_degraded: bool,
     expiry_timers: BTreeMap<SessionId, ExpiryTimer>,
-    expiry_inputs: VecDeque<Input>,
+    expiry_inputs: Lane,
     last_expiry_inventory: Option<(usize, bool)>,
     owner: Owner,
     _authority: OwnerAuthority,
@@ -999,15 +998,15 @@ struct Runtime<'a> {
     sink_attach_ready: Vec<ConnectionKey>,
     sink_suback_ready: Vec<SessionId>,
     last_peer_deadline_scan: Instant,
-    inputs: VecDeque<Input>,
+    inputs: Lane,
     /// FIFO lane for credit-releasing subscriber acknowledgements
     /// (`ObservedPuback` / `ObservedQos2Ack`), drained ahead of new inbound
     /// `PUBLISH` packets so fan-in subscribers release Receive Maximum slots
     /// and store references before new admissions overflow the inline window.
-    ack_inputs: VecDeque<Input>,
-    control_inputs: VecDeque<Input>,
-    closing_inputs: VecDeque<Input>,
-    terminal_inputs: VecDeque<Input>,
+    ack_inputs: Lane,
+    control_inputs: Lane,
+    closing_inputs: Lane,
+    terminal_inputs: Lane,
     terminal_effects: ScopedSeqMap<EffectId, u32>,
     deferred_inputs: VecDeque<Input>,
     deferred_by_conn: FlatMap<ConnectionGeneration, usize>,
@@ -1448,8 +1447,7 @@ impl Runtime<'_> {
         let turned = self.turn_from(now);
         self.pass_now = None;
         if self.progress != before {
-            self.refused_since_progress = 0;
-            self.last_refusal = None;
+            self.forget_refusals();
         }
         turned
     }
@@ -1661,7 +1659,7 @@ impl Runtime<'_> {
         if !idle && !(accepts_drained && self.settled()) {
             return PassEnd::Again(Runnable::Progress);
         }
-        if self.untried_inputs() > self.refused_since_progress {
+        if self.untried_inputs() != 0 {
             return PassEnd::Again(Runnable::Untried);
         }
         let until = self.wait_until(now);
@@ -1682,9 +1680,23 @@ impl Runtime<'_> {
 
     /// The inputs of the core's lanes a pass would take: none of them may
     /// be left after a pass that made no progress unless an attempt since
-    /// the last productive pass refused it (`refused_since_progress`). The
-    /// deferred packets wait for a retry their release grants.
+    /// the last productive pass, or since it was queued, refused it (each
+    /// lane counts its own refusals, `lane::Lane`). A close behind an older
+    /// input of its connection is refused by that input. The deferred
+    /// packets wait for a retry their release grants.
     fn untried_inputs(&self) -> usize {
+        self.inputs.untried()
+            + self.ack_inputs.untried()
+            + self.control_inputs.untried()
+            + self.closing_inputs.untried()
+            + self.terminal_inputs.untried()
+            + self.expiry_inputs.untried()
+            + usize::from(self.message_expiry_input.is_some() && !self.message_expiry_refused)
+            + self.deferred_retries.min(self.deferred_inputs.len())
+    }
+
+    /// Every input of the core's lanes, tried or not.
+    fn queued_inputs(&self) -> usize {
         self.inputs.len()
             + self.ack_inputs.len()
             + self.control_inputs.len()
@@ -1692,18 +1704,31 @@ impl Runtime<'_> {
             + self.terminal_inputs.len()
             + self.expiry_inputs.len()
             + usize::from(self.message_expiry_input.is_some())
-            + self.deferred_retries.min(self.deferred_inputs.len())
+    }
+
+    /// A productive pass, or a release that no lane sees: every input may
+    /// be tried again.
+    fn forget_refusals(&mut self) {
+        self.inputs.forget_refusals();
+        self.ack_inputs.forget_refusals();
+        self.control_inputs.forget_refusals();
+        self.closing_inputs.forget_refusals();
+        self.terminal_inputs.forget_refusals();
+        self.expiry_inputs.forget_refusals();
+        self.message_expiry_refused = false;
+        self.last_refusal = None;
     }
 
     /// The first kind of work a pass left, whatever the test overrides of
     /// `settled` say: `None` when nothing is left.
     fn remainder(&self) -> Option<Blocked> {
+        let queued = self.queued_inputs();
         if let Some(resource) = self.last_refusal
-            && self.untried_inputs() != 0
+            && queued + self.deferred_inputs.len() != 0
         {
             return Some(Blocked::Core(resource));
         }
-        if self.untried_inputs() != 0 || !self.deferred_inputs.is_empty() {
+        if queued != 0 || !self.deferred_inputs.is_empty() {
             return Some(Blocked::Inputs);
         }
         if self.writer.results_pending() {
@@ -1877,7 +1902,7 @@ impl Runtime<'_> {
             })
             .collect();
         format!(
-            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} refused_since_progress={} end={:?} tick={:?} peers=[{}]",
+            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} untried={} end={:?} tick={:?} peers=[{}]",
             self.inputs,
             self.ack_inputs,
             self.control_inputs,
@@ -1901,7 +1926,7 @@ impl Runtime<'_> {
                 .values()
                 .map(|due| due.saturating_duration_since(now))
                 .collect::<Vec<_>>(),
-            self.refused_since_progress,
+            self.untried_inputs(),
             self.after_pass(true, true, now),
             self.tick_obligation(),
             peers.join("; "),
@@ -3215,7 +3240,9 @@ impl Runtime<'_> {
             .chain(self.deferred_inputs.iter())
             .any(|older| input_connection(older) == Some(generation))
         {
-            self.closing_inputs.push_back(input);
+            // Refused by the older input: a release of that input, or
+            // its removal, lets the close be tried again.
+            self.closing_inputs.refuse_back(input);
             None
         } else {
             Some(input)
@@ -3383,6 +3410,7 @@ impl Runtime<'_> {
                                 *target,
                                 "connection_closed",
                             )?;
+                            self.closing_inputs.forget_refusals();
                             continue;
                         }
                         #[cfg(feature = "test-hooks")]
@@ -3405,6 +3433,8 @@ impl Runtime<'_> {
                     } => return Err(Failure::plain("uncorrelated_puback_input")),
                     Input::Packet { connection, .. } => {
                         if !self.queued_generation_is_current(*connection)? {
+                            // A close behind it may go now.
+                            self.closing_inputs.forget_refusals();
                             continue;
                         }
                     }
@@ -3413,6 +3443,7 @@ impl Runtime<'_> {
                             let conn = *connection;
                             self.session_requests
                                 .retain(|_, pending| pending.connection != conn);
+                            self.closing_inputs.forget_refusals();
                             continue;
                         }
                     }
@@ -3426,6 +3457,7 @@ impl Runtime<'_> {
                             let conn = *connection;
                             self.session_requests
                                 .retain(|_, pending| pending.connection != conn);
+                            self.closing_inputs.forget_refusals();
                             continue;
                         }
                         *now = self.session_now()?;
@@ -4019,16 +4051,13 @@ impl Runtime<'_> {
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
                         let keeps_place = matches!(input, Input::StoreResult { .. });
-                        self.refused_since_progress = self.refused_since_progress.saturating_add(1);
                         self.last_refusal = Some(need.resource);
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
                         if keeps_place {
                             // The result waits at the head of its lane for
                             // the dispatch that ends this pass, and the
                             // ordinary inputs behind it wait for it.
-                            self.refused_since_progress = self
-                                .refused_since_progress
-                                .saturating_add(self.inputs.len().saturating_sub(1));
+                            self.inputs.refuse_all();
                             break;
                         }
                     }
@@ -4538,6 +4567,7 @@ impl Runtime<'_> {
         match input {
             expiry @ Input::MessagesExpired { .. } => {
                 self.message_expiry_input = Some(expiry);
+                self.message_expiry_refused = true;
             }
             packet @ Input::Packet { .. }
                 if matches!(
@@ -4633,13 +4663,13 @@ impl Runtime<'_> {
                 if let Some(id) = Self::terminal_effect(&other) {
                     *self.terminal_effects.get_or_insert_default(id) += 1;
                 }
-                self.terminal_inputs.push_back(other);
+                self.terminal_inputs.refuse_back(other);
             }
-            other if Self::closing_input(&other) => self.closing_inputs.push_back(other),
-            other @ Input::ExpireSession { .. } => self.expiry_inputs.push_back(other),
-            other if self.maintenance_input(&other) => self.control_inputs.push_back(other),
+            other if Self::closing_input(&other) => self.closing_inputs.refuse_back(other),
+            other @ Input::ExpireSession { .. } => self.expiry_inputs.refuse_back(other),
+            other if self.maintenance_input(&other) => self.control_inputs.refuse_back(other),
             other @ (Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }) => {
-                self.ack_inputs.push_back(other);
+                self.ack_inputs.refuse_back(other);
             }
             // A result of the store keeps its place: the results queued
             // behind it are applied after it, as their commands were
@@ -4649,11 +4679,12 @@ impl Runtime<'_> {
                 if need.resource == Resource::EffectSlots {
                     self.effects_awaited = true;
                 }
-                self.inputs.push_front(result);
+                self.inputs.refuse_front(result);
             }
             // The bytes of sessions offline, durable in the store, give
             // way to a page that does not fit the payload cache: no
-            // finish may ever release them.
+            // finish may ever release them. The bytes evicted are a
+            // release: the page goes back untried.
             page @ Input::WorkPage { .. } if need.resource == Resource::PayloadBytes => {
                 if self
                     .owner
@@ -4670,7 +4701,7 @@ impl Runtime<'_> {
                 if let Input::WorkAvailable { session } = &other {
                     self.queued_work_sessions.insert(*session);
                 }
-                self.inputs.push_back(other);
+                self.inputs.refuse_back(other);
             }
         }
         Ok(())
@@ -5101,6 +5132,7 @@ impl Runtime<'_> {
                     self.message_expiry_input = Some(Input::MessagesExpired {
                         deliveries: removed,
                     });
+                    self.message_expiry_refused = false;
                 }
             }
             ControlResponse::ClockCheckpoint {
@@ -8332,9 +8364,9 @@ struct Sink<'a, 'b> {
     #[cfg(feature = "test-hooks")]
     releasing_qos0: bool,
     timers: &'a mut BTreeMap<DeadlineToken, Instant>,
-    inputs: &'a mut VecDeque<Input>,
+    inputs: &'a mut Lane,
     queued_work_sessions: &'a mut FlatSet<SessionId>,
-    terminal_inputs: &'a mut VecDeque<Input>,
+    terminal_inputs: &'a mut Lane,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
     queued_writer_replies: Option<usize>,
@@ -8657,8 +8689,10 @@ fn nz(v: u32) -> NonZeroU32 {
     NonZeroU32::new(v).expect("fixed nonzero budget")
 }
 
+mod lane;
 mod sink;
 mod start;
+use lane::Lane;
 pub use start::run;
 
 #[cfg(all(test, not(loom)))]
