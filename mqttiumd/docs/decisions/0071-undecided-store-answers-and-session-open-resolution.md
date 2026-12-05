@@ -220,6 +220,14 @@ operation was for. The rule implemented since:
   Will, the store publishes only a Pending Will and removes it in the same
   transaction, so the Will is published once, and the inventory is read
   only while a read is owed, not periodically.
+  A retained Will takes its place on the topic when the store atomically
+  admits its live deliveries, applies its retained value or clear, and
+  consumes the Pending intent; a certainly refused attempt leaves the intent
+  Pending and reserves no place on the topic. A retained value or clear that
+  another client publishes between the refusal and the retry is therefore
+  replaced by the Will when the retry commits (5 December 2026): the
+  retained state follows the order of the messages delivered live, and MQTT
+  gives a failed store attempt no place in the publication order.
 
 The four-preparation bound of a fenced inbound release (record
 [0013](0013-broker-behaviours-left-open.md), behaviour 4) is removed by that
