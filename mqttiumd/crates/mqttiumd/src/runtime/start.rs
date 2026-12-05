@@ -407,6 +407,17 @@ impl Acceptor {
         Ok(Self { accepted, handle })
     }
 
+    /// An acceptor whose lane the test fills itself, without a listener.
+    #[cfg(test)]
+    pub(super) fn from_lane(
+        accepted: std::sync::mpsc::Receiver<Result<std::net::TcpStream, ()>>,
+    ) -> Self {
+        Self {
+            accepted,
+            handle: thread::spawn(|| {}),
+        }
+    }
+
     /// The cancel flag is already set. One local connection ends the
     /// blocking accept; the listener closes with the thread.
     fn stop(self, address: SocketAddr) {
@@ -758,7 +769,7 @@ fn install_owner(wake: &crate::wake::Wake) -> Result<(), Failure> {
 
 /// Takes up to 32 accepted transports. `Some(true)`: the lane was found
 /// empty; `None`: the stop closed it.
-fn accept_some(
+pub(super) fn accept_some(
     runtime: &mut Runtime<'_>,
     acceptor: &Acceptor,
     cancel: &AtomicBool,
