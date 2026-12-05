@@ -32,9 +32,8 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use crate::wake::Wake;
 
 /// How often a task holding a time-bound state is run for its deadlines.
+/// With no such task, the loop waits for an event only.
 const TICK: Duration = Duration::from_millis(5);
-/// Upper bound of a wait with no such task: nothing depends on it.
-const REST: Duration = Duration::from_secs(1);
 /// Consecutive turns one task may take before the others are served, if
 /// the pass has not spent [`BURST_TIME`] first.
 pub(super) const TURNS: usize = 64;
@@ -407,23 +406,28 @@ impl Shared {
         }
     }
 
-    /// The reactor blocks until an event, a wake-up or `timeout`
-    /// (`ReactorSleep`, `ReactorRecheck`, `ReactorPoll`, `ReactorAwake`).
+    /// The reactor blocks until an event, a wake-up or `timeout`, if it
+    /// has one (`ReactorSleep`, `ReactorRecheck`, `ReactorPoll`,
+    /// `ReactorAwake`).
     fn sleep(
         &self,
         poll: &mut Poll,
         events: &mut Events,
-        timeout: Duration,
+        timeout: Option<Duration>,
         also: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         self.sleeping.store(true, Ordering::SeqCst);
         let pending = self.queue.lock().map_or(true, |queue| !queue.is_empty()) || also();
-        let timeout = if pending { Duration::ZERO } else { timeout };
+        let timeout = if pending {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        };
         #[cfg(test)]
-        let bound = (!timeout.is_zero()).then_some(Some(timeout));
+        let bound = (timeout != Some(Duration::ZERO)).then_some(timeout);
         #[cfg(test)]
         self.record_blocked(bound);
-        let polled = poll.poll(events, Some(timeout));
+        let polled = poll.poll(events, timeout);
         self.sleeping.store(false, Ordering::SeqCst);
         #[cfg(test)]
         self.record_woken(bound, events);
@@ -496,9 +500,9 @@ impl Shared {
 }
 
 /// While it lives, messages to the reactors are queued without a wake-up.
-/// Dropping it wakes each reactor that was sent something meanwhile. A
-/// reactor that is awake takes its messages as usual, and one that sleeps
-/// takes them at its next timeout at the latest.
+/// Dropping it wakes each reactor that was sent something meanwhile and
+/// sleeps (`Shared::release`); one that is awake takes its messages as
+/// usual, before it sleeps (`Shared::sleep`).
 pub(crate) struct Held<'a>(&'a Reactors);
 
 impl Drop for Held<'_> {
@@ -1011,30 +1015,37 @@ impl Loop {
         (ran, spent)
     }
 
-    /// How long the loop may wait for readiness.
-    fn timeout(&self) -> Duration {
+    /// How long the loop may wait for readiness: `None` when only an event
+    /// can give it work (readiness, a message, a wake-up).
+    fn timeout(&self) -> Option<Duration> {
         if !self.ready.is_empty() {
-            Duration::ZERO
+            Some(Duration::ZERO)
         } else if self.waiting != 0 {
-            TICK.saturating_sub(self.last_tick.elapsed())
+            Some(TICK.saturating_sub(self.last_tick.elapsed()))
         } else {
-            REST
+            None
         }
     }
 
-    /// Waits at most `timeout` (no wait when a message is queued or `also`
-    /// holds), then queues the tasks the poll reported and, every `TICK`,
-    /// those holding a time-bound state. `false`: the loop ends.
-    fn wait(&mut self, shared: &Shared, timeout: Duration, also: &dyn Fn() -> bool) -> bool {
-        self.wait_with(shared, Some(timeout), also).is_some()
-    }
-
-    /// `wait`, or with `None` a poll that does not block and does not
-    /// advertise sleep (`Shared::poll_now`).
-    fn wait_with(
+    /// Waits at most `timeout`, or for an event only with `None` (no wait
+    /// when a message is queued or `also` holds), then queues the tasks the
+    /// poll reported and, every `TICK`, those holding a time-bound state.
+    /// `false`: the loop ends.
+    fn wait(
         &mut self,
         shared: &Shared,
         timeout: Option<Duration>,
+        also: &dyn Fn() -> bool,
+    ) -> bool {
+        self.wait_with(shared, Some(timeout), also).is_some()
+    }
+
+    /// `wait` with `Some(timeout)`, or with `None` a poll that does not
+    /// block and does not advertise sleep (`Shared::poll_now`).
+    fn wait_with(
+        &mut self,
+        shared: &Shared,
+        timeout: Option<Option<Duration>>,
         also: &dyn Fn() -> bool,
     ) -> Option<Instant> {
         let polled = match timeout {
@@ -1289,8 +1300,8 @@ pub(crate) fn inline_has_work() -> bool {
 }
 
 /// The owner's one wait per pass: `epoll_wait` for at most `timeout` (and
-/// the loop's own tick), at once when a task is ready, a message is queued
-/// or its `Wake` is signalled. The signal is consumed. Returns the clock
+/// the loop's own tick, if it has one), at once when a task is ready, a
+/// message is queued or its `Wake` is signalled. The signal is consumed. Returns the clock
 /// read after the poll, the clock of the pass that follows.
 ///
 /// No signal is lost across the final check and the poll: the owner sets
@@ -1310,11 +1321,11 @@ pub(crate) fn inline_wait(timeout: Duration) -> io::Result<Instant> {
         let Some(state) = guard.as_mut() else {
             return Err(io::Error::other("the single-owner loop is not installed"));
         };
-        let timeout = timeout.min(state.lp.timeout());
+        let timeout = state.lp.timeout().map_or(timeout, |own| timeout.min(own));
         let wake = state.wake.clone();
         let now = state
             .lp
-            .wait_with(&state.shared, Some(timeout), &|| wake.is_pending());
+            .wait_with(&state.shared, Some(Some(timeout)), &|| wake.is_pending());
         let _ = wake.take();
         match now {
             Some(now) => Ok(now),
@@ -2325,9 +2336,12 @@ mod tests {
             let start = Instant::now();
             loop {
                 shared
-                    .sleep(&mut poll, &mut events, Duration::from_secs(2), &|| {
-                        wake.is_pending()
-                    })
+                    .sleep(
+                        &mut poll,
+                        &mut events,
+                        Some(Duration::from_secs(2)),
+                        &|| wake.is_pending(),
+                    )
                     .unwrap();
                 if wake.take() {
                     break;
