@@ -1888,6 +1888,7 @@ impl Runtime<'_> {
         closing_budget: &mut usize,
         terminal_budget: &mut usize,
         expiry_budget: &mut usize,
+        expiry_turn: &mut bool,
     ) -> Option<Input> {
         // A wake serves the oldest packet that waits, ahead of everything
         // else and without moving the others.
@@ -1921,7 +1922,8 @@ impl Runtime<'_> {
                 return self.expiry_inputs.pop_front();
             }
         }
-        if self.message_expiry_input.is_some() {
+        if *expiry_turn && self.message_expiry_input.is_some() {
+            *expiry_turn = false;
             return self.message_expiry_input.take();
         }
         self.pop_ordinary_input()
@@ -2971,6 +2973,8 @@ impl Runtime<'_> {
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
         let mut terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
         let mut expiry_budget = self.expiry_inputs.len().min(4);
+        // The message expiry, as a control input, has one turn per round.
+        let mut expiry_turn = self.message_expiry_input.is_some();
         let mut step_budget = (self.inputs.len()
             + self.ack_inputs.len()
             + self.control_inputs.len()
@@ -3005,6 +3009,7 @@ impl Runtime<'_> {
                         &mut closing_budget,
                         &mut terminal_budget,
                         &mut expiry_budget,
+                        &mut expiry_turn,
                     )
                 };
                 let Some(input) = input_slot.as_mut() else {
@@ -3449,11 +3454,16 @@ impl Runtime<'_> {
                 let mut inline_ready: Option<SessionId> = None;
                 let mut inline_ready_extra: Vec<SessionId> = Vec::new();
                 let mut lifecycle_settled = false;
-                let work_limit = if is_recovery {
-                    WorkUnits::new(u64::MAX)
-                } else {
-                    WorkUnits::new(65536)
-                };
+                // A recovery and the removal of a message-expiry sweep are
+                // bounded by their own batch (the core refuses a larger one),
+                // not by a turn: refused for want of work, they would be
+                // handed back for ever.
+                let work_limit =
+                    if is_recovery || matches!(input_slot, Some(Input::MessagesExpired { .. })) {
+                        WorkUnits::new(u64::MAX)
+                    } else {
+                        WorkUnits::new(65536)
+                    };
                 let inputs_before_dispatch = self.inputs.len();
                 let mut dispatched_inline = false;
                 let mut inline_accepted = 0usize;
@@ -3828,6 +3838,7 @@ impl Runtime<'_> {
                 break;
             }
             control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
+            expiry_turn = self.message_expiry_input.is_some();
             closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
             terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
             step_budget = steps_taken

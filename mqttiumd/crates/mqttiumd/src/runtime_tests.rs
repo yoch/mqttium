@@ -11100,10 +11100,10 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     });
 }
 
-#[path = "runtime_tests/expiry_wake.rs"]
-mod expiry_wake;
 #[path = "runtime_tests/expiry_batch.rs"]
 mod expiry_batch;
+#[path = "runtime_tests/expiry_wake.rs"]
+mod expiry_wake;
 #[path = "runtime_tests/fenced_end.rs"]
 mod fenced_end;
 #[path = "runtime_tests/fenced_release.rs"]
