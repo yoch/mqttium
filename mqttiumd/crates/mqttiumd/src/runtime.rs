@@ -1869,6 +1869,10 @@ impl Runtime<'_> {
         }
         if let Some(Input::WorkAvailable { session }) = self.inputs.front() {
             let session = *session;
+            #[cfg(test)]
+            if KEEP_WORK_FLAG_AFTER_POP.with(std::cell::Cell::get) {
+                return self.inputs.pop_front();
+            }
             self.queued_work_sessions.remove(&session);
         }
         self.inputs.pop_front()
@@ -8311,6 +8315,12 @@ thread_local! {
     /// change of a lifecycle command whose connection is closed is dropped
     /// by the coordinator, after the owner applied it.
     static SUPPRESS_CLOSED_SESSION_CHANGE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// A defect a test plants in the coordinator and the delivery shards
+    /// of its thread (model `MReadyWork`, `mut-keep-flag-after-pop`): the
+    /// pop of a work turn leaves the session's once-only flag set, so no
+    /// later report queues another turn for it.
+    pub(crate) static KEEP_WORK_FLAG_AFTER_POP: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 

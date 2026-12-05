@@ -3461,7 +3461,14 @@ impl DeliveryShardWorker {
                         return None;
                     }
                     let popped = self.inputs.pop_front()?;
-                    if let Input::WorkAvailable { session } = &popped {
+                    #[cfg(test)]
+                    let keep_flag =
+                        crate::runtime::KEEP_WORK_FLAG_AFTER_POP.with(std::cell::Cell::get);
+                    #[cfg(not(test))]
+                    let keep_flag = false;
+                    if let Input::WorkAvailable { session } = &popped
+                        && !keep_flag
+                    {
                         self.queued_work_sessions.remove(session);
                     }
                     Some(popped)

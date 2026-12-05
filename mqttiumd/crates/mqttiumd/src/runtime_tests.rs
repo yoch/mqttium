@@ -11118,6 +11118,8 @@ mod idle_discovery;
 mod immediate_reply;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
+#[path = "runtime_tests/ready_turns.rs"]
+mod ready_turns;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
