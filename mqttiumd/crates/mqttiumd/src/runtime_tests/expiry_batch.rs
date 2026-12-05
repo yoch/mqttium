@@ -2,7 +2,9 @@
 //! removal the store committed is applied to the owner in one step, also
 //! for a full sweep, and the inputs behind it are served in the same drain.
 use super::*;
-use mqttiumd_contract::ids::{LogicalOwnerId, PublicationId, PublicationSeq, RunEpoch, StoreIncarnation};
+use mqttiumd_contract::ids::{
+    LogicalOwnerId, PublicationId, PublicationSeq, RunEpoch, StoreIncarnation,
+};
 use mqttiumd_contract::message_expiry::ExpiredDelivery;
 
 #[test]

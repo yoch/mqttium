@@ -3574,11 +3574,17 @@ impl DeliveryShardWorker {
             let traced = DetachStep::of(&input);
             // A frame dispatched at once still goes behind a replay that
             // waits for its connection.
+            // The removal of a message-expiry sweep is bounded by its batch,
+            // not by a turn: refused for want of work, it would block the
+            // store lane for ever.
+            let work_limit = if matches!(input, Input::MessagesExpired { .. }) {
+                WorkUnits::new(u64::MAX)
+            } else {
+                WorkUnits::new(65_536)
+            };
             let (outcome, _accepted) = self.owner.step_and_dispatch(
                 input,
-                TurnGrant {
-                    work_limit: WorkUnits::new(65_536),
-                },
+                TurnGrant { work_limit },
                 &mut self.retained_output.sink(&mut sink),
             );
             let sink_err = sink.error.take();
