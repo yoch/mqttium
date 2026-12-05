@@ -343,6 +343,18 @@ fn expiring_admission(
     targets: &[mqttiumd_contract::ids::SessionId],
     seconds: u32,
 ) -> mqttiumd_contract::command::Command {
+    expiring_admission_kept(w, sequence, packet_id, targets, seconds, true)
+}
+
+/// `expiring_admission`, retained or not.
+fn expiring_admission_kept(
+    w: &mqttiumd_lab::store::conformance::World<SqliteStore>,
+    sequence: u64,
+    packet_id: u16,
+    targets: &[mqttiumd_contract::ids::SessionId],
+    seconds: u32,
+    retain: bool,
+) -> mqttiumd_contract::command::Command {
     use mqttiumd_contract::capacity::References;
     use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
     use mqttiumd_contract::message_expiry::{
@@ -357,8 +369,8 @@ fn expiring_admission(
     else {
         panic!()
     };
-    admission.retain = true;
-    admission.costs.references = References::new(targets.len() as u64 + 1);
+    admission.retain = retain;
+    admission.costs.references = References::new(targets.len() as u64 + u64::from(retain));
     Command {
         recipe: FrozenRecipe::freeze(Recipe::ExpiringPublication(ExpiringPublication {
             admission: ExpiringAdmission::Qos12(RetainedPublication {
@@ -510,3 +522,25 @@ fn a_timed_replay_copies_the_expiry_into_the_summary() {
     assert!(w.store.apply(&w.release(3, 1, 1)).committed_now());
     assert_eq!(summary(&w.store), 0);
 }
+
+#[test]
+fn ending_the_publisher_before_its_release_leaves_nothing_to_expire() {
+    use mqttiumd_store_api::{AdminCommand, AdminDone, DurableStore};
+    let path = scratch("erase");
+    let mut w = expiring_world(&path);
+    let c = expiring_admission_kept(&w, 1, 1, &[], 60, false);
+    assert!(w.store.apply(&c).committed_now());
+    assert_eq!(summary(&w.store), 1);
+    // The session ends with its exchange awaiting PUBREL: the publication
+    // it alone held goes with it.
+    assert_eq!(
+        w.store.admin(AdminCommand::DeleteSession {
+            session: w.producer
+        }),
+        Ok(AdminDone::SessionDeleted)
+    );
+    assert!(w.store.snapshot().unwrap().publications.is_empty());
+    assert_eq!(summary(&w.store), 0);
+    assert!(!w.store.has_expiring_publications());
+}
+
