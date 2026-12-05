@@ -2546,33 +2546,22 @@ mod tests {
                 required: &["CloseConnection"],
                 forbidden: &["Persist", "EmitPubrec"],
             },
-            // A fenced release is prepared again under a new identity
-            // (DEM-009); PUBCOMP still waits for a commit (ACK-001).
+            // A fenced release is kept and prepared again under a new
+            // identity one resolution delay later, without a bound
+            // (DEM-009; record 0013, line 4, as amended): the result arms
+            // that deadline and persists nothing. PUBCOMP still waits for
+            // a commit (ACK-001).
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",
                 point: &[CURRENT, REJECTED, ("refusal", "fenced"), SUFFICIENT],
                 disposition: "TRANSITION",
                 next: "ReleasePending",
-                required: &["Persist"],
-                forbidden: &["EmitPubcomp"],
-            },
-            // Any other refusal, or a fence at the bound, stops the owner
-            // (record 0013, line 4): preparing again could loop for ever.
-            Expected {
-                state: "ReleasePending",
-                event: "ReleaseResult",
-                point: &[
-                    CURRENT,
-                    REJECTED,
-                    ("refusal", "fenced_at_bound"),
-                    SUFFICIENT,
-                ],
-                disposition: "FAULT",
-                next: "ReleasePending",
-                required: &[],
+                required: &["ArmDeadline"],
                 forbidden: &["Persist", "EmitPubcomp"],
             },
+            // Any other refusal stops the owner (record 0013, line 4):
+            // preparing again could loop for ever.
             Expected {
                 state: "ReleasePending",
                 event: "ReleaseResult",

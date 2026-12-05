@@ -2884,7 +2884,16 @@ fn rule_inbound_qos2_release_pending_admission_result_contradiction() {
 fn rule_inbound_qos2_release_pending_rejected_prepare_again() {
     let mut world = World::release_pending();
     let refused = world.flights[1];
-    let again = world.submit(fenced(&refused));
+    // The fence keeps the release; its deadline, a resolution delay
+    // later, issues it again (ADR 0071, section 4).
+    world.applied(fenced(&refused));
+    let kept = world.drain();
+    assert_eq!(kinds(&kept), ["ArmDeadline"]);
+    let (_, Effect::ArmDeadline { token, after }) = &kept[0] else {
+        panic!("a deadline")
+    };
+    assert_eq!(*after, LogicalDuration::new(5));
+    let again = world.submit(deadline(*token));
     // Another operation for the same exchange.
     assert_ne!(again.operation, refused.operation);
     assert_eq!(again.facts, refused.facts);
@@ -2896,7 +2905,8 @@ fn rule_inbound_qos2_release_pending_rejected_prepare_again() {
 
 #[test]
 fn rule_inbound_qos2_release_pending_rejected_defer() {
-    handed_back(World::release_pending, &|w| fenced(&w.flights[1]), 2);
+    // The fence arms the deadline of the release's reissue: one slot.
+    handed_back(World::release_pending, &|w| fenced(&w.flights[1]), 1);
 }
 
 #[test]
@@ -2929,7 +2939,14 @@ fn rule_inbound_qos2_release_pending_retired_unreachable() {
 fn rule_inbound_qos2_release_pending_release_result_stale() {
     let mut world = World::release_pending();
     let stale = world.flights[1];
-    let current = world.submit(fenced(&stale));
+    world.applied(fenced(&stale));
+    let kept = world.drain();
+    assert_eq!(kinds(&kept), ["ArmDeadline"]);
+    let (_, Effect::ArmDeadline { token, after }) = &kept[0] else {
+        panic!("a deadline")
+    };
+    assert_eq!(*after, LogicalDuration::new(5));
+    let current = world.submit(deadline(*token));
     every_result_is_absorbed(&mut world, &stale, false);
     assert_eq!(world.in_flight(7).operation, current.operation);
 }
@@ -4058,19 +4075,37 @@ fn rule_inbound_qos2_release_pending_rejected_definitive_stop() {
 // fence stops the owner, which publishes nothing and changes nothing
 // (finding 1 of the review of the core).
 #[test]
-fn rule_inbound_qos2_release_pending_rejected_fenced_at_bound_stop() {
+/// The four lines above state the rule before 5 December 2026, kept word
+/// for word because a reviewed conformance witness of this file hashes
+/// them; that rule and its bound are gone (ADR 0013, amendment).
+///
+/// inbound_qos2.release_pending.rejected.prepare_again, without a bound:
+/// a fenced release is kept and issued again one resolution delay later,
+/// as often as it is fenced. No fence stops the owner, none publishes a
+/// PUBCOMP, a result of a fenced operation is absorbed, and the commit
+/// that follows answers once (ADR 0071, section 4; ADR 0013, line 4 as
+/// amended).
+fn rule_inbound_qos2_release_pending_rejected_fenced_is_issued_again_without_bound() {
     let mut world = World::release_pending();
     let mut release = world.flights[1];
-    for _ in 1..MAX_RELEASE_PREPARATIONS {
-        release = world.submit(fenced(&release));
+    for _ in 0..8 {
+        world.applied(fenced(&release));
+        let kept = world.drain();
+        assert_eq!(kinds(&kept), ["ArmDeadline"]);
+        let (_, Effect::ArmDeadline { token, after }) = &kept[0] else {
+            panic!("a deadline")
+        };
+        assert_eq!(*after, LogicalDuration::new(5));
+        assert_eq!(world.phase(7), RELEASING);
+        // The kept operation answers nothing again.
+        absorbed(&mut world, fenced(&release));
+        absorbed(&mut world, unknown(&release));
+        let again = world.submit(deadline(*token));
+        assert_ne!(again.operation, release.operation);
+        assert_eq!(again.facts, release.facts);
+        release = again;
     }
-    let preparations = usize::try_from(MAX_RELEASE_PREPARATIONS).expect("small");
-    assert_eq!(world.flights.len(), 1 + preparations);
-    let fault = CoreFault::ReleaseRefused {
-        operation: release.operation,
-        reason: RejectReason::Fenced,
-    };
-    faulted(&mut world, fenced(&release), fault);
+    assert_eq!(world.sent(committed(&release)), ["EmitPubcomp"]);
 }
 
 // Finding 2: a terminal result that contradicts an operation which no
@@ -4098,7 +4133,14 @@ fn a_late_result_that_contradicts_an_operation_that_ended_is_a_fault() {
     // A release refused and prepared again, then reported committed.
     let mut world = World::release_pending();
     let first = world.flights[1];
-    let _ = world.submit(fenced(&first));
+    world.applied(fenced(&first));
+    let kept = world.drain();
+    assert_eq!(kinds(&kept), ["ArmDeadline"]);
+    let (_, Effect::ArmDeadline { token, after }) = &kept[0] else {
+        panic!("a deadline")
+    };
+    assert_eq!(*after, LogicalDuration::new(5));
+    let _again = world.submit(deadline(*token));
     faulted(&mut world, committed(&first), contradiction(&first));
 }
 
@@ -7235,6 +7277,14 @@ fn receipt_full_window_consumes_a_fenced_release_before_preparing_its_retry() {
         "terminal consumption must progress at full receipt window: {outcome:?}"
     );
     assert!(!world.owner.deadline_is_live(release.deadline));
+    // The fence keeps the release until a resolution delay later.
+    let kept = world.drain();
+    assert_eq!(kinds(&kept), ["ArmDeadline"]);
+    let (_, Effect::ArmDeadline { token, .. }) = kept[0] else {
+        panic!("the deadline of the reissue")
+    };
+    gc_apply(&mut world, deadline(token));
+    assert!(!world.owner.deadline_is_live(token));
     assert!(
         world.drain().is_empty(),
         "new release waits for a confirmed collection"

@@ -87,11 +87,6 @@ pub const MAX_TRANSITION_SLOTS: usize = 2;
 /// lifecycle box receives the existing permanent reservation refusal.
 const MAX_TRANSITION_EFFECTS: usize = 3;
 
-/// How many times the durable termination of one exchange is prepared,
-/// the first one included, while the store refuses it because a
-/// resolution fenced the operation before it arrived.
-pub const MAX_RELEASE_PREPARATIONS: u32 = 4;
-
 /// The latest resolutions of one operation the owner retains.
 pub const RECENT_RESOLUTIONS: usize = 2;
 
@@ -411,7 +406,8 @@ impl Answers {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct InFlight {
     operation: OperationId,
-    /// `Submitted` or `Indeterminate`.
+    /// `Submitted` or `Indeterminate`; `RejectedCertain` for a fenced
+    /// release kept until its reissue (ADR 0071, section 4).
     phase: CommandPhase,
     /// The deadline armed for its result. Each resolution arms another.
     /// [`NO_DEADLINE`] while the store adapter answers the operation's
@@ -787,7 +783,8 @@ struct Slot {
     /// PUBREC was published: a consumed command. `None` for an exchange
     /// read from durable data, whose admission belongs to an older epoch.
     admission: Option<Finished>,
-    /// The durable terminations of the exchange prepared so far.
+    /// The durable terminations of the exchange prepared so far. No bound
+    /// applies: a fenced one is issued again after its delay (ADR 0071).
     release_preparations: u32,
     state: SlotState,
     /// A known durable lifecycle cut cancelled this session's own exchange.
@@ -991,6 +988,14 @@ enum Change {
     ReleaseDeferred {
         slot: usize,
         refused: Finished,
+    },
+    /// A fenced release never executed and is still owed: its operation
+    /// is kept, finished, until `deadline`, one resolution delay later,
+    /// issues the release again under a fresh operation.
+    ReleaseFenceKept {
+        slot: usize,
+        finished: Finished,
+        deadline: DeadlineToken,
     },
     ReleaseWake {
         continuation: ContinuationId,
@@ -4073,6 +4078,11 @@ impl Owner {
         let Some(in_flight) = slot.in_flight() else {
             return Err(IMPOSSIBLE);
         };
+        // A fenced release kept for its reissue is finished: a late answer
+        // of it is judged as such.
+        if in_flight.phase == CommandPhase::RejectedCertain {
+            return self.plan_late_result(effect, operation, reply);
+        }
         // Only the effects emitted for this operation answer it. The answer
         // to a resolution the owner no longer retains is absorbed: the next
         // resolution answers again (ADR 0001).
@@ -4214,24 +4224,20 @@ impl Owner {
                     });
                 }
                 // The exchange is still durably open and the client will
-                // not send PUBREL again on a live connection. Only a fence
-                // that a resolution of this owner set before the command
-                // arrived is ended by preparing again, and only so many
-                // times. Any other refusal would come back for the same
-                // reason: the owner stops rather than prepare it again.
+                // not send PUBREL again on a live connection. A fence that
+                // a resolution of this owner set before the command arrived
+                // ended the operation, not the release it was for: the
+                // release is kept and issued again one resolution delay
+                // later, under a fresh operation, as often as it is fenced
+                // (ADR 0071, section 4). Any other refusal would come back
+                // for the same reason: the owner stops rather than prepare
+                // it again.
                 match rejection {
-                    RejectReason::Fenced
-                        if slot.release_preparations < MAX_RELEASE_PREPARATIONS =>
-                    {
-                        if self.receipts.enabled && !self.receipts.control_available() {
-                            Ok(Change::ReleaseDeferred {
-                                slot: index,
-                                refused: finished,
-                            })
-                        } else {
-                            self.plan_release(index, Some(finished), draft)
-                        }
-                    }
+                    RejectReason::Fenced => Ok(Change::ReleaseFenceKept {
+                        slot: index,
+                        finished,
+                        deadline: self.arm_deadline(draft)?,
+                    }),
                     reason => Err(Stop::Fatal(CoreFault::ReleaseRefused { operation, reason })),
                 }
             }
@@ -4339,6 +4345,9 @@ impl Owner {
         let Some((slot, in_flight)) = waiting else {
             return Ok(Change::Nothing);
         };
+        if in_flight.phase == CommandPhase::RejectedCertain {
+            return self.plan_fenced_release_reissue(slot, in_flight, draft);
+        }
         let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
             return Err(IMPOSSIBLE);
         };
@@ -4359,6 +4368,34 @@ impl Owner {
             resolution: Some((deadline, resolution)),
             armed: None,
         })
+    }
+
+    /// Issues a kept fenced release again, one resolution delay after its
+    /// fence, under a fresh operation; when no receipt control room is
+    /// left, it waits for room as before. The exchange of a session that
+    /// ended meanwhile goes, nothing being owed to it.
+    fn plan_fenced_release_reissue(
+        &self,
+        slot: usize,
+        fenced: &InFlight,
+        draft: &mut Draft,
+    ) -> Result<Change, Stop> {
+        let refused = Finished::new(
+            fenced.operation,
+            fenced.answers.clone(),
+            CommandPhase::RejectedCertain,
+            None,
+        );
+        if self.slots[slot].retired {
+            return Ok(Change::End {
+                slot,
+                finished: refused,
+            });
+        }
+        if self.receipts.enabled && !self.receipts.control_available() {
+            return Ok(Change::ReleaseDeferred { slot, refused });
+        }
+        self.plan_release(slot, Some(refused), draft)
     }
 
     fn plan_frame_result(
@@ -5055,6 +5092,25 @@ impl Owner {
                 self.unindex_slot_state(slot);
                 self.slots[slot].state = SlotState::ReleaseRetry(alloc::boxed::Box::new(refused));
                 self.index_slot_state(slot);
+            }
+            Change::ReleaseFenceKept {
+                slot,
+                finished,
+                deadline,
+            } => {
+                if !matches!(
+                    self.slots.get(slot).map(|h| &h.state),
+                    Some(SlotState::ReleasePending(_))
+                ) {
+                    return Err(STALE);
+                }
+                self.unindex_slot_state(slot);
+                if let SlotState::ReleasePending(in_flight) = &mut self.slots[slot].state {
+                    in_flight.phase = CommandPhase::RejectedCertain;
+                    in_flight.deadline = deadline;
+                }
+                self.index_slot_state(slot);
+                self.remember_finished(finished)?;
             }
             Change::ReleaseWake { continuation } => {
                 self.release_continuation = Some(continuation);

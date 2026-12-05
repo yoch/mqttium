@@ -450,10 +450,11 @@ fn a_file_of_the_schema_directory_that_is_not_a_schema_is_refused() {
 }
 
 /// A release the store refused for certain is prepared again only when it
-/// was fenced and the bound of preparations is not reached; any other
+/// was fenced, one resolution delay later and without a bound; any other
 /// refusal stops the owner, and nothing is persisted or acknowledged
-/// (record 0013, line 4). Without the reason the registry prepared again
-/// whatever the refusal, which loops for ever on a definitive one.
+/// (record 0013, line 4, as amended). Without the reason the registry
+/// prepared again whatever the refusal, which loops for ever on a
+/// definitive one.
 #[test]
 fn a_release_refused_for_good_is_never_prepared_again() {
     let bytes = fs::read(root().join("contracts/v1/p1.transitions.json")).expect("registry");
@@ -475,16 +476,28 @@ fn a_release_refused_for_good_is_never_prepared_again() {
         defer["guard_partition"]["refusal"],
         serde_json::json!(["fenced"])
     );
-    for (id, refusal) in [
-        (
-            "inbound_qos2.release_pending.rejected.fenced_at_bound.stop",
-            "fenced_at_bound",
-        ),
-        (
-            "inbound_qos2.release_pending.rejected.definitive.stop",
-            "definitive",
-        ),
-    ] {
+    // A fence is overcome by a new preparation one resolution delay later,
+    // without a bound (record 0013, line 4, as amended): the result arms
+    // the deadline and persists nothing.
+    assert_eq!(
+        again["required_effects"],
+        serde_json::json!(["ArmDeadline"])
+    );
+    assert!(
+        again["forbidden_effects"]
+            .as_array()
+            .expect("forbidden effects")
+            .contains(&serde_json::json!("Persist"))
+    );
+    assert!(
+        rules
+            .iter()
+            .all(|rule| rule["id"] != "inbound_qos2.release_pending.rejected.fenced_at_bound.stop")
+    );
+    for (id, refusal) in [(
+        "inbound_qos2.release_pending.rejected.definitive.stop",
+        "definitive",
+    )] {
         let stop = rule(id);
         assert_eq!(stop["disposition"], "FAULT", "{id}");
         assert_eq!(

@@ -81,11 +81,7 @@
       "values": [
         {
           "value": "fenced",
-          "meaning": "The store refused the release because a resolution of its owner fenced the operation before the command arrived, and fewer preparations of the exchange than the bound were made."
-        },
-        {
-          "value": "fenced_at_bound",
-          "meaning": "The same reason, and the bound of preparations of the exchange is reached."
+          "meaning": "The store refused the release because a resolution of its owner fenced the operation before the command arrived. No bound applies to the preparations of the exchange (record 0013, line 4, as amended)."
         },
         {
           "value": "definitive",

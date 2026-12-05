@@ -35,7 +35,7 @@ comes before the reason.
 | 1 | PUBLISH with the Packet Identifier of an exchange whose admission is unresolved, on the connection that already carried it | Absorbed like a replay after a reconnect: no command, no acknowledgement; the pending resolution continues and its PUBREC answers both | Not settled. Record 0001 leaves the row to the oracle; MQTT 5 section 4.4 forbids the resend and does not say what the receiver does | Close the connection for a protocol error (MQTT 5, 4.4 and 4.13): the admission would still resolve and the client would get its PUBREC only after reconnecting and replaying |
 | 2 | `AdmissionPending` x PUBREL | Close the connection; the admission continues | Not settled. ARC-011 says an unknown PUBREL follows an explicit protocol rule, but here the identifier is known and in progress | Answer PUBCOMP "not found", which would end an exchange whose admission may still commit |
 | 3 | `ReleasePending` x PUBLISH QoS 2 | Close the connection; the release continues | ADM-006 forbids the second admission; the answer to the client is not settled | Absorb, or answer PUBREC |
-| 4 | A release rejected for certain | For `Fenced`: a new command under a new `OperationId`, at most four preparations per exchange; the state stays `ReleasePending`. For `PreconditionFailed`, `EpochClosed` and a lack of capacity, and beyond the fourth preparation: the owner stops (`CoreFault::ReleaseRefused`). The core of lot L1 does this, and the registry says it since lot L3 added the dimension `refusal` (`fenced`, `fenced_at_bound`, `definitive`) and the two rules `inbound_qos2.release_pending.rejected.fenced_at_bound.stop` and `.definitive.stop`; before, the registry prepared again whatever the reason, which the review of the core showed to loop without end | DEM-009 for the new identity; the moment of the new preparation is not settled | Return to `AwaitPubrel` and wait for a PUBREL the client will not send on a live connection |
+| 4 | A release rejected for certain | **Amended on 5 December 2026 for `Fenced`; see the amendment below.** For `Fenced`: a new command under a new `OperationId`, at most four preparations per exchange; the state stays `ReleasePending`. For `PreconditionFailed`, `EpochClosed` and a lack of capacity, and beyond the fourth preparation: the owner stops (`CoreFault::ReleaseRefused`). The core of lot L1 does this, and the registry says it since lot L3 added the dimension `refusal` (`fenced`, `fenced_at_bound`, `definitive`) and the two rules `inbound_qos2.release_pending.rejected.fenced_at_bound.stop` and `.definitive.stop`; before, the registry prepared again whatever the reason, which the review of the core showed to loop without end | DEM-009 for the new identity; the moment of the new preparation is not settled | Return to `AwaitPubrel` and wait for a PUBREL the client will not send on a live connection |
 | 5 | Meaning of `Consumed` and `ReceiptClosed` | `Consumed`: a committed result whose dependent effects the owner published. `ReceiptClosed`: an identity that cannot execute and whose result detail no longer exists | V3-005 names the states, V3-006 describes `ReceiptClosed`; the exact meaning of `Consumed` is not settled | `Consumed` also covering a consumed rejection, which would need one more guard dimension |
 | 6 | A commit reported again in `AwaitPubrel` | No second PUBREC | DEM-010 for the absence of a regression; whether the frame may be sent again is not settled | Send PUBREC again, harmless for the protocol |
 | 7 | Effects `EmitPubrecRefusal` and `EmitPubcompNotFound` | Two effects of the catalogue, so that a rule can forbid the positive acknowledgement (ACK-001) and require the negative one | Consequence of ARC-011 | One effect per frame, which cannot express ACK-001 in a refusing rule |
@@ -61,3 +61,49 @@ whichever way line 9 is decided.
   M1 names the difference.
 - A line that is refused becomes a contract change of lot L3, with the
   counterexample that the alternative closes.
+
+## Amendment (5 December 2026): a fenced release has no bound
+
+Line 4 is amended for `Fenced` only. The four-preparation bound turned
+one client's exchange meeting transient store fences into a stop of the
+whole broker: the fifth fence of one release stopped every session. A fence
+proves that the operation never executed; it decides the operation, not the
+release it was for (record
+[0071](0071-undecided-store-answers-and-session-open-resolution.md),
+section 4).
+
+- **A fenced release is kept and issued again.** The result of a fenced
+  `ReleaseInbound` persists nothing and arms one deadline, one
+  `resolution_delay` ahead; the exchange stays `ReleasePending` and the
+  fenced operation is kept as finished. At that deadline the release is
+  prepared again under a fresh `OperationId`, as often as it is fenced:
+  no bound, no stop, and no new preparation before the delay. A late
+  answer of the fenced operation is judged as finished. When no receipt
+  control room is left at the deadline, the release waits for room as
+  before. The exchange of a session that ended meanwhile goes with it.
+- **An undecided release is still resolved under its original identity.**
+  `PendingOrUnknown` and a deadline keep the operation and resolve it
+  (`ResolveAndFence`); only its fence, which proves it never executed,
+  leads to a new identity. Nothing that may have committed is prepared
+  again.
+- **Other refusals keep their treatment.** `PreconditionFailed`,
+  `EpochClosed` and a lack of capacity still stop the owner
+  (`CoreFault::ReleaseRefused`), as do a contradiction and a recipe
+  mismatch.
+- **The intent is volatile**, like every parked intent of record 0071: a
+  crash before the reissue commits loses it, and the recovered exchange
+  awaits the PUBREL the client sends again on its next connection.
+
+The registry follows: the rule
+`inbound_qos2.release_pending.rejected.prepare_again` now requires
+`ArmDeadline` and forbids `Persist` at the result; the guard value
+`fenced_at_bound` and the rule
+`inbound_qos2.release_pending.rejected.fenced_at_bound.stop` are removed;
+`MAX_RELEASE_PREPARATIONS` is gone from the core. Witnesses: the core test
+`rule_inbound_qos2_release_pending_rejected_fenced_is_issued_again_without_bound`
+(eight fences in a row, each answered by one deadline of the resolution
+delay, then one PUBCOMP) and the runtime test
+`runtime_tests/fenced_release.rs` (on the real writer and SQLite store,
+five fences then a commit: one durable release, one PUBCOMP, no release
+reaches the store before its deadline, and an unrelated session is served
+between every two fences).

@@ -1870,9 +1870,10 @@
       "disposition": "TRANSITION",
       "next_state_class": "ReleasePending",
       "required_effects": [
-        "Persist"
+        "ArmDeadline"
       ],
       "forbidden_effects": [
+        "Persist",
         "EmitPubcomp",
         "EmitPubcompNotFound"
       ],
@@ -1891,7 +1892,7 @@
         "MU-08",
         "MU-01"
       ],
-      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so, and only a bounded number of times (record 0013, line 4). The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again."
+      "justification": "DEM-009: after a certain refusal a new preparation gets another OperationId and keeps the logical request. Only a fence placed by a resolution of the owner before the command arrived can be overcome so (record 0013, line 4, as amended on 5 December 2026; record 0071, section 4): the fence ended the operation, not the release. The result arms a deadline one resolution delay ahead and persists nothing; that deadline prepares the release again, as often as it is fenced, without spinning. The exchange is still durably open, the client is owed a PUBCOMP only after a commit, and on a live connection it will not send PUBREL again."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.defer",
@@ -1930,43 +1931,6 @@
       "mutations": [
         "MU-25"
       ]
-    },
-    {
-      "id": "inbound_qos2.release_pending.rejected.fenced_at_bound.stop",
-      "machine": "inbound_qos2",
-      "state_class": "ReleasePending",
-      "event_class": "ReleaseResult",
-      "guard_partition": {
-        "identity": [
-          "current"
-        ],
-        "outcome": [
-          "rejected_certain"
-        ],
-        "refusal": [
-          "fenced_at_bound"
-        ]
-      },
-      "disposition": "FAULT",
-      "next_state_class": "ReleasePending",
-      "required_effects": [],
-      "forbidden_effects": [
-        "Persist",
-        "EmitPubrec",
-        "EmitPubrecRefusal",
-        "EmitPubcomp",
-        "EmitPubcompNotFound"
-      ],
-      "resource_delta_class": "none",
-      "requirements": [
-        "DEM-009",
-        "DEM-010"
-      ],
-      "witnesses": [],
-      "mutations": [
-        "MU-08"
-      ],
-      "justification": "Record 0013, line 4: the release was fenced as many times as the bound allows; preparing again could loop for ever. The owner stops with a diagnostic, and nothing is persisted or acknowledged."
     },
     {
       "id": "inbound_qos2.release_pending.rejected.definitive.stop",

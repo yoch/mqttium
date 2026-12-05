@@ -172,13 +172,16 @@ operation was for. The rule implemented since:
 
 - **Broker-owned intents are kept and issued again.** A session end (`Close`,
   `Detach`, `Expire`, `EndWill`, and the close after a refused takeover), a
-  delivery `Finish` and a PUBREL preparation (`PreparePubrel`), and a retained
-  QoS 0 mutation are parked when their operation is fenced, then issued again
+  delivery `Finish` and a PUBREL preparation (`PreparePubrel`), a retained
+  QoS 0 mutation, and the durable release of an inbound QoS 2 exchange
+  (`ReleaseInbound`, the broker's answer to a PUBREL; since 5 December
+  2026) are parked when their operation is fenced, then issued again
   one `resolution_delay` later under a fresh `OperationId`. A late answer of
   the fenced operation is judged as finished. The parked sets are bounded:
   sixteen session ends (a new lifecycle command waits while they are full; a
   reissue does not), one delivery command per delivery row, one retained
-  QoS 0 mutation. A session end is reissued only against the session it was
+  QoS 0 mutation, one release per inbound exchange. A session end is
+  reissued only against the session it was
   for: the session, its `opened_by`, and for `Expire` the exact detachment and
   due time; an open of the same client waits for the end, so the old Will
   disposition is ordered before its successor. A delivery command whose
@@ -219,8 +222,10 @@ operation was for. The rule implemented since:
   only while a read is owed, not periodically.
 
 The four-preparation bound of a fenced inbound release (record
-[0013](0013-broker-behaviours-left-open.md), behaviour 4) is unchanged: beyond
-it the owner still stops.
+[0013](0013-broker-behaviours-left-open.md), behaviour 4) is removed by that
+record's amendment of 5 December 2026: a fenced release is issued again one
+`resolution_delay` later, as often as it is fenced, and only its definitive
+refusals still stop the owner.
 
 The model `models/session-lifecycle` checks the session-end case: the owed end
 survives every fence (`DebtRetained`) and, under fair scheduling and eventual
@@ -259,7 +264,8 @@ mutation `ForgetFencedEnd` is the released behaviour.
     fences in a row then a commit, before and after a reopen; a fenced
     `Detach`), `crates/mqttiumd/src/runtime_tests/fenced_retained.rs` (a
     fenced retained clear), `crates/mqttiumd/src/runtime_tests/fenced_will.rs`
-    (a fenced Will publication), and the core tests of
+    (a fenced Will publication), `crates/mqttiumd/src/runtime_tests/fenced_release.rs`
+    (a release fenced five times, then committed), and the core tests of
     `crates/mqttiumd-core/src/owner/pubsub/tests.rs` and
     `crates/mqttiumd-core/src/owner/sessions.rs` and
     `crates/mqttiumd-core/src/owner/will.rs`.

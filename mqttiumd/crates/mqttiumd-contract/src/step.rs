@@ -80,10 +80,11 @@ pub enum CoreFault {
     /// amendment).
     BoxTooSmall { requested: usize, capacity: usize },
     /// The store certainly refused the durable termination of an inbound
-    /// exchange for a reason that a new preparation cannot change, or as
-    /// many times as the owner prepares it again. The exchange and what it
-    /// holds can never be given back by this owner, so it stops rather than
-    /// prepare again without end.
+    /// exchange for a reason that a new preparation cannot change. The
+    /// exchange and what it holds can never be given back by this owner,
+    /// so it stops rather than prepare again without end. A fence is not
+    /// such a reason: a fenced release is prepared again one resolution
+    /// delay later, without a bound (ADR 0013, line 4, as amended).
     ReleaseRefused {
         operation: OperationId,
         reason: RejectReason,
