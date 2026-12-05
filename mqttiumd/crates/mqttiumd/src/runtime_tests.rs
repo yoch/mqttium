@@ -7723,6 +7723,7 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
             "a transport waiting for close credit does not keep the loop busy"
         );
         assert!(runtime.closing_inputs.len() + 2 * runtime.peers.len() <= CLOSING_INPUTS);
+        assert!(runtime.accept_waits_for_close_credit());
         let independent = confirmed[8];
         runtime.packet(independent, 0xc0, vec![]).unwrap();
         runtime.drain_inputs().unwrap();
@@ -7735,6 +7736,11 @@ fn a_newcomer_waits_in_the_accept_lane_for_close_credit_behind_a_held_lifecycle(
         until(runtime, |r| {
             r.closing_inputs.is_empty() && !r.owner.session_status().lifecycle_pending
         });
+        // What the serving loops read after the pass that returned it.
+        assert!(
+            !runtime.accept_waits_for_close_credit(),
+            "the consumed facts return the credit"
+        );
         let _ = super::start::accept_some(runtime, &acceptor, &cancel).unwrap();
         assert_eq!(runtime.peers.len(), 10, "the returned credit admits it");
         let newcomer = runtime.generation;

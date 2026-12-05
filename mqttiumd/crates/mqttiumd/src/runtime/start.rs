@@ -768,7 +768,13 @@ fn install_owner(wake: &crate::wake::Wake) -> Result<(), Failure> {
 }
 
 /// Takes up to 32 accepted transports. `Some(true)`: the lane was found
-/// empty; `None`: the stop closed it.
+/// empty, or what it holds waits for close credit
+/// (`Runtime::accept_waits_for_close_credit`) and the loop may wait: the
+/// pass that returns the credit asks for the next one; `None`: the stop
+/// closed it. A transport that waits has no CONNECT deadline yet: it starts
+/// when the runtime takes it (`Runtime::accept`). While the lane's four
+/// places are full the acceptor blocks, and further connections wait in
+/// the listener's backlog.
 pub(super) fn accept_some(
     runtime: &mut Runtime<'_>,
     acceptor: &Acceptor,
@@ -777,6 +783,9 @@ pub(super) fn accept_some(
     for _ in 0..32 {
         if !runtime.admits_handshake() {
             break;
+        }
+        if runtime.accept_waits_for_close_credit() {
+            return Ok(Some(true));
         }
         match acceptor.accepted.try_recv() {
             Ok(Ok(stream)) => {
@@ -857,6 +866,7 @@ fn serve_single_owner(
             Some(drained) => drained,
             None => return Ok(()),
         };
+        let held = accepts_drained && runtime.accept_waits_for_close_credit();
         let start = crate::net::inline_pass_start(now);
         // The sockets the poll reported are read first, so that the
         // coordinator step below takes what they carried.
@@ -902,7 +912,10 @@ fn serve_single_owner(
             }
         }
         // An expiry scan that can go on has no producer to announce it.
+        // A transport held for close credit is taken by the pass after the
+        // one that returned the credit.
         leftover |= !accepts_drained
+            || (held && !runtime.accept_waits_for_close_credit())
             || runtime.message_scan_left
             || runtime.session_scan_left
             || crate::net::inline_has_work();
@@ -1304,6 +1317,7 @@ pub(super) fn run_inner(
                     Some(drained) => drained,
                     None => return Ok(()),
                 };
+                let held = accepts_drained && runtime.accept_waits_for_close_credit();
                 // One clock reading serves the pass and the interval check
                 // after it: the check is at most one pass late.
                 let now = Instant::now();
@@ -1317,7 +1331,11 @@ pub(super) fn run_inner(
                 }
                 // A pass that made progress but left nothing behind needs no
                 // confirming pass (`Runtime::after_pass`).
-                if let Some(timeout) = runtime.after_pass(idle, accepts_drained, now) {
+                // A transport held for close credit is taken by the pass
+                // after the one that returned the credit.
+                if !(held && !runtime.accept_waits_for_close_credit())
+                    && let Some(timeout) = runtime.after_pass(idle, accepts_drained, now)
+                {
                     // Nothing was runnable. Every producer signals after it
                     // publishes; the timeout only bounds the wall-clock
                     // checks that have no producer.
