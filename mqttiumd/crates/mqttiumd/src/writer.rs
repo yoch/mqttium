@@ -153,6 +153,21 @@ impl StoreBackend {
         }
     }
 
+    /// When a periodic snapshot is owed: a volatile store with an interval
+    /// owes one only while dirty, at its last snapshot (or attempt) plus
+    /// the interval. `None`: nothing is owed on a timer.
+    fn snapshot_due(&self) -> Option<Instant> {
+        match self {
+            Self::Volatile {
+                snapshot_interval: Some(interval),
+                last_snapshot,
+                dirty: true,
+                ..
+            } => last_snapshot.checked_add(*interval),
+            _ => None,
+        }
+    }
+
     fn maybe_snapshot(&mut self, events: &Events, force: bool) -> Result<(), Failure> {
         match self {
             Self::Durable(_) => Ok(()),
@@ -1136,20 +1151,24 @@ impl Writer {
         if !hooks.supports_store(storage_mode) {
             return Err(Failure::plain("volatile_test_hooks_unsupported"));
         }
-        // The worker waits on `requests` when all request lanes are empty.
+        // The worker waits on `requests` when all request lanes are empty,
+        // and when an owner's reply lane refused it: the owner's receive
+        // that frees a place signals it. An owner whose request lane
+        // refused it is signalled on its own wake by the worker's take.
         let requests = crate::wake::Wake::new();
-        let (tx, rx) = crate::wake::signalled(QUEUE, &requests);
-        let (rtx, rrx) = crate::wake::bounded(QUEUE * 2);
-        let (btx, brx) = mpsc::sync_channel(1);
-        let (ctx, crx) = crate::wake::signalled(CONTROL_QUEUE, &requests);
-        // File-polled test controls have no producer to signal the worker.
-        let idle = if hooks.directory.is_some() {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_millis(100)
-        };
-        let (cctx, ccrx) = crate::wake::bounded(CONTROL_QUEUE);
         let wake = crate::wake::Wake::new();
+        let (tx, rx) = crate::wake::signalled_with_space(QUEUE, &requests, &wake);
+        let (rtx, rrx) = crate::wake::bounded_with_space(QUEUE * 2, &requests);
+        let (btx, brx) = mpsc::sync_channel(1);
+        let (ctx, crx) = crate::wake::signalled_with_space(CONTROL_QUEUE, &requests, &wake);
+        // File-polled test controls have no producer to signal the worker:
+        // they are polled every millisecond. Otherwise only the store's
+        // own deadline bounds a wait (`StoreBackend::snapshot_due`).
+        let idle = hooks
+            .directory
+            .is_some()
+            .then_some(Duration::from_millis(1));
+        let (cctx, ccrx) = crate::wake::bounded_with_space(CONTROL_QUEUE, &requests);
         let has_expiring = Arc::new(AtomicBool::new(true));
         let worker_has_expiring = Arc::clone(&has_expiring);
         let lifecycle_resolve_pending = Arc::new(AtomicUsize::new(0));
@@ -1170,15 +1189,15 @@ impl Writer {
         let mut shard_handles = Vec::with_capacity(extra_owners);
         let mut shard_closers = Vec::with_capacity(extra_owners);
         for _ in 0..extra_owners {
-            let (stx, srx) = crate::wake::signalled(QUEUE, &requests);
-            let (srtx, srrx) = crate::wake::bounded(QUEUE * 2);
-            let (sctx, scrx) = crate::wake::signalled(CONTROL_QUEUE, &requests);
+            let swake = crate::wake::Wake::new();
+            let (stx, srx) = crate::wake::signalled_with_space(QUEUE, &requests, &swake);
+            let (srtx, srrx) = crate::wake::bounded_with_space(QUEUE * 2, &requests);
+            let (sctx, scrx) = crate::wake::signalled_with_space(CONTROL_QUEUE, &requests, &swake);
             shard_closers.push(ShardLaneCloser {
                 requests: srx.closer(),
                 controls: scrx.closer(),
             });
-            let (scctx, sccrx) = crate::wake::bounded(CONTROL_QUEUE);
-            let swake = crate::wake::Wake::new();
+            let (scctx, sccrx) = crate::wake::bounded_with_space(CONTROL_QUEUE, &requests);
             lanes.push(OwnerLane {
                 rx: srx,
                 rtx: srtx,
@@ -1276,7 +1295,7 @@ pub(crate) struct WriterStart {
     cancel: Arc<AtomicBool>,
     worker_has_expiring: Arc<AtomicBool>,
     worker_resolve_pending: Arc<AtomicUsize>,
-    idle: Duration,
+    idle: Option<Duration>,
 }
 
 impl WriterStart {
@@ -1291,7 +1310,7 @@ impl WriterStart {
             match turn {
                 WriterTurn::Again => {}
                 WriterTurn::Wait { timeout, .. } => {
-                    writer.requests.wait(timeout);
+                    writer.requests.wait_for(timeout);
                 }
                 WriterTurn::Exit(result) => return result,
             }
@@ -1370,11 +1389,11 @@ impl WriterStart {
 pub(crate) enum WriterTurn {
     /// Run the next pass at once.
     Again,
-    /// Wait on `WriterLoop::requests` for a signal or `timeout`, then run
-    /// the next pass. `stalled`: an owner's reply lane is full and the
-    /// pass is retried on the short timer.
+    /// Wait on `WriterLoop::requests` for a signal or `timeout`, if it has
+    /// one, then run the next pass. `stalled`: an owner's reply lane is
+    /// full; the owner's receive that frees a place signals the writer.
     Wait {
-        timeout: Duration,
+        timeout: Option<Duration>,
         #[cfg_attr(
             not(test),
             expect(dead_code, reason = "the thread waits the same way either way")
@@ -1391,7 +1410,7 @@ impl WriterTurn {
     /// wait only a signal ends, `Some(Some(bound))` for one also bounded.
     pub(crate) fn wait_bound(&self) -> Option<Option<Duration>> {
         match self {
-            Self::Wait { timeout, .. } => Some(Some(*timeout)),
+            Self::Wait { timeout, .. } => Some(*timeout),
             _ => None,
         }
     }
@@ -1409,7 +1428,9 @@ pub(crate) struct WriterLoop {
     cancel: Arc<AtomicBool>,
     worker_has_expiring: Arc<AtomicBool>,
     worker_resolve_pending: Arc<AtomicUsize>,
-    idle: Duration,
+    /// The bound of a wait with no store deadline: the hooks directory's
+    /// 1 ms poll, or none.
+    idle: Option<Duration>,
     group: usize,
     stopping: bool,
     stop_result: Result<(), Failure>,
@@ -1493,9 +1514,12 @@ impl WriterLoop {
         if replay_controls(store, state, hooks, events).is_err() {
             cancel.store(true, Ordering::Relaxed);
         }
-        // A reply lane an owner has not drained is retried on a
-        // short timer; nothing else in this loop waits on a timer.
+        // A reply lane an owner has not drained is retried once the
+        // owner frees a place (the lane signals `requests`); a dirty
+        // volatile store's snapshot bounds the wait; nothing else here
+        // waits on a timer.
         let mut stalled = false;
+        let mut bound = idle;
         let mut any_control_pending = false;
         let mut idle_turn = true;
         for (idx, lane) in lanes.iter_mut().enumerate() {
@@ -2014,6 +2038,14 @@ impl WriterLoop {
             }
             if !*stopping {
                 let _ = store.maybe_snapshot(events, false);
+                // Owed later, if at all: this pass took what was due.
+                let owed = store
+                    .snapshot_due()
+                    .map(|due| due.saturating_duration_since(crate::mono::now()));
+                bound = match (bound, owed) {
+                    (Some(bound), Some(owed)) => Some(bound.min(owed)),
+                    (bound, owed) => bound.or(owed),
+                };
             }
             if coord_closed && lanes[0].pending.is_empty() {
                 return WriterTurn::Exit(store.maybe_snapshot(events, true));
@@ -2022,17 +2054,16 @@ impl WriterLoop {
             // in this turn is published on the next loop pass before waiting.
             if idle_turn && !coord_closed && !any_control_pending && !stalled {
                 return WriterTurn::Wait {
-                    timeout: idle,
+                    timeout: bound,
                     stalled: false,
                 };
             }
         }
         if stalled && idle_turn {
-            // Wake immediately if another unblocked owner submits a
-            // request, while still retrying the stalled reply lane
-            // within 1 ms (D8).
+            // A request of another, unblocked owner wakes the writer at
+            // once (D8), and so does the place the stalled owner frees.
             return WriterTurn::Wait {
-                timeout: Duration::from_millis(1),
+                timeout: bound,
                 stalled: true,
             };
         }

@@ -198,10 +198,10 @@ writer # boot offered
 coord # booted
 coord # recovery asked
 writer # again
-writer # wait 100ms
+writer # wait
 coord # recovered
 coord # registration asked; registering; pause 1ms
-writer # by signal; wait 100ms
+writer # by signal; wait
 advance 1 # virtual +1ms
 coord # registering; pause 1ms
 advance 1 # virtual +1ms
@@ -220,14 +220,14 @@ coord # again
 send B connect r1-b # 24 bytes written
 expect incoming B connect # connect of B seen
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
 expect written B connack # completed write of the connack of B seen
 expect untouched A # nothing queued or received
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
 expect connack A 0x00 # CONNACK 0x00 session present 0
 check-reconciled # no open left undecided
@@ -247,10 +247,10 @@ writer # boot offered
 coord # booted
 coord # recovery asked
 writer # again
-writer # wait 100ms
+writer # wait
 coord # recovered
 coord # registration asked; registering; pause 1ms
-writer # by signal; wait 100ms
+writer # by signal; wait
 advance 1 # virtual +1ms
 coord # registering; pause 1ms
 advance 1 # virtual +1ms
@@ -269,9 +269,9 @@ coord # again
 send B connect r1-b # 24 bytes written
 expect incoming B connect # connect of B seen
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
 expect written B connack # completed write of the connack of B seen
@@ -300,10 +300,10 @@ writer # boot offered
 coord # booted
 coord # recovery asked
 writer # again
-writer # wait 100ms
+writer # wait
 coord # recovered
 coord # registration asked; registering; pause 1ms
-writer # by signal; wait 100ms
+writer # by signal; wait
 advance 1 # virtual +1ms
 coord # registering; pause 1ms
 advance 1 # virtual +1ms
@@ -322,14 +322,14 @@ coord # again
 send B connect r1-b # 24 bytes written
 expect incoming B connect # connect of B seen
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
 expect connack B 0x00 # CONNACK 0x00 session present 0
 expect written B connack # completed write of the connack of B seen
 expect untouched A # nothing queued or received
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
 expect connack A 0x88 # CONNACK 0x88 session present 0
 check-reconciled # no open left undecided
@@ -349,10 +349,10 @@ writer # boot offered
 coord # booted
 coord # recovery asked
 writer # again
-writer # wait 100ms
+writer # wait
 coord # recovered
 coord # registration asked; registering; pause 1ms
-writer # by signal; wait 100ms
+writer # by signal; wait
 advance 1 # virtual +1ms
 coord # registering; pause 1ms
 advance 1 # virtual +1ms
@@ -369,9 +369,9 @@ coord # again
 send B connect r1-b # 24 bytes written
 expect incoming B connect # connect of B seen
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
-writer # by signal; wait 100ms
+writer # by signal; wait
 coord # again
 expect connack A 0x00 # CONNACK 0x00 session present 1
 expect connack B 0x00 # CONNACK 0x00 session present 1

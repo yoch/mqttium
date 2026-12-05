@@ -201,7 +201,7 @@ fn a_fresh_open_at_capacity_and_a_detached_resume_are_one_log_group_of_two_recor
         lines[queued + 1].starts_with("mlog-frames # "),
         "{executed}"
     );
-    assert_eq!(lines[queued + 2], "writer # by signal; wait 100ms");
+    assert_eq!(lines[queued + 2], "writer # by signal; wait");
     assert!(
         lines[queued + 3..]
             .iter()
