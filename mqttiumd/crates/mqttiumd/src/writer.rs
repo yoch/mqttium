@@ -1385,6 +1385,18 @@ pub(crate) enum WriterTurn {
     Exit(Result<(), Failure>),
 }
 
+#[cfg(test)]
+impl WriterTurn {
+    /// The wait this pass asks for: `None` for none, `Some(None)` for a
+    /// wait only a signal ends, `Some(Some(bound))` for one also bounded.
+    pub(crate) fn wait_bound(&self) -> Option<Option<Duration>> {
+        match self {
+            Self::Wait { timeout, .. } => Some(Some(*timeout)),
+            _ => None,
+        }
+    }
+}
+
 /// The writer thread's state from one pass of its loop to the next: what the
 /// thread owned once its store was open.
 pub(crate) struct WriterLoop {
