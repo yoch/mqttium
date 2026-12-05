@@ -1592,6 +1592,42 @@ impl Runtime<'_> {
                 < security::MAX_UNAUTHENTICATED
     }
 
+    /// Whether the next accepted transport waits in the acceptor's lane
+    /// instead of being taken: the hard limits (transports open, the
+    /// retiring ones included, and pending session requests) leave it room,
+    /// but its close credit is not there yet. Each live peer owes two
+    /// places of the closing lane, each queued closing fact holds one, and
+    /// so does each peer that left while its session Open is outstanding:
+    /// the Open's late commit queues its two facts then. The credit
+    /// returns when a closing fact is consumed or a pending Open is
+    /// settled; a transport the hard limits refuse is taken and refused at
+    /// once (`accept`).
+    pub(super) fn accept_waits_for_close_credit(&self) -> bool {
+        if self.peers.len() + self.retiring.len() >= self.limits.connections
+            || self.session_requests.len() >= self.limits.connections
+        {
+            return false;
+        }
+        let queued = self.closing_inputs.len();
+        let short = |owing: usize| {
+            (self.peers.len() + 1 + owing)
+                .checked_mul(2)
+                .and_then(|required| required.checked_add(queued))
+                .is_none_or(|required| required > self.limits.closing_inputs)
+        };
+        // Every pending request counted as departed bounds the departed
+        // ones: the scan runs only when that bound is short.
+        if !short(self.session_requests.len()) {
+            return false;
+        }
+        let departed = self
+            .session_requests
+            .values()
+            .filter(|pending| !self.peers.contains_key(&pending.connection))
+            .count();
+        short(departed)
+    }
+
     fn accept(&mut self, stream: std::net::TcpStream) -> Result<bool, Failure> {
         // Retiring threads count against the same hard connection budget.
         let close_reserved = self
