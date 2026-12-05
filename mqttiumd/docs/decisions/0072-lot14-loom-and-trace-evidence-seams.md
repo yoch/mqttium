@@ -1,6 +1,6 @@
 # 0072 — Lot 14 Loom and trace-validation evidence seams
 
-Status: **Proposed** (2 December 2026). Applies to `mqttiumd` (runtime tier of [ADR 0044](0044-reactor-runtime-and-evidence-tiers.md)); leaves all pure crates untouched.
+Status: **Accepted** (5 December 2026; proposed 2 December 2026). Applies to `mqttiumd` (runtime tier of [ADR 0044](0044-reactor-runtime-and-evidence-tiers.md)); leaves all pure crates untouched.
 
 ## Context
 
