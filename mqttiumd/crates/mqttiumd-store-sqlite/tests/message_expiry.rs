@@ -303,7 +303,7 @@ fn delayed_started_result_remains_admissible_after_expiry() {
 /// The summary that lets the broker skip an empty sweep, and the count the
 /// file holds, agree.
 fn summary(store: &SqliteStore) -> u64 {
-    let counted = store.expiring_publications();
+    let counted = store.expiring_publications().expect("an exact summary");
     assert_eq!(
         counted,
         store.expiring_publications_in_file().unwrap(),
@@ -440,6 +440,7 @@ fn an_expiring_commit_that_is_not_made_leaves_the_summary_unchanged() {
 
 #[test]
 fn a_reopened_store_reports_the_expiring_publications_it_holds() {
+    use mqttiumd_store_api::DurableStore;
     let path = scratch("reopen");
     let w = expiring_world(&path);
     drop(w);
@@ -449,7 +450,11 @@ fn a_reopened_store_reports_the_expiring_publications_it_holds() {
     let (path, store, _) = prepared_file();
     assert_eq!(summary(&store), 1);
     drop(store);
-    let reopened = SqliteStore::open(&path).unwrap();
+    let mut reopened = SqliteStore::open(&path).unwrap();
+    // Not counted at opening: a pass of the sweep owed, then exact.
+    assert_eq!(reopened.expiring_publications(), None);
+    assert!(reopened.has_expiring_publications());
+    reopened.expire_messages(expiry::at(0), None, 4).unwrap();
     assert_eq!(summary(&reopened), 1);
 }
 
@@ -462,7 +467,7 @@ fn a_reopened_store_is_swept_once_before_it_reports_nothing_to_expire() {
     assert!(w.store.apply(&plain).committed_now());
     drop(w);
     let mut reopened = SqliteStore::open(&path).unwrap();
-    assert_eq!(reopened.expiring_publications(), 0);
+    assert_eq!(reopened.expiring_publications(), None);
     assert!(
         reopened.has_expiring_publications(),
         "a stored publication not yet checked by a pass of the sweep"
