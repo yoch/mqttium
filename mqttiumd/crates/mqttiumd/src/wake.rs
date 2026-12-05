@@ -1356,6 +1356,11 @@ mod tests {
             let wake = Wake::new();
             let (lane, receiver) = signalled::<u32>(SLOTS, &wake);
             let second = lane.clone();
+            // A sender kept past the run's end: the producers' senders are
+            // not the last, and their drops end no lane. The end of a lane
+            // (the last sender's drop signals its consumer) is outside the
+            // run and outside MWake.
+            let kept = lane.clone();
             let (go, started) = std::sync::mpsc::channel();
             let first = thread::spawn(move || {
                 begin_thread("producer1", COMPONENTS);
@@ -1439,6 +1444,8 @@ mod tests {
                 "none"
             })];
             lines.extend(finish_thread());
+            // After the consumer's last record: the lane ends unrecorded.
+            drop(kept);
             lines.extend(first);
             lines.extend(other);
             if let Some(out) = std::env::var_os("MQTTIUMD_MODEL_TRACE_DIR") {
