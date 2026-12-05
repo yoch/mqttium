@@ -1268,3 +1268,202 @@ fn r3_records_the_trace_of_an_answer_published_before_its_commit() {
         "shard 1 read A's early unknown answer"
     );
 }
+
+/// A lifecycle open on the coordinator's control lane, operation and
+/// effect `seq` of a fresh client `client`.
+fn lifecycle_open(boot: &Boot, seq: u64, client: &[u8]) -> ControlRequest {
+    let (incarnation, epoch) = (boot.grant.incarnation(), boot.grant.epoch());
+    let owner = LogicalOwnerId::new(0);
+    let operation = OperationId::new(incarnation, epoch, owner, OperationSeq::new(seq));
+    let command = Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation,
+            action: SessionAction::OpenWillAt {
+                client_id: SharedBytes::copy_from(client, MAX_CLIENT).unwrap(),
+                expected: None,
+                clean_start: true,
+                expiry: SessionExpiry::OnDisconnect,
+                now: 0,
+                will: None,
+            },
+        }))
+        .unwrap(),
+        payload: None,
+    };
+    ControlRequest::Lifecycle(OwnedEffect::new(
+        EffectId {
+            epoch,
+            owner,
+            sequence: EffectSeq::new(seq),
+        },
+        Effect::Persist { command },
+    ))
+}
+
+/// A pass that stops on its control budget with a request still queued
+/// asks for another pass. A barrier is staged behind a lifecycle group
+/// whose answer is parked; the owner reads every answer, queues 32
+/// barriers more, and reads each answer as soon as the writer hands it
+/// over. The next pass serves the staged barrier and 31 queued ones: the
+/// last barrier's signal was consumed by the wait before that pass, so a
+/// wait now would leave it unanswered until another signal.
+#[test]
+fn a_control_pass_stopped_by_its_budget_asks_for_another_pass() {
+    let dir = directory("control-budget");
+    let (writer, mut writer_loop, boot) = booted(&dir, 0);
+    assert!(writer_loop.group > 1, "lifecycle opens form groups");
+    // The owner leaves its control answers unread until the lane is full.
+    for _ in 0..CONTROL_QUEUE {
+        assert!(
+            writer
+                .control_sender
+                .try_send(ControlRequest::Barrier)
+                .is_ok()
+        );
+    }
+    let _ = until_wait(&mut writer_loop);
+    assert_eq!(writer_loop.lanes[0].cctx.queued(), CONTROL_QUEUE, "unread");
+    // A lifecycle group, then a barrier the group stages.
+    assert!(
+        writer
+            .control_sender
+            .try_send(lifecycle_open(&boot, 1, b"budget-open"))
+            .is_ok()
+    );
+    assert!(
+        writer
+            .control_sender
+            .try_send(ControlRequest::Barrier)
+            .is_ok()
+    );
+    assert!(matches!(
+        until_wait(&mut writer_loop),
+        WriterTurn::Wait { stalled: true, .. }
+    ));
+    assert!(writer_loop.lanes[0].staged_control.is_some(), "staged");
+    let mut barriers = writer
+        .control_receiver
+        .try_iter()
+        .filter(|reply| matches!(reply, ControlResponse::Barrier))
+        .count();
+    assert_eq!(barriers, CONTROL_QUEUE);
+    for _ in 0..CONTROL_QUEUE {
+        assert!(
+            writer
+                .control_sender
+                .try_send(ControlRequest::Barrier)
+                .is_ok()
+        );
+    }
+    // The owner now reads each answer while the pass goes on.
+    let writer = Rc::new(writer);
+    let read = Rc::new(RefCell::new(Vec::new()));
+    let (seam_writer, seam_read) = (Rc::clone(&writer), Rc::clone(&read));
+    CONTROL_ANSWERED.with(|seam| {
+        *seam.borrow_mut() = Some(Box::new(move || {
+            seam_read
+                .borrow_mut()
+                .extend(seam_writer.control_receiver.try_iter());
+        }));
+    });
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        assert!(passes < 16, "the writer never waited");
+        if let WriterTurn::Wait { .. } = writer_loop.turn() {
+            break;
+        }
+    }
+    CONTROL_ANSWERED.with(|seam| seam.borrow_mut().take());
+    read.borrow_mut().extend(writer.control_receiver.try_iter());
+    let read = read.borrow();
+    let opened = read
+        .iter()
+        .filter(|reply| matches!(reply, ControlResponse::Lifecycle { .. }))
+        .count();
+    barriers = read
+        .iter()
+        .filter(|reply| matches!(reply, ControlResponse::Barrier))
+        .count();
+    assert_eq!(opened, 1, "the lifecycle open answered once");
+    assert_eq!(
+        barriers,
+        CONTROL_QUEUE + 1,
+        "the writer waits with a barrier still queued and its signal consumed"
+    );
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A threaded volatile writer with one owner keeps its snapshot deadline
+/// while an ordinary answer is parked: its wait is bounded by the
+/// deadline, and the pass at the deadline takes the snapshot, the answer
+/// still parked. Virtual time on this thread.
+#[test]
+fn a_parked_ordinary_answer_does_not_postpone_a_dirty_snapshot() {
+    let interval = Duration::from_secs(10);
+    let clock = crate::mono::Frozen::at(Instant::now());
+    let dir = directory("volatile-parked-snapshot");
+    let (writer, start) = Writer::stepped(
+        dir.join("store.sqlite"),
+        Events::open(&dir.join("events.jsonl")).unwrap(),
+        Hooks::default(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(SystemClock::new().unwrap()),
+        None,
+        false,
+        StorageMode::Volatile {
+            snapshot_interval: Some(interval),
+        },
+        0,
+    )
+    .unwrap();
+    let mut writer_loop = start.boot().expect("the store opens");
+    let _boot = writer.boot.try_recv().unwrap().unwrap();
+    assert_eq!(writer_loop.lanes.len(), 1, "one owner");
+    let snapshots = || {
+        std::fs::read_to_string(dir.join("events.jsonl"))
+            .unwrap()
+            .matches("\"volatile_snapshot_saved\"")
+            .count()
+    };
+    // A fresh store owes its first snapshot an interval after its boot.
+    // The owner reads none of its answers: one is parked.
+    let client = SharedBytes::copy_from(b"parked-snapshot", MAX_CLIENT).unwrap();
+    let mut sent = 0;
+    let parked = loop {
+        while writer
+            .sender
+            .try_send(Request::Session {
+                request: sent,
+                client: client.clone(),
+            })
+            .is_ok()
+        {
+            sent += 1;
+        }
+        let turn = until_wait(&mut writer_loop);
+        if matches!(turn, WriterTurn::Wait { stalled: true, .. }) {
+            break turn;
+        }
+    };
+    assert!(
+        !writer_loop.lanes[0].pending.is_empty(),
+        "an answer is parked"
+    );
+    assert_eq!(snapshots(), 0);
+    assert_eq!(
+        parked.wait_bound(),
+        Some(Some(interval)),
+        "the parked writer's wait ignores the snapshot deadline"
+    );
+    clock.advance(interval);
+    let _ = writer_loop.turn();
+    assert!(
+        !writer_loop.lanes[0].pending.is_empty(),
+        "the answer is still parked"
+    );
+    assert_eq!(snapshots(), 1, "the snapshot was not taken at its deadline");
+    drop(writer_loop);
+    let _ = std::fs::remove_dir_all(dir);
+}

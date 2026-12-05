@@ -1781,6 +1781,7 @@ impl WriterLoop {
                                 #[cfg(feature = "model-trace")]
                                 crate::model_trace::emit(|| traced);
                                 lane.wake.wake();
+                                control_answered();
                             }
                             Err(TrySendError::Full(reply)) => {
                                 lane.pending_control.push_back(reply);
@@ -2943,6 +2944,28 @@ thread_local! {
     pub(crate) static GROUP_OF_ONE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does each time a pass hands one control answer to its
+    /// owner: the owner reads its answers while the pass goes on.
+    pub(crate) static CONTROL_ANSWERED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A control answer was handed to its owner (`CONTROL_ANSWERED`).
+#[cfg(test)]
+fn control_answered() {
+    CONTROL_ANSWERED.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam();
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn control_answered() {}
 
 /// Whether a test asked this thread's writer for groups of one command.
 #[inline(always)]
