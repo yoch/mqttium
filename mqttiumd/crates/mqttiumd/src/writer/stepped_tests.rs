@@ -717,6 +717,33 @@ fn r3_a_kick_between_two_ready_passes_survives_until_the_first_wait() {
     assert!(run.answer_violations().is_empty());
 }
 
+/// A writer that sets the run's cancel flag on a failure of its own (here
+/// its journal refuses a store result) signals the coordinator in the pass
+/// that set it: the coordinator may be waiting with no time bound, and
+/// reads the flag only once awake.
+#[test]
+fn a_cancel_the_writer_sets_signals_the_coordinator() {
+    let mut run = GroupRun::new("writer-cancel", None);
+    assert!(matches!(
+        run.turn(),
+        WriterTurn::Wait { stalled: false, .. }
+    ));
+    run.writer_loop
+        .events
+        .fail_next_write_for_test("store_result");
+    run.submit(0, 1);
+    let _ = run.writer.wake.take();
+    assert!(matches!(run.turn(), WriterTurn::Again));
+    assert!(
+        run.writer_loop.cancel.load(Ordering::SeqCst),
+        "the refused journal record cancelled the run"
+    );
+    assert!(
+        run.writer.wake.is_pending(),
+        "the writer cancelled the run and left the coordinator unsignalled"
+    );
+}
+
 // R3's trace of the family `group-commit` (MGroupCommit): one group of the
 // writer with two shard lanes, recorded on this thread. The coordinator
 // submits C (client gc-c) and D, a second open of client gc-a; shard 1

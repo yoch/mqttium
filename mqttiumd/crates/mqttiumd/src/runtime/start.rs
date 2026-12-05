@@ -73,8 +73,9 @@ pub fn run(config: Config) -> Result<(), Failure> {
         }
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let signal = cancel.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))
+    let stop = crate::wake::StopWaiter::default();
+    let (signal, waiter) = (cancel.clone(), stop.clone());
+    ctrlc::set_handler(move || waiter.stop(&signal))
         .map_err(|_| Failure::plain("signal_handler"))?;
     events
         .emit(
@@ -107,7 +108,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             config.require_existing_db,
             config.storage_mode,
         )?;
-        let result = run_inner(
+        let result = run_inner_with(
             &config.listen,
             config.hooks,
             &events,
@@ -117,6 +118,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
             security,
             config.limits,
             0,
+            &stop,
         );
         if let Err(failure) = &result {
             let _ = events.emit("startup_or_runtime_refused", failure.fields());
@@ -147,7 +149,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         config.storage_mode,
         delivery_shards,
     )?;
-    let result = run_inner(
+    let result = run_inner_with(
         &config.listen,
         config.hooks,
         &events,
@@ -157,6 +159,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
         security,
         config.limits,
         delivery_shards,
+        &stop,
     );
     finish_threaded(&mut writer, &events, &cancel, result)
 }
@@ -927,8 +930,38 @@ fn serve_single_owner(
     Ok(())
 }
 
+/// `run_inner_with` for a run whose stop no signal handler raises.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_inner(
+    listen: &SocketAddr,
+    hooks: Hooks,
+    events: &Events,
+    cancel: Arc<AtomicBool>,
+    writer: StoreHandle<'_>,
+    direct_boot: Option<Boot>,
+    security: Option<Security>,
+    limits: Limits,
+    delivery_shards: usize,
+) -> Result<(), Failure> {
+    run_inner_with(
+        listen,
+        hooks,
+        events,
+        cancel,
+        writer,
+        direct_boot,
+        security,
+        limits,
+        delivery_shards,
+        &crate::wake::StopWaiter::default(),
+    )
+}
+
+/// The run: start-up, the serving loop, shutdown. `stop` gets the
+/// coordinator's `Wake` as soon as the run has one, before the run reads
+/// `cancel` again.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_inner_with(
     listen: &SocketAddr,
     hooks: Hooks,
     events: &Events,
@@ -938,6 +971,7 @@ pub(super) fn run_inner(
     security: Option<Security>,
     limits: Limits,
     delivery_shards: usize,
+    stop: &crate::wake::StopWaiter,
 ) -> Result<(), Failure> {
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
@@ -956,6 +990,7 @@ pub(super) fn run_inner(
         }
         _ => return Err(Failure::plain("startup_protocol")),
     };
+    stop.install(&wake);
     let collect_closed = boot.collect_closed;
     let sqlite = boot.sqlite.clone();
     let storage_mode = boot.storage_mode;
