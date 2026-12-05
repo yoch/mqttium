@@ -1038,6 +1038,11 @@ struct Runtime<'a> {
     /// effect slot, as a full effect box does.
     #[cfg(test)]
     force_result_capacity: Option<OperationId>,
+    /// The connection whose every packet a test makes the core refuse for
+    /// this resource (waiting for a delivered result), as a store result
+    /// withheld does.
+    #[cfg(test)]
+    force_packet_capacity: Option<(ConnectionGeneration, Resource)>,
     /// Test-only switch: the queued variant of the differential harness.
     #[cfg(test)]
     immediate_reply_off: bool,
@@ -3808,20 +3813,29 @@ impl Runtime<'_> {
                 let mut inline_changed: Option<AppliedSessionChange> = None;
                 let mut inline_error: Option<Failure> = None;
                 #[cfg(test)]
-                let forced = self
+                let forced = if self
                     .force_result_capacity
                     .take_if(|forced| {
                         matches!(input_slot.as_ref(), Some(Input::StoreResult { operation, .. }) if operation == forced)
                     })
-                    .is_some();
+                    .is_some()
+                {
+                    Some((Resource::EffectSlots, WakeCondition::EffectAccepted))
+                } else if let Some((forced, resource)) = self.force_packet_capacity
+                    && matches!(input_slot.as_ref(), Some(Input::Packet { connection, .. }) if *connection == forced)
+                {
+                    Some((resource, WakeCondition::ResultDelivered))
+                } else {
+                    None
+                };
                 #[cfg(not(test))]
-                let forced = false;
-                let step_outcome = if forced {
+                let forced: Option<(Resource, WakeCondition)> = None;
+                let step_outcome = if let Some((resource, wake)) = forced {
                     mqttiumd_core::owner::StepResult::NeedCapacity {
                         need: mqttiumd_contract::capacity::CapacityNeed {
-                            resource: Resource::EffectSlots,
+                            resource,
                             amount: 1,
-                            wake: WakeCondition::EffectAccepted,
+                            wake,
                         },
                         work_used: WorkUnits::new(0),
                     }

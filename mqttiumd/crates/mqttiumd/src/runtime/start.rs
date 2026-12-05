@@ -1609,6 +1609,8 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         force_result_capacity: None,
         #[cfg(test)]
+        force_packet_capacity: None,
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
