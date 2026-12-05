@@ -52,7 +52,8 @@ fn an_idle_broker_with_no_will_owed_reads_no_will_inventory() {
 /// virtual time, passes 20 ms apart, deciding as the product decides
 /// whether an empty sweep is skipped.
 fn message_expiry_sweeps_over(runtime: &mut Runtime<'_>, seconds: u64) -> usize {
-    let clock = crate::mono::Frozen::at(Instant::now());
+    // Virtual time continues from the last sweep an earlier call recorded.
+    let clock = crate::mono::Frozen::at(Instant::now().max(runtime.message_expiry_scan));
     let mut sweeps = Vec::new();
     for _ in 0..seconds * 50 {
         clock.advance(Duration::from_millis(20));
@@ -93,5 +94,48 @@ fn an_idle_log_broker_with_nothing_to_expire_sweeps_no_message_expiry() {
 fn an_idle_durable_broker_with_nothing_to_expire_sweeps_no_message_expiry() {
     with_runtime(128, |runtime, _| {
         idle_broker_sweeps_no_message_expiry(runtime)
+    });
+}
+
+#[test]
+fn the_first_expiring_publication_after_an_idle_interval_is_swept_at_its_time() {
+    use crate::session_time::testing::FakeClock;
+    let sample = |tick| SessionClockReading {
+        domain: [83; 32],
+        tick,
+    };
+    let session_clock = Arc::new(FakeClock::new(sample(100)));
+    with_runtime_clock(128, session_clock.clone(), |runtime, directory| {
+        let (publisher, mut socket) = peer(runtime);
+        let mut connect = connect_packet(b"idle-expiry");
+        connect.keep_alive = 0;
+        runtime.connect(publisher, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut socket).0, 0x20);
+        idle_broker_sweeps_no_message_expiry(runtime);
+        // A retained value that expires after one second.
+        runtime
+            .packet(publisher, 0x31, vec![0, 1, b't', 5, 2, 0, 0, 0, 1, b'v'])
+            .unwrap();
+        until(runtime, |r| r.inflight.is_empty() && r.inputs.is_empty());
+        let path = directory.join("store.sqlite");
+        let retained = || {
+            mqttiumd_store_sqlite::SqliteStore::inspect(&path)
+                .unwrap()
+                .retained
+                .len()
+        };
+        assert_eq!(retained(), 1);
+        assert!(
+            !runtime.writer.skip_empty_message_expiry_sweep(),
+            "the store holds a publication that can expire"
+        );
+        session_clock.set(sample(1_000_000_100));
+        SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(true));
+        let sweeps = message_expiry_sweeps_over(runtime, 1);
+        SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(false));
+        assert!(sweeps > 0, "the expiring publication was never swept");
+        assert_eq!(retained(), 0, "the retained value outlived its expiry");
+        idle_broker_sweeps_no_message_expiry(runtime);
     });
 }

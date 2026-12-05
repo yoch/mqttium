@@ -299,3 +299,214 @@ fn started_marker_requires_message_expiry() {
 fn delayed_started_result_remains_admissible_after_expiry() {
     expiry::delayed_started_result_remains_admissible_after_expiry(&sqlite);
 }
+
+/// The summary that lets the broker skip an empty sweep, and the count the
+/// file holds, agree.
+fn summary(store: &SqliteStore) -> u64 {
+    let counted = store.expiring_publications();
+    assert_eq!(
+        counted,
+        store.expiring_publications_in_file().unwrap(),
+        "the summary of expiring publications differs from the file"
+    );
+    assert_eq!(store.has_expiring_publications(), counted != 0);
+    counted
+}
+
+/// A fresh store at `path`, with its clock at `at(0)`.
+fn expiring_world(path: &std::path::Path) -> mqttiumd_lab::store::conformance::World<SqliteStore> {
+    use mqttiumd_lab::store::conformance::{World, fixture_limits};
+    use mqttiumd_store_api::{DurableStore, SessionClockReading};
+    let mut w = World::with_limits(
+        &|i, l| SqliteStore::create(path, i, l).unwrap(),
+        fixture_limits(),
+    );
+    let now = expiry::at(0);
+    w.store
+        .checkpoint_session_clock(
+            None,
+            SessionClockReading {
+                domain: now.domain,
+                tick: now.tick,
+            },
+        )
+        .unwrap();
+    w
+}
+
+/// An expiring retained QoS 2 admission of `sequence` from the producer's
+/// packet `packet_id` towards `targets`, alive for `seconds` from `at(0)`.
+fn expiring_admission(
+    w: &mqttiumd_lab::store::conformance::World<SqliteStore>,
+    sequence: u64,
+    packet_id: u16,
+    targets: &[mqttiumd_contract::ids::SessionId],
+    seconds: u32,
+) -> mqttiumd_contract::command::Command {
+    use mqttiumd_contract::capacity::References;
+    use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
+    use mqttiumd_contract::message_expiry::{
+        ExpiringAdmission, ExpiringPublication, MessageExpiry,
+    };
+    use mqttiumd_contract::retained::RetainedPublication;
+    let plain = w.admission(sequence, packet_id, b"payload", targets);
+    let mut canonical = Vec::new();
+    plain.recipe.get().encode_canonical(&mut canonical).unwrap();
+    let Recipe::AdmitPublication(mut admission) =
+        Recipe::decode_canonical(&canonical, 16, 256).unwrap()
+    else {
+        panic!()
+    };
+    admission.retain = true;
+    admission.costs.references = References::new(targets.len() as u64 + 1);
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ExpiringPublication(ExpiringPublication {
+            admission: ExpiringAdmission::Qos12(RetainedPublication {
+                admission,
+                retain_targets: mqttiumd_contract::retained::RetainMask::EMPTY,
+            }),
+            expiry: MessageExpiry {
+                observed: expiry::at(0),
+                interval: seconds,
+            },
+        }))
+        .unwrap(),
+        payload: plain.payload,
+    }
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "mqttiumd-expiry-summary-{name}-{}-{}.db",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    assert!(!path.exists());
+    path
+}
+
+#[test]
+fn an_empty_store_reports_nothing_that_can_expire_until_an_expiring_commit() {
+    use mqttiumd_store_api::DurableStore;
+    let path = scratch("first");
+    let mut w = expiring_world(&path);
+    assert_eq!(summary(&w.store), 0);
+    let plain = w.admission(1, 1, b"payload", &[w.b]);
+    assert!(w.store.apply(&plain).committed_now());
+    assert_eq!(summary(&w.store), 0, "a publication without expiry");
+    let c = expiring_admission(&w, 2, 2, &[w.b], 1);
+    assert!(w.store.apply(&c).committed_now());
+    assert_eq!(summary(&w.store), 1);
+    // At its deadline the sweep ends its copy and its retained value; the
+    // publisher's exchange, not yet released, still holds the row.
+    let swept = w.store.expire_messages(expiry::at(1), None, 4).unwrap();
+    assert_eq!((swept.removed.len(), swept.retained_removed), (1, 1));
+    assert_eq!(summary(&w.store), 1);
+    // The release of the exchange deletes the last expiring publication.
+    assert!(w.store.apply(&w.release(3, 2, 2)).committed_now());
+    assert_eq!(summary(&w.store), 0);
+}
+
+#[test]
+fn an_expiring_commit_that_is_not_made_leaves_the_summary_unchanged() {
+    use mqttiumd_store_api::{Durability, DurableStore};
+    let path = scratch("rollback");
+    let mut w = expiring_world(&path);
+    let one = expiring_admission(&w, 1, 1, &[w.b], 60);
+    let two = expiring_admission(&w, 2, 2, &[w.b], 60);
+    w.store.set_durability(Durability::Failing);
+    assert!(!w.store.apply(&one).committed_now());
+    assert_eq!(summary(&w.store), 0);
+    let group = w.store.apply_group(&[&one, &two]).unwrap();
+    assert!(group.iter().all(|applied| !applied.committed_now()));
+    assert_eq!(summary(&w.store), 0);
+    w.store.set_durability(Durability::Available);
+    let group = w.store.apply_group(&[&one, &two]).unwrap();
+    assert!(group.iter().all(|applied| applied.committed_now()));
+    assert_eq!(summary(&w.store), 2);
+}
+
+#[test]
+fn a_reopened_store_reports_the_expiring_publications_it_holds() {
+    let path = scratch("reopen");
+    let w = expiring_world(&path);
+    drop(w);
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(summary(&reopened), 0);
+    drop(reopened);
+    let (path, store, _) = prepared_file();
+    assert_eq!(summary(&store), 1);
+    drop(store);
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(summary(&reopened), 1);
+}
+
+#[test]
+fn a_reopened_store_is_swept_once_before_it_reports_nothing_to_expire() {
+    use mqttiumd_store_api::DurableStore;
+    let path = scratch("opening-pass");
+    let mut w = expiring_world(&path);
+    let plain = w.admission(1, 1, b"payload", &[w.b]);
+    assert!(w.store.apply(&plain).committed_now());
+    drop(w);
+    let mut reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(reopened.expiring_publications(), 0);
+    assert!(
+        reopened.has_expiring_publications(),
+        "a stored publication not yet checked by a pass of the sweep"
+    );
+    reopened.expire_messages(expiry::at(1), None, 4).unwrap();
+    assert_eq!(summary(&reopened), 0);
+}
+
+#[test]
+fn a_timed_replay_copies_the_expiry_into_the_summary() {
+    use mqttiumd_contract::capacity::BoundedVec;
+    use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe, UpdateSubscriptions};
+    use mqttiumd_contract::ids::Revision;
+    use mqttiumd_contract::message_expiry::TimedReplaySubscriptions;
+    use mqttiumd_contract::packet::{Qos, SharedBytes};
+    use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+    use mqttiumd_contract::retained::ReplaySubscriptions;
+    use mqttiumd_lab::store::conformance::{operation_id, publication_id};
+    use mqttiumd_store_api::DurableStore;
+    let path = scratch("replay");
+    let mut w = expiring_world(&path);
+    let c = expiring_admission(&w, 1, 1, &[], 10);
+    assert!(w.store.apply(&c).committed_now());
+    assert_eq!(summary(&w.store), 1);
+    let replay = Command {
+        recipe: FrozenRecipe::freeze(Recipe::TimedReplaySubscriptions(TimedReplaySubscriptions {
+            replay: ReplaySubscriptions {
+                update: UpdateSubscriptions {
+                    operation: operation_id(w.epoch, 2),
+                    session: w.b,
+                    session_revision: Revision::new(1),
+                    route_revision: w.store.snapshot().unwrap().route_revision,
+                    changes: BoundedVec::from_slice(
+                        &[GrantedSubscriptionChange {
+                            topic: SharedBytes::copy_from(b"#", 8).unwrap(),
+                            granted: Some(Qos::AtLeastOnce),
+                            options: SubscriptionOptions::from_bits(0).unwrap(),
+                        }],
+                        8,
+                    )
+                    .unwrap(),
+                },
+                first_publication: publication_id(w.epoch, 1000),
+            },
+            observed: expiry::at(1),
+        }))
+        .unwrap(),
+        payload: None,
+    };
+    assert!(w.store.apply(&replay).committed_now());
+    assert_eq!(w.store.snapshot().unwrap().obligations.len(), 1);
+    assert_eq!(summary(&w.store), 2, "the replayed copy keeps the expiry");
+    let swept = w.store.expire_messages(expiry::at(10), None, 4).unwrap();
+    assert_eq!((swept.removed.len(), swept.retained_removed), (1, 1));
+    // The producer's exchange still holds the source publication.
+    assert_eq!(summary(&w.store), 1);
+    assert!(w.store.apply(&w.release(3, 1, 1)).committed_now());
+    assert_eq!(summary(&w.store), 0);
+}

@@ -462,7 +462,7 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
         conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
             .execute(params![row.0, u64_blob(refs).as_slice()])?;
     }
-    discard_completed_publication(conn, &publication.to_be_bytes())?;
+    discard_completed_publication(conn, meta, &publication.to_be_bytes())?;
     Ok(())
 }
 
@@ -638,13 +638,17 @@ pub(super) fn subscribe(
             ),
         );
         let row = conn
-            .prepare_cached("SELECT source,qos,payload,topic FROM publications WHERE id=?1")?
+            .prepare_cached(
+                "SELECT source,qos,payload,topic,expiry_interval IS NOT NULL \
+                 FROM publications WHERE id=?1",
+            )?
             .query_row([version.to_be_bytes().as_slice()], |row| {
                 Ok((
                     reader::copy_blob(row, 0, 8)?,
                     row.get::<_, i64>(1)?,
                     reader::copy_blob(row, 2, 32)?,
                     reader::copy_blob(row, 3, meta.limits.max_topic_bytes)?,
+                    row.get::<_, bool>(4)?,
                 ))
             })?;
         let qos = code_qos(row.1)?.min(granted);
@@ -653,6 +657,9 @@ pub(super) fn subscribe(
                              SELECT \
                              ?1,?2,?3,?4,1,?5,?6,expiry_domain,expiry_tick,expiry_interval,?7,properties \
                              FROM publications WHERE id=?6")?.execute(params![publication.to_be_bytes().as_slice(),update.operation.to_be_bytes().as_slice(),row.0,row.1,row.2,version.to_be_bytes().as_slice(),row.3])?;
+        if row.4 {
+            meta.expiring_staged += 1;
+        }
         conn.prepare_cached("INSERT INTO \
                              obligations(publication,idx,target,target_revision,qos,cause,phase,retain) \
                              VALUES(?1,0,?2,?3,?4,2,1,1)")?.execute(params![publication.to_be_bytes().as_slice(),update.session.to_be_bytes().as_slice(),update.session_revision.to_be_bytes().as_slice(),qos_code(qos)])?;
