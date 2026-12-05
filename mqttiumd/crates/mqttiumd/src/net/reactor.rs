@@ -2220,6 +2220,36 @@ mod tests {
         });
     }
 
+    /// A hold defers the wake-ups of its own producer only: a run asked by
+    /// a thread that holds nothing wakes a silent reactor while another
+    /// thread keeps its hold (a delivery shard in the middle of its pass),
+    /// rather than waiting for that hold to end.
+    #[test]
+    fn a_hold_of_another_thread_does_not_defer_a_signal() {
+        let pool = Arc::new(Reactors::new(1).unwrap());
+        let mut fixture = probe(&pool);
+        silent(&pool);
+        let (holding, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || {
+                let _hold = pool.hold();
+                holding.send(()).unwrap();
+                let _ = released.recv();
+            })
+        };
+        held.recv().unwrap();
+        fixture.out.lock().unwrap().extend_from_slice(b"out");
+        fixture.link.notify();
+        let mut read = [0u8; 3];
+        let read_result = fixture.peer.read_exact(&mut read);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        read_result.expect("the run was deferred to the hold of another thread");
+        assert_eq!(&read, b"out");
+    }
+
     /// An output enqueue, which notifies the task after it queued its
     /// bytes, wakes a silent reactor: the bytes reach the peer.
     #[test]
