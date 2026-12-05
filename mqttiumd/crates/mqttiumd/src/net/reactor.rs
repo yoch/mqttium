@@ -2282,6 +2282,37 @@ mod tests {
         assert_eq!(&read, b"out");
     }
 
+    /// A run another thread asked under its hold is not a wake-up a thread
+    /// that holds nothing can count on: its notification, which finds the
+    /// run already asked, still wakes the silent reactor.
+    #[test]
+    fn a_run_asked_under_another_threads_hold_does_not_absorb_a_signal() {
+        let pool = Arc::new(Reactors::new(1).unwrap());
+        let mut fixture = probe(&pool);
+        silent(&pool);
+        let (holding, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = {
+            let pool = Arc::clone(&pool);
+            let link = Arc::clone(&fixture.link);
+            thread::spawn(move || {
+                let _hold = pool.hold();
+                link.notify();
+                holding.send(()).unwrap();
+                let _ = released.recv();
+            })
+        };
+        held.recv().unwrap();
+        fixture.out.lock().unwrap().extend_from_slice(b"out");
+        fixture.link.notify();
+        let mut read = [0u8; 3];
+        let read_result = fixture.peer.read_exact(&mut read);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        read_result.expect("the signal was absorbed by a run deferred to another hold");
+        assert_eq!(&read, b"out");
+    }
+
     /// An output enqueue, which notifies the task after it queued its
     /// bytes, wakes a silent reactor: the bytes reach the peer.
     #[test]
