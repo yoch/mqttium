@@ -3728,6 +3728,9 @@ impl Connection {
     #[cfg(test)]
     pub fn pause_wire_progress(&self, pause: bool) {
         self.core.pause_progress.store(pause, Ordering::Release);
+        if !pause {
+            self.core.link.notify();
+        }
     }
 
     #[cfg(test)]
@@ -3908,6 +3911,30 @@ impl StalledState {
     pub(super) fn is_empty(&self) -> bool {
         self.held.is_empty() && self.reports.is_empty() && self.unpaid_ack.is_none()
     }
+
+    /// The instant at which `ConnCore::flush_reports` gives up the refused
+    /// receipts, if some wait.
+    #[inline]
+    fn reports_deadline(&self) -> Option<Instant> {
+        if self.reports.is_empty() {
+            return None;
+        }
+        self.stalled_since.map(|since| since + RESULT_WAIT)
+    }
+
+    /// Whether the next input turn reaches the parser: no packet waits for
+    /// room in the lane towards the core (`ConnCore::consumed` runs the
+    /// task) and no acknowledgement for credit (its return runs it).
+    #[inline]
+    fn input_open(&self) -> bool {
+        self.held.is_empty() && self.unpaid_ack.is_none()
+    }
+}
+
+/// The deadlines of a turn: the earliest one it reports.
+#[inline]
+fn earliest(deadlines: impl IntoIterator<Item = Option<Instant>>) -> Option<Instant> {
+    deadlines.into_iter().flatten().min()
 }
 
 /// Whether `item` goes to the shard of a routed connection: a subscriber's
@@ -4172,9 +4199,14 @@ struct Parser {
 }
 
 impl Parser {
+    /// The instant at which the partial packet times out (`packet`), if
+    /// one is waiting for its bytes.
     #[inline]
-    fn is_partial(&self) -> bool {
-        self.partial.as_ref().is_some_and(|p| p.since.is_some())
+    fn deadline(&self) -> Option<Instant> {
+        self.partial
+            .as_ref()
+            .and_then(|p| p.since)
+            .map(|since| since + PARTIAL_PACKET_TIMEOUT)
     }
 
     /// Ends framing: no packet has a deadline any more, the runtime owns
@@ -4697,6 +4729,33 @@ impl Task {
         self.paused = None;
         self.core.progress_waiting.store(false, Ordering::Release);
         false
+    }
+
+    /// The earliest instant at which a turn fires a timer of the task: the
+    /// write budget of an unfinished frame (`write_attempt`), the wait of
+    /// refused receipts (`ConnCore::flush_reports`) and, while the input
+    /// turn reaches the parser, the partial packet's (`Parser::packet`).
+    fn deadline(&self, input_held: bool) -> Option<Instant> {
+        let write = self
+            .active
+            .as_ref()
+            .filter(|active| !active.written)
+            .map(|active| active.deadline);
+        // A completion a test holds is released after two seconds.
+        #[cfg(test)]
+        let write = write.or_else(|| {
+            self.active
+                .as_ref()
+                .filter(|active| active.written)
+                .and(self.paused)
+                .map(|paused| paused + Duration::from_secs(2) + Duration::from_millis(1))
+        });
+        let open = !input_held && self.stalled.as_ref().is_none_or(|s| s.input_open());
+        earliest([
+            write,
+            self.stalled.as_ref().and_then(|s| s.reports_deadline()),
+            open.then(|| self.parser.deadline()).flatten(),
+        ])
     }
 
     #[inline]
@@ -5233,10 +5292,9 @@ impl Driven for Task {
         if !input_held {
             progress |= self.input_turn(scratch)?;
         }
-        let stalled = self.stalled.as_ref().is_some_and(|s| !s.is_empty());
         Ok(Turn {
             progress,
-            waiting: self.active.is_some() || self.parser.is_partial() || stalled,
+            deadline: self.deadline(input_held),
         })
     }
 
@@ -6262,7 +6320,7 @@ mod tests {
             connection.try_send_outgoing(frame).unwrap();
         }
         let turn = task.turn(&mut ReactorScratch::new()).unwrap();
-        assert!(turn.progress && turn.waiting);
+        assert!(turn.progress && turn.deadline.is_some());
         // Every frame left in this one turn, before any receipt was offered.
         let mut bytes = vec![0; 2 * 2 + 2 * (2 + SEGMENTED_PAYLOAD_THRESHOLD + 1)];
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
@@ -6274,7 +6332,7 @@ mod tests {
         // The wait of the refused receipts is not what this test measures.
         task.stalled.as_mut().unwrap().stalled_since = None;
         let turn = task.turn(&mut ReactorScratch::new()).unwrap();
-        assert!(!turn.progress && turn.waiting);
+        assert!(!turn.progress && turn.deadline.is_some());
         assert_eq!(connection.core.outgoing.lock().unwrap().queue.len(), 1);
         assert_eq!(task.stalled.as_ref().map(|s| s.reports.len()), Some(4));
         // The core collects: the receipts leave in order, then the frame.

@@ -9,15 +9,17 @@
 //! - its socket became readable or writable;
 //! - the core published a frame for it, consumed from a lane the task
 //!   found full, or cancelled it ([`Link::notify`]);
-//! - it holds a time-bound state (a handshake, a partial packet, a value
-//!   a full lane refused, an unfinished write): such a task reports
-//!   `waiting` and is run again every [`TICK`] so that its own deadline
-//!   checks fire.
+//! - it holds a time-bound state (a handshake, a partial packet, a
+//!   receipt a full lane refused, an unfinished write): such a task
+//!   reports the earliest instant at which a turn fires one of its own
+//!   timers ([`Turn::deadline`]), and the reactor runs it again then, not
+//!   before. Its thread sleeps until the earliest deadline of its tasks.
 //!
-//! An idle connection costs nothing between events. Nothing here knows
-//! MQTT, TLS or the store.
+//! An idle connection costs nothing between events, and a waiting one
+//! nothing before its deadline. Nothing here knows MQTT, TLS or the store.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -31,9 +33,6 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::wake::Wake;
 
-/// How often a task holding a time-bound state is run for its deadlines.
-/// With no such task, the loop waits for an event only.
-const TICK: Duration = Duration::from_millis(5);
 /// Consecutive turns one task may take before the others are served, if
 /// the pass has not spent [`BURST_TIME`] first.
 pub(super) const TURNS: usize = 64;
@@ -65,8 +64,13 @@ pub fn default_threads() -> usize {
 pub(crate) struct Turn {
     /// Bytes or values moved. A task is run again while it advances.
     pub progress: bool,
-    /// A deadline is pending inside the task.
-    pub waiting: bool,
+    /// The earliest instant at which a turn fires a timer of the task (a
+    /// handshake, a partial packet, a write, a refused receipt), if it
+    /// holds one whose next turn checks it. The task is run again at that
+    /// instant even without an event. A task that waits for an event only
+    /// (readiness, a frame, a returned credit, a value the core took from
+    /// a full lane) reports none.
+    pub deadline: Option<Instant>,
 }
 
 /// A transport task a reactor drives.
@@ -238,7 +242,8 @@ impl Link {
 
     /// Whether the task rests: no run asked for (`dirty`), none queued
     /// or in progress, and the last one ended idle (its last turn moved
-    /// nothing, held no deadline and left the task out of the ready line).
+    /// nothing, reported no deadline and left the task out of the ready
+    /// line).
     /// Read without asking anything of the reactor.
     #[cfg(test)]
     pub(crate) fn rests(&self) -> bool {
@@ -592,7 +597,9 @@ struct Entry {
     descriptor: RawFd,
     generation: u32,
     queued: bool,
-    waiting: bool,
+    /// The deadline the last turn reported (`Turn::deadline`), armed in
+    /// `Loop::deadlines` when it changed.
+    deadline: Option<Instant>,
 }
 
 /// A fixed set of reactor threads. Tasks are spread over them in
@@ -815,7 +822,7 @@ fn apply_message(
                 descriptor,
                 generation,
                 queued: true,
-                waiting: false,
+                deadline: None,
             };
             if poll
                 .registry()
@@ -904,8 +911,13 @@ struct Loop {
     // Reusable scratch read/batch buffers shared across all tasks of this
     // loop so idle connections hold zero I/O buffer RAM.
     scratch: super::ReactorScratch,
-    waiting: usize,
-    last_tick: Instant,
+    /// The deadlines the tasks reported, earliest first, with their slots.
+    /// One is current while its slot's task still reports it; the others
+    /// are dropped when they come first (`Loop::current`) or when they
+    /// outnumber the current ones (`Loop::arm`).
+    deadlines: BinaryHeap<Reverse<(Instant, usize)>>,
+    /// The tasks that report a deadline.
+    armed: usize,
     /// The start of the single-owner pass whose budget a drive found spent:
     /// the later drives of that pass run no task (SO6).
     spent_pass: Option<Instant>,
@@ -932,8 +944,8 @@ impl Loop {
             messages: Vec::with_capacity(64),
             next_gen: 1,
             scratch: super::ReactorScratch::new(),
-            waiting: 0,
-            last_tick: Instant::now(),
+            deadlines: BinaryHeap::new(),
+            armed: 0,
             spent_pass: None,
         }
     }
@@ -1002,7 +1014,7 @@ impl Loop {
             }
             ran = true;
             entry.queued = false;
-            let was_waiting = entry.waiting;
+            let reported = entry.deadline;
             let mut ended = None;
             #[cfg(test)]
             let mut idle = false;
@@ -1013,10 +1025,10 @@ impl Loop {
                     .unwrap_or(Err("task_panicked"));
                 match outcome {
                     Ok(done) => {
-                        entry.waiting = done.waiting;
+                        entry.deadline = done.deadline;
                         #[cfg(test)]
                         {
-                            idle = !done.progress && !done.waiting;
+                            idle = !done.progress && done.deadline.is_none();
                         }
                         if !done.progress {
                             break;
@@ -1058,8 +1070,8 @@ impl Loop {
             if let Some(code) = ended {
                 // A task that ended publishes terminal facts: an input.
                 note_read(1);
-                if was_waiting {
-                    self.waiting -= 1;
+                if reported.is_some() {
+                    self.armed -= 1;
                 }
                 if let Some(entry) = self.slots[slot].take() {
                     retire(&self.poll, entry, code);
@@ -1067,14 +1079,13 @@ impl Loop {
                 self.free.push(slot);
                 continue;
             }
-            match (was_waiting, entry.waiting) {
-                (false, true) => self.waiting += 1,
-                (true, false) => self.waiting -= 1,
-                _ => {}
-            }
+            let deadline = entry.deadline;
+            let queued = entry.queued;
+            self.arm(slot, reported, deadline);
             // Only this thread runs the task: a load and a store suffice.
             #[cfg(test)]
             {
+                let entry = self.slots[slot].as_ref().expect("the task ran above");
                 let runs = (entry.link.runs.load(Ordering::SeqCst) >> 2) + 1;
                 let busy = u64::from(entry.queued) << 1;
                 let idle = u64::from(idle && !entry.queued);
@@ -1083,7 +1094,7 @@ impl Loop {
                     .runs
                     .store(runs << 2 | busy | idle, Ordering::SeqCst);
             }
-            if entry.queued {
+            if queued {
                 self.ready.push_back(slot);
                 // Messages and readiness of other tasks are taken between
                 // the bounded bursts of a busy one.
@@ -1096,22 +1107,71 @@ impl Loop {
         (ran, spent)
     }
 
-    /// How long the loop may wait for readiness: `None` when only an event
-    /// can give it work (readiness, a message, a wake-up).
-    fn timeout(&self) -> Option<Duration> {
+    /// The task of `slot` reported `deadline` after `before`: a deadline
+    /// that changed is armed. Superseded ones stay in the heap until they
+    /// come first, or until they outnumber the current ones, which then
+    /// replace the heap: it never holds more than about twice as many
+    /// deadlines as the tasks that report one.
+    fn arm(&mut self, slot: usize, before: Option<Instant>, deadline: Option<Instant>) {
+        match (before.is_some(), deadline.is_some()) {
+            (false, true) => self.armed += 1,
+            (true, false) => self.armed -= 1,
+            _ => {}
+        }
+        let Some(at) = deadline else {
+            return;
+        };
+        if before == deadline {
+            return;
+        }
+        if self.deadlines.len() >= 2 * self.armed + 64 {
+            self.deadlines = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| Some(Reverse((entry.as_ref()?.deadline?, slot))))
+                .collect();
+        } else {
+            self.deadlines.push(Reverse((at, slot)));
+        }
+    }
+
+    /// Whether the task of `slot` still reports `at`.
+    fn current(&self, slot: usize, at: Instant) -> bool {
+        self.slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| entry.deadline == Some(at))
+    }
+
+    /// The earliest deadline a task still reports, the superseded ones
+    /// before it dropped.
+    fn next_deadline(&mut self) -> Option<Instant> {
+        while let Some(&Reverse((at, slot))) = self.deadlines.peek() {
+            if self.current(slot, at) {
+                return Some(at);
+            }
+            self.deadlines.pop();
+        }
+        None
+    }
+
+    /// How long the loop may wait for readiness: until the earliest
+    /// deadline of its tasks, or `None` when only an event can give it work
+    /// (readiness, a message, a wake-up).
+    fn timeout(&mut self) -> Option<Duration> {
         if !self.ready.is_empty() {
             Some(Duration::ZERO)
-        } else if self.waiting != 0 {
-            Some(TICK.saturating_sub(self.last_tick.elapsed()))
         } else {
-            None
+            self.next_deadline()
+                .map(|at| at.saturating_duration_since(Instant::now()))
         }
     }
 
     /// Waits at most `timeout`, or for an event only with `None` (no wait
     /// when a message is queued or `also` holds), then queues the tasks the
-    /// poll reported and, every `TICK`, those holding a time-bound state.
-    /// `false`: the loop ends.
+    /// poll reported and those whose deadline it reached. `false`: the loop
+    /// ends.
     fn wait(
         &mut self,
         shared: &Shared,
@@ -1148,10 +1208,11 @@ impl Loop {
             // No index outlives the slots it named.
             self.free.clear();
             self.ready.clear();
-            self.waiting = 0;
+            self.deadlines.clear();
+            self.armed = 0;
             return None;
         }
-        // The one clock reading after the poll serves the tick and the
+        // The one clock reading after the poll serves the deadlines and the
         // caller (the single-owner pass).
         let now = Instant::now();
         for event in &self.events {
@@ -1174,21 +1235,21 @@ impl Loop {
                 }
             }
         }
-        if self.waiting != 0 && now.saturating_duration_since(self.last_tick) >= TICK {
-            self.last_tick = now;
-            for (slot, entry) in self.slots.iter_mut().enumerate() {
-                if let Some(entry) = entry
-                    && entry.waiting
-                    && !entry.queued
-                {
-                    #[cfg(test)]
-                    entry.link.mark_busy();
-                    entry.queued = true;
-                    self.ready.push_back(slot);
-                }
+        // A deadline reached is taken from the heap: the run it gives fires
+        // the timer, or reports a deadline again, which a change arms anew.
+        while let Some(&Reverse((at, slot))) = self.deadlines.peek()
+            && at <= now
+        {
+            self.deadlines.pop();
+            if self.current(slot, at)
+                && let Some(Some(entry)) = self.slots.get_mut(slot)
+                && !entry.queued
+            {
+                #[cfg(test)]
+                entry.link.mark_busy();
+                entry.queued = true;
+                self.ready.push_back(slot);
             }
-        } else if self.waiting == 0 {
-            self.last_tick = now;
         }
         Some(now)
     }
@@ -1381,7 +1442,7 @@ pub(crate) fn inline_has_work() -> bool {
 }
 
 /// The owner's one wait per pass: `epoll_wait` for at most `timeout` (and
-/// the loop's own tick, if it has one), at once when a task is ready, a
+/// until the earliest deadline of its tasks, if one is earlier), at once when a task is ready, a
 /// message is queued or its `Wake` is signalled. The signal is consumed. Returns the clock
 /// read after the poll, the clock of the pass that follows.
 ///
@@ -1585,7 +1646,8 @@ mod tests {
         stream: TcpStream,
         turns: Arc<AtomicUsize>,
         ended: mpsc::Sender<&'static str>,
-        hold: Arc<AtomicBool>,
+        /// While set, the task does nothing and reports this deadline.
+        hold: Arc<Mutex<Option<Instant>>>,
     }
 
     impl Driven for Echo {
@@ -1597,10 +1659,10 @@ mod tests {
             _scratch: &mut super::super::ReactorScratch,
         ) -> Result<Turn, &'static str> {
             self.turns.fetch_add(1, Ordering::SeqCst);
-            if self.hold.load(Ordering::SeqCst) {
+            if let Some(deadline) = *self.hold.lock().unwrap() {
                 return Ok(Turn {
                     progress: false,
-                    waiting: true,
+                    deadline: Some(deadline),
                 });
             }
             let mut bytes = [0u8; 64];
@@ -1612,7 +1674,7 @@ mod tests {
                         .map_err(|_| "write")?;
                     Ok(Turn {
                         progress: true,
-                        waiting: false,
+                        deadline: None,
                     })
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Turn::default()),
@@ -1629,7 +1691,7 @@ mod tests {
         link: Arc<Link>,
         turns: Arc<AtomicUsize>,
         ended: mpsc::Receiver<&'static str>,
-        hold: Arc<AtomicBool>,
+        hold: Arc<Mutex<Option<Instant>>>,
     }
 
     fn echo(pool: &Reactors) -> Fixture {
@@ -1639,7 +1701,7 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         stream.set_nonblocking(true).unwrap();
         let turns = Arc::new(AtomicUsize::new(0));
-        let hold = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(Mutex::new(None));
         let (sender, ended) = mpsc::channel();
         let link = pool.link(Wake::new());
         pool.register(
@@ -1680,7 +1742,7 @@ mod tests {
     }
 
     #[test]
-    fn a_notification_runs_the_task_once_and_a_waiting_task_is_ticked() {
+    fn a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline() {
         let pool = Reactors::new(1).unwrap();
         let fixture = echo(&pool);
         thread::sleep(Duration::from_millis(50));
@@ -1694,18 +1756,36 @@ mod tests {
             after <= before + 2,
             "idempotent notifications ran it {after} times"
         );
-        // A task with a pending deadline is run again without any event.
-        fixture.hold.store(true, Ordering::SeqCst);
+        // A task that reports a deadline is run again at it, without any
+        // event, and not before. Run there, it reports the same deadline,
+        // now past: a deadline is armed when it changes, so the task is
+        // not run again in a loop.
+        let deadline = Instant::now() + Duration::from_millis(300);
+        *fixture.hold.lock().unwrap() = Some(deadline);
         fixture.link.notify();
+        within_patience("the notified run did not take place", || {
+            fixture.turns.load(Ordering::SeqCst) > after
+        });
+        let held = fixture.turns.load(Ordering::SeqCst);
+        thread::sleep(deadline.saturating_duration_since(Instant::now()) / 2);
+        assert_eq!(
+            fixture.turns.load(Ordering::SeqCst),
+            held,
+            "a task was run before its deadline"
+        );
+        within_patience("the task was not run at its deadline", || {
+            fixture.turns.load(Ordering::SeqCst) > held
+        });
+        assert!(Instant::now() >= deadline, "the task was run early");
         thread::sleep(Duration::from_millis(100));
-        let ticked = fixture.turns.load(Ordering::SeqCst);
-        assert!(
-            ticked >= after + 5,
-            "a waiting task was run {} times",
-            ticked - after
+        assert_eq!(
+            fixture.turns.load(Ordering::SeqCst),
+            held + 1,
+            "a deadline that did not change ran the task again"
         );
         // A value the core consumed from a full lane runs the task as well.
-        fixture.hold.store(false, Ordering::SeqCst);
+        *fixture.hold.lock().unwrap() = None;
+        fixture.link.notify();
         thread::sleep(Duration::from_millis(50));
         let settled = fixture.turns.load(Ordering::SeqCst);
         fixture.link.consumed();
@@ -1881,7 +1961,7 @@ mod tests {
                 stream,
                 turns: Arc::new(AtomicUsize::new(0)),
                 ended: sender,
-                hold: Arc::new(AtomicBool::new(false)),
+                hold: Arc::new(Mutex::new(None)),
             });
             (peer, link, task)
         };
@@ -2006,7 +2086,7 @@ mod tests {
             thread::sleep(BURST_TIME + Duration::from_millis(1));
             Ok(Turn {
                 progress: true,
-                waiting: false,
+                deadline: None,
             })
         }
         fn finish(self: Box<Self>, _code: &'static str) {}
@@ -2162,7 +2242,7 @@ mod tests {
                     stream,
                     turns: Arc::new(AtomicUsize::new(0)),
                     ended: sender,
-                    hold: Arc::new(AtomicBool::new(false)),
+                    hold: Arc::new(Mutex::new(None)),
                 }),
             ));
             (peer, link, ended)
@@ -2275,7 +2355,7 @@ mod tests {
             self.stream.write_all(&out).map_err(|_| "write")?;
             Ok(Turn {
                 progress: true,
-                waiting: false,
+                deadline: None,
             })
         }
         fn finish(self: Box<Self>, code: &'static str) {

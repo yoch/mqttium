@@ -424,7 +424,7 @@ impl Task {
             if sent == 0 && read == 0 {
                 return Ok(Turn {
                     progress,
-                    waiting: true,
+                    deadline: Some(start + HANDSHAKE_TIMEOUT),
                 });
             }
             progress = true;
@@ -462,7 +462,7 @@ impl Task {
         // Application data may already be decrypted: the next turn reads it.
         Ok(Turn {
             progress: true,
-            waiting: true,
+            deadline: None,
         })
     }
 
@@ -855,11 +855,25 @@ impl Task {
         progress |= self.input_turn(scratch)?;
         Ok(Turn {
             progress,
-            waiting: self.machine.output.is_some()
-                || self.machine.control_pending.is_some()
-                || self.machine.parser.is_partial()
-                || self.stalled.as_ref().is_some_and(|s| !s.is_empty()),
+            deadline: self.deadline(),
         })
+    }
+
+    /// The earliest instant at which an active turn fires a timer of the
+    /// task: the write budget of the sealed frame (`output_turn`), the
+    /// control output's (`active_turn`), the wait of refused receipts
+    /// (`ConnCore::flush_reports`) and, while the input turn reaches the
+    /// parser, the partial packet's (`Parser::packet`).
+    fn deadline(&self) -> Option<Instant> {
+        let open = self.stalled.as_ref().is_none_or(|s| s.input_open());
+        earliest([
+            self.machine.output.as_ref().map(|encoded| encoded.deadline),
+            self.machine
+                .control_pending
+                .map(|pending| pending + WRITE_TIMEOUT),
+            self.stalled.as_ref().and_then(|s| s.reports_deadline()),
+            open.then(|| self.machine.parser.deadline()).flatten(),
+        ])
     }
 }
 
