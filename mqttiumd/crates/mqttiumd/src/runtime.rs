@@ -2956,7 +2956,11 @@ impl Runtime<'_> {
                 }
             }
         }
-        let mut control_budget = crate::writer::CONTROL_QUEUE;
+        // Each control input queued when a round starts is selected at most
+        // once in it: one handed back for want of capacity waits for the
+        // next round, and the lanes behind it, which may hold the fact that
+        // releases it, have their turn.
+        let mut control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
         // The writer's mode is fixed for the run: read once per pass.
         let direct_writer = self.writer.is_direct();
         // So is the event level: without the record, a step only marks the
@@ -3823,7 +3827,7 @@ impl Runtime<'_> {
             if extra == 0 || steps_taken >= self.limits.drain_steps {
                 break;
             }
-            control_budget = crate::writer::CONTROL_QUEUE;
+            control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
             closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
             terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
             step_budget = steps_taken
