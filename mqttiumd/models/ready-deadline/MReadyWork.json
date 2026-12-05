@@ -1,0 +1,117 @@
+{
+  "module": "MReadyWork.tla",
+  "status": "refinement",
+  "summary": "Readiness without a periodic scan, at the coordinator's adapter (--delivery-shards 0): a session whose queued row can leave (queued > 0 and window room, computed from the owner's numbers alone) is named by the step that made it so (a loaded row, a PUBACK, an eviction that frees the slots of several sessions at once, reported first + extra) and the adapter rearms it: the once-only flag queued_work_sessions, a WorkAvailable turn pushed in front while the ordinary lane has room, else parked once in pending_work and drained when room returns; the pop clears the flag; other threads publish then signal the Wake, and the adapter waits only when settled, re-checking the signal before it blocks. Two sessions, Window 1 (and 2), one slot of room. Safety (NoStrandedWork, TurnForReadyWork read from the queues not from the flag, NoSleepOverWork) and EveryRowSent under weak fairness of the adapter and of the PUBACK of a row in flight only pass; four mutants (no report on an eviction, only the first target reported, flag kept after the pop, no re-check before blocking) each violate their invariant and the progress property.",
+  "issues": [
+    648
+  ],
+  "tests": [
+    "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+    "mqttiumd/crates/mqttiumd/src/runtime_tests/expiry_wake.rs",
+    "mqttiumd/crates/mqttiumd/src/wake.rs"
+  ],
+  "replays": [
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+      "test": "message_expiry_of_a_claimed_copy_reports_its_session_ready_for_the_next_row"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+      "test": "message_expiry_refusal_of_an_expired_claim_reports_its_session_ready"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd-core/src/owner/pubsub/tests.rs",
+      "test": "message_clock_eviction_reports_its_session_ready_for_the_next_row"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/expiry_wake.rs",
+      "test": "an_expired_claim_frees_the_window_for_the_next_loaded_row"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/runtime_tests/expiry_wake.rs",
+      "test": "expired_claims_of_two_sessions_free_both_windows"
+    },
+    {
+      "file": "mqttiumd/crates/mqttiumd/src/wake.rs",
+      "test": "a_signal_raised_before_the_wait_is_consumed_without_waiting"
+    }
+  ],
+  "not_replayed": "mut-no-report-on-release is replayed at the owner by the three message_expiry/message_clock tests of owner/pubsub/tests.rs (the step that frees the window names the session) and end to end by an_expired_claim_frees_the_window_for_the_next_loaded_row, which checks Runtime::stranded_work after every turn. mut-first-target-only: expired_claims_of_two_sessions_free_both_windows runs two sessions whose windows may be freed by one step; it does not force that schedule, so it is a run of the property, not a deterministic replay. mut-no-recheck is replayed at the Wake by a_signal_raised_before_the_wait_is_consumed_without_waiting. Owed by the implementation stream, no test exists: mut-keep-flag-after-pop (a second row after a PUBACK on a session whose first turn was popped, with the checker reading the queue rather than queued_work_sessions, which alone would hide it), reach-shared-slot (two sessions made ready by one step with one slot of ordinary room: one turn, one parked in pending_work, both served after one returned slot), and the delivery-shard adapter (DeliveryShardWorker::queue_reported_ready), which has no pending_work and is not replayed.",
+  "configs": [
+    {
+      "config": "MReadyWork-safety.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoStrandedWork",
+        "TurnForReadyWork",
+        "NoSleepOverWork"
+      ]
+    },
+    {
+      "config": "MReadyWork-safety-window2.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "NoStrandedWork",
+        "TurnForReadyWork",
+        "NoSleepOverWork"
+      ]
+    },
+    {
+      "config": "MReadyWork-liveness.cfg",
+      "expect": "pass",
+      "property": "EveryRowSent"
+    },
+    {
+      "config": "MReadyWork-reach-shared-slot.cfg",
+      "expect": "violation",
+      "invariant": "NoSharedSlotWitness"
+    },
+    {
+      "config": "MReadyWork-reach-signal-while-preparing.cfg",
+      "expect": "violation",
+      "invariant": "NoSignalWhilePreparingWitness"
+    },
+    {
+      "config": "MReadyWork-mut-no-report-on-release.cfg",
+      "expect": "violation",
+      "invariant": "NoStrandedWork"
+    },
+    {
+      "config": "MReadyWork-mut-no-report-on-release-liveness.cfg",
+      "expect": "liveness",
+      "property": "EveryRowSent"
+    },
+    {
+      "config": "MReadyWork-mut-first-target-only.cfg",
+      "expect": "violation",
+      "invariant": "NoStrandedWork"
+    },
+    {
+      "config": "MReadyWork-mut-first-target-only-liveness.cfg",
+      "expect": "liveness",
+      "property": "EveryRowSent"
+    },
+    {
+      "config": "MReadyWork-mut-keep-flag-after-pop.cfg",
+      "expect": "violation",
+      "invariant": "NoStrandedWork"
+    },
+    {
+      "config": "MReadyWork-mut-keep-flag-after-pop-liveness.cfg",
+      "expect": "liveness",
+      "property": "EveryRowSent"
+    },
+    {
+      "config": "MReadyWork-mut-no-recheck.cfg",
+      "expect": "violation",
+      "invariant": "NoSleepOverWork"
+    },
+    {
+      "config": "MReadyWork-mut-no-recheck-liveness.cfg",
+      "expect": "liveness",
+      "property": "EveryRowSent"
+    }
+  ]
+}

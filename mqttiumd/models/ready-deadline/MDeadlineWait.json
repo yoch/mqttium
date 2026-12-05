@@ -1,0 +1,93 @@
+{
+  "module": "MDeadlineWait.tla",
+  "status": "specification",
+  "summary": "A thread that sleeps until an event or until D (the coordinator's served loop: turn_at, after_pass, Wake::wait_from): obligations with due times on a logical clock are armed, moved earlier and cancelled by the thread's own steps (Runtime::timers, a cancelled token left to fire and be ignored) or published by another thread, which then signals; a pass fires at most Budget due tokens; inputs wait for a resource another thread releases. Safety: asleep, D is at most the earliest live due time computed from the obligations (DeadlineBound), and work that could run now is never slept over past the current time (NoSleepOverRunnable). The current decision (wait after a pass without progress, or settled; D = min(timers, tick)) with an infinite cap keeps its counterexample, a no-progress pass leaving inputs behind a full resource whose release signals nobody, for safety and progress; with the tick it satisfies progress (the tick hides it); with no such resource it satisfies both safety invariants. The repaired decision (run again while work is runnable, else D = min(timers) with no cap, the resource's release signalling the Wake) passes safety and progress; two mutants (a remote obligation published without a signal, a signal flag set without notifying the sleeper) violate DeadlineBound and progress.",
+  "issues": [
+    648
+  ],
+  "tests": [],
+  "configs": [
+    {
+      "config": "MDeadlineWait-repaired-safety.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable"
+      ]
+    },
+    {
+      "config": "MDeadlineWait-repaired-safety-two-locals.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable"
+      ]
+    },
+    {
+      "config": "MDeadlineWait-repaired-liveness.cfg",
+      "expect": "pass",
+      "property": "Progress"
+    },
+    {
+      "config": "MDeadlineWait-current-infinite-cap.cfg",
+      "expect": "violation",
+      "invariant": "NoSleepOverRunnable"
+    },
+    {
+      "config": "MDeadlineWait-current-infinite-cap-liveness.cfg",
+      "expect": "liveness",
+      "property": "Progress"
+    },
+    {
+      "config": "MDeadlineWait-current-ticked-liveness.cfg",
+      "expect": "pass",
+      "property": "Progress"
+    },
+    {
+      "config": "MDeadlineWait-current-deadlines.cfg",
+      "expect": "pass",
+      "invariants": [
+        "TypeOK",
+        "DeadlineBound",
+        "NoSleepOverRunnable"
+      ]
+    },
+    {
+      "config": "MDeadlineWait-reach-earlier-while-asleep.cfg",
+      "expect": "violation",
+      "invariant": "NoEarlierWhileAsleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-indefinite-idle.cfg",
+      "expect": "violation",
+      "invariant": "NoIndefiniteIdleWitness"
+    },
+    {
+      "config": "MDeadlineWait-reach-blocked-sleep.cfg",
+      "expect": "violation",
+      "invariant": "NoBlockedSleepWitness"
+    },
+    {
+      "config": "MDeadlineWait-mut-earlier-no-wake.cfg",
+      "expect": "violation",
+      "invariant": "DeadlineBound"
+    },
+    {
+      "config": "MDeadlineWait-mut-earlier-no-wake-liveness.cfg",
+      "expect": "liveness",
+      "property": "Progress"
+    },
+    {
+      "config": "MDeadlineWait-mut-flag-no-notify.cfg",
+      "expect": "violation",
+      "invariant": "DeadlineBound"
+    },
+    {
+      "config": "MDeadlineWait-mut-flag-no-notify-liveness.cfg",
+      "expect": "liveness",
+      "property": "Progress"
+    }
+  ]
+}
