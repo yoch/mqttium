@@ -1286,7 +1286,9 @@ impl WriterStart {
             return Ok(());
         };
         loop {
-            match writer.turn() {
+            let turn = writer.turn();
+            writer.announce_cancel();
+            match turn {
                 WriterTurn::Again => {}
                 WriterTurn::Wait { timeout, .. } => {
                     writer.requests.wait(timeout);
@@ -1357,6 +1359,7 @@ impl WriterStart {
             deferred_reads: Vec::new(),
             rx_buf: VecDeque::new(),
             shard_rr: 0,
+            cancel_announced: false,
             #[cfg(feature = "test-hooks")]
             duplicate_control: None,
         })
@@ -1403,6 +1406,8 @@ pub(crate) struct WriterLoop {
     deferred_reads: Vec<(usize, EffectId, Effect)>,
     rx_buf: VecDeque<Request>,
     shard_rr: usize,
+    /// The coordinator was signalled for the cancel flag (`announce_cancel`).
+    cancel_announced: bool,
     #[cfg(feature = "test-hooks")]
     duplicate_control: Option<ControlResponse>,
 }
@@ -1434,6 +1439,17 @@ impl WriterLoop {
         command: mqttiumd_store_api::AdminCommand,
     ) -> Result<mqttiumd_store_api::AdminDone, mqttiumd_store_api::AdminRefused> {
         self.store.admin(command)
+    }
+
+    /// After a pass: a cancel flag this writer finds set for the first
+    /// time, which a failure of its own may have set, signals the
+    /// coordinator, which reads the flag only once awake. A flag the
+    /// coordinator set costs it one spurious wake-up.
+    pub(crate) fn announce_cancel(&mut self) {
+        if !self.cancel_announced && self.cancel.load(Ordering::Relaxed) {
+            self.cancel_announced = true;
+            self.lanes[0].wake.wake();
+        }
     }
 
     /// One pass of the writer's loop. It never blocks on its lanes: where
