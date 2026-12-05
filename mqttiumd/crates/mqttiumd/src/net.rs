@@ -1010,6 +1010,10 @@ pub(super) struct ConnCore {
     pub(super) cancelled: AtomicBool,
     closing: AtomicBool,
     outgoing_waiter: AtomicBool,
+    /// The coordinator offered a frame to the full output queue: the next
+    /// take that leaves a place signals it (`mark_active`), whether or not
+    /// the frames taken report their write.
+    coordinator_waiter: AtomicBool,
     activity: AtomicBool,
     in_pending: AtomicBool,
     // Slots held by the coordinator until it consumes or returns the batch.
@@ -1401,6 +1405,7 @@ impl ConnCore {
             cancelled: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             outgoing_waiter: AtomicBool::new(false),
+            coordinator_waiter: AtomicBool::new(false),
             activity: AtomicBool::new(initial_activity),
             in_pending: AtomicBool::new(false),
             incoming_borrowed: AtomicU8::new(0),
@@ -1712,6 +1717,8 @@ impl ConnCore {
             });
             if producer == Producer::Shard {
                 self.outgoing_waiter.store(true, Ordering::Release);
+            } else {
+                self.coordinator_waiter.store(true, Ordering::Release);
             }
             #[cfg(test)]
             if let Some(held) = state.held.as_mut()
@@ -1944,9 +1951,15 @@ impl ConnCore {
             && state.queue.len() < OUTPUT_SLOTS
             && self.outgoing_waiter.load(Ordering::Acquire)
             && self.outgoing_waiter.swap(false, Ordering::AcqRel);
+        let wake_coordinator = state.queue.len() < OUTPUT_SLOTS
+            && self.coordinator_waiter.load(Ordering::Acquire)
+            && self.coordinator_waiter.swap(false, Ordering::AcqRel);
         drop(state);
         if wake_shard && let Some(route) = self.shard_route.get() {
             route.inbox.wake();
+        }
+        if wake_coordinator {
+            self.mark_active();
         }
         #[cfg(test)]
         self.changed.notify_one();
