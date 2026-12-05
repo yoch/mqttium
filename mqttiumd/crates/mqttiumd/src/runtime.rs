@@ -5056,6 +5056,11 @@ impl Runtime<'_> {
     /// flight, a page waiting). The first session that breaks it, with its
     /// connection and its first queued row. With delivery shards the
     /// shards own the work turns (`DeliveryShard::stranded_work`). Tests.
+    ///
+    /// A turn is read where it waits (a lane, `pending_work`), never from
+    /// the once-only flag `queued_work_sessions`: a flag left set with no
+    /// turn behind it is the stranding itself (model `MReadyWork`,
+    /// `TurnForReadyWork`).
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
         if self.shards.is_some() {
@@ -5080,12 +5085,16 @@ impl Runtime<'_> {
             #[cfg(not(feature = "test-hooks"))]
             let held_page = false;
             let woken = held_page
-                || self.queued_work_sessions.contains(&session)
-                || self.pending_work_set.contains(&session)
+                || self.pending_work.contains(&session)
                 || self.work_reads.values().any(|s| *s == session)
-                || self.parked_pages.iter().chain(self.inputs.iter()).any(|input| {
-                    matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
-                });
+                || self
+                    .parked_pages
+                    .iter()
+                    .chain(self.inputs.iter())
+                    .chain(self.deferred_inputs.iter())
+                    .any(|input| {
+                        matches!(input, Input::WorkPage { session: s, .. } | Input::WorkAvailable { session: s } if *s == session)
+                    });
             if !woken {
                 return Some(format!(
                     "session {} on connection {} has ready work (first queued row {:?}) and no work turn or wake",

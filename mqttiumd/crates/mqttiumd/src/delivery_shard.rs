@@ -2200,7 +2200,8 @@ impl DeliveryShardWorker {
 
     /// `Runtime::stranded_work` for the sessions of this shard: a
     /// connected session with ready work has a work turn queued or a wake
-    /// pending (a read of its work in flight, a page waiting). Tests.
+    /// pending (a read of its work in flight, a page waiting). The turn is
+    /// read in the lanes, never from the once-only flag. Tests.
     #[cfg(test)]
     pub(crate) fn stranded_work(&self) -> Option<String> {
         for (session, _) in self.sessions.iter() {
@@ -2211,8 +2212,7 @@ impl DeliveryShardWorker {
             if !self.owner.has_ready_work(session) {
                 continue;
             }
-            let woken = self.queued_work_sessions.contains(&session)
-                || self.work_reads.values().any(|s| *s == session)
+            let woken = self.work_reads.values().any(|s| *s == session)
                 || self
                     .parked_pages
                     .iter()
