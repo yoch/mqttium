@@ -315,6 +315,14 @@ struct Shared {
     owing: AtomicBool,
     /// The thread left its loop: nothing queued from now on is served.
     dead: AtomicBool,
+    /// Tests: the bound of the blocking wait in progress, `Some(None)` for
+    /// one only an event ends.
+    #[cfg(test)]
+    blocked: Mutex<Option<Option<Duration>>>,
+    /// Tests: the blocking waits so far (bound; ended by an event or a
+    /// wake-up, otherwise by the bound), oldest first.
+    #[cfg(test)]
+    waits: Mutex<Vec<crate::wake::WaitRecord>>,
 }
 
 impl Shared {
@@ -327,6 +335,10 @@ impl Shared {
             held: AtomicBool::new(false),
             owing: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            #[cfg(test)]
+            blocked: Mutex::new(None),
+            #[cfg(test)]
+            waits: Mutex::new(Vec::new()),
         }
     }
 
@@ -407,9 +419,43 @@ impl Shared {
         self.sleeping.store(true, Ordering::SeqCst);
         let pending = self.queue.lock().map_or(true, |queue| !queue.is_empty()) || also();
         let timeout = if pending { Duration::ZERO } else { timeout };
+        #[cfg(test)]
+        let bound = (!timeout.is_zero()).then_some(Some(timeout));
+        #[cfg(test)]
+        self.record_blocked(bound);
         let polled = poll.poll(events, Some(timeout));
         self.sleeping.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        self.record_woken(bound, events);
         polled
+    }
+
+    /// Tests: the wait about to block, if it blocks (`bound` is `None` for
+    /// a poll that does not).
+    #[cfg(test)]
+    fn record_blocked(&self, bound: Option<Option<Duration>>) {
+        if bound.is_some() {
+            *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = bound;
+        }
+    }
+
+    /// Tests: the blocking wait ended; an event or a wake-up ended it when
+    /// the poll reported one.
+    #[cfg(test)]
+    fn record_woken(&self, bound: Option<Option<Duration>>, events: &Events) {
+        let Some(bound) = bound else {
+            return;
+        };
+        *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut waits = self.waits.lock().unwrap_or_else(|e| e.into_inner());
+        if waits.len() == 64 {
+            waits.remove(0);
+        }
+        waits.push(crate::wake::WaitRecord {
+            thread: thread::current().name().map(str::to_owned),
+            bound,
+            signalled: !events.is_empty(),
+        });
     }
 
     /// A poll that does not block: `sleeping` stays clear, so a producer
@@ -1997,6 +2043,209 @@ mod tests {
             !inline_installed(),
             "the owner still holds a loop that no longer polls"
         );
+    }
+
+    /// Tests a reactor thread that blocks: waits up to 5 s for it to enter a
+    /// blocking wait and returns that wait's bound (`None`: only an event
+    /// ends it).
+    fn blocked_bound(shared: &Shared) -> Option<Duration> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(bound) = *shared.blocked.lock().unwrap() {
+                return bound;
+            }
+            assert!(Instant::now() < deadline, "the reactor never blocked");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Waits up to 5 s for `done`.
+    fn within_patience(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A reactor with nothing ready and no task holding a deadline waits
+    /// for an event only: no rest wake-up.
+    #[test]
+    fn a_silent_reactor_waits_for_an_event_only() {
+        let pool = Reactors::new(1).unwrap();
+        let shared = pool.threads[0].0.clone();
+        assert_eq!(
+            blocked_bound(&shared),
+            None,
+            "an empty reactor wakes on a timer"
+        );
+        let fixture = echo(&pool);
+        within_patience("the new task never ran", || {
+            fixture.turns.load(Ordering::SeqCst) > 0
+        });
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            blocked_bound(&shared),
+            None,
+            "a reactor whose task rests wakes on a timer"
+        );
+    }
+
+    /// Writes what the test queued for it, as a connection's output queue
+    /// is written; ends `cancelled` once the test cancels it, as
+    /// `Connection::close` cancels a task.
+    struct Probe {
+        stream: TcpStream,
+        out: Arc<Mutex<Vec<u8>>>,
+        cancelled: Arc<AtomicBool>,
+        turns: Arc<AtomicUsize>,
+        ended: mpsc::Sender<&'static str>,
+    }
+
+    impl Driven for Probe {
+        fn descriptor(&self) -> RawFd {
+            self.stream.as_raw_fd()
+        }
+        fn turn(
+            &mut self,
+            _scratch: &mut super::super::ReactorScratch,
+        ) -> Result<Turn, &'static str> {
+            self.turns.fetch_add(1, Ordering::SeqCst);
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Err("cancelled");
+            }
+            let out = std::mem::take(&mut *self.out.lock().unwrap());
+            if out.is_empty() {
+                return Ok(Turn::default());
+            }
+            self.stream.write_all(&out).map_err(|_| "write")?;
+            Ok(Turn {
+                progress: true,
+                waiting: false,
+            })
+        }
+        fn finish(self: Box<Self>, code: &'static str) {
+            let _ = self.ended.send(code);
+        }
+    }
+
+    struct ProbeFixture {
+        peer: TcpStream,
+        link: Arc<Link>,
+        out: Arc<Mutex<Vec<u8>>>,
+        cancelled: Arc<AtomicBool>,
+        turns: Arc<AtomicUsize>,
+        ended: mpsc::Receiver<&'static str>,
+    }
+
+    /// A probe registered with `pool`, once its first turn ran and its
+    /// reactor blocks again.
+    fn probe(pool: &Reactors) -> ProbeFixture {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let (sender, ended) = mpsc::channel();
+        let fixture = ProbeFixture {
+            peer,
+            link: pool.link(Wake::new()),
+            out: Arc::default(),
+            cancelled: Arc::default(),
+            turns: Arc::default(),
+            ended,
+        };
+        pool.register(
+            &fixture.link,
+            Box::new(Probe {
+                stream,
+                out: fixture.out.clone(),
+                cancelled: fixture.cancelled.clone(),
+                turns: fixture.turns.clone(),
+                ended: sender,
+            }),
+        );
+        within_patience("the new task never ran", || {
+            fixture.turns.load(Ordering::SeqCst) > 0
+        });
+        fixture
+    }
+
+    /// The reactor of `pool` blocks with its tasks at rest: `blocked`
+    /// is cleared and set again by a wait that began after them.
+    fn silent(pool: &Reactors) {
+        let shared = &pool.threads[0].0;
+        thread::sleep(Duration::from_millis(20));
+        let _ = blocked_bound(shared);
+    }
+
+    /// A new connection wakes a reactor that sleeps for an event only.
+    #[test]
+    fn a_registration_wakes_a_silent_reactor() {
+        let pool = Reactors::new(1).unwrap();
+        silent(&pool);
+        let fixture = probe(&pool);
+        assert!(!fixture.link.is_finished());
+    }
+
+    /// A run the core asks for (a frame published, a credit returned, a
+    /// value taken from a lane the task found full) wakes a silent reactor.
+    #[test]
+    fn a_core_signal_wakes_a_silent_reactor() {
+        let pool = Reactors::new(1).unwrap();
+        let fixture = probe(&pool);
+        silent(&pool);
+        let before = fixture.turns.load(Ordering::SeqCst);
+        fixture.link.notify();
+        within_patience("a notification left the task unrun", || {
+            fixture.turns.load(Ordering::SeqCst) > before
+        });
+        silent(&pool);
+        let before = fixture.turns.load(Ordering::SeqCst);
+        fixture.link.owe();
+        fixture.link.consumed();
+        within_patience("a consumed value left the owing task unrun", || {
+            fixture.turns.load(Ordering::SeqCst) > before
+        });
+    }
+
+    /// An output enqueue, which notifies the task after it queued its
+    /// bytes, wakes a silent reactor: the bytes reach the peer.
+    #[test]
+    fn an_output_enqueue_wakes_a_silent_reactor() {
+        let pool = Reactors::new(1).unwrap();
+        let mut fixture = probe(&pool);
+        silent(&pool);
+        fixture.out.lock().unwrap().extend_from_slice(b"out");
+        fixture.link.notify();
+        let mut read = [0u8; 3];
+        fixture.peer.read_exact(&mut read).unwrap();
+        assert_eq!(&read, b"out");
+    }
+
+    /// A cancellation wakes a silent reactor: a cancelled task, notified as
+    /// `Connection::close` notifies it, ends; a dropped pool, which stops
+    /// its threads, finishes the task of a sleeping one.
+    #[test]
+    fn a_cancellation_wakes_a_silent_reactor() {
+        let pool = Reactors::new(1).unwrap();
+        let fixture = probe(&pool);
+        silent(&pool);
+        fixture.cancelled.store(true, Ordering::SeqCst);
+        fixture.link.notify();
+        assert_eq!(
+            fixture.ended.recv_timeout(Duration::from_secs(5)),
+            Ok("cancelled")
+        );
+        within_patience("the cancelled task's link never finished", || {
+            fixture.link.is_finished()
+        });
+        let other = probe(&pool);
+        silent(&pool);
+        let started = Instant::now();
+        drop(pool);
+        assert_eq!(other.ended.try_recv(), Ok("cancelled"));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// Single-owner mode: a stop raised while the owner sleeps in its
