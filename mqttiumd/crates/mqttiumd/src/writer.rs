@@ -1521,6 +1521,9 @@ impl WriterLoop {
         let mut stalled = false;
         let mut bound = idle;
         let mut any_control_pending = false;
+        // A budget of this pass ended with work perhaps still queued:
+        // its signal may be spent, so another pass follows, never a wait.
+        let mut more = false;
         let mut idle_turn = true;
         for (idx, lane) in lanes.iter_mut().enumerate() {
             let mut woke = false;
@@ -1608,12 +1611,21 @@ impl WriterLoop {
         // batch into one atomic store.apply_group transaction
         // (reserve R4 / MSessionOpenBatch). An answer the owner
         // has no room for waits in `pending_control` and stops the
-        // lane until the next pass.
+        // lane until the next pass. A lane that spends its budget asks
+        // for another pass: what it left queued may have spent its
+        // signal before this pass.
         for (idx, lane) in lanes.iter_mut().enumerate() {
-            for _ in 0..CONTROL_QUEUE {
+            let mut budget = CONTROL_QUEUE;
+            loop {
                 if lane.closed || !lane.pending_control.is_empty() {
                     break;
                 }
+                if budget == 0 {
+                    any_control_pending = true;
+                    more = true;
+                    break;
+                }
+                budget -= 1;
                 let next_req = if let Some(staged) = lane.staged_control.take() {
                     Ok(staged)
                 } else {
@@ -1816,6 +1828,7 @@ impl WriterLoop {
                 any_control_pending = true;
             }
         }
+        let mut waits = false;
         if !*stopping && (lanes.len() > 1 || lanes[0].pending.is_empty()) {
             // Consecutive Persist commands across all owners commit
             // as one group transaction. Read-only LoadWork requests
@@ -2037,30 +2050,33 @@ impl WriterLoop {
                 }
                 None => {}
             }
-            if !*stopping {
-                let _ = store.maybe_snapshot(events, false);
-                // Owed later, if at all: this pass took what was due.
-                let owed = store
-                    .snapshot_due()
-                    .map(|due| due.saturating_duration_since(crate::mono::now()));
-                bound = match (bound, owed) {
-                    (Some(bound), Some(owed)) => Some(bound.min(owed)),
-                    (bound, owed) => bound.or(owed),
-                };
-            }
             if coord_closed && lanes[0].pending.is_empty() {
                 return WriterTurn::Exit(store.maybe_snapshot(events, true));
             }
             // All request lanes signal `requests`. Any reply produced
             // in this turn is published on the next loop pass before waiting.
-            if idle_turn && !coord_closed && !any_control_pending && !stalled {
-                return WriterTurn::Wait {
-                    timeout: bound,
-                    stalled: false,
-                };
-            }
+            waits = idle_turn && !coord_closed && !any_control_pending && !stalled;
         }
-        if stalled && idle_turn {
+        // The snapshot is scheduled whether or not the ordinary lanes
+        // were served: a parked answer does not postpone it.
+        if !*stopping {
+            let _ = store.maybe_snapshot(events, false);
+            // Owed later, if at all: this pass took what was due.
+            let owed = store
+                .snapshot_due()
+                .map(|due| due.saturating_duration_since(crate::mono::now()));
+            bound = match (bound, owed) {
+                (Some(bound), Some(owed)) => Some(bound.min(owed)),
+                (bound, owed) => bound.or(owed),
+            };
+        }
+        if waits {
+            return WriterTurn::Wait {
+                timeout: bound,
+                stalled: false,
+            };
+        }
+        if stalled && idle_turn && !more {
             // A request of another, unblocked owner wakes the writer at
             // once (D8), and so does the place the stalled owner frees.
             return WriterTurn::Wait {
