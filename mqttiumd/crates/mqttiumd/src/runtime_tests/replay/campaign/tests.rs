@@ -1074,3 +1074,41 @@ fn a_work_flag_left_set_with_no_turn_behind_it_is_reported_as_stranded() {
         );
     }
 }
+
+/// How the coordinator's waits ended up in the uncapped mode
+/// (`UNCAPPED_IDLE`): for each family, K = 0, with and without faults,
+/// the seeds `MQTTIUMD_CAMPAIGN_SEEDS` (`0..20` by default), the waits
+/// with no time bound and those the tick or a core deadline bounded.
+#[test]
+#[ignore = "a measure of the uncapped mode's reach, run on demand"]
+fn uncapped_wait_counts() {
+    let seeds = std::env::var("MQTTIUMD_CAMPAIGN_SEEDS").unwrap_or_else(|_| "0..20".into());
+    let (a, b) = seeds.split_once("..").expect("a..b");
+    let seeds = a.parse::<u64>().unwrap()..b.parse::<u64>().unwrap();
+    let previous = crate::runtime::UNCAPPED_IDLE.with(|uncapped| uncapped.replace(true));
+    crate::runtime::WAIT_BOUNDS.with(|bounds| bounds.borrow_mut().clear());
+    for family in FAMILIES {
+        for faults in [false, true] {
+            let (mut unbounded, mut bounded) = (0usize, 0usize);
+            for seed in seeds.clone() {
+                let outcome = run_seed(spec(family, 0, faults), seed, Mutant::None);
+                for text in &outcome.executed {
+                    for line in text.lines().filter(|line| line.starts_with("coord #")) {
+                        if line.ends_with("wait for a signal") {
+                            unbounded += 1;
+                        } else if line.contains(" wait ") || line.contains("# wait ") {
+                            bounded += 1;
+                        }
+                    }
+                }
+            }
+            let bounds = crate::runtime::WAIT_BOUNDS
+                .with(|bounds| std::mem::take(&mut *bounds.borrow_mut()));
+            eprintln!(
+                "{} faults={faults}: {unbounded} waits with no time bound, {bounded} bounded; decisions by bound {bounds:?}",
+                family.name()
+            );
+        }
+    }
+    crate::runtime::UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
+}

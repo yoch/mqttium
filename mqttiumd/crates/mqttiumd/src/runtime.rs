@@ -120,14 +120,15 @@ impl PassEnd {
     pub(crate) fn timeout(self, now: Instant) -> Option<Duration> {
         match self {
             Self::Again(_) => None,
-            Self::WaitFor(_, until) | Self::WaitUntil(until) => Some(
-                until.map_or(Duration::MAX, |until| until.saturating_duration_since(now)),
-            ),
+            Self::WaitFor(_, until) | Self::WaitUntil(until) => {
+                Some(until.map_or(Duration::MAX, |until| until.saturating_duration_since(now)))
+            }
         }
     }
 
     /// The instant the wait ends without a signal; `None` for another pass
-    /// or for a wait only a signal ends.
+    /// or for a wait only a signal ends. Tests.
+    #[cfg(test)]
     pub(crate) fn until(self) -> Option<Instant> {
         match self {
             Self::Again(_) => None,
@@ -191,6 +192,11 @@ thread_local! {
     /// tests of that mode.
     pub(crate) static UNCAPPED_IDLE: std::cell::Cell<bool> =
         std::cell::Cell::new(std::env::var_os("MQTTIUMD_UNCAPPED_IDLE").is_some_and(|v| v == "1"));
+    /// In the uncapped mode, the waits of this thread's coordinators by
+    /// what bounded them: the obligation that kept the tick, `deadline`
+    /// for a core deadline alone, `signal` for none.
+    pub(crate) static WAIT_BOUNDS: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// Whether the coordinator of this thread skips a message-expiry sweep
     /// its store reports empty, as the product does: set only by the tests
     /// of that decision. Other tests keep every sweep.
@@ -1654,6 +1660,15 @@ impl Runtime<'_> {
             return PassEnd::Again(Runnable::Untried);
         }
         let until = self.wait_until(now);
+        #[cfg(test)]
+        if UNCAPPED_IDLE.with(std::cell::Cell::get) {
+            let bound = match (self.tick_obligation(), until) {
+                (Some(obligation), _) => obligation,
+                (None, Some(_)) => "deadline",
+                (None, None) => "signal",
+            };
+            WAIT_BOUNDS.with(|bounds| *bounds.borrow_mut().entry(bound).or_default() += 1);
+        }
         match self.remainder() {
             Some(blocked) => PassEnd::WaitFor(blocked, until),
             None => PassEnd::WaitUntil(until),
@@ -1714,84 +1729,178 @@ impl Runtime<'_> {
     /// earliest core deadline, and the tick while it applies.
     fn wait_until(&self, now: Instant) -> Option<Instant> {
         let due = self.timers.values().min().copied();
-        let capped = self.tick_cap().and_then(|cap| now.checked_add(cap));
-        match (due, capped) {
-            (Some(due), Some(capped)) => Some(due.min(capped)),
-            (due, capped) => due.or(capped),
+        match (due, self.tick_bound(now)) {
+            (Some(due), Some(ticked)) => Some(due.min(ticked)),
+            (due, ticked) => due.or(ticked),
         }
     }
 
     /// The bound of a wait for the work only a tick of the clock finds:
     /// the file-polled test controls (1 ms), and the 20 ms tick for the
     /// obligations no producer announces yet (connection deadlines, Keep
-    /// Alive, the expiry scans, the Will barriers, receipt maintenance).
-    /// The product always applies the tick; a test that removes it applies
-    /// it only while such an obligation is live (`tick_obligation`).
-    fn tick_cap(&self) -> Option<Duration> {
+    /// Alive, the expiry scans, the Will discovery and barriers, receipt
+    /// maintenance). The product always applies the tick; a test that
+    /// removes it waits until the earliest live obligation is due
+    /// (`tick_obligations`), and without a bound when none is live.
+    fn tick_bound(&self, now: Instant) -> Option<Instant> {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
-            return Some(Duration::from_millis(1));
+            return now.checked_add(Duration::from_millis(1));
         }
         #[cfg(test)]
-        if UNCAPPED_IDLE.with(std::cell::Cell::get) && self.tick_obligation().is_none() {
-            return None;
+        if UNCAPPED_IDLE.with(std::cell::Cell::get) {
+            return self
+                .tick_obligations(now)
+                .into_iter()
+                .map(|(_, due)| due)
+                .min();
         }
-        Some(IDLE_TICK)
+        now.checked_add(IDLE_TICK)
     }
 
-    /// The first live obligation of the coordinator that only a tick of
-    /// the clock discovers today, by name: `None` when every wait is for
-    /// an event or a core deadline (`Runtime::timers`). Left out: idle
-    /// queue shrinking (`shrink_due`, memory only, no protocol outcome),
-    /// the counters summary (`COUNTERS_INTERVAL`, a record), and the
-    /// message clock's refresh (read before a step that needs it).
+    /// The first live obligation of `tick_obligations`, by name.
     #[cfg(test)]
     pub(super) fn tick_obligation(&self) -> Option<&'static str> {
+        self.tick_obligations(crate::mono::now())
+            .first()
+            .map(|(name, _)| *name)
+    }
+
+    /// The live obligations of the coordinator that only a tick of the
+    /// clock discovers today, each with the instant a pass would act on
+    /// it: exact for the scans every pass makes (a Will discovery owed, a
+    /// Will barrier's retry, a message-expiry sweep owed, receipt
+    /// maintenance), one tick from `now` for the rest (Keep Alive, a
+    /// connection not yet established or closing, a deferred
+    /// publication, a capacity wait, session expiry, a direct store's
+    /// snapshot), and for a scan already due that the pass did not take.
+    /// Empty when every wait is for an event or a core deadline
+    /// (`Runtime::timers`). Left out: idle queue shrinking (`shrink_due`,
+    /// memory only, no protocol outcome), the counters summary
+    /// (`COUNTERS_INTERVAL`, a record), and the message clock's refresh
+    /// (read before the step that needs it).
+    #[cfg(test)]
+    pub(super) fn tick_obligations(&self, now: Instant) -> Vec<(&'static str, Instant)> {
+        let tick = now + IDLE_TICK;
+        let scan = |at: Instant| if at > now { at } else { tick };
+        let mut live = Vec::new();
         if !self.keep_alive_due.is_empty() {
-            return Some("keep_alive");
+            live.push(("keep_alive", tick));
         }
         for peer in self.peers.values() {
             if peer.closing().is_some() {
-                return Some("close_flush");
-            }
-            if peer.pending || !peer.connected {
-                return Some("connect_deadline");
-            }
-            if peer.deferred_publish().is_some() {
-                return Some("deferred_publish");
+                live.push(("close_flush", tick));
+            } else if peer.pending || !peer.connected {
+                live.push(("connect_deadline", tick));
+            } else if peer.deferred_publish().is_some() {
+                live.push(("deferred_publish", tick));
             }
         }
         if self.capacity_waiters != 0 {
-            return Some("capacity_wait");
+            live.push(("capacity_wait", tick));
         }
         if !self.expiry_timers.is_empty() {
-            return Some("session_expiry");
+            live.push(("session_expiry", tick));
         }
-        if self.message_expiry_request.is_some()
-            || self.message_expiry_after.is_some()
-            || self.owner.has_expiring_messages()
-            || !self.writer.skip_empty_message_expiry_sweep()
+        // A sweep in flight or a page to apply waits for an answer or an
+        // input; one owed is asked 100 ms after the last.
+        if self.message_expiry_request.is_none()
+            && self.message_expiry_input.is_none()
+            && (self.message_expiry_after.is_some()
+                || self.owner.has_expiring_messages()
+                || !self.writer.skip_empty_message_expiry_sweep())
         {
-            return Some("message_expiry");
+            live.push((
+                "message_expiry",
+                scan(self.message_expiry_scan + Duration::from_millis(100)),
+            ));
         }
-        // A Will barrier still blocked retries 100 ms later; one sent, or
-        // waiting for the connection it takes over, waits for an event.
-        let now = crate::mono::now();
         if self.owner.will_discovery_owed()
-            || self
-                .will_connects
-                .values()
-                .any(|pending| !pending.awaiting && pending.retry_at > now)
+            && !self
+                .control_inputs
+                .iter()
+                .chain(self.inputs.iter())
+                .any(|input| matches!(input, Input::DiscoverWills))
         {
-            return Some("will");
+            live.push((
+                "will_discovery",
+                scan(self.last_will_scan + Duration::from_millis(100)),
+            ));
+        }
+        // A Will barrier still blocked retries at its instant; one sent,
+        // or waiting for the connection it takes over, waits for an event.
+        if let Some(retry) = self
+            .will_connects
+            .values()
+            .filter(|pending| !pending.awaiting && pending.retry_at > now)
+            .map(|pending| pending.retry_at)
+            .min()
+        {
+            live.push(("will_barrier", retry));
         }
         if self.maintenance_needed {
-            return Some("maintenance");
+            live.push(("maintenance", scan(self.last_maintenance_flush + IDLE_TICK)));
         }
         if self.writer.is_direct() {
-            return Some("direct_snapshot");
+            live.push(("direct_snapshot", tick));
         }
-        None
+        live
+    }
+
+    /// What the coordinator holds at rest, for the report of a replay that
+    /// found nothing enabled: its lanes, its outbox and retained output,
+    /// the connections it keeps visiting, its timers, the end its last
+    /// pass would take and each connection's state. Tests.
+    #[cfg(test)]
+    pub(crate) fn rest_report(&self) -> String {
+        let now = crate::mono::now();
+        let peers: Vec<String> = self
+            .peers
+            .iter()
+            .map(|(generation, peer)| {
+                format!(
+                    "{}: connected={} pending={} closing={:?} cold={} incoming={} outgoing={:?} session={:?}",
+                    generation.get(),
+                    peer.connected,
+                    peer.pending,
+                    peer.closing().map(|(code, _)| code),
+                    peer.cold.is_some(),
+                    peer.io.has_pending_incoming(),
+                    peer.io.queued_first_bytes(),
+                    peer.session.map(|session| session.get()),
+                )
+            })
+            .collect();
+        format!(
+            "inputs={:?} acks={:?} control={:?} closing={:?} terminal={:?} expiry={:?} message_expiry={:?} deferred={:?} retries={} pending_work={:?} parked_pages={} outbox={} retained_output_empty={} pending_peers={:?} will_connects={} results_pending={} timers={:?} refused_since_progress={} end={:?} tick={:?} peers=[{}]",
+            self.inputs,
+            self.ack_inputs,
+            self.control_inputs,
+            self.closing_inputs,
+            self.terminal_inputs,
+            self.expiry_inputs,
+            self.message_expiry_input,
+            self.deferred_inputs,
+            self.deferred_retries,
+            self.pending_work,
+            self.parked_pages.len(),
+            self.owner.outbox().len(),
+            self.retained_output.is_empty(),
+            self.pending_peers
+                .iter()
+                .map(|g| g.get())
+                .collect::<Vec<_>>(),
+            self.will_connects.len(),
+            self.writer.results_pending(),
+            self.timers
+                .values()
+                .map(|due| due.saturating_duration_since(now))
+                .collect::<Vec<_>>(),
+            self.refused_since_progress,
+            self.after_pass(true, true, now),
+            self.tick_obligation(),
+            peers.join("; "),
+        )
     }
 
     /// How long the single-owner loop's `epoll_wait` may block after a

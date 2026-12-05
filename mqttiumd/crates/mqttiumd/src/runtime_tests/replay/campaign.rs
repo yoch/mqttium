@@ -2702,6 +2702,10 @@ pub(super) struct Generator {
     stop_rng: Rng,
     /// The stop shape placed, recorded at the next decision.
     stop_reached: Option<&'static str>,
+    /// A decision found no candidate because a script passed an op that
+    /// had nothing to do (`Op::Resume` with nothing to resend): its next op
+    /// is a candidate of the next decision.
+    skipped_op: bool,
 }
 
 impl Generator {
@@ -2861,6 +2865,7 @@ impl Generator {
             stop_trigger,
             stop_rng,
             stop_reached: None,
+            skipped_op: false,
         }
     }
 
@@ -3125,6 +3130,7 @@ impl Generator {
                         ],
                         None => {
                             self.pc[index] += 1;
+                            self.skipped_op = true;
                             continue;
                         }
                     }
@@ -3568,7 +3574,17 @@ impl Generator {
             self.idle_advances += 1;
             return advance;
         }
+        // A script that passed an op with nothing to do has its next op
+        // ready: a pause of the schedule lets the next decision offer it.
+        // Without a timed wait to advance to (the coordinator waits for a
+        // signal only), the run would end here as stuck.
+        if std::mem::take(&mut self.skipped_op) {
+            return "settle".into();
+        }
         self.phase = Phase::Done;
+        if let Some(runtime) = world.runtime.as_ref() {
+            eprintln!("stuck: the coordinator holds {}", runtime.rest_report());
+        }
         format!(
             "stuck nothing enabled while {} wait",
             if waiting.is_empty() {
