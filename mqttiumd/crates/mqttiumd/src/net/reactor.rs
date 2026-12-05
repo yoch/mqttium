@@ -308,8 +308,9 @@ struct Shared {
     /// it published: one of the two always sees the other.
     sleeping: AtomicBool,
     waker: Waker,
-    /// A producer serves many lanes in one pass and will wake once.
-    held: AtomicBool,
+    /// The pool of the thread: a producer that holds it (`HOLDING`)
+    /// defers its own kicks to the end of its hold.
+    pool: usize,
     /// A message was queued and its wake-up not given yet.
     owing: AtomicBool,
     /// The thread left its loop: nothing queued from now on is served.
@@ -325,13 +326,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(waker: Waker) -> Self {
+    fn new(waker: Waker, pool: usize) -> Self {
         Self {
+            pool,
             queue: Mutex::new(Vec::new()),
             queued: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             waker,
-            held: AtomicBool::new(false),
             owing: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             #[cfg(test)]
@@ -351,14 +352,16 @@ impl Shared {
             }
             Err(_) => self.queued.store(true, Ordering::Release),
         }
-        // The debt is recorded before the hold is read, and the release
-        // clears the hold before it reads the debt: one of them pays it.
         self.owing.store(true, Ordering::SeqCst);
         // Checked after the push, as the thread sets it before its last
         // sweep: one of the two finds the message.
         if self.dead.load(Ordering::SeqCst) {
             self.abandon();
-        } else if !self.held.load(Ordering::SeqCst) {
+        } else if HOLDING.get() != self.pool {
+            // Only the producer's own hold defers its wake-up, and the
+            // release of that hold, later on this thread, pays it. A hold
+            // of another thread never does: it may last as long as that
+            // thread is held up, and the reactor waits for an event only.
             self.kick();
         }
     }
@@ -475,14 +478,9 @@ impl Shared {
         }
     }
 
-    /// A producer will serve many lanes in one pass (`ProducerHold`).
-    fn hold(&self) {
-        self.held.store(true, Ordering::SeqCst);
-    }
-
-    /// The pass is over (`ProducerRelease`): clear the hold, then kick.
+    /// The pass of a holder is over (`ProducerRelease`): it pays the
+    /// debts its sends left, after them on its own thread.
     fn release(&self) {
-        self.held.store(false, Ordering::SeqCst);
         self.kick();
     }
 
@@ -499,15 +497,32 @@ impl Shared {
     }
 }
 
-/// While it lives, messages to the reactors are queued without a wake-up.
-/// Dropping it wakes each reactor that was sent something meanwhile and
-/// sleeps (`Shared::release`); one that is awake takes its messages as
-/// usual, before it sleeps (`Shared::sleep`).
-pub(crate) struct Held<'a>(&'a Reactors);
+thread_local! {
+    /// The pool whose wake-ups this thread holds (`Reactors::hold`), 0 for
+    /// none: a hold defers the kicks of its own thread only.
+    static HOLDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The identities of the pools; 0 is no pool.
+static POOLS: AtomicUsize = AtomicUsize::new(1);
+
+/// While it lives, the messages this thread sends to the reactors of the
+/// pool are queued without a wake-up; the sends of other threads wake as
+/// usual. Dropping it wakes each reactor that was sent something meanwhile
+/// and sleeps (`Shared::release`); one that is awake takes its messages as
+/// usual, before it sleeps (`Shared::sleep`). It stays on the thread that
+/// took it.
+pub(crate) struct Held<'a> {
+    pool: &'a Reactors,
+    /// The hold this one nests in, restored when it ends.
+    outer: usize,
+    _thread: std::marker::PhantomData<*const ()>,
+}
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        for (shared, _) in &self.0.threads {
+        HOLDING.set(self.outer);
+        for (shared, _) in &self.pool.threads {
             shared.release();
         }
     }
@@ -527,6 +542,8 @@ struct Entry {
 pub struct Reactors {
     threads: Vec<(Arc<Shared>, Option<JoinHandle<()>>)>,
     next: AtomicUsize,
+    /// The identity its threads carry (`Shared::pool`).
+    id: usize,
 }
 
 impl Reactors {
@@ -546,13 +563,14 @@ impl Reactors {
         let mut pool = Self {
             threads: Vec::with_capacity(threads.max(1)),
             next: AtomicUsize::new(0),
+            id: POOLS.fetch_add(1, Ordering::Relaxed),
         };
         for index in 0..threads.max(1) {
             if fail_at == Some(index) {
                 return Err(io::Error::other("reactor start refused"));
             }
             let poll = Poll::new()?;
-            let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?));
+            let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?, pool.id));
             let worker = shared.clone();
             let handle = thread::Builder::new()
                 .name(format!("mqttiumd-io-{index}"))
@@ -589,13 +607,15 @@ impl Reactors {
     /// poll waits in `INLINE_POLL` for the owner (`install_inline`).
     fn new_inline() -> io::Result<Self> {
         let poll = Poll::new()?;
-        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?));
+        let id = POOLS.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER)?, id));
         *INLINE_POLL
             .lock()
             .map_err(|_| io::Error::other("single-owner poll lock"))? = Some(poll);
         Ok(Self {
             threads: vec![(shared, None)],
             next: AtomicUsize::new(0),
+            id,
         })
     }
 
@@ -619,11 +639,14 @@ impl Reactors {
         })
     }
 
+    /// Defers the wake-ups of this thread's sends to the pool until the
+    /// guard drops (`ProducerHold`).
     pub(crate) fn hold(&self) -> Held<'_> {
-        for (shared, _) in &self.threads {
-            shared.hold();
+        Held {
+            pool: self,
+            outer: HOLDING.replace(self.id),
+            _thread: std::marker::PhantomData,
         }
-        Held(self)
     }
 
     pub(crate) fn register(&self, link: &Arc<Link>, task: Box<dyn Driven>) {
@@ -1370,7 +1393,10 @@ thread_local! {
 #[cfg(test)]
 fn install_test_owner() -> Arc<Shared> {
     let poll = Poll::new().unwrap();
-    let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+    let shared = Arc::new(Shared::new(
+        Waker::new(poll.registry(), WAKER).unwrap(),
+        POOLS.fetch_add(1, Ordering::Relaxed),
+    ));
     OWNED.with(|owned| {
         *owned.borrow_mut() = Some(Owned {
             lp: Loop::new(poll),
@@ -1395,7 +1421,10 @@ pub(super) struct InlineHarness {
 impl InlineHarness {
     pub(super) fn new(task: Box<dyn Driven>) -> Self {
         let poll = Poll::new().unwrap();
-        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let shared = Arc::new(Shared::new(
+            Waker::new(poll.registry(), WAKER).unwrap(),
+            POOLS.fetch_add(1, Ordering::Relaxed),
+        ));
         let link = Arc::new(Link {
             shared: shared.clone(),
             wake: Wake::new(),
@@ -1710,7 +1739,10 @@ mod tests {
     #[test]
     fn stale_run_slot_cannot_target_replacement_across_generation_rollover() {
         let poll = Poll::new().unwrap();
-        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let shared = Arc::new(Shared::new(
+            Waker::new(poll.registry(), WAKER).unwrap(),
+            POOLS.fetch_add(1, Ordering::Relaxed),
+        ));
         let mut slots: Vec<Option<Entry>> = Vec::new();
         let mut free: Vec<usize> = Vec::new();
         let mut ready: VecDeque<usize> = VecDeque::new();
@@ -2295,7 +2327,10 @@ mod tests {
     #[test]
     fn a_stop_ends_the_single_owner_wait() {
         let poll = Poll::new().unwrap();
-        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let shared = Arc::new(Shared::new(
+            Waker::new(poll.registry(), WAKER).unwrap(),
+            POOLS.fetch_add(1, Ordering::Relaxed),
+        ));
         let wake = Wake::new();
         let alert = shared.clone();
         wake.set_alert(Arc::new(move || alert.alert()));
@@ -2337,7 +2372,10 @@ mod tests {
     fn an_owner_never_sleeps_through_a_signal_raised_around_its_final_check() {
         let mut poll = Poll::new().unwrap();
         let mut events = Events::with_capacity(8);
-        let shared = Arc::new(Shared::new(Waker::new(poll.registry(), WAKER).unwrap()));
+        let shared = Arc::new(Shared::new(
+            Waker::new(poll.registry(), WAKER).unwrap(),
+            POOLS.fetch_add(1, Ordering::Relaxed),
+        ));
         let wake = Wake::new();
         let alert = shared.clone();
         wake.set_alert(Arc::new(move || alert.alert()));
