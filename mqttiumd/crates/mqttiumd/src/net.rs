@@ -1564,6 +1564,7 @@ impl ConnCore {
         };
         let held = HOLDING_CORE_WAKES.get();
         if held {
+            HAS_HELD_WAKES.set(true);
             CORE_WAKES.with(|cell| {
                 let mut batch = cell.borrow_mut();
                 if let Some((ready, id)) = push_ready {
@@ -3253,13 +3254,26 @@ thread_local! {
     /// Fast-path flag checked by `ConnCore::mark_active` without touching the
     /// `RefCell` when a pass has at most one ready task or runs unheld.
     static HOLDING_CORE_WAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether any publication or wake was buffered into `CORE_WAKES` since
+    /// the last flush, letting `flush_core_wakes` skip `RefCell` borrows on
+    /// empty flushes (such as pure-TLS or non-publishing turns).
+    static HAS_HELD_WAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CORE_WAKES: std::cell::RefCell<CoreWakeBatch> =
         std::cell::RefCell::new(CoreWakeBatch::default());
 }
 
 /// Publishes every buffered connection ID into its `ReadyQueue` strictly
 /// BEFORE signalling any buffered coordinator `Wake`.
-fn flush_core_wakes() {
+#[inline]
+pub(super) fn flush_core_wakes() {
+    if !HAS_HELD_WAKES.replace(false) {
+        return;
+    }
+    flush_core_wakes_slow();
+}
+
+#[inline(never)]
+fn flush_core_wakes_slow() {
     let (primary, extra, wakes) = CORE_WAKES.with(|cell| {
         let mut batch = cell.borrow_mut();
         (
@@ -3335,6 +3349,7 @@ pub(super) fn without_core_wake_hold<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(any(test, debug_assertions))]
 pub(super) fn has_held_core_wakes() -> bool {
     HOLDING_CORE_WAKES.get()
+        || HAS_HELD_WAKES.get()
         || CORE_WAKES.with(|cell| {
             let batch = cell.borrow();
             batch.ready.is_some() || !batch.extra_ready.is_empty() || !batch.wakes.is_empty()
@@ -3395,11 +3410,27 @@ pub(crate) fn hold_wakes() -> Option<reactor::Held<'static>> {
     Reactors::shared().ok().map(Reactors::hold)
 }
 
+/// Whether Linux/Android edge-triggered `EPOLLRDHUP` + `EPOLLPRI` semantics
+/// are available to let plain-TCP tasks rest after a short read without a
+/// confirming `EAGAIN` `recv`.
+const SHORT_RESTS_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
+/// Spawns a plain-TCP connection on the shared reactor pool using the system
+/// clock.
+///
+/// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
+/// receive low-water mark; raising `SO_RCVLOWAT` can suppress edge-triggered
+/// readiness for arrivals smaller than the watermark.
 pub fn spawn(stream: TcpStream) -> io::Result<Connection> {
     let clock = SystemClock::new().map_err(io::Error::other)?;
     spawn_with_clock(stream, Arc::new(clock))
 }
 
+/// Spawns a plain-TCP connection on the shared reactor pool with a custom
+/// `clock`.
+///
+/// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
+/// receive low-water mark.
 pub fn spawn_with_clock(stream: TcpStream, clock: Arc<dyn SessionClock>) -> io::Result<Connection> {
     spawn_with_wake(stream, clock, Wake::new())
 }
@@ -3415,6 +3446,9 @@ fn open(
 }
 
 /// `open`, for a task of `pool`.
+///
+/// Preserves caller socket options other than `TCP_NODELAY` and non-blocking
+/// mode; callers must leave `SO_RCVLOWAT` at its OS default (1 byte).
 fn open_on(
     pool: &Reactors,
     stream: TcpStream,
@@ -3451,6 +3485,9 @@ fn open_on(
 }
 
 /// `wake` is signalled whenever the task publishes towards the core.
+///
+/// Precondition: `stream` must keep the OS default 1-byte `SO_RCVLOWAT`
+/// receive low-water mark.
 pub fn spawn_with_wake(
     stream: TcpStream,
     clock: Arc<dyn SessionClock>,
@@ -3483,7 +3520,7 @@ fn spawn_plain(
         stalled: None,
         active: None,
         read_owed: true,
-        short_rests: true,
+        short_rests: SHORT_RESTS_SUPPORTED,
         #[cfg(test)]
         paused: None,
     };
@@ -4219,6 +4256,9 @@ struct ScratchSource<'a> {
     may_read: bool,
     /// A read of this turn returned EAGAIN: the socket is drained.
     drained: bool,
+    /// A read of this turn hit `Interrupted` or a one-shot `TimedOut`: read
+    /// debt remains owed and the task must retry on the next reactor turn.
+    retry: bool,
 }
 
 impl ScratchSource<'_> {
@@ -4247,10 +4287,10 @@ impl ScratchSource<'_> {
     }
 
     /// One read into the scratch buffer, or into `direct` for a large body,
-    /// unless an earlier read of this turn was short.
+    /// unless an earlier read of this turn was short or needs a retry.
     #[inline]
     fn read(&mut self, partial: bool, direct: Option<&mut [u8]>) -> Result<usize, &'static str> {
-        if self.short || !self.may_read {
+        if self.short || self.retry || !self.may_read {
             return Ok(0);
         }
         let into = match direct {
@@ -4258,10 +4298,20 @@ impl ScratchSource<'_> {
             None => &mut *self.scratch,
         };
         let asked = into.len();
-        let (count, drained) = read_some(self.core, into, partial)?;
-        self.short = count != 0 && count < asked;
-        self.drained |= drained;
-        Ok(count)
+        match read_some(self.core, into, partial)? {
+            ReadSome::Bytes(count) => {
+                self.short = count < asked;
+                Ok(count)
+            }
+            ReadSome::Drained => {
+                self.drained = true;
+                Ok(0)
+            }
+            ReadSome::Retry => {
+                self.retry = true;
+                Ok(0)
+            }
+        }
     }
 }
 
@@ -4291,50 +4341,59 @@ impl Drop for ScratchSource<'_> {
     }
 }
 
-/// One read of a non-blocking socket. Zero means nothing is available now.
-/// One `recv`, and whether it proved the socket drained. Only EAGAIN
-/// (`WouldBlock`) does: a `TimedOut` (a connection the kernel timed out
-/// reports it once, then end of file) returns no data but leaves the read
-/// owed, so that the next turn reads again and sees the end
-/// (`read_owed_is_cleared_by_eagain_only`).
-fn read_some(
-    core: &ConnCore,
-    into: &mut [u8],
-    partial: bool,
-) -> Result<(usize, bool), &'static str> {
-    loop {
-        #[cfg(test)]
-        core.socket_reads.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        let result = match core.scripted_reads.lock().unwrap().pop_front() {
-            Some(ScriptedRead::Interrupted) => Err(io::Error::from(io::ErrorKind::Interrupted)),
-            Some(ScriptedRead::TimedOut) => Err(io::Error::from(io::ErrorKind::TimedOut)),
-            Some(ScriptedRead::AtMost(most)) => {
-                let cap = most.min(into.len());
-                (&core.stream).read(&mut into[..cap])
-            }
-            None => {
-                if let Some((reached, release)) = core.read_hold.lock().unwrap().take() {
-                    let _ = reached.send(());
-                    let _ = release.recv();
-                }
-                (&core.stream).read(into)
-            }
-        };
-        #[cfg(not(test))]
-        let result = (&core.stream).read(into);
-        match result {
-            Ok(0) => {
-                return Err(if partial { "truncated_packet" } else { "eof" });
-            }
-            Ok(count) => {
-                reactor::note_bytes(count);
-                return Ok((count, false));
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if retryable(&error) => return Ok((0, clears_read_debt(&error))),
-            Err(_) => return Err("read_io"),
+/// Result of one non-blocking socket `recv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadSome {
+    /// `count > 0` bytes read from the socket.
+    Bytes(usize),
+    /// `WouldBlock` (`EAGAIN`): the socket is drained, clearing `read_owed`.
+    Drained,
+    /// `Interrupted` or one-shot `TimedOut`: nothing read, read debt remains
+    /// owed, and the task reports progress so the reactor runs the next turn
+    /// within `TURNS` / `BURST_TIME` (observing EOF behind `TimedOut` without
+    /// a new readiness edge and never spinning unboundedly inside one turn).
+    Retry,
+}
+
+/// One `recv` on a non-blocking socket. Only `WouldBlock` (`EAGAIN`) proves the
+/// socket drained (`ReadSome::Drained`). Both `Interrupted` and a one-shot
+/// `TimedOut` (which a kernel-timed-out connection reports once before EOF)
+/// return `ReadSome::Retry` so the next bounded reactor turn retries without
+/// waiting for a new readiness edge (`read_owed_is_cleared_by_eagain_only`).
+fn read_some(core: &ConnCore, into: &mut [u8], partial: bool) -> Result<ReadSome, &'static str> {
+    #[cfg(test)]
+    core.socket_reads.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    let result = match core.scripted_reads.lock().unwrap().pop_front() {
+        Some(ScriptedRead::Interrupted) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+        Some(ScriptedRead::TimedOut) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+        Some(ScriptedRead::AtMost(most)) => {
+            let cap = most.min(into.len());
+            (&core.stream).read(&mut into[..cap])
         }
+        None => {
+            if let Some((reached, release)) = core.read_hold.lock().unwrap().take() {
+                let _ = reached.send(());
+                let _ = release.recv();
+            }
+            (&core.stream).read(into)
+        }
+    };
+    #[cfg(not(test))]
+    let result = (&core.stream).read(into);
+    match result {
+        Ok(0) => Err(if partial { "truncated_packet" } else { "eof" }),
+        Ok(count) => {
+            reactor::note_bytes(count);
+            Ok(ReadSome::Bytes(count))
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(ReadSome::Retry),
+        Err(error) if retryable(&error) => Ok(if clears_read_debt(&error) {
+            ReadSome::Drained
+        } else {
+            ReadSome::Retry
+        }),
+        Err(_) => Err("read_io"),
     }
 }
 
@@ -5504,6 +5563,7 @@ impl Task {
             short: false,
             may_read: self.read_owed,
             drained: false,
+            retry: false,
         };
         let mut parse_err: Option<&'static str> = None;
         for _ in 0..limit {
@@ -5530,15 +5590,15 @@ impl Task {
                 }
             }
         }
-        progressed |= source.short;
+        progressed |= source.short || source.retry;
         let source_short = source.short;
+        let source_retry = source.retry;
         let drained = source.drained;
         drop(source);
-        // A short read proves the socket held no more at that instant, and
-        // Linux edge-triggered epoll reports every later arrival again, so
-        // the proving EAGAIN read is not made. Not after an edge that
-        // reported the end or an error (`short_rests`).
-        if drained || (source_short && self.short_rests) {
+        // On Linux/Android with default 1-byte SO_RCVLOWAT, a short read proves
+        // the receive queue held no more at that instant unless an edge also
+        // reported EOF, error, or TCP urgent data (`short_rests`).
+        if drained || (source_short && self.short_rests && !source_retry) {
             self.read_owed = false;
         }
         if heard_packet {
@@ -5568,14 +5628,18 @@ impl Driven for Task {
         self.core.stream.as_raw_fd()
     }
 
-    fn readable(&mut self, closed: bool) {
+    fn readable(&mut self, must_drain: bool) {
         self.read_owed = true;
-        // The edge carried the end of the stream or an error: the bytes
-        // before it and the end itself raise no further edge, so the task
-        // reads on to the end and no short read ends its debt (SO1).
-        if closed {
+        // The edge carried EOF, an error, or TCP urgent data (`EPOLLPRI`): a
+        // short read can stop ahead of queued ordinary bytes or EOF with no
+        // further edge, so the task falls back to confirming reads for life.
+        if must_drain {
             self.short_rests = false;
         }
+    }
+
+    fn may_hold_core_wakes(&self) -> bool {
+        true
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
@@ -8963,6 +9027,9 @@ mod tests {
             fn descriptor(&self) -> RawFd {
                 self.core.stream.as_raw_fd()
             }
+            fn may_hold_core_wakes(&self) -> bool {
+                true
+            }
             fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
                 if self.stop.load(Ordering::SeqCst) {
                     return Err("stopped");
@@ -9219,6 +9286,9 @@ mod tests {
             impl reactor::Driven for PanickingTask {
                 fn descriptor(&self) -> RawFd {
                     self.core.stream.as_raw_fd()
+                }
+                fn may_hold_core_wakes(&self) -> bool {
+                    true
                 }
                 fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
                     if self.armed.load(Ordering::SeqCst) {
@@ -9586,6 +9656,9 @@ mod tests {
         impl reactor::Driven for SettledSlowTask {
             fn descriptor(&self) -> RawFd {
                 self.core.stream.as_raw_fd()
+            }
+            fn may_hold_core_wakes(&self) -> bool {
+                true
             }
             fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
                 if self.core.is_cancelled() {
