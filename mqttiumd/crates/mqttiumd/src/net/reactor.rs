@@ -3350,4 +3350,49 @@ mod tests {
             "the continuation of X kept the due place its ordinary turn had serviced"
         );
     }
+
+    /// When the loop's epoch counter is exhausted, a stale queue entry of a
+    /// retired task cannot alias the task registered in its slot with a
+    /// reused epoch: the replacement runs in its own registration order,
+    /// not at the place the retired task held.
+    #[test]
+    fn an_exhausted_epoch_counter_does_not_alias_a_stale_queue_entry() {
+        let mut fx = ScriptedLoop::new();
+        let past = Instant::now();
+        // A is the first registration of the loop: slot 0, epoch 1.
+        let a = fx.add("A", Some(vec![timer_at(past), Err("ended")]));
+        let o = fx.add("O", Some(Vec::new()));
+        let p = fx.add("P", Some(Vec::new()));
+        assert!(fx.lp.take(&fx.shared));
+        let _ = fx.lp.run_ready(None);
+        assert_eq!(fx.runs(), ["A", "O", "P"]);
+
+        // `ready` holds O, A, P and `due` holds A; a one-task pass runs A
+        // from `due`, which ends, and leaves its ordinary entry behind.
+        o.notify();
+        a.notify();
+        p.notify();
+        assert!(fx.lp.take(&fx.shared));
+        assert!(fx.lp.wait_with(&fx.shared, None, &|| false).is_some());
+        let spent = Budget {
+            time: Duration::ZERO,
+            bytes: 0,
+        };
+        let _ = fx.lp.run_ready(Some((spent, Instant::now(), moved_bytes())));
+        assert_eq!(fx.runs(), ["A"]);
+
+        // The counter at its last value: two refused registrations take
+        // `u64::MAX` and the next value, then B is registered in A's slot.
+        fx.lp.next_epoch = u64::MAX;
+        let _f = fx.add("F", None);
+        let _g = fx.add("G", None);
+        let _b = fx.add("B", Some(Vec::new()));
+        assert!(fx.lp.take(&fx.shared));
+        let _ = fx.lp.run_ready(None);
+        assert_eq!(
+            fx.runs(),
+            ["O", "P", "B"],
+            "a reused epoch let B run at the place of the retired A"
+        );
+    }
 }
