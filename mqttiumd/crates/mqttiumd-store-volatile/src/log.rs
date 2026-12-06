@@ -83,6 +83,10 @@ pub enum StorePoint {
     /// before it takes the lease. An error is ignored: the point exists for
     /// another process acting meanwhile.
     Creating,
+    /// The checkpoint image was renamed over `<path>`. An error: the save
+    /// is reported failed although its rename took effect (its directory
+    /// sync failed).
+    CheckpointRenamed,
 }
 
 /// The hook of the store points, in instrumented builds.
@@ -688,6 +692,9 @@ impl LogStore {
     pub fn compact(&mut self) -> Result<(), OpenError> {
         let state = self.store.snapshot().map_err(OpenError::Read)?;
         save_state_atomic(&self.path, &state, self.policy.as_ref(), &self.lease)?;
+        self.points
+            .pass(StorePoint::CheckpointRenamed)
+            .map_err(OpenError::WriterLock)?;
         self.rotation_due = Some((state.ledger.incarnation(), state.revision));
         self.rotate()
     }
