@@ -134,7 +134,7 @@ def test_async_client_constructor_keywords_and_defaults() -> None:
         "password": None,
         "connect_properties": None,
         "will": None,
-        "maximum_packet_size": None,
+        "maximum_packet_size": 16 * 1024 * 1024,
         "topic_alias_maximum": 0,
         "max_inbound_inflight": None,
         "max_inbound_inflight_bytes": None,

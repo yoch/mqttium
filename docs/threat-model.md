@@ -65,8 +65,9 @@ received, never from the announced length.
 
 **Status:** Partial.
 
-With MQTT 5 the client announces a 16 MiB Maximum Packet Size and a Receive
-Maximum of 100, and ends the connection when either is exceeded. The
+The client accepts inbound packets of at most 16 MiB on both protocols, and
+announces that Maximum Packet Size to an MQTT 5 broker with a Receive Maximum
+of 100; exceeding either ends the connection. The
 `messages()` queue is bounded and a full queue is bounded in time (G3).
 
 Broker-sized structures do not outgrow what the client asked for. A SUBACK or
@@ -80,10 +81,14 @@ buffer past the message limit.
 
 *Residual risk, by default configuration:*
 
-- **MQTT 3.1.1 has no way to announce a packet limit.** Without an explicit
-  `maximum_packet_size`, one inbound packet may be as large as the protocol
-  allows (256 MiB), and it is buffered as it arrives. Set
-  `maximum_packet_size` when the broker is not trusted.
+- **MQTT 3.1.1 has no way to announce a packet limit.** The 16 MiB default is
+  enforced locally, so a broker that legitimately sends larger packets is
+  disconnected until `maximum_packet_size` is raised. With
+  `maximum_packet_size=None`, one inbound packet may be as large as the
+  protocol allows (256 MiB), and it is buffered as it arrives.
+- An inbound packet is held in about three copies while it is decoded (receive
+  buffer, owned body, payload), so the transient cost of one packet is about
+  three times the packet limit.
 - `max_inbound_inflight_bytes` is unset by default: the bytes held by
   unfinished inbound QoS exchanges are bounded only by the packet and Receive
   Maximum limits multiplied together.

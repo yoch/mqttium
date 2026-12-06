@@ -41,14 +41,18 @@ wire representation to degrade to, so the client refuses rather than ignores.
 | --- | ---: | --- |
 | `max_inbound_inflight` | `None` (MQTT 5: `100`; MQTT 3.1.1: no limit) | Concurrent inbound QoS 1/2 exchanges accepted; advertised as Receive Maximum on MQTT 5 |
 | `max_outbound_inflight` | `None` (MQTT 5: broker's Receive Maximum; MQTT 3.1.1: `20`) | Local cap on concurrent outbound QoS 1/2 exchanges |
-| `maximum_packet_size` | `None` (MQTT 5: 16 MiB; MQTT 3.1.1: no limit) | Largest inbound packet accepted by the decoder; advertised to an MQTT 5 broker |
+| `maximum_packet_size` | 16 MiB | Largest inbound packet accepted by the decoder; advertised to an MQTT 5 broker. `None`: 16 MiB on MQTT 5, the protocol maximum on MQTT 3.1.1 |
 | `topic_alias_maximum` | `0` | Inbound topic aliases accepted from an MQTT 5 broker |
 
-An MQTT 3.1.1 broker is never told the client's inbound limits, so exceeding a
-default it could not know about is not a protocol violation: on MQTT 3.1.1 the
-inbound limits apply only when set explicitly, and "no limit" means the
-protocol maximum (65,535 exchanges, 268,435,460-byte packets). MQTT 5 advertises
-its defaults in CONNECT and enforces them.
+An MQTT 3.1.1 broker is never told the client's inbound limits. The packet
+limit still applies by default on both protocols, because one packet from an
+untrusted or faulty broker could otherwise hold hundreds of MiB: an MQTT 3.1.1
+broker that sends a packet above 16 MiB ends the connection with
+`PacketTooLargeError`. Pass `maximum_packet_size=None` to accept the protocol
+maximum (268,435,460-byte packets) on MQTT 3.1.1 as before, or a larger value
+sized for the broker's traffic. `max_inbound_inflight` applies on MQTT 3.1.1
+only when set explicitly; "no limit" there means the protocol maximum of
+65,535 exchanges. MQTT 5 advertises its defaults in CONNECT and enforces them.
 
 The outbound direction is the mirror image: an MQTT 3.1.1 broker cannot
 announce its window either. Mosquitto's default is 20 QoS 1/2 messages in

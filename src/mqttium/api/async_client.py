@@ -274,8 +274,9 @@ class AsyncClient:
             Properties, such as ``will_delay_interval``.
         maximum_packet_size: Largest inbound packet accepted by the decoder;
             advertised to an MQTT 5 broker. Larger packets end the connection.
-            ``None`` means 16 MiB on MQTT 5 and the protocol maximum on MQTT
-            3.1.1, whose broker cannot be told a limit.
+            Defaults to 16 MiB on both protocols; an MQTT 3.1.1 broker cannot
+            be told this limit. ``None`` means 16 MiB on MQTT 5 and the
+            protocol maximum (268,435,460 bytes) on MQTT 3.1.1.
         topic_alias_maximum: Inbound topic aliases accepted from an MQTT 5
             broker.
         max_inbound_inflight: Concurrent inbound QoS 1/2 exchanges accepted;
@@ -350,7 +351,7 @@ class AsyncClient:
         password: bytes | str | None = None,
         connect_properties: Properties | None = None,
         will: PublishMessage | None = None,
-        maximum_packet_size: int | None = None,
+        maximum_packet_size: int | None = DEFAULT_MAX_PACKET_SIZE,
         topic_alias_maximum: int = 0,
         max_inbound_inflight: int | None = None,
         max_inbound_inflight_bytes: int | None = None,

@@ -259,9 +259,10 @@ The writer queue, the iterator queue, unacknowledged outbound publications
 and inbound in-flight state are bounded by their constructor arguments, and
 exceeding an inbound bound ends the connection.
 
-*Limit:* with MQTT 3.1.1 and no explicit `maximum_packet_size`, a single
-inbound packet may be as large as the protocol allows (256 MiB), because the
-broker cannot be told a limit.
+*Limit:* with MQTT 3.1.1 the 16 MiB default packet limit cannot be told to
+the broker, which learns of it only by being disconnected; with
+`maximum_packet_size=None`, a single inbound packet may be as large as the
+protocol allows (256 MiB).
 
 - `tests/unit/test_delivery_byte_budget.py`
 - `tests/unit/test_inbound_byte_budget.py`

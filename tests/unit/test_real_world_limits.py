@@ -1,8 +1,9 @@
-"""MQTT 3.1.1 enforces only the inbound limits the application set explicitly.
+"""Inbound limits a broker is or is not told about.
 
-An MQTT 3.1.1 broker is never told a Receive Maximum or a Maximum Packet Size,
-so exceeding a default it could not know about is not a protocol violation.
-MQTT 5 still advertises and enforces its defaults.
+An MQTT 3.1.1 broker is never told a Receive Maximum or a Maximum Packet Size.
+The exchange window applies only when set explicitly; the 16 MiB packet limit
+applies by default and ``maximum_packet_size=None`` restores the protocol
+maximum. MQTT 5 advertises and enforces its defaults.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import asyncio
 
 from mqttium.api import AsyncClient
 from mqttium.enums import ConnectionState, MQTTProtocolVersion, QoS
+from mqttium.errors import PacketTooLargeError
 from mqttium.packets import PublishPacket
 from tests.support import ScriptedBrokerTransport, transport_factory, wait_until
 
@@ -21,9 +23,25 @@ def _publish(mid: int, payload: bytes, qos: QoS = QoS.AT_LEAST_ONCE) -> bytes:
     ).encode(MQTTProtocolVersion.MQTTv311)
 
 
-async def test_a_retained_message_above_16_mib_is_delivered() -> None:
+async def test_a_message_above_16_mib_ends_the_connection_by_default() -> None:
     broker = ScriptedBrokerTransport()
+    causes: list[BaseException | None] = []
     client = AsyncClient("large-retained")
+    client.on_disconnect = causes.append
+    client._transport_factory = transport_factory(broker)
+    try:
+        await client.connect("broker")
+        broker.push_rx(_publish(1, b"x" * (16 * 1024 * 1024)))
+        await wait_until(lambda: causes != [])
+        assert isinstance(causes[0], PacketTooLargeError)
+        assert client.state is ConnectionState.DISCONNECTED
+    finally:
+        await client.disconnect()
+
+
+async def test_a_retained_message_above_16_mib_is_delivered_without_a_packet_limit() -> None:
+    broker = ScriptedBrokerTransport()
+    client = AsyncClient("large-retained", maximum_packet_size=None)
     client._transport_factory = transport_factory(broker)
     payload = b"x" * (17 * 1024 * 1024)
     try:

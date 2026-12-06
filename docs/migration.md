@@ -1,5 +1,19 @@
 # Migrating to 1.3
 
+## Unreleased changes
+
+An `AsyncClient` default now bounds memory against an untrusted or faulty
+broker. It is a Stable default change with an explicit way back.
+
+- `maximum_packet_size` defaults to 16 MiB on both protocols. MQTT 5 already
+  used 16 MiB; on MQTT 3.1.1, where the broker cannot be told a limit, an
+  inbound packet above 16 MiB now ends the connection with
+  `PacketTooLargeError` instead of being accepted up to the protocol maximum
+  (256 MiB). An MQTT 3.1.1 application that receives larger packets should
+  set `maximum_packet_size` to a value sized for its broker, or pass
+  `maximum_packet_size=None` to accept the protocol maximum as before. Over
+  WebSocket the frame and message limit follows it.
+
 ## Changes in 1.3
 
 1.3.0 follows the 2026-11-11 assurance review. Most of it fixes defects; the

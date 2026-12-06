@@ -8,6 +8,12 @@ The format follows Keep a Changelog and versions follow Semantic Versioning.
 
 ### Changed
 
+- `maximum_packet_size` defaults to 16 MiB on MQTT 3.1.1 too, as on MQTT 5,
+  instead of the protocol maximum (268,435,460 bytes). One packet from an
+  untrusted or faulty broker could hold several hundred MiB while decoded. The
+  MQTT 3.1.1 broker is not told this limit: a larger inbound packet ends the
+  connection with `PacketTooLargeError`. Pass `maximum_packet_size=None` for
+  the previous behaviour. See the migration notes.
 - MQTT 5 enhanced authentication: a Server AUTH Continue authentication
   (`0x18`) challenge that arrives before the client has answered the previous
   one ends the connection with DISCONNECT Protocol Error (`0x82`). The
