@@ -1853,16 +1853,21 @@ impl Owner {
         }
     }
 
-    /// Removes the routes of `session` and indexes the table again. One
-    /// pass moves each route that stays to its place, in the order the
-    /// routes had: the order removing each route in turn left.
+    /// Removes the routes of `session` and indexes the table again.
     fn remove_routes_of(&mut self, session: SessionId) {
+        self.remove_routes_where(|route| route.target == session);
+    }
+
+    /// Removes the routes `removed` selects and indexes the table again.
+    /// One pass moves each route that stays to its place, in the order the
+    /// routes had: the order removing each route in turn left.
+    fn remove_routes_where(&mut self, removed: impl Fn(&Route) -> bool) {
         let routes = self.routes.as_mut_slice();
         let inspected = routes.len();
         let mut kept = 0;
         let mut moved = 0;
         for index in 0..routes.len() {
-            if routes[index].target != session {
+            if !removed(&routes[index]) {
                 if kept != index {
                     routes.swap(kept, index);
                     moved += 1;

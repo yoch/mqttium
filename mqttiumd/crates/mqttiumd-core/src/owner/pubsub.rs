@@ -4540,27 +4540,19 @@ impl Owner {
             Change::ControlEnd { revision, finished } => {
                 let control = self.pubsub.control.take().ok_or(stale)?;
                 if let Some(revision) = revision {
-                    let mut removed_any = false;
                     let changes = control.changes.as_slice();
-                    let inspected = self.routes.len();
-                    let mut moved = 0;
-                    let mut idx = 0;
-                    while idx < self.routes.len() {
-                        let r = &self.routes.as_slice()[idx];
-                        if r.target == control.session && changes.iter().any(|c| c.topic == r.topic)
-                        {
-                            self.routes.as_mut_slice()[idx..].rotate_left(1);
-                            let _ = self.routes.pop();
-                            moved += self.routes.len() - idx;
-                            removed_any = true;
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                    self.work.note(crate::work::Work::RouteInspected, inspected);
-                    self.work.note(crate::work::Work::RouteMoved, moved);
-                    if removed_any {
-                        self.rebuild_route_index();
+                    // A change that replaces or removes no route of the
+                    // session leaves the table and its indexes as they are.
+                    let replaces = changes.iter().any(|c| {
+                        self.route_by_key
+                            .contains_key(&(control.session, c.topic.clone()))
+                    });
+                    if replaces {
+                        // One compaction keeps the others in their order.
+                        self.remove_routes_where(|r| {
+                            r.target == control.session
+                                && changes.iter().any(|c| c.topic == r.topic)
+                        });
                     }
                     for (i, change) in changes.iter().enumerate() {
                         if change.granted.is_none()
