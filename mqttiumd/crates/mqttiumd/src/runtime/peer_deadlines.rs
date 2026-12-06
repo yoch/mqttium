@@ -363,6 +363,10 @@ impl PeerDeadlines {
                         if let Some(cold) = peer.cold.as_deref_mut() {
                             match kind {
                                 PeerDeadline::TlsGrace => cold.tls_grace = false,
+                                #[cfg(test)]
+                                PeerDeadline::DeferredWire
+                                    if PLANTED.with(std::cell::Cell::get)
+                                        == Planted::WireRefires => {}
                                 PeerDeadline::DeferredWire => {
                                     cold.wire_fired =
                                         cold.deferred_publish.as_ref().map(|d| d.ingress_order);
@@ -404,6 +408,9 @@ pub(super) enum Planted {
     /// A one-shot deadline (TLS grace, wire progress) is recorded as fired
     /// when armed, and never held.
     OneShotForgotten,
+    /// A fired wire progress deadline is not recorded as fired: the same
+    /// entry fires again at every pass.
+    WireRefires,
 }
 
 /// Whether the defect planted leaves `kind` unarmed for `peer`, which it
