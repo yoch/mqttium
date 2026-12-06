@@ -162,8 +162,8 @@ impl StoreBackend {
     }
 
     /// When a periodic snapshot is owed: a volatile store with an interval
-    /// owes one only while dirty, at its last snapshot (or attempt) plus
-    /// the interval. `None`: nothing is owed on a timer.
+    /// owes one only while dirty, at the end of its last snapshot (or
+    /// attempt) plus the interval. `None`: nothing is owed on a timer.
     fn snapshot_due(&self) -> Option<Instant> {
         match self {
             Self::Volatile {
@@ -229,9 +229,14 @@ impl StoreBackend {
                 {
                     return Ok(());
                 }
-                match handle.save_snapshot() {
+                // The next is owed an interval after this one ends, failed or
+                // not: `now` is the instant the attempt began, and a save
+                // slower than the interval would leave the next one due at
+                // once.
+                let result = handle.save_snapshot();
+                *last_snapshot = crate::mono::now();
+                match result {
                     Ok(()) => {
-                        *last_snapshot = now;
                         *dirty = false;
                         let _ = events.emit(
                             "volatile_snapshot_saved",
@@ -240,7 +245,6 @@ impl StoreBackend {
                         Ok(())
                     }
                     Err(error) => {
-                        *last_snapshot = now;
                         let read_err = error.read_error();
                         let _ = events.emit(
                             "volatile_snapshot_failed",
