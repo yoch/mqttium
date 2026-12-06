@@ -6341,8 +6341,11 @@ fn four_blocked_ordinary_deadlines_cannot_occupy_the_collectors_reserved_reply_l
     });
 }
 
+/// A control lane full of maintenance inputs does not keep the real
+/// collector reply in the store's lane: its permit holds its room, it is
+/// read beside them, and the registration then completes.
 #[test]
-fn a_full_maintenance_input_lane_leaves_the_real_reply_in_reserved_transport() {
+fn a_full_maintenance_input_lane_still_reads_the_real_collector_reply() {
     with_runtime(8, |runtime, path| {
         runtime.queue(Input::MaintainReceipts).unwrap();
         runtime.drain_inputs().unwrap();
@@ -6392,10 +6395,20 @@ fn a_full_maintenance_input_lane_leaves_the_real_reply_in_reserved_transport() {
         let result = runtime.writer_results();
         assert!(
             result.is_ok(),
-            "a full reserved input lane must backpressure its reply receiver, not consume then lose the reply: {:?}",
+            "a full maintenance lane must not lose the reply it reads: {:?}",
             result.err()
         );
-        assert_eq!(runtime.control_inputs.len(), crate::writer::CONTROL_QUEUE);
+        assert_eq!(
+            runtime.control_inputs.len(),
+            crate::writer::CONTROL_QUEUE + 1,
+            "the collector reply is read beside the full lane"
+        );
+        assert!(
+            runtime
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::ReceiptsCollected { .. }))
+        );
         assert!(!runtime.owner.collection_ready());
         runtime.drain_inputs().unwrap();
         until(runtime, |r| r.owner.collection_ready());
