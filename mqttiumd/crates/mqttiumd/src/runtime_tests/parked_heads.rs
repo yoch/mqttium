@@ -854,26 +854,58 @@ fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordina
 /// room for it, so it stays among the timers, and the wait after the pass,
 /// with nothing else to do, is not for its past instant (a coordinator
 /// otherwise blocked would turn without end) but positive or unbounded.
-/// Once a place is free, the token is queued, once.
+/// The parked result's release then comes as its producer publishes it,
+/// and the served loop follows each pass's decision until it waits: the
+/// lane drains, and the token is queued and stepped once.
 #[test]
 fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
     with_settling_runtime(Limits::BOUNDED, |runtime, _| {
         let _uncapped = super::peer_deadlines::Uncapped::on();
+        let (subscriber, mut client) = connected(runtime, b"due-subscriber", SessionExpiry::Never);
+        let (publisher, mut publishing) =
+            connected(runtime, b"due-publisher", SessionExpiry::Never);
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+        let (other, mut other_client) = connected(runtime, b"due-other", SessionExpiry::Never);
+        runtime
+            .packet(other, 0x82, vec![0, 1, 0, 0, 1, b'u', 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut other_client).0, 0x90);
+        // Two real results of the store, each held back as it is read: the
+        // start of a delivery whose frame starts, stored for its expiry.
+        // The first will wait parked for an exchange slot; the second's
+        // command stays in flight, and its deadline is the fifth token.
+        runtime.hold_delivery_started = true;
+        publish_qos2(
+            runtime,
+            publisher,
+            &mut publishing,
+            1,
+            &[5, 0x02, 0, 0, 0, 60],
+        );
+        until(runtime, |r| !r.held_results.is_empty());
         quiesce(runtime);
-        let result = Input::StoreResult {
-            effect: EffectId {
-                epoch: RunEpoch::new(1),
-                owner: LogicalOwnerId::new(0),
-                sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
-            },
-            operation: OperationId::new(
-                mqttiumd_contract::ids::StoreIncarnation::new(u64::MAX),
-                RunEpoch::new(1),
-                LogicalOwnerId::new(0),
-                mqttiumd_contract::ids::OperationSeq::new(u64::MAX),
-            ),
-            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
-        };
+        let armed: Vec<DeadlineToken> = runtime.timers.keys().copied().collect();
+        runtime.hold_delivery_started = true;
+        runtime
+            .packet(publisher, 0x34, vec![0, 1, b'u', 0, 2, 5, 0x02, 0, 0, 0, 60, 2])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing), (0x50, vec![0, 2]));
+        runtime.packet(publisher, 0x62, vec![0, 2]).unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x70);
+        until(runtime, |r| r.held_results.len() == 2);
+        quiesce(runtime);
+        let in_flight = runtime.held_results.pop().expect("held above");
+        let result = runtime.held_results.pop().expect("held above");
+        let fifth = runtime
+            .timers
+            .keys()
+            .copied()
+            .find(|token| !armed.contains(token))
+            .expect("the deadline of the second command");
+        assert!(runtime.owner.deadline_is_live(fifth));
         runtime
             .requeue_needing_capacity(
                 result,
@@ -886,44 +918,77 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
                 false,
             )
             .unwrap();
+        // Tokens the core issued whose commands are resolved: stale, each
+        // steps to nothing.
         for n in 1..=4 {
+            let token = DeadlineToken::new(n);
+            assert!(
+                token < fifth && !runtime.owner.deadline_is_live(token),
+                "token {n} is live"
+            );
             runtime.inputs.push_back(Input::Deadline {
-                token: DeadlineToken::new(u64::MAX - n),
+                token,
                 now: LogicalTime::new(0),
             });
         }
-        let fifth = DeadlineToken::new(u64::MAX - 5);
         let now = Instant::now();
         runtime.timers.insert(fifth, now);
+        runtime.selection_trace = Some(Vec::new());
         let before = runtime.progress;
         runtime.turn_at(now).unwrap();
         let idle = runtime.progress == before;
         let _ = runtime.wake.take();
-        let wait = runtime.after_pass(idle, true, now).timeout(now);
+        // Positive, or unbounded (only a signal ends it): both wait.
+        let wait = runtime.after_pass(idle, true, now).wait_until();
+        let waits = matches!(wait, Some(None)) || wait.flatten().is_some_and(|at| at > now);
         let kept = runtime.timers.contains_key(&fifth);
         let parked = runtime.inputs.parked().is_some();
-        // A place of the lane is freed, as the step of a deadline input
-        // frees it.
-        let freed = runtime.inputs.remove(1);
-        for _ in 0..2 {
-            runtime.turn_at(Instant::now()).unwrap();
-        }
-        let admitted = runtime
+        let queued_while_full = runtime
             .inputs
             .all()
-            .filter(|input| matches!(input, Input::Deadline { token, .. } if *token == fifth))
+            .any(|input| matches!(input, Input::Deadline { token, .. } if *token == fifth));
+        // The release the parked result waits for, as its producer
+        // publishes it; then the served loop's passes, each followed by
+        // its decision, until one waits.
+        runtime.release_for_test(Resource::ExchangeSlots);
+        let mut passes = 0;
+        let settled = loop {
+            if passes == 64 {
+                break false;
+            }
+            passes += 1;
+            let before = runtime.progress;
+            let now = Instant::now();
+            runtime.turn_at(now).unwrap();
+            let idle = runtime.progress == before;
+            let _ = runtime.wake.take();
+            // A wait for an instant already past ends at once: the served
+            // loop then passes again.
+            let end = runtime.after_pass(idle, true, now);
+            if end.timeout(now).is_some_and(|wait| !wait.is_zero()) {
+                break true;
+            }
+        };
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let token = format!("{fifth:?}");
+        let stepped = trace
+            .iter()
+            .filter(|line| line.starts_with("select Deadline") && line.contains(&token))
             .count();
         let left = runtime.timers.contains_key(&fifth);
+        let drained = runtime.inputs.total() == 0;
         runtime.inputs.clear();
-        runtime.timers.remove(&fifth);
+        drop(in_flight);
         assert!(parked, "the result is not parked at the head of its lane");
-        assert!(kept, "the fifth token was dropped or queued without room");
+        assert!(kept, "the fifth token was dropped");
+        assert!(!queued_while_full, "the fifth token was queued without room");
         assert!(
-            wait.is_some_and(|wait| !wait.is_zero()),
+            waits,
             "a blocked coordinator waits {wait:?} for a token its lane has no room for"
         );
-        assert!(matches!(freed, Some(Input::Deadline { .. })), "{freed:?}");
-        assert_eq!(admitted, 1, "the fifth token queued {admitted} times");
+        assert!(settled, "64 passes after the release without a wait");
+        assert!(drained, "the lane kept inputs after the release");
+        assert_eq!(stepped, 1, "the fifth token was stepped {stepped} times: {trace:?}");
         assert!(!left, "the fifth token stayed among the timers");
     });
 }
