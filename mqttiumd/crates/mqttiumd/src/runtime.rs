@@ -1000,6 +1000,86 @@ impl std::ops::IndexMut<&ConnectionGeneration> for PeerTable {
     }
 }
 
+/// The connections with input or work left (`Runtime::pending_peers`): a
+/// dense list, with the place of each in an index. A walk visits the
+/// connections listed and nothing else, where a flat table visits every
+/// place it grew to while many connections were pending at once (a burst
+/// of accepts), at every pass after.
+#[derive(Default)]
+struct PendingPeers {
+    listed: Vec<ConnectionGeneration>,
+    places: FlatMap<ConnectionGeneration, u32>,
+}
+
+impl PendingPeers {
+    const fn new() -> Self {
+        Self {
+            listed: Vec::new(),
+            places: FlatMap::new(),
+        }
+    }
+
+    /// The connections listed (tests).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.listed.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.listed.is_empty()
+    }
+
+    /// Lists `generation`; `false` when it already was.
+    #[inline]
+    fn insert(&mut self, generation: ConnectionGeneration) -> bool {
+        if self.places.contains_key(&generation) {
+            return false;
+        }
+        self.places.insert(generation, self.listed.len() as u32);
+        self.listed.push(generation);
+        true
+    }
+
+    /// Takes `generation` off the list; `false` when it was not listed.
+    /// The last connection listed takes its place.
+    #[inline]
+    fn remove(&mut self, generation: &ConnectionGeneration) -> bool {
+        let Some(place) = self.places.remove(generation) else {
+            return false;
+        };
+        self.listed.swap_remove(place as usize);
+        if let Some(moved) = self.listed.get(place as usize)
+            && let Some(moved_place) = self.places.get_mut(moved)
+        {
+            *moved_place = place;
+        }
+        true
+    }
+
+    /// The connections listed, in no order.
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, ConnectionGeneration> {
+        self.listed.iter()
+    }
+
+    /// The places a walk visits: one per connection listed (tests).
+    #[cfg(test)]
+    fn slots(&self) -> usize {
+        self.listed.len()
+    }
+}
+
+impl std::fmt::Debug for PendingPeers {
+    /// The connections listed, in order of generation: two lists of the
+    /// same connections read the same.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut listed = self.listed.clone();
+        listed.sort_unstable();
+        f.debug_set().entries(listed).finish()
+    }
+}
+
 impl IntoIterator for PeerTable {
     type Item = (ConnectionGeneration, Peer);
     type IntoIter = std::iter::Flatten<std::vec::IntoIter<Option<(ConnectionGeneration, Peer)>>>;
@@ -1085,7 +1165,7 @@ struct Runtime<'a> {
     topic_cache: codec::TopicCache,
     ready_peers: Arc<net::ReadyQueue>,
     ready_raw: Vec<u64>,
-    pending_peers: FlatSet<ConnectionGeneration>,
+    pending_peers: PendingPeers,
     capacity_waiters: usize,
     retiring: Vec<net::Connection>,
     sessions: BTreeMap<SharedBytes, Session>,
