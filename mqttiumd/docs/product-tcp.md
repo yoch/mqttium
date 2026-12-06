@@ -529,8 +529,18 @@ metadata before readiness. Typed work pages load at most eight items in durable
 DeliveryId order for this one-owner FIFO product. Useful pages, results,
 readiness and available credits rearm a bounded deduplicated fair continuation;
 ready backlog does not wait for a 100 ms tick per message. Empty or blocked
-work is not rearmed unconditionally. The periodic 100 ms scan remains a
-lost-notification fallback and creates no live MQTT retransmission.
+work is not rearmed unconditionally, and work notifications are not lost: a
+session whose notification finds the ordinary lane full is kept until there
+is room. No periodic scan looks for work.
+
+Without delivery shards the coordinator does not wake periodically: it waits
+for a signal of a producer (a transport, the writer, a reactor timer) or for
+the earliest deadline it owes (connection deadlines, session and parked-page
+expiries, the clock checkpoint, throttled receipt maintenance, the Will
+inventory read and the message-expiry sweep while one is owed, the counters
+summary). The only bounded re-check is the boot-time timer's fallback
+(`session_timer_fallback`). With delivery shards (`--delivery-shards`, K > 0)
+the coordinator keeps a 20 ms tick.
 
 Correlations/stamps reject stale pages after finish, consumption or takeover.
 Readers validate durable domains before QoS-specific selection, so an invalid

@@ -42,7 +42,7 @@ impl Uncapped {
 impl Drop for Uncapped {
     fn drop(&mut self) {
         crate::runtime::UNCAPPED_IDLE.with(|uncapped| {
-            uncapped.set(std::env::var_os("MQTTIUMD_UNCAPPED_IDLE").is_some_and(|v| v == "1"));
+            uncapped.set(!std::env::var_os("MQTTIUMD_CAPPED_IDLE").is_some_and(|v| v == "1"));
         });
     }
 }
