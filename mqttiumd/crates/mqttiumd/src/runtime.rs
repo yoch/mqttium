@@ -5487,9 +5487,8 @@ impl Runtime<'_> {
             // submitted. Applied later, a publication's claim and its
             // acknowledgement would overtake those of an earlier one.
             result @ Input::StoreResult { .. } => {
-                if need.resource == Resource::EffectSlots {
-                    self.effects_awaited = true;
-                }
+                // Its own release takes it up (`park_released`): it grants
+                // no retry to the deferred packets.
                 let park = self.park(need);
                 self.inputs.park_front(result, park);
             }
