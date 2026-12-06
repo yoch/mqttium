@@ -159,3 +159,35 @@ fn direct_a_real_collection_behind_retained_answers_is_applied() {
 fn threaded_a_real_collection_behind_retained_answers_is_applied() {
     a_real_collection_behind_retained_answers_is_applied(Mode::Threaded);
 }
+
+/// A full normal pool: the lifecycle answers the control lane retains are
+/// those whose requests were admitted with room for their answer, sixteen
+/// opens and at most four resolutions, however often the deadlines of the
+/// refused opens ask for another resolution. The resolutions beyond wait
+/// for a returned permit, none lost: once the refusals end, every open
+/// goes through.
+fn retained_answers_never_exceed_the_reserved_pools(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let (_clients, most) = retained_opens(runtime, 16);
+        REFUSED.with(|r| r.set(false));
+        runtime.force_result_slots = None;
+        let opened = rounds_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.control_answers() == 0
+        });
+        assert!(
+            most <= 16 + 4,
+            "{mode:?}: the control lane retained {most} answers"
+        );
+        assert!(opened, "{mode:?}: the refused opens did not go through");
+    });
+}
+
+#[test]
+fn direct_retained_answers_never_exceed_the_reserved_pools() {
+    retained_answers_never_exceed_the_reserved_pools(Mode::Direct);
+}
+
+#[test]
+fn threaded_retained_answers_never_exceed_the_reserved_pools() {
+    retained_answers_never_exceed_the_reserved_pools(Mode::Threaded);
+}
