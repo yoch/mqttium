@@ -415,6 +415,10 @@ struct PeerCold {
     /// The ingress order of the waiting publication whose wire progress
     /// deadline fired.
     wire_fired: Option<u64>,
+    /// The connection entered its TLS terminal grace, whatever the index
+    /// did since (tests: the oracle's own observation of the grace).
+    #[cfg(test)]
+    grace_entered: bool,
 }
 
 impl PeerCold {
@@ -2122,108 +2126,149 @@ impl Runtime<'_> {
     /// coordinator is about to wait after a pass at `now` (tests): an
     /// independent scan of every connection, with the checks of
     /// `peer_deadline_check`, of the TLS grace and of the wire progress
-    /// retry, finds each deadline a connection owes. The index must hold,
-    /// for every connection, an entry no later than its earliest deadline
-    /// still to come (no finite deadline missing), and its earliest entry
-    /// may be at or before `now` only when some connection is due (a
-    /// genuinely idle broker does not wait zero).
+    /// retry, finds each deadline a connection owes, by kind, those past
+    /// included. The index must hold, for every connection and kind owed,
+    /// an entry no later than the deadline (none missing, none masked by
+    /// an entry of another kind), and an entry at or before `now` that the
+    /// pass revalidated only for a deadline of its connection and kind that
+    /// is due (a genuinely idle broker does not wait zero; an entry that
+    /// fell due after the pass is a lower bound the next pass pops). The one-shot kinds are observed apart
+    /// from the flags the index keeps: the grace from its entry
+    /// (`PeerCold::grace_entered`), the wire progress from the
+    /// publication's window (past its deadline, a publication the window
+    /// would take waits for room, not for the index).
     #[cfg(test)]
     pub(super) fn check_peer_deadlines(&self, now: Instant) {
-        let mut indexed: BTreeMap<ConnectionGeneration, Instant> = BTreeMap::new();
-        for (at, generation, _) in self.peer_deadlines.entries() {
-            let earliest = indexed.entry(generation).or_insert(at);
+        let mut indexed: BTreeMap<(ConnectionGeneration, PeerDeadline), Instant> = BTreeMap::new();
+        for (at, generation, kind) in self.peer_deadlines.entries() {
+            let earliest = indexed.entry((generation, kind)).or_insert(at);
             *earliest = (*earliest).min(at);
         }
-        let mut due = false;
+        let mut due = BTreeSet::new();
+        let mut owed = Vec::new();
         for (&generation, peer) in self.peers.iter() {
-            let Some(owed) = self.scan_peer_deadlines(peer, now, &mut due) else {
-                continue;
-            };
-            let entry = indexed.get(&generation).copied();
-            assert!(
-                entry.is_some_and(|entry| entry <= owed),
-                "connection {} owes a deadline in {:?} that the index holds at {:?}",
-                generation.get(),
-                owed.saturating_duration_since(now),
-                entry.map(|entry| entry.saturating_duration_since(now)),
-            );
+            owed.clear();
+            self.scan_peer_deadlines(peer, now, &mut owed);
+            for &(kind, at) in &owed {
+                let entry = indexed.get(&(generation, kind)).copied();
+                assert!(
+                    entry.is_some_and(|entry| entry <= at),
+                    "connection {} owes a deadline ({kind:?}) at {} {:?} that the index holds at {:?}",
+                    generation.get(),
+                    if at > now { "now +" } else { "now -" },
+                    if at > now {
+                        at.saturating_duration_since(now)
+                    } else {
+                        now.saturating_duration_since(at)
+                    },
+                    entry.map(|entry| entry.saturating_duration_since(now)),
+                );
+                if at <= now {
+                    due.insert((generation, kind));
+                }
+            }
         }
-        if let Some(earliest) = self.peer_deadlines.earliest() {
+        let revalidated = self
+            .peer_deadlines
+            .revalidated
+            .map_or(now, |revalidated| revalidated.min(now));
+        for (&(generation, kind), &at) in &indexed {
             assert!(
-                earliest > now || due,
-                "no connection is due, yet the index would wait zero"
+                at > revalidated || due.contains(&(generation, kind)),
+                "connection {} is not due for {kind:?}, yet the index would wait zero",
+                generation.get(),
             );
         }
     }
 
-    /// The earliest deadline `peer` owes after `now`, by the checks that
-    /// act on it; `due` is set when one is at or before `now` (tests).
+    /// Each deadline `peer` owes, by kind, past ones included, by the
+    /// checks that act on it (tests).
     #[cfg(test)]
-    fn scan_peer_deadlines(&self, peer: &Peer, now: Instant, due: &mut bool) -> Option<Instant> {
+    fn scan_peer_deadlines(
+        &self,
+        peer: &Peer,
+        now: Instant,
+        owed: &mut Vec<(PeerDeadline, Instant)>,
+    ) {
         use peer_deadlines::fire_instant;
         let cold = peer.cold.as_deref();
         if cold.is_some_and(|c| c.retire_code.is_some()) {
-            return None;
+            return;
         }
-        let mut owed = Vec::new();
+        let mut owe = |kind, at: Option<Instant>| {
+            if let Some(at) = at {
+                owed.push((kind, at));
+            }
+        };
+        // The retry of a waiting publication runs whether or not its
+        // connection is closing; past its deadline, a publication whose
+        // window still refuses it closes its connection, one the window
+        // would take waits for room.
         if let Some(deferred) = peer.deferred_publish()
             && deferred.wire
-            && cold.is_some_and(|c| c.wire_fired != Some(deferred.ingress_order))
         {
-            owed.push(fire_instant(
-                deferred.since,
-                peer_deadlines::WIRE_PROGRESS,
-                true,
-            ));
+            let at = fire_instant(deferred.since, peer_deadlines::WIRE_PROGRESS, true);
+            let parked_for_room = at.is_some_and(|at| at <= now)
+                && match &deferred.packet {
+                    InboundPacket::Publish {
+                        packet_id: Some(id),
+                        qos,
+                        ..
+                    } => peer
+                        .receiving
+                        .as_ref()
+                        .is_none_or(|window| window.can_publish_qos(id.get(), *qos)),
+                    _ => true,
+                };
+            if !parked_for_room {
+                owe(PeerDeadline::DeferredWire, at);
+            }
         }
         if let Some((_, since)) = peer.closing() {
-            owed.push(fire_instant(since, CLOSE_FLUSH_FALLBACK, true));
-            if cold.is_some_and(|c| c.tls_grace) {
-                owed.push(fire_instant(
-                    since,
-                    peer_deadlines::TLS_TERMINAL_GRACE,
-                    false,
-                ));
+            owe(
+                PeerDeadline::CloseFlush,
+                fire_instant(since, CLOSE_FLUSH_FALLBACK, true),
+            );
+            if cold.is_some_and(|c| c.grace_entered) {
+                owe(
+                    PeerDeadline::TlsGrace,
+                    fire_instant(since, peer_deadlines::TLS_TERMINAL_GRACE, false),
+                );
             }
-        } else {
-            if peer.pending || !peer.connected {
-                owed.push(fire_instant(
-                    peer.created_instant(self.started),
-                    CONNECT_DEADLINE,
-                    true,
-                ));
-            }
-            if let Some(since) = cold.and_then(|c| c.capacity_wait) {
-                owed.push(fire_instant(
-                    since.max(self.credit_progress),
-                    CAPACITY_WAIT,
-                    true,
-                ));
-            }
-            if peer.keep_alive != 0 {
-                owed.push(fire_instant(
+            return;
+        }
+        if peer.pending || !peer.connected {
+            owe(
+                PeerDeadline::Connect,
+                fire_instant(peer.created_instant(self.started), CONNECT_DEADLINE, true),
+            );
+        }
+        if let Some(since) = cold.and_then(|c| c.capacity_wait) {
+            owe(
+                PeerDeadline::CapacityWait,
+                fire_instant(since.max(self.credit_progress), CAPACITY_WAIT, true),
+            );
+        }
+        if peer.keep_alive != 0 {
+            owe(
+                PeerDeadline::KeepAlive,
+                fire_instant(
                     peer.last_heard_or_packet(self.started),
                     Duration::from_millis(keep_alive_ms(peer.keep_alive)),
                     true,
-                ));
-            }
-            if peer.shrink_listed && peer.connected && !peer.pending && cold.is_none() {
-                owed.push(fire_instant(
+                ),
+            );
+        }
+        if peer.shrink_listed && peer.connected && !peer.pending && cold.is_none() {
+            owe(
+                PeerDeadline::IdleShrink,
+                fire_instant(
                     peer.idle_since(self.started),
                     peer_deadlines::IDLE_SHRINK,
                     false,
-                ));
-            }
+                ),
+            );
         }
-        let mut later = None;
-        for at in owed.into_iter().flatten() {
-            if at <= now {
-                *due = true;
-            } else {
-                later = Some(later.map_or(at, |later: Instant| later.min(at)));
-            }
-        }
-        later
     }
 
     /// What the coordinator holds at rest, for the report of a replay that
@@ -7745,6 +7790,10 @@ impl Runtime<'_> {
                                 < peer_deadlines::TLS_TERMINAL_GRACE
                             {
                                 cold.tls_grace = true;
+                                #[cfg(test)]
+                                {
+                                    cold.grace_entered = true;
+                                }
                                 self.pending_peers.insert(generation);
                                 continue;
                             }

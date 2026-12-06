@@ -211,6 +211,11 @@ pub(super) struct PeerDeadlines {
     /// Entries pushed, slides included (tests: the hot path pushes none).
     #[cfg(test)]
     pub(super) pushes: u64,
+    /// The instant of the last revalidation: every entry at or before it
+    /// was revalidated then (tests: later ones are lower bounds no pass
+    /// has popped yet).
+    #[cfg(test)]
+    pub(super) revalidated: Option<Instant>,
 }
 
 impl PeerDeadlines {
@@ -275,9 +280,7 @@ impl PeerDeadlines {
                 continue;
             }
             #[cfg(test)]
-            if kind == PeerDeadline::Connect
-                && PLANTED.with(std::cell::Cell::get) == Planted::NoConnect
-            {
+            if planted_unarmed(peer, kind) {
                 continue;
             }
             if let Some(at) = deadline_of(peer, kind, started, credit_progress) {
@@ -313,6 +316,10 @@ impl PeerDeadlines {
         started: Instant,
         credit_progress: Instant,
     ) {
+        #[cfg(test)]
+        {
+            self.revalidated = Some(now);
+        }
         if self.earliest().is_none_or(|at| at > now) {
             return;
         }
@@ -327,6 +334,10 @@ impl PeerDeadlines {
         credit_progress: Instant,
         mut fire: Option<&mut Vec<ConnectionGeneration>>,
     ) {
+        #[cfg(test)]
+        {
+            self.revalidated = Some(now);
+        }
         let mut later = std::mem::take(&mut self.scratch);
         while let Some(&Reverse((at, generation, kind))) = self.heap.peek() {
             if at > now {
@@ -387,6 +398,32 @@ pub(super) enum Planted {
     /// Entries past are kept unrevalidated: a genuinely idle broker would
     /// wait zero.
     NoRevalidation,
+    /// Keep Alive is never armed: missing once past, or behind an earlier
+    /// entry of another kind.
+    NoKeepAlive,
+    /// A one-shot deadline (TLS grace, wire progress) is recorded as fired
+    /// when armed, and never held.
+    OneShotForgotten,
+}
+
+/// Whether the defect planted leaves `kind` unarmed for `peer`, which it
+/// may record as fired (tests).
+#[cfg(test)]
+fn planted_unarmed(peer: &mut Peer, kind: PeerDeadline) -> bool {
+    match (PLANTED.with(std::cell::Cell::get), kind) {
+        (Planted::NoConnect, PeerDeadline::Connect)
+        | (Planted::NoKeepAlive, PeerDeadline::KeepAlive) => true,
+        (Planted::OneShotForgotten, PeerDeadline::TlsGrace) => {
+            peer.cold_mut().tls_grace = false;
+            true
+        }
+        (Planted::OneShotForgotten, PeerDeadline::DeferredWire) => {
+            let cold = peer.cold_mut();
+            cold.wire_fired = cold.deferred_publish.as_ref().map(|d| d.ingress_order);
+            true
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

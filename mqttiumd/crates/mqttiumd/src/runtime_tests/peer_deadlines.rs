@@ -6,6 +6,7 @@
 //! (`mono::Frozen`): a deadline is checked one nanosecond before and at
 //! its instant, and the wait a pass ends with is read from `after_pass`.
 use super::*;
+use crate::runtime::peer_deadlines::Planted;
 
 /// The removal of the coordinator's tick, for this thread until dropped.
 struct Uncapped(bool);
@@ -562,6 +563,103 @@ fn the_oracle_rejects_a_zero_wait_with_nothing_due() {
         runtime.turn_at(now).unwrap();
         runtime.after_pass(true, true, now);
         assert!(runtime.peer_deadlines.earliest().is_none_or(|at| at > now));
+    });
+}
+
+/// Plants `planted` in the index of this thread.
+fn set_planted(planted: Planted) {
+    crate::runtime::peer_deadlines::PLANTED.with(|p| p.set(planted));
+}
+
+/// The oracle at `now`: the message it rejects the index with, if any.
+fn oracle_at(runtime: &Runtime<'_>, now: Instant) -> Option<String> {
+    panic_of(|| runtime.check_peer_deadlines(now))
+}
+
+/// The oracle compares by kind, past deadlines included: a Keep Alive
+/// never armed is rejected behind an earlier entry of another kind (the
+/// idle shrink), and once past.
+#[test]
+fn the_oracle_rejects_a_missing_keep_alive_masked_or_past() {
+    with_runtime(128, |runtime, _| {
+        set_planted(Planted::NoKeepAlive);
+        let (generation, _socket) = established(runtime, b"no-keep-alive", 1);
+        set_planted(Planted::None);
+        let now = crate::mono::now();
+        let held = entries_of(runtime, generation);
+        assert!(
+            held.iter()
+                .any(|(kind, _)| *kind == PeerDeadline::IdleShrink)
+                && held
+                    .iter()
+                    .all(|(kind, _)| *kind != PeerDeadline::KeepAlive),
+            "{held:?}"
+        );
+        let passed: Vec<_> = [
+            ("behind the idle shrink", now),
+            ("past", now + Duration::from_millis(1600)),
+        ]
+        .into_iter()
+        .filter(|(_, at)| {
+            oracle_at(runtime, *at).is_none_or(|m| !m.contains("owes a deadline (KeepAlive)"))
+        })
+        .map(|(case, _)| case)
+        .collect();
+        assert!(
+            passed.is_empty(),
+            "a Keep Alive missing passed the oracle: {passed:?}"
+        );
+        // Armed, the same connection passes.
+        runtime.pending_peers.insert(generation);
+        runtime.settle_peer_deadlines(now);
+        assert_eq!(oracle_at(runtime, now), None);
+    });
+}
+
+/// The one-shot deadlines are observed apart from the flags the index
+/// keeps: a TLS grace entered, or a publication waiting on the wire,
+/// recorded as fired but never held, is rejected.
+#[test]
+fn the_oracle_rejects_a_one_shot_deadline_recorded_as_fired_unheld() {
+    with_runtime(128, |runtime, _| {
+        let (grace, _grace_socket) = established(runtime, b"grace-unheld", 0);
+        let (wire, _wire_socket) = established(runtime, b"wire-unheld", 0);
+        let now = crate::mono::now();
+        let cold = runtime.peers.get_mut(&grace).unwrap().cold_mut();
+        cold.closing = Some(("normal_disconnect", now));
+        cold.tls_grace = true;
+        cold.grace_entered = true;
+        runtime.pending_peers.insert(grace);
+        defer_on_the_wire(runtime, wire, now, true);
+        set_planted(Planted::OneShotForgotten);
+        runtime.settle_peer_deadlines(now);
+        set_planted(Planted::None);
+        let mut passed = Vec::new();
+        for (generation, kind) in [(grace, "TlsGrace"), (wire, "DeferredWire")] {
+            let message = oracle_at(runtime, now);
+            if message.is_none_or(|m| {
+                !m.contains(&format!(
+                    "connection {} owes a deadline ({kind})",
+                    generation.get()
+                ))
+            }) {
+                passed.push(kind);
+            }
+            // Held, the connection passes.
+            let peer = runtime.peers.get_mut(&generation).unwrap();
+            peer.cold_mut().tls_grace = kind == "TlsGrace";
+            peer.cold_mut().wire_fired = None;
+            runtime.pending_peers.insert(generation);
+            runtime.settle_peer_deadlines(now);
+        }
+        assert!(
+            passed.is_empty(),
+            "a one-shot deadline recorded as fired passed the oracle: {passed:?}"
+        );
+        assert_eq!(oracle_at(runtime, now), None);
+        for generation in [grace, wire] {
+            runtime.close(generation, "test_end").unwrap();
+        }
     });
 }
 
