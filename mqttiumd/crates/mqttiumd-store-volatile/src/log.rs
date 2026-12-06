@@ -84,7 +84,7 @@ pub enum LogWritePoint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationPoint {
     /// The open found no checkpoint and is about to create the store,
-    /// before it takes the lease. An error is ignored: the point exists for
+    /// before it looks at the other names and takes the lease. An error is ignored: the point exists for
     /// another process acting meanwhile.
     Creating,
     /// When a rotation starts, before the identity of the log file is
@@ -885,6 +885,7 @@ impl LogStore {
             if require_existing {
                 return Err(OpenError::Read(ReadError::Unavailable));
             }
+            let _ = points.pass(RotationPoint::Creating);
             // A second segment without a checkpoint is no state this store
             // leaves: it is kept, and nothing is created over it.
             if !names_nothing(&next_path) {
@@ -895,7 +896,6 @@ impl LogStore {
             {
                 return Err(OpenError::SecurityPolicyMismatch);
             }
-            let _ = points.pass(RotationPoint::Creating);
             let lease = acquire_writer_lock(path)?;
             // Decided again under the lease: another process may have
             // created the store, written to it and released it since it was
