@@ -4561,4 +4561,95 @@ mod review_tests {
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn negative_origin_caches_stay_bounded_across_distinct_owners_in_closed_epoch() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-bounded-origin-caches-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        let epoch1 = world.epoch;
+        let cmd_ep1 = world.admission(1, 1, b"ep1", &[world.b]);
+        let first_ep1 = world.store.apply(&cmd_ep1);
+        assert!(first_ep1.committed_now());
+
+        let fenced_ep1_op = operation_id(epoch1, 5);
+        assert!(world.store.resolve_and_fence(fenced_ep1_op).fenced_now);
+
+        // Open epoch 2, leaving epoch 1 closed and uncollected.
+        world.epoch = mqttiumd_lab::store::conformance::open(&mut world.store);
+        let cmd_ep2 = world.admission(1, 2, b"ep2", &[world.b]);
+        assert!(world.store.apply(&cmd_ep2).committed_now());
+
+        let release_for = |owner: u64, seq: u64| Command {
+            recipe: FrozenRecipe::freeze(Recipe::ReleaseInbound(ReleaseInbound {
+                operation: OperationId::new(
+                    INCARNATION,
+                    epoch1,
+                    LogicalOwnerId::new(owner),
+                    OperationSeq::new(seq),
+                ),
+                source_session: world.producer,
+                packet_id: InboundPacketId::new(1).expect("non-zero"),
+                exchange: mqttiumd_contract::ids::ExchangeId {
+                    session: world.producer,
+                    generation: mqttiumd_contract::ids::ExchangeGeneration::new(1),
+                },
+            }))
+            .expect("valid"),
+            payload: None,
+        };
+
+        for owner in 1..=600u64 {
+            let cmd = release_for(owner, 1);
+            let reply = world.store.apply(&cmd);
+            assert_eq!(
+                reply.reply(),
+                StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
+            );
+            assert!(!reply.wrote());
+        }
+
+        let caches = world.store.caches.get_mut();
+        assert!(
+            caches.frontiers.len() <= 256,
+            "frontiers cache grew unboundedly: {}",
+            caches.frontiers.len()
+        );
+        assert!(
+            caches.origin_max_op.len() <= 256,
+            "origin_max_op cache grew unboundedly: {}",
+            caches.origin_max_op.len()
+        );
+
+        // Existing replies in closed epoch 1 stay unchanged.
+        let retry_ep1 = world.store.apply(&cmd_ep1);
+        assert_eq!(retry_ep1.reply(), first_ep1.reply());
+        assert!(!retry_ep1.wrote());
+
+        let fenced_reply = world.store.apply(&release_for(0, 5));
+        assert_eq!(
+            fenced_reply.reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced))
+        );
+        assert!(!fenced_reply.wrote());
+
+        let closed_again = world.store.apply(&release_for(1, 1));
+        assert_eq!(
+            closed_again.reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
+        );
+        assert!(!closed_again.wrote());
+
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
