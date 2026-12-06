@@ -355,7 +355,9 @@ fn a_page_refused_for_the_payload_cache_is_stepped_after_an_eviction() {
         assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
         runtime.close(a, "test_lost").unwrap();
         until(runtime, |r| {
-            !r.peers.contains_key(&a) && r.closing_inputs.is_empty() && r.lifecycle_inflight.is_empty()
+            !r.peers.contains_key(&a)
+                && r.closing_inputs.is_empty()
+                && r.lifecycle_inflight.is_empty()
         });
         drop(a_client);
         publish(runtime, 2, b'b');

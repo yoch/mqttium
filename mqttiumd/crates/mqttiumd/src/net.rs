@@ -7177,7 +7177,11 @@ mod tests {
 
     /// A plain transport task of `pool` on `stream`, as `spawn_plain`
     /// makes one on the shared reactors.
-    fn spawn_plain_on(pool: &Reactors, stream: TcpStream, clock: Arc<dyn SessionClock>) -> Connection {
+    fn spawn_plain_on(
+        pool: &Reactors,
+        stream: TcpStream,
+        clock: Arc<dyn SessionClock>,
+    ) -> Connection {
         let (core, connection) = open_on(pool, stream, Wake::new(), None, false).unwrap();
         let task = Task {
             core: core.clone(),

@@ -98,7 +98,8 @@ impl Lane {
         self.queue.pop_front()
     }
 
-    /// The input at `index`, out of the lane.
+    /// The input at `index`, out of the lane. Tests.
+    #[cfg(test)]
     pub(super) fn remove(&mut self, index: usize) -> Option<Input> {
         if self.is_refused(index) {
             self.refused -= 1;
@@ -122,7 +123,8 @@ impl Lane {
         self.refused = refused;
     }
 
-    /// Every input, out of the lane, in order.
+    /// Every input, out of the lane, in order. Tests.
+    #[cfg(test)]
     pub(super) fn drain(
         &mut self,
         all: std::ops::RangeFull,
@@ -247,6 +249,10 @@ mod tests {
         lane.push_back(input(1));
         lane.refuse_back(input(2));
         lane.retain(|queued| *queued != input(1));
-        assert_eq!((lane.untried(), lane.refused()), (0, 1), "B is still refused");
+        assert_eq!(
+            (lane.untried(), lane.refused()),
+            (0, 1),
+            "B is still refused"
+        );
     }
 }
