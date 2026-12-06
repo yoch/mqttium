@@ -261,6 +261,32 @@ pub(super) fn finish(
             command.claim.to_be_bytes().as_slice(),
         ])?;
     if removed != 1 {
+        let row = conn
+            .prepare_cached(
+                "SELECT target,target_revision,packet_id,claim \
+                 FROM outbound WHERE publication=?1 AND idx=?2",
+            )?
+            .query_row(params![publication.as_slice(), index], |row| {
+                Ok((
+                    reader::copy_blob(row, 0, 8)?,
+                    reader::copy_blob(row, 1, 8)?,
+                    row.get::<_, i64>(2)?,
+                    reader::copy_blob(row, 3, 32)?,
+                ))
+            })
+            .optional()?;
+        if let Some((target, revision, packet, claim)) = row {
+            let _ = blob_u64(&target)?;
+            let _ = blob_u64(&revision)?;
+            let _ = OperationId::from_be_slice(&claim).map_err(|_| Corrupt)?;
+            if target == command.target.to_be_bytes()
+                && blob_u64(&revision)? == command.target_revision.get()
+                && packet == i64::from(command.packet_id.get())
+                && claim == command.claim.to_be_bytes()
+            {
+                return Err(Fault::Corrupt.into());
+            }
+        }
         return refused(failed);
     }
     end_obligation_inner(conn, meta, &publication, index, true).map_err(|error| match error {
