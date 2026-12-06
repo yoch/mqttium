@@ -552,3 +552,157 @@ fn direct_a_pubrel_without_reply_room_waits_on_its_connection() {
 fn threaded_a_pubrel_without_reply_room_waits_on_its_connection() {
     a_pubrel_without_reply_room_waits_on_its_connection(Mode::Threaded);
 }
+
+/// The QoS 2 PUBLISH frames among `frames`: their packet identifiers and
+/// last payload bytes.
+fn qos2_publications_of(frames: &[(u8, Vec<u8>)]) -> Vec<(u16, Option<u8>)> {
+    frames
+        .iter()
+        .filter(|(kind, _)| kind & 0xf6 == 0x34)
+        .map(|(_, body)| publish_id(body))
+        .collect()
+}
+
+/// The PUBREL frames among `frames`: their packet identifiers.
+fn pubrels_of(frames: &[(u8, Vec<u8>)]) -> Vec<u16> {
+    frames
+        .iter()
+        .filter(|(kind, _)| *kind == 0x62)
+        .map(|(_, body)| u16::from_be_bytes([body[0], body[1]]))
+        .collect()
+}
+
+/// Major C after a session resume: the PUBRELs sent again take no place of
+/// the new connection's PUBLISH window. With one configured connection, a
+/// persistent subscriber with a Receive Maximum of 256 publishes 256 QoS 2
+/// messages to itself, answers each delivery with PUBREC and withholds
+/// every PUBCOMP: 256 deliveries await PUBCOMP. It leaves and resumes; the
+/// broker sends the 256 PUBRELs again, then a fresh publication must reach
+/// it as well, its PUBCOMPs still withheld: 257 bindings of one generation.
+#[test]
+fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
+    use mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
+    let window = usize::from(MAX_OUTGOING_WINDOW);
+    with_settling_store_exchanges(
+        Limits::new(1),
+        crate::writer::StorageMode::Durable,
+        4 * MAX_OUTGOING_WINDOW as u32,
+        |runtime, _| {
+            let subscribe = |runtime: &mut Runtime<'_>, generation, client: &mut TcpStream| {
+                runtime
+                    .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b'z', 2])
+                    .unwrap();
+                assert_eq!(served_frame(runtime, client).0, 0x90);
+            };
+            let resume = |runtime: &mut Runtime<'_>| {
+                let (generation, mut client) = peer(runtime);
+                let connect = codec::Connect {
+                    keep_alive: 0,
+                    receive_maximum: MAX_OUTGOING_WINDOW,
+                    expiry: SessionExpiry::Never,
+                    ..connect_packet(b"resumed-subscriber")
+                };
+                runtime.connect(generation, connect).unwrap();
+                until(runtime, |r| r.session_requests.is_empty());
+                assert_eq!(read_frame(&mut client).0, 0x20);
+                (generation, client)
+            };
+            let (subscriber, mut client) = resume(runtime);
+            subscribe(runtime, subscriber, &mut client);
+            // One QoS 2 exchange `n` of the subscriber as a publisher, its
+            // deliveries answered with PUBREC as they arrive.
+            let mut frames = Vec::new();
+            let mut answered = 0;
+            let publish = |runtime: &mut Runtime<'_>,
+                               generation,
+                               client: &mut TcpStream,
+                               frames: &mut Vec<(u8, Vec<u8>)>,
+                               n: u16,
+                               last: u8| {
+                let [high, low] = n.to_be_bytes();
+                runtime
+                    .packet(generation, 0x34, vec![0, 1, b'z', high, low, 0, last])
+                    .unwrap();
+                let recs = |f: &[(u8, Vec<u8>)]| {
+                    f.iter()
+                        .filter(|(kind, body)| *kind == 0x50 && body[..2] == [high, low])
+                        .count()
+                };
+                let before = recs(frames);
+                assert!(
+                    frames_until(runtime, client, frames, |f| recs(f) > before),
+                    "PUBREC {n}"
+                );
+                runtime.packet(generation, 0x62, vec![high, low]).unwrap();
+                let comps = |f: &[(u8, Vec<u8>)]| {
+                    f.iter()
+                        .filter(|(kind, body)| *kind == 0x70 && body[..2] == [high, low])
+                        .count()
+                };
+                let before = comps(frames);
+                assert!(
+                    frames_until(runtime, client, frames, |f| comps(f) > before),
+                    "PUBCOMP {n}"
+                );
+            };
+            let mut answer = |runtime: &mut Runtime<'_>, generation, frames: &[(u8, Vec<u8>)]| {
+                let deliveries = qos2_publications_of(frames);
+                for (id, _) in &deliveries[answered..] {
+                    runtime.packet(generation, 0x50, id.to_be_bytes().to_vec()).unwrap();
+                }
+                answered = deliveries.len();
+            };
+            for n in 1..=window as u16 {
+                publish(runtime, subscriber, &mut client, &mut frames, n, 1);
+                answer(runtime, subscriber, &frames);
+            }
+            assert!(
+                frames_until(runtime, &mut client, &mut frames, |f| {
+                    pubrels_of(f).len() >= window
+                }),
+                "{} deliveries, {} PUBRELs; {}",
+                qos2_publications_of(&frames).len(),
+                pubrels_of(&frames).len(),
+                runtime.rest_report()
+            );
+            // It leaves, its PUBCOMPs withheld, and resumes.
+            runtime.close(subscriber, "test_close").unwrap();
+            drop(client);
+            for _ in 0..16 {
+                round(runtime, Instant::now());
+            }
+            let (resumed, mut client) = resume(runtime);
+            let mut again = Vec::new();
+            assert!(
+                frames_until(runtime, &mut client, &mut again, |f| {
+                    pubrels_of(f).len() >= window
+                }),
+                "{} PUBRELs sent again; {}",
+                pubrels_of(&again).len(),
+                runtime.rest_report()
+            );
+            // A fresh publication, every PUBCOMP still withheld.
+            publish(
+                runtime,
+                resumed,
+                &mut client,
+                &mut again,
+                window as u16 + 1,
+                2,
+            );
+            let fresh = frames_until(runtime, &mut client, &mut again, |f| {
+                qos2_publications_of(f)
+                    .iter()
+                    .any(|(_, payload)| *payload == Some(2))
+            });
+            assert!(
+                fresh,
+                "{} bindings, bound {}; {} effects in the box; {}",
+                runtime.outgoing_bindings.len(),
+                runtime.limits.outgoing_bindings,
+                runtime.owner.outbox().len(),
+                runtime.rest_report()
+            );
+        },
+    );
+}
