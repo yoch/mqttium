@@ -4989,12 +4989,16 @@ fn counters_records(directory: &Path) -> Vec<serde_json::Value> {
 #[test]
 fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritten() {
     let previous = UNCAPPED_IDLE.with(|uncapped| uncapped.replace(true));
+    // An empty store's message-expiry sweep is skipped, as in the product.
+    let skipped = SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.replace(true));
     with_runtime(128, |runtime, directory| {
         // The start-up's scans (the Will discovery) are answered first.
         let settled = Instant::now() + PATIENCE;
         loop {
             runtime.turn_at(Instant::now()).unwrap();
-            if runtime.tick_obligation().is_none() {
+            // The first message-expiry sweep, owed 100 ms after the start,
+            // is decided too.
+            if runtime.tick_obligation().is_none() && runtime.message_expiry_observation.is_some() {
                 break;
             }
             assert!(Instant::now() < settled, "{:?}", runtime.tick_obligation());
@@ -5041,6 +5045,7 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
         assert_eq!(counters_records(directory).len(), 1, "written twice");
     });
     UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
+    SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|skips| skips.set(skipped));
 }
 
 /// Review SO8: a single-owner start that cannot install its loop never
@@ -11229,8 +11234,6 @@ mod open_resolution;
 mod peer_deadlines;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
-#[path = "runtime_tests/session_deadlines.rs"]
-mod session_deadlines;
 #[path = "runtime_tests/scalar_maintenance.rs"]
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_message_expiry.rs"]
@@ -11245,6 +11248,8 @@ mod scalar_waits;
 mod scalar_will_barrier;
 #[path = "runtime_tests/scalar_will_discovery.rs"]
 mod scalar_will_discovery;
+#[path = "runtime_tests/session_deadlines.rs"]
+mod session_deadlines;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
