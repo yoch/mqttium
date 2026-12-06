@@ -520,7 +520,10 @@ fn continuously_selectable_acknowledgements_leave_the_ordinary_input_the_ninth_s
         let ordinary = selections
             .iter()
             .position(|line| line.starts_with("select Packet"));
-        assert!(acks >= 8, "the acknowledgements were not selectable: {selections:?}");
+        assert!(
+            acks >= 8,
+            "the acknowledgements were not selectable: {selections:?}"
+        );
         assert!(
             ordinary.is_some_and(|at| at < 9),
             "the ordinary input was not selected by the ninth selection: {selections:?}"
@@ -585,8 +588,9 @@ fn an_exhausted_release_counter_fails_the_run() {
         runtime
             .packet(other, 0x30, unmatched_publication(0))
             .unwrap();
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.turn_at(Instant::now())));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.turn_at(Instant::now())
+        }));
         runtime.releases = Releases::default();
         runtime.inputs.clear();
         let outcome = outcome.expect("the release counter overflowed");
@@ -638,16 +642,19 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
         let held = [body[3], body[4]];
         // QoS 1, Message Expiry Interval one second: no room to claim it.
         runtime
-            .packet(publisher, 0x32, vec![0, 1, b't', 0, 2, 5, 2, 0, 0, 0, 1, b'v'])
+            .packet(
+                publisher,
+                0x32,
+                vec![0, 1, b't', 0, 2, 5, 2, 0, 0, 0, 1, b'v'],
+            )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
         runtime.force_work_capacity = Some(session);
         subscribed.write_all(&[0x40, 2, held[0], held[1]]).unwrap();
         until(runtime, |r| {
-            r.inputs
-                .aside()
-                .iter()
-                .any(|(input, _)| matches!(input, Input::WorkAvailable { session: s } if *s == session))
+            r.inputs.aside().iter().any(
+                |(input, _)| matches!(input, Input::WorkAvailable { session: s } if *s == session),
+            )
         });
         quiesce(runtime);
         runtime.force_work_capacity = None;
@@ -676,8 +683,7 @@ fn work_released_from_aside_steps_on_a_fresh_message_clock() {
         drop(clock);
         assert!(taken, "the released work stayed aside");
         assert_eq!(
-            synced,
-            fresh,
+            synced, fresh,
             "the released work was stepped on the message clock of before the idle interval"
         );
         for _ in 0..3 {
@@ -730,7 +736,7 @@ fn maintenance_selections(trace: &[String]) -> usize {
 /// receipt maintenance, once across repeated passes.
 #[test]
 fn a_packet_refused_for_result_slots_while_the_registration_is_outstanding_asks_for_maintenance_once()
-{
+ {
     with_settling_store(
         Limits::BOUNDED,
         crate::writer::StorageMode::Durable,
@@ -813,25 +819,30 @@ fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordina
             }
             let trace = runtime.selection_trace.take().unwrap_or_default();
             runtime.force_result_slots = None;
-            let refused = trace
-                .iter()
-                .any(|line| line.starts_with("select DiscoverWills") && line.contains("ResultSlots"));
+            let refused = trace.iter().any(|line| {
+                line.starts_with("select DiscoverWills") && line.contains("ResultSlots")
+            });
             let requests = maintenance_selections(&trace);
             let tail: Vec<&String> = trace.iter().rev().take(6).collect();
             runtime.selection_trace = Some(Vec::new());
             release_registration(runtime);
-            until(runtime, |r| r.owner.collection_ready() && r.control_inputs.is_empty());
+            until(runtime, |r| {
+                r.owner.collection_ready() && r.control_inputs.is_empty()
+            });
             let after = runtime.selection_trace.take().unwrap_or_default();
             assert!(refused, "the control input was not refused: {tail:?}");
             assert!(
                 waits != 0,
                 "the coordinator never waits; {requests} maintenance requests, last selections {tail:?}, ends {ends:?}"
             );
-            assert!(requests <= 1, "maintenance asked again without a change: {tail:?}");
             assert!(
-                after
-                    .iter()
-                    .any(|line| line.starts_with("select DiscoverWills") && line.contains("Applied")),
+                requests <= 1,
+                "maintenance asked again without a change: {tail:?}"
+            );
+            assert!(
+                after.iter().any(
+                    |line| line.starts_with("select DiscoverWills") && line.contains("Applied")
+                ),
                 "the control input did not go through after the answer: {after:?}"
             );
         },

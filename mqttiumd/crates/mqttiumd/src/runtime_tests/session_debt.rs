@@ -398,9 +398,12 @@ fn a_page_refused_for_the_payload_cache_is_taken_up_at_its_rows_expiry() {
         let parked = runtime.parked_pages.len();
         let room_after = runtime.owner.work_page_room();
         let a_connected = runtime.peers.contains_key(&page.a);
-        let read = frames_turning(runtime, &mut page.b_client, Duration::from_millis(50), |read| {
-            !read.is_empty()
-        });
+        let read = frames_turning(
+            runtime,
+            &mut page.b_client,
+            Duration::from_millis(50),
+            |read| !read.is_empty(),
+        );
         assert_eq!(
             parked, 0,
             "the page waits for the occupancy to fall or a connection to end"
