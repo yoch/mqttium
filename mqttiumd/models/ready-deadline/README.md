@@ -84,7 +84,7 @@ for it.
 
 The coordinator's served loop (`runtime/start.rs`): a pass
 (`Runtime::turn_at`), the decision after it (`Runtime::after_pass`,
-`Runtime::settled`, `Runtime::idle_wait_at`), and `Wake::wait_until` until a
+`Runtime::settled`, `Runtime::idle_until`), and `Wake::wait_until` until a
 signal or until the absolute time D. Obligations have due times on a clock
 `0..MaxTime`. Local ones are armed, moved earlier or cancelled by the
 thread's own steps: an accepted `ArmDeadline` effect puts the token in
@@ -223,4 +223,4 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `Fill` (MDeadlineWait) | another sender takes the last slot of a lane the coordinator `try_send`s to (the writer's request lane) | none: owed |
 | `Release` (MDeadlineWait) | the writer drains a slot (`LaneReceiver::try_recv`): `not_full` only for blocked senders today | none: owed |
 | `Pass` (MDeadlineWait) | `Runtime::turn_at`: `Runtime::due_deadlines_at` fires due tokens, inputs taken and served | none: owed |
-| `Decide` (MDeadlineWait) | `Runtime::after_pass`, `Runtime::settled`, `Runtime::idle_wait_at` (current); the repaired decision | `a_message_expiry_page_left_eligible_is_started_before_a_wait` (the forced continuation only) |
+| `Decide` (MDeadlineWait) | `Runtime::after_pass`, `Runtime::settled`, `Runtime::idle_until` (current); the repaired decision | `a_message_expiry_page_left_eligible_is_started_before_a_wait` (the forced continuation only) |

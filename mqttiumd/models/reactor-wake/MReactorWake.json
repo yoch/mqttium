@@ -12,7 +12,7 @@
   "replays": [
     {
       "file": "mqttiumd/crates/mqttiumd/src/net/reactor.rs",
-      "test": "a_notification_runs_the_task_once_and_a_waiting_task_is_ticked"
+      "test": "a_notification_runs_the_task_once_and_a_task_runs_again_at_its_deadline"
     },
     {
       "file": "mqttiumd/crates/mqttiumd/src/net/reactor.rs",

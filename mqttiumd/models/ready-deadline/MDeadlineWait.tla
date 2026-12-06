@@ -214,7 +214,7 @@ Pass ==
     /\ phase' = "decide"
     /\ UNCHANGED <<clock, res, fills, worked, wake, armed>>
 
-\* Runtime::after_pass, Runtime::settled and Runtime::idle_wait_at; or the
+\* Runtime::after_pass, Runtime::settled and Runtime::idle_until; or the
 \* repaired decision.
 Decide ==
     /\ phase = "decide"
