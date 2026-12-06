@@ -1,0 +1,298 @@
+//! The retained inventory a connection keeps answers as a cold read of the
+//! same file would: over its read budget, with an entry the reader refuses,
+//! with a damaged session row, and when a statement it relies on does not
+//! do what it says. Each test drives the cached store and, where it says
+//! so, a store reopened before every command on a twin file.
+use super::*;
+use mqttiumd_contract::capacity::BoundedVec;
+use mqttiumd_contract::command::{
+    AdmitPublication, Costs, DeliveryCause, FrozenRecipe, PayloadRef, Source, Target, TargetVec,
+    UpdateSubscriptions,
+};
+use mqttiumd_contract::ids::{
+    DeliveryId, ExchangeGeneration, ExchangeId, LogicalOwnerId, PayloadId, PayloadSeq, RequestId,
+    RequestSeq,
+};
+use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+use mqttiumd_contract::retained::{RetainMask, RetainedPublication, ReplaySubscriptions};
+use mqttiumd_lab::store::conformance::{
+    INCARNATION, World, fixture_limits, operation_id, publication_id,
+};
+
+const OWNER: LogicalOwnerId = LogicalOwnerId::new(0);
+/// The fixture producer's client identifier.
+const PRODUCER_CLIENT: &[u8] = b"p1-producer";
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "mqttiumd-retained-cache-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
+
+    fn db(&self, name: &str) -> PathBuf {
+        self.0.join(format!("{name}.sqlite"))
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Resets the inventory read budget when a test ends, even on a failure.
+struct BudgetGuard;
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        retained::set_inventory_budget_for_test(None);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ids {
+    epoch: RunEpoch,
+    producer: SessionId,
+    b: SessionId,
+    c: SessionId,
+}
+
+fn roomy() -> Limits {
+    Limits {
+        payload_bytes: PayloadBytes::new(1 << 20),
+        references: References::new(1024),
+        exchange_slots: ExchangeSlots::new(256),
+        receipt_slots: ReceiptSlots::new(1024),
+        ..fixture_limits()
+    }
+}
+
+fn create(path: &Path, limits: Limits) -> (SqliteStore, Ids) {
+    let World {
+        store,
+        producer,
+        b,
+        c,
+        epoch,
+        ..
+    } = World::with_limits(
+        &|incarnation, limits| SqliteStore::create(path, incarnation, limits).expect("create"),
+        limits,
+    );
+    (
+        store,
+        Ids {
+            epoch,
+            producer,
+            b,
+            c,
+        },
+    )
+}
+
+fn reopen<'a>(store: &'a mut Option<SqliteStore>, path: &Path) -> &'a mut SqliteStore {
+    drop(store.take());
+    store.insert(SqliteStore::open(path).expect("reopen"))
+}
+
+fn route(store: &SqliteStore) -> Revision {
+    store.snapshot().expect("snapshot").route_revision
+}
+
+fn payload_id(ids: Ids, seq: u64) -> PayloadId {
+    PayloadId::new(INCARNATION, ids.epoch, OWNER, PayloadSeq::new(seq))
+}
+
+/// A retained admission whose operation, publication, payload and exchange
+/// generation are all `seq`; each target is `(session, revision)`.
+fn retained_admission(
+    ids: Ids,
+    route_revision: Revision,
+    seq: u64,
+    topic: &[u8],
+    payload: &[u8],
+    targets: &[(SessionId, u64)],
+    qos: Qos,
+) -> Command {
+    let publication = publication_id(ids.epoch, seq);
+    let length = PayloadBytes::new(payload.len() as u64);
+    let refs = targets.len() as u64 + u64::from(!payload.is_empty());
+    let items: Vec<Target> = targets
+        .iter()
+        .zip(0u32..)
+        .map(|(&(session, revision), index)| Target {
+            delivery: DeliveryId { publication, index },
+            session,
+            session_revision: Revision::new(revision),
+            effective_qos: Qos::AtLeastOnce,
+            cause: DeliveryCause::LiveExact,
+        })
+        .collect();
+    let recipe = Recipe::RetainedPublication(RetainedPublication {
+        admission: AdmitPublication {
+            operation: operation_id(ids.epoch, seq),
+            request: RequestId::new(INCARNATION, ids.epoch, OWNER, RequestSeq::new(seq)),
+            publication,
+            source: Source {
+                session: ids.producer,
+                session_revision: Revision::new(1),
+                packet_id: InboundPacketId::new(((seq % 60_000) + 1) as u16).expect("nz"),
+                exchange: ExchangeId {
+                    session: ids.producer,
+                    generation: ExchangeGeneration::new(seq),
+                },
+            },
+            route_revision,
+            qos,
+            retain: true,
+            topic: SharedBytes::copy_from(topic, 4096).expect("fits"),
+            payload: PayloadRef {
+                id: payload_id(ids, seq),
+                length,
+            },
+            costs: Costs {
+                payload_bytes: length,
+                references: References::new(refs),
+                exchange_slots: ExchangeSlots::new(u64::from(qos == Qos::ExactlyOnce)),
+                receipt_slots: ReceiptSlots::new(1),
+            },
+            targets: TargetVec::from_slice(&items, items.len().max(1)).expect("fits"),
+        },
+        retain_targets: RetainMask::EMPTY,
+    });
+    Command {
+        recipe: FrozenRecipe::freeze(recipe).expect("valid"),
+        payload: Some(SharedBytes::copy_from(payload, 4096).expect("fits")),
+    }
+}
+
+fn retained(ids: Ids, route_revision: Revision, seq: u64, topic: &[u8], payload: &[u8]) -> Command {
+    retained_admission(
+        ids,
+        route_revision,
+        seq,
+        topic,
+        payload,
+        &[],
+        Qos::AtLeastOnce,
+    )
+}
+
+fn subscribe(
+    ids: Ids,
+    route_revision: Revision,
+    seq: u64,
+    first_publication: u64,
+    session: SessionId,
+    filters: &[&[u8]],
+) -> Command {
+    let changes: Vec<GrantedSubscriptionChange> = filters
+        .iter()
+        .map(|filter| GrantedSubscriptionChange {
+            topic: SharedBytes::copy_from(filter, 4096).expect("fits"),
+            granted: Some(Qos::AtLeastOnce),
+            options: SubscriptionOptions::DEFAULT,
+        })
+        .collect();
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
+            update: UpdateSubscriptions {
+                operation: operation_id(ids.epoch, seq),
+                session,
+                session_revision: Revision::new(1),
+                route_revision,
+                changes: BoundedVec::from_slice(&changes, 8).expect("fits"),
+            },
+            first_publication: publication_id(ids.epoch, first_publication),
+        }))
+        .expect("valid"),
+        payload: None,
+    }
+}
+
+fn limit_exceeded() -> Applied {
+    Applied::unknown(UnknownCause::Read(ReadError::LimitExceeded))
+}
+
+/// The logical charge the cold inventory reader puts on one retained row.
+fn row_charge(topic: &[u8]) -> usize {
+    256 + topic.len() + PRODUCER_CLIENT.len()
+}
+
+// --- Finding 1: the inventory read budget -------------------------------
+
+/// Three rows cost three charges, one more than the budget allows: the
+/// write that crosses it commits (it read two rows), and every later
+/// retained write, clear or replay must refuse the read as a cold reader
+/// does, on a warm handle, inside a group and after a reopen.
+#[test]
+fn retained_inventory_over_its_read_budget_is_refused_warm_grouped_and_reopened() {
+    let dir = Dir::new("budget");
+    let _budget = BudgetGuard;
+    let topics: [&[u8]; 4] = [b"b/1", b"b/2", b"b/3", b"b/4"];
+    retained::set_inventory_budget_for_test(Some(ReadBudget {
+        max_bytes: 2 * row_charge(topics[0]),
+        ..ReadBudget::SNAPSHOT
+    }));
+
+    // Warm handle.
+    let path = dir.db("warm");
+    let (store, ids) = create(&path, roomy());
+    let mut store = Some(store);
+    let warm = store.as_mut().expect("store");
+    let rev = route(warm);
+    for (seq, topic) in (1..=3).zip(topics) {
+        assert!(
+            warm.apply(&retained(ids, rev, seq, topic, b"v")).committed_now(),
+            "write {seq} reads at most two rows"
+        );
+    }
+    assert!(warm.caches.get_mut().retained.is_some(), "the cache is warm");
+    let new_topic = retained(ids, rev, 4, topics[3], b"v");
+    assert_eq!(warm.apply(&new_topic), limit_exceeded(), "new topic");
+    let overwrite = retained(ids, rev, 5, topics[0], b"w");
+    assert_eq!(warm.apply(&overwrite), limit_exceeded(), "overwrite");
+    let clear = retained(ids, rev, 6, topics[1], b"");
+    assert_eq!(warm.apply(&clear), limit_exceeded(), "clear");
+    let replay = subscribe(ids, rev, 7, 100_000, ids.c, &[b"b/+"]);
+    assert_eq!(warm.apply(&replay), limit_exceeded(), "replay");
+    for command in [&new_topic, &overwrite, &clear, &replay] {
+        assert_eq!(warm.established(command.recipe.operation()), Ok(None));
+    }
+
+    // Reopened handle: the cold read refuses the same commands.
+    let cold = reopen(&mut store, &path);
+    for command in [&new_topic, &overwrite, &clear, &replay] {
+        assert_eq!(cold.apply(command), limit_exceeded(), "reopened");
+    }
+
+    // Same group: the member after the crossing write reads three rows.
+    let path = dir.db("group");
+    let (mut grouped, ids) = create(&path, roomy());
+    let rev = route(&grouped);
+    for (seq, topic) in (1..=2).zip(topics) {
+        assert!(
+            grouped
+                .apply(&retained(ids, rev, seq, topic, b"v"))
+                .committed_now()
+        );
+    }
+    let crossing = retained(ids, rev, 3, topics[2], b"v");
+    let after = retained(ids, rev, 4, topics[3], b"v");
+    let replay = subscribe(ids, rev, 5, 100_000, ids.c, &[b"b/+"]);
+    let replies = grouped
+        .apply_group(&[&crossing, &after, &replay])
+        .expect("group");
+    assert!(replies[0].committed_now(), "the crossing write commits");
+    assert_eq!(replies[1], limit_exceeded(), "next member");
+    assert_eq!(replies[2], limit_exceeded(), "replay member");
+    let state = grouped.snapshot().expect("snapshot");
+    assert_eq!(state.retained.len(), 3);
+}

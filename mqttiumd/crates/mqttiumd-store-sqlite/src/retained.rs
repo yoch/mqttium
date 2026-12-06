@@ -87,6 +87,27 @@ pub(crate) fn set_witness_budget_for_test(budget: Option<ReadBudget>) {
     WITNESS_BUDGET_OVERRIDE.with(|cell| cell.set(budget));
 }
 
+#[cfg(test)]
+thread_local! {
+    static INVENTORY_BUDGET_OVERRIDE: std::cell::Cell<Option<ReadBudget>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Replaces the budget of the retained inventory read on this thread.
+#[cfg(test)]
+pub(crate) fn set_inventory_budget_for_test(budget: Option<ReadBudget>) {
+    INVENTORY_BUDGET_OVERRIDE.with(|cell| cell.set(budget));
+}
+
+/// The budget of the retained inventory read, cold or warm.
+fn inventory_budget() -> ReadBudget {
+    #[cfg(test)]
+    if let Some(budget) = INVENTORY_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return budget;
+    }
+    ReadBudget::SNAPSHOT
+}
+
 fn witness_budget() -> ReadBudget {
     #[cfg(test)]
     if let Some(budget) = WITNESS_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
@@ -589,7 +610,7 @@ pub(super) fn ensure_loaded<'a>(
     caches: &'a mut StoreCaches,
 ) -> Result<&'a RetainedCache, Fault> {
     if caches.retained.is_none() {
-        caches.retained = Some(RetainedCache::load(conn, meta, ReadBudget::SNAPSHOT)?);
+        caches.retained = Some(RetainedCache::load(conn, meta, inventory_budget())?);
     }
     Ok(caches.retained.as_ref().expect("retained cache loaded"))
 }
