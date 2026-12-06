@@ -6,7 +6,7 @@ use super::*;
 
 /// Runs `test` on a coordinator with a direct volatile store that owes a
 /// snapshot every second while dirty, in `directory`.
-fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
+pub(super) fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
     let directory = Directory::new();
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
     let (mut direct, boot) = DirectWriter::open(
@@ -30,11 +30,18 @@ fn with_snapshotting_runtime(test: impl FnOnce(&mut Runtime<'_>, &Path)) {
 
 /// Whether the direct store is dirty.
 fn dirty(runtime: &mut Runtime<'_>) -> bool {
-    runtime.writer.direct_mut().store_debug().contains("dirty=true")
+    runtime
+        .writer
+        .direct_mut()
+        .store_debug()
+        .contains("dirty=true")
 }
 
 /// A client whose session outlives its connections, connected.
-fn open_persistent(runtime: &mut Runtime<'_>, client: &[u8]) -> (ConnectionGeneration, TcpStream) {
+pub(super) fn open_persistent(
+    runtime: &mut Runtime<'_>,
+    client: &[u8],
+) -> (ConnectionGeneration, TcpStream) {
     let (generation, socket) = peer(runtime);
     let connect = codec::Connect {
         keep_alive: 0,

@@ -39,12 +39,7 @@ fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
         assert!(!runtime.owner.will_discovery_owed());
         runtime.last_will_scan = clock.now() - Duration::from_millis(40);
         runtime.close(generation, "test_close").unwrap();
-        let deadline = Instant::now() + PATIENCE;
-        while !runtime.owner.will_discovery_owed() {
-            assert!(Instant::now() < deadline, "no Will discovery owed");
-            runtime.turn_at(clock.now()).unwrap();
-            thread::sleep(Duration::from_millis(1));
-        }
+        owe_will_discovery(runtime, &clock);
         assert!(!queued(runtime), "queued before its throttle");
         let now = clock.now();
         let due = runtime.last_will_scan + Duration::from_millis(100);
