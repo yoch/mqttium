@@ -299,7 +299,9 @@ fn blocked_on_a_full_lane(runtime: &mut Runtime<'_>) {
     }
     let now = clock.now();
     let held = entries_of(runtime, waiting);
-    let wait = runtime.wait_until(now);
+    // The connections' part of the wait: the passes above visit the
+    // connections only, so a sweep or a scan may be due by now.
+    let wait = runtime.peer_deadlines.earliest();
     let closed = ended(runtime, silent);
     let parked = runtime.peers[&waiting].deferred_publish().is_some();
     let obligations = runtime.tick_obligations(now);
