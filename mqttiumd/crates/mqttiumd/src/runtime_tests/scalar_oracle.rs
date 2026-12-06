@@ -170,3 +170,41 @@ fn the_oracle_catches_each_defect_of_the_message_expiry_sweep() {
         missing(runtime, clock.now(), Scalar::MessageExpiry);
     });
 }
+
+/// A barrier retry owed in 80 ms is left out of the wait while throttled
+/// receipt maintenance is owed in 20 ms: the wait, which ends at the
+/// earlier instant, satisfies every bound on the aggregate. The oracle
+/// compares each obligation with its own instant and catches it.
+#[test]
+fn the_oracle_catches_an_omission_hidden_behind_an_earlier_obligation() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        rest(runtime, &clock);
+        let now = clock.now();
+        THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(true));
+        runtime.maintenance_needed = true;
+        runtime.last_maintenance_flush = now;
+        let generation = ConnectionGeneration::new(1_000_000);
+        runtime.will_connects.insert(
+            generation,
+            PendingWillConnect {
+                connect: connect_packet(b"oracle-hidden-barrier"),
+                previous: None,
+                awaiting: false,
+                reported_pending: true,
+                retry_at: now + Duration::from_millis(80),
+            },
+        );
+        assert_eq!(
+            wait_after(runtime, now),
+            Some(Some(now + IDLE_TICK)),
+            "the wait does not end at the maintenance"
+        );
+        missing(runtime, now, Scalar::WillBarrier);
+        runtime.will_connects.clear();
+        runtime.maintenance_needed = false;
+        THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(false));
+    });
+}
