@@ -1004,6 +1004,12 @@ impl Loop {
         if start.is_some() && self.spent_pass == Some(pass) {
             return (false, true);
         }
+        // Coalesce reactor -> coordinator ReadyQueue pushes and Wake signals
+        // across a multi-task threaded pass; single-task passes publish
+        // directly to avoid Arc refcount traffic and extra wake latency.
+        // Dropped on normal exit, BURST_TIME yield, or unwind (and suspended
+        // and flushed around mid-pass retire below).
+        let _core_hold = (start.is_none() && self.ready.len() > 1).then(super::hold_core_wakes);
         while let Some(slot) = self.ready.pop_front() {
             // The pass budget is checked between tasks: bytes always, the
             // clock every fourth task (each task bounds its own burst).
@@ -1094,7 +1100,7 @@ impl Loop {
                     self.armed -= 1;
                 }
                 if let Some(entry) = self.slots[slot].take() {
-                    retire(&self.poll, entry, code);
+                    super::without_core_wake_hold(|| retire(&self.poll, entry, code));
                 }
                 self.free.push(slot);
                 continue;
@@ -1208,6 +1214,11 @@ impl Loop {
         deadline: Option<Option<Instant>>,
         also: &dyn Fn() -> bool,
     ) -> Option<Instant> {
+        #[cfg(any(test, debug_assertions))]
+        debug_assert!(
+            !super::has_held_core_wakes(),
+            "reactor entered wait_with while holding coordinator wakes"
+        );
         let polled = match deadline {
             Some(deadline) => shared.sleep(&mut self.poll, &mut self.events, deadline, also),
             None => shared.poll_now(&mut self.poll, &mut self.events),
