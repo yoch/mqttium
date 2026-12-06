@@ -55,7 +55,13 @@ fn a_held_publication_whose_expiry_passed_is_not_delivered_by_its_retry() {
         // The release: its retry is the only work.
         runtime.deferred_retries = runtime.deferred_inputs.len();
         let clock = crate::mono::Frozen::at(Instant::now() + Duration::from_secs(2));
-        runtime.turn_at(clock.now()).unwrap();
+        // Nothing else is queued: a pass's other sources (timers, scans)
+        // would read the clock for their own inputs.
+        assert!(
+            runtime.queued_inputs() == 0 && runtime.deferred_inputs.len() == 1,
+            "other work is queued"
+        );
+        runtime.drain_inputs().unwrap();
         assert!(runtime.deferred_inputs.is_empty(), "the retry did not run");
         assert_eq!(
             runtime.last_message_clock_sync,
