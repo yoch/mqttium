@@ -335,3 +335,132 @@ fn a_close_behind_a_parked_acknowledgement_waits_for_its_release() {
         );
     });
 }
+
+/// An acknowledgement parked for an effect slot waits for an effect handed
+/// on, as its wake says: a release of result slots (what any applied step
+/// releases) does not make it eligible. A dispatch that hands an effect on
+/// does, even when another effect took the slot in the meantime: a
+/// PINGRESP enters the empty box and leaves it, the free count at the end
+/// is the one of the refusal, and the head is reconsidered after it.
+#[test]
+fn an_effect_handed_on_releases_an_effect_slot_head_at_an_unchanged_free_count() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"effect-slot", SessionExpiry::Never);
+        let (other, _other_socket) = connected(runtime, b"effect-other", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::EffectSlots));
+        let input = pubrec(runtime, generation, 1);
+        runtime.queue(input).unwrap();
+        passes_until_wait(runtime);
+        let free = runtime.ack_inputs.parked().map(|(_, park)| park.free);
+        runtime.release_for_test(Resource::ResultSlots);
+        let eligible_after_results = runtime.untried_inputs();
+        runtime.selection_trace = Some(Vec::new());
+        runtime.packet(other, 0xc0, Vec::new()).unwrap();
+        passes_until_wait(runtime);
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        runtime.force_pubrec_capacity = None;
+        let free_after = runtime.owner.outbox().free_slots();
+        runtime.ack_inputs.clear();
+        assert_eq!(
+            eligible_after_results, 0,
+            "a release of result slots woke a head parked for an effect slot"
+        );
+        assert_eq!(free, Some(free_after), "the free count changed");
+        let ping = trace
+            .iter()
+            .position(|line| line.starts_with("select Packet") && line.contains("-> Applied"))
+            .expect("the PINGREQ was applied");
+        assert!(
+            trace[ping..]
+                .iter()
+                .any(|line| line.starts_with("select ObservedQos2Ack")),
+            "the head was not reconsidered after the dispatch: {trace:?}"
+        );
+    });
+}
+
+/// A productive pass that leaves only a head whose release has not come,
+/// its accepts drained, waits: the head is no work until its producer
+/// signals. The release then wakes the coordinator, and the pass after it
+/// takes the head.
+#[test]
+fn a_productive_pass_that_leaves_only_a_parked_head_waits_for_its_release() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"parked-only", SessionExpiry::Never);
+        let (other, _other_socket) = connected(runtime, b"parked-other", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::ExchangeSlots));
+        let input = pubrec(runtime, generation, 1);
+        runtime.queue(input).unwrap();
+        runtime
+            .packet(other, 0x30, unmatched_publication(0))
+            .unwrap();
+        let now = Instant::now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        let productive = runtime.progress != before;
+        let _ = runtime.wake.take();
+        let end = runtime.after_pass(!productive, true, now);
+        let parked = ack_wait(runtime);
+        let report = runtime.rest_report();
+        runtime.force_pubrec_capacity = None;
+        runtime.release_for_test(Resource::ExchangeSlots);
+        let signalled = runtime.wake.take();
+        let after_release = runtime.after_pass(true, true, now);
+        runtime.ack_inputs.clear();
+        assert!(productive, "the publication made no progress");
+        assert_eq!(parked, Some(Resource::ExchangeSlots), "{report}");
+        assert!(
+            matches!(end, PassEnd::WaitFor(..) | PassEnd::WaitUntil(..)),
+            "a pass after a productive one left only a parked head: {end:?}; {report}"
+        );
+        assert!(signalled, "the release did not wake the coordinator");
+        assert!(
+            matches!(after_release, PassEnd::Again(_)),
+            "the released head is no work: {after_release:?}"
+        );
+    });
+}
+
+/// A Will page parked aside keeps the charge it had while queued: it is
+/// counted among the writer's inputs, takes none of the ordinary room, and
+/// shutdown waits for its disposition instead of completing over it.
+#[test]
+fn a_will_page_parked_aside_keeps_its_writer_charge_and_holds_shutdown() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        let room = runtime.ordinary_room();
+        let writers = runtime.writer_input_count();
+        let page = Input::WillPage {
+            effect: EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(0),
+                sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
+            },
+            items: BoundedVec::with_capacity(1).unwrap(),
+            next: None,
+        };
+        // Waits for a grant no step makes: nothing releases it here.
+        let park = runtime.park(mqttiumd_contract::capacity::CapacityNeed {
+            resource: Resource::Work,
+            amount: 1,
+            wake: WakeCondition::TurnGranted,
+        });
+        runtime.inputs.park_aside(page, park);
+        let room_parked = runtime.ordinary_room();
+        let writers_parked = runtime.writer_input_count();
+        let stopped = runtime.shutdown_sessions(Duration::from_millis(30));
+        runtime.inputs.clear();
+        assert_eq!(room_parked, room, "the parked page took ordinary room");
+        assert_eq!(
+            writers_parked,
+            writers + 1,
+            "the parked page lost its writer charge"
+        );
+        assert!(
+            stopped.is_err_and(|failure| failure.code == "shutdown_incomplete"),
+            "shutdown completed over a parked page"
+        );
+    });
+}
