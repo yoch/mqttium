@@ -386,3 +386,48 @@ fn replay_refused_for_references_copies_no_topic_bytes() {
     assert_eq!(replayed.len(), 7 * 4 + 1);
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
+
+// --- Finding 3: an entry the cold reader refuses ------------------------
+
+/// A typed retained admission can name a topic with a wildcard. The cold
+/// inventory reader refuses such a row as invalid data, so installing it
+/// would leave every later retained operation of a reopened store unable
+/// to read the inventory while the warm cache went on. It is refused
+/// before anything is written, and the store goes on on both handles.
+#[test]
+fn retained_topic_the_inventory_reader_refuses_is_never_installed() {
+    let dir = Dir::new("wildcard");
+    let path = dir.db("store");
+    let (store, ids) = create(&path, roomy());
+    let mut store = Some(store);
+    let warm = store.as_mut().expect("store");
+    let rev = route(warm);
+    assert!(
+        warm.apply(&retained(ids, rev, 1, b"w/0", b"v"))
+            .committed_now()
+    );
+    for (seq, topic) in [(2, b"w/+".as_slice()), (3, b"w/#".as_slice())] {
+        let wildcard = retained(ids, rev, seq, topic, b"v");
+        let reply = warm.apply(&wildcard);
+        assert_eq!(
+            reply.reply(),
+            rejected(RejectReason::PreconditionFailed),
+            "typed recipe with topic {topic:?}"
+        );
+        assert!(reply.wrote(), "the rejection is durable");
+    }
+    let next = retained(ids, rev, 4, b"w/1", b"v");
+    assert!(warm.apply(&next).committed_now(), "warm handle goes on");
+    let state = warm.snapshot().expect("snapshot");
+    assert_eq!(
+        state.retained.keys().cloned().collect::<Vec<_>>(),
+        [b"w/0".to_vec(), b"w/1".to_vec()]
+    );
+
+    let cold = reopen(&mut store, &path);
+    let after = retained(ids, rev, 5, b"w/2", b"v");
+    assert!(cold.apply(&after).committed_now(), "reopened handle goes on");
+    let replay = subscribe(ids, rev, 6, 100_000, ids.c, &[b"w/#"]);
+    assert!(cold.apply(&replay).committed_now());
+    assert_eq!(cold.snapshot().expect("snapshot").retained.len(), 3);
+}
