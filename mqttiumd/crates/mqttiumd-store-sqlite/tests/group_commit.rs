@@ -1494,6 +1494,133 @@ fn a_committed_group_whose_answers_were_lost_is_found_again_by_identity() {
     assert_eq!(twin.grouped.store.snapshot().expect("healthy"), committed);
 }
 
+#[test]
+fn unrelated_unique_index_on_publications_stays_undecided_and_commits_once_removed() {
+    let mut twin = Twin::new("unrelated-unique-idx", roomy());
+    let first = twin.sequential.admission(1, 1, b"live", &[twin.sequential.b]);
+    twin.both(&[first]);
+
+    let second = twin
+        .sequential
+        .admission(2, 2, b"fresh", &[twin.sequential.b]);
+    let release_first = twin.sequential.release(3, 1, 1);
+
+    on_both_files(
+        &twin,
+        "CREATE UNIQUE INDEX fault_pub_topic ON publications(topic);",
+    );
+
+    let invalid = Some(UnknownCause::Read(ReadError::InvalidData));
+    let seq_reply = twin.sequential.store.apply(&second);
+    assert_eq!(
+        seq_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(seq_reply.unknown_cause(), invalid);
+    assert!(!seq_reply.wrote());
+    assert_eq!(
+        twin.sequential.store.established(operation(&second)),
+        Ok(None)
+    );
+
+    let grp_replies = twin
+        .grouped
+        .store
+        .apply_group(&[&second, &release_first])
+        .expect("group");
+    assert_eq!(
+        grp_replies[0].reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(grp_replies[0].unknown_cause(), invalid);
+    assert!(!grp_replies[0].wrote());
+    assert!(grp_replies[1].committed_now());
+    assert_eq!(twin.grouped.store.established(operation(&second)), Ok(None));
+
+    // Removing the fault lets the exact same operation commit cleanly.
+    on_both_files(&twin, "DROP INDEX fault_pub_topic;");
+    assert!(twin.sequential.store.apply(&second).committed_now());
+    assert!(twin.grouped.store.apply(&second).committed_now());
+}
+
+#[test]
+fn trigger_uniqueness_fault_stays_undecided_and_commits_once_removed() {
+    let mut twin = Twin::new("trigger-unique-fault", roomy());
+    let first = twin.sequential.admission(1, 1, b"live", &[twin.sequential.b]);
+    twin.both(&[first]);
+
+    let second = twin
+        .sequential
+        .admission(2, 2, b"fresh", &[twin.sequential.b]);
+    let invalid = Some(UnknownCause::Read(ReadError::InvalidData));
+
+    on_both_files(
+        &twin,
+        "CREATE TABLE fault_aux (k INTEGER PRIMARY KEY);
+         INSERT INTO fault_aux VALUES (1);
+         CREATE TRIGGER fault_pub_unique BEFORE INSERT ON publications
+         BEGIN INSERT INTO fault_aux VALUES (1); END;",
+    );
+
+    let seq_reply = twin.sequential.store.apply(&second);
+    assert_eq!(
+        seq_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(seq_reply.unknown_cause(), invalid);
+    assert!(!seq_reply.wrote());
+    assert_eq!(
+        twin.sequential.store.established(operation(&second)),
+        Ok(None)
+    );
+
+    on_both_files(
+        &twin,
+        "DROP TRIGGER fault_pub_unique; DROP TABLE fault_aux;",
+    );
+    assert!(twin.sequential.store.apply(&second).committed_now());
+
+    // Also verify a trigger uniqueness fault during ClaimDelivery on outbound.
+    let claim = Command {
+        recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
+            operation: operation_id(twin.sequential.epoch, 3),
+            delivery: DeliveryId {
+                publication: publication_id(twin.sequential.epoch, 2),
+                index: 0,
+            },
+            target: twin.sequential.b,
+            target_revision: Revision::new(1),
+            packet_id: OutboundPacketId::new(9).expect("non-zero"),
+        }))
+        .expect("valid"),
+        payload: None,
+    };
+    on_file(
+        &twin.sequential_path,
+        "CREATE TABLE fault_aux (k INTEGER PRIMARY KEY);
+         INSERT INTO fault_aux VALUES (1);
+         CREATE TRIGGER fault_out_unique BEFORE INSERT ON outbound
+         BEGIN INSERT INTO fault_aux VALUES (1); END;",
+    );
+    let claim_reply = twin.sequential.store.apply(&claim);
+    assert_eq!(
+        claim_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(claim_reply.unknown_cause(), invalid);
+    assert!(!claim_reply.wrote());
+    assert_eq!(
+        twin.sequential.store.established(operation(&claim)),
+        Ok(None)
+    );
+
+    on_file(
+        &twin.sequential_path,
+        "DROP TRIGGER fault_out_unique; DROP TABLE fault_aux;",
+    );
+    assert!(twin.sequential.store.apply(&claim).committed_now());
+}
+
 /// A process killed at the two kill points of the store while it commits a
 /// group (plan `docs/missions/L7-kill-inside-a-transaction.md`, record
 /// 0045): before the commit no member is durable, once the commit is
