@@ -7145,6 +7145,77 @@ mod tests {
         finish(&mut connection);
     }
 
+    /// A plain transport task of `pool` on `stream`, as `spawn_plain`
+    /// makes one on the shared reactors.
+    fn spawn_plain_on(pool: &Reactors, stream: TcpStream, clock: Arc<dyn SessionClock>) -> Connection {
+        let (core, connection) = open_on(pool, stream, Wake::new(), None, false).unwrap();
+        let task = Task {
+            core: core.clone(),
+            clock,
+            leftover: None,
+            parser: Parser::default(),
+            stalled: None,
+            active: None,
+            read_owed: true,
+            short_rests: reactor::inline_configured(),
+            paused: None,
+        };
+        pool.register(&core.link, Box::new(task));
+        connection
+    }
+
+    /// Every write of a frame is interrupted by a signal while another
+    /// transport of the same reactor has a frame ready. The reactor runs
+    /// that one meanwhile, and the interrupted frame ends at one write
+    /// budget counted from its first attempt, as a write timeout.
+    #[test]
+    fn repeated_interruptions_keep_one_write_budget_and_let_a_ready_peer_run() {
+        let pool = Reactors::new(1).unwrap();
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let (server, _interrupted_peer) = socket_pair();
+        let (other_server, mut other_peer) = socket_pair();
+        let interrupted = spawn_plain_on(&pool, server, clock.clone());
+        let mut other = spawn_plain_on(&pool, other_server, clock);
+        // The sockets' first writable edges are taken before the test.
+        thread::sleep(Duration::from_millis(20));
+        let frame = |sequence: u64| Write {
+            correlation: correlation(sequence),
+            bytes: FrameBytes::from_slice(&[0xd0, 0]),
+            payload: None,
+            expiry: None,
+            report: WriteReport::Complete,
+        };
+        interrupted.interrupt_writes(usize::MAX);
+        let started = Instant::now();
+        interrupted.outgoing.send(frame(1)).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        other.outgoing.send(frame(2)).unwrap();
+        other_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut pingresp = [0u8; 2];
+        other_peer.read_exact(&mut pingresp).unwrap();
+        let other_at = started.elapsed();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !interrupted.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ended_at = started.elapsed();
+        let reason = interrupted.terminal_reason();
+        interrupted.interrupt_writes(0);
+        other.close();
+        finish(&mut other);
+        assert!(
+            other_at < Duration::from_millis(100),
+            "the ready transport waited {other_at:?} behind the interrupted one"
+        );
+        assert_eq!(reason, Some("write_timeout"), "after {ended_at:?}");
+        assert!(
+            ended_at < WRITE_TIMEOUT + Duration::from_millis(150),
+            "the interrupted frame ended after {ended_at:?}: two write budgets"
+        );
+    }
+
     #[test]
     fn a_started_receipt_and_peer_ack_precede_the_local_completion_receipt() {
         let clock = Arc::new(FakeClock::new(reading(100)));
