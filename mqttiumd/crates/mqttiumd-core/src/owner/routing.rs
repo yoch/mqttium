@@ -1768,4 +1768,80 @@ mod tests {
             StepOutcome::Applied { .. }
         ));
     }
+
+    /// A business `Persist` and a resolution are emitted only with room
+    /// for their answer, beside the business answers already waiting in the
+    /// box (`ReplyRoom`): without room the step is handed back whole,
+    /// before any effect, and waits for a business answer's disposition.
+    #[test]
+    fn a_business_answer_is_admitted_before_its_emission() {
+        let waits = |outcome: &StepOutcome| {
+            matches!(outcome, StepOutcome::NeedCapacity { need, .. }
+                if need.resource == crate::contract::capacity::Resource::ResultSlots
+                    && need.wake == crate::contract::capacity::WakeCondition::ResourceReleased)
+        };
+        let second = || Input::Packet {
+            connection: ConnectionGeneration::new(1),
+            ingress_order: 2,
+            packet: InboundPacket::Publish {
+                expiry: None,
+                properties: None,
+                qos: Qos::AtLeastOnce,
+                topic: bytes(b"a/x"),
+                payload: bytes(b"payload"),
+                packet_id: Some(InboundPacketId::new(2).unwrap()),
+                dup: false,
+                retain: false,
+            },
+        };
+        let mut owner = bounded_owner(&[route(b"a/#", 1, Qos::AtLeastOnce, false)], 2);
+        connect_source(&mut owner, 2, 1);
+        owner.set_reply_room(ReplyRoom { free: 0 });
+        let outcome = owner.step_checked(publish(Qos::AtLeastOnce, 1, 1), TURN);
+        assert!(waits(&outcome), "{outcome:?}");
+        assert!(owner.outbox().is_empty(), "nothing published without room");
+        owner.set_reply_room(ReplyRoom { free: 1 });
+        let outcome = owner.step_checked(publish(Qos::AtLeastOnce, 1, 1), TURN);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.outbox().business_replies(), 1);
+        // The second one's room is the first one's, waiting in the box.
+        let outcome = owner.step_checked(second(), TURN);
+        assert!(waits(&outcome), "{outcome:?}");
+        owner.set_reply_room(ReplyRoom { free: 2 });
+        let outcome = owner.step_checked(second(), TURN);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.waiting_business_replies(), 2);
+        let effects = drain(&mut owner);
+        assert_eq!(owner.waiting_business_replies(), 0);
+        // The first admission's deadline asks for a resolution: its answer
+        // needs room too.
+        let token = effects
+            .iter()
+            .find_map(|(_, effect)| match effect {
+                Effect::ArmDeadline { token, .. } => Some(*token),
+                _ => None,
+            })
+            .expect("a deadline");
+        let deadline = || Input::Deadline {
+            token,
+            now: crate::contract::ids::LogicalTime::new(10000),
+        };
+        owner.set_reply_room(ReplyRoom { free: 0 });
+        let outcome = owner.step_checked(deadline(), TURN);
+        assert!(waits(&outcome), "{outcome:?}");
+        assert!(owner.outbox().is_empty(), "no resolution without room");
+        owner.set_reply_room(ReplyRoom { free: 1 });
+        let resolved = apply(&mut owner, deadline());
+        assert!(
+            resolved
+                .iter()
+                .any(|(_, effect)| matches!(effect, Effect::ResolveAndFence { .. }))
+        );
+    }
 }

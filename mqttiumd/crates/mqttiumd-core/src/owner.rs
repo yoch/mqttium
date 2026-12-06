@@ -71,7 +71,9 @@ mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
 pub use pubsub::{MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW};
-pub use sessions::{PROMPT_OPEN_RESOLUTIONS, PersistRoom, ResolutionRoom, SessionStatus};
+pub use sessions::{
+    PROMPT_OPEN_RESOLUTIONS, PersistRoom, ReplyRoom, ResolutionRoom, SessionStatus,
+};
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
@@ -1306,6 +1308,9 @@ pub struct Owner {
     /// The adapter's room for the `Persist`s of lifecycle and Will
     /// operations, as it last said (`set_persist_room`).
     persist_room: PersistRoom,
+    /// The adapter's room for the answers of its business lane, as it
+    /// last said (`set_reply_room`).
+    reply_room: ReplyRoom,
     /// Whether a read of stored work may be emitted now
     /// (`Owner::set_page_reads_admitted`).
     page_reads_admitted: bool,
@@ -1559,6 +1564,7 @@ impl Owner {
             persist_answered_on_accept: false,
             resolution_room: ResolutionRoom::UNBOUNDED,
             persist_room: PersistRoom::UNBOUNDED,
+            reply_room: ReplyRoom::UNBOUNDED,
             page_reads_admitted: true,
             last_step_page_refused: false,
             last_page_read: None,
@@ -1631,6 +1637,16 @@ impl Owner {
     /// box for room that only later effects of the box can return.
     pub fn set_persist_room(&mut self, room: PersistRoom) {
         self.persist_room = room;
+    }
+
+    /// Sets the adapter's room for the answers its business lane keeps
+    /// (business `Persist`s, resolutions, Will reads), before a step: such
+    /// an effect is emitted only with room for its answer, so that none
+    /// waits in the box for room that only later effects of the box can
+    /// return.
+    #[inline]
+    pub fn set_reply_room(&mut self, room: ReplyRoom) {
+        self.reply_room = room;
     }
 
     /// The box of the owner. It is always present: a renewal replaces it
@@ -3382,11 +3398,17 @@ impl Owner {
         let Verdict::Transition(phase) = CommandPhase::Prepared.on(CommandEvent::Submit) else {
             return Err(IMPOSSIBLE);
         };
-        let answered = self.persist_answered_on_accept
-            && !matches!(
-                recipe.get(),
-                Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
-            );
+        let business = !matches!(
+            recipe.get(),
+            Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
+        );
+        // A business answer is admitted before its `Persist` exists
+        // (`ReplyRoom`); a lifecycle or Will one was by its caller
+        // (`PersistRoom`).
+        if business && !self.reply_admitted(draft) {
+            return Err(sessions::no_reply_room());
+        }
+        let answered = self.persist_answered_on_accept && business;
         let persist = draft.emit(|| Effect::Persist {
             command: Command { recipe, payload },
         })?;
@@ -4523,7 +4545,10 @@ impl Owner {
         };
         // Each resolution has its own effect identity and arms the next
         // deadline, so that a resolution whose answer is held or lost is
-        // followed by another.
+        // followed by another. Its answer is admitted first (`ReplyRoom`).
+        if !self.reply_admitted(draft) {
+            return Err(sessions::no_reply_room());
+        }
         let resolution = draft.emit(|| Effect::ResolveAndFence {
             operation: in_flight.operation,
         })?;

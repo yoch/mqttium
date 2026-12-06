@@ -3686,6 +3686,10 @@ impl Owner {
         let Verdict::Transition(phase) = in_flight.phase.on(CommandEvent::ResultTimeout) else {
             return Err(IMPOSSIBLE);
         };
+        // The answer of the resolution is admitted first (`ReplyRoom`).
+        if !self.reply_admitted(draft) {
+            return Err(super::sessions::no_reply_room());
+        }
         let effect = draft.emit(|| Effect::ResolveAndFence {
             operation: in_flight.operation,
         })?;

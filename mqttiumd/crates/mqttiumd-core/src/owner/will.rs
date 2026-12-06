@@ -166,6 +166,10 @@ impl Owner {
         {
             return Ok(super::Change::Nothing);
         }
+        // The page's room is admitted before the read exists (`ReplyRoom`).
+        if !self.reply_admitted(draft) {
+            return Err(super::sessions::no_reply_room());
+        }
         let effect = draft.emit(|| Effect::LoadWills {
             after: self.wills.after,
             limit: 1,
