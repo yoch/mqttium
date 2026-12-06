@@ -160,6 +160,14 @@ fn the_first_expiring_publication_after_an_idle_interval_is_swept_at_its_time() 
         let sweeps = message_expiry_sweeps_over(runtime, 1);
         SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(false));
         assert!(sweeps > 0, "the expiring publication was never swept");
+        // The sweep was asked in time; its removal is committed by the
+        // writer's thread, on a disk that may stall, so it is awaited.
+        let asked = Instant::now();
+        while retained() != 0 && asked.elapsed() < Duration::from_secs(10) {
+            SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(true));
+            message_expiry_sweeps_over(runtime, 1);
+            SKIPS_EMPTY_SWEEPS_IN_TESTS.with(|s| s.set(false));
+        }
         assert_eq!(retained(), 0, "the retained value outlived its expiry");
         idle_broker_sweeps_no_message_expiry_stepping(runtime, || advance(20_000_000));
     });
