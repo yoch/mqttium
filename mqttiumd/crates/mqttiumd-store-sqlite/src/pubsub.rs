@@ -200,10 +200,12 @@ pub(super) fn claim(
     {
         return refused(failed);
     }
-    map_unique_refused(
-        conn.prepare_cached(
+    if conn
+        .prepare_cached(
             "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
-             VALUES(?1,?2,?3,?4,?5,?6)",
+             VALUES(?1,?2,?3,?4,?5,?6) \
+             ON CONFLICT(publication,idx) DO NOTHING \
+             ON CONFLICT(target,packet_id) DO NOTHING",
         )?
         .execute(params![
             publication.as_slice(),
@@ -212,9 +214,11 @@ pub(super) fn claim(
             command.target_revision.to_be_bytes().as_slice(),
             i64::from(command.packet_id.get()),
             command.operation.to_be_bytes().as_slice()
-        ]),
-        failed,
-    )?;
+        ])?
+        == 0
+    {
+        return refused(failed);
+    }
     charge(
         meta,
         Accounts {
