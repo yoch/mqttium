@@ -1161,19 +1161,33 @@ struct Runtime<'a> {
     /// does while its oldest operation's result is outstanding.
     #[cfg(test)]
     force_ack_capacity: Option<ConnectionGeneration>,
-    /// The PUBRECs of a connection (of one packet identifier, or all) a
-    /// test makes the core refuse for want of this resource while it is
-    /// set, with the resource's wake.
     /// A one-shot refusal of `force_result_capacity` fired: the release
     /// that the refusal simulated the lack of is owed (`release_for_test`).
     #[cfg(test)]
     forced_release_owed: bool,
+    /// The PUBRECs of a connection (of one packet identifier, or all) a
+    /// test makes the core refuse for want of this resource while it is
+    /// set, with the resource's wake.
     #[cfg(test)]
     force_pubrec_capacity: Option<(ConnectionGeneration, Option<OutboundPacketId>, Resource)>,
+    /// The inputs a test makes the core refuse for want of result slots
+    /// while it is set, as a transition that needs a control receipt does
+    /// while they are all taken.
+    #[cfg(test)]
+    force_result_slots: Option<fn(&Input) -> bool>,
+    /// The session whose work a test makes the core refuse for want of an
+    /// effect slot while it is set, as a full effect box does.
+    #[cfg(test)]
+    force_work_capacity: Option<SessionId>,
     /// A test holds the next `DeliveryStarted` result back from the lanes
     /// (`held_results`), leaving its delivery in `StartPending`.
     #[cfg(test)]
     hold_delivery_started: bool,
+    /// A test holds every answer of a receipt collection back from the
+    /// lanes (`held_results`) while it is set: the collection stays
+    /// outstanding.
+    #[cfg(test)]
+    hold_receipts_collected: bool,
     #[cfg(test)]
     held_results: Vec<Input>,
     /// Test-only switch: the queued variant of the differential harness.
@@ -4043,6 +4057,11 @@ impl Runtime<'_> {
                     self.held_results.push(input_slot.take().expect("selected"));
                     continue;
                 }
+                #[cfg(test)]
+                if self.hold_receipts_collected && matches!(input, Input::ReceiptsCollected { .. }) {
+                    self.held_results.push(input_slot.take().expect("selected"));
+                    continue;
+                }
                 if !from_retry
                     && !self.deferred_by_conn.is_empty()
                     && let Some(connection) = business_connection(input)
@@ -4516,6 +4535,14 @@ impl Runtime<'_> {
                     && matches!(input_slot.as_ref(), Some(Input::Packet { connection, .. }) if *connection == forced)
                 {
                     Some((resource, WakeCondition::ResultDelivered))
+                } else if let Some(forced) = self.force_result_slots
+                    && input_slot.as_ref().is_some_and(forced)
+                {
+                    Some((Resource::ResultSlots, WakeCondition::ResultDelivered))
+                } else if let Some(forced) = self.force_work_capacity
+                    && matches!(input_slot.as_ref(), Some(Input::WorkAvailable { session }) if *session == forced)
+                {
+                    Some((Resource::EffectSlots, WakeCondition::EffectAccepted))
                 } else if let Some(forced) = self.force_ack_capacity
                     && matches!(input_slot.as_ref(), Some(Input::ObservedPuback { connection, .. }) if connection.generation == forced)
                 {
