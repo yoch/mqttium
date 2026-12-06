@@ -18,9 +18,10 @@
 //! a resume it is due at once, and a reactor task signals the
 //! coordinator. It is armed again only when the earliest deadline changes.
 //! An injected clock touches no host timer: the projection alone drives
-//! the wait. A clock that reads `CLOCK_BOOTTIME` without a timer (none
-//! could be created or armed) keeps the coordinator's tick while a
-//! deadline is owed.
+//! the wait. A clock that reads `CLOCK_BOOTTIME` without a timer armed
+//! at the earliest deadline (none could be created or armed, or the
+//! reading that converts the deadline failed) keeps the coordinator's
+//! tick while a deadline is owed.
 use super::{ExpiryTimer, SessionId};
 use crate::net::ReactorScratch;
 use crate::net::reactor::{Driven, Link, Reactors, Turn};
@@ -194,7 +195,7 @@ impl SessionDeadlines {
     ) {
         let earliest = self.earliest();
         if let Boot::Open(timer) = &self.boot
-            && timer.armed == earliest
+            && timer.armed == Some(earliest)
             && !timer.shared.ended.load(Ordering::Acquire)
         {
             return;
@@ -218,32 +219,44 @@ impl SessionDeadlines {
             self.boot = Boot::Unavailable;
             return;
         }
-        if timer.armed == earliest {
+        if timer.armed == Some(earliest) {
             return;
         }
         let target = match earliest {
             None => None,
+            // Never a disarm while a deadline is owed: a reading that fails
+            // or does not convert leaves the timer's earlier arm, and the
+            // earliest deadline unarmed until a pass arms it (`needs_tick`).
             // An unreadable clock is reported by the next pass, which reads
             // it for the expiry.
-            Some(due) => match clock.read() {
-                Ok(reading) => boot_target(due, anchor, reading),
-                Err(_) => return,
-            },
+            Some(due) => {
+                let Some(tick) = clock
+                    .read()
+                    .ok()
+                    .and_then(|reading| boot_target(due, anchor, reading))
+                else {
+                    timer.armed = None;
+                    return;
+                };
+                Some(tick)
+            }
         };
         match timer.arm(target) {
-            Ok(()) => timer.armed = earliest,
+            Ok(()) => timer.armed = Some(earliest),
             Err(_) => self.boot = Boot::Unavailable,
         }
     }
 
     /// Whether a deadline owed waits on the coordinator's tick: the clock
-    /// reads `CLOCK_BOOTTIME` and no boot-time timer is armed for it, so
-    /// that a suspend would delay the expiry (tests).
+    /// reads `CLOCK_BOOTTIME` and no live boot-time timer is armed at the
+    /// earliest deadline, so that a suspend would delay the expiry (tests).
     #[cfg(test)]
     pub(super) fn needs_tick(&self, clock: &dyn SessionClock) -> bool {
-        self.earliest().is_some()
+        let earliest = self.earliest();
+        earliest.is_some()
             && boot_timed(clock)
-            && !matches!(&self.boot, Boot::Open(timer) if !timer.shared.ended.load(Ordering::Acquire))
+            && !matches!(&self.boot, Boot::Open(timer)
+                if !timer.shared.ended.load(Ordering::Acquire) && timer.armed == Some(earliest))
     }
 
     /// Opens the boot-time timer on `pool` (tests: a pool the test owns).
@@ -292,8 +305,11 @@ impl SessionDeadlines {
 struct BootTimer {
     shared: Arc<TimerShared>,
     link: Arc<Link>,
-    /// The logical deadline the timer is armed at, `None` when disarmed.
-    armed: Option<u64>,
+    /// The logical deadline the timer is armed at, `Some(None)` when
+    /// disarmed; `None` while the earliest deadline could not be armed
+    /// (its reading failed or did not convert): the timer keeps its
+    /// earlier arm, and the next pass tries again.
+    armed: Option<Option<u64>>,
 }
 
 struct TimerShared {
@@ -332,7 +348,7 @@ impl BootTimer {
         Boot::Open(Self {
             shared,
             link,
-            armed: None,
+            armed: Some(None),
         })
     }
 
