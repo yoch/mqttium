@@ -260,3 +260,53 @@ fn direct_a_late_answer_crossing_shutdown_is_disposed_of() {
 fn threaded_a_late_answer_crossing_shutdown_is_disposed_of() {
     a_late_answer_crossing_shutdown_is_disposed_of(Mode::Threaded);
 }
+
+/// Injection, not what the store produces: thirty-two copies of a retained
+/// open answer, placed in the direct store's control lane ahead of the
+/// collection asked for behind them. The production writer answers each
+/// request it executes once; only a test (or the duplication hooks) makes
+/// copies. The collection is still read and applied.
+#[test]
+fn a_collection_behind_thirty_two_injected_copies_is_applied() {
+    with_mode(Mode::Direct, |runtime| {
+        let span = consumed_receipts(runtime, 80);
+        let (_clients, _) = retained_opens(runtime, 1);
+        let (effect, operation, reply) = runtime
+            .control_inputs
+            .iter()
+            .find_map(|input| match input {
+                Input::StoreResult {
+                    effect,
+                    operation,
+                    reply,
+                } => Some((*effect, *operation, *reply)),
+                _ => None,
+            })
+            .expect("a retained open answer");
+        let StoreHandle::Direct(direct) = &mut runtime.writer else {
+            panic!("a direct store");
+        };
+        for _ in 0..32 {
+            direct.push_control_response_for_test(ControlResponse::Lifecycle {
+                effect,
+                operation,
+                reply,
+            });
+        }
+        runtime.queue(Input::MaintainReceipts).unwrap();
+        let applied = rounds_until(runtime, Instant::now, |r| {
+            r.owner.receipt_status().is_some_and(|(_, now, _)| now < span)
+        });
+        let retained = runtime.control_answers();
+        REFUSED.with(|r| r.set(false));
+        runtime.force_result_slots = None;
+        assert!(
+            applied,
+            "the collection behind {retained} retained answers was never applied"
+        );
+        let settled = rounds_until(runtime, Instant::now, |r| {
+            r.session_requests.is_empty() && r.control_answers() == 0
+        });
+        assert!(settled, "the open did not go through");
+    });
+}
