@@ -1,0 +1,26 @@
+# The allocation measurement of the journal's records, a workspace of its
+# own on purpose: its test installs a counting global allocator, which
+# cannot be written without `unsafe`, and the product workspace one level
+# up forbids `unsafe` in every crate. Nothing here is built by `cargo build
+# --workspace` of the product. See README.md.
+[workspace]
+resolver = "3"
+
+[package]
+name = "mqttiumd-journal-alloc"
+description = "Counts the allocations of the journal's lifecycle records."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dev-dependencies]
+mqttiumd = { path = "../../crates/mqttiumd" }
+mqttiumd-contract = { path = "../../crates/mqttiumd-contract" }
+serde_json = "1"
+
+# `deny`, not `forbid`: tests/journal_allocations.rs alone lifts the ban,
+# for its counting allocator.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
