@@ -2284,6 +2284,15 @@ impl Runtime<'_> {
         } else {
             page_quota(self.limits.in_flight)
         };
+        // An answer a test holds back from its lane keeps its charge
+        // until it is put back and disposed of.
+        #[cfg(test)]
+        let pages = pages
+            + self
+                .held_results
+                .iter()
+                .filter(|input| matches!(input, Input::StoreResult { .. } | Input::WillPage { .. }))
+                .count();
         WRITER_INPUTS.saturating_sub(
             pages
                 + usize::from(self.will_reads.is_some())
