@@ -296,3 +296,93 @@ fn retained_inventory_over_its_read_budget_is_refused_warm_grouped_and_reopened(
     let state = grouped.snapshot().expect("snapshot");
     assert_eq!(state.retained.len(), 3);
 }
+
+// --- Finding 2: replay plans copy topics before the reference check -----
+
+use mqttiumd_contract::outcome::StoreReply;
+use mqttiumd_lab::store::conformance::accounts_match_what_is_held;
+
+fn rejected(reason: RejectReason) -> StoreReply {
+    StoreReply::Outcome(StoreOutcome::RejectedCertain(reason))
+}
+
+/// Clears the replay plan measurement when a test ends.
+struct PlanGuard;
+
+impl Drop for PlanGuard {
+    fn drop(&mut self) {
+        let _ = retained::take_replay_plan_topic_bytes_for_test();
+    }
+}
+
+/// Eight overlapping filters select every retained topic up to eight
+/// times; the replay needs more references than remain and is refused.
+/// Planning it must not copy the selected topic bytes.
+#[test]
+fn replay_refused_for_references_copies_no_topic_bytes() {
+    let dir = Dir::new("plans");
+    let _plans = PlanGuard;
+    let path = dir.db("store");
+    let (mut store, ids) = create(
+        &path,
+        Limits {
+            references: References::new(16),
+            ..roomy()
+        },
+    );
+    let rev = route(&store);
+    let long = "x".repeat(200);
+    let topics: Vec<Vec<u8>> = (0..4).map(|k| format!("a/{long}{k}").into_bytes()).collect();
+    for (seq, topic) in (1..).zip(&topics) {
+        assert!(
+            store
+                .apply(&retained(ids, rev, seq, topic, b"v"))
+                .committed_now()
+        );
+    }
+    let filters: [&[u8]; 8] = [
+        b"#",
+        b"a/#",
+        b"a/+",
+        b"+/+",
+        b"+/#",
+        b"a/+/#",
+        b"+/+/#",
+        topics[0].as_slice(),
+    ];
+    let replay = subscribe(ids, rev, 10, 100_000, ids.c, &filters);
+    let _ = retained::take_replay_plan_topic_bytes_for_test();
+    let reply = store.apply(&replay);
+    assert_eq!(
+        reply.reply(),
+        rejected(RejectReason::CapacityExceeded(Resource::References))
+    );
+    assert_eq!(
+        retained::take_replay_plan_topic_bytes_for_test(),
+        Some(0),
+        "29 planned replays of 4 topics must not own copies of their topics"
+    );
+
+    // The same replay with room for every reference still replays each
+    // selected topic once per matching filter.
+    let path = dir.db("roomy");
+    let (mut store, ids) = create(&path, roomy());
+    let rev = route(&store);
+    for (seq, topic) in (1..).zip(&topics) {
+        assert!(
+            store
+                .apply(&retained(ids, rev, seq, topic, b"v"))
+                .committed_now()
+        );
+    }
+    let replay = subscribe(ids, rev, 10, 100_000, ids.c, &filters);
+    assert!(store.apply(&replay).committed_now());
+    let state = store.snapshot().expect("snapshot");
+    let replayed: Vec<_> = state
+        .obligations
+        .values()
+        .filter(|o| o.target == ids.c)
+        .collect();
+    assert_eq!(replayed.len(), 7 * 4 + 1);
+    assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+}

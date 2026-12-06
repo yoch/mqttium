@@ -91,12 +91,21 @@ pub(crate) fn set_witness_budget_for_test(budget: Option<ReadBudget>) {
 thread_local! {
     static INVENTORY_BUDGET_OVERRIDE: std::cell::Cell<Option<ReadBudget>> =
         const { std::cell::Cell::new(None) };
+    static REPLAY_PLAN_TOPIC_BYTES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Replaces the budget of the retained inventory read on this thread.
 #[cfg(test)]
 pub(crate) fn set_inventory_budget_for_test(budget: Option<ReadBudget>) {
     INVENTORY_BUDGET_OVERRIDE.with(|cell| cell.set(budget));
+}
+
+/// The topic bytes the last replay plan of this thread owned when its
+/// references were charged.
+#[cfg(test)]
+pub(crate) fn take_replay_plan_topic_bytes_for_test() -> Option<usize> {
+    REPLAY_PLAN_TOPIC_BYTES.with(std::cell::Cell::take)
 }
 
 /// The budget of the retained inventory read, cold or warm.
@@ -1056,6 +1065,10 @@ pub(super) fn subscribe(
     }
     // Route update and every replay reference are one rollback-able decision.
     let facts = pubsub::updates(conn, meta, update)?;
+    #[cfg(test)]
+    REPLAY_PLAN_TOPIC_BYTES.with(|cell| {
+        cell.set(Some(plans.iter().map(|plan| plan.topic.capacity()).sum()));
+    });
     charge(
         meta,
         Accounts {
