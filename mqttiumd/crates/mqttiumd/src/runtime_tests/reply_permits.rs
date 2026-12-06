@@ -360,3 +360,90 @@ fn a_collection_behind_thirty_two_injected_copies_is_applied() {
         assert!(settled, "the open did not go through");
     });
 }
+
+/// A frame that reports nothing when it is written (a PINGRESP), to fill
+/// a connection's output queue.
+fn unreported() -> net::Write {
+    net::Write {
+        expiry: None,
+        correlation: None,
+        bytes: net::FrameBytes::from(vec![0xd0, 0]),
+        payload: None,
+        report: net::WriteReport::None,
+    }
+}
+
+/// The permit major: a refused resolution must not fence the answers that
+/// return the permits it waits for. In an effect box of sixteen places,
+/// five opens' answers are refused (`REFUSED`) while their deadlines ask
+/// for resolutions: four are admitted and their answers retained, which
+/// holds every resolution permit, and the deadlines after the owner's
+/// resolution delay ask for more. A connection whose output queue is full
+/// then fills the box with PINGRESPs until its next PINGREQ is refused for
+/// an effect slot. The refusals of the answers end: each needs places for
+/// its session change, which only the PINGRESPs hold. Then only the wire
+/// capacity is released: every open must be answered by its CONNACK.
+fn a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
+        let (wire, _wire_client) = connected(runtime, b"wire-peer");
+        let (mut clients, _) = retained_opens(runtime, 5);
+        let resolve_free = runtime
+            .reply_pools
+            .free(crate::writer::permits::Pool::Resolve);
+        let io = &runtime.peers[&wire].io;
+        io.hold_output(true);
+        while io.try_send_outgoing(unreported()).is_ok() {}
+        let later = Instant::now() + Duration::from_secs(25);
+        let mut pings = 0;
+        while runtime.deferred_inputs.is_empty() && pings < 64 {
+            runtime.packet(wire, 0xc0, Vec::new()).unwrap();
+            round(runtime, later);
+            pings += 1;
+        }
+        let filled = !runtime.deferred_inputs.is_empty();
+        REFUSED.with(|r| r.set(false));
+        runtime.force_result_slots = None;
+        for _ in 0..16 {
+            round(runtime, later);
+        }
+        let held = runtime.session_requests.len();
+        // Only the wire capacity is released.
+        runtime.peers[&wire].io.hold_output(false);
+        let opened = rounds_until(runtime, || later, |r| r.session_requests.is_empty());
+        let report = format!(
+            "{mode:?}: {} opens unanswered, {} effects in the box, refused resolutions {}, answers retained {}",
+            runtime.session_requests.len(),
+            runtime.owner.outbox().len(),
+            runtime
+                .owner
+                .outbox()
+                .pending()
+                .filter(|effect| matches!(effect.effect(), Effect::ResolveAndFence { .. }))
+                .count(),
+            runtime.control_answers(),
+        );
+        assert_eq!(resolve_free, 0, "{mode:?}: the resolution permits were not all held");
+        assert!(filled, "{mode:?}: the PINGRESPs did not fill the box");
+        assert!(held > 0, "{mode:?}: the opens went through before the release");
+        assert!(opened, "{report}");
+        for client in &mut clients {
+            assert_eq!(served_frame(runtime, client).0, 0x20, "{mode:?}: CONNACK");
+        }
+    });
+}
+
+#[test]
+fn direct_a_refused_resolution_does_not_fence_the_answers_that_return_its_permit() {
+    a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_refused_resolution_does_not_fence_the_answers_that_return_its_permit() {
+    a_refused_resolution_does_not_fence_the_answers_that_return_its_permit(Mode::Threaded);
+}
