@@ -1159,3 +1159,73 @@ fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
         },
     );
 }
+
+/// Business deferral under another connection's receipt pressure, without
+/// the tick: B's packet waits for a result slot at the head of the
+/// deferred packets; A's, behind it, is refused for a receipt slot and
+/// sets the receipt pressure, whose collection is held back. A store
+/// result that frees the slot B waits for (D's QoS 1 publication,
+/// acknowledged) is applied while the receipt hole stays open: B, which
+/// needs no receipt, runs on that release; A, still refused, keeps its
+/// place.
+#[test]
+fn a_deferred_head_runs_on_its_release_under_another_connections_receipt_pressure() {
+    with_settling_store(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        |runtime, _| {
+            let _uncapped = super::peer_deadlines::Uncapped::on();
+            runtime.queue(Input::MaintainReceipts).unwrap();
+            quiesce(runtime);
+            let (a, _a_socket) = connected(runtime, b"unrelated-a", SessionExpiry::Never);
+            let (b, _b_socket) = connected(runtime, b"unrelated-b", SessionExpiry::Never);
+            let (d, mut d_socket) = connected(runtime, b"unrelated-d", SessionExpiry::Never);
+            quiesce(runtime);
+            runtime.hold_receipts_collected = true;
+            runtime.force_packet_capacity = Some((b, Resource::ResultSlots));
+            runtime.packet(b, 0x30, unmatched_publication(0)).unwrap();
+            passes_until_wait(runtime);
+            runtime.force_packet_capacity = Some((a, Resource::ReceiptSlots));
+            runtime.packet(a, 0x30, unmatched_publication(1)).unwrap();
+            passes_until_wait(runtime);
+            let deferred = runtime
+                .deferred_inputs
+                .iter()
+                .map(input_connection)
+                .collect::<Vec<_>>();
+            let pressed = runtime.receipt_pressure_blocked;
+            // The result slot B waits for: D's publication is stored and
+            // its result applied, with the receipt pressure standing.
+            runtime
+                .packet(d, 0x32, vec![0, 1, b'u', 0, 1, 0, b'd'])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut d_socket).0, 0x40, "PUBACK");
+            passes_until_wait(runtime);
+            let left = runtime
+                .deferred_inputs
+                .iter()
+                .map(input_connection)
+                .collect::<Vec<_>>();
+            let still_pressed = runtime.receipt_pressure_blocked;
+            let report = runtime.rest_report();
+            runtime.force_packet_capacity = None;
+            runtime.hold_receipts_collected = false;
+            for held in std::mem::take(&mut runtime.held_results) {
+                runtime.queue(held).unwrap();
+            }
+            quiesce(runtime);
+            assert_eq!(
+                deferred,
+                [Some(b), Some(a)],
+                "the packets were not deferred in order"
+            );
+            assert!(pressed, "A's refusal set no receipt pressure");
+            assert!(still_pressed, "the receipt pressure ended before B ran");
+            assert_eq!(
+                left,
+                [Some(a)],
+                "B's packet waits with no retry to come: {report}"
+            );
+        },
+    );
+}
