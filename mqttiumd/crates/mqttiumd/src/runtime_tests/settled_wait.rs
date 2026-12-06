@@ -48,6 +48,16 @@ pub(super) fn with_settling_store(
     mode: crate::writer::StorageMode,
     test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
 ) {
+    with_settling_store_exchanges(limits, mode, 128, test);
+}
+
+/// `with_settling_store` whose owner has `max_exchanges` exchange slots.
+pub(super) fn with_settling_store_exchanges(
+    limits: Limits,
+    mode: crate::writer::StorageMode,
+    max_exchanges: u32,
+    test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
+) {
     let directory = Directory::new();
     TEST_CLOCK_READING.with(|c| c.set(Some(START)));
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
@@ -65,7 +75,7 @@ pub(super) fn with_settling_store(
         .with(|c| c.borrow_mut().take())
         .expect("fixed clock");
     let (mut direct, boot) = opened.unwrap();
-    let mut runtime = direct_runtime(&mut direct, boot, events, 128, 128, limits);
+    let mut runtime = direct_runtime(&mut direct, boot, events, 128, max_exchanges, limits);
     SETTLES_IN_TESTS.with(|s| s.set(true));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         test(&mut runtime, &clock);
