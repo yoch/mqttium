@@ -1738,3 +1738,39 @@ fn files_named_like_temporaries_of_the_store_are_not_removed() {
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The name of a single log found at open may not be durable: a fresh log
+/// renamed over a stale one whose directory sync failed, then a restart.
+/// No frame is acknowledged in it before the directory is synced under
+/// the lease, or a power loss restoring the stale name would lose it.
+#[test]
+fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("reopen-sync", &script);
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    let broken = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![StorePoint::DirectorySync],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut store = open_scripted(&path, &broken).expect("reopens");
+    let held = store.snapshot().unwrap();
+    let more = AdminCommand::CreateSession {
+        client_id: b"after-reopen".to_vec(),
+    };
+    assert!(
+        store.admin(more.clone()).is_err(),
+        "no frame before the directory is synced"
+    );
+    assert_eq!(store.snapshot().unwrap(), held);
+    broken.lock().unwrap().broken = false;
+    store.admin(more).expect("written once the directory is synced");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
