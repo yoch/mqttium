@@ -6,6 +6,14 @@ The format follows Keep a Changelog and versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- MQTT 5 enhanced authentication: a Server AUTH Continue authentication
+  (`0x18`) challenge that arrives before the client has answered the previous
+  one ends the connection with DISCONNECT Protocol Error (`0x82`). The
+  exchange alternates [MQTT-4.12.0-2] [MQTT-4.12.0-3]; such challenges used
+  to queue without bound behind a slow `auth_handler`.
+
 ### Fixed
 
 - A SUBACK or UNSUBACK no longer costs memory and time per reason code before

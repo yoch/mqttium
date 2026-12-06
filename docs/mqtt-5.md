@@ -183,7 +183,10 @@ its own task, one call at a time, so it may await other client operations
 without blocking protocol processing. A response is sent only when it answers
 the broker's current Continue authentication (`0x18`) challenge: the return
 value for AUTH Success (`0x00`) is ignored, and a response that arrives after
-the broker ended the exchange or the connection closed is dropped. Application code
+the broker ended the exchange or the connection closed is dropped. The exchange
+alternates: a broker that sends a further challenge before the client has
+answered the previous one ends the connection with Protocol Error (`0x82`), so
+at most one challenge waits for the handler. Application code
 outside the handler can initiate re-authentication with `await client.auth(...)`
 after connection; a handler is required because the broker can continue the
 exchange.

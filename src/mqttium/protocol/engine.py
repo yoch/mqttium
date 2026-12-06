@@ -950,6 +950,14 @@ class ProtocolEngine:
             elif packet.reason_code != 0x18:
                 self._protocol_disconnect(0x82)
                 raise ProtocolError("Invalid Server AUTH reason during re-authentication")
+        if packet.reason_code == 0x18 and self._auth_response_due is not None:
+            # The exchange alternates: the Server sends Continue authentication
+            # and the Client responds with a further AUTH [MQTT-4.12.0-2]
+            # [MQTT-4.12.0-3]. A second challenge before that response is out
+            # of sequence; accepting it would also let the broker queue
+            # challenges faster than the handler answers them.
+            self._protocol_disconnect(0x82)
+            raise ProtocolError("Server AUTH challenge sent before the previous one was answered")
         if not self.config.accept_auth:
             # The peer continued an exchange the runtime cannot service. This is
             # a protocol failure on the active connection, not a CONNACK refusal.

@@ -3904,7 +3904,8 @@
         "evidence": "cited",
         "verified_by": [],
         "cited_in": [
-          "src/mqttium/protocol/engine.py"
+          "src/mqttium/protocol/engine.py",
+          "tests/unit/test_auth_method_validation.py"
         ]
       },
       {
@@ -3917,7 +3918,10 @@
           "tests/unit/test_conformance_statements.py::test_mqtt_4_12_0_3_client_answers_a_server_auth_with_continue"
         ],
         "cited_in": [
-          "tests/unit/test_auth.py"
+          "src/mqttium/protocol/engine.py",
+          "tests/unit/test_auth.py",
+          "tests/unit/test_auth_handler_ownership.py",
+          "tests/unit/test_auth_method_validation.py"
         ]
       },
       {

@@ -181,3 +181,58 @@ def test_respond_auth_after_local_disconnect_is_stale() -> None:
     assert engine.state is ConnectionState.DISCONNECTING
     assert not engine.respond_auth(challenge)
     assert engine.take_effects() == []
+
+
+def _sent_disconnect_reason(effects: list) -> int | None:
+    for effect in effects:
+        if effect.kind is EffectKind.SEND:
+            wire = (
+                bytes(effect.data) if not isinstance(effect.data, tuple) else b"".join(effect.data)
+            )
+            if wire[0] == 0xE0:
+                return wire[2]
+    return None
+
+
+@pytest.mark.parametrize("phase", ["connecting", "reauthenticating"])
+def test_second_unanswered_server_challenge_is_a_protocol_error(phase: str) -> None:
+    # The Server sends Continue authentication and the Client responds with a
+    # further AUTH [MQTT-4.12.0-2] [MQTT-4.12.0-3]: a second challenge before
+    # that response is out of sequence and ends the connection with 0x82.
+    engine = _engine()
+    engine.begin_connect()
+    if phase == "reauthenticating":
+        _feed(engine, _connack())
+        engine.queue_auth(reason_code=0x19)
+    engine.take_effects()
+
+    first = _challenge(_feed(engine, _auth(0x18)))
+    assert first is not None
+    effects = _feed(engine, _auth(0x18))
+
+    _assert_protocol_disconnect(engine, effects)
+    assert _sent_disconnect_reason(effects) == 0x82
+    errors = [e.data for e in effects if e.kind is EffectKind.PROTOCOL_ERROR]
+    assert "before the previous one was answered" in str(errors[0])
+    assert not engine.respond_auth(first)
+
+
+@pytest.mark.parametrize("phase", ["connecting", "reauthenticating"])
+def test_multi_step_exchange_alternates_without_error(phase: str) -> None:
+    engine = _engine()
+    engine.begin_connect()
+    if phase == "reauthenticating":
+        _feed(engine, _connack())
+        engine.queue_auth(reason_code=0x19)
+    engine.take_effects()
+
+    for _ in range(3):
+        challenge = _challenge(_feed(engine, _auth(0x18)))
+        assert challenge is not None
+        assert engine.respond_auth(challenge)
+        assert not any(e.kind is EffectKind.PROTOCOL_ERROR for e in engine.take_effects())
+    if phase == "connecting":
+        _feed(engine, _connack())
+    else:
+        _feed(engine, _auth(0x00))
+    assert engine.state is ConnectionState.CONNECTED

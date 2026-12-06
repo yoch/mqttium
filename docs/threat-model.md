@@ -72,7 +72,9 @@ Maximum of 100, and ends the connection when either is exceeded. The
 Broker-sized structures do not outgrow what the client asked for. A SUBACK or
 UNSUBACK is validated in place and compared with its pending request before
 any per-code object is built, so an unsolicited or oversized reason-code body
-costs no more than its packet.
+costs no more than its packet. A Server AUTH challenge sent before the
+previous one was answered ends the connection with Protocol Error (`0x82`), so
+at most one challenge waits for the `auth_handler`.
 
 *Residual risk, by default configuration:*
 
@@ -92,6 +94,7 @@ costs no more than its packet.
 - `tests/unit/test_inbound_alias_validation.py`
 - `tests/unit/test_iterator_consumer_deadlock.py`
 - `tests/unit/test_subscription_ack_bounds.py`
+- `tests/unit/test_auth_handler_ownership.py`
 
 ### T4 — A broker stalls the client instead of failing it
 

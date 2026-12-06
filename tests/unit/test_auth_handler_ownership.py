@@ -490,3 +490,56 @@ async def test_a_detached_handler_stays_visible_until_it_ends() -> None:
     assert client._running_tasks()["auth"]
     release.set()
     await wait_until(lambda: not any(client._running_tasks().values()))
+
+
+async def test_burst_of_server_challenges_ends_the_connection_with_protocol_error() -> None:
+    # A broker that sends challenges faster than the handler answers them used
+    # to grow the handler queue without bound. The second unanswered challenge
+    # is out of sequence [MQTT-4.12.0-3]: the client sends DISCONNECT 0x82 and
+    # never queues more than one challenge.
+    class _Broker(_ReauthBroker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.disconnect_reasons: list[int] = []
+
+        async def write(self, data: bytes | tuple[bytes, bytes]) -> None:
+            wire = data if isinstance(data, bytes) else data[0] + data[1]
+            if wire[:1] == b"\xe0":
+                self.disconnect_reasons.append(wire[2] if len(wire) > 2 else 0)
+                return
+            await super().write(data)
+
+    broker = _Broker()
+    release = asyncio.Event()
+    calls = 0
+    disconnects: list[BaseException | None] = []
+
+    async def handler(packet: AuthPacket) -> AuthPacket:
+        nonlocal calls
+        calls += 1
+        await release.wait()
+        return AuthPacket(reason_code=0x18, properties=METHOD)
+
+    client = await _client(handler, broker)
+    client.on_disconnect = disconnects.append
+    exchange = client._auth_exchange
+    depths: list[int] = []
+    hand_off = exchange.hand_off
+
+    def recording_hand_off(packet: AuthPacket, challenge: object, epoch: int) -> None:
+        hand_off(packet, challenge, epoch)
+        depths.append(len(exchange.pending))
+
+    exchange.hand_off = recording_hand_off  # type: ignore[method-assign]
+    try:
+        broker.push_rx(_auth(0x18) * 50)
+        await wait_until(lambda: disconnects != [])
+        assert isinstance(disconnects[0], ProtocolError)
+        assert broker.disconnect_reasons == [0x82]
+        assert depths == [1]
+        assert calls <= 1
+        assert not exchange.pending
+        assert broker.client_auth == [0x19]
+    finally:
+        release.set()
+        await client.disconnect()
