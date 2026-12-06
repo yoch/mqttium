@@ -978,3 +978,109 @@ fn a_deferred_packet_behind_a_head_its_connection_retires_runs() {
         );
     });
 }
+
+/// A packet of `generation` queued as the reader queues it, then refused
+/// for an effect slot as a full effect box refuses it: it waits among the
+/// deferred packets for an accepted effect.
+fn deferred_for_an_effect_slot(
+    runtime: &mut Runtime<'_>,
+    generation: ConnectionGeneration,
+    body: Vec<u8>,
+) {
+    runtime.packet(generation, 0x30, body).unwrap();
+    let packet = runtime.inputs.pop_front().expect("the packet queued");
+    assert!(
+        matches!(&packet, Input::Packet { connection, .. } if *connection == generation),
+        "{packet:?}"
+    );
+    runtime
+        .requeue_needing_capacity(
+            packet,
+            mqttiumd_contract::capacity::CapacityNeed {
+                resource: Resource::EffectSlots,
+                amount: 1,
+                wake: WakeCondition::EffectAccepted,
+            },
+            Some(generation),
+            false,
+        )
+        .unwrap();
+}
+
+/// Business deferral under receipt pressure, without the tick: A's packet
+/// waits for a receipt slot at the head of the deferred packets, and the
+/// collection that frees one is held back. B's and C's packets, QoS 0
+/// publications of other connections, B's for a live subscriber, wait
+/// behind it for an effect slot. The accepted effect grants the retry, A
+/// is still refused and the retry stops at A. A's connection then ends and
+/// takes A's packet with it while the receipt pressure stands: B and C,
+/// which need no receipt, run, and B's publication reaches its subscriber
+/// before the collection answers.
+#[test]
+fn a_deferred_packet_its_head_retirement_exposes_runs_under_receipt_pressure() {
+    with_settling_store(
+        Limits::BOUNDED,
+        crate::writer::StorageMode::Durable,
+        |runtime, _| {
+            let _uncapped = super::peer_deadlines::Uncapped::on();
+            runtime.queue(Input::MaintainReceipts).unwrap();
+            quiesce(runtime);
+            let (subscriber, mut subscribed) =
+                connected(runtime, b"pressure-subscriber", SessionExpiry::Never);
+            runtime
+                .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 0])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut subscribed).0, 0x90, "SUBACK");
+            let (a, _a_socket) = connected(runtime, b"pressure-a", SessionExpiry::Never);
+            let (b, _b_socket) = connected(runtime, b"pressure-b", SessionExpiry::Never);
+            let (c, _c_socket) = connected(runtime, b"pressure-c", SessionExpiry::Never);
+            quiesce(runtime);
+            runtime.hold_receipts_collected = true;
+            runtime.force_packet_capacity = Some((a, Resource::ReceiptSlots));
+            runtime.packet(a, 0x30, unmatched_publication(0)).unwrap();
+            passes_until_wait(runtime);
+            deferred_for_an_effect_slot(runtime, b, vec![0, 1, b't', 0, b'b']);
+            deferred_for_an_effect_slot(runtime, c, vec![0, 1, b't', 0, b'c']);
+            let deferred = runtime
+                .deferred_inputs
+                .iter()
+                .map(input_connection)
+                .collect::<Vec<_>>();
+            // The effect slot B and C wait for is free: the accepted effect
+            // grants the retry. A is still refused, and its retry stops the
+            // others.
+            runtime.effects_awaited = false;
+            runtime.deferred_retries = runtime.deferred_inputs.len();
+            passes_until_wait(runtime);
+            let behind_a = runtime.deferred_inputs.len();
+            runtime.force_packet_capacity = None;
+            let pressed = runtime.receipt_pressure_blocked;
+            runtime.close(a, "test_lost").unwrap();
+            passes_until_wait(runtime);
+            let left = runtime.deferred_inputs.len();
+            let still_pressed = runtime.receipt_pressure_blocked;
+            let report = runtime.rest_report();
+            let delivered = (left == 0).then(|| served_frame(runtime, &mut subscribed));
+            runtime.hold_receipts_collected = false;
+            for held in std::mem::take(&mut runtime.held_results) {
+                runtime.queue(held).unwrap();
+            }
+            quiesce(runtime);
+            assert_eq!(
+                deferred,
+                [Some(a), Some(b), Some(c)],
+                "the packets were not deferred in order"
+            );
+            assert_eq!(behind_a, 3, "B or C passed A, or A was served");
+            assert!(pressed, "A's refusal set no receipt pressure");
+            assert!(still_pressed, "the receipt pressure ended before B ran");
+            assert_eq!(
+                left, 0,
+                "B's packet waits for the collection it does not need: {report}"
+            );
+            let (kind, body) = delivered.expect("checked above");
+            assert_eq!(kind & 0xf0, 0x30, "PUBLISH");
+            assert_eq!(body.last(), Some(&b'b'), "B's publication");
+        },
+    );
+}
