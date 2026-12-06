@@ -464,3 +464,66 @@ fn a_will_page_parked_aside_keeps_its_writer_charge_and_holds_shutdown() {
         );
     });
 }
+
+/// Acknowledgements the core takes at once, kept continuously selectable,
+/// at one selection per pass, ahead of one ordinary input: the ordinary
+/// input is selected by the ninth selection. The cursor that bounds the
+/// acknowledgements selected in a row carries across passes; strict
+/// priority of the acknowledgements would never select it.
+#[test]
+fn continuously_selectable_acknowledgements_leave_the_ordinary_input_the_ninth_selection() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (subscriber, _socket) = connected(runtime, b"acks-taken", SessionExpiry::Never);
+        let (other, _other_socket) = connected(runtime, b"acks-taken-other", SessionExpiry::Never);
+        quiesce(runtime);
+        let connection = ConnectionKey {
+            session: session_of(runtime, subscriber),
+            generation: subscriber,
+        };
+        let mut next_id = 0u16;
+        let mut puback = || {
+            next_id += 1;
+            Input::ObservedPuback {
+                connection,
+                packet_id: OutboundPacketId::new(next_id).unwrap(),
+                reason: 0,
+                target: None,
+            }
+        };
+        runtime.ack_streak = 0;
+        runtime.limits.drain_steps = 1;
+        runtime.selection_trace = Some(Vec::new());
+        runtime
+            .packet(other, 0x30, unmatched_publication(0))
+            .unwrap();
+        for _ in 0..12 {
+            while runtime.ack_inputs.len() < 2 {
+                runtime.queue(puback()).unwrap();
+            }
+            runtime.turn_at(Instant::now()).unwrap();
+        }
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        runtime.limits.drain_steps = Limits::BOUNDED.drain_steps;
+        runtime.ack_inputs.clear();
+        // The selections of the two lanes, a control input left aside.
+        let selections: Vec<&String> = trace
+            .iter()
+            .filter(|line| {
+                line.starts_with("select ObservedPuback") || line.starts_with("select Packet")
+            })
+            .collect();
+        let acks = selections
+            .iter()
+            .filter(|line| line.starts_with("select ObservedPuback"))
+            .count();
+        let ordinary = selections
+            .iter()
+            .position(|line| line.starts_with("select Packet"));
+        assert!(acks >= 8, "the acknowledgements were not selectable: {selections:?}");
+        assert!(
+            ordinary.is_some_and(|at| at < 9),
+            "the ordinary input was not selected by the ninth selection: {selections:?}"
+        );
+    });
+}
+
