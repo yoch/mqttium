@@ -291,15 +291,15 @@ fn publications_of(frames: &[(u8, Vec<u8>)]) -> Vec<(u16, Option<u8>)> {
         .collect()
 }
 
-/// The binding table is never what refuses a delivery: it holds every
-/// connection's whole outgoing window. With three connections, each
+/// The binding table is never what refuses a delivery: it holds a binding
+/// per delivery row of the owner. With three connections, each
 /// subscribed with a Receive Maximum of 256, one of them publishing 256
 /// QoS 1 messages, every connection holds 256 deliveries awaiting PUBACK:
-/// the table is full to its bound and every delivery was emitted. A 257th
+/// every delivery was emitted and bound. A 257th
 /// publication waits in the core for a window, not at the table. One
 /// subscriber leaves and comes back: its generation's bindings retire with
-/// its connection, the new generation rebinds the 256 it is sent again, and
-/// the bound still holds. Its PUBACK of one then lets the 257th through.
+/// its connection, the new generation rebinds the 256 it is sent again.
+/// Its PUBACK of one then lets the 257th through.
 #[test]
 fn the_binding_table_holds_every_connections_window() {
     use mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
@@ -309,7 +309,7 @@ fn the_binding_table_holds_every_connections_window() {
         crate::writer::StorageMode::Durable,
         4 * MAX_OUTGOING_WINDOW as u32,
         |runtime, _| {
-            assert_eq!(runtime.limits.outgoing_bindings, 3 * window);
+            assert_eq!(runtime.limits.outgoing_bindings, OWNER_DELIVERY_ROWS);
             let mut clients = Vec::new();
             for name in [&b"window-a"[..], b"window-b", b"window-publisher"] {
                 clients.push(super::page_admission::subscriber(
@@ -344,7 +344,7 @@ fn the_binding_table_holds_every_connections_window() {
             }
             assert_eq!(
                 runtime.outgoing_bindings.len(),
-                runtime.limits.outgoing_bindings
+                3 * window
             );
             // A publication past every window waits in the core.
             let [high, low] = (window as u16 + 1).to_be_bytes();
@@ -361,7 +361,7 @@ fn the_binding_table_holds_every_connections_window() {
             );
             assert_eq!(
                 runtime.outgoing_bindings.len(),
-                runtime.limits.outgoing_bindings
+                3 * window
             );
             // B leaves; its bindings retire with its connection.
             let (old_b, client_b) = clients.remove(1);
@@ -396,7 +396,7 @@ fn the_binding_table_holds_every_connections_window() {
             assert!(resent, "{} sent again", publications_of(&again).len());
             assert_eq!(
                 runtime.outgoing_bindings.len(),
-                runtime.limits.outgoing_bindings
+                3 * window
             );
             assert_eq!(
                 runtime
@@ -579,15 +579,13 @@ fn pubrels_of(frames: &[(u8, Vec<u8>)]) -> Vec<u16> {
 /// every PUBCOMP: 256 deliveries await PUBCOMP. It leaves and resumes; the
 /// broker sends the 256 PUBRELs again, then a fresh publication must reach
 /// it as well, its PUBCOMPs still withheld: 257 bindings of one generation.
-#[test]
-fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
+fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(
+    runtime: &mut Runtime<'_>,
+) {
     use mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
     let window = usize::from(MAX_OUTGOING_WINDOW);
-    with_settling_store_exchanges(
-        Limits::new(1),
-        crate::writer::StorageMode::Durable,
-        4 * MAX_OUTGOING_WINDOW as u32,
-        |runtime, _| {
+    {
+        {
             let subscribe = |runtime: &mut Runtime<'_>, generation, client: &mut TcpStream| {
                 runtime
                     .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b'z', 2])
@@ -645,16 +643,26 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
                     "PUBCOMP {n}"
                 );
             };
-            let mut answer = |runtime: &mut Runtime<'_>, generation, frames: &[(u8, Vec<u8>)]| {
+            // The PUBRECs go through the socket, as with delivery shards
+            // they must: the shard holds the bindings they resolve.
+            let answer = |client: &mut TcpStream, frames: &[(u8, Vec<u8>)], answered: &mut usize| {
                 let deliveries = qos2_publications_of(frames);
-                for (id, _) in &deliveries[answered..] {
-                    runtime.packet(generation, 0x50, id.to_be_bytes().to_vec()).unwrap();
+                for (id, _) in &deliveries[*answered..] {
+                    let [high, low] = id.to_be_bytes();
+                    client.write_all(&[0x50, 2, high, low]).unwrap();
                 }
-                answered = deliveries.len();
+                *answered = deliveries.len();
             };
             for n in 1..=window as u16 {
                 publish(runtime, subscriber, &mut client, &mut frames, n, 1);
-                answer(runtime, subscriber, &frames);
+                answer(&mut client, &frames, &mut answered);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while answered < window && Instant::now() < deadline {
+                round(runtime, Instant::now());
+                frames.extend(super::page_admission::received(&mut client));
+                answer(&mut client, &frames, &mut answered);
+                thread::sleep(Duration::from_millis(1));
             }
             assert!(
                 frames_until(runtime, &mut client, &mut frames, |f| {
@@ -703,6 +711,47 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
                 runtime.owner.outbox().len(),
                 runtime.rest_report()
             );
-        },
+        }
+    }
+}
+
+#[test]
+fn direct_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
+    with_settling_store_exchanges(
+        Limits::new(1),
+        crate::writer::StorageMode::Durable,
+        4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
+        |runtime, _| a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime),
     );
 }
+
+/// The same with one delivery shard: the resumed session reattaches to
+/// the shard, which sends the PUBRELs again and binds them in its own
+/// table.
+#[test]
+fn sharded_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication() {
+    with_runtime_layout(
+        4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
+        TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
+        Hooks::default(),
+        |runtime, _| a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime),
+    );
+}
+
+/// The binding table at its bound (`OWNER_DELIVERY_ROWS`): an open
+/// addressed table kept at most half full, of one optional entry per slot.
+/// What it costs when every delivery row of the owner is bound, resize
+/// transients excluded (the old and the new slots live together while it
+/// grows).
+#[test]
+fn the_binding_table_at_its_bound() {
+    let slot = std::mem::size_of::<Option<((ConnectionKey, OutboundPacketId), PubackTarget)>>();
+    let slots = (2 * OWNER_DELIVERY_ROWS).next_power_of_two();
+    let bytes = slot * slots;
+    println!(
+        "binding table: {OWNER_DELIVERY_ROWS} bindings, {slots} slots of {slot} bytes, {bytes} bytes"
+    );
+    assert_eq!(OWNER_DELIVERY_ROWS, 32_768);
+    assert!(bytes <= 8 << 20, "{bytes} bytes");
+}
+
