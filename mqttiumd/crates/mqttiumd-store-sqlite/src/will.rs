@@ -421,6 +421,7 @@ pub(super) fn publish(
     meta: &mut Meta,
     caches: &mut StoreCaches,
     delta: &TxDelta,
+    member_delta: &mut TxDelta,
     value: &WillPublication,
     payload: Option<&SharedBytes>,
 ) -> Guard<CommitFacts> {
@@ -465,6 +466,7 @@ pub(super) fn publish(
         meta,
         caches,
         delta,
+        member_delta,
         admit,
         value.live_retain.as_ref(),
         payload,

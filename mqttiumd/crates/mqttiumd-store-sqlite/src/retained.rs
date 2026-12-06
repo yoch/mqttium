@@ -435,6 +435,301 @@ pub(super) fn single_identity_was_used(
     Ok(false)
 }
 
+/// Cached metadata for one live row in `retained`, invalidated whenever
+/// `PRAGMA data_version` changes or retained rows are expired outside `TxDelta`.
+#[derive(Clone, Debug)]
+pub(crate) struct RetainedEntry {
+    pub(crate) publication: PublicationId,
+    pub(crate) producer_client_id: std::sync::Arc<[u8]>,
+    pub(crate) source: SessionId,
+    pub(crate) qos: Qos,
+    pub(crate) payload: PayloadId,
+    pub(crate) length: u64,
+    pub(crate) expiry: Option<MessageExpiry>,
+}
+
+/// Staged uncommitted mutation to one retained topic inside an open write
+/// transaction or group-commit savepoint.
+#[derive(Clone, Debug)]
+pub(crate) enum RetainedDelta {
+    Set(RetainedEntry),
+    Remove,
+}
+
+/// Connection-local derived cache of the bounded `retained` inventory.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RetainedCache {
+    pub(crate) topics: BTreeMap<Vec<u8>, RetainedEntry>,
+    pub(crate) by_pub: BTreeMap<PublicationId, usize>,
+    pub(crate) total_bytes: u64,
+}
+
+impl RetainedCache {
+    pub(crate) fn apply_set(&mut self, topic: Vec<u8>, entry: RetainedEntry) {
+        if let Some(old) = self.topics.insert(topic, entry.clone()) {
+            self.dec_pub(old.publication);
+            self.total_bytes = self.total_bytes.saturating_sub(old.length);
+        }
+        *self.by_pub.entry(entry.publication).or_insert(0) += 1;
+        self.total_bytes = self.total_bytes.saturating_add(entry.length);
+    }
+
+    pub(crate) fn apply_remove(&mut self, topic: &[u8]) {
+        if let Some(old) = self.topics.remove(topic) {
+            self.dec_pub(old.publication);
+            self.total_bytes = self.total_bytes.saturating_sub(old.length);
+        }
+    }
+
+    fn dec_pub(&mut self, publication: PublicationId) {
+        if let std::collections::btree_map::Entry::Occupied(mut slot) =
+            self.by_pub.entry(publication)
+        {
+            let next = slot.get().saturating_sub(1);
+            if next == 0 {
+                slot.remove();
+            } else {
+                *slot.get_mut() = next;
+            }
+        }
+    }
+
+    /// Load and validate the full bounded `retained` inventory without copying
+    /// payload bytes.
+    fn load(conn: &Connection, meta: &Meta, budget: ReadBudget) -> Result<Self, Fault> {
+        let mut cache = Self::default();
+        let mut meter = reader::Meter::new(budget);
+        let mut stmt = conn.prepare_cached(
+            "SELECT \
+             r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,\
+             y.length,y.refs,length(y.bytes),p.expiry_domain,p.expiry_tick,p.expiry_interval,\
+             p.source,p.payload \
+             FROM retained r LEFT JOIN publications p \
+             ON p.id=r.publication \
+             LEFT JOIN payloads y ON y.id=p.payload \
+             ORDER BY r.topic LIMIT ?1",
+        )?;
+        let mut rows =
+            stmt.query([i64::try_from(MAX_RETAINED_TOPICS + 1).map_err(|_| Fault::Corrupt)?])?;
+        while let Some(row) = rows.next()? {
+            if cache.topics.len() >= MAX_RETAINED_TOPICS {
+                return Err(ReadError::LimitExceeded.into());
+            }
+            let topic = reader::borrow_blob(
+                row,
+                0,
+                meta.limits
+                    .max_topic_bytes
+                    .min(budget.max_field_bytes)
+                    .min(usize::from(u16::MAX)),
+            )?;
+            let client =
+                reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
+            meter.charge(
+                256usize
+                    .checked_add(topic.len())
+                    .and_then(|n| n.checked_add(client.len()))
+                    .ok_or(ReadError::LimitExceeded)?,
+            )?;
+            if !mqttiumd_contract::topic::valid_name(topic)
+                || client.is_empty()
+                || client.contains(&0)
+                || std::str::from_utf8(client).is_err()
+                || reader::borrow_blob(row, 3, meta.limits.max_topic_bytes)? != topic
+                || row.get::<_, i64>(5)? != 1
+                || !matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
+            {
+                return Err(Fault::Corrupt);
+            }
+            let qos = code_qos(row.get(4)?)?;
+            let expiry = message_expiry::decode(row, 10)?;
+            let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+            if length == 0
+                || length > meta.limits.max_payload_bytes as u64
+                || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
+                || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
+            {
+                return Err(Fault::Corrupt);
+            }
+            let total = cache
+                .total_bytes
+                .checked_add(length)
+                .ok_or(ReadError::LimitExceeded)?;
+            if total > MAX_RETAINED_BYTES {
+                return Err(ReadError::LimitExceeded.into());
+            }
+            let publication = PublicationId::from_be_slice(reader::borrow_blob(row, 1, 32)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let source = SessionId::from_be_slice(reader::borrow_blob(row, 13, 8)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let payload = PayloadId::from_be_slice(reader::borrow_blob(row, 14, 32)?)
+                .map_err(|_| Fault::Corrupt)?;
+            let topic_owned = reader::copy_blob(row, 0, meta.limits.max_topic_bytes)?;
+            let producer_client_id: std::sync::Arc<[u8]> = std::sync::Arc::from(client);
+            cache.apply_set(
+                topic_owned,
+                RetainedEntry {
+                    publication,
+                    producer_client_id,
+                    source,
+                    qos,
+                    payload,
+                    length,
+                    expiry,
+                },
+            );
+        }
+        Ok(cache)
+    }
+}
+
+pub(super) fn ensure_loaded<'a>(
+    conn: &Connection,
+    meta: &Meta,
+    caches: &'a mut StoreCaches,
+) -> Result<&'a RetainedCache, Fault> {
+    if caches.retained.is_none() {
+        caches.retained = Some(RetainedCache::load(conn, meta, ReadBudget::SNAPSHOT)?);
+    }
+    Ok(caches.retained.as_ref().expect("retained cache loaded"))
+}
+
+pub(super) fn current_entry<'a>(
+    base: &'a RetainedCache,
+    group_delta: &'a TxDelta,
+    member_delta: &'a TxDelta,
+    topic: &[u8],
+) -> Option<&'a RetainedEntry> {
+    if let Some(change) = member_delta.retained_changes.get(topic) {
+        return match change {
+            RetainedDelta::Set(entry) => Some(entry),
+            RetainedDelta::Remove => None,
+        };
+    }
+    if let Some(change) = group_delta.retained_changes.get(topic) {
+        return match change {
+            RetainedDelta::Set(entry) => Some(entry),
+            RetainedDelta::Remove => None,
+        };
+    }
+    base.topics.get(topic)
+}
+
+fn effective_totals(base: &RetainedCache, group_delta: &TxDelta) -> Result<(usize, u64), Fault> {
+    let mut count = base.topics.len();
+    let mut total_bytes = base.total_bytes;
+    for (topic, change) in &group_delta.retained_changes {
+        match (base.topics.get(topic), change) {
+            (Some(old), RetainedDelta::Set(new)) => {
+                total_bytes = total_bytes
+                    .checked_sub(old.length)
+                    .and_then(|b| b.checked_add(new.length))
+                    .ok_or(Fault::Corrupt)?;
+            }
+            (None, RetainedDelta::Set(new)) => {
+                count = count.checked_add(1).ok_or(Fault::Corrupt)?;
+                total_bytes = total_bytes.checked_add(new.length).ok_or(Fault::Corrupt)?;
+            }
+            (Some(old), RetainedDelta::Remove) => {
+                count = count.checked_sub(1).ok_or(Fault::Corrupt)?;
+                total_bytes = total_bytes.checked_sub(old.length).ok_or(Fault::Corrupt)?;
+            }
+            (None, RetainedDelta::Remove) => {}
+        }
+    }
+    Ok((count, total_bytes))
+}
+
+/// Returns `Some(true)` if `publication` is currently referenced by any live
+/// retained topic, `Some(false)` if proven unreferenced, or `None` when the
+/// retained cache has not been loaded yet.
+pub(super) fn holds_publication(
+    caches: &StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &TxDelta,
+    publication: PublicationId,
+) -> Option<bool> {
+    let base = caches.retained.as_ref()?;
+    let mut count = base.by_pub.get(&publication).copied().unwrap_or(0) as isize;
+    for (topic, change) in &group_delta.retained_changes {
+        if member_delta.retained_changes.contains_key(topic) {
+            continue;
+        }
+        if base
+            .topics
+            .get(topic)
+            .is_some_and(|e| e.publication == publication)
+        {
+            count -= 1;
+        }
+        if matches!(change, RetainedDelta::Set(e) if e.publication == publication) {
+            count += 1;
+        }
+    }
+    for (topic, change) in &member_delta.retained_changes {
+        if base
+            .topics
+            .get(topic)
+            .is_some_and(|e| e.publication == publication)
+        {
+            count -= 1;
+        }
+        if matches!(change, RetainedDelta::Set(e) if e.publication == publication) {
+            count += 1;
+        }
+    }
+    Some(count > 0)
+}
+
+fn for_each_retained<F>(base: &RetainedCache, group_delta: &TxDelta, mut f: F) -> Guard<()>
+where
+    F: FnMut(&[u8], &RetainedEntry) -> Guard<()>,
+{
+    if group_delta.retained_changes.is_empty() {
+        for (topic, entry) in &base.topics {
+            f(topic.as_slice(), entry)?;
+        }
+        return Ok(());
+    }
+    let mut base_it = base.topics.iter().peekable();
+    let mut delta_it = group_delta.retained_changes.iter().peekable();
+    loop {
+        match (base_it.peek(), delta_it.peek()) {
+            (Some(&(bt, be)), Some(&(dt, dc))) => match bt.cmp(dt) {
+                std::cmp::Ordering::Less => {
+                    f(bt.as_slice(), be)?;
+                    base_it.next();
+                }
+                std::cmp::Ordering::Greater => {
+                    if let RetainedDelta::Set(entry) = dc {
+                        f(dt.as_slice(), entry)?;
+                    }
+                    delta_it.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    if let RetainedDelta::Set(entry) = dc {
+                        f(dt.as_slice(), entry)?;
+                    }
+                    base_it.next();
+                    delta_it.next();
+                }
+            },
+            (Some(&(bt, be)), None) => {
+                f(bt.as_slice(), be)?;
+                base_it.next();
+            }
+            (None, Some(&(dt, dc))) => {
+                if let RetainedDelta::Set(entry) = dc {
+                    f(dt.as_slice(), entry)?;
+                }
+                delta_it.next();
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
+}
+
 /// Materialize only bounded metadata. Payload lengths and reference counts are
 /// validated without copying payload bytes, and producer fields are checked first.
 pub(super) fn snapshot(
@@ -442,87 +737,20 @@ pub(super) fn snapshot(
     meta: &Meta,
     budget: ReadBudget,
 ) -> Result<BTreeMap<Vec<u8>, RetainedRecord>, Fault> {
-    snapshot_with_lengths(conn, meta, budget).map(|(map, _, _)| map)
-}
-
-type RetainedLengths = (
-    BTreeMap<Vec<u8>, RetainedRecord>,
-    u64,
-    BTreeMap<Vec<u8>, u64>,
-);
-
-fn snapshot_with_lengths(
-    conn: &Connection,
-    meta: &Meta,
-    budget: ReadBudget,
-) -> Result<RetainedLengths, Fault> {
-    let mut out = BTreeMap::new();
-    let mut lengths = BTreeMap::new();
-    let mut meter = reader::Meter::new(budget);
-    let mut total = 0u64;
-    let mut stmt=conn.prepare_cached("SELECT \
-                                      r.topic,r.publication,r.producer_client_id,p.topic,p.qos,p.retain,p.retained_version,y.length,y.refs,length(y.bytes),p.expiry_domain,p.expiry_tick,p.expiry_interval \
-                                      FROM retained r LEFT JOIN publications p \
-                                      ON p.id=r.publication \
-                                      LEFT JOIN payloads y ON y.id=p.payload \
-                                      ORDER BY r.topic LIMIT ?1")?;
-    let mut rows =
-        stmt.query([i64::try_from(MAX_RETAINED_TOPICS + 1).map_err(|_| Fault::Corrupt)?])?;
-    while let Some(row) = rows.next()? {
-        if out.len() >= MAX_RETAINED_TOPICS {
-            return Err(ReadError::LimitExceeded.into());
-        }
-        let topic = reader::borrow_blob(
-            row,
-            0,
-            meta.limits
-                .max_topic_bytes
-                .min(budget.max_field_bytes)
-                .min(usize::from(u16::MAX)),
-        )?;
-        let client = reader::borrow_blob(row, 2, MAX_CLIENT_ID_BYTES.min(budget.max_field_bytes))?;
-        meter.charge(
-            256usize
-                .checked_add(topic.len())
-                .and_then(|n| n.checked_add(client.len()))
-                .ok_or(ReadError::LimitExceeded)?,
-        )?;
-        if !mqttiumd_contract::topic::valid_name(topic)
-            || client.is_empty()
-            || client.contains(&0)
-            || std::str::from_utf8(client).is_err()
-            || reader::borrow_blob(row, 3, meta.limits.max_topic_bytes)? != topic
-            || row.get::<_, i64>(5)? != 1
-            || !matches!(row.get_ref(6)?, rusqlite::types::ValueRef::Null)
-        {
-            return Err(Fault::Corrupt);
-        }
-        code_qos(row.get(4)?)?;
-        message_expiry::decode(row, 10)?;
-        let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
-        if length == 0
-            || length > meta.limits.max_payload_bytes as u64
-            || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
-            || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
-        {
-            return Err(Fault::Corrupt);
-        }
-        total = total.checked_add(length).ok_or(ReadError::LimitExceeded)?;
-        if total > MAX_RETAINED_BYTES {
-            return Err(ReadError::LimitExceeded.into());
-        }
-        let topic_owned = reader::copy_blob(row, 0, meta.limits.max_topic_bytes)?;
-        lengths.insert(topic_owned.clone(), length);
-        out.insert(
-            topic_owned,
-            RetainedRecord {
-                publication: PublicationId::from_be_slice(reader::borrow_blob(row, 1, 32)?)
-                    .map_err(|_| Fault::Corrupt)?,
-                producer_client_id: reader::copy_blob(row, 2, MAX_CLIENT_ID_BYTES)?,
-            },
-        );
-    }
-    Ok((out, total, lengths))
+    let cache = RetainedCache::load(conn, meta, budget)?;
+    Ok(cache
+        .topics
+        .into_iter()
+        .map(|(topic, entry)| {
+            (
+                topic,
+                RetainedRecord {
+                    publication: entry.publication,
+                    producer_client_id: entry.producer_client_id.to_vec(),
+                },
+            )
+        })
+        .collect())
 }
 
 /// Drop one retained-owned reference, never an obligation or another owner's ref.
@@ -562,18 +790,78 @@ pub(super) fn release(conn: &Connection, meta: &mut Meta, publication: Publicati
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn release_cached(
+    conn: &Connection,
+    meta: &mut Meta,
+    caches: &StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &TxDelta,
+    publication: PublicationId,
+    payload: PayloadId,
+    length: u64,
+) -> Guard<()> {
+    let payload_bytes = payload.to_be_bytes();
+    let deleted = conn
+        .prepare_cached("DELETE FROM payloads WHERE id=?1 AND refs=?2")?
+        .execute(params![payload_bytes.as_slice(), u64_blob(1).as_slice()])?;
+    if deleted == 1 {
+        meta.accounts.references = meta
+            .accounts
+            .references
+            .checked_sub(References::new(1))
+            .ok_or(Abort::Fault)?;
+        meta.accounts.payload_bytes = meta
+            .accounts
+            .payload_bytes
+            .checked_sub(PayloadBytes::new(length))
+            .ok_or(Abort::Fault)?;
+    } else {
+        let (refs_blob, len_blob) = conn
+            .prepare_cached("SELECT refs, length FROM payloads WHERE id=?1")?
+            .query_row([payload_bytes.as_slice()], |row| {
+                Ok((reader::copy_blob(row, 0, 8)?, reader::copy_blob(row, 1, 8)?))
+            })?;
+        let refs = blob_u64(&refs_blob)?.checked_sub(1).ok_or(Abort::Fault)?;
+        if blob_u64(&len_blob)? != length || refs == 0 {
+            return Err(Abort::Fault);
+        }
+        meta.accounts.references = meta
+            .accounts
+            .references
+            .checked_sub(References::new(1))
+            .ok_or(Abort::Fault)?;
+        conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
+            .execute(params![payload_bytes.as_slice(), u64_blob(refs).as_slice()])?;
+    }
+    discard_completed_publication_cached(
+        conn,
+        meta,
+        caches,
+        group_delta,
+        member_delta,
+        publication,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_mutation(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &mut StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &mut TxDelta,
     topic: &[u8],
     new_length: u64,
 ) -> Guard<()> {
-    let (inventory, total_bytes, lengths) =
-        snapshot_with_lengths(conn, meta, ReadBudget::SNAPSHOT)?;
-    if new_length > 0 && !inventory.contains_key(topic) && inventory.len() >= MAX_RETAINED_TOPICS {
+    let base = ensure_loaded(conn, meta, caches)?;
+    let (count, total_bytes) = effective_totals(base, group_delta)?;
+    let old = current_entry(base, group_delta, member_delta, topic).cloned();
+    if new_length > 0 && old.is_none() && count >= MAX_RETAINED_TOPICS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
     }
-    let existing = lengths.get(topic).copied().unwrap_or(0);
+    let existing = old.as_ref().map_or(0, |e| e.length);
     let bytes = total_bytes.checked_sub(existing).ok_or(Abort::Fault)?;
     if bytes
         .checked_add(new_length)
@@ -581,32 +869,40 @@ pub(super) fn prepare_mutation(
     {
         return refused(RejectReason::CapacityExceeded(Resource::PayloadBytes));
     }
-    if let Some(old) = inventory.get(topic) {
+    if let Some(old) = old {
         conn.prepare_cached("DELETE FROM retained WHERE topic=?1")?
             .execute([topic])?;
-        release(conn, meta, old.publication)?;
+        member_delta
+            .retained_changes
+            .insert(topic.to_vec(), RetainedDelta::Remove);
+        release_cached(
+            conn,
+            meta,
+            caches,
+            group_delta,
+            member_delta,
+            old.publication,
+            old.payload,
+            old.length,
+        )?;
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install(
     conn: &Connection,
+    member_delta: &mut TxDelta,
     topic: &[u8],
     publication: PublicationId,
     source: SessionId,
-    will_source: Option<&[u8]>,
+    qos: Qos,
+    payload: PayloadId,
+    length: u64,
+    expiry: Option<MessageExpiry>,
+    producer_client_id: std::sync::Arc<[u8]>,
 ) -> Guard<()> {
-    let session_client;
-    let client = if let Some(client) = will_source {
-        client
-    } else {
-        session_client = conn
-            .prepare_cached("SELECT client_id FROM sessions WHERE id=?1")?
-            .query_row([source.to_be_bytes().as_slice()], |row| {
-                reader::copy_blob(row, 0, MAX_CLIENT_ID_BYTES)
-            })?;
-        &session_client
-    };
+    let client = producer_client_id.as_ref();
     if client.is_empty() || client.contains(&0) || std::str::from_utf8(client).is_err() {
         return refused(RejectReason::PreconditionFailed);
     }
@@ -614,6 +910,18 @@ pub(super) fn install(
         "INSERT INTO retained(topic,publication,producer_client_id) VALUES(?1,?2,?3)",
     )?
     .execute(params![topic, publication.to_be_bytes().as_slice(), client])?;
+    member_delta.retained_changes.insert(
+        topic.to_vec(),
+        RetainedDelta::Set(RetainedEntry {
+            publication,
+            producer_client_id,
+            source,
+            qos,
+            payload,
+            length,
+            expiry,
+        }),
+    );
     Ok(())
 }
 
@@ -629,7 +937,8 @@ pub(super) fn subscribe(
     if let Some(now) = observed {
         message_expiry::guard_observation(conn, now)?;
     }
-    active_session(conn, update.session, update.session_revision)?;
+    let client =
+        active_session_cached(conn, caches, delta, update.session, update.session_revision)?;
     let first = command.first_publication;
     let last = PublicationId::new(
         first.incarnation(),
@@ -655,15 +964,19 @@ pub(super) fn subscribe(
     )? {
         return refused(RejectReason::PreconditionFailed);
     }
-    let inventory = snapshot(conn, meta, ReadBudget::SNAPSHOT)?;
-    let client = conn
-        .prepare_cached("SELECT client_id FROM sessions WHERE id=?1")?
-        .query_row([update.session.to_be_bytes().as_slice()], |row| {
-            reader::copy_blob(row, 0, MAX_CLIENT_ID_BYTES)
-        })?;
+    let base = ensure_loaded(conn, meta, caches)?;
+    let (retained_count, _) = effective_totals(base, delta)?;
+    struct ReplayPlan {
+        topic: Vec<u8>,
+        version: PublicationId,
+        source: SessionId,
+        pub_qos: Qos,
+        payload: PayloadId,
+        has_expiry: bool,
+        granted: Qos,
+    }
     let mut plans = Vec::new();
-    let reserve = inventory
-        .len()
+    let reserve = retained_count
         .saturating_mul(update.changes.len())
         .min(MAX_REPLAYS);
     plans
@@ -689,12 +1002,12 @@ pub(super) fn subscribe(
             && (change.options.retain_handling() == 0
                 || change.options.retain_handling() == 1 && !existed)
         {
-            for (topic, value) in &inventory {
+            for_each_retained(base, delta, |topic, entry| {
                 if mqttiumd_contract::topic::matches(name, topic)
-                    && !(change.options.no_local() && value.producer_client_id == client)
+                    && !(change.options.no_local()
+                        && entry.producer_client_id.as_ref() == client.as_ref())
                 {
-                    let expiry = message_expiry::publication(conn, value.publication)?;
-                    let eligible = match (expiry, observed) {
+                    let eligible = match (entry.expiry, observed) {
                         (None, _) => true,
                         (Some(expiry), Some(now)) => matches!(
                             expiry
@@ -705,10 +1018,19 @@ pub(super) fn subscribe(
                         (Some(_), None) => false,
                     };
                     if eligible {
-                        plans.push((value.publication, granted));
+                        plans.push(ReplayPlan {
+                            topic: topic.to_vec(),
+                            version: entry.publication,
+                            source: entry.source,
+                            pub_qos: entry.qos,
+                            payload: entry.payload,
+                            has_expiry: entry.expiry.is_some(),
+                            granted,
+                        });
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
     }
     // Route update and every replay reference are one rollback-able decision.
@@ -720,7 +1042,7 @@ pub(super) fn subscribe(
             ..Accounts::default()
         },
     )?;
-    for (index, (version, granted)) in plans.into_iter().enumerate() {
+    for (index, plan) in plans.into_iter().enumerate() {
         let publication = PublicationId::new(
             first.incarnation(),
             first.epoch(),
@@ -733,38 +1055,46 @@ pub(super) fn subscribe(
                     .ok_or(Abort::Fault)?,
             ),
         );
-        let row = conn
-            .prepare_cached(
-                "SELECT source,qos,payload,topic,expiry_interval IS NOT NULL \
-                 FROM publications WHERE id=?1",
-            )?
-            .query_row([version.to_be_bytes().as_slice()], |row| {
-                Ok((
-                    reader::copy_blob(row, 0, 8)?,
-                    row.get::<_, i64>(1)?,
-                    reader::copy_blob(row, 2, 32)?,
-                    reader::copy_blob(row, 3, meta.limits.max_topic_bytes)?,
-                    row.get::<_, bool>(4)?,
-                ))
-            })?;
-        let qos = code_qos(row.1)?.min(granted);
-        conn.prepare_cached("INSERT INTO \
-                             publications(id,operation,source,qos,retain,payload,retained_version,expiry_domain,expiry_tick,expiry_interval,topic,properties) \
-                             SELECT \
-                             ?1,?2,?3,?4,1,?5,?6,expiry_domain,expiry_tick,expiry_interval,?7,properties \
-                             FROM publications WHERE id=?6")?.execute(params![publication.to_be_bytes().as_slice(),update.operation.to_be_bytes().as_slice(),row.0,row.1,row.2,version.to_be_bytes().as_slice(),row.3])?;
-        if row.4 {
+        let qos = plan.pub_qos.min(plan.granted);
+        let payload_bytes = plan.payload.to_be_bytes();
+        conn.prepare_cached(
+            "INSERT INTO \
+             publications(id,operation,source,qos,retain,payload,retained_version,expiry_domain,expiry_tick,expiry_interval,topic,properties) \
+             SELECT \
+             ?1,?2,?3,?4,1,?5,?6,expiry_domain,expiry_tick,expiry_interval,?7,properties \
+             FROM publications WHERE id=?6",
+        )?
+        .execute(params![
+            publication.to_be_bytes().as_slice(),
+            update.operation.to_be_bytes().as_slice(),
+            plan.source.to_be_bytes().as_slice(),
+            qos_code(plan.pub_qos),
+            payload_bytes.as_slice(),
+            plan.version.to_be_bytes().as_slice(),
+            plan.topic.as_slice(),
+        ])?;
+        if plan.has_expiry {
             meta.expiring_staged += 1;
         }
-        conn.prepare_cached("INSERT INTO \
-                             obligations(publication,idx,target,target_revision,qos,cause,phase,retain) \
-                             VALUES(?1,0,?2,?3,?4,2,1,1)")?.execute(params![publication.to_be_bytes().as_slice(),update.session.to_be_bytes().as_slice(),update.session_revision.to_be_bytes().as_slice(),qos_code(qos)])?;
+        conn.prepare_cached(
+            "INSERT INTO \
+             obligations(publication,idx,target,target_revision,qos,cause,phase,retain) \
+             VALUES(?1,0,?2,?3,?4,2,1,1)",
+        )?
+        .execute(params![
+            publication.to_be_bytes().as_slice(),
+            update.session.to_be_bytes().as_slice(),
+            update.session_revision.to_be_bytes().as_slice(),
+            qos_code(qos),
+        ])?;
         let refs: Vec<u8> = conn
             .prepare_cached("SELECT refs FROM payloads WHERE id=?1")?
-            .query_row([row.2.as_slice()], |row| reader::copy_blob(row, 0, 8))?;
+            .query_row([payload_bytes.as_slice()], |row| {
+                reader::copy_blob(row, 0, 8)
+            })?;
         let refs = blob_u64(&refs)?.checked_add(1).ok_or(Abort::Fault)?;
         conn.prepare_cached("UPDATE payloads SET refs=?2 WHERE id=?1")?
-            .execute(params![row.2, u64_blob(refs).as_slice()])?;
+            .execute(params![payload_bytes.as_slice(), u64_blob(refs).as_slice()])?;
     }
     Ok(facts)
 }
