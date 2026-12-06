@@ -3,7 +3,9 @@
 //! A refused input must neither burn the selections of the inputs that
 //! may release it, nor lose its place relative to the later inputs it
 //! orders, nor wait for a release that no event announces.
-use super::settled_wait::{connected, quiesce, unmatched_publication, with_settling_runtime};
+use super::settled_wait::{
+    connected, passes_until_wait, quiesce, unmatched_publication, with_settling_runtime,
+};
 use super::*;
 use mqttiumd_contract::packet::Qos2Ack;
 
@@ -59,7 +61,7 @@ fn sustained_refused_acknowledgements_leave_the_ordinary_input_a_bounded_delay()
                 break;
             }
         }
-        let report = runtime.rest_report();
+        let report: String = runtime.rest_report().chars().take(2_000).collect();
         runtime.force_pubrec_capacity = None;
         runtime.ack_inputs.clear();
         assert!(
@@ -114,11 +116,18 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_early_pubrec() {
         // B expires: its start is stored when its frame starts, and the
         // result of that command is held back.
         runtime.hold_delivery_started = true;
-        publish_qos2(runtime, publisher, &mut publishing, 2, &[5, 0x02, 0, 0, 0, 60]);
+        publish_qos2(
+            runtime,
+            publisher,
+            &mut publishing,
+            2,
+            &[5, 0x02, 0, 0, 0, 60],
+        );
         let (kind, body) = served_frame(runtime, &mut client);
         let b = publish_id(kind, &body);
         until(runtime, |r| !r.held_results.is_empty());
-        runtime.force_pubrec_capacity = Some((subscriber, OutboundPacketId::new(a), Resource::ReceiptSlots));
+        runtime.force_pubrec_capacity =
+            Some((subscriber, OutboundPacketId::new(a), Resource::ReceiptSlots));
         runtime
             .packet(subscriber, 0x50, a.to_be_bytes().to_vec())
             .unwrap();
@@ -138,8 +147,191 @@ fn a_refused_pubrec_keeps_its_rank_before_a_later_early_pubrec() {
             let (kind, body) = served_frame(runtime, &mut client);
             assert_eq!(kind, 0x62, "a PUBREL expected, got {kind:#x} {body:?}");
             released.push(u16::from_be_bytes([body[0], body[1]]));
-            runtime.packet(subscriber, 0x70, body[..2].to_vec()).unwrap();
+            runtime
+                .packet(subscriber, 0x70, body[..2].to_vec())
+                .unwrap();
         }
         assert_eq!(released, [a, b], "PUBREL in the order of the PUBRECs");
+    });
+}
+
+/// An observed PUBREC of `generation`, its target unknown.
+fn pubrec(runtime: &Runtime<'_>, generation: ConnectionGeneration, id: u16) -> Input {
+    Input::ObservedQos2Ack {
+        connection: ConnectionKey {
+            session: session_of(runtime, generation),
+            generation,
+        },
+        kind: Qos2Ack::Pubrec,
+        packet_id: OutboundPacketId::new(id).unwrap(),
+        reason: 0,
+        target: None,
+    }
+}
+
+/// The resource the parked head of the acknowledgement lane waits for.
+fn ack_wait(runtime: &Runtime<'_>) -> Option<Resource> {
+    runtime
+        .ack_inputs
+        .parked()
+        .map(|(_, park)| park.need.resource)
+}
+
+/// Whether each selection of the acknowledgement after the first follows
+/// an applied step, the release a parked head waits for when refused for
+/// result slots: no acknowledgement is reconsidered without a release.
+#[track_caller]
+fn reconsidered_only_after_releases(trace: &[String]) -> usize {
+    let mut released = true;
+    let mut selections = 0;
+    for line in trace.iter().filter(|line| line.starts_with("select ")) {
+        if line.starts_with("select ObservedQos2Ack") {
+            assert!(released, "reconsidered without a release: {trace:?}");
+            released = false;
+            selections += 1;
+        } else if line.contains("-> Applied") {
+            released = true;
+        }
+    }
+    selections
+}
+
+/// Every coordinator input fits the work grant it is given: a refusal for
+/// a larger grant is an invariant failure, reported with the input's
+/// class, and the input enters no queue.
+#[test]
+fn a_refusal_for_a_larger_work_grant_fails_the_run() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"work-grant", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::Work));
+        let input = pubrec(runtime, generation, 1);
+        runtime.queue(input).unwrap();
+        let outcome = runtime.turn_at(Instant::now());
+        runtime.force_pubrec_capacity = None;
+        let queued = runtime.ack_inputs.len();
+        runtime.ack_inputs.clear();
+        let failure = outcome.expect_err("a refused work grant fails the run");
+        assert_eq!(failure.code, "core_work_grant_exceeded");
+        assert_eq!(queued, 0, "the refused input was queued again");
+    });
+}
+
+/// A parked head retried after its release and refused for another
+/// reason waits for the new reason only: a second release of the first
+/// resource does not make it eligible, and it is reconsidered only after
+/// releases of the new one.
+#[test]
+fn a_second_refusal_reason_replaces_the_wait() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"two-reasons", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::ReceiptSlots));
+        let input = pubrec(runtime, generation, 1);
+        runtime.queue(input).unwrap();
+        passes_until_wait(runtime);
+        let first = ack_wait(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::ResultSlots));
+        runtime.release_for_test(Resource::ReceiptSlots);
+        runtime.selection_trace = Some(Vec::new());
+        passes_until_wait(runtime);
+        let second = ack_wait(runtime);
+        runtime.release_for_test(Resource::ReceiptSlots);
+        let eligible_after_old_reason = runtime.untried_inputs();
+        passes_until_wait(runtime);
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        runtime.force_pubrec_capacity = None;
+        runtime.ack_inputs.clear();
+        assert_eq!(first, Some(Resource::ReceiptSlots));
+        assert_eq!(
+            second,
+            Some(Resource::ResultSlots),
+            "the wait was not replaced"
+        );
+        assert_eq!(
+            eligible_after_old_reason, 0,
+            "a release of the old reason woke it"
+        );
+        let selections = reconsidered_only_after_releases(&trace);
+        assert!(selections >= 1, "never reconsidered: {trace:?}");
+    });
+}
+
+/// A release that comes after the refusal, in the same pass (a later
+/// step applied before the pass ends), is not lost: the head is
+/// reconsidered after it, once per release, and the passes then wait
+/// instead of turning.
+#[test]
+fn a_release_after_the_refusal_in_the_same_pass_permits_one_reconsideration() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"same-pass", SessionExpiry::Never);
+        let (other, _other_socket) = connected(runtime, b"same-pass-other", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::ResultSlots));
+        let input = pubrec(runtime, generation, 1);
+        runtime.queue(input).unwrap();
+        runtime
+            .packet(other, 0x30, unmatched_publication(0))
+            .unwrap();
+        runtime.selection_trace = Some(Vec::new());
+        let passes = passes_until_wait(runtime);
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        runtime.force_pubrec_capacity = None;
+        let parked = ack_wait(runtime);
+        runtime.ack_inputs.clear();
+        assert_eq!(parked, Some(Resource::ResultSlots));
+        let selections = reconsidered_only_after_releases(&trace);
+        let published = trace
+            .iter()
+            .position(|line| line.starts_with("select Packet") && line.contains("-> Applied"))
+            .expect("the publication was applied");
+        assert!(
+            selections >= 2
+                && trace[published..]
+                    .iter()
+                    .any(|line| line.starts_with("select ObservedQos2Ack")),
+            "the release after the refusal was lost ({passes} passes): {trace:?}"
+        );
+    });
+}
+
+/// A connection closed while its acknowledgement is parked: the close
+/// waits behind it without turning, and the release takes the
+/// acknowledgement, then the close.
+#[test]
+fn a_close_behind_a_parked_acknowledgement_waits_for_its_release() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"retired-parked", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_pubrec_capacity = Some((generation, None, Resource::ReceiptSlots));
+        let input = pubrec(runtime, generation, 1);
+        runtime.queue(input).unwrap();
+        passes_until_wait(runtime);
+        runtime.close(generation, "test_lost").unwrap();
+        let passes = passes_until_wait(runtime);
+        assert!(
+            !runtime.closing_inputs.is_empty() && runtime.ack_inputs.len() == 1,
+            "a wait after {passes} passes: the close or the acknowledgement left early: {}",
+            runtime.rest_report()
+        );
+        runtime.force_pubrec_capacity = None;
+        runtime.release_for_test(Resource::ReceiptSlots);
+        runtime.selection_trace = Some(Vec::new());
+        until(runtime, |r| {
+            r.closing_inputs.is_empty()
+                && r.ack_inputs.is_empty()
+                && !r.peers.contains_key(&generation)
+        });
+        let trace = runtime.selection_trace.take().unwrap_or_default();
+        let selected = |what: &str| {
+            trace
+                .iter()
+                .position(|line| line.starts_with(&format!("select {what}")))
+                .unwrap_or_else(|| panic!("{what} never selected: {trace:?}"))
+        };
+        assert!(
+            selected("ObservedQos2Ack") < selected("ConnectionClosed"),
+            "the close overtook the acknowledgement: {trace:?}"
+        );
     });
 }

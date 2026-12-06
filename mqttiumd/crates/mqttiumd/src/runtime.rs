@@ -98,6 +98,33 @@ pub(crate) const OPEN_RESOLUTION_DELAY: Duration =
 pub(crate) fn open_resolution_delay() -> LogicalDuration {
     LogicalDuration::new(u64::try_from(OPEN_RESOLUTION_DELAY.as_millis()).unwrap_or(u64::MAX))
 }
+/// The observed acknowledgements selected in a row while an ordinary
+/// input waits to be selected too (`Runtime::pop_ordinary_input`): the
+/// acknowledgements release credits first, and the ordinary inputs, which
+/// may hold the result that releases a refused acknowledgement, are served
+/// within a bounded number of selections whatever the acknowledgement
+/// pressure.
+const ACK_SHARE: u8 = 8;
+
+/// Whether what `park` waits for was released since its refusal: a
+/// counter of its release class past its mark, or for an effect slot more
+/// free slots in the outbox than at the refusal. A larger work grant is
+/// never waited for (`Runtime::work_grant_exceeded`).
+#[inline]
+fn park_released(releases: &Releases, free: usize, park: &Park) -> bool {
+    match park.need.resource {
+        Resource::EffectSlots => {
+            free > park.free
+                || (park.need.wake == WakeCondition::EffectAcceptedOrResourceReleased
+                    && releases.resources > park.mark)
+        }
+        Resource::ReceiptSlots => releases.receipts > park.mark,
+        Resource::ExchangeSlots | Resource::PayloadBytes => releases.resources > park.mark,
+        Resource::Work => false,
+        _ => releases.results > park.mark,
+    }
+}
+
 /// Closing and terminal facts applied by one pass over the inputs. With
 /// the ordinary inputs of the same pass they stay under the effect box.
 const PASS_FACTS: usize = 16;
@@ -1028,12 +1055,19 @@ struct Runtime<'a> {
     sink_work_targets: Vec<SessionId>,
     sink_attach_ready: Vec<ConnectionKey>,
     sink_suback_ready: Vec<SessionId>,
-    inputs: Lane,
+    inputs: Ordered,
     /// FIFO lane for credit-releasing subscriber acknowledgements
-    /// (`ObservedPuback` / `ObservedQos2Ack`), drained ahead of new inbound
-    /// `PUBLISH` packets so fan-in subscribers release Receive Maximum slots
-    /// and store references before new admissions overflow the inline window.
-    ack_inputs: Lane,
+    /// (`ObservedPuback` / `ObservedQos2Ack`), favoured over new inbound
+    /// `PUBLISH` packets (`ACK_SHARE`) so fan-in subscribers release Receive
+    /// Maximum slots and store references before new admissions overflow
+    /// the inline window. One the core refuses is parked at its head: the
+    /// acknowledgements behind it keep their order (PUBRECs their ranks).
+    ack_inputs: Ordered,
+    /// The acknowledgements selected in a row while an ordinary input was
+    /// selectable too, across passes (`pop_ordinary_input`).
+    ack_streak: u8,
+    /// The releases parked inputs wait for (`lane::Releases`).
+    releases: Releases,
     control_inputs: Lane,
     closing_inputs: Lane,
     terminal_inputs: Lane,
@@ -1773,8 +1807,9 @@ impl Runtime<'_> {
     /// input of its connection is refused by that input. The deferred
     /// packets wait for a retry their release grants.
     fn untried_inputs(&self) -> usize {
-        self.inputs.untried()
-            + self.ack_inputs.untried()
+        self.selectable(&self.inputs)
+            + self.selectable(&self.ack_inputs)
+            + self.inputs_released_aside()
             + self.control_inputs.untried()
             + self.closing_inputs.untried()
             + self.terminal_inputs.untried()
@@ -1785,7 +1820,7 @@ impl Runtime<'_> {
 
     /// Every input of the core's lanes, tried or not.
     fn queued_inputs(&self) -> usize {
-        self.inputs.len()
+        self.inputs.total()
             + self.ack_inputs.len()
             + self.control_inputs.len()
             + self.closing_inputs.len()
@@ -1822,8 +1857,6 @@ impl Runtime<'_> {
     /// A productive pass, or a release that no lane sees: every input may
     /// be tried again.
     fn forget_refusals(&mut self) {
-        self.inputs.forget_refusals();
-        self.ack_inputs.forget_refusals();
         self.control_inputs.forget_refusals();
         self.closing_inputs.forget_refusals();
         self.terminal_inputs.forget_refusals();
@@ -1834,8 +1867,82 @@ impl Runtime<'_> {
 
     /// A release of `resource`, as the step that frees it makes it. Tests.
     #[cfg(test)]
-    pub(super) fn release_for_test(&mut self, _resource: Resource) {
-        self.forget_refusals();
+    pub(super) fn release_for_test(&mut self, resource: Resource) {
+        match resource {
+            Resource::ReceiptSlots => self.releases.receipts += 1,
+            Resource::ExchangeSlots | Resource::PayloadBytes => self.releases.resources += 1,
+            _ => self.releases.results += 1,
+        }
+    }
+
+    /// The inputs of a lane a pass may take now: those ahead of its parked
+    /// head while the head waits, all of them otherwise.
+    #[inline]
+    fn selectable(&self, lane: &Ordered) -> usize {
+        match lane.parked() {
+            Some((at, park)) if !self.released(park) => *at,
+            _ => lane.len(),
+        }
+    }
+
+    /// Whether the next input of a lane may be taken now.
+    #[inline]
+    fn front_selectable(&self, lane: &Ordered) -> bool {
+        !lane.is_empty() && lane.parked_front().is_none_or(|park| self.released(park))
+    }
+
+    /// The ordinary inputs waiting aside whose release came.
+    fn inputs_released_aside(&self) -> usize {
+        if self.inputs.aside().is_empty() {
+            return 0;
+        }
+        self.inputs
+            .aside()
+            .iter()
+            .filter(|(_, park)| self.released(park))
+            .count()
+    }
+
+    /// Whether what `park` waits for was released since its refusal.
+    #[inline]
+    fn released(&self, park: &Park) -> bool {
+        park_released(&self.releases, self.owner.outbox().free_slots(), park)
+    }
+
+    /// The wait of an input refused for `need`, registered now: any
+    /// release from here on makes it eligible again.
+    fn park(&self, need: mqttiumd_contract::capacity::CapacityNeed) -> Park {
+        Park {
+            need,
+            mark: match need.resource {
+                Resource::ReceiptSlots => self.releases.receipts,
+                Resource::ExchangeSlots | Resource::PayloadBytes | Resource::EffectSlots => {
+                    self.releases.resources
+                }
+                _ => self.releases.results,
+            },
+            free: self.owner.outbox().free_slots(),
+        }
+    }
+
+    /// A refusal for want of a larger work grant: every coordinator input
+    /// fits the grant it is given, so none waits for one; the run fails
+    /// with the input's class, the grant and the units missing.
+    #[cold]
+    #[inline(never)]
+    fn work_grant_exceeded(&self, input: &Input, grant: WorkUnits, missing: u64) -> Failure {
+        let described = format!("{input:?}");
+        let class = described
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        match self.events.emit(
+            "core_work_grant_exceeded",
+            json!({"details": {"input": class, "grant": grant.get(), "missing": missing}}),
+        ) {
+            Ok(()) => Failure::plain("core_work_grant_exceeded"),
+            Err(error) => event_failure(error),
+        }
     }
 
     /// The first kind of work a pass left, whatever the test overrides of
@@ -2600,19 +2707,23 @@ impl Runtime<'_> {
         self.deferred_inputs.pop_front()
     }
 
-    /// The next ordinary input: an observed acknowledgement first, while
-    /// the round's budget of them lasts, then the oldest input. Each
-    /// acknowledgement queued when a round starts is selected at most once
-    /// in it (`ack_budget`): one the core refused waits for the next round,
-    /// and the ordinary inputs, which may hold the result that releases
-    /// it, have their turn. The pop is the value returned: the input moves
-    /// once, from its lane to the caller's slot.
+    /// The next ordinary input: an observed acknowledgement first, at most
+    /// `ACK_SHARE` in a row while an ordinary input may be taken too (the
+    /// cursor `ack_streak` carries across passes), then the oldest ordinary
+    /// input. A lane whose head is parked gives nothing until the head's
+    /// release (`lane::Ordered`). The pop is the value returned: the input
+    /// moves once, from its lane to the caller's slot.
     #[inline]
-    fn pop_ordinary_input(&mut self, ack_budget: &mut usize) -> Option<Input> {
-        if *ack_budget > 0 && !self.ack_inputs.is_empty() {
-            *ack_budget -= 1;
+    fn pop_ordinary_input(&mut self) -> Option<Input> {
+        let ordinary = self.front_selectable(&self.inputs);
+        if (self.ack_streak < ACK_SHARE || !ordinary) && self.front_selectable(&self.ack_inputs) {
+            self.ack_streak = self.ack_streak.saturating_add(1);
             return self.ack_inputs.pop_front();
         }
+        if !ordinary {
+            return None;
+        }
+        self.ack_streak = 0;
         if let Some(Input::WorkAvailable { session }) = self.inputs.front() {
             let session = *session;
             #[cfg(test)]
@@ -2640,7 +2751,6 @@ impl Runtime<'_> {
         terminal_budget: &mut usize,
         expiry_budget: &mut usize,
         expiry_turn: &mut bool,
-        ack_budget: &mut usize,
     ) -> Option<Input> {
         // A wake serves the oldest packet that waits, ahead of everything
         // else and without moving the others.
@@ -2678,7 +2788,7 @@ impl Runtime<'_> {
             *expiry_turn = false;
             return self.message_expiry_input.take();
         }
-        self.pop_ordinary_input(ack_budget)
+        self.pop_ordinary_input()
     }
 
     fn retain_deferred(&mut self, mut keep: impl FnMut(&Input) -> bool) {
@@ -2802,7 +2912,10 @@ impl Runtime<'_> {
     fn ordinary_room(&self) -> usize {
         ordinary_room(
             &self.inputs,
-            self.deferred_inputs.len() + self.will_connects.len() + self.ack_inputs.len(),
+            self.deferred_inputs.len()
+                + self.will_connects.len()
+                + self.ack_inputs.len()
+                + self.inputs.aside().len(),
             self.limits.ordinary_inputs,
         )
     }
@@ -2814,13 +2927,13 @@ impl Runtime<'_> {
     }
     fn writer_input_count(&self) -> usize {
         self.inputs
-            .iter()
+            .all()
             .filter(|input| Self::writer_input(input))
             .count()
     }
     fn ordinary_deadline_count(&self) -> usize {
         self.inputs
-            .iter()
+            .all()
             .filter(|input| matches!(input, Input::Deadline { .. }))
             .count()
     }
@@ -3617,7 +3730,7 @@ impl Runtime<'_> {
         };
         if self
             .inputs
-            .iter()
+            .all()
             .chain(self.ack_inputs.iter())
             .chain(self.deferred_inputs.iter())
             .any(|older| input_connection(older) == Some(generation))
@@ -3710,6 +3823,14 @@ impl Runtime<'_> {
                 ) {
                     return Err(Failure::plain("message_clock_not_applied"));
                 }
+                // An eviction, which names the sessions it left work to,
+                // may free what a parked input waits for.
+                if self.owner.last_step_may_unblock_work()
+                    && self.owner.last_inline_ready_target().is_some()
+                {
+                    self.releases.results += 1;
+                    self.releases.resources += 1;
+                }
                 // An eviction names the sessions it left work to, read
                 // before the next step replaces them.
                 if self.owner.last_step_may_unblock_work()
@@ -3742,9 +3863,6 @@ impl Runtime<'_> {
         let mut closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
         let mut terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
         let mut expiry_budget = self.expiry_inputs.len().min(4);
-        // Each observed acknowledgement queued when a round starts is
-        // selected at most once in it (`pop_ordinary_input`).
-        let mut ack_budget = self.ack_inputs.len();
         // The message expiry, as a control input, has one turn per round.
         let mut expiry_turn = self.message_expiry_input.is_some();
         let mut step_budget = (self.inputs.len()
@@ -3761,6 +3879,17 @@ impl Runtime<'_> {
         let mut dispatch_blocked = false;
         loop {
             let progress_before_pass = self.progress;
+            if !self.inputs.aside().is_empty() {
+                let free = self.owner.outbox().free_slots();
+                let releases = &self.releases;
+                let back = self
+                    .inputs
+                    .release_aside(|park| park_released(releases, free, park));
+                // The inputs back from aside are this round's work too.
+                step_budget = step_budget
+                    .saturating_add(back)
+                    .min(self.limits.drain_steps);
+            }
             while steps_taken < step_budget {
                 steps_taken += 1;
                 // The input is popped once, straight into the slot the core
@@ -3773,7 +3902,7 @@ impl Runtime<'_> {
                     && self.expiry_inputs.is_empty()
                     && self.message_expiry_input.is_none()
                 {
-                    self.pop_ordinary_input(&mut ack_budget)
+                    self.pop_ordinary_input()
                 } else {
                     self.pop_selected_input(
                         &mut from_retry,
@@ -3782,7 +3911,6 @@ impl Runtime<'_> {
                         &mut terminal_budget,
                         &mut expiry_budget,
                         &mut expiry_turn,
-                        &mut ack_budget,
                     )
                 };
                 let Some(input) = input_slot.as_mut() else {
@@ -4327,6 +4455,7 @@ impl Runtime<'_> {
                             && self.sink_attach_ready.is_empty()
                             && self.sink_suback_ready.is_empty()
                     );
+                    let aside = self.inputs.aside().len();
                     let mut sink = Sink {
                         writer: &mut self.writer,
                         limits: self.limits,
@@ -4357,7 +4486,8 @@ impl Runtime<'_> {
                         terminal_effects: &mut self.terminal_effects,
                         ordinary_reserved: self.deferred_inputs.len()
                             + self.will_connects.len()
-                            + self.ack_inputs.len(),
+                            + self.ack_inputs.len()
+                            + aside,
                         queued_writer_replies: None,
                         frames: &mut self.frames,
                         outgoing_bindings: &mut self.outgoing_bindings,
@@ -4421,6 +4551,17 @@ impl Runtime<'_> {
                         #[cfg(feature = "model-trace")]
                         self.trace_owner_takeover(takeover_input);
                         absorbed = self.owner.last_step_absorbed();
+                        // What parked inputs wait for (`lane::Releases`):
+                        // nothing an absorbed input returned.
+                        if !absorbed {
+                            self.releases.results += 1;
+                            if is_receipt_collected || is_recovery {
+                                self.releases.receipts += 1;
+                            }
+                            if wakes_business || returns_credit {
+                                self.releases.resources += 1;
+                            }
+                        }
                         may_unblock_work = self.owner.last_step_may_unblock_work();
                         if let Some(operation) = lifecycle_result {
                             lifecycle_settled = !self.owner.lifecycle_operation_is_live(operation);
@@ -4482,21 +4623,11 @@ impl Runtime<'_> {
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
-                        // An ordinary store result keeps its place at the
-                        // head of the ordinary lane; a live lifecycle or
-                        // Will result goes back to the control lane, and is
-                        // no barrier for the ordinary inputs.
-                        let keeps_place = matches!(input, Input::StoreResult { .. })
-                            && !self.maintenance_input(&input);
+                        if need.resource == Resource::Work {
+                            return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
+                        }
                         self.last_refusal = Some(need.resource);
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
-                        if keeps_place {
-                            // The result waits at the head of its lane for
-                            // the dispatch that ends this pass, and the
-                            // ordinary inputs behind it wait for it.
-                            self.inputs.refuse_all();
-                            break;
-                        }
                     }
                     mqttiumd_core::owner::StepResult::Exhausted { .. } => {
                         return Err(Failure::plain("core_exhausted"));
@@ -4662,7 +4793,6 @@ impl Runtime<'_> {
                 break;
             }
             control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
-            ack_budget = self.ack_inputs.len();
             expiry_turn = self.message_expiry_input.is_some();
             closing_budget = self.closing_inputs.len().min(self.limits.pass_facts);
             terminal_budget = self.terminal_inputs.len().min(self.limits.pass_facts);
@@ -4672,7 +4802,7 @@ impl Runtime<'_> {
             outbox_len_at_dispatch = self.owner.outbox().len();
             dispatch_blocked = false;
         }
-        if self.inputs.is_empty() {
+        if self.inputs.total() == 0 {
             self.inputs.clear();
         }
         if self.terminal_inputs.is_empty() {
@@ -5108,8 +5238,18 @@ impl Runtime<'_> {
             other if Self::closing_input(&other) => self.closing_inputs.refuse_back(other),
             other @ Input::ExpireSession { .. } => self.expiry_inputs.refuse_back(other),
             other if self.maintenance_input(&other) => self.control_inputs.refuse_back(other),
+            // The acknowledgement waits at the head of its lane, and those
+            // behind it wait for it: PUBRECs keep their reception order.
+            // A full receipt window asks for the collection that frees it
+            // (a store that keeps no receipts has none to collect).
             other @ (Input::ObservedPuback { .. } | Input::ObservedQos2Ack { .. }) => {
-                self.ack_inputs.refuse_back(other);
+                if need.resource == Resource::ReceiptSlots && self.owner.receipt_status().is_some()
+                {
+                    self.receipt_pressure_blocked = true;
+                    self.maintenance_needed = true;
+                }
+                let park = self.park(need);
+                self.ack_inputs.park_front(other, park);
             }
             // A result of the store keeps its place: the results queued
             // behind it are applied after it, as their commands were
@@ -5119,7 +5259,8 @@ impl Runtime<'_> {
                 if need.resource == Resource::EffectSlots {
                     self.effects_awaited = true;
                 }
-                self.inputs.refuse_front(result);
+                let park = self.park(need);
+                self.inputs.park_front(result, park);
             }
             // The bytes of sessions offline, durable in the store, give
             // way to a page that does not fit the payload cache: no
@@ -5137,11 +5278,13 @@ impl Runtime<'_> {
                     self.parked_pages.push(page);
                 }
             }
+            // No order among these: the input waits aside for its release.
             other => {
                 if let Input::WorkAvailable { session } = &other {
                     self.queued_work_sessions.insert(*session);
                 }
-                self.inputs.refuse_back(other);
+                let park = self.park(need);
+                self.inputs.park_aside(other, park);
             }
         }
         Ok(())
@@ -5285,6 +5428,7 @@ impl Runtime<'_> {
             }
         }
         let shards_active = self.shards.is_some();
+        let aside = self.inputs.aside().len();
         let mut sink = Sink {
             writer: &mut self.writer,
             limits: self.limits,
@@ -5315,7 +5459,8 @@ impl Runtime<'_> {
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
                 + self.will_connects.len()
-                + self.ack_inputs.len(),
+                + self.ack_inputs.len()
+                + aside,
             queued_writer_replies: None,
             frames: &mut self.frames,
             outgoing_bindings: &mut self.outgoing_bindings,
@@ -8817,7 +8962,7 @@ struct Sink<'a, 'b> {
     #[cfg(feature = "test-hooks")]
     releasing_qos0: bool,
     timers: &'a mut BTreeMap<DeadlineToken, Instant>,
-    inputs: &'a mut Lane,
+    inputs: &'a mut Ordered,
     queued_work_sessions: &'a mut FlatSet<SessionId>,
     terminal_inputs: &'a mut Lane,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
@@ -9147,7 +9292,7 @@ mod peer_deadlines;
 mod session_deadlines;
 mod sink;
 mod start;
-use lane::Lane;
+use lane::{Lane, Ordered, Park, Releases};
 #[cfg(test)]
 use peer_deadlines::PeerDeadline;
 use peer_deadlines::PeerDeadlines;

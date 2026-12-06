@@ -283,8 +283,10 @@ fn with_runtime_at(
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),
         sink_suback_ready: Vec::new(),
-        inputs: Lane::default(),
-        ack_inputs: Lane::default(),
+        inputs: Ordered::default(),
+        ack_inputs: Ordered::default(),
+        ack_streak: 0,
+        releases: Releases::default(),
         control_inputs: Lane::default(),
         closing_inputs: Lane::default(),
         terminal_inputs: Lane::default(),
@@ -10815,8 +10817,10 @@ fn direct_runtime<'a>(
         sink_work_targets: Vec::new(),
         sink_attach_ready: Vec::new(),
         sink_suback_ready: Vec::new(),
-        inputs: Lane::default(),
-        ack_inputs: Lane::default(),
+        inputs: Ordered::default(),
+        ack_inputs: Ordered::default(),
+        ack_streak: 0,
+        releases: Releases::default(),
         control_inputs: Lane::default(),
         closing_inputs: Lane::default(),
         terminal_inputs: Lane::default(),
@@ -11231,6 +11235,8 @@ mod idle_discovery;
 mod immediate_reply;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
+#[path = "runtime_tests/parked_heads.rs"]
+mod parked_heads;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
 #[path = "runtime_tests/ready_turns.rs"]
@@ -11241,8 +11247,6 @@ mod session_deadlines;
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
 mod settled_wait;
-#[path = "runtime_tests/parked_heads.rs"]
-mod parked_heads;
 #[cfg(feature = "model-trace")]
 #[path = "runtime_tests/sharded_detach.rs"]
 mod sharded_detach;

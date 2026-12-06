@@ -28,7 +28,10 @@ const START: SessionClockReading = SessionClockReading {
 
 /// A recovered direct runtime that judges `settled` on its state, with the
 /// fixed session clock of its store.
-pub(super) fn with_settling_runtime(limits: Limits, test: impl FnOnce(&mut Runtime<'_>, &FakeClock)) {
+pub(super) fn with_settling_runtime(
+    limits: Limits,
+    test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
+) {
     let directory = Directory::new();
     TEST_CLOCK_READING.with(|c| c.set(Some(START)));
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();

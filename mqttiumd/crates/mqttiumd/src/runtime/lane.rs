@@ -3,12 +3,16 @@
 //!
 //! An input goes back to its lane in one of two ways. Refused (the core
 //! handed it back for want of a resource, or an older input of its
-//! connection must go first), it waits for a release: `refuse_back`,
-//! `refuse_front` and `refuse_all` count it. Queued anew (`push_back`,
-//! `push_front`, `extend`), it may be taken at once, and so may the inputs
+//! connection must go first), it waits for a release: `refuse_back`
+//! counts it. Queued anew (`push_back`), it may be taken at once, and so may the inputs
 //! refused before it: whatever queued it may have released them, and a
 //! pass that tries them all again ends in the same count. A productive
 //! pass forgets every refusal (`forget_refusals`).
+//!
+//! The ACK and ordinary lanes are `Ordered` instead: a refused input is
+//! parked in place, at its head (or aside when nothing orders it), with
+//! what it waits for (`Park`), and costs no selection until a release
+//! (`Releases`) makes it eligible.
 //!
 //! The lane is FIFO: an input popped from the front and refused goes to
 //! the back, behind the ones not tried yet, so `refused` attempts since the
@@ -20,6 +24,7 @@
 //! refused one, and an input removed is never counted again.
 
 use super::Input;
+use mqttiumd_contract::capacity::CapacityNeed;
 use std::collections::VecDeque;
 use std::ops::Deref;
 
@@ -37,38 +42,11 @@ impl Lane {
         self.refused = 0;
     }
 
-    /// A new input at the head: as `push_back`.
-    #[inline]
-    pub(super) fn push_front(&mut self, input: Input) {
-        self.queue.push_front(input);
-        self.refused = 0;
-    }
-
-    /// New inputs: as `push_back`.
-    pub(super) fn extend(&mut self, inputs: impl IntoIterator<Item = Input>) {
-        self.queue.extend(inputs);
-        self.refused = 0;
-    }
-
     /// An input refused by an attempt waits at the back for a release.
     #[inline]
     pub(super) fn refuse_back(&mut self, input: Input) {
         self.queue.push_back(input);
         self.refused = (self.refused + 1).min(self.queue.len());
-    }
-
-    /// An input refused by an attempt keeps its place at the head, and
-    /// every input behind it waits for it.
-    #[inline]
-    pub(super) fn refuse_front(&mut self, input: Input) {
-        self.queue.push_front(input);
-        self.refused = self.queue.len();
-    }
-
-    /// Every input of the lane waits behind its refused head.
-    #[inline]
-    pub(super) fn refuse_all(&mut self) {
-        self.refused = self.queue.len();
     }
 
     /// The inputs no attempt refused since the last release.
@@ -121,16 +99,6 @@ impl Lane {
             kept
         });
         self.refused = refused;
-    }
-
-    /// Every input, out of the lane, in order. Tests.
-    #[cfg(test)]
-    pub(super) fn drain(
-        &mut self,
-        all: std::ops::RangeFull,
-    ) -> std::collections::vec_deque::Drain<'_, Input> {
-        self.refused = 0;
-        self.queue.drain(all)
     }
 
     /// Every input, out of the lane.
@@ -186,6 +154,255 @@ impl std::fmt::Debug for Lane {
     }
 }
 
+/// An input the core refused for a resource, and what makes it worth
+/// trying again (`Runtime::released`): the counter of its release class
+/// and the free outbox slots, as they were at the refusal. The wait is
+/// registered by the refusal itself, before the dispatch that follows it
+/// can release the resource.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Park {
+    pub(super) need: CapacityNeed,
+    pub(super) mark: u64,
+    pub(super) free: usize,
+}
+
+/// Releases of the resources an input may be parked for, counted: a
+/// release adds one, and a park taken before it sees the counter past its
+/// mark. No waiter is visited.
+#[derive(Default, Debug)]
+pub(super) struct Releases {
+    /// A receipt collection applied (or a recovery): the receipt window.
+    pub(super) receipts: u64,
+    /// Any applied step: the results, lifecycle and session predicates.
+    pub(super) results: u64,
+    /// A step that ended an exchange or returned a credit.
+    pub(super) resources: u64,
+}
+
+/// A lane whose refused input is parked in place: its head waits for a
+/// release, and the inputs behind it wait for it without being tried.
+/// Inputs pushed at the front go ahead of a parked head, as they went
+/// ahead of a refused one. Refused inputs with no order among them wait
+/// aside (`park_aside`). Each input has one owner and one place for its
+/// whole life.
+#[derive(Default)]
+pub(super) struct Ordered {
+    queue: VecDeque<Input>,
+    parked: Option<(usize, Park)>,
+    aside: Vec<(Input, Park)>,
+}
+
+impl Ordered {
+    #[inline]
+    pub(super) fn push_back(&mut self, input: Input) {
+        self.queue.push_back(input);
+    }
+
+    /// An input ahead of everything, a parked head included.
+    #[inline]
+    pub(super) fn push_front(&mut self, input: Input) {
+        self.queue.push_front(input);
+        if let Some((index, _)) = self.parked.as_mut() {
+            *index += 1;
+        }
+    }
+
+    pub(super) fn extend(&mut self, inputs: impl IntoIterator<Item = Input>) {
+        self.queue.extend(inputs);
+    }
+
+    /// The parked head, when it is the next input of the lane.
+    #[inline]
+    pub(super) fn parked_front(&self) -> Option<&Park> {
+        match &self.parked {
+            Some((0, park)) => Some(park),
+            _ => None,
+        }
+    }
+
+    /// The parked head and its place, if any.
+    #[inline]
+    pub(super) fn parked(&self) -> Option<&(usize, Park)> {
+        self.parked.as_ref()
+    }
+
+    /// The next input. The caller checked that it is not a parked head
+    /// waiting for its release (`parked_front`); a parked head taken here
+    /// is no longer parked.
+    #[inline]
+    pub(super) fn pop_front(&mut self) -> Option<Input> {
+        let input = self.queue.pop_front()?;
+        match self.parked.as_mut() {
+            Some((0, _)) => self.parked = None,
+            Some((index, _)) => *index -= 1,
+            None => {}
+        }
+        Some(input)
+    }
+
+    /// The input just taken from the front waits there for `park`; what
+    /// is behind it waits for it.
+    pub(super) fn park_front(&mut self, input: Input, park: Park) {
+        self.queue.push_front(input);
+        self.parked = Some((0, park));
+    }
+
+    /// A refused input with no order among the others waits aside.
+    pub(super) fn park_aside(&mut self, input: Input, park: Park) {
+        self.aside.push((input, park));
+    }
+
+    /// The inputs waiting aside.
+    pub(super) fn aside(&self) -> &[(Input, Park)] {
+        &self.aside
+    }
+
+    /// Takes the inputs aside that `released` says may go back to the
+    /// lane, at its back. Called only while some wait.
+    /// How many went back.
+    #[cold]
+    pub(super) fn release_aside(&mut self, mut released: impl FnMut(&Park) -> bool) -> usize {
+        let mut index = 0;
+        let mut back = 0;
+        while index < self.aside.len() {
+            if released(&self.aside[index].1) {
+                let (input, _) = self.aside.swap_remove(index);
+                self.queue.push_back(input);
+                back += 1;
+            } else {
+                index += 1;
+            }
+        }
+        back
+    }
+
+    /// The inputs queued, parked and aside included.
+    #[inline]
+    pub(super) fn total(&self) -> usize {
+        self.queue.len() + self.aside.len()
+    }
+
+    /// Every input, the queued ones in order, then those aside.
+    pub(super) fn all(&self) -> impl Iterator<Item = &Input> {
+        self.queue
+            .iter()
+            .chain(self.aside.iter().map(|(input, _)| input))
+    }
+
+    /// Keeps the inputs `keep` accepts, the queued and those aside; a
+    /// parked head removed parks nothing any more.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&Input) -> bool) {
+        if let Some((at, park)) = self.parked {
+            let mut index = 0;
+            let mut before = 0;
+            let mut head_kept = false;
+            self.queue.retain(|input| {
+                let kept = keep(input);
+                if kept && index < at {
+                    before += 1;
+                }
+                if index == at {
+                    head_kept = kept;
+                }
+                index += 1;
+                kept
+            });
+            self.parked = head_kept.then_some((before, park));
+        } else {
+            self.queue.retain(|input| keep(input));
+        }
+        self.aside.retain(|(input, _)| keep(input));
+    }
+
+    /// Every input, out of the lane, parks forgotten.
+    pub(super) fn clear(&mut self) {
+        self.queue.clear();
+        self.parked = None;
+        self.aside.clear();
+    }
+
+    /// Every queued input, out of the lane, in order. Tests.
+    #[cfg(test)]
+    pub(super) fn drain(
+        &mut self,
+        all: std::ops::RangeFull,
+    ) -> std::collections::vec_deque::Drain<'_, Input> {
+        self.parked = None;
+        self.queue.drain(all)
+    }
+
+    /// The queued input at `index`, out of the lane. Tests.
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, index: usize) -> Option<Input> {
+        let input = self.queue.remove(index)?;
+        match self.parked {
+            Some((at, _)) if at == index => self.parked = None,
+            Some((ref mut at, _)) if *at > index => *at -= 1,
+            _ => {}
+        }
+        Some(input)
+    }
+}
+
+/// The queued inputs, a parked head included, those aside not.
+impl Deref for Ordered {
+    type Target = VecDeque<Input>;
+
+    #[inline]
+    fn deref(&self) -> &VecDeque<Input> {
+        &self.queue
+    }
+}
+
+impl<'a> IntoIterator for &'a Ordered {
+    type Item = &'a Input;
+    type IntoIter = std::collections::vec_deque::Iter<'a, Input>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.queue.iter()
+    }
+}
+
+/// Every input, the queued ones in order, then those aside.
+impl IntoIterator for Ordered {
+    type Item = Input;
+    type IntoIter = std::iter::Chain<
+        std::collections::vec_deque::IntoIter<Input>,
+        std::iter::Map<std::vec::IntoIter<(Input, Park)>, fn((Input, Park)) -> Input>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let aside: fn((Input, Park)) -> Input = |(input, _)| input;
+        self.queue
+            .into_iter()
+            .chain(self.aside.into_iter().map(aside))
+    }
+}
+
+/// New inputs, none parked.
+impl From<VecDeque<Input>> for Ordered {
+    fn from(queue: VecDeque<Input>) -> Self {
+        Self {
+            queue,
+            parked: None,
+            aside: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Ordered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.parked.is_none() && self.aside.is_empty() {
+            return self.queue.fmt(f);
+        }
+        f.debug_struct("Ordered")
+            .field("queue", &self.queue)
+            .field("parked", &self.parked)
+            .field("aside", &self.aside)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,10 +437,6 @@ mod tests {
         assert_eq!(lane.untried(), 0);
         lane.push_back(input(3));
         assert_eq!(lane.untried(), 3);
-        lane.refuse_all();
-        assert_eq!(lane.untried(), 0);
-        lane.forget_refusals();
-        assert_eq!(lane.untried(), 3);
     }
 
     /// Removing a refused input does not hide an untried one: of
@@ -254,5 +467,45 @@ mod tests {
             (0, 1),
             "B is still refused"
         );
+    }
+
+    fn park() -> Park {
+        Park {
+            need: CapacityNeed {
+                resource: mqttiumd_contract::capacity::Resource::ReceiptSlots,
+                amount: 1,
+                wake: mqttiumd_contract::capacity::WakeCondition::ResultDelivered,
+            },
+            mark: 0,
+            free: 0,
+        }
+    }
+
+    /// A parked head stays the head of what is behind it: front pushes go
+    /// ahead of it, removals around it keep its place, and its removal
+    /// parks nothing.
+    #[test]
+    fn an_ordered_lane_keeps_its_parked_head_in_place() {
+        let mut lane = Ordered::default();
+        lane.push_back(input(2));
+        let head = lane.pop_front().unwrap();
+        lane.park_front(head, park());
+        lane.push_back(input(3));
+        assert!(lane.parked_front().is_some());
+        lane.push_front(input(1));
+        assert_eq!(lane.parked().map(|(at, _)| *at), Some(1));
+        assert!(lane.parked_front().is_none(), "the front push goes ahead");
+        assert_eq!(lane.pop_front(), Some(input(1)));
+        assert_eq!(lane.parked().map(|(at, _)| *at), Some(0));
+        lane.push_front(input(0));
+        lane.retain(|queued| *queued != input(0));
+        assert_eq!(lane.parked().map(|(at, _)| *at), Some(0));
+        lane.retain(|queued| *queued != input(2));
+        assert!(lane.parked().is_none(), "the removed head parks nothing");
+        assert_eq!(lane.pop_front(), Some(input(3)));
+        lane.park_aside(input(4), park());
+        assert_eq!((lane.len(), lane.total()), (0, 1));
+        assert_eq!(lane.release_aside(|_| true), 1);
+        assert_eq!((lane.len(), lane.aside().len()), (1, 0));
     }
 }
