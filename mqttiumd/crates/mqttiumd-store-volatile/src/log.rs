@@ -87,6 +87,9 @@ pub enum StorePoint {
     /// is reported failed although its rename took effect (its directory
     /// sync failed).
     CheckpointRenamed,
+    /// Before a directory sync the store owes before it writes a frame. An
+    /// error: that sync fails.
+    DirectorySync,
 }
 
 /// The hook of the store points, in instrumented builds.

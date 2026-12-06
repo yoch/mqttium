@@ -132,3 +132,41 @@ fn a_write_after_a_checkpoint_whose_directory_sync_failed_survives_a_restart() {
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The name of the log an open finds may not be durable: a fresh log
+/// renamed over a stale one whose directory sync failed, then a restart.
+/// No frame is acknowledged in it before the directory is synced under the
+/// lease, or a power loss restoring the stale name would lose it (the next
+/// open replaces a log based before the checkpoint).
+#[test]
+fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
+    let dir = temp_dir("reopen-sync");
+    let path = dir.join("store.sqlite");
+    let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+        .expect("created");
+    for n in 0..2 {
+        store.admin(session(&format!("before-{n}"))).expect("acknowledged");
+    }
+    drop(store);
+    let broken = Arc::new(Mutex::new(true));
+    let mut store = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    store.set_store_hook(Some(failing(StorePoint::DirectorySync, &broken)));
+    let held = store.snapshot().unwrap();
+    assert!(
+        store.admin(session("after-reopen")).is_err(),
+        "no frame before the directory is synced"
+    );
+    assert_eq!(store.snapshot().unwrap(), held);
+    *broken.lock().unwrap() = false;
+    store
+        .admin(session("after-reopen"))
+        .expect("written once the directory is synced");
+    let expected = store.snapshot().unwrap();
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(again.snapshot().unwrap(), expected);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
