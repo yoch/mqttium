@@ -427,7 +427,6 @@ fn the_held_qos0_deliveries_found_are_those_of_a_whole_scan() {
             let expected = held_for(deliveries, None, Some(generation));
             let planned: Vec<(DeliveryId, SessionId)> = deliveries
                 .qos0_ready_for_generation(generation, &unobserved)
-                .into_iter()
                 .map(|(delivery, target, _)| (delivery, target))
                 .collect();
             let drained: Vec<(DeliveryId, SessionId)> = deliveries
