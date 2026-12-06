@@ -2211,7 +2211,10 @@ mod tests {
             for _ in 0..len {
                 let target = u64::from(next() % 4 + 1);
                 owner
-                    .push_route(route_of(alloc::format!("t/{}", next() % 64).as_bytes(), target))
+                    .push_route(route_of(
+                        alloc::format!("t/{}", next() % 64).as_bytes(),
+                        target,
+                    ))
                     .unwrap();
             }
             for retired in [next() % 4 + 1, next() % 4 + 1] {
