@@ -1,0 +1,719 @@
+//! The rotation of the `log` store (`<path>.mlog` sealed, `<path>.mlog.next`
+//! appended to, the checkpoint installed, then the promotion): a crash at
+//! every boundary, a second crash during the recovery, the states a power
+//! loss leaves when a directory entry was not yet durable, injected
+//! failures of every rename and directory sync, damage in each segment,
+//! and the file sets recovery must refuse without touching them.
+//!
+//! A crash is a panic raised by the rotation hook at its point and caught
+//! around the call: the store is then dropped, which closes its files and
+//! releases its lease and does nothing else, as a killed process.
+
+#![cfg(feature = "log-write-points")]
+
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_lab::store::conformance::{World, fixture_limits};
+use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_store_sqlite::OpenError;
+use mqttiumd_store_volatile::LogStore;
+use mqttiumd_store_volatile::log::{RotationHook, RotationPoint};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+const HEADER: u64 = 44;
+const FLAGS_KEYED: u16 = 0x0001;
+const FLAGS_SEALED: u16 = 0x0003;
+/// The log grows by this much before a rotation and between attempts.
+const THRESHOLD: u64 = 2048;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-rotation-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("isolated directory");
+    dir
+}
+
+fn limits() -> Limits {
+    Limits {
+        payload_bytes: PayloadBytes::new(1024 * 1024),
+        references: References::new(256),
+        exchange_slots: ExchangeSlots::new(128),
+        receipt_slots: ReceiptSlots::new(256),
+        ..fixture_limits()
+    }
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The flags and base revision of the header of a segment.
+fn header_of(path: &Path) -> (u16, u64) {
+    let raw = std::fs::read(path).expect("segment");
+    (
+        u16::from_be_bytes([raw[6], raw[7]]),
+        u64::from_be_bytes(raw[16..24].try_into().unwrap()),
+    )
+}
+
+/// Rewrites fields of the header of a segment, with a valid check.
+fn rewrite_header(path: &Path, edit: impl FnOnce(&mut [u8])) {
+    let mut raw = std::fs::read(path).expect("segment");
+    edit(&mut raw[..40]);
+    let check = crc32c(&raw[..40]);
+    raw[40..44].copy_from_slice(&check.to_be_bytes());
+    std::fs::write(path, &raw).expect("rewrite");
+}
+
+fn flip_byte(path: &Path, at: u64) {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.read_exact(&mut byte).unwrap();
+    byte[0] ^= 0xff;
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&byte).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// The logical end of a segment: its length less the zeros of its tail.
+fn logical_len(path: &Path) -> u64 {
+    let raw = std::fs::read(path).unwrap();
+    raw.iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |p| p as u64 + 1)
+}
+
+/// What the hook of a scenario does: fails points, crashes at one, and
+/// copies files at some.
+#[derive(Default)]
+struct Script {
+    /// Points that fail, each once per entry.
+    fail: Vec<RotationPoint>,
+    /// Points that fail as long as `broken` holds.
+    fail_while_broken: Vec<RotationPoint>,
+    broken: bool,
+    /// The point to crash at, and how many passes to let through first.
+    crash_at: Option<(RotationPoint, u32)>,
+    /// `(point, from, to)`: copies `from` to `to` when `point` passes.
+    copy_at: Vec<(RotationPoint, PathBuf, PathBuf)>,
+    /// Every point passed, in order.
+    seen: Vec<RotationPoint>,
+}
+
+const CRASH: &str = "crash at a rotation point";
+
+fn hook(script: &Arc<Mutex<Script>>) -> RotationHook {
+    let script = Arc::clone(script);
+    Box::new(move |point| {
+        let mut s = script.lock().unwrap();
+        s.seen.push(point);
+        let copies: Vec<(PathBuf, PathBuf)> = s
+            .copy_at
+            .iter()
+            .filter(|(p, _, _)| *p == point)
+            .map(|(_, from, to)| (from.clone(), to.clone()))
+            .collect();
+        for (from, to) in copies {
+            std::fs::copy(&from, &to).expect("copy at a point");
+        }
+        if let Some((at, skip)) = s.crash_at.as_mut()
+            && *at == point
+        {
+            if *skip == 0 {
+                drop(s);
+                std::panic::panic_any(CRASH);
+            }
+            *skip -= 1;
+        }
+        if s.broken && s.fail_while_broken.contains(&point) {
+            return Err(std::io::Error::other("injected"));
+        }
+        if let Some(at) = s.fail.iter().position(|p| *p == point) {
+            s.fail.remove(at);
+            return Err(std::io::Error::other("injected"));
+        }
+        Ok(())
+    })
+}
+
+fn is_crash(payload: &(dyn std::any::Any + Send)) -> bool {
+    payload.downcast_ref::<&str>() == Some(&CRASH)
+}
+
+/// A store under a hook, and the sequence of its operations.
+struct Run {
+    dir: PathBuf,
+    path: PathBuf,
+    world: World<LogStore>,
+    sequence: u64,
+}
+
+impl Run {
+    fn new(name: &str, script: &Arc<Mutex<Script>>) -> Self {
+        let dir = temp_dir(name);
+        let path = dir.join("store.sqlite");
+        let mut world = World::with_limits(
+            &|incarnation, lim| {
+                LogStore::open_or_create(&path, incarnation, lim, None, false).expect("log")
+            },
+            limits(),
+        );
+        let start = world.store.wal_len();
+        world.store.set_checkpoint_bytes(start + THRESHOLD);
+        world.store.set_rotation_hook(Some(hook(script)));
+        Self {
+            dir,
+            path,
+            world,
+            sequence: 0,
+        }
+    }
+
+    fn wal(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog")
+    }
+
+    fn next(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog.next")
+    }
+
+    /// One more operation: an admission, or every seventh a session created
+    /// by the administration, which is not idempotent. `Err(())` when it
+    /// crashed; its frame is then synced and applied.
+    fn step(&mut self) -> Result<bool, ()> {
+        self.sequence += 1;
+        let sequence = self.sequence;
+        let world = &mut self.world;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            if sequence % 7 == 3 {
+                world
+                    .store
+                    .admin(AdminCommand::CreateSession {
+                        client_id: format!("admin-{sequence}").into_bytes(),
+                    })
+                    .is_ok()
+            } else {
+                let packet_id = u16::try_from(sequence).expect("small");
+                let command = world.admission(sequence, packet_id, &[0x5a; 200], &[world.b]);
+                world.store.apply(&command).committed_now()
+            }
+        }));
+        match outcome {
+            Ok(committed) => Ok(committed),
+            Err(payload) if is_crash(payload.as_ref()) => Err(()),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Steps until `until` holds after a committed step; panics if more
+    /// than 64 steps do not get there.
+    fn step_until(&mut self, until: impl Fn(&Self) -> bool) {
+        for _ in 0..64 {
+            assert_eq!(self.step(), Ok(true), "step {}", self.sequence);
+            if until(self) {
+                return;
+            }
+        }
+        panic!("not reached");
+    }
+
+    /// Steps until one crashes; returns the state it leaves.
+    fn step_until_crash(&mut self) -> DurableState {
+        for _ in 0..64 {
+            match self.step() {
+                Ok(committed) => assert!(committed, "step {}", self.sequence),
+                Err(()) => return self.world.store.snapshot().expect("state at the crash"),
+            }
+        }
+        panic!("no crash");
+    }
+}
+
+/// The points before `.mlog.next` exists, or while it is created.
+const EARLY: [RotationPoint; 4] = [
+    RotationPoint::Sealing,
+    RotationPoint::NextWritten,
+    RotationPoint::NextRenamed,
+    RotationPoint::NextDirSync,
+];
+/// The points of the checkpoint and the promotion.
+const LATE: [RotationPoint; 6] = [
+    RotationPoint::ImageWritten,
+    RotationPoint::CheckpointRenamed,
+    RotationPoint::CheckpointDirSync,
+    RotationPoint::Promoting,
+    RotationPoint::PromotedRenamed,
+    RotationPoint::PromotedDirSync,
+];
+
+/// A directory a crash left, and the state it must recover.
+struct Crashed {
+    dir: PathBuf,
+    path: PathBuf,
+    expected: DurableState,
+}
+
+impl Crashed {
+    fn wal(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog")
+    }
+
+    fn next(&self) -> PathBuf {
+        suffixed(&self.path, ".mlog.next")
+    }
+
+    /// A copy of the directory, to recover in more than one way.
+    fn copy(&self, name: &str) -> Self {
+        let dir = temp_dir(name);
+        for entry in std::fs::read_dir(&self.dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                std::fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+            }
+        }
+        Self {
+            path: dir.join(self.path.file_name().unwrap()),
+            dir,
+            expected: self.expected.clone(),
+        }
+    }
+
+    fn open(&self) -> Result<LogStore, OpenError> {
+        LogStore::open_or_create(&self.path, StoreIncarnation::new(9), limits(), None, true)
+    }
+
+    /// Opens, checks the state, writes once more and checks the reopen.
+    fn recovers(&self, what: &str) {
+        let mut store = self.open().unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(store.snapshot().unwrap(), self.expected, "{what}");
+        assert!(!self.next().exists(), "{what}: the rotation is completed");
+        let more = AdminCommand::CreateSession {
+            client_id: b"after-recovery".to_vec(),
+        };
+        store.admin(more).expect("a write after recovery");
+        let after = store.snapshot().unwrap();
+        drop(store);
+        let again = self
+            .open()
+            .unwrap_or_else(|e| panic!("{what}, again: {e:?}"));
+        assert_eq!(again.snapshot().unwrap(), after, "{what}, again");
+    }
+
+    /// The open is refused as corrupt and changes no file.
+    fn refused(&self, what: &str) {
+        let before = self.files();
+        let error = self.open().expect_err(what);
+        assert!(matches!(error, OpenError::Corrupt), "{what}: {error:?}");
+        assert_eq!(self.files(), before, "{what}: every file is kept");
+    }
+
+    /// The two segments, byte for byte. The checkpoint is opened by the
+    /// SQLite store, which writes to it on any open; it is not replaced.
+    fn files(&self) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        [self.wal(), self.next()]
+            .into_iter()
+            .map(|p| {
+                let bytes = std::fs::read(&p).ok();
+                (p, bytes)
+            })
+            .collect()
+    }
+}
+
+impl Drop for Crashed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Runs to a crash at `point`. An early point crashes in the first
+/// rotation, with frames in `.mlog` only. A late one crashes in the second
+/// attempt of a checkpoint whose first attempt failed, so that frames,
+/// an administrative one among them, were acknowledged in `.mlog.next`.
+/// `copies` are made by the hook when their point passes.
+fn crash_at(
+    point: RotationPoint,
+    copies: impl FnOnce(&Path) -> Vec<(RotationPoint, PathBuf, PathBuf)>,
+) -> Crashed {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("crash", &script);
+    script.lock().unwrap().copy_at = copies(&run.path);
+    let late = LATE.contains(&point);
+    if late {
+        let mut s = script.lock().unwrap();
+        s.fail.push(RotationPoint::ImageWritten);
+        // The failed attempt passes `ImageWritten` once.
+        s.crash_at = Some((point, u32::from(point == RotationPoint::ImageWritten)));
+    } else {
+        script.lock().unwrap().crash_at = Some((point, 0));
+    }
+    if late {
+        run.step_until(|r| r.next().exists());
+        let in_next = |r: &Run| logical_len(&r.next()) > HEADER + 3 * 200;
+        run.step_until(in_next);
+        assert_eq!(
+            header_of(&run.wal()).0,
+            FLAGS_SEALED,
+            "the fence while two segments exist"
+        );
+    }
+    let expected = run.step_until_crash();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+}
+
+/// A crash at every boundary of a rotation, then a recovery; and a second
+/// crash at every point of that recovery, then a recovery again. Each
+/// recovers every acknowledged operation and the one the crash stopped
+/// after its frame was synced, and nothing else.
+#[test]
+fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_acknowledged_state() {
+    let recovery_points = [
+        None,
+        Some(RotationPoint::RecoveryCheckpointing),
+        Some(RotationPoint::RecoveryPromoting),
+        Some(RotationPoint::RecoveryPromoted),
+    ];
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        for second in recovery_points {
+            let copy = crashed.copy("second");
+            let what = format!("{point:?} then {second:?}");
+            if let Some(second) = second {
+                let script = Arc::new(Mutex::new(Script {
+                    crash_at: Some((second, 0)),
+                    ..Script::default()
+                }));
+                let opened = catch_unwind(AssertUnwindSafe(|| {
+                    LogStore::open_or_create_with_rotation_hook(
+                        &copy.path,
+                        StoreIncarnation::new(9),
+                        limits(),
+                        None,
+                        true,
+                        hook(&script),
+                    )
+                }));
+                match opened {
+                    Ok(store) => drop(store.unwrap_or_else(|e| panic!("{what}: {e:?}"))),
+                    Err(payload) => assert!(is_crash(payload.as_ref()), "{what}"),
+                }
+            }
+            copy.recovers(&what);
+        }
+    }
+}
+
+/// A power loss can undo a rename whose directory sync had not returned.
+/// Each such state recovers the same: `.mlog.next` lost before any frame
+/// was acknowledged in it; the checkpoint at `R1` lost (the one at `R0`
+/// back); the promotion lost (both segments back under their names).
+#[test]
+fn a_rename_undone_by_a_power_loss_recovers_the_acknowledged_state() {
+    let crashed = crash_at(RotationPoint::NextRenamed, |_| Vec::new());
+    std::fs::remove_file(crashed.next()).expect("the name was not durable");
+    crashed.recovers("the new segment lost");
+
+    let crashed = crash_at(RotationPoint::CheckpointRenamed, |path| {
+        vec![(
+            RotationPoint::ImageWritten,
+            path.to_path_buf(),
+            suffixed(path, ".before"),
+        )]
+    });
+    std::fs::rename(suffixed(&crashed.path, ".before"), &crashed.path).unwrap();
+    assert!(crashed.next().exists());
+    crashed.recovers("the checkpoint at R1 lost");
+
+    let crashed = crash_at(RotationPoint::PromotedRenamed, |path| {
+        vec![(
+            RotationPoint::Promoting,
+            suffixed(path, ".mlog"),
+            suffixed(path, ".sealed"),
+        )]
+    });
+    std::fs::rename(crashed.wal(), crashed.next()).unwrap();
+    std::fs::rename(suffixed(&crashed.path, ".sealed"), crashed.wal()).unwrap();
+    assert_eq!(header_of(&crashed.wal()).0, FLAGS_SEALED);
+    crashed.recovers("the promotion lost");
+}
+
+/// Damage in each segment. With the checkpoint at `R0`: a torn tail of
+/// either segment is cut when the sealed one still reaches `R1`; a sealed
+/// segment that falls short of `R1`, or interior damage in either, is
+/// refused with every file kept. With the checkpoint at `R1` the body of
+/// the sealed segment is superseded.
+#[test]
+fn damage_in_each_segment_is_cut_at_a_torn_tail_and_refused_inside() {
+    let at_r0 = crash_at(RotationPoint::ImageWritten, |_| Vec::new());
+    assert_eq!(header_of(&at_r0.wal()).0, FLAGS_SEALED);
+
+    let torn = at_r0.copy("torn-next");
+    let end = logical_len(&torn.next());
+    let mut file = OpenOptions::new().write(true).open(torn.next()).unwrap();
+    file.set_len(end).unwrap();
+    file.seek(SeekFrom::Start(end)).unwrap();
+    file.write_all(&[0, 0, 0, 80, 0, 1, 1, 0, 0, 0, 5]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    torn.recovers("a torn tail in the new segment");
+
+    let torn = at_r0.copy("torn-sealed");
+    let end = logical_len(&torn.wal());
+    let mut file = OpenOptions::new().write(true).open(torn.wal()).unwrap();
+    file.set_len(end).unwrap();
+    file.seek(SeekFrom::Start(end)).unwrap();
+    file.write_all(&[0, 0, 0, 80, 0, 1, 1, 0, 0, 0, 5]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    torn.recovers("a torn tail in the sealed segment");
+
+    let short = at_r0.copy("short-sealed");
+    let end = logical_len(&short.wal());
+    OpenOptions::new()
+        .write(true)
+        .open(short.wal())
+        .unwrap()
+        .set_len(end - 30)
+        .unwrap();
+    short.refused("a sealed segment that falls short of R1");
+
+    let damaged = at_r0.copy("damaged-sealed");
+    flip_byte(&damaged.wal(), HEADER + 8);
+    damaged.refused("interior damage in the sealed segment");
+
+    let damaged = at_r0.copy("damaged-next");
+    flip_byte(&damaged.next(), HEADER + 8);
+    damaged.refused("interior damage in the new segment");
+
+    let at_r1 = crash_at(RotationPoint::Promoting, |_| Vec::new());
+    let superseded = at_r1.copy("superseded");
+    flip_byte(&superseded.wal(), HEADER + 8);
+    superseded.recovers("the sealed body superseded by the checkpoint at R1");
+    let damaged = at_r1.copy("damaged-next-r1");
+    flip_byte(&damaged.next(), HEADER + 8);
+    damaged.refused("interior damage in the new segment at R1");
+}
+
+/// A set of files no step of the store leaves is refused, and kept.
+#[test]
+fn an_unexplained_file_set_is_refused_and_kept() {
+    let at_r0 = crash_at(RotationPoint::ImageWritten, |_| Vec::new());
+
+    let missing = at_r0.copy("sealed-missing");
+    std::fs::remove_file(missing.wal()).unwrap();
+    missing.refused("the new segment without the sealed one");
+
+    let unsealed = at_r0.copy("unsealed");
+    rewrite_header(&unsealed.wal(), |h| {
+        h[6..8].copy_from_slice(&FLAGS_KEYED.to_be_bytes());
+    });
+    unsealed.refused("two segments, the first not sealed");
+
+    let sealed_next = at_r0.copy("sealed-next");
+    rewrite_header(&sealed_next.next(), |h| {
+        h[6..8].copy_from_slice(&FLAGS_SEALED.to_be_bytes());
+    });
+    sealed_next.refused("a sealed new segment");
+
+    let same_base = at_r0.copy("same-base");
+    let (_, sealed_base) = header_of(&same_base.wal());
+    rewrite_header(&same_base.next(), |h| {
+        h[16..24].copy_from_slice(&sealed_base.to_be_bytes());
+    });
+    same_base.refused("a new segment that does not follow the sealed one");
+
+    let other = at_r0.copy("other-incarnation");
+    rewrite_header(&other.next(), |h| {
+        h[8..16].copy_from_slice(&77u64.to_be_bytes());
+    });
+    other.refused("a new segment of another incarnation");
+
+    let beyond = at_r0.copy("beyond");
+    let (_, next_base) = header_of(&beyond.next());
+    rewrite_header(&beyond.next(), |h| {
+        h[16..24].copy_from_slice(&(next_base + 1).to_be_bytes());
+    });
+    beyond.refused("a sealed segment that cannot reach the new base");
+
+    #[cfg(unix)]
+    {
+        let linked = at_r0.copy("linked");
+        let target = linked.dir.join("elsewhere");
+        std::fs::rename(linked.next(), &target).unwrap();
+        std::os::unix::fs::symlink(&target, linked.next()).unwrap();
+        let error = linked.open().expect_err("a link");
+        assert!(matches!(error, OpenError::Corrupt), "{error:?}");
+    }
+
+    let no_checkpoint = at_r0.copy("no-checkpoint");
+    std::fs::remove_file(&no_checkpoint.path).unwrap();
+    let error = LogStore::open_or_create(
+        &no_checkpoint.path,
+        StoreIncarnation::new(9),
+        limits(),
+        None,
+        false,
+    )
+    .expect_err("segments without a checkpoint");
+    assert!(matches!(error, OpenError::Corrupt), "{error:?}");
+    assert!(no_checkpoint.next().exists() && no_checkpoint.wal().exists());
+    assert!(!no_checkpoint.path.exists(), "nothing is created over them");
+}
+
+/// A directory sync that fails after each of the three renames: no frame
+/// is acknowledged until it succeeds; then the store writes again, the
+/// rotation completes, and a reopen gives back what was acknowledged.
+#[test]
+fn a_failed_directory_sync_after_each_rename_holds_acknowledgements_until_it_succeeds() {
+    for point in [
+        RotationPoint::NextDirSync,
+        RotationPoint::CheckpointDirSync,
+        RotationPoint::PromotedDirSync,
+    ] {
+        let script = Arc::new(Mutex::new(Script {
+            fail_while_broken: vec![point, RotationPoint::DirSyncRetry],
+            ..Script::default()
+        }));
+        let mut run = Run::new("dir-sync", &script);
+        let rotating = |r: &Run| r.world.store.wal_len() < THRESHOLD / 2 || r.next().exists();
+        run.step_until(|r| !r.next().exists() && r.world.store.wal_len() > THRESHOLD / 2);
+        script.lock().unwrap().broken = true;
+        // The step that starts the rotation is committed before it.
+        run.step_until(rotating);
+        let held = run.world.store.snapshot().unwrap();
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(false), "{point:?}: held");
+        }
+        assert_eq!(run.world.store.snapshot().unwrap(), held, "{point:?}");
+        script.lock().unwrap().broken = false;
+        assert_eq!(run.step(), Ok(true), "{point:?}: released");
+        run.world.store.compact().expect("the rotation completes");
+        assert!(!run.next().exists(), "{point:?}");
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!("{point:?}"));
+    }
+}
+
+/// A rename reported failed is no proof it did not happen. Reported
+/// failed although it took effect, it is reconciled by the identity of the
+/// file and the rotation goes on; failed for real, the step is tried again
+/// later and nothing acknowledged is lost.
+#[test]
+fn a_rename_reported_failed_is_reconciled_by_the_identity_of_the_file() {
+    for point in [
+        RotationPoint::NextRenamed,
+        RotationPoint::CheckpointRenamed,
+        RotationPoint::PromotedRenamed,
+        RotationPoint::NextWritten,
+        RotationPoint::ImageWritten,
+        RotationPoint::Promoting,
+        RotationPoint::Sealing,
+    ] {
+        let script = Arc::new(Mutex::new(Script {
+            fail: vec![point],
+            ..Script::default()
+        }));
+        let mut run = Run::new("rename", &script);
+        run.step_until(|_| script.lock().unwrap().fail.is_empty());
+        let after = run.world.store.snapshot().unwrap();
+        // The steps that follow are committed and the rotation completes.
+        run.step_until(|r| r.world.store.wal_len() > THRESHOLD / 4);
+        run.world.store.compact().expect("the rotation completes");
+        assert!(!run.next().exists(), "{point:?}");
+        assert_eq!(header_of(&run.wal()).0, FLAGS_KEYED, "{point:?}");
+        let expected = run.world.store.snapshot().unwrap();
+        assert_ne!(expected, after);
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(&format!("{point:?}"));
+    }
+}
+
+/// The explicit checkpoint leaves an empty log and no second segment; it
+/// does nothing to a log that holds nothing past its checkpoint.
+#[test]
+fn an_explicit_checkpoint_completes_the_rotation() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("explicit", &script);
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    run.world.store.compact().expect("checkpoint");
+    assert_eq!(run.world.store.wal_len(), HEADER);
+    assert!(!run.next().exists());
+    let seen = script.lock().unwrap().seen.len();
+    run.world.store.compact().expect("nothing to do");
+    assert_eq!(
+        script.lock().unwrap().seen.len(),
+        seen,
+        "no second rotation"
+    );
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after an explicit checkpoint");
+}

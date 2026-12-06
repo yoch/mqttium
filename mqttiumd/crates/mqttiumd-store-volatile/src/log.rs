@@ -54,7 +54,8 @@ use mqttiumd_store_api::{
 };
 use mqttiumd_store_sqlite::{
     GroupRefused, OpenError, Settings, SqliteStore, StoragePolicy, WriterLease,
-    acquire_writer_lock, save_state_atomic, sync_parent_dir,
+    acquire_writer_lock, prepare_state_image, remove_state_sidecars, save_state_atomic,
+    sync_parent_dir,
 };
 
 use sha2::{Digest, Sha256};
@@ -71,6 +72,73 @@ pub enum LogWritePoint {
     BeforeSync,
     /// sync_data returned successfully, before publishing the frame in memory.
     AfterSync,
+}
+
+/// The boundaries of a log rotation and of its recovery, in instrumented
+/// builds: a hook installed with [`LogStore::set_rotation_hook`] or
+/// [`LogStore::open_or_create_with_rotation_hook`] is called at each, and an
+/// error it returns stands for the failure the variant names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotationPoint {
+    /// Before the header of `.mlog` is sealed. An error: the seal fails.
+    Sealing,
+    /// The header of `.mlog.next` is synced under its temporary name. An
+    /// error: the rename fails and does not take effect.
+    NextWritten,
+    /// `.mlog.next` was renamed into place. An error: the rename is reported
+    /// failed although it took effect.
+    NextRenamed,
+    /// Before the directory sync that makes `.mlog.next` durable. An error:
+    /// that sync fails.
+    NextDirSync,
+    /// The checkpoint image is synced under its temporary name. An error:
+    /// its rename fails and does not take effect.
+    ImageWritten,
+    /// The checkpoint image was renamed over `<path>`. An error: the rename
+    /// is reported failed although it took effect.
+    CheckpointRenamed,
+    /// Before the directory sync of the checkpoint. An error: it fails.
+    CheckpointDirSync,
+    /// Before `.mlog.next` is renamed over `.mlog`. An error: the rename
+    /// fails and does not take effect.
+    Promoting,
+    /// `.mlog.next` was renamed over `.mlog`. An error: the rename is
+    /// reported failed although it took effect.
+    PromotedRenamed,
+    /// Before the directory sync of the promotion. An error: it fails.
+    PromotedDirSync,
+    /// Before a directory sync that an earlier failure left due. An error:
+    /// it fails again.
+    DirSyncRetry,
+    /// Recovery, before it saves the checkpoint at the base of `.mlog.next`.
+    RecoveryCheckpointing,
+    /// Recovery, before it renames `.mlog.next` over `.mlog`.
+    RecoveryPromoting,
+    /// Recovery, after that rename and before its directory sync.
+    RecoveryPromoted,
+}
+
+/// The hook of the rotation points, in instrumented builds.
+#[cfg(feature = "log-write-points")]
+pub type RotationHook = Box<dyn FnMut(RotationPoint) -> std::io::Result<()> + Send>;
+
+/// Where the rotation points are reported: nowhere in a product build.
+#[derive(Default)]
+struct Points {
+    #[cfg(feature = "log-write-points")]
+    hook: Option<RotationHook>,
+}
+
+impl Points {
+    #[inline]
+    fn pass(&mut self, point: RotationPoint) -> std::io::Result<()> {
+        #[cfg(feature = "log-write-points")]
+        if let Some(hook) = self.hook.as_mut() {
+            return hook(point);
+        }
+        let _ = point;
+        Ok(())
+    }
 }
 
 /// Maximum commands committed in one `LogStore::apply_group` frame.
@@ -96,6 +164,14 @@ const WAL_HEADER_LEN: u64 = 44;
 /// with any other flags is refused (`OpenError::UnsupportedLogFormat`);
 /// a v1 header keeps flags 0.
 const WAL_FLAG_KEYED_FOOTERS: u16 = 0x0001;
+/// The flag of a sealed segment: set in place on `.mlog`, and synced, before
+/// `.mlog.next` is created, and never on a segment still appended to after
+/// its successor exists. It is the format fence of the rotation: a binary
+/// that predates it refuses a v2 header whose flags are not exactly
+/// `WAL_FLAG_KEYED_FOOTERS` (`OpenError::UnsupportedLogFormat`) before it
+/// compares revisions, so it can neither discard nor append to a sealed
+/// segment, whose successor it would not read.
+const WAL_FLAG_SEALED: u16 = 0x0002;
 const FOOTER_KEY_LEN: usize = 16;
 const FRAME_HEADER_LEN: u64 = 4;
 const FRAME_FOOTER_MAGIC: &[u8; 4] = b"MLGE";
@@ -185,6 +261,55 @@ fn wal_path_for(db_path: &Path) -> PathBuf {
     let mut name = db_path.as_os_str().to_os_string();
     name.push(".mlog");
     PathBuf::from(name)
+}
+
+fn next_path_for(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(".mlog.next");
+    PathBuf::from(name)
+}
+
+/// The identity of a file, its device and inode: two names refer to the
+/// same file exactly when their identities are equal.
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Without an identity no reconciliation can prove anything: an ambiguous
+/// rename is then an unexplained state.
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> Option<FileId> {
+    None
+}
+
+/// What a name of the store refers to, read without following a link.
+enum Named {
+    Missing,
+    File(Option<FileId>),
+    Other,
+}
+
+fn named(path: &Path) -> std::io::Result<Named> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(Named::File(file_id(&meta))),
+        Ok(_) => Ok(Named::Other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Named::Missing),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `path` names the file whose identity is `id`, known.
+fn names(path: &Path, id: Option<FileId>) -> bool {
+    id.is_some() && matches!(named(path), Ok(Named::File(found)) if found == id)
+}
+
+/// Whether `path` is known to name nothing.
+fn names_nothing(path: &Path) -> bool {
+    matches!(named(path), Ok(Named::Missing))
 }
 
 fn wal_temp_path(wal_path: &Path) -> PathBuf {
@@ -292,14 +417,17 @@ fn decode_wal_header_v2(
     Ok(FooterKey::new(&rest[..16]))
 }
 
-fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, StoreIncarnation, u64), OpenError> {
+/// The common prefix of a header: its version, whether it is sealed, its
+/// incarnation and its base revision.
+fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, bool, StoreIncarnation, u64), OpenError> {
     if &header[0..4] != WAL_MAGIC {
         return Err(OpenError::Corrupt);
     }
     let version = u16::from_be_bytes([header[4], header[5]]);
     let flags = u16::from_be_bytes([header[6], header[7]]);
+    let sealed = flags == WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED;
     if version == WAL_VERSION {
-        if flags != WAL_FLAG_KEYED_FOOTERS {
+        if flags != WAL_FLAG_KEYED_FOOTERS && !sealed {
             return Err(OpenError::UnsupportedLogFormat);
         }
     } else if version != WAL_VERSION_V1 || flags != 0 {
@@ -313,7 +441,58 @@ fn decode_wal_header(header: &[u8; 24]) -> Result<(u16, StoreIncarnation, u64), 
         header[16], header[17], header[18], header[19], header[20], header[21], header[22],
         header[23],
     ]);
-    Ok((version, incarnation, base_revision))
+    Ok((version, sealed, incarnation, base_revision))
+}
+
+/// The header of a v2 segment, checked whole.
+struct SegmentHeader {
+    sealed: bool,
+    incarnation: StoreIncarnation,
+    base_revision: u64,
+    key: FooterKey,
+}
+
+/// Reads and checks the whole header of a v2 segment from the start of
+/// `file`, and leaves it positioned at its first frame.
+fn read_v2_header(file: &mut File, file_len: u64) -> Result<SegmentHeader, OpenError> {
+    if file_len < WAL_HEADER_LEN {
+        return Err(OpenError::Corrupt);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(OpenError::WriterLock)?;
+    let mut prefix = [0u8; WAL_HEADER_V1_LEN as usize];
+    file.read_exact(&mut prefix)
+        .map_err(OpenError::WriterLock)?;
+    let (version, sealed, incarnation, base_revision) = decode_wal_header(&prefix)?;
+    if version != WAL_VERSION {
+        return Err(OpenError::Corrupt);
+    }
+    let mut rest = [0u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize];
+    file.read_exact(&mut rest).map_err(OpenError::WriterLock)?;
+    let key = decode_wal_header_v2(&prefix, &rest)?;
+    Ok(SegmentHeader {
+        sealed,
+        incarnation,
+        base_revision,
+        key,
+    })
+}
+
+/// Sets the sealed flag in the header of the segment `file`, in place, and
+/// syncs it. The header lies within the first sector, which a medium
+/// writes whole: after a power loss it is either the header before or the
+/// sealed one, each valid. Nothing else of the segment changes.
+fn seal_segment(mut file: &File) -> std::io::Result<()> {
+    let mut header = [0u8; WAL_HEADER_LEN as usize];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header)?;
+    let flags = u16::from_be_bytes([header[6], header[7]]) | WAL_FLAG_SEALED;
+    header[6..8].copy_from_slice(&flags.to_be_bytes());
+    let crc = crc32c(&header[..40]);
+    header[40..44].copy_from_slice(&crc.to_be_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header)?;
+    file.sync_data()
 }
 
 fn write_fresh_wal_atomic(
@@ -360,6 +539,65 @@ fn write_fresh_wal_atomic(
     Ok((reopened, FooterKey::new(&key)))
 }
 
+/// A rotation in progress: `.mlog` is sealed at its base `R0` and ends at
+/// `R1`, every new frame goes to `.mlog.next`, based at `R1`. It ends when
+/// `.mlog.next` is renamed over `.mlog`, once `<path>` holds the
+/// checkpoint at `R1` and its directory entry is durable.
+struct Rotation {
+    /// The length of the sealed `.mlog`.
+    sealed_len: u64,
+    /// The identity of `.mlog.next`, the file now appended to.
+    next_id: Option<FileId>,
+    checkpoint: Checkpoint,
+}
+
+enum Checkpoint {
+    /// The state at `R1`, not yet installed at `<path>`: attempted once
+    /// the log reaches `retry_at` bytes in all (at once the first time).
+    Pending {
+        state: Box<DurableState>,
+        retry_at: u64,
+    },
+    /// `<path>` names the checkpoint at `R1`.
+    Installed,
+}
+
+/// The repair of a log whose name no longer refers to the file appended to:
+/// the whole state checkpointed at the current revision, then a fresh log
+/// rooted there. No frame is written meanwhile, so the revision stays put.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    Checkpoint,
+    Log,
+}
+
+/// How the installation of a checkpoint image ended.
+enum Install {
+    /// `<path>` names the image; `synced` when its directory entry was
+    /// made durable.
+    Installed { synced: bool },
+    /// `<path>` was not replaced and the image was removed.
+    NotInstalled(OpenError),
+    /// Neither name is what this store left: nothing is touched again.
+    Unexplained,
+}
+
+/// A segment created under the name `.mlog.next`.
+struct NextSegment {
+    file: File,
+    key: FooterKey,
+    id: Option<FileId>,
+    /// Whether the directory entry of the name was made durable.
+    synced: bool,
+}
+
+enum NextFailure {
+    /// `.mlog.next` was not created: the store appends to `.mlog` still.
+    NotNamed(OpenError),
+    /// `.mlog.next` names something else than the file written.
+    Unexplained,
+}
+
 /// Durable log-first realisation of [`DurableStore`].
 ///
 /// Every mutating call appends a CRC-32C-verified frame to `<path>.mlog` and
@@ -378,12 +616,23 @@ pub struct LogStore {
     sqlite_settings: Option<Settings>,
     lease: WriterLease,
     durability: Durability,
-    /// Log length at which the next checkpoint is attempted.
+    /// Length of the segment appended to at which the next rotation starts.
     compact_at: u64,
-    /// The incarnation and revision of a checkpoint that replaced `<path>`
-    /// while its `.mlog` is still the log of the checkpoint before. Nothing
-    /// is appended to that log: the next write replaces it first.
-    rotation_due: Option<(StoreIncarnation, u64)>,
+    /// `<path>.mlog.next`.
+    next_path: PathBuf,
+    /// The base revision of the segment appended to: every frame in it
+    /// follows the state at that revision.
+    wal_base_rev: u64,
+    rotation: Option<Rotation>,
+    /// Set while the log must be repaired before anything is appended.
+    repair: Option<Repair>,
+    /// A rename in the directory of the store whose directory sync failed:
+    /// it is synced again before any frame or step that relies on it.
+    dir_sync_due: bool,
+    /// The names of the store are not what this store left: nothing more
+    /// is written until a reopen validates them.
+    stalled: bool,
+    points: Points,
     #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
     encode_buf: Vec<u8>,
@@ -403,6 +652,10 @@ impl LogStore {
     /// Opens an existing `<path>` (plus any `<path>.mlog` journal) under the
     /// exclusive writer lease, or creates a fresh SQLite checkpoint + `.mlog`
     /// journal if `<path>` does not yet exist.
+    ///
+    /// A rotation the store left (`<path>.mlog.next` present) is completed
+    /// under the lease before anything else, or the open fails closed with
+    /// every file kept: see [`recover_rotation`].
     pub fn open_or_create(
         path: &Path,
         incarnation: StoreIncarnation,
@@ -410,11 +663,56 @@ impl LogStore {
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
+        Self::open_with_points(
+            path,
+            incarnation,
+            limits,
+            policy,
+            require_existing,
+            Points::default(),
+        )
+    }
+
+    /// [`open_or_create`](Self::open_or_create) with a hook at the rotation
+    /// points, recovery included.
+    #[cfg(feature = "log-write-points")]
+    pub fn open_or_create_with_rotation_hook(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        limits: Limits,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        hook: RotationHook,
+    ) -> Result<Self, OpenError> {
+        Self::open_with_points(
+            path,
+            incarnation,
+            limits,
+            policy,
+            require_existing,
+            Points { hook: Some(hook) },
+        )
+    }
+
+    fn open_with_points(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        limits: Limits,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        mut points: Points,
+    ) -> Result<Self, OpenError> {
         let wal_path = wal_path_for(path);
+        let next_path = next_path_for(path);
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if !exists {
             if require_existing {
                 return Err(OpenError::Read(ReadError::Unavailable));
+            }
+            // A second segment without a checkpoint is no state this store
+            // leaves: it is kept, and nothing is created over it.
+            if !names_nothing(&next_path) {
+                return Err(OpenError::Corrupt);
             }
             if let Some(p) = policy.as_ref()
                 && (p.owners.is_empty() || p.owners.len() > 4_096)
@@ -440,7 +738,13 @@ impl LogStore {
                 lease,
                 durability: Durability::Available,
                 compact_at: DEFAULT_CHECKPOINT_BYTES,
-                rotation_due: None,
+                next_path,
+                wal_base_rev: 0,
+                rotation: None,
+                repair: None,
+                dir_sync_due: false,
+                stalled: false,
+                points,
                 #[cfg(feature = "log-write-points")]
                 write_hook: None,
                 encode_buf: Vec::new(),
@@ -456,18 +760,39 @@ impl LogStore {
         let checkpoint_incarnation = state.ledger.incarnation();
         let mut store = VolatileStore::reopen(state);
 
-        let wal_exists = match std::fs::symlink_metadata(&wal_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                    return Err(OpenError::Corrupt);
-                }
-                true
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(OpenError::WriterLock(err)),
-        };
+        // The whole file set is checked before a missing log is created or
+        // a stale one replaced: a rotation in progress is completed first.
+        let recovered = recover_rotation(
+            RecoveryPaths {
+                path,
+                wal_path: &wal_path,
+                next_path: &next_path,
+            },
+            &mut store,
+            checkpoint_rev,
+            checkpoint_incarnation,
+            policy.as_ref(),
+            &lease,
+            &mut points,
+        )?;
 
-        let (wal, footer_key, wal_len, wal_alloc_len) = if !wal_exists {
+        let wal_exists = recovered.is_some()
+            || match std::fs::symlink_metadata(&wal_path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(OpenError::Corrupt);
+                    }
+                    true
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(OpenError::WriterLock(err)),
+            };
+
+        let mut wal_base_rev = checkpoint_rev;
+        let (wal, footer_key, wal_len, wal_alloc_len) = if let Some(segment) = recovered {
+            wal_base_rev = segment.base_revision;
+            (segment.file, segment.key, segment.len, segment.alloc_len)
+        } else if !wal_exists {
             let (wal, key) =
                 write_fresh_wal_atomic(&wal_path, checkpoint_incarnation, checkpoint_rev)?;
             (wal, key, WAL_HEADER_LEN, WAL_HEADER_LEN)
@@ -484,7 +809,9 @@ impl LogStore {
             let mut raw_header = [0u8; WAL_HEADER_V1_LEN as usize];
             file.read_exact(&mut raw_header)
                 .map_err(OpenError::WriterLock)?;
-            let (wal_version, wal_incarnation, base_rev) = decode_wal_header(&raw_header)?;
+            // A sealed segment alone: a rotation stopped before its
+            // successor was named. It is the log, as any other.
+            let (wal_version, _sealed, wal_incarnation, base_rev) = decode_wal_header(&raw_header)?;
             // A v2 header is checked whole before anything else is read or
             // cut: a damaged secret would make every genuine footer fail.
             let key = if wal_version == WAL_VERSION {
@@ -549,7 +876,13 @@ impl LogStore {
             lease,
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
-            rotation_due: None,
+            next_path,
+            wal_base_rev,
+            rotation: None,
+            repair: None,
+            dir_sync_due: false,
+            stalled: false,
+            points,
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),
@@ -562,16 +895,24 @@ impl LogStore {
         self.write_hook = hook;
     }
 
+    /// Observes the rotation points while the hook is installed.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_rotation_hook(&mut self, hook: Option<RotationHook>) {
+        self.points.hook = hook;
+    }
+
     /// Configures the automatic checkpoint compaction threshold in bytes.
     pub fn set_checkpoint_bytes(&mut self, bytes: u64) {
         self.checkpoint_bytes = bytes.max(WAL_HEADER_LEN);
         self.compact_at = self.checkpoint_bytes;
     }
 
-    /// Current `.mlog` byte length on disk.
+    /// Byte length of the log not yet superseded by a checkpoint: `.mlog`,
+    /// and `.mlog.next` while a rotation is in progress.
     #[must_use]
     pub fn wal_len(&self) -> u64 {
         self.wal_len
+            .saturating_add(self.rotation.as_ref().map_or(0, |r| r.sealed_len))
     }
 
     /// SQLite settings from initial checkpoint load, if loaded from an existing file.
@@ -598,31 +939,299 @@ impl LogStore {
         &self.store
     }
 
-    /// Atomically checkpoints the full state into the Schema-14 / Schema-15
-    /// SQLite database at `<path>` and rotates `<path>.mlog` to an empty log
-    /// rooted at the new revision.
+    /// Checkpoints the full state into the Schema-14 / Schema-15 SQLite
+    /// database at `<path>` and leaves `<path>.mlog` an empty log rooted at
+    /// its revision: completes a rotation in progress, then rotates again if
+    /// anything was committed since its base.
     pub fn compact(&mut self) -> Result<(), OpenError> {
-        let state = self.store.snapshot().map_err(OpenError::Read)?;
-        save_state_atomic(&self.path, &state, self.policy.as_ref(), &self.lease)?;
-        self.rotation_due = Some((state.ledger.incarnation(), state.revision));
-        self.rotate()
+        if self.stalled {
+            return Err(OpenError::Corrupt);
+        }
+        if self.repair.is_some() {
+            self.repair_now()?;
+        }
+        if self.rotation.is_some() {
+            self.advance_rotation(true)?;
+        }
+        if self.store.revision > self.wal_base_rev {
+            self.start_rotation()?;
+            if self.rotation.is_some() {
+                self.advance_rotation(true)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Replaces the log by an empty one rooted at the checkpoint that made
-    /// it stale, if there is one. The state has not moved since that
-    /// checkpoint: no write is applied before its frame is in the log.
-    fn rotate(&mut self) -> Result<(), OpenError> {
-        let Some((incarnation, revision)) = self.rotation_due else {
+    /// Syncs the directory of the store if a failed sync left it due.
+    fn settle_directory(&mut self) -> Result<(), OpenError> {
+        if !self.dir_sync_due {
             return Ok(());
+        }
+        self.points
+            .pass(RotationPoint::DirSyncRetry)
+            .map_err(OpenError::WriterLock)?;
+        sync_parent_dir(&self.wal_path)?;
+        self.dir_sync_due = false;
+        Ok(())
+    }
+
+    /// Starts a rotation at the current revision `R1`: seals `.mlog`,
+    /// creates `.mlog.next` based at `R1` and appends to it from now on.
+    /// The state at `R1` is kept for its checkpoint. Does nothing when no
+    /// write moved the revision past the base of the log (`R1 > R0` is
+    /// what recovery requires).
+    fn start_rotation(&mut self) -> Result<(), OpenError> {
+        debug_assert!(self.rotation.is_none() && self.repair.is_none());
+        if self.store.revision <= self.wal_base_rev {
+            return Ok(());
+        }
+        self.settle_directory()?;
+        let own = self.wal.metadata().ok().as_ref().and_then(file_id);
+        if !names(&self.wal_path, own) {
+            // The name of the log no longer refers to the file appended
+            // to: what it holds is checkpointed whole, then a fresh log.
+            self.repair = Some(Repair::Checkpoint);
+            return self.repair_now();
+        }
+        match named(&self.next_path).map_err(OpenError::WriterLock)? {
+            Named::Missing => {}
+            Named::File(_) | Named::Other => {
+                self.stalled = true;
+                return Err(OpenError::Corrupt);
+            }
+        }
+        let state = self.store.snapshot().map_err(OpenError::Read)?;
+        self.points
+            .pass(RotationPoint::Sealing)
+            .map_err(OpenError::WriterLock)?;
+        // A failed seal leaves either header, both valid: the log stays
+        // the one appended to.
+        seal_segment(&self.wal).map_err(OpenError::WriterLock)?;
+        let next_base = state.revision;
+        let next = match self.create_next_segment(state.ledger.incarnation(), next_base) {
+            Ok(next) => next,
+            Err(NextFailure::NotNamed(error)) => return Err(error),
+            Err(NextFailure::Unexplained) => {
+                self.stalled = true;
+                return Err(OpenError::Corrupt);
+            }
         };
-        debug_assert_eq!(self.store.revision, revision);
-        let (wal, footer_key) = write_fresh_wal_atomic(&self.wal_path, incarnation, revision)?;
-        self.wal = wal;
-        self.footer_key = footer_key;
+        // From here every frame goes to `.mlog.next`: `.mlog` must reach
+        // `R1` exactly for recovery, so nothing is appended to it again.
+        self.dir_sync_due |= !next.synced;
+        let sealed_len = self.wal_len;
+        self.wal = next.file;
+        self.footer_key = next.key;
         self.wal_len = WAL_HEADER_LEN;
         self.wal_alloc_len = WAL_HEADER_LEN;
+        self.wal_base_rev = next_base;
+        self.rotation = Some(Rotation {
+            sealed_len,
+            next_id: next.id,
+            checkpoint: Checkpoint::Pending {
+                state: Box::new(state),
+                retry_at: 0,
+            },
+        });
+        Ok(())
+    }
+
+    /// Creates `.mlog.next` based at `base_revision`: header synced under a
+    /// temporary name, renamed into place, directory synced. The file is
+    /// kept open: it is never reopened by name. An error of the rename is
+    /// reconciled by identity: it is no proof that the rename did not
+    /// happen.
+    fn create_next_segment(
+        &mut self,
+        incarnation: StoreIncarnation,
+        base_revision: u64,
+    ) -> Result<NextSegment, NextFailure> {
+        let key = fresh_footer_key().map_err(NextFailure::NotNamed)?;
+        let tmp = wal_temp_path(&self.wal_path);
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| NextFailure::NotNamed(OpenError::WriterLock(e)))?;
+        let header = encode_wal_header(incarnation, base_revision, &key);
+        let written = {
+            #[cfg(unix)]
+            let secured = file.set_permissions(Permissions::from_mode(0o600));
+            #[cfg(not(unix))]
+            let secured = Ok(());
+            secured
+                .and_then(|()| file.write_all(&header))
+                .and_then(|()| file.sync_all())
+        }
+        .and_then(|()| self.points.pass(RotationPoint::NextWritten));
+        let id = file.metadata().ok().as_ref().and_then(file_id);
+        if let Err(error) = written {
+            drop(file);
+            let _ = remove_file(&tmp);
+            return Err(NextFailure::NotNamed(OpenError::WriterLock(error)));
+        }
+        let renamed = std::fs::rename(&tmp, &self.next_path)
+            .and_then(|()| self.points.pass(RotationPoint::NextRenamed));
+        if let Err(error) = renamed {
+            if names(&self.next_path, id) {
+                // The rename took effect.
+            } else if names_nothing(&self.next_path) && names(&tmp, id) {
+                drop(file);
+                let _ = remove_file(&tmp);
+                return Err(NextFailure::NotNamed(OpenError::WriterLock(error)));
+            } else {
+                return Err(NextFailure::Unexplained);
+            }
+        }
+        let synced = self.points.pass(RotationPoint::NextDirSync).is_ok()
+            && sync_parent_dir(&self.next_path).is_ok();
+        Ok(NextSegment {
+            file,
+            key: FooterKey::new(&key),
+            id,
+            synced,
+        })
+    }
+
+    /// Renames the synced image `tmp` over `<path>` and syncs the
+    /// directory. An error of the rename is reconciled by identity.
+    fn install_image(&mut self, tmp: &Path) -> Install {
+        let id = match named(tmp) {
+            Ok(Named::File(id)) => id,
+            _ => return Install::Unexplained,
+        };
+        let prepared = remove_state_sidecars(&self.path).and_then(|()| {
+            self.points
+                .pass(RotationPoint::ImageWritten)
+                .map_err(OpenError::WriterLock)
+        });
+        if let Err(error) = prepared {
+            let _ = remove_file(tmp);
+            return Install::NotInstalled(error);
+        }
+        let renamed = std::fs::rename(tmp, &self.path)
+            .and_then(|()| self.points.pass(RotationPoint::CheckpointRenamed));
+        if let Err(error) = renamed {
+            if names(&self.path, id) {
+                // The rename took effect.
+            } else if names(tmp, id) {
+                let _ = remove_file(tmp);
+                return Install::NotInstalled(OpenError::WriterLock(error));
+            } else {
+                return Install::Unexplained;
+            }
+        }
+        let synced = self.points.pass(RotationPoint::CheckpointDirSync).is_ok()
+            && sync_parent_dir(&self.path).is_ok();
+        Install::Installed { synced }
+    }
+
+    /// Writes and installs a checkpoint of `state` at `<path>`.
+    fn write_checkpoint(&mut self, state: &DurableState) -> Result<(), OpenError> {
+        // The names the checkpoint relies on are durable before it is.
+        self.settle_directory()?;
+        let tmp = prepare_state_image(&self.path, state, self.policy.as_ref(), &self.lease)?;
+        match self.install_image(&tmp) {
+            Install::Installed { synced } => {
+                self.dir_sync_due |= !synced;
+                Ok(())
+            }
+            Install::NotInstalled(error) => Err(error),
+            Install::Unexplained => {
+                self.stalled = true;
+                Err(OpenError::Corrupt)
+            }
+        }
+    }
+
+    /// Advances a rotation in progress: installs its checkpoint when due
+    /// (`force`: now), then promotes `.mlog.next`.
+    fn advance_rotation(&mut self, force: bool) -> Result<(), OpenError> {
+        let total = self.wal_len();
+        let Some(mut rotation) = self.rotation.take() else {
+            return Ok(());
+        };
+        let step = self.step_rotation(&mut rotation, total, force);
+        if !matches!(step, Ok(true)) {
+            self.rotation = Some(rotation);
+        }
+        step.map(|_| ())
+    }
+
+    /// `Ok(true)` once `.mlog.next` is the log.
+    fn step_rotation(
+        &mut self,
+        rotation: &mut Rotation,
+        total: u64,
+        force: bool,
+    ) -> Result<bool, OpenError> {
+        if let Checkpoint::Pending { state, retry_at } = &mut rotation.checkpoint {
+            if !force && total < *retry_at {
+                return Ok(false);
+            }
+            if let Err(error) = self.write_checkpoint(state) {
+                // An attempt writes the whole state: the next one waits
+                // for as much log again.
+                *retry_at = total.saturating_add(self.checkpoint_bytes);
+                return Err(error);
+            }
+            rotation.checkpoint = Checkpoint::Installed;
+        }
+        self.promote(rotation)?;
+        Ok(true)
+    }
+
+    /// Renames `.mlog.next` over `.mlog`, once the checkpoint that
+    /// supersedes `.mlog` is durable, and syncs the directory.
+    fn promote(&mut self, rotation: &Rotation) -> Result<(), OpenError> {
+        self.settle_directory()?;
+        self.points
+            .pass(RotationPoint::Promoting)
+            .map_err(OpenError::WriterLock)?;
+        let renamed = std::fs::rename(&self.next_path, &self.wal_path)
+            .and_then(|()| self.points.pass(RotationPoint::PromotedRenamed));
+        if let Err(error) = renamed {
+            if names(&self.wal_path, rotation.next_id) && names_nothing(&self.next_path) {
+                // The rename took effect.
+            } else if names(&self.next_path, rotation.next_id) {
+                return Err(OpenError::WriterLock(error));
+            } else {
+                self.stalled = true;
+                return Err(OpenError::Corrupt);
+            }
+        }
         self.compact_at = self.checkpoint_bytes;
-        self.rotation_due = None;
+        // The checkpoint is durable and both names lead to the same suffix:
+        // a failed sync here only delays the next step.
+        self.dir_sync_due |= self.points.pass(RotationPoint::PromotedDirSync).is_err()
+            || sync_parent_dir(&self.wal_path).is_err();
+        Ok(())
+    }
+
+    /// Repairs the log: checkpoints the whole state at the current revision,
+    /// durably, then replaces `.mlog` with a fresh log rooted there.
+    fn repair_now(&mut self) -> Result<(), OpenError> {
+        if self.repair == Some(Repair::Checkpoint) {
+            let state = self.store.snapshot().map_err(OpenError::Read)?;
+            self.write_checkpoint(&state)?;
+            // The fresh log claims that checkpoint: it is durable first.
+            self.settle_directory()?;
+            self.repair = Some(Repair::Log);
+        }
+        if self.repair == Some(Repair::Log) {
+            let revision = self.store.revision;
+            let incarnation = self.store.ledger.incarnation();
+            let (wal, footer_key) = write_fresh_wal_atomic(&self.wal_path, incarnation, revision)?;
+            self.wal = wal;
+            self.footer_key = footer_key;
+            self.wal_len = WAL_HEADER_LEN;
+            self.wal_alloc_len = WAL_HEADER_LEN;
+            self.wal_base_rev = revision;
+            self.compact_at = self.checkpoint_bytes;
+            self.repair = None;
+        }
         Ok(())
     }
 
@@ -653,13 +1262,23 @@ impl LogStore {
         Ok(())
     }
 
+    /// After a committed frame: advances a rotation in progress, or starts
+    /// one when the log reached its threshold. The commit that brought the
+    /// log here is synchronised and stays valid whatever happens here.
     fn maybe_compact(&mut self) {
-        if self.wal_len >= self.compact_at && self.compact().is_err() {
-            // The commit that brought the log here is synchronised and stays
-            // valid. An attempt writes the whole state: the next one waits
-            // for as much log again.
-            self.compact_at = self.wal_len.saturating_add(self.checkpoint_bytes);
+        if self.rotation.is_some() {
+            let _ = self.advance_rotation(false);
+            return;
         }
+        if self.wal_len < self.compact_at {
+            return;
+        }
+        if self.start_rotation().is_err() || self.rotation.is_none() {
+            // A rotation that could not start waits for as much log again.
+            self.compact_at = self.wal_len.saturating_add(self.checkpoint_bytes);
+            return;
+        }
+        let _ = self.advance_rotation(true);
     }
 
     fn prepare_frame(&mut self, record_count: u16, write_body: impl FnOnce(&mut Vec<u8>)) {
@@ -690,12 +1309,14 @@ impl LogStore {
     /// Appends the prepared frame to `.mlog` and calls `sync_data()`.
     /// On any I/O failure (or `Durability::Failing`), cuts `.mlog` back to
     /// `prev_len` and returns `Err(())`. A frame recovery would refuse is
-    /// never written, and nothing is written to a log a checkpoint made
-    /// stale until that log is replaced.
+    /// never written, nothing is written to a log under repair, and no
+    /// frame is acknowledged before every rename it relies on is durable.
     fn flush_prepared_frame(&mut self) -> Result<u64, ()> {
         if self.durability == Durability::Failing
             || !self.prepared_frame_is_readable()
-            || self.rotate().is_err()
+            || self.stalled
+            || (self.repair.is_some() && self.repair_now().is_err())
+            || self.settle_directory().is_err()
         {
             return Err(());
         }
@@ -1297,6 +1918,129 @@ fn encode_admin_record(buf: &mut Vec<u8>, command: &AdminCommand) {
             buf.extend_from_slice(&through.get().to_be_bytes());
         }
     }
+}
+
+/// The three names recovery reads.
+struct RecoveryPaths<'a> {
+    path: &'a Path,
+    wal_path: &'a Path,
+    next_path: &'a Path,
+}
+
+/// The segment a completed rotation left as the log, replayed.
+struct RecoveredSegment {
+    file: File,
+    key: FooterKey,
+    base_revision: u64,
+    len: u64,
+    alloc_len: u64,
+}
+
+/// Completes, under the writer lease, a rotation the store left: `.mlog`
+/// sealed at `R0`, `.mlog.next` based at `R1 > R0`, the checkpoint `C` at
+/// `<path>`. `store` holds the state of the checkpoint.
+///
+/// - `C == R0`: `.mlog` is replayed and must reach `R1` exactly (a torn
+///   tail is cut only if the complete prefix gets there); the state at
+///   `R1` is checkpointed, then the case below.
+/// - `C == R1`: the body of `.mlog` is superseded. The directory is synced
+///   (reading `R1` does not prove its rename durable), `.mlog.next` is
+///   replayed with the rules of any log, renamed over `.mlog`, and the
+///   directory synced again.
+///
+/// `.mlog.next` is replayed before any name changes: interior damage in
+/// either segment fails closed with both kept. Any other set (no or an
+/// unsealed `.mlog`, a sealed `.mlog.next`, another incarnation, `R1 <= R0`,
+/// `C` outside `{R0, R1}`, a name that is not a regular file) is refused as
+/// `Corrupt` and nothing is touched. A crash at any step leaves a set this
+/// function accepts again. `None` when there is no `.mlog.next`.
+fn recover_rotation(
+    paths: RecoveryPaths<'_>,
+    store: &mut VolatileStore,
+    checkpoint_rev: u64,
+    incarnation: StoreIncarnation,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+    points: &mut Points,
+) -> Result<Option<RecoveredSegment>, OpenError> {
+    match named(paths.next_path).map_err(OpenError::WriterLock)? {
+        Named::Missing => return Ok(None),
+        Named::File(_) => {}
+        Named::Other => return Err(OpenError::Corrupt),
+    }
+    if !matches!(
+        named(paths.wal_path).map_err(OpenError::WriterLock)?,
+        Named::File(_)
+    ) {
+        return Err(OpenError::Corrupt);
+    }
+    let mut sealed = File::open(paths.wal_path).map_err(OpenError::WriterLock)?;
+    let sealed_len = sealed.metadata().map_err(OpenError::WriterLock)?.len();
+    let old = read_v2_header(&mut sealed, sealed_len)?;
+    let mut next = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(paths.next_path)
+        .map_err(OpenError::WriterLock)?;
+    let next_len = next.metadata().map_err(OpenError::WriterLock)?.len();
+    let new = read_v2_header(&mut next, next_len)?;
+    if !old.sealed
+        || new.sealed
+        || old.incarnation != incarnation
+        || new.incarnation != incarnation
+        || new.base_revision <= old.base_revision
+    {
+        return Err(OpenError::Corrupt);
+    }
+    let state_at_next = if checkpoint_rev == old.base_revision {
+        sealed
+            .seek(SeekFrom::Start(WAL_HEADER_LEN))
+            .map_err(OpenError::WriterLock)?;
+        replay_wal(&mut sealed, sealed_len, store, &old.key)?;
+        if store.revision != new.base_revision {
+            return Err(OpenError::Corrupt);
+        }
+        Some(store.snapshot().map_err(OpenError::Read)?)
+    } else if checkpoint_rev == new.base_revision {
+        None
+    } else {
+        return Err(OpenError::Corrupt);
+    };
+    drop(sealed);
+    next.seek(SeekFrom::Start(WAL_HEADER_LEN))
+        .map_err(OpenError::WriterLock)?;
+    let (valid_len, clean_tail) = replay_wal(&mut next, next_len, store, &new.key)?;
+    match state_at_next {
+        Some(state) => {
+            points
+                .pass(RotationPoint::RecoveryCheckpointing)
+                .map_err(OpenError::WriterLock)?;
+            save_state_atomic(paths.path, &state, policy, lease)?;
+        }
+        None => sync_parent_dir(paths.path)?,
+    }
+    points
+        .pass(RotationPoint::RecoveryPromoting)
+        .map_err(OpenError::WriterLock)?;
+    std::fs::rename(paths.next_path, paths.wal_path).map_err(OpenError::WriterLock)?;
+    points
+        .pass(RotationPoint::RecoveryPromoted)
+        .map_err(OpenError::WriterLock)?;
+    sync_parent_dir(paths.wal_path)?;
+    let alloc_len = if !clean_tail && valid_len < next_len {
+        next.set_len(valid_len).map_err(OpenError::WriterLock)?;
+        next.sync_all().map_err(OpenError::WriterLock)?;
+        valid_len
+    } else {
+        next_len
+    };
+    Ok(Some(RecoveredSegment {
+        file: next,
+        key: new.key,
+        base_revision: new.base_revision,
+        len: valid_len,
+        alloc_len,
+    }))
 }
 
 struct Cursor<'a> {
