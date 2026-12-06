@@ -745,56 +745,76 @@ fn names_with(dir: &Path, infix: &str) -> Vec<String> {
 /// Temporary files a crash left (an image written and not installed, a
 /// new segment not renamed, a journal of an image), its own or another
 /// process's, are removed when the store is opened, under its lease: not
-/// while another process holds it. A name that is not exactly one of the
-/// store's temporary names, or that is not a regular file, is kept.
+/// while another process holds it. They live in the temporary directory
+/// the store owns; a name there that is not exactly one of its temporary
+/// names, or that is not a regular file, is kept, and so is every file
+/// outside it.
 #[test]
 fn temporary_files_left_by_a_crash_are_removed_at_open_under_the_lease() {
     let crashed = crash_at(RotationPoint::ImageWritten, |_| Vec::new());
-    let base = crashed
-        .path
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let left = names_with(&crashed.dir, ".tmp");
+    let temps = suffixed(&crashed.path, ".mqttiumd-tmp");
+    let left = names_with(&temps, ".tmp");
     assert!(
-        left.iter().any(|n| n.contains(".snapshot.")),
+        left.iter().any(|n| n.starts_with("snapshot.")),
         "the crash left its image: {left:?}"
     );
     let removed = [
-        format!("{base}.snapshot.1.2.tmp"),
-        format!("{base}.snapshot.1.3.tmp-journal"),
-        format!("{base}.mlog.rotate.77.0.tmp"),
+        "snapshot.1.2.tmp",
+        "snapshot.1.3.tmp-journal",
+        "mlog.rotate.77.0.tmp",
     ];
     let kept = [
-        format!("{base}.snapshot.x.2.tmp"),
-        format!("{base}.snapshot.1.2.tmp.keep"),
-        format!("{base}.snapshot.1.2.3.tmp"),
-        format!("{base}.mlog.rotate.1.tmp"),
-        format!("{base}.mlog.next.rotate.1.2.tmp"),
-        format!("other-{base}.snapshot.1.2.tmp"),
-        "other.sqlite.snapshot.1.2.tmp".to_owned(),
+        "snapshot.x.2.tmp",
+        "snapshot.1.2.tmp.keep",
+        "snapshot.1.2.3.tmp",
+        "mlog.rotate.1.tmp",
+        "mlog.next.rotate.1.2.tmp",
     ];
     for name in removed.iter().chain(&kept) {
-        std::fs::write(crashed.dir.join(name), b"left").unwrap();
+        std::fs::write(temps.join(name), b"left").unwrap();
     }
-    let a_directory = crashed.dir.join(format!("{base}.snapshot.5.5.tmp"));
-    std::fs::create_dir(&a_directory).unwrap();
+    std::fs::create_dir(temps.join("snapshot.5.5.tmp")).unwrap();
 
     crashed.recovers("with temporary files left");
-    let mut expected: Vec<String> = kept.to_vec();
-    expected.push(format!("{base}.snapshot.5.5.tmp"));
+    let mut expected: Vec<String> = kept.iter().map(|n| (*n).to_owned()).collect();
+    expected.push("snapshot.5.5.tmp".to_owned());
     expected.sort();
-    assert_eq!(names_with(&crashed.dir, ".tmp"), expected);
+    assert_eq!(names_with(&temps, ".tmp"), expected);
 
     let store = crashed.open().unwrap();
-    let late = crashed.dir.join(format!("{base}.snapshot.9.9.tmp"));
+    let late = temps.join("snapshot.9.9.tmp");
     std::fs::write(&late, b"left").unwrap();
     assert_eq!(second_process_opens(&crashed.path), "WriterAlive");
     assert!(late.exists(), "nothing is removed without the lease");
     drop(store);
     drop(crashed.open().unwrap());
     assert!(!late.exists());
+}
+
+/// The name of the temporary directory taken by something the store did
+/// not make (a file, or a directory without its ownership record that
+/// holds files): the open is refused and nothing there is touched.
+#[test]
+fn a_temporary_directory_the_store_does_not_own_is_refused_and_kept() {
+    for case in ["a file", "a foreign directory"] {
+        let dir = temp_dir("temp-not-owned");
+        let path = dir.join("store.sqlite");
+        let temps = suffixed(&path, ".mqttiumd-tmp");
+        let kept = if case == "a file" {
+            std::fs::write(&temps, b"someone else's").unwrap();
+            temps.clone()
+        } else {
+            std::fs::create_dir(&temps).unwrap();
+            let inside = temps.join("snapshot.1.2.tmp");
+            std::fs::write(&inside, b"someone else's").unwrap();
+            inside
+        };
+        let error = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, false)
+            .expect_err(case);
+        assert!(matches!(error, OpenError::WriterLock(_)), "{case}: {error:?}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"someone else's", "{case}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A promotion reported done is verified: when `.mlog` does not name the

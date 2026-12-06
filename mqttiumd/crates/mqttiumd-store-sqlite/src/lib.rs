@@ -291,7 +291,8 @@ pub use policy_transition::{
 pub use schema::{FORMAT, SCHEMA_VERSION};
 pub use security::{SECURE_SCHEMA_VERSION, StoragePolicy};
 pub use snapshot::{
-    prepare_state_image, remove_state_sidecars, save_state_atomic, sync_parent_dir,
+    PreparedImage, prepare_state_image, prepare_state_image_in, remove_state_sidecars,
+    save_state_atomic, sync_parent_dir,
 };
 
 #[derive(Clone, Copy)]
