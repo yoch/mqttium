@@ -624,7 +624,9 @@ One keyed timer per finite offline session, four due requests per reactor turn,
 and at most one checkpoint in flight bound maintenance. A single anchor is
 checkpointed every30s while such sessions exist. Commitment/scheduling delay is
 additional; `session_clock_degraded` with code`checkpoint_late` and actual decimal
-`age_ms` reports crossing31s. `expiry_inventory` records finite_timers<=128,
+`age_ms` reports crossing31s. `session_timer_fallback` with `state` `entered`
+and a `cause` reports that a session or parked-page expiry owed on
+`CLOCK_BOOTTIME` has no boot-time timer armed at it, and `state` `left` its end. `expiry_inventory` records finite_timers<=128,
 checkpoint_inflight, queued<=128 and period_ms30000. `session_clock_checkpoint`
 records logical/tick; the writer additionally records same_domain and
 source`maintenance_commit`. Neither checkpoint allocates an operation receipt.

@@ -11432,5 +11432,7 @@ mod takeover_framed;
 #[cfg(feature = "model-trace")]
 #[path = "runtime_tests/takeover_trace.rs"]
 mod takeover_trace;
+#[path = "runtime_tests/timer_fallback.rs"]
+mod timer_fallback;
 #[path = "runtime_tests/will_barrier_wake.rs"]
 mod will_barrier_wake;

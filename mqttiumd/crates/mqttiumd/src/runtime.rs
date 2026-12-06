@@ -155,6 +155,11 @@ const PASS_FACTS: usize = 16;
 /// Upper bound of an idle wait: connection deadlines and expiry scans are
 /// wall-clock checks without a producer to signal them.
 const IDLE_TICK: Duration = Duration::from_millis(20);
+/// Upper bound of a wait while a session deadline or a parked page's
+/// expiry owed on `CLOCK_BOOTTIME` has no live boot-time timer armed at it
+/// (`SessionDeadlines::fallback`): a suspend may bring it forward with
+/// nothing to signal the coordinator, which then checks it this often.
+const TIMER_FALLBACK_RECHECK: Duration = Duration::from_millis(20);
 
 /// How a pass of the coordinator's served loop ends (`Runtime::after_pass`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1846,7 +1851,26 @@ impl Runtime<'_> {
         self.settle_peer_deadlines(now);
         self.session_deadlines
             .settle(&*self.clock, self.clock_anchor, &self.wake);
+        if let Some(fallback) = self.session_deadlines.fallback_changed(&*self.clock) {
+            self.report_timer_fallback(fallback)?;
+        }
         Ok(())
+    }
+
+    /// Journals that the wait entered the boot-time timer's fallback, for
+    /// its cause, or left it (`TIMER_FALLBACK_RECHECK`).
+    #[cold]
+    fn report_timer_fallback(
+        &self,
+        fallback: Option<session_deadlines::Fallback>,
+    ) -> Result<(), Failure> {
+        let details = match fallback {
+            Some(cause) => json!({"state": "entered", "cause": cause.code()}),
+            None => json!({"state": "left"}),
+        };
+        self.events
+            .emit("session_timer_fallback", json!({ "details": details }))
+            .map_err(event_failure)
     }
 
     /// Ends a pass's work on the connections' deadlines: arms those owed
@@ -2032,8 +2056,8 @@ impl Runtime<'_> {
     /// every input left was refused for a resource whose release signals
     /// the coordinator's `Wake` (`WaitFor`, the first such remainder
     /// named), or nothing is left (`WaitUntil`); the earliest core
-    /// deadline bounds both, and so does the tick (`tick_cap`) while an
-    /// obligation only the tick discovers may be live. `idle`: the pass
+    /// deadline bounds both, and so does the tick or the boot-time timer's
+    /// fallback (`tick_bound`). `idle`: the pass
     /// made no progress; `now` is its clock reading.
     pub(super) fn after_pass(&self, idle: bool, accepts_drained: bool, now: Instant) -> PassEnd {
         if self.message_scan_left || self.session_scan_left {
@@ -2053,7 +2077,7 @@ impl Runtime<'_> {
         #[cfg(test)]
         self.check_scalar_deadlines(now, until);
         #[cfg(test)]
-        if UNCAPPED_IDLE.with(std::cell::Cell::get) {
+        if !self.ticked() {
             let bound = match (self.tick_obligation(), until) {
                 (Some(obligation), _) => obligation,
                 (None, Some(_)) => "deadline",
@@ -2883,31 +2907,38 @@ impl Runtime<'_> {
     }
 
     /// The bound of a wait for the work only a tick of the clock finds:
-    /// the file-polled test controls (1 ms), and the 20 ms tick for the
-    /// obligations no producer announces yet (the connections' deadlines
-    /// are armed at their instants, `peer_deadlines`, and so are the
-    /// sessions' expiry and the clock checkpoint, `session_deadlines`,
-    /// unless a boot-time timer is missing, and the scalar obligations,
-    /// `scalar_deadlines`). The
-    /// product always applies the tick; a test that removes it waits until
-    /// the earliest live obligation is due (`tick_obligations`), and
-    /// without a bound when none is live. The coordinator of the delivery
-    /// shards (K > 0) keeps the tick in that mode too: its waits have not
-    /// been audited without it.
+    /// the file-polled test controls (1 ms), the 20 ms tick while it
+    /// applies (`ticked`), and otherwise the boot-time timer's fallback
+    /// (`TIMER_FALLBACK_RECHECK`) while a session deadline or a parked
+    /// page's expiry owed on a clock a suspend advances has no live timer
+    /// armed at it. Every other obligation is armed at its instant: the
+    /// connections' deadlines (`peer_deadlines`), the sessions' expiry and
+    /// the clock checkpoint (`session_deadlines`) and the scalar
+    /// obligations (`scalar_deadlines`).
     fn tick_bound(&self, now: Instant) -> Option<Instant> {
         #[cfg(feature = "test-hooks")]
         if self.hooks.directory.is_some() {
             return now.checked_add(Duration::from_millis(1));
         }
-        #[cfg(test)]
-        if UNCAPPED_IDLE.with(std::cell::Cell::get) && self.shards.is_none() {
-            return self
-                .tick_obligations(now)
-                .into_iter()
-                .map(|(_, due)| due)
-                .min();
+        if self.ticked() {
+            return now.checked_add(IDLE_TICK);
         }
-        now.checked_add(IDLE_TICK)
+        self.session_deadlines
+            .fallback(&*self.clock)
+            .and_then(|_| now.checked_add(TIMER_FALLBACK_RECHECK))
+    }
+
+    /// Whether every wait is capped by the 20 ms tick: in the product, and
+    /// in tests unless they remove it (`UNCAPPED_IDLE`). The coordinator of
+    /// the delivery shards (K > 0) keeps the tick whatever the switch says:
+    /// its waits have not been audited without it.
+    #[inline]
+    fn ticked(&self) -> bool {
+        #[cfg(test)]
+        if self.shards.is_none() && UNCAPPED_IDLE.with(std::cell::Cell::get) {
+            return false;
+        }
+        true
     }
 
     /// The first live obligation of `tick_obligations`, by name.
@@ -2918,11 +2949,11 @@ impl Runtime<'_> {
             .map(|(name, _)| *name)
     }
 
-    /// The live obligations of the coordinator that only a tick of the
-    /// clock discovers today, each with the instant a pass would act on
-    /// it: one tick from `now` (a session's expiry or a parked page's row
-    /// expiry while no boot-time timer is armed for a clock a suspend
-    /// advances). Empty when every
+    /// The live obligations of the coordinator that only a bounded wait
+    /// discovers, each with the instant a pass would act on it: one
+    /// re-check interval from `now` (a session's expiry or a parked page's
+    /// row expiry in the boot-time timer's fallback,
+    /// `SessionDeadlines::fallback`). Empty when every
     /// wait is for an event, a core deadline (`Runtime::timers`), a
     /// connection's deadline (`Runtime::peer_deadlines`, checked against a
     /// scan of every connection by `check_peer_deadlines`), a session's
@@ -2936,7 +2967,7 @@ impl Runtime<'_> {
     /// refresh (read before the step that needs it).
     #[cfg(test)]
     pub(super) fn tick_obligations(&self, now: Instant) -> Vec<(&'static str, Instant)> {
-        let tick = now + IDLE_TICK;
+        let tick = now + TIMER_FALLBACK_RECHECK;
         let mut live = Vec::new();
         // A session deadline or a parked page's expiry owed on a clock
         // that a suspend advances, with no boot-time timer armed for it.
