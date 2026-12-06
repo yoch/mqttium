@@ -1047,6 +1047,10 @@ pub(super) struct ConnCore {
     /// nothing, for the tests of the write turn.
     #[cfg(test)]
     interrupted_writes: AtomicUsize,
+    /// What a test does at each interrupted write, before the next
+    /// attempt (a scripted clock advanced past an expiry).
+    #[cfg(test)]
+    on_interrupted_write: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// `model-trace`: the run this connection's steps are recorded for
     /// (`transport-credit`), 0 for none.
     #[cfg(feature = "model-trace")]
@@ -1392,11 +1396,16 @@ impl ConnCore {
     /// Whether a test made this socket write fail with `Interrupted`.
     #[cfg(test)]
     fn write_interrupted(&self) -> bool {
-        self.interrupted_writes
+        let interrupted = self
+            .interrupted_writes
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
-            .is_ok()
+            .is_ok();
+        if interrupted && let Some(hook) = self.on_interrupted_write.lock().unwrap().as_ref() {
+            hook();
+        }
+        interrupted
     }
 
     /// One socket write of `head`, then `tail`, asked again while a signal
@@ -1482,6 +1491,8 @@ impl ConnCore {
             scripted_reads: Mutex::new(VecDeque::new()),
             #[cfg(test)]
             interrupted_writes: AtomicUsize::new(0),
+            #[cfg(test)]
+            on_interrupted_write: Mutex::new(None),
             #[cfg(feature = "model-trace")]
             trace_run: AtomicU64::new(0),
             #[cfg(test)]
@@ -3467,6 +3478,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn interrupt_writes(&self, count: usize) {
         self.core.interrupted_writes.store(count, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` at each socket write interrupted by `interrupt_writes`.
+    #[cfg(test)]
+    pub(crate) fn on_interrupted_write(&self, hook: impl Fn() + Send + 'static) {
+        *self.core.on_interrupted_write.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Scripts the next TLS `recv` calls of this transport.
@@ -7080,6 +7097,52 @@ mod tests {
             connection.close();
             finish(&mut connection);
         }
+    }
+
+    /// An unstarted frame with 40 ms of life whose first write a signal
+    /// interrupts, the message clock passing its expiry meanwhile: the
+    /// next attempt repeats the expiry check, the frame is reported not
+    /// started and no byte of it leaves.
+    #[test]
+    fn an_interrupted_first_write_that_outlives_its_message_sends_nothing() {
+        let start = reading(10_000_000_000);
+        let fake = Arc::new(FakeClock::new(start));
+        let clock: Arc<dyn SessionClock> = fake.clone();
+        let (mut connection, mut peer) = pair_with_clock(clock.clone());
+        // The socket's first writable edge is taken before the test.
+        thread::sleep(Duration::from_millis(20));
+        let (bytes, expiry) = frame_expiring_in(clock.as_ref(), Duration::from_millis(40));
+        connection.interrupt_writes(1);
+        connection.on_interrupted_write(move || {
+            fake.set(SessionClockReading {
+                tick: start.tick + 1_000_000_000,
+                ..start
+            });
+        });
+        connection
+            .outgoing
+            .send(Write {
+                correlation: correlation(1),
+                bytes: FrameBytes::from(bytes),
+                payload: None,
+                expiry: Some(Box::new(expiry)),
+                report: WriteReport::CompleteAndWireProgress,
+            })
+            .unwrap();
+        let receipt = connection.written.recv_timeout(Duration::from_secs(1));
+        peer.set_nonblocking(true).unwrap();
+        let mut sent = [0u8; 64];
+        let read = peer.read(&mut sent);
+        assert!(
+            matches!(&receipt, Ok(Written::NotStarted { correlation: value, reason: MessageExpiryBlock::Expired }) if *value == correlation(1)),
+            "{receipt:?}, the peer read {read:?}"
+        );
+        assert!(
+            matches!(&read, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "the peer read {read:?}"
+        );
+        connection.close();
+        finish(&mut connection);
     }
 
     #[test]

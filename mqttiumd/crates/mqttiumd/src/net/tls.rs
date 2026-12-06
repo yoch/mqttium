@@ -1009,6 +1009,16 @@ mod tests {
 
     /// A TLS transport of `pool` on `server`, as `spawn_tls` makes one.
     fn spawn_on(pool: &Reactors, pki: &Pki, server: TcpStream) -> Connection {
+        spawn_on_with_clock(pool, pki, server, shared_clock())
+    }
+
+    /// As `spawn_on`, with the message clock `clock`.
+    fn spawn_on_with_clock(
+        pool: &Reactors,
+        pki: &Pki,
+        server: TcpStream,
+        clock: Arc<dyn SessionClock>,
+    ) -> Connection {
         let security = Security::load(&TlsFiles {
             cert: pki.0.join("server.crt"),
             key: pki.0.join("server.key"),
@@ -1020,7 +1030,7 @@ mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
-            clock: shared_clock(),
+            clock,
             policy: security.policy,
             stalled: None,
             machine: Machine::new(),
@@ -1045,11 +1055,23 @@ mod tests {
         Connection,
         rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     ) {
+        established_with_clock(pool, pki, shared_clock())
+    }
+
+    /// As `established`, with the message clock `clock`.
+    fn established_with_clock(
+        pool: &Reactors,
+        pki: &Pki,
+        clock: Arc<dyn SessionClock>,
+    ) -> (
+        Connection,
+        rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    ) {
         let (server, socket) = socket_pair();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let connection = spawn_on(pool, pki, server);
+        let connection = spawn_on_with_clock(pool, pki, server, clock);
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
                 std::fs::read(pki.0.join(name)).unwrap(),
@@ -1219,6 +1241,68 @@ mod tests {
         let (reason, took, _) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_expired_before_ciphertext"));
         assert!(took < WRITE_TIMEOUT, "closed after {took:?}");
+    }
+
+    /// A sealed frame with 40 ms of life whose first write a signal
+    /// interrupts, the message clock passing its expiry meanwhile: its
+    /// records cannot be skipped, so the transport ends as for any sealed
+    /// frame that expired before its first byte
+    /// (`tls_expired_before_ciphertext`), and none of them leaves.
+    #[test]
+    fn an_interrupted_first_ciphertext_write_that_outlives_its_message_sends_nothing() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let start = mqttiumd_store_api::SessionClockReading {
+            domain: [7; 32],
+            tick: 10_000_000_000,
+        };
+        let fake = Arc::new(crate::session_time::testing::FakeClock::new(start));
+        let (connection, mut client) = established_with_clock(&pool, &pki, fake.clone());
+        let encoded = crate::codec::encode_qos0_expiring(
+            &SharedBytes::copy_from(b"t", 1).unwrap(),
+            &SharedBytes::copy_from(b"payload", 7).unwrap(),
+            false,
+            Some(1),
+        )
+        .unwrap();
+        connection.interrupt_writes(1);
+        connection.on_interrupted_write(move || {
+            fake.set(mqttiumd_store_api::SessionClockReading {
+                tick: start.tick + 1_000_000_000,
+                ..start
+            });
+        });
+        connection
+            .try_send_outgoing(Write {
+                correlation: None,
+                bytes: FrameBytes::from(encoded.bytes),
+                payload: None,
+                expiry: Some(Box::new(WriteExpiry {
+                    expiry: MessageExpiry {
+                        observed: MessageTime {
+                            domain: start.domain,
+                            tick: start.tick - 960_000_000,
+                        },
+                        interval: 1,
+                    },
+                    value_offset: encoded.expiry_value_offset,
+                    started: false,
+                })),
+                report: WriteReport::Complete,
+            })
+            .unwrap();
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        client
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut ciphertext = [0u8; 256];
+        let read = client.sock.read(&mut ciphertext);
+        assert_eq!(reason, Some("tls_expired_before_ciphertext"), "the peer read {read:?}");
+        assert!(
+            !matches!(read, Ok(count) if count != 0),
+            "the peer read {read:?}"
+        );
     }
 
     /// A ciphertext write, then a control record's, interrupted by a
