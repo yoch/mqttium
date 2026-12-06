@@ -581,3 +581,59 @@ fn a_refused_acknowledgement_leaves_the_ordinary_input_its_turn() {
         );
     });
 }
+
+/// A live lifecycle result refused for want of an effect slot goes back to
+/// the control lane, not to the head of the ordinary lane: it is no FIFO
+/// barrier for the ordinary inputs, which no attempt tried. The pass is
+/// followed by another, or has stepped them, before a wait.
+#[test]
+fn a_refused_lifecycle_result_does_not_mark_the_ordinary_lane_tried() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (other, _other_socket) = connected(runtime, b"ordinary", SessionExpiry::Never);
+        let (generation, _client) = peer(runtime);
+        quiesce(runtime);
+        // One step per pass: the session open's answer is read into the
+        // control lane by the pass that sent its request, and stepped by
+        // the next.
+        runtime.limits.drain_steps = 1;
+        runtime
+            .connect(generation, connect_packet(b"lifecycle-refused"))
+            .unwrap();
+        let lifecycle = |r: &Runtime<'_>| {
+            r.control_inputs.iter().find_map(|input| match input {
+                Input::StoreResult { operation, .. } => Some(*operation),
+                _ => None,
+            })
+        };
+        let deadline = Instant::now() + PATIENCE;
+        let operation = loop {
+            if let Some(operation) = lifecycle(runtime) {
+                break operation;
+            }
+            assert!(Instant::now() < deadline, "no lifecycle result was read");
+            runtime.turn_at(Instant::now()).unwrap();
+        };
+        assert!(runtime.owner.lifecycle_operation_is_live(operation));
+        runtime.force_result_capacity = Some(operation);
+        runtime
+            .packet(other, 0x30, unmatched_publication(0))
+            .unwrap();
+        let now = Instant::now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        assert!(
+            runtime.force_result_capacity.is_none(),
+            "the lifecycle result was not refused"
+        );
+        let idle = runtime.progress == before;
+        let _ = runtime.wake.take();
+        let end = runtime.after_pass(idle, true, now);
+        let ordinary_left = !runtime.inputs.is_empty();
+        runtime.limits.drain_steps = Limits::BOUNDED.drain_steps;
+        assert!(
+            !ordinary_left || matches!(end, PassEnd::Again(_)),
+            "the untried ordinary input waits behind a control result: {end:?}, {}",
+            runtime.rest_report()
+        );
+    });
+}
