@@ -851,3 +851,103 @@ fn only_a_tls_close_that_entered_its_grace_waits_300_ms() {
         });
     });
 }
+
+/// A TLS close whose terminal write is held while an earlier frame fact
+/// waits enters no grace: at 300 ms it is still flushing, with no grace
+/// deadline, and its close flush deadline holds. A close timestamp
+/// replaced moves that deadline: the entry armed for the first slides to
+/// the replacement, which closes the connection one nanosecond after two
+/// seconds.
+#[test]
+fn a_tls_close_whose_terminal_write_is_held_flushes_without_grace() {
+    with_runtime(128, |runtime, directory| {
+        let fixtures = directory.join("tls-held");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        let (generation, mut tls) = tls_test_peer(runtime, &fixtures);
+        let mut connect = connect_packet(b"tls-held-close");
+        connect.expiry = SessionExpiry::OnDisconnect;
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut tls).0, 0x20);
+        until(runtime, |r| !r.peers[&generation].io.has_pending_written());
+
+        // A PUBACK fact held by a pass budget of zero terminal facts.
+        let pass_facts = runtime.limits.pass_facts;
+        runtime.limits.pass_facts = 0;
+        runtime.packet(generation, 0x32, publish_body(1)).unwrap();
+        until(runtime, |r| {
+            r.terminal_inputs.iter().any(|input| {
+                matches!(input, Input::FrameResult { connection, .. }
+                    if connection.generation == generation)
+            })
+        });
+        assert_eq!(read_frame(&mut tls).0, 0x40, "PUBACK");
+        // The terminal DISCONNECT is held in the output queue.
+        runtime.peers[&generation].io.hold_output(true);
+        runtime
+            .packet(generation, 0xe0, vec![0x00, 5, 0x11, 0, 0, 0, 7])
+            .unwrap();
+        let (_, since) = runtime.peers[&generation].closing().expect("closing");
+        let ns = Duration::from_nanos(1);
+        let grace = since + Duration::from_millis(300);
+        for now in [since, grace] {
+            runtime.connections_at(now).unwrap();
+            runtime.settle_peer_deadlines(now);
+            let held = entries_of(runtime, generation);
+            assert!(!ended(runtime, generation), "closed at {:?}", now - since);
+            assert!(
+                held.iter().all(|(kind, _)| *kind != PeerDeadline::TlsGrace),
+                "a close whose terminal write is held holds a grace deadline: {held:?}"
+            );
+            assert!(
+                held.contains(&(PeerDeadline::CloseFlush, since + CLOSE_FLUSH_FALLBACK + ns)),
+                "the close flush deadline is not held: {held:?}"
+            );
+            assert_eq!(oracle_at(runtime, now), None);
+        }
+        let cold = runtime.peers[&generation].cold.as_deref().unwrap();
+        assert!(
+            !cold.closing_flushed && !cold.tls_grace,
+            "the held terminal write flushed"
+        );
+
+        // The close timestamp replaced one second later.
+        let replaced = since + Duration::from_secs(1);
+        let peer = runtime.peers.get_mut(&generation).unwrap();
+        let (code, _) = peer.closing().unwrap();
+        peer.set_closing((code, replaced));
+        runtime
+            .connections_at(since + CLOSE_FLUSH_FALLBACK + ns)
+            .unwrap();
+        runtime.settle_peer_deadlines(since + CLOSE_FLUSH_FALLBACK + ns);
+        assert!(
+            !ended(runtime, generation),
+            "closed at the deadline of the replaced close"
+        );
+        let held = entries_of(runtime, generation);
+        assert!(
+            held.contains(&(
+                PeerDeadline::CloseFlush,
+                replaced + CLOSE_FLUSH_FALLBACK + ns
+            )),
+            "the close flush deadline did not slide to the replacement: {held:?}"
+        );
+        runtime
+            .connections_at(replaced + CLOSE_FLUSH_FALLBACK)
+            .unwrap();
+        assert!(!ended(runtime, generation), "closed at two seconds");
+        runtime
+            .connections_at(replaced + CLOSE_FLUSH_FALLBACK + ns)
+            .unwrap();
+        let closed = ended(runtime, generation);
+        runtime.limits.pass_facts = pass_facts;
+        if let Some(peer) = runtime.peers.get(&generation) {
+            peer.io.hold_output(false);
+        }
+        assert!(
+            closed,
+            "open past the close flush deadline of its replacement"
+        );
+        until(runtime, |r| !r.peers.contains_key(&generation));
+    });
+}
