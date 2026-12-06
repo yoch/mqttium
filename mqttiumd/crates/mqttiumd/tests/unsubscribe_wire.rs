@@ -584,19 +584,35 @@ fn an_unsubscribe_that_removes_nothing_is_answered(level: u8, assertion: &str) {
     let broker = Broker::start(&format!("absent-{level}"));
     let (mut subscriber, _) = Client::connect(broker.addr, level, "absent", false);
     subscriber.subscribe(1, "kept", 1);
-    // Two filters the session has no subscription for, then a PINGREQ: the
-    // UNSUBACK is read before the PINGRESP.
+    // Two filters the session has no subscription for, a PINGREQ, then a
+    // second UNSUBSCRIBE, of the filter the session holds. Neither
+    // specification orders a PINGRESP against an UNSUBACK, and the broker
+    // may answer a PINGREQ before an UNSUBSCRIBE that waits for the store:
+    // a PINGRESP is read wherever it comes. The UNSUBSCRIBEs of one
+    // connection are answered in their order, so the UNSUBACK of the
+    // second is the fence: the first UNSUBACK read answers the first
+    // UNSUBSCRIBE, or it never came.
     subscriber.unsubscribe(0x1235, &["missing", "absent"]);
     subscriber.send(&[0xc0, 0]);
-    let (first, body) = subscriber.read();
+    subscriber.unsubscribe(0x2468, &["kept"]);
+    let mut pingresps = 0;
+    let mut next = |subscriber: &mut Client| loop {
+        let (first, body) = subscriber.read();
+        if first == 0xd0 && body.is_empty() && pingresps == 0 {
+            pingresps += 1;
+            continue;
+        }
+        break (first, body);
+    };
+    let (first, body) = next(&mut subscriber);
     if assertion == "unsuback-answers" {
-        assert_eq!(
-            first, 0xb0,
-            "conformance-assert: unsuback-answers (got {first:#04x} {body:02x?} before any UNSUBACK)"
+        assert!(
+            first == 0xb0 && body.len() >= 2 && body[..2] != [0x24, 0x68],
+            "conformance-assert: unsuback-answers (got {first:#04x} {body:02x?} before any UNSUBACK of UNSUBSCRIBE 0x1235)"
         );
     } else {
-        assert_eq!(
-            first, 0xb0,
+        assert!(
+            first == 0xb0 && body.len() >= 2,
             "conformance-guard: unsuback (got {first:#04x} {body:02x?})"
         );
         assert_eq!(
@@ -611,8 +627,21 @@ fn an_unsubscribe_that_removes_nothing_is_answered(level: u8, assertion: &str) {
         &[0x12, 0x35]
     };
     assert_eq!(body, expected, "the whole UNSUBACK");
-    let (first, _) = subscriber.read();
-    assert_eq!(first, 0xd0, "the PINGRESP after the UNSUBACK");
+    let (first, fence) = next(&mut subscriber);
+    let expected: &[u8] = if level == V5 {
+        &[0x24, 0x68, 0, 0x00]
+    } else {
+        &[0x24, 0x68]
+    };
+    assert_eq!(
+        (first, fence.as_slice()),
+        (0xb0, expected),
+        "the UNSUBACK of the second UNSUBSCRIBE"
+    );
+    if pingresps == 0 {
+        let (first, body) = subscriber.read();
+        assert_eq!((first, body.len()), (0xd0, 0), "the PINGRESP");
+    }
 }
 
 #[test]
