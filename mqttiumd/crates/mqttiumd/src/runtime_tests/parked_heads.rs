@@ -848,3 +848,85 @@ fn a_control_input_refused_while_its_collection_is_outstanding_lets_the_coordina
         },
     );
 }
+
+/// Four ordinary deadline inputs wait behind an ordinary result parked at
+/// the head of the lane, and a fifth token falls due: the lane has no
+/// room for it, so it stays among the timers, and the wait after the pass,
+/// with nothing else to do, is not for its past instant (a coordinator
+/// otherwise blocked would turn without end) but positive or unbounded.
+/// Once a place is free, the token is queued, once.
+#[test]
+fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let _uncapped = super::peer_deadlines::Uncapped::on();
+        quiesce(runtime);
+        let result = Input::StoreResult {
+            effect: EffectId {
+                epoch: RunEpoch::new(1),
+                owner: LogicalOwnerId::new(0),
+                sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
+            },
+            operation: OperationId::new(
+                mqttiumd_contract::ids::StoreIncarnation::new(u64::MAX),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(0),
+                mqttiumd_contract::ids::OperationSeq::new(u64::MAX),
+            ),
+            reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+        };
+        runtime
+            .requeue_needing_capacity(
+                result,
+                mqttiumd_contract::capacity::CapacityNeed {
+                    resource: Resource::ExchangeSlots,
+                    amount: 1,
+                    wake: WakeCondition::ResourceReleased,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        for n in 1..=4 {
+            runtime.inputs.push_back(Input::Deadline {
+                token: DeadlineToken::new(u64::MAX - n),
+                now: LogicalTime::new(0),
+            });
+        }
+        let fifth = DeadlineToken::new(u64::MAX - 5);
+        let now = Instant::now();
+        runtime.timers.insert(fifth, now);
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        let idle = runtime.progress == before;
+        let _ = runtime.wake.take();
+        let wait = runtime.after_pass(idle, true, now).timeout(now);
+        let kept = runtime.timers.contains_key(&fifth);
+        let parked = runtime.inputs.parked().is_some();
+        // A place of the lane is freed, as the step of a deadline input
+        // frees it.
+        let freed = runtime.inputs.remove(1);
+        for _ in 0..2 {
+            runtime.turn_at(Instant::now()).unwrap();
+        }
+        let admitted = runtime
+            .inputs
+            .all()
+            .filter(|input| matches!(input, Input::Deadline { token, .. } if *token == fifth))
+            .count();
+        let left = runtime.timers.contains_key(&fifth);
+        runtime.inputs.clear();
+        runtime.timers.remove(&fifth);
+        assert!(parked, "the result is not parked at the head of its lane");
+        assert!(kept, "the fifth token was dropped or queued without room");
+        assert!(
+            wait.is_some_and(|wait| !wait.is_zero()),
+            "a blocked coordinator waits {wait:?} for a token its lane has no room for"
+        );
+        assert!(
+            matches!(freed, Some(Input::Deadline { .. })),
+            "{freed:?}"
+        );
+        assert_eq!(admitted, 1, "the fifth token queued {admitted} times");
+        assert!(!left, "the fifth token stayed among the timers");
+    });
+}
