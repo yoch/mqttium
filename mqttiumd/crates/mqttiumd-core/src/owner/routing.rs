@@ -909,7 +909,7 @@ mod tests {
         let mut owner = Owner::new(
             OwnerConfig {
                 max_sessions: bound(128),
-                max_routes: bound(128),
+                max_routes: bound(u32::try_from(routes.len()).unwrap().max(128)),
                 max_exchanges: bound(128),
                 session_qos2_exchanges: NonZeroU32::MAX,
                 account: AccountId::new(1),
@@ -954,16 +954,21 @@ mod tests {
                 detached: None,
             });
         }
-        assert!(
-            apply(
-                &mut owner,
-                Input::Recovery {
-                    facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
-                    last: true
-                }
-            )
-            .is_empty()
+        // A recovery is granted the work of its batch, as the runtime does.
+        let outcome = owner.step_checked(
+            Input::Recovery {
+                facts: BoundedVec::from_slice(&facts, facts.len()).unwrap(),
+                last: true,
+            },
+            TurnGrant {
+                work_limit: WorkUnits::new(u64::MAX),
+            },
         );
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert!(drain(&mut owner).is_empty());
         owner
     }
     fn connect_source(owner: &mut Owner, id: u64, generation: u64) {
@@ -1588,6 +1593,64 @@ mod tests {
                 )
                 .err(),
             Some(Refusal::Capacity)
+        );
+    }
+
+    /// The work a PUBLISH is charged at the product's largest bounds fits
+    /// the grant the runtime gives every ordinary input (65 536 units,
+    /// `Runtime::drain_inputs`): an input refused for work by that grant
+    /// would be refused for ever, as no turn grants more. The routing term
+    /// is the largest: two units per wildcard filter at `MAX_SUBSCRIPTIONS`,
+    /// sixteen per target at `MAX_TARGETS`, and sixteen for the route
+    /// table; the others are capped by capacities (connections 16, delivery
+    /// slots 32, sessions 32).
+    #[test]
+    fn a_publication_at_the_largest_bounds_fits_the_runtime_turn_grant() {
+        const TURN_GRANT: u64 = 65_536;
+        let subscriptions = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u64;
+        let routing = 2 * subscriptions + 16 * MAX_TARGETS as u64 + 16;
+        assert_eq!(routing, 49_168);
+        let aggregate = 1 + (16 + 32) + 32 + routing;
+        assert!(
+            aggregate <= TURN_GRANT,
+            "{aggregate} units for a PUBLISH exceed the turn grant"
+        );
+        let routes: Vec<Route> = (0..crate::contract::pubsub::MAX_SUBSCRIPTIONS)
+            .map(|n| {
+                route(
+                    alloc::format!("w/{n}/+").as_bytes(),
+                    2,
+                    Qos::AtMostOnce,
+                    false,
+                )
+            })
+            .collect();
+        let mut owner = bounded_owner(&routes, 2);
+        owner.limits.as_mut().unwrap().max_targets = MAX_TARGETS as u32;
+        owner.lifecycle_enabled = true;
+        assert_eq!(
+            owner.route_index.wildcard_count(),
+            crate::contract::pubsub::MAX_SUBSCRIPTIONS
+        );
+        let publish = Input::Packet {
+            connection: ConnectionGeneration::new(1),
+            ingress_order: 1,
+            packet: InboundPacket::Publish {
+                topic: bytes(b"w/1/x"),
+                qos: Qos::ExactlyOnce,
+                retain: true,
+                dup: false,
+                packet_id: Some(InboundPacketId::new(1).unwrap()),
+                expiry: None,
+                properties: None,
+                payload: bytes(b"p"),
+            },
+        };
+        assert_eq!(owner.routing_work_bound(&publish), routing);
+        let charged = owner.cost(&publish).get();
+        assert!(
+            charged <= aggregate,
+            "a PUBLISH charged {charged} units, above the aggregate {aggregate}"
         );
     }
 
