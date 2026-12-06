@@ -492,22 +492,48 @@ pub(crate) struct RetainedCache {
     pub(crate) topics: BTreeMap<Vec<u8>, RetainedEntry>,
     pub(crate) by_pub: BTreeMap<PublicationId, usize>,
     pub(crate) total_bytes: u64,
+    /// The logical bytes the cold inventory reader charges for these rows.
+    pub(crate) read_charge: usize,
+}
+
+/// What the cold inventory reader charges against its budget for one row.
+fn read_charge(topic: &[u8], entry: &RetainedEntry) -> usize {
+    256usize
+        .saturating_add(topic.len())
+        .saturating_add(entry.producer_client_id.len())
+}
+
+/// The retained inventory as the current transaction sees it.
+#[derive(Clone, Copy)]
+struct Totals {
+    count: usize,
+    bytes: u64,
+    read_charge: usize,
 }
 
 impl RetainedCache {
     pub(crate) fn apply_set(&mut self, topic: Vec<u8>, entry: RetainedEntry) {
-        if let Some(old) = self.topics.insert(topic, entry.clone()) {
-            self.dec_pub(old.publication);
-            self.total_bytes = self.total_bytes.saturating_sub(old.length);
+        let charge = read_charge(&topic, &entry);
+        if let Some(old) = self.topics.get(&topic) {
+            let (old_publication, old_length) = (old.publication, old.length);
+            let old_charge = read_charge(&topic, old);
+            self.dec_pub(old_publication);
+            self.total_bytes = self.total_bytes.saturating_sub(old_length);
+            self.read_charge = self.read_charge.saturating_sub(old_charge);
         }
         *self.by_pub.entry(entry.publication).or_insert(0) += 1;
         self.total_bytes = self.total_bytes.saturating_add(entry.length);
+        self.read_charge = self.read_charge.saturating_add(charge);
+        self.topics.insert(topic, entry);
     }
 
     pub(crate) fn apply_remove(&mut self, topic: &[u8]) {
         if let Some(old) = self.topics.remove(topic) {
             self.dec_pub(old.publication);
             self.total_bytes = self.total_bytes.saturating_sub(old.length);
+            self.read_charge = self
+                .read_charge
+                .saturating_sub(read_charge(topic, &old));
         }
     }
 
@@ -645,29 +671,44 @@ pub(super) fn current_entry<'a>(
     base.topics.get(topic)
 }
 
-fn effective_totals(base: &RetainedCache, group_delta: &TxDelta) -> Result<(usize, u64), Fault> {
-    let mut count = base.topics.len();
-    let mut total_bytes = base.total_bytes;
-    for (topic, change) in &group_delta.retained_changes {
-        match (base.topics.get(topic), change) {
-            (Some(old), RetainedDelta::Set(new)) => {
-                total_bytes = total_bytes
-                    .checked_sub(old.length)
-                    .and_then(|b| b.checked_add(new.length))
-                    .ok_or(Fault::Corrupt)?;
-            }
-            (None, RetainedDelta::Set(new)) => {
-                count = count.checked_add(1).ok_or(Fault::Corrupt)?;
-                total_bytes = total_bytes.checked_add(new.length).ok_or(Fault::Corrupt)?;
-            }
-            (Some(old), RetainedDelta::Remove) => {
-                count = count.checked_sub(1).ok_or(Fault::Corrupt)?;
-                total_bytes = total_bytes.checked_sub(old.length).ok_or(Fault::Corrupt)?;
-            }
-            (None, RetainedDelta::Remove) => {}
+/// The inventory a cold read inside this transaction would find: the
+/// cache, then the group's staged changes, then the member's. Its count and
+/// logical read charge are checked against the read budget exactly where
+/// the cold reader read the inventory, before the operation changes it.
+fn effective_totals(
+    base: &RetainedCache,
+    group_delta: &TxDelta,
+    member_delta: &TxDelta,
+) -> Result<Totals, Fault> {
+    let mut totals = Totals {
+        count: base.topics.len(),
+        bytes: base.total_bytes,
+        read_charge: base.read_charge,
+    };
+    let group = group_delta
+        .retained_changes
+        .iter()
+        .filter(|(topic, _)| !member_delta.retained_changes.contains_key(*topic));
+    for (topic, change) in group.chain(&member_delta.retained_changes) {
+        if let Some(old) = base.topics.get(topic) {
+            totals.count = totals.count.checked_sub(1).ok_or(Fault::Corrupt)?;
+            totals.bytes = totals.bytes.checked_sub(old.length).ok_or(Fault::Corrupt)?;
+            totals.read_charge = totals
+                .read_charge
+                .checked_sub(read_charge(topic, old))
+                .ok_or(Fault::Corrupt)?;
+        }
+        if let RetainedDelta::Set(new) = change {
+            totals.count = totals.count.checked_add(1).ok_or(Fault::Corrupt)?;
+            totals.bytes = totals.bytes.checked_add(new.length).ok_or(Fault::Corrupt)?;
+            totals.read_charge = totals
+                .read_charge
+                .checked_add(read_charge(topic, new))
+                .ok_or(Fault::Corrupt)?;
         }
     }
-    Ok((count, total_bytes))
+    inventory_budget().check_totals(totals.count, totals.read_charge)?;
+    Ok(totals)
 }
 
 /// Returns `Some(true)` if `publication` is currently referenced by any live
@@ -886,13 +927,13 @@ pub(super) fn prepare_mutation(
     new_length: u64,
 ) -> Guard<()> {
     let base = ensure_loaded(conn, meta, caches)?;
-    let (count, total_bytes) = effective_totals(base, group_delta)?;
+    let totals = effective_totals(base, group_delta, member_delta)?;
     let old = current_entry(base, group_delta, member_delta, topic).cloned();
-    if new_length > 0 && old.is_none() && count >= MAX_RETAINED_TOPICS {
+    if new_length > 0 && old.is_none() && totals.count >= MAX_RETAINED_TOPICS {
         return refused(RejectReason::CapacityExceeded(Resource::References));
     }
     let existing = old.as_ref().map_or(0, |e| e.length);
-    let bytes = total_bytes.checked_sub(existing).ok_or(Abort::Fault)?;
+    let bytes = totals.bytes.checked_sub(existing).ok_or(Abort::Fault)?;
     if bytes
         .checked_add(new_length)
         .is_none_or(|n| n > MAX_RETAINED_BYTES)
@@ -995,7 +1036,7 @@ pub(super) fn subscribe(
         return refused(RejectReason::PreconditionFailed);
     }
     let base = ensure_loaded(conn, meta, caches)?;
-    let (retained_count, _) = effective_totals(base, delta)?;
+    let retained_count = effective_totals(base, delta, &TxDelta::default())?.count;
     struct ReplayPlan {
         topic: Vec<u8>,
         version: PublicationId,
