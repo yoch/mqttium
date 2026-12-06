@@ -477,6 +477,7 @@ impl Task {
                     return Ok(Turn {
                         progress: true,
                         deadline: Some(start + HANDSHAKE_TIMEOUT),
+                        settled: false,
                     });
                 }
             };
@@ -487,6 +488,7 @@ impl Task {
                 return Ok(Turn {
                     progress,
                     deadline: Some(start + HANDSHAKE_TIMEOUT),
+                    settled: false,
                 });
             }
             progress = true;
@@ -525,6 +527,7 @@ impl Task {
         Ok(Turn {
             progress: true,
             deadline: None,
+            settled: false,
         })
     }
 
@@ -928,6 +931,7 @@ impl Task {
         Ok(Turn {
             progress,
             deadline: self.deadline(),
+            settled: false,
         })
     }
 
