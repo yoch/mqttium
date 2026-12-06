@@ -1750,6 +1750,7 @@ pub(super) fn runtime_on_boot<'a>(
         last_will_scan: crate::mono::now(),
         last_maintenance_flush: crate::mono::now(),
         maintenance_needed: false,
+        maintenance_asked: None,
         #[cfg(feature = "test-hooks")]
         work_cache: BTreeMap::new(),
         #[cfg(feature = "test-hooks")]
