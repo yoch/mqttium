@@ -1478,24 +1478,7 @@ pub(super) fn run_inner_with(
         p.io.close();
         runtime.retiring.push(p.io);
     }
-    // The boot-time timer's task ends at its loop's next turn: in the
-    // single-owner mode, a drive below, before the thread that owns the
-    // loop returns to the caller.
-    runtime.session_deadlines.retire_boot_timer();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while (runtime.retiring.iter().any(|p| !p.is_finished())
-        || !runtime.session_deadlines.boot_timer_released())
-        && Instant::now() < deadline
-    {
-        // The single-owner mode drives the closing transports meanwhile.
-        crate::net::pause(Duration::from_millis(2));
-    }
-    let mut socket_result = Ok(());
-    for mut p in runtime.retiring {
-        if !p.join_finished() {
-            socket_result = Err(Failure::plain("socket_shutdown_deadline"));
-        }
-    }
+    let socket_result = release_at_stop(&mut runtime, Duration::from_secs(2));
     let (shard_result, masked_shard_fault) = if let Some(pool) = runtime.shards.take() {
         #[cfg(test)]
         let pool = before_shard_stop(pool);
@@ -1797,6 +1780,30 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(feature = "test-hooks")]
         copied_session_close: None,
     })
+}
+
+/// Retires the boot-time timer and waits, up to `bound`, for the closing
+/// transports to finish and for the timer's task to release it. The task
+/// ends at its loop's next turn: in the single-owner mode, a drive of this
+/// wait, before the thread that owns the loop returns to the caller. A
+/// transport left unfinished fails the stop.
+pub(super) fn release_at_stop(runtime: &mut Runtime<'_>, bound: Duration) -> Result<(), Failure> {
+    runtime.session_deadlines.retire_boot_timer();
+    let deadline = Instant::now() + bound;
+    while (runtime.retiring.iter().any(|p| !p.is_finished())
+        || !runtime.session_deadlines.boot_timer_released())
+        && Instant::now() < deadline
+    {
+        // The single-owner mode drives the closing transports meanwhile.
+        crate::net::pause(Duration::from_millis(2));
+    }
+    let mut result = Ok(());
+    for mut p in std::mem::take(&mut runtime.retiring) {
+        if !p.join_finished() {
+            result = Err(Failure::plain("socket_shutdown_deadline"));
+        }
+    }
+    result
 }
 
 /// The outcome of a run once its sessions, transports and shards have

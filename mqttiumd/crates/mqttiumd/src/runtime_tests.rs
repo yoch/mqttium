@@ -11358,6 +11358,8 @@ fn an_unsuback_owed_while_the_output_is_full_is_delivered_when_room_returns() {
     });
 }
 
+#[path = "runtime_tests/boot_timer_stop.rs"]
+mod boot_timer_stop;
 #[path = "runtime_tests/business_room.rs"]
 mod business_room;
 #[path = "runtime_tests/expiry_batch.rs"]

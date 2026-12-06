@@ -293,7 +293,16 @@ impl SessionDeadlines {
             };
             Some(tick)
         };
-        match timer.arm(target) {
+        #[cfg(test)]
+        let planted = PLANTED.with(std::cell::Cell::get) == Planted::ArmFails;
+        #[cfg(not(test))]
+        let planted = false;
+        let armed = if planted {
+            Err(Errno::EINVAL)
+        } else {
+            timer.arm(target)
+        };
+        match armed {
             Ok(()) => timer.armed = Some(owed),
             Err(_) => self.boot = Boot::Unavailable,
         }
@@ -329,6 +338,16 @@ impl SessionDeadlines {
             && boot_timed(clock)
             && !matches!(&self.boot, Boot::Open(timer)
                 if !timer.shared.ended.load(Ordering::Acquire) && timer.armed == Some(owed))
+    }
+
+    /// A hold on the open boot-time timer's descriptor, as its task's: the
+    /// descriptor is not released while it lives (tests).
+    #[cfg(test)]
+    pub(super) fn hold_boot_timer(&self) -> Box<dyn std::any::Any> {
+        match &self.boot {
+            Boot::Open(timer) => Box::new(timer.shared.clone()),
+            _ => panic!("no boot-time timer"),
+        }
     }
 
     /// Opens the boot-time timer on `pool` (tests: a pool the test owns).
@@ -571,6 +590,8 @@ pub(super) enum Planted {
     /// Entries no longer live are kept: a genuinely idle broker would
     /// wait zero.
     NoPrune,
+    /// Each arm of the boot-time timer fails.
+    ArmFails,
 }
 
 #[cfg(test)]

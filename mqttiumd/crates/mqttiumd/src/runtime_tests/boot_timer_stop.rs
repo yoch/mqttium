@@ -1,0 +1,107 @@
+//! The stop of a run waits for the boot-time timer's descriptor as for the
+//! closing transports: a timer still held when the stop's bound passes
+//! fails the stop, also when the timer was given up before the stop for a
+//! failed arm.
+use super::*;
+use crate::runtime::session_deadlines::{PLANTED, Planted};
+
+/// A detached session of `client` whose expiry is `seconds` away, its
+/// connection closed.
+fn detached(runtime: &mut Runtime<'_>, client: &[u8], seconds: u32) -> SessionId {
+    let (generation, mut socket) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        expiry: SessionExpiry::After(seconds),
+        ..connect_packet(client)
+    };
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut socket).0, 0x20, "CONNACK");
+    let session = runtime.peers[&generation].session.unwrap();
+    runtime.close(generation, "test_lost").unwrap();
+    until(runtime, |r| {
+        r.expiry_timers.contains_key(&session)
+            && !r.owner.session_status().lifecycle_pending
+            && r.closing_inputs.is_empty()
+            && r.lifecycle_inflight.is_empty()
+    });
+    session
+}
+
+/// The planted defect of the session deadlines, for this thread until
+/// dropped.
+struct Plant;
+
+impl Plant {
+    fn on(defect: Planted) -> Self {
+        PLANTED.with(|planted| planted.set(defect));
+        Self
+    }
+}
+
+impl Drop for Plant {
+    fn drop(&mut self) {
+        PLANTED.with(|planted| planted.set(Planted::None));
+    }
+}
+
+/// The failure code of the stop's release of transports and timer.
+fn stop_code(runtime: &mut Runtime<'_>, bound: Duration) -> Result<(), &'static str> {
+    crate::runtime::start::release_at_stop(runtime, bound).map_err(|failure| failure.code)
+}
+
+/// A boot-time timer whose task has not released it when the stop's
+/// bound passes fails the stop, as a transport left unfinished does: the
+/// caller's thread may still hold the descriptor. Released, the stop
+/// succeeds.
+#[test]
+fn a_boot_timer_still_held_at_the_stop_fails_it() {
+    with_runtime(128, |runtime, _| {
+        detached(runtime, b"held-at-stop", 3600);
+        runtime.turn_at(Instant::now()).unwrap();
+        assert!(
+            runtime.session_deadlines.boot_timer_left().is_some(),
+            "no boot-time timer"
+        );
+        let held = runtime.session_deadlines.hold_boot_timer();
+        let started = Instant::now();
+        let stopped = stop_code(runtime, Duration::from_millis(100));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(stopped, Err("boot_timer_shutdown_deadline"));
+        drop(held);
+        assert_eq!(stop_code(runtime, Duration::from_secs(5)), Ok(()));
+        assert!(runtime.session_deadlines.boot_timer_released());
+    });
+}
+
+/// A failed arm gives up the boot-time timer before the stop: its task
+/// still holds the descriptor until it ends, and the stop waits for that
+/// as for a timer it retires.
+#[test]
+fn a_boot_timer_given_up_for_a_failed_arm_is_waited_for_at_the_stop() {
+    with_runtime(128, |runtime, _| {
+        detached(runtime, b"armed-once", 3600);
+        runtime.turn_at(Instant::now()).unwrap();
+        let held = runtime.session_deadlines.hold_boot_timer();
+        {
+            let _plant = Plant::on(Planted::ArmFails);
+            detached(runtime, b"arm-fails", 60);
+            runtime.turn_at(Instant::now()).unwrap();
+        }
+        assert_eq!(
+            runtime.session_deadlines.boot_timer_left(),
+            None,
+            "the timer was not given up"
+        );
+        assert!(
+            !runtime.session_deadlines.boot_timer_released(),
+            "a timer given up counts as released while its task holds it"
+        );
+        assert_eq!(
+            stop_code(runtime, Duration::from_millis(100)),
+            Err("boot_timer_shutdown_deadline")
+        );
+        drop(held);
+        assert_eq!(stop_code(runtime, Duration::from_secs(5)), Ok(()));
+    });
+}
