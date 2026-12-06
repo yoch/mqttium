@@ -11260,6 +11260,8 @@ mod session_deadlines;
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_waits.rs"]
 mod scalar_waits;
+#[path = "runtime_tests/scalar_will_barrier.rs"]
+mod scalar_will_barrier;
 #[path = "runtime_tests/scalar_will_discovery.rs"]
 mod scalar_will_discovery;
 #[path = "runtime_tests/session_debt.rs"]
