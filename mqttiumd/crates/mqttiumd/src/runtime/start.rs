@@ -908,7 +908,6 @@ fn serve_single_owner(
     #[allow(unused_variables)] address: SocketAddr,
     cancel: &AtomicBool,
 ) -> Result<(), Failure> {
-    let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
     let mut leftover = true;
     // Write completions left for the next pass (in `ready_peers`).
     let mut deferred = false;
@@ -979,10 +978,6 @@ fn serve_single_owner(
             || runtime.message_scan_left
             || runtime.session_scan_left
             || crate::net::inline_has_work();
-        if now >= counters_due {
-            runtime.events.flush_tallies().map_err(event_failure)?;
-            counters_due = now + COUNTERS_INTERVAL;
-        }
     }
     Ok(())
 }
@@ -1407,7 +1402,6 @@ pub(super) fn run_inner_with(
             if inline {
                 return serve_single_owner(&mut runtime, &acceptor, address, &cancel);
             }
-            let mut counters_due = Instant::now() + COUNTERS_INTERVAL;
             while !cancel.load(Ordering::Relaxed) {
                 #[cfg(test)]
                 AFTER_SERVE_CANCEL_CHECK.with(|seam| {
@@ -1423,17 +1417,12 @@ pub(super) fn run_inner_with(
                     None => return Ok(()),
                 };
                 let held = accepts_drained && runtime.accept_waits_for_close_credit();
-                // One clock reading serves the pass and the interval check
-                // after it: the check is at most one pass late.
+                // One clock reading serves the pass and its interval checks
+                // (the counters summary included): each is at most one pass
+                // late.
                 let now = Instant::now();
                 runtime.turn_at(now)?;
                 let idle = runtime.progress == before;
-                // The idle wait below is shorter than the interval, so the
-                // summary is at most one tick late.
-                if now >= counters_due {
-                    runtime.events.flush_tallies().map_err(event_failure)?;
-                    counters_due = now + COUNTERS_INTERVAL;
-                }
                 // A pass that made progress but left nothing behind needs no
                 // confirming pass (`Runtime::after_pass`).
                 // A transport held for close credit is taken by the pass
@@ -1551,6 +1540,8 @@ pub(super) fn runtime_on_boot<'a>(
     // and queues its answer before any later input: no deadline can fire
     // before that answer (record 0001).
     owner.set_persist_answered_on_accept(writer.is_direct());
+    // A count made by any thread signals this coordinator.
+    events.notify(&wake);
     #[cfg(feature = "test-hooks")]
     let enable_inline_claims = hooks.directory.is_none();
     #[cfg(not(feature = "test-hooks"))]
@@ -1592,6 +1583,7 @@ pub(super) fn runtime_on_boot<'a>(
     Ok(Runtime {
         progress: 0,
         wake,
+        counters_due: None,
         limits,
         security,
         message_expiry_request: None,

@@ -9,11 +9,11 @@
 compile_error!("`cfg(loom)` is test-only and forbidden in non-test builds (ADR 0072)");
 
 #[cfg(all(loom, test))]
-pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 #[cfg(all(loom, test))]
 pub(crate) use loom::sync::{Arc, Condvar, Mutex};
 
 #[cfg(not(all(loom, test)))]
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 #[cfg(not(all(loom, test)))]
 pub(crate) use std::sync::{Arc, Condvar, Mutex};
