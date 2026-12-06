@@ -1,4 +1,5 @@
 //! Bounded product observations, independent of fixture-based campaign verdicts.
+use crate::wake::Wake;
 use crate::writer::CommandKind;
 use mqttiumd_contract::ids::OperationId;
 use mqttiumd_store_api::UnknownCause;
@@ -7,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -196,10 +197,151 @@ fn fast_tally_index(kind: &str) -> Option<usize> {
     }
 }
 
+/// The observations counted and not written yet, and whether the
+/// coordinator owes their summary (`Runtime::counters_at`).
+///
+/// Every count is one of `fast` (its counter's `fetch_add`) or `slow` (its
+/// map, under the lock). The count that takes its counter from zero, or
+/// the map from empty, announces it: it raises `dirty` and, when `dirty`
+/// was clear, signals the coordinator after it. Any other count joins one
+/// already announced since the last drain, and the drain that takes that
+/// one takes it too: a counter's read-modify-writes, and the map's
+/// sections, are totally ordered. The drain clears `dirty` before it takes
+/// the counts. A count it misses comes after its take of that counter (or
+/// of the map), takes it from zero, and is ordered after the clear (the
+/// take's release, the announcer's acquire fence): its raise is not lost
+/// to the clear. The coordinator reads `dirty` after a SeqCst fence, and
+/// the announcer fences between its raise and its signal: when the signal
+/// coalesces with one the coordinator has not consumed yet, the read that
+/// follows the coordinator's consumption sees the raise.
+pub(crate) struct Tallies {
+    fast: [crate::sync::AtomicU64; FAST_SLOTS],
+    slow: crate::sync::Mutex<BTreeMap<String, u64>>,
+    dirty: crate::sync::AtomicBool,
+    /// The coordinator's signal: that of the first runtime built on this
+    /// journal (`Events::notify`). Until it is set, a count only raises
+    /// `dirty`, which that runtime's first pass reads.
+    wake: std::sync::OnceLock<Wake>,
+    /// Loom: the planted omission (`loom_tests`).
+    #[cfg(all(loom, test))]
+    planted: std::sync::atomic::AtomicU8,
+}
+
+/// The fast counters. Loom models the first alone: the protocol is the
+/// same for each, and every other counter would add its drain's swap to
+/// every interleaving.
+#[cfg(not(all(loom, test)))]
+const FAST_SLOTS: usize = FAST_TALLIES.len();
+#[cfg(all(loom, test))]
+const FAST_SLOTS: usize = 1;
+
+/// Loom: an announcement raises `dirty` and signals nobody.
+#[cfg(all(loom, test))]
+const PLANTED_NO_SIGNAL: u8 = 1;
+/// Loom: the drain clears `dirty` after it took the counts.
+#[cfg(all(loom, test))]
+const PLANTED_LATE_CLEAR: u8 = 2;
+
+impl Tallies {
+    fn new() -> Self {
+        Self {
+            fast: std::array::from_fn(|_| crate::sync::AtomicU64::new(0)),
+            slow: crate::sync::Mutex::new(BTreeMap::new()),
+            dirty: crate::sync::AtomicBool::new(false),
+            wake: std::sync::OnceLock::new(),
+            #[cfg(all(loom, test))]
+            planted: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    #[cfg(all(loom, test))]
+    fn planted(&self) -> u8 {
+        self.planted.load(Ordering::Relaxed)
+    }
+
+    /// One count of the fast kind at `index`: one `fetch_add`, and an
+    /// announcement only when it takes the counter from zero.
+    #[inline]
+    fn fast(&self, index: usize) {
+        if self.fast[index].fetch_add(1, crate::sync::Ordering::Relaxed) == 0 {
+            self.announce();
+        }
+    }
+
+    /// One count of `kind` in the map, announced when it takes the map
+    /// from empty.
+    fn slow(&self, kind: &str) {
+        let Ok(mut slow) = self.slow.lock() else {
+            return;
+        };
+        let first = slow.is_empty();
+        count(&mut slow, kind);
+        drop(slow);
+        if first {
+            self.announce();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn announce(&self) {
+        // Synchronises with the drain whose take this count followed: its
+        // clear of `dirty` comes before the raise below.
+        crate::sync::fence(crate::sync::Ordering::Acquire);
+        if self.dirty.swap(true, crate::sync::Ordering::AcqRel) {
+            return;
+        }
+        // Between the raise and the signal's own read of its flag.
+        crate::sync::fence(crate::sync::Ordering::SeqCst);
+        #[cfg(all(loom, test))]
+        if self.planted() == PLANTED_NO_SIGNAL {
+            return;
+        }
+        if let Some(wake) = self.wake.get() {
+            wake.wake();
+        }
+    }
+
+    /// Whether a count was announced since the last drain. The fence
+    /// orders this read after the coordinator consumed a signal.
+    fn dirty(&self) -> bool {
+        crate::sync::fence(crate::sync::Ordering::SeqCst);
+        self.dirty.load(crate::sync::Ordering::Acquire)
+    }
+
+    /// Takes every count: `dirty` is cleared first.
+    fn drain(&self) -> io::Result<BTreeMap<String, u64>> {
+        #[cfg(all(loom, test))]
+        let late = self.planted() == PLANTED_LATE_CLEAR;
+        #[cfg(not(all(loom, test)))]
+        let late = false;
+        if !late {
+            self.dirty.store(false, crate::sync::Ordering::Relaxed);
+        }
+        let mut counts = std::mem::take(
+            &mut *self
+                .slow
+                .lock()
+                .map_err(|_| io::Error::other("tally lock"))?,
+        );
+        for (index, kind) in FAST_TALLIES.iter().take(FAST_SLOTS).enumerate() {
+            let delta = self.fast[index].swap(0, crate::sync::Ordering::Release);
+            if delta != 0 {
+                let entry = counts.entry((*kind).to_owned()).or_insert(0);
+                *entry = entry.saturating_add(delta);
+            }
+        }
+        if late {
+            self.dirty.store(false, crate::sync::Ordering::Relaxed);
+        }
+        Ok(counts)
+    }
+}
+
 #[derive(Clone)]
 pub struct Events {
     log: Arc<Mutex<Log>>,
-    fast_tallies: Arc<[AtomicU64; FAST_TALLIES.len()]>,
+    tallies: crate::sync::Arc<Tallies>,
     level: Level,
     /// Set for good by the first record that could not be written.
     lost: Arc<AtomicBool>,
@@ -211,7 +353,6 @@ struct Log {
     seq: u64,
     bytes: usize,
     first_seq: u64,
-    tallies: BTreeMap<String, u64>,
     /// Keyed by cause and command kind, both finite types: the map holds at
     /// most one entry for each pair.
     undecided: BTreeMap<(UndecidedCause, Option<CommandKind>), Coalesced>,
@@ -259,7 +400,7 @@ impl Events {
         if self.level == Level::Ops
             && let Some(index) = fast_tally_index(kind)
         {
-            self.fast_tallies[index].fetch_add(1, Ordering::Relaxed);
+            self.tallies.fast(index);
             return;
         }
         if self.records(kind) {
@@ -271,12 +412,10 @@ impl Events {
     #[cold]
     fn tally_slow(&self, kind: &str) {
         if let Some(index) = fast_tally_index(kind) {
-            self.fast_tallies[index].fetch_add(1, Ordering::Relaxed);
+            self.tallies.fast(index);
             return;
         }
-        if let Ok(mut log) = self.log.lock() {
-            count(&mut log.tallies, kind);
-        }
+        self.tallies.slow(kind);
     }
 
     /// Writes one `store_result_undecided` record, bounded. On a failing
@@ -305,7 +444,7 @@ impl Events {
             match log.undecided.get_mut(&(cause, kind)) {
                 Some(last) if now.saturating_duration_since(last.written) < UNDECIDED_INTERVAL => {
                     last.suppressed = last.suppressed.saturating_add(1);
-                    count(&mut log.tallies, "store_result_undecided_suppressed");
+                    self.tallies.slow("store_result_undecided_suppressed");
                     return Ok(());
                 }
                 Some(last) => {
@@ -330,20 +469,7 @@ impl Events {
     /// Writes the counts gathered since the previous call as one `counters`
     /// record, or nothing when no suppressed observation was made.
     pub fn flush_tallies(&self) -> io::Result<()> {
-        let mut counts = {
-            let mut log = self
-                .log
-                .lock()
-                .map_err(|_| io::Error::other("event lock"))?;
-            std::mem::take(&mut log.tallies)
-        };
-        for (index, kind) in FAST_TALLIES.iter().enumerate() {
-            let delta = self.fast_tallies[index].swap(0, Ordering::Relaxed);
-            if delta != 0 {
-                let entry = counts.entry((*kind).to_owned()).or_insert(0);
-                *entry = entry.saturating_add(delta);
-            }
-        }
+        let counts = self.tallies.drain()?;
         if counts.is_empty() {
             return Ok(());
         }
@@ -352,6 +478,19 @@ impl Events {
             .map(|(kind, count)| (kind, Value::String(count.to_string())))
             .collect();
         self.write("counters", json!({"details":{"counts":counts}}))
+    }
+
+    /// Ties the announcements of the counts to the coordinator's signal
+    /// (`Tallies`). The first call on this journal, or on any of its
+    /// clones, sets it for good.
+    pub(crate) fn notify(&self, wake: &Wake) {
+        let _ = self.tallies.wake.set(wake.clone());
+    }
+
+    /// Whether a count was made since the last summary took the counts:
+    /// the coordinator then owes the next one.
+    pub(crate) fn tallies_dirty(&self) -> bool {
+        self.tallies.dirty()
     }
 
     pub fn open_at(path: &Path, level: Level) -> io::Result<Self> {
@@ -411,12 +550,11 @@ impl Events {
                 seq: 0,
                 bytes: 0,
                 first_seq: 1,
-                tallies: BTreeMap::new(),
                 undecided: BTreeMap::new(),
                 #[cfg(test)]
                 fail_next: None,
             })),
-            fast_tallies: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            tallies: crate::sync::Arc::new(Tallies::new()),
             level,
             lost: Arc::new(AtomicBool::new(false)),
         })
@@ -425,7 +563,7 @@ impl Events {
     pub fn emit(&self, kind: &str, fields: Value) -> io::Result<()> {
         if self.level == Level::Ops {
             if let Some(index) = fast_tally_index(kind) {
-                self.fast_tallies[index].fetch_add(1, Ordering::Relaxed);
+                self.tallies.fast(index);
                 return Ok(());
             }
             if OPS_KINDS.binary_search(&kind).is_err() {
@@ -440,7 +578,7 @@ impl Events {
     pub fn emit_with(&self, kind: &str, fields: impl FnOnce() -> Value) -> io::Result<()> {
         if self.level == Level::Ops {
             if let Some(index) = fast_tally_index(kind) {
-                self.fast_tallies[index].fetch_add(1, Ordering::Relaxed);
+                self.tallies.fast(index);
                 return Ok(());
             }
             if OPS_KINDS.binary_search(&kind).is_err() {
@@ -879,5 +1017,163 @@ mod tests {
         assert_eq!(prev_rows[0]["details"]["run"], 2);
         let cur_rows = read(&path);
         assert_eq!(cur_rows[0]["details"]["run"], 3);
+    }
+}
+
+/// Loom harnesses of the counters summary (ADR 0072). The property: once
+/// the producers have ended, every count is written by a drain, or is
+/// waiting with `dirty` raised and either a signal pending or the summary
+/// owed. The coordinator follows `Runtime::counters_at`: its pass owes the
+/// summary when it finds `dirty` raised; a summary owed is due at once
+/// (time is not modelled), its drain takes the counts, and it is owed
+/// again if `dirty` is still raised. In the races it takes a pass, the
+/// signal (as its wait would), and another pass; with `emit_with` alone it
+/// waits with no bound while nothing is owed, until every count is
+/// written (a count left without a signal is then a Loom deadlock). Loom
+/// models one fast counter (`FAST_SLOTS`). Bounds: two producers of one
+/// count each, or one producer of two counts.
+#[cfg(all(loom, test))]
+mod loom_tests {
+    use super::*;
+    use crate::delivery_shard::loom_tests::model;
+
+    /// The fast kind Loom models (`FAST_SLOTS`).
+    const FAST: &str = FAST_TALLIES[0];
+    /// A kind neither fast nor written at `Level::Ops`: the map counts it.
+    const SLOW: &str = "counted_in_the_map";
+
+    /// A journal at `Level::Ops` whose records go nowhere, with the
+    /// coordinator's signal and the planted omission, if any.
+    fn journal(wake: &Wake, planted: u8) -> Events {
+        let file = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let events = Events {
+            log: Arc::new(Mutex::new(Log {
+                file,
+                path: PathBuf::from("/dev/null"),
+                previous: PathBuf::from("/dev/null"),
+                seq: 0,
+                bytes: 0,
+                first_seq: 1,
+                undecided: BTreeMap::new(),
+                fail_next: None,
+            })),
+            tallies: crate::sync::Arc::new(Tallies::new()),
+            level: Level::Ops,
+            lost: Arc::new(AtomicBool::new(false)),
+        };
+        events.tallies.planted.store(planted, Ordering::Relaxed);
+        events.notify(wake);
+        events
+    }
+
+    /// One pass of the coordinator (`Runtime::counters_at`): whether the
+    /// summary is still owed, and the counts it wrote.
+    fn pass(events: &Events, owed: bool) -> (bool, u64) {
+        let owed = owed || events.tallies_dirty();
+        if !owed {
+            return (false, 0);
+        }
+        let written = events.tallies.drain().unwrap().values().sum();
+        (events.tallies_dirty(), written)
+    }
+
+    /// Two producers count once each while the coordinator takes a pass,
+    /// the signal and a pass. Then every count is written, or waits with
+    /// `dirty` raised and the signal pending or the summary owed.
+    fn race(planted: u8, first: fn(&Events), second: fn(&Events)) {
+        model(move || {
+            let wake = Wake::new();
+            let events = journal(&wake, planted);
+            let producers = [first, second].map(|produce| {
+                let events = events.clone();
+                loom::thread::spawn(move || produce(&events))
+            });
+            let (owed, mut written) = pass(&events, false);
+            let _ = wake.take();
+            let (owed, more) = pass(&events, owed);
+            written += more;
+            for producer in producers {
+                producer.join().unwrap();
+            }
+            let left: u64 = events.tallies.drain().unwrap().values().sum();
+            assert_eq!(written + left, 2, "a count lost or written twice");
+            if left != 0 {
+                assert!(
+                    owed || wake.is_pending(),
+                    "a count left without a signal or a summary owed"
+                );
+            }
+        });
+    }
+
+    fn fast(events: &Events) {
+        events.tally(FAST);
+    }
+
+    fn slow(events: &Events) {
+        events.tally(SLOW);
+    }
+
+    /// Two counts of one counter race the drains: one takes the counter
+    /// from zero, the other joins it or takes it from zero again after a
+    /// drain.
+    #[test]
+    fn loom_counters_two_producers_of_one_counter_race_a_drain() {
+        race(0, fast, fast);
+    }
+
+    /// A count of a counter and a count of the map race the drains.
+    #[test]
+    fn loom_counters_a_counter_and_the_map_race_a_drain() {
+        race(0, fast, slow);
+    }
+
+    /// `emit_with` alone, twice, against the coordinator, which waits with
+    /// no bound while nothing is owed: its fields are never built at
+    /// `Level::Ops`, and both counts are written exactly once.
+    #[test]
+    fn loom_counters_emit_with_is_the_only_producer() {
+        model(|| {
+            let wake = Wake::new();
+            let events = journal(&wake, 0);
+            let producer = {
+                let events = events.clone();
+                loom::thread::spawn(move || {
+                    for _ in 0..2 {
+                        events
+                            .emit_with(FAST, || unreachable!("fields built at Level::Ops"))
+                            .unwrap();
+                    }
+                })
+            };
+            let (mut owed, mut written) = (false, 0);
+            while written < 2 {
+                let (still, more) = pass(&events, owed);
+                (owed, written) = (still, written + more);
+                if !owed && written < 2 {
+                    wake.wait_for(None);
+                }
+            }
+            producer.join().unwrap();
+            assert_eq!(written, 2, "a count written twice");
+            assert!(events.tallies.drain().unwrap().is_empty());
+        });
+    }
+
+    /// The announcement raises `dirty` and signals nobody: a count made
+    /// after the coordinator's last pass is left without a signal.
+    #[test]
+    #[should_panic(expected = "a count left without a signal or a summary owed")]
+    fn loom_counters_no_signal_mutant_fails() {
+        race(PLANTED_NO_SIGNAL, fast, fast);
+    }
+
+    /// The drain clears `dirty` after its takes: a count after the take,
+    /// which reads `dirty` still raised and signals nobody, is left with
+    /// neither a signal nor a summary owed.
+    #[test]
+    #[should_panic(expected = "a count left without a signal or a summary owed")]
+    fn loom_counters_late_clear_mutant_fails() {
+        race(PLANTED_LATE_CLEAR, fast, fast);
     }
 }

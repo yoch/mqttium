@@ -231,6 +231,7 @@ fn with_runtime_at(
         message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
+        counters_due: None,
         message_expiry_refused: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
@@ -364,6 +365,7 @@ fn with_runtime_at(
         #[cfg(feature = "test-hooks")]
         copied_session_close: None,
     };
+    runtime.events.notify(&runtime.wake);
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut cursor = None;
         loop {
@@ -10752,6 +10754,7 @@ fn direct_runtime<'a>(
         message_scan_left: false,
         session_scan_left: false,
         pass_now: None,
+        counters_due: None,
         message_expiry_refused: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
@@ -10885,6 +10888,7 @@ fn direct_runtime<'a>(
         #[cfg(feature = "test-hooks")]
         copied_session_close: None,
     };
+    runtime.events.notify(&runtime.wake);
     let mut cursor = None;
     loop {
         let Some(Response::Recovery(page)) = runtime.writer.exec_recovery(cursor).unwrap() else {

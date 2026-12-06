@@ -178,7 +178,8 @@ pub(crate) enum Blocked {
 /// and applies no answer of the store, before its connection is closed
 /// with `input_capacity`: as long as the budget of a partial packet.
 const CAPACITY_WAIT: Duration = Duration::from_secs(5);
-/// A busy reactor reports its suppressed observations at this interval.
+/// A summary of the observations counted is written this long after the
+/// first pass that found one unwritten.
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_EXPIRY_RETRIES: u8 = 3;
 #[cfg(test)]
@@ -957,6 +958,10 @@ struct Runtime<'a> {
     /// The clock reading of the pass in progress (`turn_at`), which the
     /// pass's own interval checks use instead of reading the clock again.
     pass_now: Option<Instant>,
+    /// When the counters summary is owed: `COUNTERS_INTERVAL` after the
+    /// first pass that found a count unwritten (`counters_at`); none while
+    /// every count is written.
+    counters_due: Option<Instant>,
     /// The message expiry was handed back by the core since the last
     /// productive pass or its last queueing; the lanes count their own
     /// refusals (`lane::Lane`, `Runtime::after_pass`).
@@ -1460,12 +1465,30 @@ impl Runtime<'_> {
     fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
         self.pass_now = Some(now);
         let before = self.progress;
-        let turned = self.turn_from(now);
+        let turned = self.turn_from(now).and_then(|()| self.counters_at(now));
         self.pass_now = None;
         if self.progress != before {
             self.forget_refusals();
         }
         turned
+    }
+
+    /// The counters summary after a pass at `now`: owed from the first
+    /// pass that finds a count unwritten, whichever thread made it (its
+    /// announcement signalled this coordinator, `events::Tallies`); written
+    /// when due; owed again only if a count was made since its drain.
+    fn counters_at(&mut self, now: Instant) -> Result<(), Failure> {
+        if self.counters_due.is_none() && self.events.tallies_dirty() {
+            self.counters_due = Some(now + COUNTERS_INTERVAL);
+        }
+        if self.counters_due.is_some_and(|due| now >= due) {
+            self.events.flush_tallies().map_err(event_failure)?;
+            self.counters_due = self
+                .events
+                .tallies_dirty()
+                .then_some(now + COUNTERS_INTERVAL);
+        }
+        Ok(())
     }
 
     /// The clock reading of the pass in progress, or a fresh one outside a
@@ -1806,7 +1829,8 @@ impl Runtime<'_> {
     }
 
     /// The instant a wait after a pass at `now` ends without a signal: the
-    /// earliest core deadline, and the tick while it applies.
+    /// earliest core deadline or counters summary, and the tick while it
+    /// applies.
     fn wait_until(&self, now: Instant) -> Option<Instant> {
         let due = match (
             self.timers.values().min().copied(),
@@ -1815,6 +1839,7 @@ impl Runtime<'_> {
             (Some(timer), Some(peer)) => Some(timer.min(peer)),
             (timer, peer) => timer.or(peer),
         };
+        let due = due.into_iter().chain(self.counters_due).min();
         match (due, self.tick_bound(now)) {
             (Some(due), Some(ticked)) => Some(due.min(ticked)),
             (due, ticked) => due.or(ticked),

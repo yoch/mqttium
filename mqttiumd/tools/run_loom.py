@@ -10,7 +10,8 @@ Enforces four fail-closed checks:
 1. Non-test compilation under ``cfg(loom)`` must fail with the compile_error!
    guard in ``crates/mqttiumd/src/sync.rs``.
 2. The compiled test binary's ``--list`` inventory for
-   ``delivery_shard::loom_tests::`` and ``wake::loom_tests::`` must match the explicit manifest below
+   ``delivery_shard::loom_tests::``, ``wake::loom_tests::`` and
+   ``events::loom_tests::`` must match the explicit manifest below
    (no silently unverified or missing harnesses).
 3. Each named harness executes explicitly with ``--exact`` and its output
    must confirm exactly ``1 passed; 0 failed; 0 ignored`` (and
@@ -40,10 +41,19 @@ HARNESSES: tuple[tuple[str, bool], ...] = (
     ("wake::loom_tests::loom_reply_space_late_registration_mutant_fails", True),
     ("wake::loom_tests::loom_request_space_wakes_the_refused_owner", False),
     ("wake::loom_tests::loom_request_space_late_registration_mutant_fails", True),
+    ("events::loom_tests::loom_counters_two_producers_of_one_counter_race_a_drain", False),
+    ("events::loom_tests::loom_counters_a_counter_and_the_map_race_a_drain", False),
+    ("events::loom_tests::loom_counters_emit_with_is_the_only_producer", False),
+    ("events::loom_tests::loom_counters_no_signal_mutant_fails", True),
+    ("events::loom_tests::loom_counters_late_clear_mutant_fails", True),
 )
 
 # The modules whose harnesses `--list` must show exactly as listed above.
-MODULES: tuple[str, ...] = ("delivery_shard::loom_tests::", "wake::loom_tests::")
+MODULES: tuple[str, ...] = (
+    "delivery_shard::loom_tests::",
+    "wake::loom_tests::",
+    "events::loom_tests::",
+)
 
 # Every variable of Loom 0.7.3 (`loom::model::Builder::new`) that bounds,
 # truncates or resumes the exploration. `LOOM_LOG` and `LOOM_LOCATION` only
