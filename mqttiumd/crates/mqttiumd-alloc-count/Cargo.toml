@@ -1,0 +1,15 @@
+[package]
+name = "mqttiumd-alloc-count"
+description = "Test support: a global allocator that counts the allocations of the thread that asks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# `deny`, not the workspace's `forbid`: a global allocator cannot be written
+# without `unsafe`, and src/lib.rs lifts the ban for that alone. It is a
+# development dependency only; no product crate links it.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"

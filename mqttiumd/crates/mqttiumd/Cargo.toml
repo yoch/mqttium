@@ -42,6 +42,10 @@ model-trace = []
 # Absent from default and distribution builds.
 bench-stats = []
 
+[dev-dependencies]
+# The counting allocator of tests/journal_lines.rs.
+mqttiumd-alloc-count = { path = "../mqttiumd-alloc-count" }
+
 [target.'cfg(loom)'.dev-dependencies]
 loom = "=0.7.3"
 
