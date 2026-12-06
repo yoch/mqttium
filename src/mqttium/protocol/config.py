@@ -8,6 +8,10 @@ from mqttium.enums import MQTTProtocolVersion
 from mqttium.errors import ProtocolError
 from mqttium.types import Message, Properties
 
+# Logical bytes retained for inbound QoS handshakes, by default. Four times the
+# default packet limit (DEFAULT_MAX_PACKET_SIZE), so one maximal message fits.
+DEFAULT_MAX_INBOUND_INFLIGHT_BYTES = 64 * 1024 * 1024
+
 
 @dataclass(frozen=True)
 class EngineConfig:
@@ -23,7 +27,7 @@ class EngineConfig:
     # Logical application bytes retained for inbound QoS handshakes. None
     # disables the cap; zero rejects every new message that needs persistence
     # (DISCONNECT 0x97).
-    max_inbound_inflight_bytes: int | None = 64 * 1024 * 1024
+    max_inbound_inflight_bytes: int | None = DEFAULT_MAX_INBOUND_INFLIGHT_BYTES
     # Optional local cap on outbound inflight QoS>0 (None = broker's Receive
     # Maximum only). Use to self-throttle a fast publisher.
     max_outbound_inflight: int | None = None

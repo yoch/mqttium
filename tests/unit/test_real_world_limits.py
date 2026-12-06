@@ -97,7 +97,7 @@ def test_mqtt5_keeps_its_advertised_defaults() -> None:
     config = client._engine.config
     assert config.max_inbound_inflight == 100
     assert config.maximum_packet_size == 16 * 1024 * 1024
-    assert config.max_inbound_inflight_bytes is None
+    assert config.max_inbound_inflight_bytes == 64 * 1024 * 1024
 
 
 async def test_awaited_publish_larger_than_the_byte_budget_completes() -> None:

@@ -67,7 +67,8 @@ received, never from the announced length.
 
 The client accepts inbound packets of at most 16 MiB on both protocols, and
 announces that Maximum Packet Size to an MQTT 5 broker with a Receive Maximum
-of 100; exceeding either ends the connection. The
+of 100; exceeding either ends the connection. The bytes retained by unfinished
+inbound QoS exchanges are bounded to 64 MiB (DISCONNECT `0x97` beyond). The
 `messages()` queue is bounded and a full queue is bounded in time (G3).
 
 Broker-sized structures do not outgrow what the client asked for. A SUBACK or
@@ -89,9 +90,9 @@ buffer past the message limit.
 - An inbound packet is held in about three copies while it is decoded (receive
   buffer, owned body, payload), so the transient cost of one packet is about
   three times the packet limit.
-- `max_inbound_inflight_bytes` is unset by default: the bytes held by
-  unfinished inbound QoS exchanges are bounded only by the packet and Receive
-  Maximum limits multiplied together.
+- With `max_inbound_inflight_bytes=None`, the bytes held by unfinished inbound
+  QoS exchanges are bounded only by the packet and Receive Maximum limits
+  multiplied together.
 - With MQTT 3.1.1 the default inbound window is 65 535 exchanges.
 
 - `tests/unit/test_connect_effective_inbound_limits.py`

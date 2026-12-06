@@ -14,6 +14,13 @@ The format follows Keep a Changelog and versions follow Semantic Versioning.
   MQTT 3.1.1 broker is not told this limit: a larger inbound packet ends the
   connection with `PacketTooLargeError`. Pass `maximum_packet_size=None` for
   the previous behaviour. See the migration notes.
+- `max_inbound_inflight_bytes` defaults to 64 MiB, the engine's own default,
+  instead of `None`. A broker that never releases QoS 2 exchanges could make
+  the client retain their payloads without bound. Beyond the bound the client
+  ends the connection, with DISCONNECT Quota exceeded (`0x97`) on MQTT 5. Pass
+  `max_inbound_inflight_bytes=None` for the previous behaviour. See the
+  migration notes.
+
 - MQTT 5 enhanced authentication: a Server AUTH Continue authentication
   (`0x18`) challenge that arrives before the client has answered the previous
   one ends the connection with DISCONNECT Protocol Error (`0x82`). The

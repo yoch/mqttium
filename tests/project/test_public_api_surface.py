@@ -137,7 +137,7 @@ def test_async_client_constructor_keywords_and_defaults() -> None:
         "maximum_packet_size": 16 * 1024 * 1024,
         "topic_alias_maximum": 0,
         "max_inbound_inflight": None,
-        "max_inbound_inflight_bytes": None,
+        "max_inbound_inflight_bytes": 64 * 1024 * 1024,
         "max_outbound_inflight": None,
         "max_unacknowledged_messages": 10_000,
         "max_unacknowledged_bytes": 64 * 1024 * 1024,

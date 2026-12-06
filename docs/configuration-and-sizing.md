@@ -98,7 +98,7 @@ of that order at reconnection matters to the application.
 | --- | ---: | --- |
 | `max_write_queue_messages` | `10_000` | Encoded frames resident in the writer |
 | `max_write_queue_bytes` | `1 MiB` | Encoded bytes resident in the writer |
-| `max_inbound_inflight_bytes` | `None` | Logical bytes retained for inbound QoS 1/2 exchanges |
+| `max_inbound_inflight_bytes` | `64 MiB` | Logical bytes retained for inbound QoS 1/2 exchanges; `None` disables the bound |
 
 The writer admits one oversized item when otherwise empty so a configured byte
 limit cannot permanently block a valid large packet. No second item is admitted
@@ -112,8 +112,14 @@ exceed `max_inbound_inflight_bytes` it sends DISCONNECT with reason `0x97`
 (Quota exceeded). Both end the connection and surface through
 `on_disconnect`; a reconnect policy retries. No broker is ever told
 `max_inbound_inflight_bytes`, and an MQTT 3.1.1 broker is not told
-`max_inbound_inflight` either, so set them only as a local safety bound, sized
-above what the broker may legitimately send.
+`max_inbound_inflight` either, so they are local safety bounds, to be sized
+above what the broker may legitimately send. The 64 MiB byte default holds four
+messages of the default 16 MiB packet limit. A client that raises
+`maximum_packet_size` must keep `max_inbound_inflight_bytes` at least as large:
+a single retained QoS 1/2 message larger than the byte bound is refused with
+`0x97` every time the broker sends it, so it can never be received. Pass
+`max_inbound_inflight_bytes=None` to bound these bytes only by the packet and
+Receive Maximum limits, as before.
 
 The reader decodes input in fixed lots of at most 256 packets or 1 MiB before
 handing effects to the application; that quantum is a fairness constant, not

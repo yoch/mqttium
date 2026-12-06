@@ -80,6 +80,7 @@ from mqttium.packets import (
     SubscribeOptions,
     UnsubAckPacket,
 )
+from mqttium.protocol.config import DEFAULT_MAX_INBOUND_INFLIGHT_BYTES
 from mqttium.protocol.engine import (
     DisconnectInfo,
     EffectKind,
@@ -284,9 +285,10 @@ class AsyncClient:
             is disconnected. ``None`` means 100 on MQTT 5 and 65,535 (no
             limit) on MQTT 3.1.1, whose broker cannot be told a limit.
         max_inbound_inflight_bytes: Logical bytes retained for inbound QoS 1/2
-            exchanges; ``None`` (the default) disables the bound. No broker
-            can be told this limit; one that exceeds it is disconnected with
-            reason 0x97.
+            exchanges; 64 MiB by default, ``None`` disables the bound. No
+            broker can be told this limit; one that exceeds it is disconnected
+            with reason 0x97. Keep it at least ``maximum_packet_size``, or a
+            single larger message can never be received.
         max_outbound_inflight: Optional local cap on concurrent outbound QoS
             1/2 exchanges, additionally bounded by broker negotiation.
             ``None`` means the broker's Receive Maximum on MQTT 5 and 20 on
@@ -354,7 +356,7 @@ class AsyncClient:
         maximum_packet_size: int | None = DEFAULT_MAX_PACKET_SIZE,
         topic_alias_maximum: int = 0,
         max_inbound_inflight: int | None = None,
-        max_inbound_inflight_bytes: int | None = None,
+        max_inbound_inflight_bytes: int | None = DEFAULT_MAX_INBOUND_INFLIGHT_BYTES,
         max_outbound_inflight: int | None = None,
         max_unacknowledged_messages: int | None = 10_000,
         max_unacknowledged_bytes: int | None = 64 * 1024 * 1024,

@@ -102,7 +102,9 @@ protocol: on MQTT 5 it advertises and enforces 100 exchanges and 16 MiB
 packets; on MQTT 3.1.1, whose broker cannot be told a limit, it enforces the
 16 MiB packet limit locally, enforces the exchange limit only when configured,
 and keeps 20 outbound exchanges in flight because the broker cannot announce
-its window either. The standalone engine configuration is internal.
+its window either. On both protocols it bounds the bytes of unfinished inbound
+QoS exchanges to 64 MiB, the `EngineConfig` default. The standalone engine
+configuration is internal.
 
 Inbound and outbound topic aliases reset on every network connection. Alias
 zero, an inbound alias above the advertised maximum, or an unknown inbound

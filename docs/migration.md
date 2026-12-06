@@ -2,8 +2,8 @@
 
 ## Unreleased changes
 
-An `AsyncClient` default now bounds memory against an untrusted or faulty
-broker. It is a Stable default change with an explicit way back.
+Two `AsyncClient` defaults now bound memory against an untrusted or faulty
+broker. They are Stable default changes; each keeps an explicit way back.
 
 - `maximum_packet_size` defaults to 16 MiB on both protocols. MQTT 5 already
   used 16 MiB; on MQTT 3.1.1, where the broker cannot be told a limit, an
@@ -13,6 +13,14 @@ broker. It is a Stable default change with an explicit way back.
   set `maximum_packet_size` to a value sized for its broker, or pass
   `maximum_packet_size=None` to accept the protocol maximum as before. Over
   WebSocket the frame and message limit follows it.
+- `max_inbound_inflight_bytes` defaults to 64 MiB instead of `None`. A broker
+  that leaves more than 64 MiB of payload, topic and properties retained in
+  unfinished inbound QoS exchanges (QoS 2 messages awaiting PUBREL, QoS 1
+  messages awaiting a manual acknowledgement) is disconnected, with Quota
+  exceeded (`0x97`) on MQTT 5. An application that holds more should raise the value, or
+  pass `max_inbound_inflight_bytes=None` for the previous unbounded behaviour.
+  Keep it at least `maximum_packet_size`: a single larger message would be
+  refused on every delivery.
 
 ## Changes in 1.3
 
