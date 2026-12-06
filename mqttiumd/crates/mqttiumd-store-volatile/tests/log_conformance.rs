@@ -2489,7 +2489,9 @@ fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_differen
     assert_eq!(reopened.snapshot().expect("recovered"), expected);
     assert!(
         matches!(
-            reopened.established(first.recipe.operation()).expect("read"),
+            reopened
+                .established(first.recipe.operation())
+                .expect("read"),
             Some(StoreOutcome::Committed(_))
         ),
         "the first receipt is intact"
