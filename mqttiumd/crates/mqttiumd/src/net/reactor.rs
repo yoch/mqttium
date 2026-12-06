@@ -664,8 +664,12 @@ struct Entry {
     may_hold: bool,
     /// Whether `(slot, slot_epoch)` is currently present in `Loop::ready`.
     in_ready: bool,
-    /// Whether `(slot, slot_epoch)` is currently present in `Loop::due`.
-    in_due: bool,
+    /// The ticket of the task's occurrence in `Loop::due`, 0 for none. Each
+    /// promotion of a reached deadline draws a fresh one from the loop's
+    /// counter, and a run from either queue services the timer and clears
+    /// it: an older `(slot, ticket)` left in `Loop::due` is then stale, so a
+    /// continuation never inherits a deadline place it already used.
+    due_ticket: u64,
     /// Whether the task needs a run; cleared when it begins executing so a
     /// stale copy remaining in `Loop::ready` after promotion is skipped in O(1).
     run_needed: bool,
@@ -901,7 +905,7 @@ fn apply_message(
                 slot_epoch,
                 may_hold,
                 in_ready: true,
-                in_due: false,
+                due_ticket: 0,
                 run_needed: true,
                 deadline: None,
             };
@@ -991,9 +995,9 @@ struct Loop {
     free: Vec<usize>,
     /// Ordinary ready tasks in FIFO order.
     ready: VecDeque<(usize, u64)>,
-    /// Due-deadline tasks in earliest-first FIFO order; bounded ahead of
-    /// `ready` by `DUE_SHARE` so successive due cohorts cannot starve ordinary
-    /// work.
+    /// Due-deadline tasks in earliest-first FIFO order, as `(slot, ticket)`
+    /// (`Entry::due_ticket`); bounded ahead of `ready` by `DUE_SHARE` so
+    /// successive due cohorts cannot starve ordinary work.
     due: VecDeque<(usize, u64)>,
     due_streak: usize,
     messages: Vec<Message>,
@@ -1065,8 +1069,8 @@ impl Loop {
         }
     }
 
-    fn prune_front(queue: &mut VecDeque<(usize, u64)>, slots: &mut [Option<Entry>], is_due: bool) {
-        while let Some(&(slot, epoch)) = queue.front() {
+    fn prune_front(ready: &mut VecDeque<(usize, u64)>, slots: &mut [Option<Entry>]) {
+        while let Some(&(slot, epoch)) = ready.front() {
             let live = slots
                 .get_mut(slot)
                 .and_then(Option::as_mut)
@@ -1074,23 +1078,37 @@ impl Loop {
             match live {
                 Some(entry) if entry.run_needed => break,
                 Some(entry) => {
-                    if is_due {
-                        entry.in_due = false;
-                    } else {
-                        entry.in_ready = false;
-                    }
-                    queue.pop_front();
+                    entry.in_ready = false;
+                    ready.pop_front();
                 }
                 None => {
-                    queue.pop_front();
+                    ready.pop_front();
                 }
             }
         }
     }
 
+    /// Drops the stale tickets at the front of `due`. A current ticket
+    /// implies a run owed: it is issued with one and cleared by every run.
+    fn prune_due_front(due: &mut VecDeque<(usize, u64)>, slots: &[Option<Entry>]) {
+        while let Some(&(slot, ticket)) = due.front() {
+            if Self::due_current(slots, slot, ticket) {
+                break;
+            }
+            due.pop_front();
+        }
+    }
+
+    fn due_current(slots: &[Option<Entry>], slot: usize, ticket: u64) -> bool {
+        slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| e.due_ticket == ticket)
+    }
+
     fn has_runnable(&mut self) -> bool {
-        Self::prune_front(&mut self.due, &mut self.slots, true);
-        Self::prune_front(&mut self.ready, &mut self.slots, false);
+        Self::prune_due_front(&mut self.due, &self.slots);
+        Self::prune_front(&mut self.ready, &mut self.slots);
         !self.due.is_empty() || !self.ready.is_empty()
     }
 
@@ -1101,7 +1119,10 @@ impl Loop {
                 .and_then(Option::as_ref)
                 .is_some_and(|e| e.slot_epoch == epoch && e.run_needed)
         };
-        self.due.iter().any(is_live) || self.ready.iter().any(is_live)
+        self.due
+            .iter()
+            .any(|&(slot, ticket)| Self::due_current(&self.slots, slot, ticket))
+            || self.ready.iter().any(is_live)
     }
 
     #[inline]
@@ -1115,8 +1136,8 @@ impl Loop {
 
     #[inline(never)]
     fn pop_next_with_due(&mut self) -> Option<(usize, u64, bool, usize)> {
-        Self::prune_front(&mut self.due, &mut self.slots, true);
-        Self::prune_front(&mut self.ready, &mut self.slots, false);
+        Self::prune_due_front(&mut self.due, &self.slots);
+        Self::prune_front(&mut self.ready, &mut self.slots);
         let take_due = match (!self.due.is_empty(), !self.ready.is_empty()) {
             (true, false) => true,
             (false, true) => false,
@@ -1197,15 +1218,16 @@ impl Loop {
                 let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                     continue;
                 };
-                if entry.slot_epoch != epoch {
-                    continue;
-                }
-                if !entry.run_needed {
-                    if from_due {
-                        entry.in_due = false;
-                    } else {
-                        entry.in_ready = false;
+                // From `due`, `epoch` is the occurrence's ticket; a current
+                // one implies a run owed.
+                if from_due {
+                    if entry.due_ticket != epoch {
+                        continue;
                     }
+                } else if entry.slot_epoch != epoch {
+                    continue;
+                } else if !entry.run_needed {
+                    entry.in_ready = false;
                     continue;
                 }
                 // The pass budget is checked between tasks: inline checks bytes
@@ -1233,9 +1255,10 @@ impl Loop {
                         break;
                     }
                 }
-                if from_due {
-                    entry.in_due = false;
-                } else {
+                // This run services the timer whichever queue it came from:
+                // the due occurrence, if any, is spent.
+                entry.due_ticket = 0;
+                if !from_due {
                     entry.in_ready = false;
                 }
                 // Kept for its gate: its link stays busy until the run it gets
@@ -1362,7 +1385,7 @@ impl Loop {
                     && !entry.in_ready
                 {
                     entry.in_ready = true;
-                    self.ready.push_back((slot, epoch));
+                    self.ready.push_back((slot, entry.slot_epoch));
                 }
                 // Messages and readiness of other tasks are taken between
                 // the bounded bursts of a busy one.
@@ -1537,9 +1560,11 @@ impl Loop {
                 #[cfg(test)]
                 entry.link.mark_busy();
                 entry.run_needed = true;
-                if !entry.in_due {
-                    entry.in_due = true;
-                    self.due.push_back((slot, entry.slot_epoch));
+                if entry.due_ticket == 0 {
+                    let ticket = self.next_epoch;
+                    self.next_epoch = ticket.wrapping_add(1);
+                    entry.due_ticket = ticket;
+                    self.due.push_back((slot, ticket));
                 }
             }
         }
