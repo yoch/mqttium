@@ -882,6 +882,10 @@ struct PeerTable {
     free: Vec<u32>,
     index: FlatMap<ConnectionGeneration, u32>,
     len: usize,
+    /// The entries the connections removed may still have in the deadline
+    /// index (`peer_deadlines::PeerDeadlines`): one per kind each had armed
+    /// when removed, less those dropped since.
+    dead_entries: usize,
 }
 
 impl PeerTable {
@@ -891,6 +895,7 @@ impl PeerTable {
             free: Vec::new(),
             index: FlatMap::new(),
             len: 0,
+            dead_entries: 0,
         }
     }
 
@@ -944,6 +949,7 @@ impl PeerTable {
         let slot = self.index.remove(key)?;
         let (_, removed) = self.entries[slot as usize].take()?;
         self.len -= 1;
+        self.dead_entries += removed.armed.count_ones() as usize;
         if self.len == 0 {
             self.entries.clear();
             self.free.clear();

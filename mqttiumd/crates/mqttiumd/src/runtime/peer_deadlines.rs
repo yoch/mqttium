@@ -320,10 +320,26 @@ impl PeerDeadlines {
         {
             self.revalidated = Some(now);
         }
+        self.discard_closed(peers);
         if self.earliest().is_none_or(|at| at > now) {
             return;
         }
         self.revalidate(now, peers, started, credit_progress, None);
+    }
+
+    /// Drops the entries of removed connections from the head of the
+    /// index, so that the wait after a pass ends at a live entry rather
+    /// than once at each old instant of a closed connection. Nothing to do
+    /// while none is left (`PeerTable::dead_entries`).
+    #[inline]
+    fn discard_closed(&mut self, peers: &mut PeerTable) {
+        while peers.dead_entries != 0
+            && let Some(&Reverse((_, generation, _))) = self.heap.peek()
+            && !peers.contains_key(&generation)
+        {
+            self.heap.pop();
+            peers.dead_entries -= 1;
+        }
     }
 
     fn revalidate(
@@ -345,6 +361,7 @@ impl PeerDeadlines {
             }
             self.heap.pop();
             let Some(peer) = peers.get_mut(&generation) else {
+                peers.dead_entries = peers.dead_entries.saturating_sub(1);
                 continue;
             };
             match deadline_of(peer, kind, started, credit_progress) {
@@ -387,6 +404,7 @@ impl PeerDeadlines {
         if self.heap.len() > PeerDeadline::ALL.len() * peers.len() + 64 {
             self.heap
                 .retain(|Reverse((_, generation, _))| peers.contains_key(generation));
+            peers.dead_entries = 0;
         }
     }
 }
