@@ -1844,4 +1844,49 @@ mod tests {
                 .any(|(_, effect)| matches!(effect, Effect::ResolveAndFence { .. }))
         );
     }
+
+    /// A plain QoS 0 publication (not retained) and the continuations that
+    /// serve it emit no effect whose answer needs reply room: its step
+    /// needs no room set (`ReplyRoom`), and the runtime sets none for it.
+    #[test]
+    fn a_plain_qos0_publication_needs_no_reply_room() {
+        let mut owner = bounded_owner(
+            &[
+                route(b"a/#", 1, Qos::AtMostOnce, false),
+                route(b"a/#", 2, Qos::AtLeastOnce, false),
+            ],
+            2,
+        );
+        connect_source(&mut owner, 2, 1);
+        connect_source(&mut owner, 1, 3);
+        owner.set_reply_room(ReplyRoom { free: 0 });
+        let mut effects = apply(&mut owner, publish(Qos::AtMostOnce, 1, 1));
+        let mut seen = Vec::new();
+        while let Some(continuation) = effects.iter().find_map(|(_, effect)| match effect {
+            Effect::Continue { continuation } => Some(*continuation),
+            _ => None,
+        }) {
+            seen.append(&mut effects);
+            effects = apply(
+                &mut owner,
+                Input::Continue {
+                    continuation,
+                    budget: WorkUnits::new(65536),
+                },
+            );
+        }
+        seen.append(&mut effects);
+        assert!(
+            seen.iter()
+                .any(|(_, effect)| matches!(effect, Effect::EmitQos0 { .. })),
+            "{seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|(_, effect)| matches!(
+                effect,
+                Effect::Persist { .. } | Effect::LoadWills { .. } | Effect::ResolveAndFence { .. }
+            )),
+            "{seen:?}"
+        );
+    }
 }
