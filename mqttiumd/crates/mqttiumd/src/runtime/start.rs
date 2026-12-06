@@ -55,7 +55,7 @@ pub fn run(config: Config) -> Result<(), Failure> {
     // The experimental single-owner mode (`configure_single_owner`) serves
     // plain TCP without delivery shards: a library caller is refused here,
     // before anything is opened, as the command line refuses it.
-    if crate::net::single_owner() && (config.tls.is_some() || config.delivery_shards > 0) {
+    if crate::net::single_owner() && config.delivery_shards > 0 {
         let failure = Failure::plain("single_owner_unsupported");
         let _ = events.emit("startup_or_runtime_refused", failure.fields());
         return Err(failure);
@@ -1068,7 +1068,7 @@ pub(super) fn run_inner_with(
     let _ = &hooks;
     // The single-owner prototype serves plain TCP without delivery shards
     // (the command line refuses the rest; a library caller is refused here).
-    if crate::net::single_owner() && (security.is_some() || delivery_shards > 0) {
+    if crate::net::single_owner() && delivery_shards > 0 {
         return Err(Failure::plain("single_owner_unsupported"));
     }
     let (boot, wake) = match (&mut writer, direct_boot) {

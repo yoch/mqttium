@@ -245,11 +245,7 @@ fn parse_arguments(args_iter: impl Iterator<Item = String>) -> Result<Config, St
     // durable modes signals the owner through its Wake). The rest is
     // refused, not half supported.
     if io_threads == Some(0) {
-        if cert.is_some() || key.is_some() || client_ca.is_some() || identities.is_some() {
-            return Err(
-                "--io-threads 0 (single-owner, experimental) does not support TLS".to_owned(),
-            );
-        }
+        // Measurement prototype: TLS is admitted in this mode.
         if delivery_shards > 0 {
             return Err(
                 "--io-threads 0 (single-owner, experimental) requires --delivery-shards 0"

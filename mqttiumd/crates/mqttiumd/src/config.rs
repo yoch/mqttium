@@ -1316,12 +1316,8 @@ pub fn check_file(path: &Path) -> Result<(ConfigReport, Option<ParsedConfig>), S
     // The experimental single-owner mode serves plain TCP without delivery
     // shards; the rest is refused, not half supported.
     if acc.io_threads == Some(0) {
-        if tls.is_some() {
-            acc.errors.push(
-                "mqttiumd_io_threads 0 (single-owner, experimental) does not support TLS"
-                    .to_owned(),
-            );
-        }
+        // Measurement prototype: TLS is admitted in this mode.
+        let _ = &tls;
         if acc.delivery_shards.is_some_and(|shards| shards > 0) {
             acc.errors.push(
                 "mqttiumd_io_threads 0 (single-owner, experimental) requires mqttiumd_delivery_shards 0"
