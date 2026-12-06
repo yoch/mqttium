@@ -260,3 +260,164 @@ fn direct_a_delivery_past_the_bindings_does_not_fence_the_acknowledgement_that_f
 fn threaded_a_delivery_past_the_bindings_does_not_fence_the_acknowledgement_that_frees_one() {
     a_delivery_past_the_bindings_does_not_fence_the_acknowledgement_that_frees_one(Mode::Threaded);
 }
+
+/// The frames `client` reads within the patience, the runtime served
+/// between reads, until `done` holds for the frames read so far.
+fn frames_until(
+    runtime: &mut Runtime<'_>,
+    client: &mut TcpStream,
+    frames: &mut Vec<(u8, Vec<u8>)>,
+    done: impl Fn(&[(u8, Vec<u8>)]) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(frames) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        round(runtime, Instant::now());
+        frames.extend(super::page_admission::received(client));
+        thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The QoS 1 PUBLISH frames among `frames`: their packet identifiers and
+/// last payload bytes.
+fn publications_of(frames: &[(u8, Vec<u8>)]) -> Vec<(u16, Option<u8>)> {
+    frames
+        .iter()
+        .filter(|(kind, _)| kind & 0xf6 == 0x32)
+        .map(|(_, body)| publish_id(body))
+        .collect()
+}
+
+/// The binding table is never what refuses a delivery: it holds every
+/// connection's whole outgoing window. With three connections, each
+/// subscribed with a Receive Maximum of 256, one of them publishing 256
+/// QoS 1 messages, every connection holds 256 deliveries awaiting PUBACK:
+/// the table is full to its bound and every delivery was emitted. A 257th
+/// publication waits in the core for a window, not at the table. One
+/// subscriber leaves and comes back: its generation's bindings retire with
+/// its connection, the new generation rebinds the 256 it is sent again, and
+/// the bound still holds. Its PUBACK of one then lets the 257th through.
+#[test]
+fn the_binding_table_holds_every_connections_window() {
+    use mqttiumd_core::owner::MAX_OUTGOING_WINDOW;
+    let window = usize::from(MAX_OUTGOING_WINDOW);
+    with_settling_store_exchanges(
+        Limits::new(3),
+        crate::writer::StorageMode::Durable,
+        4 * MAX_OUTGOING_WINDOW as u32,
+        |runtime, _| {
+            assert_eq!(runtime.limits.outgoing_bindings, 3 * window);
+            let mut clients = Vec::new();
+            for name in [&b"window-a"[..], b"window-b", b"window-publisher"] {
+                clients.push(super::page_admission::subscriber(
+                    runtime,
+                    name,
+                    MAX_OUTGOING_WINDOW,
+                    SessionExpiry::Never,
+                    b'w',
+                ));
+            }
+            let publisher = clients[2].0;
+            let mut frames: Vec<Vec<(u8, Vec<u8>)>> = vec![Vec::new(); 3];
+            for n in 1..=window as u16 {
+                let [high, low] = n.to_be_bytes();
+                runtime
+                    .packet(publisher, 0x32, vec![0, 1, b'w', high, low, 0, 1])
+                    .unwrap();
+                let acked = frames_until(runtime, &mut clients[2].1, &mut frames[2], |f| {
+                    f.iter().filter(|(kind, _)| *kind == 0x40).count() == usize::from(n)
+                });
+                assert!(acked, "PUBACK {n}");
+            }
+            for (index, (_, client)) in clients.iter_mut().enumerate() {
+                let all = frames_until(runtime, client, &mut frames[index], |f| {
+                    publications_of(f).len() == window
+                });
+                assert!(
+                    all,
+                    "connection {index}: {} deliveries",
+                    publications_of(&frames[index]).len()
+                );
+            }
+            assert_eq!(
+                runtime.outgoing_bindings.len(),
+                runtime.limits.outgoing_bindings
+            );
+            // A publication past every window waits in the core.
+            let [high, low] = (window as u16 + 1).to_be_bytes();
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'w', high, low, 0, 2])
+                .unwrap();
+            for _ in 0..16 {
+                round(runtime, Instant::now());
+            }
+            assert!(
+                runtime.owner.outbox().is_empty(),
+                "{}",
+                runtime.rest_report()
+            );
+            assert_eq!(
+                runtime.outgoing_bindings.len(),
+                runtime.limits.outgoing_bindings
+            );
+            // B leaves; its bindings retire with its connection.
+            let (old_b, client_b) = clients.remove(1);
+            runtime.close(old_b, "test_close").unwrap();
+            drop(client_b);
+            for _ in 0..16 {
+                round(runtime, Instant::now());
+            }
+            assert!(
+                runtime
+                    .outgoing_bindings
+                    .keys()
+                    .all(|(connection, _)| connection.generation != old_b),
+                "the closed generation's bindings retired"
+            );
+            assert_eq!(runtime.outgoing_bindings.len(), 2 * window);
+            // B comes back: its 256 deliveries are sent again and bound to
+            // its new generation, within the bound.
+            let (new_b, mut client_b) = peer(runtime);
+            let connect = codec::Connect {
+                keep_alive: 0,
+                receive_maximum: MAX_OUTGOING_WINDOW,
+                ..connect_packet(b"window-b")
+            };
+            runtime.connect(new_b, connect).unwrap();
+            until(runtime, |r| r.session_requests.is_empty());
+            assert_eq!(read_frame(&mut client_b).0, 0x20);
+            let mut again = Vec::new();
+            let resent = frames_until(runtime, &mut client_b, &mut again, |f| {
+                publications_of(f).len() >= window
+            });
+            assert!(resent, "{} sent again", publications_of(&again).len());
+            assert_eq!(
+                runtime.outgoing_bindings.len(),
+                runtime.limits.outgoing_bindings
+            );
+            assert_eq!(
+                runtime
+                    .outgoing_bindings
+                    .keys()
+                    .filter(|(connection, _)| connection.generation == new_b)
+                    .count(),
+                window
+            );
+            // A's PUBACK of its first delivery lets the 257th through to A.
+            let (a, client_a) = &mut clients[0];
+            let [high, low] = publications_of(&frames[0])[0].0.to_be_bytes();
+            runtime.packet(*a, 0x40, vec![high, low]).unwrap();
+            let mut last = Vec::new();
+            let through = frames_until(runtime, client_a, &mut last, |f| {
+                publications_of(f)
+                    .iter()
+                    .any(|(_, payload)| *payload == Some(2))
+            });
+            assert!(through, "{}", runtime.rest_report());
+            assert!(runtime.outgoing_bindings.len() <= runtime.limits.outgoing_bindings);
+        },
+    );
+}
