@@ -1,31 +1,36 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-index 2e94c8a1..8c5a1b20 100644
+index e750baa9..5badc2c6 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/lib.rs
-@@ -1109,7 +1109,11 @@ fn stage_admission(
+@@ -1411,10 +1411,14 @@ fn stage_publication_with_claim(
+         )?;
+     }
+ 
+-    let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
++    // MUTANT MQTT-3.3.1-7: a zero-byte retained publication is stored as a
++    // retained row instead of being left unstored.
++    let store_empty_retained = retained_mask.is_some() && length == 0 && !expired;
++    let will_install_retained = retained_mask.is_some() && !expired;
+     // A retained clear without targets stages no publication row: it would
+     // be deleted again in this transaction. Any other admission stages it.
+-    let skip_transient_pub = retained_mask.is_some()
++    let skip_transient_pub = !store_empty_retained
++        && retained_mask.is_some()
+         && length == 0
+         && !exactly_once
+         && targets.is_empty()
+@@ -1474,7 +1478,8 @@ fn stage_publication_with_claim(
      } else {
          None
      };
 -    let reference_count = if expired { 0 } else { reference_count };
-+    // MUTANT MQTT-3.3.1-7: a zero-byte retained publication is stored as a
-+    // retained row instead of being left unstored.
-+    let store_empty_retained = retained_mask.is_some() && length == 0 && !expired;
 +    let reference_count =
 +        if expired { 0 } else { reference_count } + u64::from(store_empty_retained);
-     conn.prepare_cached(
-         "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-@@ -1297,7 +1301,7 @@ fn stage_admission(
-             .checked_sub(admit.costs.payload_bytes)
-             .ok_or(Abort::Refused(failed))?;
-     }
--    if retained_mask.is_some() && length > 0 && !expired {
-+    if retained_mask.is_some() && (length > 0 || store_empty_retained) && !expired {
-         retained::install(
-             conn,
-             admit.topic.as_slice(),
+     if !skip_transient_pub {
+         conn.prepare_cached(
+             "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
-index 4b1a3d01..7c2049e5 100644
+index ae558e9e..4905643a 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/message_expiry.rs
 @@ -273,7 +273,6 @@ fn candidate(
@@ -37,18 +42,18 @@ index 4b1a3d01..7c2049e5 100644
              return Err(Fault::Corrupt);
          }
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 03519484..51ab9312 100644
+index 1cd637c3..976ff3cd 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -404,8 +404,9 @@ fn snapshot_with_lengths(
-         code_qos(row.get(4)?)?;
-         message_expiry::decode(row, 10)?;
-         let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
--        if length == 0
--            || length > meta.limits.max_payload_bytes as u64
-+        // MUTANT MQTT-3.3.1-7: permit zero-byte retained rows in snapshots
-+        // so the stored empty row is observable and replayed.
-+        if length > meta.limits.max_payload_bytes as u64
-             || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
-             || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
-         {
+@@ -605,8 +605,9 @@ impl RetainedCache {
+             let qos = code_qos(row.get(4)?)?;
+             let expiry = message_expiry::decode(row, 10)?;
+             let length = blob_u64(reader::borrow_blob(row, 7, 8)?)?;
+-            if length == 0
+-                || length > meta.limits.max_payload_bytes as u64
++            // MUTANT MQTT-3.3.1-7: permit zero-byte retained rows in the
++            // inventory so the stored empty row is observable and replayed.
++            if length > meta.limits.max_payload_bytes as u64
+                 || blob_u64(reader::borrow_blob(row, 8, 8)?)? == 0
+                 || u64::try_from(row.get::<_, i64>(9)?).map_err(|_| Fault::Corrupt)? != length
+             {

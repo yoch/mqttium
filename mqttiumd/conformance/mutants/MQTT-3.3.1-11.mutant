@@ -1,8 +1,8 @@
 diff --git a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-index 03519484..451bb371 100644
+index 1cd637c3..431e063b 100644
 --- a/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
 +++ b/mqttiumd/crates/mqttiumd-store-sqlite/src/retained.rs
-@@ -593,7 +593,8 @@ pub(super) fn subscribe(
+@@ -1105,7 +1105,8 @@ pub(super) fn subscribe(
              .rfind(|c| c.topic == change.topic)
              .map_or(exists, |c| c.granted.is_some());
          if let Some(granted) = change.granted
@@ -11,4 +11,4 @@ index 03519484..451bb371 100644
 +            && (change.options.retain_handling() != 1
                  || change.options.retain_handling() == 1 && !existed)
          {
-             for (topic, value) in &inventory {
+             for_each_retained(base, delta, |topic, entry| {
