@@ -414,6 +414,31 @@ fn a_page_refused_for_the_payload_cache_is_taken_up_at_its_rows_expiry() {
     });
 }
 
+/// The wait after a pass that leaves a page parked with a row that can
+/// expire ends at that expiry: the oracle of the scalar instants catches
+/// the instant left out of the wait.
+#[test]
+fn the_oracle_catches_a_parked_pages_expiry_missing_from_the_wait() {
+    use crate::runtime::scalar_deadlines::{PLANTED, Planted, Scalar};
+    with_a_page_parked_with_an_expiring_row(|runtime, _, _, _| {
+        let now = Instant::now();
+        let due = runtime.parked_page_due;
+        PLANTED.with(|p| p.set(Planted::Missing(Scalar::ParkedPage)));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.after_pass(true, true, now);
+        }))
+        .err()
+        .and_then(|payload| payload.downcast_ref::<String>().cloned());
+        PLANTED.with(|p| p.set(Planted::None));
+        runtime.after_pass(true, true, now);
+        assert!(due.is_some(), "the parked page's expiry is not armed");
+        assert!(
+            caught.is_some_and(|message| message.contains("owes ParkedPage")),
+            "a missing expiry of a parked page passed the oracle"
+        );
+    });
+}
+
 /// The clients of `with_a_page_parked_with_an_expiring_row`.
 struct ExpiringPage {
     a: ConnectionGeneration,

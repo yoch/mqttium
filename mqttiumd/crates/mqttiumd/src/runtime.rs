@@ -1131,6 +1131,13 @@ struct Runtime<'a> {
     /// bytes may then give way) takes them up again.
     parked_pages: Vec<Input>,
     parked_room: (usize, u64),
+    /// When the session clock reaches the earliest expiry of an unclaimed
+    /// row of a parked page (`parked_page_deadline`), at which the page
+    /// may fit with no release.
+    parked_page_due: Option<Instant>,
+    /// The message clock the owner last applied: the instant at which it
+    /// judges whether an unclaimed row has expired.
+    owner_message_time: Option<MessageTime>,
     /// A packet waits in `deferred_inputs` for room in the effect box.
     effects_awaited: bool,
     /// How many deferred packets may be tried again, from the oldest,
@@ -4003,6 +4010,11 @@ impl Runtime<'_> {
             self.message_clock_needed = false;
             self.last_message_clock_sync = self.clock_now();
             let room_before = self.owner.work_page_room();
+            let page_deadline = if self.parked_pages.is_empty() {
+                None
+            } else {
+                self.parked_page_deadline()
+            };
             if !matches!(
                 self.owner.step(
                     Input::MessageClock { now },
@@ -4014,6 +4026,14 @@ impl Runtime<'_> {
             ) {
                 return Err(Failure::plain("message_clock_not_applied"));
             }
+            let judged = self.owner_message_time.replace(now);
+            // A parked page one of whose rows the owner now holds expired
+            // may fit: it is taken up by this drain.
+            if page_deadline.is_some_and(|deadline| {
+                judged.is_some_and(|judged| judged.domain != now.domain) || now.tick >= deadline
+            }) {
+                self.unpark_pages();
+            }
             // An eviction frees rows or bytes of the payload cache,
             // whether or not it names a session it left work to: what
             // an input parked for them waits for.
@@ -4024,6 +4044,9 @@ impl Runtime<'_> {
                     && self.owner.last_inline_ready_target().is_some())
             {
                 self.releases.resource("clock eviction")?;
+                if !self.parked_pages.is_empty() {
+                    self.release_parked_pages(false);
+                }
             }
             // An eviction names the sessions it left work to, read
             // before the next step replaces them.
@@ -4049,6 +4072,11 @@ impl Runtime<'_> {
         // Work that appears later in the drain (a retry its own dispatch
         // grants) reads it before the round that selects it.
         let mut clock_read = false;
+        if let Some(due) = self.parked_page_due
+            && due <= self.clock_now()
+        {
+            self.take_up_expired_parked_pages();
+        }
         // An input released from aside is taken back by the first round:
         // work of this drain like the queued ones.
         if !(self.inputs.is_empty()
@@ -5385,10 +5413,86 @@ impl Runtime<'_> {
     /// Takes the parked work pages up again after a step that released
     /// room or ended a connection (`ended`). Called only while one waits.
     #[cold]
+    /// The parked pages go back to the ordinary lane when the room of the
+    /// payload cache grew (rows or bytes released, a synchronous eviction)
+    /// or a connection ended or changed (a detached session's bytes may
+    /// give way). The two other ways a page fits again have their own
+    /// wakes: one of its rows expires (`parked_page_deadline`, waited for
+    /// as a scalar obligation), and the owner's message clock passes such
+    /// an expiry (`refresh_message_clock`).
     fn release_parked_pages(&mut self, ended: bool) {
         let (rows, bytes) = self.owner.work_page_room();
         if ended || rows < self.parked_room.0 || bytes < self.parked_room.1 {
-            self.inputs.extend(self.parked_pages.drain(..));
+            self.unpark_pages();
+        }
+    }
+
+    /// Every parked page back to the ordinary lane.
+    fn unpark_pages(&mut self) {
+        self.inputs.extend(self.parked_pages.drain(..));
+        self.parked_page_due = None;
+    }
+
+    /// The earliest expiry, after the owner's message clock, of an
+    /// unclaimed row of a parked page: once the owner's clock reaches it,
+    /// the row costs neither a row nor a byte of the payload cache. A row
+    /// of another clock domain never expires for the owner.
+    #[cold]
+    fn parked_page_deadline(&self) -> Option<u64> {
+        let judged = self.owner_message_time?;
+        self.parked_pages
+            .iter()
+            .filter_map(|page| match page {
+                Input::WorkPage { items, .. } => Some(items.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|item| item.claim.is_none())
+            .filter_map(|item| item.expiry)
+            .filter(|expiry| expiry.observed.domain == judged.domain)
+            .filter_map(|expiry| expiry.deadline().ok())
+            .filter(|deadline| *deadline > judged.tick)
+            .min()
+    }
+
+    /// Arms the wait for `parked_page_deadline`: the coordinator's instant
+    /// at which the session clock reaches it, from one reading of both.
+    #[cold]
+    fn arm_parked_page_expiry(&mut self) {
+        self.parked_page_due = self.parked_page_deadline().map(|deadline| {
+            let at = self.clock_now();
+            match self.clock.read() {
+                Ok(reading)
+                    if self
+                        .owner_message_time
+                        .is_some_and(|judged| judged.domain == reading.domain)
+                        && reading.tick < deadline =>
+                {
+                    at + Duration::from_nanos(deadline - reading.tick)
+                }
+                _ => at,
+            }
+        });
+    }
+
+    /// At `parked_page_due`: the pages go back to the ordinary lane, on a
+    /// message clock read for them, once the session clock has reached the
+    /// expiry (or left its domain); otherwise the wait is armed again.
+    #[cold]
+    fn take_up_expired_parked_pages(&mut self) {
+        let reached = match (self.parked_page_deadline(), self.clock.read()) {
+            (Some(deadline), Ok(reading)) => {
+                self.owner_message_time
+                    .is_none_or(|judged| judged.domain != reading.domain)
+                    || reading.tick >= deadline
+            }
+            _ => true,
+        };
+        if reached {
+            self.message_clock_needed = true;
+            self.unpark_pages();
+        } else {
+            self.arm_parked_page_expiry();
         }
     }
     /// An input the core handed back for want of capacity waits where it
@@ -5544,6 +5648,7 @@ impl Runtime<'_> {
                 } else {
                     self.parked_room = self.owner.work_page_room();
                     self.parked_pages.push(page);
+                    self.arm_parked_page_expiry();
                 }
             }
             // No order among these: the input waits aside for its release.

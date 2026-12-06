@@ -1,7 +1,7 @@
 //! The coordinator's obligations that hold at most one instant each, the
 //! scalar ones: receipt maintenance, the Will discovery, the retries of
-//! the Will barriers, the snapshot of a direct volatile store and the
-//! message-expiry sweep. Each instant is computed from the fields the
+//! the Will barriers, the snapshot of a direct volatile store, the
+//! message-expiry sweep and the expiry of a parked page's row. Each instant is computed from the fields the
 //! step that acts on it reads, so the wait after a pass ends when that
 //! step would act (`Runtime::wait_until`), and no tick has to find it.
 //!
@@ -32,15 +32,17 @@ pub(crate) enum Scalar {
     WillBarrier,
     DirectSnapshot,
     MessageExpiry,
+    ParkedPage,
 }
 
 impl Scalar {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Maintenance,
         Self::WillDiscovery,
         Self::WillBarrier,
         Self::DirectSnapshot,
         Self::MessageExpiry,
+        Self::ParkedPage,
     ];
 }
 
@@ -116,6 +118,8 @@ impl Runtime<'_> {
             Scalar::WillBarrier => self.will_barrier_due(now),
             Scalar::DirectSnapshot => self.writer.next_snapshot_due(),
             Scalar::MessageExpiry => self.message_expiry_due(now),
+            // `take_up_expired_parked_pages`, at the start of a drain.
+            Scalar::ParkedPage => self.parked_page_due,
         }
     }
 
@@ -135,6 +139,7 @@ impl Runtime<'_> {
                 .snapshot_state()
                 .and_then(|(last, interval, _)| last.checked_add(interval)),
             Scalar::MessageExpiry => self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP),
+            Scalar::ParkedPage => self.parked_page_due.or(Some(self.last_message_clock_sync)),
         }
     }
 
@@ -394,6 +399,34 @@ impl Runtime<'_> {
                     }
                 }
             }
+        }
+        // The expiry of a parked page's row: a page holding an unclaimed
+        // row that the owner's message clock has not seen expire owes it.
+        let judged = self.owner_message_time;
+        let expiring_row = self
+            .parked_pages
+            .iter()
+            .filter_map(|page| match page {
+                Input::WorkPage { items, .. } => Some(items.as_slice()),
+                _ => None,
+            })
+            .flatten()
+            .any(|item| {
+                item.claim.is_none()
+                    && item.expiry.is_some_and(|expiry| {
+                        judged.is_some_and(|judged| {
+                            expiry.observed.domain == judged.domain
+                                && expiry.state(judged).is_ok_and(|state| {
+                                    !matches!(
+                                        state,
+                                        mqttiumd_contract::message_expiry::ExpiryState::Expired
+                                    )
+                                })
+                        })
+                    })
+            });
+        if expiring_row {
+            owed.push((Scalar::ParkedPage, self.parked_page_due.unwrap_or(now)));
         }
         owed
     }
