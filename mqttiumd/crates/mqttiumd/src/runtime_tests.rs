@@ -11145,6 +11145,8 @@ mod peer_deadlines;
 mod ready_turns;
 #[path = "runtime_tests/scalar_maintenance.rs"]
 mod scalar_maintenance;
+#[path = "runtime_tests/scalar_snapshot.rs"]
+mod scalar_snapshot;
 #[path = "runtime_tests/scalar_waits.rs"]
 mod scalar_waits;
 #[path = "runtime_tests/scalar_will_barrier.rs"]
