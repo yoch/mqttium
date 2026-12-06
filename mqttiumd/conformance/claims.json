@@ -7751,8 +7751,11 @@
         "verdict": "weaker",
         "source": "audit:L15-CLAIMS2"
       },
-      "needs": "A",
-      "finding": "A broker that sets retire_code and leaves the transport open passes. The witness establishes an open connection, a full queue and an unqueued DISCONNECT, but reads only the peer-table state after refusal. Keep the queue guards and the original sender alive. Use the existing client socket to require passive EOF/reset under a deadline, before teardown, with no further client packet. runtime_tests/unemitted_refusal.rs:49,79,97, runtime.rs:3752,3771."
+      "finding": "A broker that sets retire_code and leaves the transport open passes. The witness establishes an open connection, a full queue and an unqueued DISCONNECT, but reads only the peer-table state after refusal. Keep the queue guards and the original sender alive. Use the existing client socket to require passive EOF/reset under a deadline, before teardown, with no further client packet. runtime_tests/unemitted_refusal.rs:49,79,97, runtime.rs:3752,3771.",
+      "fixed": {
+        "at": "6ff96a6f",
+        "excludes": "Excludes leaving the transport open when the refusal DISCONNECT (0x81) of a connected MQTT 5.0 peer finds its output full and is never queued: with the full output and the original sender kept and no further packet from the client, the client's end of the socket reads no byte and then EOF or reset, before the teardown."
+      }
     },
     {
       "version": "5.0",
