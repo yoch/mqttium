@@ -1176,7 +1176,9 @@ impl LogStore {
                 self.advance_rotation(true)?;
             }
         }
-        Ok(())
+        // A checkpoint is reported done only once every rename it made is
+        // durable: a promotion whose directory sync failed is not.
+        self.settle_directory()
     }
 
     /// Syncs the directory of the store if a failed sync left it due.
@@ -1826,9 +1828,14 @@ impl LogStore {
         self.encode_buf[tag_pos..tag_pos + FOOTER_TAG_LEN].copy_from_slice(&tag);
         let frame_len = self.encode_buf.len() as u64;
         let needed_end = prev_len.saturating_add(frame_len);
-        // Completing the rotation at the cap can leave a repair due: the
-        // frame, prepared for the file before it, is not written.
-        if self.rotation.is_some() && (!self.within_cap(needed_end) || self.repair.is_some()) {
+        // Completing the rotation at the cap can leave a repair due (the
+        // frame, prepared for the file before it, is not written) or the
+        // directory sync of the promotion due (settled first, as above).
+        if self.rotation.is_some()
+            && (!self.within_cap(needed_end)
+                || self.repair.is_some()
+                || self.settle_directory().is_err())
+        {
             self.encode_buf.clear();
             return Err(());
         }
