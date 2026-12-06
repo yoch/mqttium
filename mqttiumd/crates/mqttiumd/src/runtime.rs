@@ -61,6 +61,17 @@ const SESSION_EXPIRY_PER_TURN: usize = 4;
 const MESSAGE_EXPIRY_PAGE_SIZE: u32 = 4;
 // One FIFO with reserved capacity for accepted writer requests and due deadlines.
 const WRITER_INPUTS: usize = crate::writer::QUEUE;
+
+/// The reads of stored work admitted at once without delivery shards: one
+/// page permit each (`permits::Pool::Page`), inside the writer's reply
+/// storage, its complement left to the other answers.
+pub(super) const fn page_quota(in_flight: usize) -> usize {
+    if in_flight < WRITER_INPUTS - 1 {
+        in_flight
+    } else {
+        WRITER_INPUTS - 1
+    }
+}
 const DEADLINE_INPUTS: usize = 4;
 const ORDINARY_INPUTS: usize = 92;
 const OUTGOING_BINDINGS: usize = 128;
@@ -1330,6 +1341,17 @@ struct Runtime<'a> {
     session_cardinality_dirty: bool,
     last_session_cardinality: Option<[usize; 13]>,
     work_reads: ScopedSeqMap<EffectId, SessionId>,
+    /// The page permit of each read of stored work (K = 0), by the effect
+    /// of its `LoadWork`: taken before the core emitted the read, held
+    /// while the read waits in the outbox, at the writer, and while its
+    /// page is queued or parked, returned at the page's disposition
+    /// (`Runtime::dispose_page`).
+    page_permits: ScopedSeqMap<EffectId, crate::writer::ReplyPermit>,
+    /// The sessions whose read of stored work the core selected while no
+    /// page permit was free, each once, oldest first: one is offered its
+    /// work again for each permit returned (`Runtime::wake_page_waiters`).
+    page_waiters: VecDeque<SessionId>,
+    page_waiting: FlatSet<SessionId>,
     pending_work: VecDeque<SessionId>,
     pending_work_set: BTreeSet<SessionId>,
     queued_work_sessions: FlatSet<SessionId>,
@@ -2109,6 +2131,9 @@ impl Runtime<'_> {
                 pool.total(),
                 "{at}: {pool:?} permits: {free} free, {requests} in requests, {replies} in answers, {inputs} held by inputs"
             );
+            if pool == Pool::Page {
+                continue;
+            }
             let listed = self
                 .answer_permits
                 .iter()
@@ -2141,6 +2166,95 @@ impl Runtime<'_> {
             assert!(
                 queued >= held,
                 "{at}: {held} permits for the answer of {effect:?}, {queued} queued"
+            );
+        }
+        self.check_page_permits(at);
+    }
+
+    /// The conservation of the page permits (K = 0), checked at each
+    /// transition of a read of stored work (planning, dispatch, receipt,
+    /// park, disposition) and with the other pools: the permits free and
+    /// held make the pool's total; the coordinator lists each one held
+    /// (`page_permits`), no more than `page_quota` of them unless a test
+    /// lowered the limit meanwhile; a permit before its page names one
+    /// read, in the core's outbox or at the writer; a permit at its page
+    /// names one page, queued or parked; and every such read and page
+    /// holds one. Tests.
+    #[cfg(test)]
+    pub(super) fn check_page_permits(&self, at: &str) {
+        use crate::writer::permits::{Pool, Stage};
+        if self.shards.is_some() {
+            return;
+        }
+        let (free, [requests, replies, inputs]) = self.reply_pools.counts(Pool::Page);
+        assert_eq!(
+            free + requests + replies + inputs,
+            Pool::Page.total(),
+            "{at}: page permits: {free} free, {requests} before their page, {replies} in answers, {inputs} at their page"
+        );
+        assert_eq!(
+            requests + replies + inputs,
+            self.page_permits.len(),
+            "{at}: page permits held {}, listed {}",
+            requests + replies + inputs,
+            self.page_permits.len()
+        );
+        let outbox: Vec<EffectId> = self
+            .owner
+            .outbox()
+            .pending()
+            .filter(|effect| matches!(effect.effect(), Effect::LoadWork { .. }))
+            .map(mqttiumd_core::contract::effects::OwnedEffect::id)
+            .collect();
+        #[cfg(feature = "test-hooks")]
+        let held: Vec<EffectId> = self
+            .deferred_work
+            .iter()
+            .filter_map(|response| match response {
+                Response::Work { effect, .. } => Some(*effect),
+                _ => None,
+            })
+            .collect();
+        #[cfg(not(feature = "test-hooks"))]
+        let held: Vec<EffectId> = Vec::new();
+        let pages: Vec<EffectId> = self
+            .inputs
+            .all()
+            .chain(self.parked_pages.iter())
+            .chain(self.deferred_inputs.iter())
+            .chain(self.held_results.iter())
+            .filter_map(|input| match input {
+                Input::WorkPage { effect, .. } => Some(*effect),
+                _ => None,
+            })
+            .collect();
+        for (effect, permit) in self.page_permits.iter() {
+            let reads = outbox.iter().filter(|id| **id == effect).count()
+                + usize::from(self.work_reads.contains_key(&effect))
+                + held.iter().filter(|id| **id == effect).count();
+            let queued = pages.iter().filter(|id| **id == effect).count();
+            match permit.stage() {
+                Some(Stage::Request) => assert!(
+                    reads == 1 && queued == 0,
+                    "{at}: the permit of the read {effect:?} names {reads} reads and {queued} pages"
+                ),
+                Some(Stage::Input) => assert!(
+                    reads == 0 && queued == 1,
+                    "{at}: the permit of the page {effect:?} names {reads} reads and {queued} pages"
+                ),
+                stage => panic!("{at}: the page permit of {effect:?} at {stage:?}"),
+            }
+        }
+        for effect in outbox
+            .iter()
+            .copied()
+            .chain(self.work_reads.keys())
+            .chain(held.iter().copied())
+            .chain(pages.iter().copied())
+        {
+            assert!(
+                self.page_permits.contains_key(&effect),
+                "{at}: the read or page {effect:?} holds no page permit"
             );
         }
     }
@@ -4203,6 +4317,9 @@ impl Runtime<'_> {
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
         );
         self.queued_work_sessions.remove(&retired);
+        if self.page_waiting.remove(&retired) {
+            self.page_waiters.retain(|s| *s != retired);
+        }
         self.retain_deferred(
             |input| !matches!(input, Input::WorkAvailable { session } if *session == retired),
         );
@@ -4292,6 +4409,11 @@ impl Runtime<'_> {
         let mut clock_read = false;
         if !self.parked_pages.is_empty() {
             self.take_up_expired_parked_pages(self.clock_now());
+        }
+        // A permit free while a session waits for one (returned outside a
+        // disposition, or a limit raised): the session is offered its work.
+        if !self.page_waiters.is_empty() {
+            self.wake_page_waiters();
         }
         // An input released from aside is taken back by the first round:
         // work of this drain like the queued ones.
@@ -4510,6 +4632,12 @@ impl Runtime<'_> {
                         }
                         _ => None,
                     }
+                };
+                // A page of stored work, whose permit returns at its
+                // disposition (K = 0).
+                let page_effect = match &*input {
+                    Input::WorkPage { effect, .. } if self.shards.is_none() => Some(*effect),
+                    _ => None,
                 };
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
@@ -4920,6 +5048,20 @@ impl Runtime<'_> {
                 };
                 #[cfg(not(test))]
                 let forced: Option<(Resource, WakeCondition)> = None;
+                // Without delivery shards a read of stored work is admitted
+                // before the core may emit it: the step takes the page
+                // permit first, or the core hands the notification back
+                // before any effect (`Owner::set_page_reads_admitted`).
+                let offers_work = self.shards.is_none()
+                    && forced.is_none()
+                    && matches!(input_slot, Some(Input::WorkAvailable { .. }));
+                let page_grant = if offers_work {
+                    let grant = self.take_page_permit();
+                    self.owner.set_page_reads_admitted(grant.is_some());
+                    grant
+                } else {
+                    None
+                };
                 let step_outcome = if let Some((resource, wake)) = forced {
                     mqttiumd_core::owner::StepResult::NeedCapacity {
                         need: mqttiumd_contract::capacity::CapacityNeed {
@@ -5042,9 +5184,23 @@ impl Runtime<'_> {
                 if let Some(input) = traced_input {
                     self.trace_selection(input, format!("{step_outcome:?}"));
                 }
+                // Read at once: a nested step replaces the owner's hints.
+                let page_refused = offers_work && self.owner.last_step_page_refused();
+                if offers_work {
+                    if let Some(grant) = page_grant
+                        && let Some(read) = self.owner.last_page_read()
+                    {
+                        self.page_permits.insert(read, grant);
+                    }
+                    #[cfg(test)]
+                    self.check_page_permits("page planning");
+                }
                 match step_outcome {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
+                        if let Some(effect) = page_effect {
+                            self.dispose_page(effect);
+                        }
                         if let Some(effect) = answer_effect {
                             self.dispose_answer(effect);
                             #[cfg(test)]
@@ -5133,6 +5289,13 @@ impl Runtime<'_> {
                         let input = input_slot.take().expect("input retained on NeedCapacity");
                         if need.resource == Resource::Work {
                             return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
+                        }
+                        // A read of stored work with no page permit free:
+                        // its session waits for one, the notification
+                        // handed back whole (nothing was published).
+                        if page_refused && let Input::WorkAvailable { session } = input {
+                            self.await_page_permit(session);
+                            continue;
                         }
                         self.last_refusal = Some(need.resource);
                         // A full receipt window asks for the collection that
@@ -5918,6 +6081,8 @@ impl Runtime<'_> {
                     self.parked_room = self.owner.work_page_room();
                     self.parked_pages.push(page);
                     self.arm_parked_page_expiry(None);
+                    #[cfg(test)]
+                    self.check_page_permits("page park");
                 }
             }
             // No order among these: the input waits aside for its release.
@@ -6200,6 +6365,8 @@ impl Runtime<'_> {
         }
         self.session_cardinality_dirty = true;
         self.emit_session_cardinality()?;
+        #[cfg(test)]
+        self.check_page_permits("dispatch");
         Ok(report.accepted + retried)
     }
     fn apply_control_response(&mut self, response: ControlResponse) -> Result<(), Failure> {
@@ -6578,9 +6745,14 @@ impl Runtime<'_> {
                         if self.work_reads.remove(&effect) != Some(session) {
                             return Err(Failure::plain("uncorrelated_work_page"));
                         }
+                        // The page holds the permit its read took.
+                        if let Some(permit) = self.page_permits.get_mut(&effect) {
+                            permit.advance(crate::writer::permits::Stage::Input);
+                        }
                         let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
                         self.session_cardinality_dirty = true;
                         if !self.session_ids.contains(&session) {
+                            self.dispose_page(effect);
                             self.events
                                 .emit(
                                     "work_page_ignored",
@@ -6624,6 +6796,10 @@ impl Runtime<'_> {
             Ok(())
         })();
         self.scratch_responses = responses;
+        #[cfg(test)]
+        if apply_res.is_ok() {
+            self.check_page_permits("receipt");
+        }
         apply_res
     }
     fn notify_work(&mut self, session: SessionId) -> Result<(), Failure> {
@@ -6703,6 +6879,7 @@ impl Runtime<'_> {
             let held_page = false;
             let woken = held_page
                 || self.pending_work.contains(&session)
+                || self.page_waiting.contains(&session)
                 || self.work_reads.values().any(|s| *s == session)
                 || self
                     .parked_pages
@@ -6760,6 +6937,56 @@ impl Runtime<'_> {
             self.pending_work.push_back(session);
         }
     }
+    /// The page permit of the read of stored work that the next step of
+    /// `Input::WorkAvailable` may emit (K = 0): taken before the step, so
+    /// that the read is charged from its planning on; none while
+    /// `page_quota` permits are held.
+    fn take_page_permit(&self) -> Option<crate::writer::ReplyPermit> {
+        use crate::writer::permits::Pool;
+        let held = Pool::Page.total() - self.reply_pools.free(Pool::Page);
+        if held >= page_quota(self.limits.in_flight) {
+            return None;
+        }
+        self.reply_pools.take(Pool::Page, None)
+    }
+
+    /// The core selected a read of `session`'s stored work while no page
+    /// permit was free: the session waits for one, once whatever it asks.
+    /// Its other work is not held back: a step that names it offers its
+    /// work again, and the core plans what needs no read.
+    fn await_page_permit(&mut self, session: SessionId) {
+        if self.page_waiting.insert(session) {
+            self.page_waiters.push_back(session);
+        }
+    }
+
+    /// The page of `effect` is disposed of (applied, discarded as stale or
+    /// ignored for a retired session): its permit returns, and a session
+    /// that waits for one is offered its work again.
+    fn dispose_page(&mut self, effect: EffectId) {
+        if self.page_permits.remove(&effect).is_some() && !self.page_waiters.is_empty() {
+            self.wake_page_waiters();
+        }
+        #[cfg(test)]
+        self.check_page_permits("page disposition");
+    }
+
+    /// Offers their work again to as many waiting sessions as reads may be
+    /// admitted now, the oldest first.
+    fn wake_page_waiters(&mut self) {
+        use crate::writer::permits::Pool;
+        let held = Pool::Page.total() - self.reply_pools.free(Pool::Page);
+        let mut room = page_quota(self.limits.in_flight).saturating_sub(held);
+        while room > 0 {
+            let Some(session) = self.page_waiters.pop_front() else {
+                break;
+            };
+            self.page_waiting.remove(&session);
+            self.queue_work(session);
+            room -= 1;
+        }
+    }
+
     fn drain_pending_work(&mut self) {
         while self.ordinary_room() != 0 {
             let Some(session) = self.pending_work.pop_front() else {
@@ -9340,9 +9567,13 @@ impl Runtime<'_> {
                 if self.work_reads.remove(&effect) != Some(session) {
                     return Err(Failure::plain("uncorrelated_work_page"));
                 }
+                if let Some(permit) = self.page_permits.get_mut(&effect) {
+                    permit.advance(crate::writer::permits::Stage::Input);
+                }
                 let page = result.map_err(|e| Failure::read(e, ReadPhase::Work))?;
                 self.session_cardinality_dirty = true;
                 if !self.session_ids.contains(&session) {
+                    self.dispose_page(effect);
                     self.events
                         .emit(
                             "work_page_ignored",

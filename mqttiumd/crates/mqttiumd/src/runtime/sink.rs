@@ -12,16 +12,27 @@ impl Sink<'_, '_> {
         self.terminal_inputs.push_back(input);
     }
 
+    /// Whether the writer's reply storage has room for the answer of a
+    /// request other than a read of stored work. Without delivery shards
+    /// the pages' share (`page_quota`) is reserved whole: their reads are
+    /// prepaid before the core emits them (`Runtime::take_page_permit`),
+    /// and the other answers keep the rest.
     fn writer_reply_room(&mut self) -> bool {
-        let pending =
-            self.inflight.len() + self.work_reads.len() + usize::from(self.will_reads.is_some());
+        let pages = if self.shards_active {
+            self.work_reads.len()
+        } else {
+            page_quota(self.limits.in_flight)
+        };
+        let pending = self.inflight.len() + pages + usize::from(self.will_reads.is_some());
         if self.inputs.total() + pending < WRITER_INPUTS {
             return true;
         }
         let queued = *self.queued_writer_replies.get_or_insert_with(|| {
             self.inputs
                 .all()
-                .filter(|input| Runtime::writer_input(input))
+                .filter(|input| {
+                    Runtime::writer_input(input) && !matches!(input, Input::WorkPage { .. })
+                })
                 .count()
         });
         queued + pending < WRITER_INPUTS
@@ -1477,7 +1488,13 @@ impl Sink<'_, '_> {
                 }
             }
             Effect::LoadWork { session, .. } => {
-                if self.work_reads.len() >= self.limits.in_flight || !self.writer_reply_room() {
+                // Without delivery shards the read is prepaid: its page
+                // permit was taken before the core emitted it, so no room
+                // refuses it here, where a refusal would stop the outbox
+                // ahead of the command that frees the payload cache.
+                if self.shards_active
+                    && (self.work_reads.len() >= self.limits.in_flight || !self.writer_reply_room())
+                {
                     return refused(effect, SubmitBlock::InFlightLimit);
                 }
                 let session = *session;
