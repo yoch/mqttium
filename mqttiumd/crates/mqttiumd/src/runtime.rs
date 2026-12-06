@@ -230,6 +230,31 @@ const CAPACITY_WAIT: Duration = Duration::from_secs(5);
 /// first pass that found one unwritten.
 const COUNTERS_INTERVAL: Duration = Duration::from_secs(1);
 const MESSAGE_EXPIRY_RETRIES: u8 = 3;
+/// A resource whose answer the owner disposes of, reserved before the
+/// effect that asks for it is emitted (`Runtime::check_reservations`).
+/// Tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Reserved {
+    /// The answer of a lifecycle or Will `Persist`.
+    Persist,
+}
+
+#[cfg(test)]
+impl Reserved {
+    const ALL: [Self; 1] = [Self::Persist];
+}
+
+/// One quota of a `Reserved` resource: the effects queued in the box that
+/// will take a charge, the charges held, and their bound. Tests.
+#[cfg(test)]
+struct Quota {
+    name: &'static str,
+    queued: usize,
+    held: usize,
+    total: usize,
+}
+
 #[cfg(test)]
 thread_local! {
     /// Whether the core of this thread's coordinator emits resolutions
@@ -1330,6 +1355,11 @@ struct Runtime<'a> {
     /// The permits of the answers queued as inputs, by effect, each
     /// returned at its input's disposition.
     answer_permits: Vec<(EffectId, crate::writer::ReplyPermit)>,
+    /// An input waits for room for the answer of a lifecycle or Will
+    /// request (`Owner::set_persist_room`, `Owner::set_resolution_room`):
+    /// the next disposition of such an answer takes the refused inputs of
+    /// every lane back.
+    lifecycle_room_waits: bool,
     /// `ControlResponse::Barrier` answers received (shutdown only).
     control_barriers_answered: u64,
     scratch_lifecycle_ops: Vec<OperationId>,
@@ -2088,7 +2118,7 @@ impl Runtime<'_> {
 
     /// The disposition of the answer of `effect` (applied, absorbed or
     /// discarded): one of its permits returns, a duplicate's first.
-    fn dispose_answer(&mut self, effect: EffectId) {
+    fn dispose_answer(&mut self, effect: EffectId) -> Result<(), Failure> {
         let mut found = None;
         for (index, (id, permit)) in self.answer_permits.iter().enumerate() {
             if *id == effect {
@@ -2103,13 +2133,86 @@ impl Runtime<'_> {
         }
         if let Some(index) = found {
             let (_, permit) = self.answer_permits.swap_remove(index);
+            let pool = permit.pool();
+            drop(permit);
             // The room of a resolution's answer: the deadlines handed back
             // for want of it are taken up again.
-            if permit.pool() == Some(crate::writer::permits::Pool::Resolve) {
+            if pool == Some(crate::writer::permits::Pool::Resolve) {
                 self.control_inputs.forget_refusals();
             }
-            drop(permit);
+            // The room of a lifecycle or Will `Persist`'s answer, returned
+            // here or (a terminal resolution's) to the lifecycle credits at
+            // its read: the inputs handed back for want of it are taken up
+            // again, in their lanes (an open or a Will page aside, an end or
+            // a close in the closing lane, an expiry, a deadline or a
+            // lifecycle answer in the control lane).
+            if self.lifecycle_room_waits
+                && matches!(
+                    pool,
+                    Some(
+                        crate::writer::permits::Pool::Persist
+                            | crate::writer::permits::Pool::Resolve
+                    )
+                )
+            {
+                self.lifecycle_room_waits = false;
+                self.control_inputs.forget_refusals();
+                self.closing_inputs.forget_refusals();
+                self.expiry_inputs.forget_refusals();
+                self.releases.resource("lifecycle answer disposed")?;
+            }
         }
+        Ok(())
+    }
+
+    /// The pool of the permit the disposition of the answer of `effect`
+    /// returns (`dispose_answer`): a duplicate's first.
+    fn disposed_pool(&self, effect: EffectId) -> Option<crate::writer::permits::Pool> {
+        let mut found = None;
+        for (id, permit) in &self.answer_permits {
+            if *id == effect {
+                let pool = permit.pool();
+                if pool == Some(crate::writer::permits::Pool::Duplicate) {
+                    return pool;
+                }
+                found = found.or(pool);
+            }
+        }
+        found
+    }
+
+    /// The room for the `Persist`s of lifecycle and Will operations the
+    /// core may emit in the step of `input` (`Owner::set_persist_room`):
+    /// the free Persist permits and lifecycle credits, the smaller, with
+    /// the permit the step returns if it disposes of a `Persist`'s answer
+    /// (`answer`): a follow-up of that answer reuses it, dispatched after
+    /// the disposition.
+    fn persist_room(&self, answer: Option<EffectId>) -> mqttiumd_core::owner::PersistRoom {
+        use crate::writer::permits::Pool;
+        let own = answer.is_some_and(|effect| self.disposed_pool(effect) == Some(Pool::Persist));
+        let permits = self.reply_pools.free(Pool::Persist) + usize::from(own);
+        let credits = LIFECYCLE_IN_FLIGHT.saturating_sub(self.lifecycle_inflight.len());
+        mqttiumd_core::owner::PersistRoom {
+            free: permits.min(credits),
+        }
+    }
+
+    /// Whether the step of `input`, unless it is an answer of the store
+    /// that holds a reply permit, may emit a lifecycle or Will `Persist`.
+    fn may_persist_lifecycle(input: &Input) -> bool {
+        matches!(
+            input,
+            Input::OpenSession { .. }
+                | Input::OpenSessionAt { .. }
+                | Input::OpenSessionWillAt { .. }
+                | Input::EndSessionWill { .. }
+                | Input::EndSession { .. }
+                | Input::DetachSession { .. }
+                | Input::ExpireSession { .. }
+                | Input::ConnectionClosed { .. }
+                | Input::WillPage { .. }
+                | Input::Deadline { .. }
+        )
     }
 
     /// The conservation of the reply permits, checked at a read, a refusal,
@@ -2161,6 +2264,52 @@ impl Runtime<'_> {
                 queued >= held,
                 "{at}: {held} permits for the answer of {effect:?}, {queued} queued"
             );
+        }
+    }
+
+    /// Every effect in the box whose answer the owner disposes of was
+    /// reserved before its emission: per resource and quota, the effects
+    /// queued in the box plus the charges held stay within the quota.
+    /// Tests.
+    #[cfg(test)]
+    pub(super) fn check_reservations(&self, at: &str) {
+        for resource in Reserved::ALL {
+            for quota in self.reservations(resource) {
+                assert!(
+                    quota.queued + quota.held <= quota.total,
+                    "{at}: {resource:?} {}: {} queued in the box, {} held, quota {}",
+                    quota.name,
+                    quota.queued,
+                    quota.held,
+                    quota.total
+                );
+            }
+        }
+    }
+
+    /// The quotas of `resource` as they stand (`check_reservations`).
+    #[cfg(test)]
+    fn reservations(&self, resource: Reserved) -> Vec<Quota> {
+        use crate::writer::permits::Pool;
+        match resource {
+            Reserved::Persist => {
+                let queued = self.owner.outbox().control_persists();
+                let (_, [requests, replies, inputs]) = self.reply_pools.counts(Pool::Persist);
+                vec![
+                    Quota {
+                        name: "permits",
+                        queued,
+                        held: requests + replies + inputs,
+                        total: Pool::Persist.total(),
+                    },
+                    Quota {
+                        name: "lifecycle credits",
+                        queued,
+                        held: self.lifecycle_inflight.len(),
+                        total: LIFECYCLE_IN_FLIGHT,
+                    },
+                ]
+            }
         }
     }
 
@@ -4549,6 +4698,12 @@ impl Runtime<'_> {
                         self.reply_pools.resolution_room()
                     });
                 }
+                // And so may it a lifecycle or Will `Persist`, as may the
+                // other lifecycle inputs.
+                if answer_effect.is_some() || Self::may_persist_lifecycle(input) {
+                    self.owner
+                        .set_persist_room(self.persist_room(answer_effect));
+                }
                 let mut wakes_business = false;
                 let mut collected: Option<(ReceiptCollection, ReceiptClosure, u16, u64, bool)> =
                     None;
@@ -5084,7 +5239,7 @@ impl Runtime<'_> {
                     mqttiumd_core::owner::StepResult::Applied { .. } => {
                         applied = true;
                         if let Some(effect) = answer_effect {
-                            self.dispose_answer(effect);
+                            self.dispose_answer(effect)?;
                             #[cfg(test)]
                             self.check_reply_permits("disposition");
                         }
@@ -5176,6 +5331,13 @@ impl Runtime<'_> {
                             return Err(self.work_grant_exceeded(&input, work_limit, need.amount));
                         }
                         self.last_refusal = Some(need.resource);
+                        // No room for the answer of a lifecycle or Will
+                        // request: the disposition of one takes it back.
+                        if need.resource == Resource::ResultSlots
+                            && need.wake == WakeCondition::ResourceReleased
+                        {
+                            self.lifecycle_room_waits = true;
+                        }
                         // A full receipt window asks for the collection that
                         // frees it (a store that keeps no receipts has none);
                         // a packet asks for it where it is deferred. So does
@@ -6068,6 +6230,8 @@ impl Runtime<'_> {
     }
 
     fn dispatch_returning_accepted(&mut self) -> Result<usize, Failure> {
+        #[cfg(test)]
+        self.check_reservations("dispatch");
         #[cfg(not(feature = "test-hooks"))]
         if self.owner.outbox_is_empty() && self.retained_output.is_empty() {
             return Ok(0);

@@ -118,8 +118,8 @@ impl ReplyPools {
         })
     }
 
-    /// The permits of `pool` not taken (tests).
-    #[cfg(test)]
+    /// The permits of `pool` not taken. A permit returned while this
+    /// reads may be missed, never counted twice.
     pub(crate) fn free(&self, pool: Pool) -> usize {
         self.free[pool.index()].load(Ordering::Acquire)
     }

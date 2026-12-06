@@ -936,37 +936,43 @@ struct ControlCounts {
     receipt: u32,
     session: u32,
     will: u32,
+    /// The lifecycle and Will `Persist`s, of either kind above.
+    persist: u32,
 }
 
 impl ControlCounts {
-    fn classify(effect: &Effect) -> (bool, bool, bool) {
+    /// Receipt, session and Will control, and whether it is a lifecycle or
+    /// Will `Persist`.
+    fn classify(effect: &Effect) -> (bool, bool, bool, bool) {
         match effect {
-            Effect::CollectReceipts { .. } => (true, false, false),
+            Effect::CollectReceipts { .. } => (true, false, false, false),
             Effect::CloseConnection { .. }
             | Effect::SessionChanged { .. }
-            | Effect::SessionRefused { .. } => (false, true, false),
-            Effect::LoadWills { .. } => (false, false, true),
+            | Effect::SessionRefused { .. } => (false, true, false, false),
+            Effect::LoadWills { .. } => (false, false, true, false),
             Effect::Persist { command } => match command.recipe.get() {
-                crate::command::Recipe::SessionLifecycle(_) => (false, true, false),
-                crate::command::Recipe::WillPublication(_) => (false, false, true),
-                _ => (false, false, false),
+                crate::command::Recipe::SessionLifecycle(_) => (false, true, false, true),
+                crate::command::Recipe::WillPublication(_) => (false, false, true, true),
+                _ => (false, false, false, false),
             },
-            _ => (false, false, false),
+            _ => (false, false, false, false),
         }
     }
 
     fn add(&mut self, effect: &Effect) {
-        let (r, s, w) = Self::classify(effect);
+        let (r, s, w, p) = Self::classify(effect);
         self.receipt += u32::from(r);
         self.session += u32::from(s);
         self.will += u32::from(w);
+        self.persist += u32::from(p);
     }
 
     fn sub(&mut self, effect: &Effect) {
-        let (r, s, w) = Self::classify(effect);
+        let (r, s, w, p) = Self::classify(effect);
         self.receipt -= u32::from(r);
         self.session -= u32::from(s);
         self.will -= u32::from(w);
+        self.persist -= u32::from(p);
     }
 }
 
@@ -1034,6 +1040,13 @@ impl Outbox {
     #[must_use]
     pub fn has_will_control(&self) -> bool {
         self.controls.will != 0
+    }
+
+    /// The lifecycle and Will `Persist`s the box holds, not yet accepted
+    /// by an adapter.
+    #[must_use]
+    pub fn control_persists(&self) -> usize {
+        self.controls.persist as usize
     }
 
     fn pop_front_tracked(&mut self) -> Option<OwnedEffect> {

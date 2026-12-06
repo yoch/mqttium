@@ -71,7 +71,7 @@ mod shard;
 mod will;
 pub use deliveries::{OUTGOING_PI_BITMAP_BITS, outgoing_pi_candidate_limit};
 pub use pubsub::{MAX_OUTGOING_WINDOW, QOS0_CONSUMED_WINDOW, QOS0_WINDOW};
-pub use sessions::{PROMPT_OPEN_RESOLUTIONS, ResolutionRoom, SessionStatus};
+pub use sessions::{PROMPT_OPEN_RESOLUTIONS, PersistRoom, ResolutionRoom, SessionStatus};
 pub use shard::{
     DelegatedClaim, DelegatedInlineBatch, DelegatedQos0Batch, DelegatedQos0Target,
     InlineClaimOracle, ShardAckProgress, ShardLimits, ShardStepOutcome,
@@ -1294,6 +1294,9 @@ pub struct Owner {
     /// The adapter's room for the answers of lifecycle and Will
     /// resolutions, as it last said (`set_resolution_room`).
     resolution_room: ResolutionRoom,
+    /// The adapter's room for the `Persist`s of lifecycle and Will
+    /// operations, as it last said (`set_persist_room`).
+    persist_room: PersistRoom,
     pubsub: pubsub::State,
     receipts: receipts::State,
     wills: will::State,
@@ -1539,6 +1542,7 @@ impl Owner {
             open_resolution_delay: config.resolution_delay,
             persist_answered_on_accept: false,
             resolution_room: ResolutionRoom::UNBOUNDED,
+            persist_room: PersistRoom::UNBOUNDED,
             pubsub,
             receipts,
             wills: will::State::new(),
@@ -1600,6 +1604,14 @@ impl Owner {
     /// box for room that only later effects of the box can return.
     pub fn set_resolution_room(&mut self, room: ResolutionRoom) {
         self.resolution_room = room;
+    }
+
+    /// Sets the adapter's room for the `Persist`s of lifecycle and Will
+    /// operations, before a step that may emit one: such a `Persist` is
+    /// emitted only with room for its answer, so that none waits in the
+    /// box for room that only later effects of the box can return.
+    pub fn set_persist_room(&mut self, room: PersistRoom) {
+        self.persist_room = room;
     }
 
     /// The box of the owner. It is always present: a renewal replaces it

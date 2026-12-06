@@ -76,6 +76,36 @@ pub(super) fn no_resolution_room() -> Stop {
     })
 }
 
+/// The adapter's room for the `Persist`s of lifecycle and Will operations,
+/// as it stands before a step (`Owner::set_persist_room`). The adapter
+/// takes the room of a `Persist`'s answer when it accepts the `Persist`
+/// and returns it once the answer is disposed of; a `Persist` it cannot
+/// admit waits in the box, and with it every control and effect the box
+/// holds behind it, among which the session changes whose answers would
+/// return that room. So a lifecycle or Will `Persist` is emitted only when
+/// the room left, less those already waiting in the box, admits it: a
+/// step that finds none is handed back and taken up again once an answer
+/// of a lifecycle or Will operation is disposed of. The room the adapter
+/// gives for the step that disposes of a `Persist`'s answer includes that
+/// answer's own: a follow-up of the answer (the close of an open whose
+/// connection ended, or of the session a refused takeover left) reuses it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PersistRoom {
+    /// The `Persist`s the adapter can admit after the step.
+    pub free: usize,
+}
+
+impl PersistRoom {
+    /// No bound: an adapter that says nothing admits every `Persist`.
+    pub const UNBOUNDED: Self = Self { free: usize::MAX };
+}
+
+/// A step whose lifecycle or Will `Persist` finds no room for its answer:
+/// it waits for an answer to be disposed of.
+pub(super) fn no_persist_room() -> Stop {
+    no_resolution_room()
+}
+
 /// The one prompt resolution a session open may have (ADR 0071): either
 /// its first deadline, which falls after the open resolution delay, or an
 /// undecided answer, whichever comes first, spends it when a place among
@@ -215,6 +245,32 @@ impl Owner {
             .filter(|held| **held == Some(operation))
             .count();
         waiting < room.free && held + own < room.per_operation
+    }
+    /// Whether a lifecycle or Will `Persist` finds room for its answer
+    /// beside those already waiting in the box or drafted in this step
+    /// (`PersistRoom`).
+    pub(super) fn persist_admitted(&self, draft: &Draft) -> bool {
+        let free = self.persist_room.free;
+        if free == usize::MAX {
+            return true;
+        }
+        let drafted = draft
+            .effects
+            .items
+            .iter()
+            .take(draft.effects.count)
+            .flatten()
+            .filter(|effect| {
+                matches!(
+                    effect.effect(),
+                    Effect::Persist { command } if matches!(
+                        command.recipe.get(),
+                        Recipe::SessionLifecycle(_) | Recipe::WillPublication(_)
+                    )
+                )
+            })
+            .count();
+        self.outbox.control_persists() + drafted < free
     }
     pub(super) fn session_metadata_valid(
         &self,
@@ -364,6 +420,9 @@ impl Owner {
         creates_session: bool,
         draft: &mut Draft,
     ) -> Result<Flight, Stop> {
+        if !self.persist_admitted(draft) {
+            return Err(no_persist_room());
+        }
         let operation = self.operation(draft)?;
         let opens = matches!(
             action,
@@ -2323,6 +2382,118 @@ mod tests {
                 assert_eq!(owner.route_by_key, by_key);
             }
         }
+    }
+    /// A lifecycle `Persist` is emitted only with room for its answer
+    /// (`PersistRoom`), beside those already waiting in the box: an open
+    /// that finds none is handed back, nothing drawn, and waits for the
+    /// disposition of an answer.
+    #[test]
+    fn a_lifecycle_persist_is_emitted_only_with_room_for_its_answer() {
+        let mut owner = prompt_world(4);
+        let open = |n: u64, name: &[u8]| Input::OpenSession {
+            connection: ConnectionGeneration::new(n),
+            client_id: bytes(name),
+            clean_start: false,
+            expiry: SessionExpiry::Never,
+        };
+        owner.set_persist_room(PersistRoom { free: 0 });
+        let counters = owner.counters;
+        let outcome = owner.step_checked(open(1, b"first"), TURN);
+        let StepOutcome::NeedCapacity { input, need, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            (need.resource, need.wake),
+            (Resource::ResultSlots, WakeCondition::ResourceReleased)
+        );
+        assert_eq!(owner.counters, counters, "persist_refusal_drew_an_identity");
+        assert!(owner.lifecycle.is_empty() && owner.outbox.is_empty());
+        // Room for one answer: the open is emitted; a second one, batch-safe,
+        // waits while the first's `Persist` waits in the box.
+        owner.set_persist_room(PersistRoom { free: 1 });
+        let outcome = owner.step_checked(input, TURN);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.outbox.control_persists(), 1);
+        let outcome = owner.step_checked(open(2, b"second"), TURN);
+        assert!(
+            matches!(outcome, StepOutcome::NeedCapacity { need, .. } if need.wake == WakeCondition::ResourceReleased),
+            "{outcome:?}"
+        );
+        owner.set_persist_room(PersistRoom { free: 2 });
+        let outcome = owner.step_checked(open(2, b"second"), TURN);
+        assert!(
+            matches!(outcome, StepOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.outbox.control_persists(), 2);
+    }
+    /// The follow-up of a refused takeover, the close of the disconnected
+    /// ephemeral session, reuses the room its own answer's disposition
+    /// returns: with that room alone, which the adapter counts for the step
+    /// of that answer, the answer is applied and the close emitted; with
+    /// none, the answer is handed back and nothing is applied.
+    #[test]
+    fn a_refused_takeovers_close_reuses_the_room_of_its_own_answer() {
+        let mut owner = world();
+        let first = submit(&mut owner, 1, b"ephemeral", SessionExpiry::OnDisconnect);
+        let (opened_by, _) = known(&mut owner, &first, opened(1, SessionExpiry::OnDisconnect));
+        let _ = submit(&mut owner, 2, b"ephemeral", SessionExpiry::Never);
+        let flight = owner.lifecycle.first().unwrap().clone();
+        let refusal = || Input::StoreResult {
+            effect: flight.in_flight.answers.persist_id(),
+            operation: flight.command.operation,
+            reply: StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced)),
+        };
+        owner.set_persist_room(PersistRoom { free: 0 });
+        let outcome = owner.step_checked(refusal(), TURN);
+        assert!(
+            matches!(outcome, StepOutcome::NeedCapacity { need, .. } if need.wake == WakeCondition::ResourceReleased),
+            "{outcome:?}"
+        );
+        assert_eq!(owner.lifecycle.len(), 1);
+        assert_eq!(
+            owner.lifecycle[0].command.operation,
+            flight.command.operation
+        );
+        owner.set_persist_room(PersistRoom { free: 1 });
+        let effects = apply(&mut owner, refusal());
+        assert!(effects.iter().any(|(_, e)| matches!(e, Effect::Persist { command } if matches!(command.recipe.get(), Recipe::SessionLifecycle(SessionLifecycle { action: SessionAction::Close { guard, .. }, .. }) if guard.session == SessionId::new(1) && guard.opened_by == Some(opened_by)))), "refused_takeover_close_not_emitted");
+    }
+    /// The follow-up of an ephemeral open whose transport closed before its
+    /// answer, the close of the session it opened, reuses the room of that
+    /// answer in the same way.
+    #[test]
+    fn a_closed_opens_close_reuses_the_room_of_its_own_answer() {
+        let mut owner = world();
+        let _ = submit(&mut owner, 1, b"ephemeral", SessionExpiry::OnDisconnect);
+        let _ = apply(
+            &mut owner,
+            Input::ConnectionClosed {
+                connection: ConnectionGeneration::new(1),
+            },
+        );
+        let flight = owner.lifecycle.first().unwrap().clone();
+        assert!(flight.connection_closed);
+        let committed = || Input::StoreResult {
+            effect: flight.in_flight.answers.persist_id(),
+            operation: flight.command.operation,
+            reply: StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+                opened(1, SessionExpiry::OnDisconnect),
+            ))),
+        };
+        owner.set_persist_room(PersistRoom { free: 0 });
+        let outcome = owner.step_checked(committed(), TURN);
+        assert!(
+            matches!(outcome, StepOutcome::NeedCapacity { need, .. } if need.wake == WakeCondition::ResourceReleased),
+            "{outcome:?}"
+        );
+        assert!(owner.sessions.is_empty(), "the refused answer was applied");
+        owner.set_persist_room(PersistRoom { free: 1 });
+        let effects = apply(&mut owner, committed());
+        assert!(effects.iter().any(|(_, e)| matches!(e, Effect::Persist { command } if matches!(command.recipe.get(), Recipe::SessionLifecycle(SessionLifecycle { action: SessionAction::Close { guard, .. }, .. }) if guard.session == SessionId::new(1) && guard.opened_by == Some(flight.command.operation)))), "closed_open_close_not_emitted");
     }
     #[test]
     fn a_new_ephemeral_session_ends_and_releases_the_owner_slot() {

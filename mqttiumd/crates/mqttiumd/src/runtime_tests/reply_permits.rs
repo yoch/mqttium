@@ -98,7 +98,7 @@ fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
 fn drop_held_answers(runtime: &mut Runtime<'_>) {
     for held in std::mem::take(&mut runtime.held_results) {
         if let Input::StoreResult { effect, .. } | Input::ReceiptsCollected { effect, .. } = held {
-            runtime.dispose_answer(effect);
+            runtime.dispose_answer(effect).unwrap();
         }
     }
 }
@@ -559,6 +559,16 @@ fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode
         let persist_free = runtime
             .reply_pools
             .free(crate::writer::permits::Pool::Persist);
+        // The room the step of a retained open answer gives the core is the
+        // permit its own disposition returns: a follow-up reuses it.
+        let answer = runtime.control_inputs.iter().find_map(|input| match input {
+            Input::StoreResult { effect, .. } => Some(*effect),
+            _ => None,
+        });
+        let rooms = (
+            runtime.persist_room(None).free,
+            runtime.persist_room(answer).free,
+        );
         // The Will's page is taken up behind the sixteen opens.
         runtime.inputs.push_back(page);
         round(runtime, Instant::now());
@@ -606,6 +616,11 @@ fn a_refused_will_persist_does_not_fence_the_answers_that_return_its_permit(mode
         assert_eq!(
             persist_free, 0,
             "{mode:?}: the Persist permits were not all held"
+        );
+        assert_eq!(
+            rooms,
+            (0, 1),
+            "{mode:?}: the room of a step, without and with its own answer"
         );
         assert!(filled, "{mode:?}: the PINGRESPs did not fill the box");
         assert!(

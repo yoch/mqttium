@@ -261,6 +261,11 @@ impl Owner {
             Err(super::routing::Refusal::Capacity) => return defer(WillDeferredReason::Fanout),
             Err(super::routing::Refusal::Revision) => return Err(IMPOSSIBLE),
         };
+        // No room for the answer of its `Persist`: the page waits for an
+        // answer of a lifecycle or Will operation to be disposed of.
+        if !self.persist_admitted(draft) {
+            return Err(super::sessions::no_persist_room());
+        }
         let operation = self.operation(draft)?;
         let publication = PublicationId::new(
             self.incarnation,
@@ -1305,6 +1310,47 @@ mod tests {
         );
         owner.outbox.release(reserved).unwrap();
         let effects = apply(&mut owner, input);
+        assert!(matches!(
+            effects.as_slice(),
+            [(_, Effect::Persist { .. }), (_, Effect::ArmDeadline { .. })]
+        ));
+    }
+    /// A Will page admits its publication only with room for the answer of
+    /// its `Persist` (`PersistRoom`), beside the lifecycle and Will
+    /// `Persist`s waiting in the box: without it the page is handed back,
+    /// nothing drawn and the read kept, to wait for the disposition of an
+    /// answer.
+    #[test]
+    fn a_will_page_waits_for_room_for_the_answer_of_its_persist() {
+        let mut owner = world();
+        let read = apply(&mut owner, Input::DiscoverWills)[0].0;
+        let page = || Input::WillPage {
+            effect: read,
+            items: BoundedVec::from_slice(&[intent(9)], 1).unwrap(),
+            next: None,
+        };
+        let counters = owner.counters;
+        let status = owner.will_status();
+        owner.set_persist_room(PersistRoom { free: 0 });
+        let outcome = owner.step(page(), TURN);
+        let StepOutcome::NeedCapacity { need, .. } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            (need.resource, need.wake),
+            (Resource::ResultSlots, WakeCondition::ResourceReleased)
+        );
+        assert_eq!(
+            owner.counters, counters,
+            "will_persist_refusal_drew_an_identity"
+        );
+        assert_eq!(
+            owner.will_status(),
+            status,
+            "will_persist_refusal_lost_the_read"
+        );
+        owner.set_persist_room(PersistRoom { free: 1 });
+        let effects = apply(&mut owner, page());
         assert!(matches!(
             effects.as_slice(),
             [(_, Effect::Persist { .. }), (_, Effect::ArmDeadline { .. })]

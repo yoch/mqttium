@@ -1737,6 +1737,7 @@ pub(super) fn runtime_on_boot<'a>(
         lifecycle_inflight: BTreeMap::new(),
         reply_pools: crate::writer::permits::ReplyPools::new(),
         answer_permits: Vec::new(),
+        lifecycle_room_waits: false,
         scratch_lifecycle_ops: Vec::new(),
         outbox_lifecycle_resolves: BTreeSet::new(),
         control_barriers_answered: 0,
