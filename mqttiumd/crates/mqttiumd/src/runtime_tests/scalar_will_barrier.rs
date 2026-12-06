@@ -37,6 +37,20 @@ fn pending_barrier(
     (generation, socket)
 }
 
+/// An established connection with no Keep Alive: an incumbent no
+/// deadline closes.
+fn established(runtime: &mut Runtime<'_>) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut socket) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        ..connect_packet(b"barrier-incumbent")
+    };
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut socket).0, 0x20);
+    (generation, socket)
+}
+
 /// Whether the barrier of `generation` was sent.
 fn sent(runtime: &Runtime<'_>, generation: ConnectionGeneration) -> bool {
     runtime
@@ -86,7 +100,7 @@ fn a_will_barrier_whose_retry_passed_goes_when_its_incumbent_closes() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
-        let (incumbent, _incumbent_socket) = peer(runtime);
+        let (incumbent, _incumbent_socket) = established(runtime);
         rest(runtime, &clock);
         let retry_at = clock.now() + Duration::from_millis(100);
         let (generation, _socket) =
@@ -128,7 +142,7 @@ fn a_will_barrier_whose_incumbent_closed_goes_at_its_retry() {
         let _uncapped = Uncapped::on();
         let _skips = SkipsEmptySweeps::on();
         let clock = crate::mono::Frozen::at(Instant::now());
-        let (incumbent, _incumbent_socket) = peer(runtime);
+        let (incumbent, _incumbent_socket) = established(runtime);
         rest(runtime, &clock);
         let retry_at = clock.now() + Duration::from_millis(100);
         let (generation, _socket) =
