@@ -265,11 +265,14 @@ const MESSAGE_EXPIRY_RETRIES: u8 = 3;
 pub(super) enum Reserved {
     /// The answer of a lifecycle or Will `Persist`.
     Persist,
+    /// The answer of a business `Persist`, of a business resolution or of
+    /// a Will read: a place of the writer's reply storage.
+    Reply,
 }
 
 #[cfg(test)]
 impl Reserved {
-    const ALL: [Self; 1] = [Self::Persist];
+    const ALL: [Self; 2] = [Self::Persist, Self::Reply];
 }
 
 /// One quota of a `Reserved` resource: the effects queued in the box that
@@ -1470,6 +1473,10 @@ struct Runtime<'a> {
     /// the next disposition of such an answer takes the refused inputs of
     /// every lane back.
     lifecycle_room_waits: bool,
+    /// An input waits for room for the answer of a business request
+    /// (`Owner::set_reply_room`): the next disposition of a business
+    /// answer takes the refused inputs of every lane back.
+    reply_room_waits: bool,
     /// `ControlResponse::Barrier` answers received (shutdown only).
     control_barriers_answered: u64,
     scratch_lifecycle_ops: Vec<OperationId>,
@@ -2355,6 +2362,20 @@ impl Runtime<'_> {
 
     /// The disposition of the answer of `effect` (applied, absorbed or
     /// discarded): one of its permits returns, a duplicate's first.
+    /// A business answer was disposed of while an input waited for its
+    /// room (`reply_room_waits`): the inputs handed back for want of it are
+    /// taken up again, in their lanes, and the deferred packets walked.
+    #[cold]
+    fn reply_room_returned(&mut self) -> Result<(), Failure> {
+        self.reply_room_waits = false;
+        self.control_inputs.forget_refusals();
+        self.closing_inputs.forget_refusals();
+        self.terminal_inputs.forget_refusals();
+        self.expiry_inputs.forget_refusals();
+        self.deferred_retries = self.deferred_inputs.len();
+        self.releases.resource("business answer disposed")
+    }
+
     fn dispose_answer(&mut self, effect: EffectId) -> Result<(), Failure> {
         let mut found = None;
         for (index, (id, permit)) in self.answer_permits.iter().enumerate() {
@@ -2464,6 +2485,27 @@ impl Runtime<'_> {
         );
         self.deferred_route_packets != 0
     }
+    /// The answers the writer's business lane can still admit
+    /// (`Owner::set_reply_room`): its reply storage (`WRITER_INPUTS`) less
+    /// the pages' share (`page_quota`, reserved whole without delivery
+    /// shards; the reads in flight with them), the Will read in flight, the
+    /// business requests in flight and the answers queued. Plain reads of
+    /// counts the coordinator keeps: no walk.
+    #[inline]
+    fn reply_room(&self) -> usize {
+        let pages = if self.shards.is_some() {
+            self.work_reads.len()
+        } else {
+            page_quota(self.limits.in_flight)
+        };
+        WRITER_INPUTS.saturating_sub(
+            pages
+                + usize::from(self.will_reads.is_some())
+                + self.inflight.len()
+                + self.inputs.replies(),
+        )
+    }
+
     /// Whether the step of `input`, unless it is an answer of the store
     /// that holds a reply permit, may emit a lifecycle or Will `Persist`.
     fn may_persist_lifecycle(input: &Input) -> bool {
@@ -2668,6 +2710,32 @@ impl Runtime<'_> {
                         total: LIFECYCLE_IN_FLIGHT,
                     },
                 ]
+            }
+            // With delivery shards the reads of work take the storage as
+            // they are dispatched, unreserved: no quota is checked there.
+            Reserved::Reply if self.shards.is_some() => Vec::new(),
+            Reserved::Reply => {
+                let permitted = |input: &Input| {
+                    matches!(input, Input::StoreResult { effect, .. }
+                        if self.answer_permits.iter().any(|(id, _)| id == effect))
+                };
+                let queued_answers = self
+                    .inputs
+                    .all()
+                    .chain(self.held_results.iter())
+                    .filter(|input| {
+                        matches!(input, Input::StoreResult { .. } | Input::WillPage { .. })
+                            && !permitted(input)
+                    })
+                    .count();
+                vec![Quota {
+                    name: "reply storage",
+                    queued: self.owner.waiting_business_replies(),
+                    held: self.inflight.len()
+                        + usize::from(self.will_reads.is_some())
+                        + queued_answers,
+                    total: WRITER_INPUTS.saturating_sub(page_quota(self.limits.in_flight)),
+                }]
             }
         }
     }
@@ -5033,6 +5101,9 @@ impl Runtime<'_> {
             } else {
                 self.parked_page_deadline()
             };
+            self.owner.set_reply_room(mqttiumd_core::owner::ReplyRoom {
+                free: self.reply_room(),
+            });
             if !matches!(
                 self.owner.step(
                     Input::MessageClock { now },
@@ -5352,6 +5423,18 @@ impl Runtime<'_> {
                         .set_lifecycle_barrier(self.route_admission_deferred() || will_connect);
                     self.owner.set_will_read_first(will_connect);
                 }
+                // Any step may emit a business `Persist`, a resolution or a
+                // Will read: the core emits one only with room for its
+                // answer. The answer this step disposes of is out of its
+                // lane: its room is among the free.
+                self.owner.set_reply_room(mqttiumd_core::owner::ReplyRoom {
+                    free: self.reply_room(),
+                });
+                // An answer of the business lane, whose room returns at its
+                // disposition (an answer of the control lane in that lane
+                // is counted there too).
+                let reply_input =
+                    matches!(&*input, Input::StoreResult { .. } | Input::WillPage { .. });
                 // A page of stored work, whose permit returns at its
                 // disposition (K = 0).
                 let page_effect = match &*input {
@@ -5936,6 +6019,9 @@ impl Runtime<'_> {
                         if let Some(effect) = page_effect {
                             self.dispose_page(effect);
                         }
+                        if reply_input && self.reply_room_waits {
+                            self.reply_room_returned()?;
+                        }
                         if let Some(effect) = answer_effect {
                             self.dispose_answer(effect)?;
                             #[cfg(test)]
@@ -6042,6 +6128,7 @@ impl Runtime<'_> {
                             && need.wake == WakeCondition::ResourceReleased
                         {
                             self.lifecycle_room_waits = true;
+                            self.reply_room_waits = true;
                         }
                         // A full receipt window asks for the collection that
                         // frees it (a store that keeps no receipts has none);
