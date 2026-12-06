@@ -2146,6 +2146,13 @@ mod tests {
         )
         .unwrap()
     }
+    /// The bytes of `prefix` followed by `n`, a name of a fixture.
+    fn named(prefix: &str, n: u32) -> Vec<u8> {
+        use core::fmt::Write;
+        let mut name = alloc::string::String::new();
+        write!(name, "{prefix}{n}").unwrap();
+        name.into_bytes()
+    }
     fn route_of(topic: &[u8], target: u64) -> Route {
         Route {
             topic: bytes(topic),
@@ -2158,27 +2165,34 @@ mod tests {
     /// Retiring a session reads and moves the routes of the table once at
     /// most, and none for a session that has no route. Among 16 000 routes
     /// of another session, a publisher without a route retires without a
-    /// route examined; a subscriber with 8 routes at the head of the table
-    /// moves each other route once, not once per route it had.
+    /// route read or an index rebuilt; a subscriber with 8 routes at the
+    /// head of the table reads each of the 16 008 routes once, moves each
+    /// of the 16 000 others once, not once per route it had, and rebuilds
+    /// the indexes once.
     #[test]
     fn retiring_a_session_touches_the_route_table_once_and_not_without_a_route() {
         const OTHERS: u32 = 16_000;
         let mut owner = wide_world(OTHERS + 8);
         for n in 0..8 {
-            owner
-                .push_route(route_of(alloc::format!("mine/{n}").as_bytes(), 3))
-                .unwrap();
+            owner.push_route(route_of(&named("mine/", n), 3)).unwrap();
         }
         for n in 0..OTHERS {
-            owner
-                .push_route(route_of(alloc::format!("other/{n}").as_bytes(), 2))
-                .unwrap();
+            owner.push_route(route_of(&named("other/", n), 2)).unwrap();
         }
-        let _ = crate::work::take(crate::work::Work::RetiredRoute);
+        use crate::work::Work;
+        let counts = super::super::close_work::Counts::watch(&mut owner);
+        let take = |counts: &super::super::close_work::Counts| {
+            [
+                Work::RouteInspected,
+                Work::RouteMoved,
+                Work::RouteIndexRebuilt,
+            ]
+            .map(|work| counts.take(work))
+        };
         owner.retire_session(SessionId::new(1)).unwrap();
-        let publisher = crate::work::take(crate::work::Work::RetiredRoute);
+        let publisher = take(&counts);
         owner.retire_session(SessionId::new(3)).unwrap();
-        let subscriber = crate::work::take(crate::work::Work::RetiredRoute);
+        let subscriber = take(&counts);
         assert_eq!(owner.routes.len(), OTHERS as usize);
         assert!(
             owner
@@ -2187,10 +2201,11 @@ mod tests {
                 .iter()
                 .all(|route| route.target == SessionId::new(2))
         );
-        let table = OTHERS as usize + 8;
-        assert!(
-            publisher == 0 && subscriber <= 2 * table,
-            "routes touched: publisher {publisher}, subscriber {subscriber} of {table}"
+        assert_eq!(publisher, [0, 0, 0], "publisher: read, moved, rebuilt");
+        assert_eq!(
+            subscriber,
+            [OTHERS as usize + 8, OTHERS as usize, 1],
+            "subscriber: read, moved, rebuilt"
         );
     }
     /// Retiring a session leaves the other routes in the order they had,
@@ -2211,10 +2226,7 @@ mod tests {
             for _ in 0..len {
                 let target = u64::from(next() % 4 + 1);
                 owner
-                    .push_route(route_of(
-                        alloc::format!("t/{}", next() % 64).as_bytes(),
-                        target,
-                    ))
+                    .push_route(route_of(&named("t/", next() % 64), target))
                     .unwrap();
             }
             for retired in [next() % 4 + 1, next() % 4 + 1] {
