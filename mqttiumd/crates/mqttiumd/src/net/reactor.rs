@@ -3180,4 +3180,149 @@ mod tests {
             retire(&lp.poll, entry, "cancelled");
         }
     }
+
+    /// A task that plays a fixed list of turns, then settles, and logs its
+    /// name on every turn. Its descriptor is the read end of a pipe whose
+    /// write end it keeps: the poll never reports it, so only notifications
+    /// and deadlines queue it. A refused one has no descriptor.
+    struct Scripted {
+        name: &'static str,
+        log: Arc<Mutex<Vec<&'static str>>>,
+        script: VecDeque<Result<Turn, &'static str>>,
+        pipe: Option<(std::io::PipeReader, std::io::PipeWriter)>,
+    }
+
+    impl Driven for Scripted {
+        fn descriptor(&self) -> RawFd {
+            self.pipe.as_ref().map_or(-1, |(reader, _)| reader.as_raw_fd())
+        }
+        fn turn(
+            &mut self,
+            _scratch: &mut super::super::ReactorScratch,
+        ) -> Result<Turn, &'static str> {
+            self.log.lock().unwrap().push(self.name);
+            self.script.pop_front().unwrap_or(Ok(Turn {
+                settled: true,
+                ..Turn::default()
+            }))
+        }
+        fn finish(self: Box<Self>, _code: &'static str) {}
+    }
+
+    struct ScriptedLoop {
+        shared: Arc<Shared>,
+        lp: Loop,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ScriptedLoop {
+        fn new() -> Self {
+            let poll = Poll::new().unwrap();
+            let shared = Arc::new(Shared::new(
+                Waker::new(poll.registry(), WAKER).unwrap(),
+                POOLS.fetch_add(1, Ordering::Relaxed),
+            ));
+            Self {
+                shared,
+                lp: Loop::new(poll),
+                log: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        /// Sends the registration of a task; `script: None` is refused by
+        /// the poll.
+        fn add(
+            &self,
+            name: &'static str,
+            script: Option<Vec<Result<Turn, &'static str>>>,
+        ) -> Arc<Link> {
+            let link = Arc::new(Link {
+                shared: Arc::clone(&self.shared),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicU64::new(0),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                runs: AtomicU64::new(0),
+                gate: None,
+                ended: AtomicBool::new(false),
+            });
+            let pipe = script.is_some().then(|| std::io::pipe().unwrap());
+            self.shared.send(Message::Register(
+                Arc::clone(&link),
+                Box::new(Scripted {
+                    name,
+                    log: Arc::clone(&self.log),
+                    script: script.unwrap_or_default().into(),
+                    pipe,
+                }),
+            ));
+            link
+        }
+
+        /// The names of the turns logged since the last call, consecutive
+        /// turns of one task counted once.
+        fn runs(&self) -> Vec<&'static str> {
+            let mut log = self.log.lock().unwrap();
+            let mut runs: Vec<&'static str> = std::mem::take(&mut *log);
+            runs.dedup();
+            runs
+        }
+    }
+
+    impl Drop for ScriptedLoop {
+        fn drop(&mut self) {
+            for entry in self.lp.slots.drain(..).flatten() {
+                retire(&self.lp.poll, entry, "cancelled");
+            }
+        }
+    }
+
+    fn timer_at(at: Instant) -> Result<Turn, &'static str> {
+        Ok(Turn {
+            deadline: Some(at),
+            ..Turn::default()
+        })
+    }
+
+    /// A task that a due deadline and ordinary readiness both queued, and
+    /// that the ordinary queue serviced first (clearing its timer), leaves
+    /// no due occurrence behind: its continuation after an ordinary yield
+    /// runs in ordinary order, after the due tasks queued behind its old
+    /// occurrence.
+    #[test]
+    fn an_ordinary_turn_that_services_a_timer_does_not_keep_its_due_place() {
+        let mut fx = ScriptedLoop::new();
+        let past = Instant::now();
+        let _d0 = fx.add("D0", Some(vec![timer_at(past)]));
+        let mut x_script = vec![timer_at(past + Duration::from_nanos(1))];
+        // The ordinary run clears the timer and still has work after its
+        // bounded burst: it yields with a run owed.
+        x_script.extend((0..TURNS).map(|_| {
+            Ok(Turn {
+                progress: true,
+                ..Turn::default()
+            })
+        }));
+        let x = fx.add("X", Some(x_script));
+        let _d1 = fx.add("D1", Some(vec![timer_at(past + Duration::from_nanos(2))]));
+        assert!(fx.lp.take(&fx.shared));
+        let _ = fx.lp.run_ready(None);
+        assert_eq!(fx.runs(), ["D0", "X", "D1"]);
+
+        // X first in `ready`, then `[D0, X, D1]` in `due`, the ordinary
+        // share owed.
+        x.notify();
+        assert!(fx.lp.take(&fx.shared));
+        assert!(fx.lp.wait_with(&fx.shared, None, &|| false).is_some());
+        fx.lp.due_streak = DUE_SHARE;
+        for _ in 0..4 {
+            let _ = fx.lp.run_ready(None);
+        }
+        assert_eq!(
+            fx.runs(),
+            ["X", "D0", "D1", "X"],
+            "the continuation of X kept the due place its ordinary turn had serviced"
+        );
+    }
 }
