@@ -318,6 +318,19 @@ impl Runtime<'_> {
     /// Each scalar obligation owed, with its instant.
     fn owed_scalars(&self, now: Instant, store_skips: bool) -> Vec<(Scalar, Instant)> {
         let mut owed = Vec::new();
+        // The untried control inputs that take control room: an answer of
+        // the store holds the room its permit reserved.
+        let control_taken = self
+            .control_inputs
+            .iter()
+            .take(self.control_inputs.untried())
+            .filter(|input| {
+                !matches!(
+                    input,
+                    Input::StoreResult { .. } | Input::ReceiptsCollected { .. }
+                )
+            })
+            .count();
         // Receipt maintenance: `schedule_maintenance`.
         let maintenance_queued = self
             .control_inputs
@@ -325,7 +338,7 @@ impl Runtime<'_> {
             .any(|input| matches!(input, Input::MaintainReceipts));
         if self.maintenance_needed
             && !maintenance_queued
-            && crate::writer::CONTROL_QUEUE > self.control_inputs.untried()
+            && crate::writer::CONTROL_QUEUE > control_taken
         {
             let span = self.owner.receipt_status().map_or(0, |(_, span, _)| span);
             let urgent = !super::throttles_maintenance()
@@ -348,7 +361,7 @@ impl Runtime<'_> {
             .any(|input| matches!(input, Input::DiscoverWills));
         if self.owner.will_discovery_owed()
             && !discovery_queued
-            && crate::writer::CONTROL_QUEUE > self.control_inputs.untried()
+            && crate::writer::CONTROL_QUEUE > control_taken
         {
             owed.push((
                 Scalar::WillDiscovery,
