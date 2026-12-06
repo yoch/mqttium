@@ -9,17 +9,20 @@
 pub(crate) enum Work {
     /// A slot examined because a connection closed.
     ClosedSlot,
+    /// A route read or moved because a session retired.
+    RetiredRoute,
 }
 
 #[cfg(test)]
 std::thread_local! {
-    static COUNTS: core::cell::Cell<[usize; 1]> = const { core::cell::Cell::new([0; 1]) };
+    static COUNTS: core::cell::Cell<[usize; 2]> = const { core::cell::Cell::new([0; 2]) };
 }
 
 #[cfg(test)]
 const fn slot(work: Work) -> usize {
     match work {
         Work::ClosedSlot => 0,
+        Work::RetiredRoute => 1,
     }
 }
 
