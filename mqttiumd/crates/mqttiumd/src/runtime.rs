@@ -178,6 +178,8 @@ pub(crate) enum Blocked {
     WillBarrier,
     /// Frames of closed connections to fail.
     StaleFrames,
+    /// A message-expiry sweep the writer's control lane refused.
+    WriterControlLane,
 }
 /// How long a packet may wait for a credit while the broker returns none
 /// and applies no answer of the store, before its connection is closed
@@ -209,6 +211,26 @@ thread_local! {
     /// of that decision. Other tests keep every sweep.
     static SKIPS_EMPTY_SWEEPS_IN_TESTS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Whether the coordinator of this thread throttles receipt
+    /// maintenance as the product does: set only by the tests of that
+    /// decision. Other tests flush it at once.
+    static THROTTLES_MAINTENANCE_IN_TESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether receipt maintenance waits for a tick after the last flush
+/// unless it is urgent: always in the product, and in a test only when it
+/// asked for the product's decision. Other tests flush it at once.
+#[inline(always)]
+fn throttles_maintenance() -> bool {
+    #[cfg(test)]
+    {
+        THROTTLES_MAINTENANCE_IN_TESTS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        !cfg!(feature = "test-hooks")
+    }
 }
 
 /// Whether an empty message-expiry sweep may be skipped: always in the
@@ -966,6 +988,15 @@ struct Runtime<'a> {
     /// productive pass or its last queueing; the lanes count their own
     /// refusals (`lane::Lane`, `Runtime::after_pass`).
     message_expiry_refused: bool,
+    /// The writer's control lane refused the last submission of a
+    /// message-expiry sweep (a page, its continuation or a retry): the
+    /// sweep waits for a place of the lane, which the lane signals, and
+    /// bounds no wait meanwhile.
+    message_expiry_blocked: bool,
+    /// The writer's control lane refused the last Will barrier offered:
+    /// the barriers due wait for a place of the lane, which the lane
+    /// signals, and bound no wait meanwhile.
+    will_barrier_blocked: bool,
     /// The resource of the last input the core handed back.
     last_refusal: Option<Resource>,
     /// The deadlines of the connections, earliest first
@@ -1211,6 +1242,8 @@ impl Runtime<'_> {
     /// One bounded scan request; a completed page rearms the next page without
     /// allocating a historical timer or an operation receipt.
     fn expire_messages_at(&mut self, now_instant: Instant) -> Result<(), Failure> {
+        // Set again below if the lane refuses what this pass submits.
+        self.message_expiry_blocked = false;
         if let Some((now, after)) = self.message_expiry_request {
             if self.message_expiry_retry {
                 if self.message_expiry_retry_attempts >= MESSAGE_EXPIRY_RETRIES {
@@ -1243,7 +1276,7 @@ impl Runtime<'_> {
                             .emit("message_expiry_retry", json!({"details":details}))
                             .map_err(event_failure)?;
                     }
-                    Err(TrySendError::Full(_)) => {}
+                    Err(TrySendError::Full(_)) => self.message_expiry_blocked = true,
                     Err(TrySendError::Disconnected(_)) => {
                         return Err(Failure::plain("writer_control_disconnected"));
                     }
@@ -1281,7 +1314,8 @@ impl Runtime<'_> {
             }
             now
         };
-        // A refused request is tried again after the tick, as before.
+        // A refused request waits for a place of the lane, which the lane
+        // signals; the next pass offers it again, unchanged.
         self.message_scan_left = false;
         match self.writer.try_send_control(ControlRequest::MessageExpiry {
             now,
@@ -1296,7 +1330,7 @@ impl Runtime<'_> {
                 self.message_expiry_observation = Some(now);
                 self.message_expiry_retry_attempts = 0;
             }
-            Err(TrySendError::Full(_)) => {}
+            Err(TrySendError::Full(_)) => self.message_expiry_blocked = true,
             Err(TrySendError::Disconnected(_)) => {
                 return Err(Failure::plain("writer_control_disconnected"));
             }
@@ -1710,6 +1744,8 @@ impl Runtime<'_> {
         self.check_peer_deadlines(now);
         let until = self.wait_until(now);
         #[cfg(test)]
+        self.check_scalar_deadlines(now, until);
+        #[cfg(test)]
         if UNCAPPED_IDLE.with(std::cell::Cell::get) {
             let bound = match (self.tick_obligation(), until) {
                 (Some(obligation), _) => obligation,
@@ -1826,19 +1862,24 @@ impl Runtime<'_> {
         if self.stale_frames_dirty {
             return Some(Blocked::StaleFrames);
         }
+        if self.message_expiry_blocked {
+            return Some(Blocked::WriterControlLane);
+        }
         None
     }
 
     /// The instant a wait after a pass at `now` ends without a signal: the
-    /// earliest core deadline, and the tick while it applies.
+    /// earliest core deadline, connection deadline or scalar obligation
+    /// (`scalar_deadlines`), and the tick while it applies.
     fn wait_until(&self, now: Instant) -> Option<Instant> {
-        let due = match (
+        let due = [
             self.timers.values().min().copied(),
             self.peer_deadlines.earliest(),
-        ) {
-            (Some(timer), Some(peer)) => Some(timer.min(peer)),
-            (timer, peer) => timer.or(peer),
-        };
+            self.scalar_due(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match (due, self.tick_bound(now)) {
             (Some(due), Some(ticked)) => Some(due.min(ticked)),
             (due, ticked) => due.or(ticked),
@@ -1847,9 +1888,9 @@ impl Runtime<'_> {
 
     /// The bound of a wait for the work only a tick of the clock finds:
     /// the file-polled test controls (1 ms), and the 20 ms tick for the
-    /// obligations no producer announces yet (the expiry scans, the Will
-    /// discovery and barriers, receipt maintenance; the connections'
-    /// deadlines are armed at their instants, `peer_deadlines`). The
+    /// obligations no producer announces yet (the session-expiry scan; the
+    /// connections' deadlines and the scalar obligations are waited for at
+    /// their instants, `peer_deadlines` and `scalar_deadlines`). The
     /// product always applies the tick; a test that removes it waits until
     /// the earliest live obligation is due (`tick_obligations`), and
     /// without a bound when none is live. The coordinator of the delivery
@@ -1881,65 +1922,21 @@ impl Runtime<'_> {
 
     /// The live obligations of the coordinator that only a tick of the
     /// clock discovers today, each with the instant a pass would act on
-    /// it: exact for the scans every pass makes (a Will discovery owed, a
-    /// Will barrier's retry, a message-expiry sweep owed, receipt
-    /// maintenance), one tick from `now` for the rest (session expiry, a
-    /// direct store's snapshot), and for a scan already due that the pass
-    /// did not take. Empty when every wait is for an event, a core
-    /// deadline (`Runtime::timers`) or a connection's deadline
-    /// (`Runtime::peer_deadlines`, checked against a scan of every
-    /// connection by `check_peer_deadlines`). Left out: the counters
+    /// it: one tick from `now` (session expiry). Empty when every wait is
+    /// for an event, a core deadline (`Runtime::timers`), a connection's
+    /// deadline (`Runtime::peer_deadlines`, checked against a scan of
+    /// every connection by `check_peer_deadlines`) or a scalar obligation
+    /// (`scalar_deadlines`: receipt maintenance, the Will discovery and
+    /// barriers, a direct store's snapshot and the message-expiry sweep,
+    /// checked by `check_scalar_deadlines`). Left out: the counters
     /// summary (`COUNTERS_INTERVAL`, a record), and the message clock's
     /// refresh (read before the step that needs it).
     #[cfg(test)]
     pub(super) fn tick_obligations(&self, now: Instant) -> Vec<(&'static str, Instant)> {
         let tick = now + IDLE_TICK;
-        let scan = |at: Instant| if at > now { at } else { tick };
         let mut live = Vec::new();
         if !self.expiry_timers.is_empty() {
             live.push(("session_expiry", tick));
-        }
-        // A sweep in flight or a page to apply waits for an answer or an
-        // input; one owed is asked 100 ms after the last.
-        if self.message_expiry_request.is_none()
-            && self.message_expiry_input.is_none()
-            && (self.message_expiry_after.is_some()
-                || self.owner.has_expiring_messages()
-                || !self.writer.skip_empty_message_expiry_sweep())
-        {
-            live.push((
-                "message_expiry",
-                scan(self.message_expiry_scan + Duration::from_millis(100)),
-            ));
-        }
-        if self.owner.will_discovery_owed()
-            && !self
-                .control_inputs
-                .iter()
-                .chain(self.inputs.iter())
-                .any(|input| matches!(input, Input::DiscoverWills))
-        {
-            live.push((
-                "will_discovery",
-                scan(self.last_will_scan + Duration::from_millis(100)),
-            ));
-        }
-        // A Will barrier still blocked retries at its instant; one sent,
-        // or waiting for the connection it takes over, waits for an event.
-        if let Some(retry) = self
-            .will_connects
-            .values()
-            .filter(|pending| !pending.awaiting && pending.retry_at > now)
-            .map(|pending| pending.retry_at)
-            .min()
-        {
-            live.push(("will_barrier", retry));
-        }
-        if self.maintenance_needed {
-            live.push(("maintenance", scan(self.last_maintenance_flush + IDLE_TICK)));
-        }
-        if self.writer.is_direct() {
-            live.push(("direct_snapshot", tick));
         }
         live
     }
@@ -2114,8 +2111,10 @@ impl Runtime<'_> {
     pub(super) fn idle_wait_at(&self, now: Instant) -> Duration {
         #[cfg(test)]
         self.check_peer_deadlines(now);
-        self.wait_until(now)
-            .map_or(Duration::MAX, |until| until.saturating_duration_since(now))
+        let until = self.wait_until(now);
+        #[cfg(test)]
+        self.check_scalar_deadlines(now, until);
+        until.map_or(Duration::MAX, |until| until.saturating_duration_since(now))
     }
 
     /// Whether another transport may start its handshake now. While the
@@ -4928,34 +4927,16 @@ impl Runtime<'_> {
                 owner.outgoing_binding_is_live(*connection, *packet_id, *target)
             });
     }
+    /// Queues the receipt maintenance owed once it is due
+    /// (`maintenance_due`): under high-throughput traffic, receipts
+    /// accumulate up to one full `MAX_COLLECTION_ROWS` sweep or one tick
+    /// after the last flush; urgent maintenance goes at once.
     fn schedule_maintenance(&mut self) {
-        if !self.maintenance_needed {
-            return;
-        }
-        // Under high-throughput traffic, let receipts accumulate up to one full
-        // MAX_COLLECTION_ROWS sweep before issuing a control transaction; under
-        // low traffic or idle ticks (20ms), flush promptly at the contract trigger.
-        let urgent = cfg!(any(test, feature = "test-hooks"))
-            || self.receipt_pressure_blocked
-            || self
-                .clock_now()
-                .saturating_duration_since(self.last_maintenance_flush)
-                >= IDLE_TICK
-            || self.owner.receipt_status().is_some_and(|(_, span, _)| {
-                span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
-            });
-        if !urgent {
-            return;
-        }
-        if self.control_room() != 0
-            && !self
-                .control_inputs
-                .iter()
-                .any(|i| matches!(i, Input::MaintainReceipts))
-        {
+        let now = self.clock_now();
+        if self.maintenance_due(now).is_some_and(|due| due <= now) {
             self.control_inputs.push_back(Input::MaintainReceipts);
             self.maintenance_needed = false;
-            self.last_maintenance_flush = self.clock_now();
+            self.last_maintenance_flush = now;
         }
     }
     fn due_deadlines(&mut self) -> Result<(), Failure> {
@@ -5228,7 +5209,8 @@ impl Runtime<'_> {
                                 .map_err(event_failure)?;
                             waiting.reported_pending = true;
                         }
-                        waiting.retry_at = crate::mono::now() + Duration::from_millis(100);
+                        waiting.retry_at = self.pass_now.unwrap_or_else(crate::mono::now)
+                            + Duration::from_millis(100);
                     } else {
                         let waiting = self
                             .will_connects
@@ -5943,7 +5925,7 @@ impl Runtime<'_> {
                 previous: old.filter(|old| *old != generation),
                 awaiting: false,
                 reported_pending: false,
-                retry_at: crate::mono::now(),
+                retry_at: self.clock_now(),
             },
         );
         self.pump_will_connects()?;
@@ -6112,12 +6094,13 @@ impl Runtime<'_> {
         })
     }
     fn pump_will_connects(&mut self) -> Result<(), Failure> {
+        let now = self.clock_now();
         let ready: Vec<_> = self
             .will_connects
             .iter()
             .filter(|(_, pending)| {
                 !pending.awaiting
-                    && pending.retry_at <= crate::mono::now()
+                    && pending.retry_at <= now
                     && pending
                         .previous
                         .is_none_or(|old| !self.peers.contains_key(&old))
@@ -6126,7 +6109,9 @@ impl Runtime<'_> {
             .map(|(id, _)| *id)
             .collect();
         // The barriers are enqueued without a signal; the writer is
-        // signalled once for them on every exit, an error included.
+        // signalled once for them on every exit, an error included. A
+        // refusal of the lane leaves the barriers due waiting for a place.
+        self.will_barrier_blocked = false;
         let mut sent = false;
         let result = 'pump: {
             for connection in ready {
@@ -6162,7 +6147,10 @@ impl Runtime<'_> {
                         #[cfg(feature = "model-trace")]
                         self.trace_open_new(connection);
                     }
-                    Err(TrySendError::Full(_)) => break,
+                    Err(TrySendError::Full(_)) => {
+                        self.will_barrier_blocked = true;
+                        break;
+                    }
                     Err(TrySendError::Disconnected(_)) => {
                         break 'pump Err(Failure::plain("writer_control_disconnected"));
                     }
@@ -8911,6 +8899,7 @@ fn nz(v: u32) -> NonZeroU32 {
 
 mod lane;
 mod peer_deadlines;
+mod scalar_deadlines;
 mod sink;
 mod start;
 use lane::Lane;

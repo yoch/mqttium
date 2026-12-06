@@ -232,6 +232,8 @@ fn with_runtime_at(
         session_scan_left: false,
         pass_now: None,
         message_expiry_refused: false,
+        message_expiry_blocked: false,
+        will_barrier_blocked: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
         message_last_time: None,
@@ -10681,6 +10683,8 @@ fn direct_runtime<'a>(
         session_scan_left: false,
         pass_now: None,
         message_expiry_refused: false,
+        message_expiry_blocked: false,
+        will_barrier_blocked: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
         message_last_time: None,
@@ -11149,6 +11153,8 @@ mod ready_turns;
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_message_expiry.rs"]
 mod scalar_message_expiry;
+#[path = "runtime_tests/scalar_oracle.rs"]
+mod scalar_oracle;
 #[path = "runtime_tests/scalar_snapshot.rs"]
 mod scalar_snapshot;
 #[path = "runtime_tests/scalar_waits.rs"]
