@@ -7252,6 +7252,17 @@ impl Runtime<'_> {
                     }
                 };
                 if !active && !needs_deadline_check {
+                    // Whatever cleared its work since it was listed (a
+                    // credit wait another visit's drain applied) may leave
+                    // a deadline owed again: its idle shrink.
+                    if let Some(peer) = self.peers.get_mut(&generation) {
+                        self.peer_deadlines.arm(
+                            generation,
+                            peer,
+                            self.started,
+                            self.credit_progress,
+                        );
+                    }
                     if !self.pending_peers.is_empty() {
                         self.pending_peers.remove(&generation);
                     }
