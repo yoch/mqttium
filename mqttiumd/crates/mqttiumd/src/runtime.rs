@@ -3717,7 +3717,8 @@ impl Runtime<'_> {
             && self.closing_inputs.is_empty()
             && self.terminal_inputs.is_empty()
             && self.expiry_inputs.is_empty()
-            && self.message_expiry_input.is_none())
+            && self.message_expiry_input.is_none()
+            && self.deferred_retries.min(self.deferred_inputs.len()) == 0)
         {
             let needs_clock = cfg!(any(test, feature = "test-hooks"))
                 || self.message_clock_needed
