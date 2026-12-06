@@ -1597,6 +1597,8 @@ pub(super) fn runtime_on_boot<'a>(
         session_scan_left: false,
         pass_now: None,
         message_expiry_refused: false,
+        message_expiry_blocked: false,
+        will_barrier_blocked: false,
         last_refusal: None,
         peer_deadlines: Default::default(),
         message_last_time: None,

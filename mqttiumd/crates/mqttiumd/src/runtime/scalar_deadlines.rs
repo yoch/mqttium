@@ -1,0 +1,352 @@
+//! The coordinator's obligations that hold at most one instant each, the
+//! scalar ones: receipt maintenance, the Will discovery, the retries of
+//! the Will barriers, the snapshot of a direct volatile store and the
+//! message-expiry sweep. Each instant is computed from the fields the
+//! step that acts on it reads, so the wait after a pass ends when that
+//! step would act (`Runtime::wait_until`), and no tick has to find it.
+//!
+//! An obligation that is due but whose submission a full lane refused
+//! counts no instant: it waits for a place, which the lane signals to the
+//! coordinator's `Wake` (the writer's control lane after a refusal, or
+//! the core's own control lane, whose inputs are then untried and make
+//! another pass at once). It keeps its identity (the request, the page
+//! cursor, the pending barrier) and is offered again by the next pass.
+//!
+//! A test build checks every wait against an independent reading of the
+//! same state (`Runtime::check_scalar_deadlines`), the oracle of these
+//! instants: no finite instant may be missing, and no wait may be zero
+//! while nothing is due.
+use super::{IDLE_TICK, Input, Runtime};
+use std::time::{Duration, Instant};
+
+/// How long after the last Will inventory read the next may be asked.
+pub(super) const WILL_DISCOVERY_THROTTLE: Duration = Duration::from_millis(100);
+/// How long after the last message-expiry sweep the next is asked.
+pub(super) const MESSAGE_EXPIRY_SWEEP: Duration = Duration::from_millis(100);
+
+/// A scalar obligation of the coordinator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scalar {
+    Maintenance,
+    WillDiscovery,
+    WillBarrier,
+    DirectSnapshot,
+    MessageExpiry,
+}
+
+impl Scalar {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Maintenance,
+        Self::WillDiscovery,
+        Self::WillBarrier,
+        Self::DirectSnapshot,
+        Self::MessageExpiry,
+    ];
+}
+
+/// A defect a test plants in the instants of one obligation, to show that
+/// the oracle catches it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Planted {
+    None,
+    /// The obligation never bounds a wait.
+    Missing(Scalar),
+    /// The obligation's instant ignores whether it is owed at all.
+    Unguarded(Scalar),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLANTED: std::cell::Cell<Planted> =
+        const { std::cell::Cell::new(Planted::None) };
+}
+
+impl Runtime<'_> {
+    /// The earliest instant at which a pass acts on one of the scalar
+    /// obligations, if any is owed and not blocked.
+    pub(super) fn scalar_due(&self, now: Instant) -> Option<Instant> {
+        Scalar::ALL
+            .into_iter()
+            .filter_map(|kind| self.scalar_due_of(kind, now))
+            .min()
+    }
+
+    fn scalar_due_of(&self, kind: Scalar, now: Instant) -> Option<Instant> {
+        #[cfg(test)]
+        match PLANTED.with(std::cell::Cell::get) {
+            Planted::Missing(planted) if planted == kind => return None,
+            Planted::Unguarded(planted) if planted == kind => return self.unguarded(kind),
+            _ => {}
+        }
+        match kind {
+            Scalar::Maintenance => self.maintenance_due(now),
+            Scalar::WillDiscovery => self.will_discovery_due(),
+            Scalar::WillBarrier => self.will_barrier_due(now),
+            Scalar::DirectSnapshot => self.writer.next_snapshot_due(),
+            Scalar::MessageExpiry => self.message_expiry_due(now),
+        }
+    }
+
+    /// The instant `kind` would have if it were always owed (tests).
+    #[cfg(test)]
+    fn unguarded(&self, kind: Scalar) -> Option<Instant> {
+        match kind {
+            Scalar::Maintenance => self.last_maintenance_flush.checked_add(IDLE_TICK),
+            Scalar::WillDiscovery => self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE),
+            Scalar::WillBarrier => self
+                .will_connects
+                .values()
+                .map(|pending| pending.retry_at)
+                .min(),
+            Scalar::DirectSnapshot => self
+                .writer
+                .snapshot_state()
+                .and_then(|(last, interval, _)| last.checked_add(interval)),
+            Scalar::MessageExpiry => self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP),
+        }
+    }
+
+    /// When `schedule_maintenance` queues the receipt maintenance owed:
+    /// at once when it is urgent (receipts refused for their window, a
+    /// full collection span, or a build that does not throttle it), else
+    /// one tick after the last flush. Nothing while none is owed, while
+    /// one is queued, or while the control lane has no room (its untried
+    /// inputs make another pass at once).
+    pub(super) fn maintenance_due(&self, now: Instant) -> Option<Instant> {
+        if !self.maintenance_needed
+            || self.control_room() == 0
+            || self
+                .control_inputs
+                .iter()
+                .any(|input| matches!(input, Input::MaintainReceipts))
+        {
+            return None;
+        }
+        let urgent = !super::throttles_maintenance()
+            || self.receipt_pressure_blocked
+            || self.owner.receipt_status().is_some_and(|(_, span, _)| {
+                span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS)
+            });
+        if urgent {
+            Some(now)
+        } else {
+            self.last_maintenance_flush.checked_add(IDLE_TICK)
+        }
+    }
+
+    /// When `discover_work_at` queues the Will inventory read owed: its
+    /// throttle after the last. Nothing while none is owed, while one is
+    /// queued, or while the control lane has no room.
+    fn will_discovery_due(&self) -> Option<Instant> {
+        if !self.owner.will_discovery_owed()
+            || self.control_room() == 0
+            || self
+                .control_inputs
+                .iter()
+                .chain(self.inputs.iter())
+                .any(|input| matches!(input, Input::DiscoverWills))
+        {
+            return None;
+        }
+        self.last_will_scan.checked_add(WILL_DISCOVERY_THROTTLE)
+    }
+
+    /// When `pump_will_connects` sends a barrier: the earliest retry of a
+    /// barrier not sent whose incumbent connection is gone. A barrier due
+    /// at `now` that the writer's control lane refused waits for a place.
+    fn will_barrier_due(&self, now: Instant) -> Option<Instant> {
+        self.will_connects
+            .values()
+            .filter(|pending| {
+                !pending.awaiting
+                    && pending
+                        .previous
+                        .is_none_or(|old| !self.peers.contains_key(&old))
+                    && !(self.will_barrier_blocked && pending.retry_at <= now)
+            })
+            .map(|pending| pending.retry_at)
+            .min()
+    }
+
+    /// When `expire_messages_at` submits a sweep: at once for a retry of
+    /// a page whose answer was unknown or for the next page of a sweep,
+    /// else the sweep interval after the last, unless nothing can expire
+    /// and the build skips an empty sweep. Nothing while a request is in
+    /// flight or its answer waits as an input, and nothing while the
+    /// writer's control lane refused the submission.
+    fn message_expiry_due(&self, now: Instant) -> Option<Instant> {
+        if self.message_expiry_blocked {
+            return None;
+        }
+        if self.message_expiry_request.is_some() {
+            return self.message_expiry_retry.then_some(now);
+        }
+        if self.message_expiry_input.is_some() {
+            return None;
+        }
+        if self.message_expiry_after.is_some() {
+            return Some(now);
+        }
+        if self.empty_sweep_skipped() {
+            return None;
+        }
+        self.message_expiry_scan.checked_add(MESSAGE_EXPIRY_SWEEP)
+    }
+
+    /// Whether the next fresh sweep would be skipped: the build skips an
+    /// empty one, the last observation of the message clock is in the
+    /// anchor's domain, and neither the owner nor the store holds
+    /// anything that can expire.
+    fn empty_sweep_skipped(&self) -> bool {
+        super::skips_empty_message_expiry_sweeps()
+            && self
+                .message_expiry_observation
+                .is_some_and(|observed| observed.domain == self.clock_anchor.reading.domain)
+            && !self.owner.has_expiring_messages()
+            && self.writer.skip_empty_message_expiry_sweep()
+    }
+}
+
+/// The oracle of the scalar instants (tests).
+#[cfg(test)]
+impl Runtime<'_> {
+    /// At a point where the coordinator is about to wait after a pass at
+    /// `now` until `until`: reads the state each scalar obligation's step
+    /// reads, as those steps read it, and finds the instant each owes.
+    /// The wait must end no later than each finite instant owed (none
+    /// missing), and may end at or before `now` only when something is
+    /// due (a genuinely idle broker does not wait zero).
+    pub(super) fn check_scalar_deadlines(&self, now: Instant, until: Option<Instant>) {
+        let owed = self.owed_scalars(now);
+        for (kind, at) in &owed {
+            assert!(
+                until.is_some_and(|until| until <= (*at).max(now)),
+                "the coordinator owes {kind:?} in {:?} and waits until {:?}",
+                at.saturating_duration_since(now),
+                until.map(|until| until.saturating_duration_since(now)),
+            );
+        }
+        if until.is_some_and(|until| until <= now) {
+            let due = owed.iter().any(|(_, at)| *at <= now)
+                || self.timers.values().any(|at| *at <= now)
+                || self.peer_deadlines.earliest().is_some_and(|at| at <= now)
+                || self.session_wait_until(now).is_some_and(|at| at <= now)
+                || self.counters_due.is_some_and(|at| at <= now);
+            assert!(
+                due,
+                "nothing is due, yet the coordinator would wait zero: {:?}",
+                self.scalar_states(now)
+            );
+        }
+    }
+
+    /// Each scalar obligation owed, with its instant.
+    fn owed_scalars(&self, now: Instant) -> Vec<(Scalar, Instant)> {
+        let mut owed = Vec::new();
+        // Receipt maintenance: `schedule_maintenance`.
+        let maintenance_queued = self
+            .control_inputs
+            .iter()
+            .any(|input| matches!(input, Input::MaintainReceipts));
+        if self.maintenance_needed
+            && !maintenance_queued
+            && crate::writer::CONTROL_QUEUE > self.control_inputs.untried()
+        {
+            let span = self.owner.receipt_status().map_or(0, |(_, span, _)| span);
+            let urgent = !super::throttles_maintenance()
+                || self.receipt_pressure_blocked
+                || span >= usize::from(mqttiumd_contract::receipts::MAX_COLLECTION_ROWS);
+            owed.push((
+                Scalar::Maintenance,
+                if urgent {
+                    now
+                } else {
+                    self.last_maintenance_flush + IDLE_TICK
+                },
+            ));
+        }
+        // The Will discovery: `discover_work_at`.
+        let discovery_queued = self
+            .control_inputs
+            .iter()
+            .chain(self.inputs.iter())
+            .any(|input| matches!(input, Input::DiscoverWills));
+        if self.owner.will_discovery_owed()
+            && !discovery_queued
+            && crate::writer::CONTROL_QUEUE > self.control_inputs.untried()
+        {
+            owed.push((
+                Scalar::WillDiscovery,
+                self.last_will_scan + Duration::from_millis(100),
+            ));
+        }
+        // The Will barriers: `pump_will_connects`, of which a barrier the
+        // writer's lane refused waits for a place.
+        for pending in self.will_connects.values() {
+            let previous_gone = match pending.previous {
+                Some(old) => !self.peers.contains_key(&old),
+                None => true,
+            };
+            let refused = self.will_barrier_blocked && pending.retry_at <= now;
+            if !pending.awaiting && previous_gone && !refused {
+                owed.push((Scalar::WillBarrier, pending.retry_at));
+            }
+        }
+        // The direct store's snapshot: `DirectWriter::maybe_periodic_snapshot`.
+        if let Some((last, interval, true)) = self.writer.snapshot_state() {
+            owed.push((Scalar::DirectSnapshot, last + interval));
+        }
+        // The message-expiry sweep: `expire_messages_at`.
+        if !self.message_expiry_blocked {
+            match (
+                self.message_expiry_request,
+                &self.message_expiry_input,
+                self.message_expiry_after,
+            ) {
+                (Some(_), _, _) => {
+                    if self.message_expiry_retry {
+                        owed.push((Scalar::MessageExpiry, now));
+                    }
+                }
+                (None, Some(_), _) => {}
+                (None, None, Some(_)) => owed.push((Scalar::MessageExpiry, now)),
+                (None, None, None) => {
+                    let skipped = super::skips_empty_message_expiry_sweeps()
+                        && self.message_expiry_observation.map(|o| o.domain)
+                            == Some(self.clock_anchor.reading.domain)
+                        && !self.owner.has_expiring_messages()
+                        && self.writer.skip_empty_message_expiry_sweep();
+                    if !skipped {
+                        owed.push((
+                            Scalar::MessageExpiry,
+                            self.message_expiry_scan + Duration::from_millis(100),
+                        ));
+                    }
+                }
+            }
+        }
+        owed
+    }
+
+    /// The state the oracle read, for its report.
+    fn scalar_states(&self, now: Instant) -> String {
+        format!(
+            "owed={:?} maintenance_needed={} will_connects={} snapshot={:?} expiry_request={:?} expiry_blocked={} timers_due={}",
+            self.owed_scalars(now)
+                .iter()
+                .map(|(kind, at)| (kind, at.saturating_duration_since(now)))
+                .collect::<Vec<_>>(),
+            self.maintenance_needed,
+            self.will_connects.len(),
+            self.writer.snapshot_state().map(|(last, interval, dirty)| (
+                now.saturating_duration_since(last),
+                interval,
+                dirty
+            )),
+            self.message_expiry_request.is_some(),
+            self.message_expiry_blocked,
+            self.timers.values().filter(|at| **at <= now).count(),
+        )
+    }
+}
