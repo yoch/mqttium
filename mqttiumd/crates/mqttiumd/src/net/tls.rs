@@ -1844,4 +1844,73 @@ mod tests {
         );
         assert_eq!(connection.terminal_reason(), Some("tls_eof"));
     }
+
+    /// A pure-TLS multi-task pass must never activate `CoreWakeHold` (the hold
+    /// is entered lazily only on a task that may hold wakes).
+    #[test]
+    fn pure_tls_multi_task_pass_never_activates_core_wake_hold() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (conn1, mut client1) = established(&pool, &pki);
+        let (conn2, mut client2) = established(&pool, &pki);
+        reactor::ungate_new_links_for_test(&gate);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !conn1.core.link.rests() || !conn2.core.link.rests() {
+            assert!(Instant::now() < deadline, "TLS conns did not rest");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        gate.close();
+        client1.write_all(&[0xc0, 0]).unwrap();
+        client1.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.deferred_count() < 1 {
+            assert!(Instant::now() < deadline, "TLS conn1 not deferred");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client2.write_all(&[0xc0, 0]).unwrap();
+        client2.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.deferred_count() < 2 {
+            assert!(Instant::now() < deadline, "TLS conn2 not deferred");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        let (reached, at_pre_flush) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        pool.set_pre_core_flush_hold_for_test(0, reached, held);
+
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
+        let mut in1 = VecDeque::new();
+        let mut in2 = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (in1.is_empty() || in2.is_empty()) && Instant::now() < deadline {
+            if at_pre_flush.try_recv().is_ok() {
+                let _ = release.send(());
+                panic!("pure-TLS multi-task pass unexpectedly activated CoreWakeHold");
+            }
+            conn1.drain_incoming(&mut in1, 8);
+            conn2.drain_incoming(&mut in2, 8);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            at_pre_flush.try_recv().is_err(),
+            "pure-TLS multi-task pass unexpectedly activated CoreWakeHold"
+        );
+        assert_eq!(in1.len(), 1);
+        assert_eq!(in2.len(), 1);
+        conn1.close();
+        conn2.close();
+        let _ = ended(&pool, &conn1, Instant::now(), 0);
+        let _ = ended(&pool, &conn2, Instant::now(), 0);
+    }
 }

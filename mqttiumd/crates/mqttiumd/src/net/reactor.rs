@@ -2908,4 +2908,141 @@ mod tests {
             "worst wake latency {worst:?}"
         );
     }
+
+    /// Successive due-timer cohorts must not indefinitely overtake ordinary
+    /// ready work: even if due timers continually re-arm at `now`, an ordinary
+    /// ready task in `ready` must receive reserved service within a bounded
+    /// number of timer executions.
+    #[test]
+    fn successive_due_timer_cohorts_cannot_starve_ordinary_ready_work() {
+        struct RearmingDueTask {
+            stream: TcpStream,
+            runs: Arc<AtomicUsize>,
+        }
+        impl Driven for RearmingDueTask {
+            fn descriptor(&self) -> RawFd {
+                self.stream.as_raw_fd()
+            }
+            fn turn(
+                &mut self,
+                _scratch: &mut super::super::ReactorScratch,
+            ) -> Result<Turn, &'static str> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(Turn {
+                    progress: false,
+                    deadline: Some(Instant::now()),
+                    settled: false,
+                })
+            }
+            fn finish(self: Box<Self>, _code: &'static str) {}
+        }
+
+        struct OrdinaryTask {
+            stream: TcpStream,
+            runs: Arc<AtomicUsize>,
+        }
+        impl Driven for OrdinaryTask {
+            fn descriptor(&self) -> RawFd {
+                self.stream.as_raw_fd()
+            }
+            fn turn(
+                &mut self,
+                _scratch: &mut super::super::ReactorScratch,
+            ) -> Result<Turn, &'static str> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Ok(Turn::default())
+            }
+            fn finish(self: Box<Self>, _code: &'static str) {}
+        }
+
+        let poll = Poll::new().unwrap();
+        let shared = Arc::new(Shared::new(
+            Waker::new(poll.registry(), WAKER).unwrap(),
+            POOLS.fetch_add(1, Ordering::Relaxed),
+        ));
+        let mut lp = Loop::new(poll);
+        let timer_runs = Arc::new(AtomicUsize::new(0));
+        let ordinary_runs = Arc::new(AtomicUsize::new(0));
+        let mut _peers = Vec::new();
+        let make_link = |shared: &Arc<Shared>| {
+            Arc::new(Link {
+                shared: Arc::clone(shared),
+                wake: Wake::new(),
+                slot_gen: AtomicU64::new(UNREGISTERED_GEN),
+                dirty: AtomicU64::new(0),
+                owed: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                runs: AtomicU64::new(0),
+                gate: None,
+                ended: AtomicBool::new(false),
+            })
+        };
+
+        // Register 6 timers that immediately arm a due deadline.
+        for _ in 0..6 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            _peers.push(peer);
+            shared.send(Message::Register(
+                make_link(&shared),
+                Box::new(RearmingDueTask {
+                    stream,
+                    runs: Arc::clone(&timer_runs),
+                }),
+            ));
+        }
+        assert!(lp.take(&shared));
+        // Initial registration runs arm all 6 deadlines.
+        let _ = lp.run_ready(None);
+        // Register the ordinary task and run it once so it starts idle.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        _peers.push(peer);
+        let ord_link = make_link(&shared);
+        shared.send(Message::Register(
+            Arc::clone(&ord_link),
+            Box::new(OrdinaryTask {
+                stream,
+                runs: Arc::clone(&ordinary_runs),
+            }),
+        ));
+        assert!(lp.take(&shared));
+        let _ = lp.run_ready(None);
+        // Drain initial registration EPOLLOUT events on all sockets so only
+        // due deadlines and ord_link's explicit notify participate below.
+        assert!(lp.wait_with(&shared, None, &|| false).is_some());
+        let _ = lp.run_ready(None);
+        ordinary_runs.store(0, Ordering::SeqCst);
+        timer_runs.store(0, Ordering::SeqCst);
+
+        // Queue ordinary task behind a fresh cohort of 6 due timers, and step
+        // passes with a tiny budget (1 task per pass via tiny time budget) so
+        // every pass re-polls the due cohort before the next selection!
+        ord_link.notify();
+        assert!(lp.take(&shared));
+        let tiny_budget = Budget {
+            time: Duration::ZERO,
+            bytes: 0,
+        };
+        for _ in 0..12 {
+            assert!(lp.wait_with(&shared, None, &|| false).is_some());
+            assert!(lp.take(&shared));
+            let _ = lp.run_ready(Some((tiny_budget, Instant::now(), moved_bytes())));
+            if ordinary_runs.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
+        assert!(
+            ordinary_runs.load(Ordering::SeqCst) > 0,
+            "ordinary ready task was starved by successive due timer cohorts (timer_runs={})",
+            timer_runs.load(Ordering::SeqCst)
+        );
+        for entry in lp.slots.drain(..).flatten() {
+            retire(&lp.poll, entry, "cancelled");
+        }
+    }
 }
