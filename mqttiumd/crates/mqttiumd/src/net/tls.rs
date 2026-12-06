@@ -115,10 +115,19 @@ impl io::Read for Ciphertext<'_> {
                 Some(super::ScriptedRead::Interrupted) => {
                     Err(io::Error::from(io::ErrorKind::Interrupted))
                 }
+                Some(super::ScriptedRead::TimedOut) => {
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                }
                 Some(super::ScriptedRead::AtMost(most)) => {
                     (&self.core.stream).read(&mut into[..most.min(asked)])
                 }
-                None => (&self.core.stream).read(into),
+                None => {
+                    if let Some((reached, release)) = self.core.read_hold.lock().unwrap().take() {
+                        let _ = reached.send(());
+                        let _ = release.recv();
+                    }
+                    (&self.core.stream).read(into)
+                }
             };
             #[cfg(not(test))]
             let result = (&self.core.stream).read(into);
@@ -1600,5 +1609,205 @@ mod tests {
             "the peer read {read:?} after the close"
         );
         assert_eq!(reason, Some("cancelled"));
+    }
+
+    /// When a plain-TCP task publishes under the per-pass wake hold and a TLS
+    /// task runs its handshake turn next in the same pass, task 1's ReadyQueue
+    /// ID and coordinator Wake must already be visible while the TLS handshake
+    /// turn is in progress.
+    #[test]
+    fn core_wake_flushes_before_tls_handshake_turn_runs() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+
+        // Plain-TCP task 1 (ID 31).
+        let (s1, mut peer1) = socket_pair();
+        let (core1, conn1) = open_on(
+            &pool,
+            s1,
+            wake.clone(),
+            Some((Arc::clone(&ready), 31)),
+            false,
+        )
+        .unwrap();
+        pool.register(
+            &core1.link,
+            Box::new(super::super::Task {
+                core: Arc::clone(&core1),
+                clock: shared_clock(),
+                leftover: None,
+                parser: Parser::default(),
+                stalled: None,
+                active: None,
+                read_owed: true,
+                short_rests: true,
+                paused: None,
+            }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !conn1.core.link.rests() {
+            assert!(Instant::now() < deadline, "plain conn1 did not rest");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+        let mut drained = Vec::new();
+        ready.drain_into(&mut drained);
+        let _ = conn1.take_activity();
+        let _ = wake.take();
+
+        gate.close();
+        peer1.write_all(&[0xc0, 0]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.deferred_count() < 1 {
+            assert!(Instant::now() < deadline, "plain conn1 not deferred");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // TLS task 2 (ID 32), paused inside `handshake_turn` -> `Ciphertext::read`.
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        let (s2, _peer2) = socket_pair();
+        let (core2, conn2) = open_on(
+            &pool,
+            s2,
+            wake.clone(),
+            Some((Arc::clone(&ready), 32)),
+            true,
+        )
+        .unwrap();
+        reactor::ungate_new_links_for_test(&gate);
+        let (reached, at_handshake) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        *core2.read_hold.lock().unwrap() = Some((reached, held));
+        let mut tls_task = Task {
+            core: Arc::clone(&core2),
+            state: ServerConnection::new(security.tls).unwrap(),
+            clock: shared_clock(),
+            policy: security.policy,
+            stalled: None,
+            machine: Machine::new(),
+            #[cfg(feature = "test-hooks")]
+            trace: (
+                crate::writer::Hooks::default(),
+                crate::events::Events::open(&pki.0.join("events-core-wake-tls.jsonl")).unwrap(),
+            ),
+        };
+        tls_task
+            .state
+            .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+        pool.register(&core2.link, Box::new(tls_task));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.deferred_count() < 2 {
+            assert!(Instant::now() < deadline, "tls conn2 not deferred");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
+        at_handshake
+            .recv_timeout(Duration::from_secs(5))
+            .expect("TLS task never entered handshake_turn read");
+        assert!(
+            ready.holds(31),
+            "plain-TCP task 1 ID must be visible in ReadyQueue before TLS handshake turn runs"
+        );
+        assert!(
+            wake.is_pending(),
+            "plain-TCP task 1 wake must be visible before TLS handshake turn runs"
+        );
+
+        release.send(()).unwrap();
+        conn1.close();
+        conn2.close();
+        let _ = ended(&pool, &conn1, Instant::now(), 0);
+        let _ = ended(&pool, &conn2, Instant::now(), 0);
+    }
+
+    /// Repeated `Interrupted` ciphertext reads must yield after one socket
+    /// read per turn rather than looping unboundedly inside `Ciphertext::read`.
+    #[test]
+    fn tls_interrupted_reads_yield_across_turns() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let security = Security::load(&TlsFiles {
+            cert: pki.0.join("server.crt"),
+            key: pki.0.join("server.key"),
+            client_ca: pki.0.join("ca.crt"),
+            identities: pki.0.join("identities.json"),
+        })
+        .unwrap();
+        let (server, _peer) = socket_pair();
+        let (core, connection) = open_on(&pool, server, Wake::new(), None, true).unwrap();
+        let mut task = Task {
+            core: Arc::clone(&core),
+            state: ServerConnection::new(security.tls).unwrap(),
+            clock: shared_clock(),
+            policy: security.policy,
+            stalled: None,
+            machine: Machine::new(),
+            #[cfg(feature = "test-hooks")]
+            trace: (
+                crate::writer::Hooks::default(),
+                crate::events::Events::open(&pki.0.join("events-tls-eintr.jsonl")).unwrap(),
+            ),
+        };
+        task.state
+            .set_buffer_limit(Some(crate::security::TLS_BUFFER_BYTES));
+        connection.script_reads(&[
+            super::ScriptedRead::Interrupted,
+            super::ScriptedRead::Interrupted,
+        ]);
+        let mut scratch = ReactorScratch::new();
+        let turn = task.turn(&mut scratch).unwrap();
+        assert_eq!(
+            connection.socket_reads(),
+            1,
+            "one TLS turn must attempt at most one interrupted recv rather than looping"
+        );
+        assert!(
+            turn.progress && !turn.settled && turn.deadline.is_some(),
+            "interrupted TLS handshake read must yield with progress and deadline: {turn:?}"
+        );
+    }
+
+    /// A one-shot `TimedOut` ciphertext read followed by peer EOF under one
+    /// readiness event must retry and retire with `"tls_eof"`.
+    #[test]
+    fn tls_timed_out_read_followed_by_eof_retires_under_one_readiness_event() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, client) = established(&pool, &pki);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !connection.core.link.rests() {
+            assert!(Instant::now() < deadline, "TLS connection did not rest");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        connection.script_reads(&[super::ScriptedRead::TimedOut]);
+        client.sock.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !connection.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            connection.is_finished(),
+            "TLS connection hung after one-shot TimedOut + EOF under one readiness event"
+        );
+        assert_eq!(connection.terminal_reason(), Some("tls_eof"));
     }
 }
