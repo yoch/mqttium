@@ -3708,9 +3708,52 @@ impl Runtime<'_> {
         // disposed without resurrecting work or retaining a tombstone.
         Ok(())
     }
+    /// Reads the message clock into the owner before the first selection
+    /// of a drain that has work, when anything can depend on it.
+    fn refresh_message_clock(&mut self) -> Result<(), Failure> {
+        let needs_clock = cfg!(any(test, feature = "test-hooks"))
+            || self.message_clock_needed
+            || self.message_last_time.is_none()
+            || self.owner.has_expiring_messages();
+        if needs_clock {
+            let now = self.message_now()?;
+            self.message_clock_needed = false;
+            self.last_message_clock_sync = self.clock_now();
+            if !matches!(
+                self.owner.step(
+                    Input::MessageClock { now },
+                    TurnGrant {
+                        work_limit: WorkUnits::new(65536)
+                    }
+                ),
+                StepOutcome::Applied { .. }
+            ) {
+                return Err(Failure::plain("message_clock_not_applied"));
+            }
+            // An eviction names the sessions it left work to, read
+            // before the next step replaces them.
+            if self.owner.last_step_may_unblock_work()
+                && let Some(first) = self.owner.last_inline_ready_target()
+            {
+                let extra = self.owner.last_inline_ready_extra().to_vec();
+                if self.shards.is_some() {
+                    self.queue_shard_ready_work(Some(first), &extra);
+                } else {
+                    self.rearm_ready_work(first, false);
+                    for target in extra {
+                        self.rearm_ready_work(target, false);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
         // Clock observations support actual work; an empty or blocked ready
         // set must not manufacture owner transitions on every reactor poll.
+        // Work that appears later in the drain (a retry its own dispatch
+        // grants) reads it before the round that selects it.
+        let mut clock_read = false;
         if !(self.inputs.is_empty()
             && self.ack_inputs.is_empty()
             && self.control_inputs.is_empty()
@@ -3720,41 +3763,8 @@ impl Runtime<'_> {
             && self.message_expiry_input.is_none()
             && self.deferred_retries.min(self.deferred_inputs.len()) == 0)
         {
-            let needs_clock = cfg!(any(test, feature = "test-hooks"))
-                || self.message_clock_needed
-                || self.message_last_time.is_none()
-                || self.owner.has_expiring_messages();
-            if needs_clock {
-                let now = self.message_now()?;
-                self.message_clock_needed = false;
-                self.last_message_clock_sync = self.clock_now();
-                if !matches!(
-                    self.owner.step(
-                        Input::MessageClock { now },
-                        TurnGrant {
-                            work_limit: WorkUnits::new(65536)
-                        }
-                    ),
-                    StepOutcome::Applied { .. }
-                ) {
-                    return Err(Failure::plain("message_clock_not_applied"));
-                }
-                // An eviction names the sessions it left work to, read
-                // before the next step replaces them.
-                if self.owner.last_step_may_unblock_work()
-                    && let Some(first) = self.owner.last_inline_ready_target()
-                {
-                    let extra = self.owner.last_inline_ready_extra().to_vec();
-                    if self.shards.is_some() {
-                        self.queue_shard_ready_work(Some(first), &extra);
-                    } else {
-                        self.rearm_ready_work(first, false);
-                        for target in extra {
-                            self.rearm_ready_work(target, false);
-                        }
-                    }
-                }
-            }
+            clock_read = true;
+            self.refresh_message_clock()?;
         }
         // Each control input queued when a round starts is selected at most
         // once in it: one handed back for want of capacity waits for the
@@ -4664,6 +4674,10 @@ impl Runtime<'_> {
                 + self.deferred_retries;
             if extra == 0 || steps_taken >= self.limits.drain_steps {
                 break;
+            }
+            if !clock_read {
+                clock_read = true;
+                self.refresh_message_clock()?;
             }
             control_budget = self.control_inputs.len().min(crate::writer::CONTROL_QUEUE);
             ack_budget = self.ack_inputs.len();
