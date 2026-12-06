@@ -283,3 +283,35 @@ fn direct_drain_inputs_and_dispatch_flush_deferred_persist_wake() {
         );
     });
 }
+
+#[test]
+fn control_and_non_persist_requests_wake_immediately_during_held_pass() {
+    with_stepped_connected_publisher(|runtime, writer_loop, _conn, _client| {
+        runtime.writer.hold_persist_wake();
+
+        runtime
+            .writer
+            .try_send_control(ControlRequest::Barrier)
+            .unwrap();
+        assert!(
+            writer_loop.requests().is_pending(),
+            "control requests must signal immediately even inside a held pass"
+        );
+        assert!(writer_loop.requests().take());
+        let _ = writer_loop.requests().take_sets_for_test();
+
+        runtime.writer.try_send(Request::Recovery(None)).unwrap();
+        assert!(
+            writer_loop.requests().is_pending(),
+            "non-Persist requests must signal immediately even inside a held pass"
+        );
+        assert!(writer_loop.requests().take());
+        let _ = writer_loop.requests().take_sets_for_test();
+
+        runtime.writer.release_persist_wake();
+        assert!(
+            !writer_loop.requests().is_pending(),
+            "release must not emit a spurious wake when no ordinary Persist is pending"
+        );
+    });
+}

@@ -902,6 +902,12 @@ pub struct Writer {
     /// such a writer has finished once it is recorded.
     #[cfg(test)]
     stepped: Option<crate::delivery_shard::SteppedExit>,
+    /// Nesting depth of active coordinator pass/drain/dispatch scopes deferring
+    /// ordinary `Effect::Persist` wakes until scope exit.
+    persist_wake_depth: u8,
+    /// Whether an ordinary `Effect::Persist` was queued quietly in the current
+    /// deferred scope without a subsequent immediate wake on `requests`.
+    persist_wake_pending: bool,
 }
 
 #[cfg(test)]
@@ -1241,6 +1247,8 @@ impl Writer {
                 handle: None,
                 #[cfg(test)]
                 stepped: None,
+                persist_wake_depth: 0,
+                persist_wake_pending: false,
             },
             WriterStart {
                 path,
@@ -2521,24 +2529,63 @@ impl StoreHandle<'_> {
         }
     }
 
+    /// Begins a deferred-wake scope for ordinary `Effect::Persist` requests.
+    /// Nested scopes increment the depth; the matching [`Self::release_persist_wake`]
+    /// at depth 0 signals the writer once if any ordinary `Persist` was queued
+    /// without a subsequent immediate wake.
+    #[inline]
+    pub(crate) fn hold_persist_wake(&mut self) {
+        if let Self::Threaded(writer) = self {
+            writer.persist_wake_depth = writer.persist_wake_depth.saturating_add(1);
+        }
+    }
+
+    /// Ends a deferred-wake scope, flushing any pending ordinary `Persist`
+    /// wake when leaving the outermost scope.
+    #[inline]
+    pub(crate) fn release_persist_wake(&mut self) {
+        if let Self::Threaded(writer) = self {
+            debug_assert!(writer.persist_wake_depth > 0);
+            writer.persist_wake_depth = writer.persist_wake_depth.saturating_sub(1);
+            if writer.persist_wake_depth == 0 && writer.persist_wake_pending {
+                writer.persist_wake_pending = false;
+                writer.sender.wake();
+            }
+        }
+    }
+
     pub(crate) fn try_send(&mut self, request: Request) -> Result<(), TrySendError<Request>> {
         match self {
             Self::Threaded(writer) => {
-                let maybe_expiring = matches!(
-                    &request,
-                    Request::Effect(effect)
-                        if matches!(
-                            effect.effect(),
-                            Effect::Persist { command }
-                                if matches!(
-                                    command.recipe.get().inner_publication(),
-                                    Recipe::ExpiringPublication(_)
-                                )
-                        )
-                );
-                let res = writer.sender.try_send(request);
-                if res.is_ok() && maybe_expiring {
-                    writer.has_expiring.store(true, Ordering::Release);
+                let (is_persist, maybe_expiring) = match &request {
+                    Request::Effect(effect) => match effect.effect() {
+                        Effect::Persist { command } => (
+                            true,
+                            matches!(
+                                command.recipe.get().inner_publication(),
+                                Recipe::ExpiringPublication(_)
+                            ),
+                        ),
+                        _ => (false, false),
+                    },
+                    _ => (false, false),
+                };
+                let defer_wake = is_persist && writer.persist_wake_depth > 0;
+                let res = if defer_wake {
+                    writer.sender.try_send_quiet(request)
+                } else {
+                    writer.sender.try_send(request)
+                };
+                if res.is_ok() {
+                    if defer_wake {
+                        writer.persist_wake_pending = true;
+                    } else {
+                        // This send signalled the same `requests` wake.
+                        writer.persist_wake_pending = false;
+                    }
+                    if maybe_expiring {
+                        writer.has_expiring.store(true, Ordering::Release);
+                    }
                 }
                 res
             }
@@ -2599,7 +2646,10 @@ impl StoreHandle<'_> {
                         .fetch_add(1, Ordering::AcqRel);
                 }
                 let res = writer.control_sender.try_send(request);
-                if res.is_err() && is_resolve {
+                if res.is_ok() {
+                    // Control sends signal the same `requests` wake as ordinary sends.
+                    writer.persist_wake_pending = false;
+                } else if is_resolve {
                     writer
                         .lifecycle_resolve_pending
                         .fetch_sub(1, Ordering::AcqRel);
@@ -2643,8 +2693,9 @@ impl StoreHandle<'_> {
         }
     }
 
-    pub(crate) fn wake_control(&self) {
+    pub(crate) fn wake_control(&mut self) {
         if let Self::Threaded(writer) = self {
+            writer.persist_wake_pending = false;
             writer.control_sender.wake();
         }
     }

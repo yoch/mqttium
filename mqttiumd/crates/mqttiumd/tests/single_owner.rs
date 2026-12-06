@@ -399,23 +399,54 @@ fn single_owner_durable_qos1_flushes_writer_wake_without_periodic_poll() {
     assert_eq!(suback, [0x90, 3, 0, 1, 1], "SUBACK QoS 1");
 
     let pub_stream = connect(addr, b"so-dur-pub", 0);
+    pub_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    sub.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    // Warm up one complete QoS 1 round-trip and pause briefly so session open,
+    // initial work/will discovery, and the first finish all settle and the
+    // durable writer thread goes to sleep before the measured burst.
+    {
+        let mut body = text(b"t");
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(b"warmup");
+        (&pub_stream).write_all(&packet(0x32, &body)).unwrap();
+        let mut puback = [0u8; 4];
+        (&pub_stream)
+            .read_exact(&mut puback)
+            .unwrap_or_else(|e| panic!("warmup PUBACK timed out/failed (sleeping writer?): {e}"));
+        assert_eq!(puback, [0x40, 2, 0, 1], "warmup PUBACK");
+        let mut hdr = [0u8; 2];
+        (&sub).read_exact(&mut hdr).unwrap();
+        let mut payload = vec![0u8; usize::from(hdr[1])];
+        (&sub).read_exact(&mut payload).unwrap();
+        let topic_len = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+        let out_pid = &payload[2 + topic_len..4 + topic_len];
+        (&sub)
+            .write_all(&[0x40, 2, out_pid[0], out_pid[1]])
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     let started = Instant::now();
-    for pid in 1u16..=4 {
+    for pid in 2u16..=5 {
         let mut body = text(b"t");
         body.extend_from_slice(&pid.to_be_bytes());
         body.extend_from_slice(b"hello");
         (&pub_stream).write_all(&packet(0x32, &body)).unwrap();
     }
-    for pid in 1u16..=4 {
+    for pid in 2u16..=5 {
         let mut puback = [0u8; 4];
-        (&pub_stream).read_exact(&mut puback).unwrap();
+        (&pub_stream)
+            .read_exact(&mut puback)
+            .unwrap_or_else(|e| panic!("PUBACK {pid} timed out/failed (sleeping writer?): {e}"));
         assert_eq!(
             puback,
             [0x40, 2, (pid >> 8) as u8, (pid & 0xff) as u8],
             "PUBACK {pid}"
         );
     }
-    for _ in 0..4 {
+    for _ in 2..=5 {
         let mut hdr = [0u8; 2];
         (&sub).read_exact(&mut hdr).unwrap();
         assert_eq!(hdr[0] & 0xf0, 0x30, "delivered PUBLISH");
@@ -429,7 +460,7 @@ fn single_owner_durable_qos1_flushes_writer_wake_without_periodic_poll() {
             .unwrap();
     }
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(2),
         "single-owner durable QoS 1 stalled: {:?}",
         started.elapsed()
     );

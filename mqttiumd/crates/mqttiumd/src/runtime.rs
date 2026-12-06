@@ -1479,7 +1479,10 @@ impl Runtime<'_> {
     fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
         self.pass_now = Some(now);
         let before = self.progress;
-        let turned = self.turn_from(now).and_then(|()| self.counters_at(now));
+        self.writer.hold_persist_wake();
+        let turned = self.turn_from(now);
+        self.writer.release_persist_wake();
+        let turned = turned.and_then(|()| self.counters_at(now));
         self.pass_now = None;
         if self.progress != before {
             self.forget_refusals();
@@ -3664,6 +3667,13 @@ impl Runtime<'_> {
         Ok(())
     }
     fn drain_inputs(&mut self) -> Result<(), Failure> {
+        self.writer.hold_persist_wake();
+        let result = self.drain_inputs_inner();
+        self.writer.release_persist_wake();
+        result
+    }
+
+    fn drain_inputs_inner(&mut self) -> Result<(), Failure> {
         // Clock observations support actual work; an empty or blocked ready
         // set must not manufacture owner transitions on every reactor poll.
         if !(self.inputs.is_empty()
@@ -5217,6 +5227,13 @@ impl Runtime<'_> {
     }
 
     fn dispatch_returning_accepted(&mut self) -> Result<usize, Failure> {
+        self.writer.hold_persist_wake();
+        let result = self.dispatch_returning_accepted_inner();
+        self.writer.release_persist_wake();
+        result
+    }
+
+    fn dispatch_returning_accepted_inner(&mut self) -> Result<usize, Failure> {
         #[cfg(not(feature = "test-hooks"))]
         if self.owner.outbox_is_empty() && self.retained_output.is_empty() {
             return Ok(0);
