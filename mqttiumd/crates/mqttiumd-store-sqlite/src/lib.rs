@@ -4671,6 +4671,9 @@ mod transaction_read_tests {
 }
 
 #[cfg(test)]
+mod retained_cache_tests;
+
+#[cfg(test)]
 mod review_tests {
     use super::*;
     use mqttiumd_contract::command::FrozenRecipe;
