@@ -1,5 +1,5 @@
 //! The records of a connection's life are written byte for byte as their
-//! `serde_json` construction wrote them, and without allocating.
+//! `serde_json` construction wrote them.
 //!
 //! Each record is written through `events::lifecycle` into one journal and
 //! through the `Value` construction the runtime used before into another;
@@ -10,12 +10,11 @@
 //! control characters, non-ASCII text and lengths on both sides of the
 //! record budget.
 //!
-//! The global allocator of this binary counts the allocations of the
-//! thread that asks: the records of one connection's life, once the
-//! journal's buffer is warm, allocate nothing at either level.
+//! Their allocations are counted in a workspace of its own,
+//! `tools/journal-alloc`: its counting allocator needs `unsafe`, which this
+//! workspace forbids.
 use mqttiumd::codec::{Connect, Version};
 use mqttiumd::events::{Events, Level, lifecycle, operation};
-use mqttiumd_alloc_count::{Allocations, Counting, counted};
 use mqttiumd_contract::ids::{
     ConnectionGeneration, LogicalOwnerId, OperationId, OperationSeq, Revision, RunEpoch, SessionId,
     StoreIncarnation,
@@ -27,9 +26,6 @@ use mqttiumd_contract::session::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -538,147 +534,4 @@ fn free_form_records_are_the_bytes_of_their_former_construction() {
     );
     // A non-object is refused, as before, and takes no sequence number.
     assert!(events.emit("starting", json!([1])).is_err());
-}
-
-/// One connection's life: accepted, CONNECT validated, session opened and
-/// established, connection closed, session detached.
-fn life(events: &Events, generation: ConnectionGeneration, connect: &Connect) {
-    let by = op(1, 2, 3, generation.get());
-    let session = SessionId::new(generation.get());
-    lifecycle::connection_opened(events, generation, 87_040).unwrap();
-    lifecycle::connect_validated(events, generation, connect).unwrap();
-    lifecycle::session_changed(
-        events,
-        Some(generation),
-        by,
-        &SessionChange::Opened {
-            session,
-            revision: Revision::new(1),
-            session_present: false,
-            expiry: connect.expiry,
-            retired: None,
-            route_revision: Revision::new(9),
-            cancelled: SessionCancellations::default(),
-        },
-    )
-    .unwrap();
-    lifecycle::session_established(events, Some(generation), by, session, false, connect.expiry)
-        .unwrap();
-    lifecycle::connection_closed(events, generation, "client_disconnect", Some(123_456_789))
-        .unwrap();
-    lifecycle::session_changed(
-        events,
-        None,
-        op(1, 2, 3, generation.get() + 1),
-        &SessionChange::Closed {
-            session,
-            route_revision: Revision::new(10),
-            cancelled: SessionCancellations::default(),
-        },
-    )
-    .unwrap();
-}
-
-/// The same life through the former construction and formatting.
-fn former_life(events: &Events, generation: ConnectionGeneration, connect: &Connect) {
-    let by = op(1, 2, 3, generation.get());
-    let session = SessionId::new(generation.get());
-    let records = [
-        (
-            "connection_opened",
-            old_connection_opened(generation, 87_040),
-        ),
-        (
-            "connect_validated",
-            old_connect_validated(generation, connect),
-        ),
-        (
-            "session_changed",
-            old_session_changed(
-                Some(generation),
-                by,
-                SessionChange::Opened {
-                    session,
-                    revision: Revision::new(1),
-                    session_present: false,
-                    expiry: connect.expiry,
-                    retired: None,
-                    route_revision: Revision::new(9),
-                    cancelled: SessionCancellations::default(),
-                },
-            ),
-        ),
-        (
-            "session_established",
-            old_session_established(Some(generation), by, session, false, connect.expiry),
-        ),
-        (
-            "connection_closed",
-            old_connection_closed(generation, "client_disconnect", Some(123_456_789)),
-        ),
-        (
-            "session_changed",
-            old_session_changed(
-                None,
-                op(1, 2, 3, generation.get() + 1),
-                SessionChange::Closed {
-                    session,
-                    route_revision: Revision::new(10),
-                    cancelled: SessionCancellations::default(),
-                },
-            ),
-        ),
-    ];
-    for (kind, fields) in records {
-        // The former `emit`: the fields built, then the record formatted.
-        let line = reference_line(generation.get(), kind, &fields).unwrap();
-        std::hint::black_box(line);
-        events.emit(kind, json!({})).unwrap();
-    }
-}
-
-fn measure(level: Level, life: fn(&Events, ConnectionGeneration, &Connect)) -> Allocations {
-    let directory = Directory::new();
-    let (events, _) = directory.journal("events.jsonl", level);
-    let connect = connect(Version::V5, SessionExpiry::After(300), false, true);
-    // A first life warms what is kept: the journal's buffer.
-    life(&events, ConnectionGeneration::new(1), &connect);
-    let ((), seen) = counted(|| life(&events, ConnectionGeneration::new(2), &connect));
-    seen
-}
-
-/// The witness of the allocations: the former construction allocates per
-/// record; the line writer allocates nothing once its buffer is warm.
-#[test]
-fn a_connection_life_is_journalled_without_allocating() {
-    for level in [Level::Ops, Level::Audit] {
-        let former = measure(level, former_life);
-        let now = measure(level, life);
-        println!(
-            "{level:?}: one connection life (6 records): former construction {} allocations, \
-             {} bytes; line writer {} allocations, {} bytes",
-            former.count, former.bytes, now.count, now.bytes
-        );
-        assert!(former.count > 0, "the counter sees the former allocations");
-        assert_eq!(now, Allocations::default(), "{level:?}");
-    }
-}
-
-/// A record the level does not write is counted without being built.
-#[test]
-fn a_suppressed_record_costs_no_allocation() {
-    let directory = Directory::new();
-    let (events, _) = directory.journal("events.jsonl", Level::Ops);
-    // The first count of a kind enters the interval's map.
-    events.emit_with("will_installed", || json!({})).unwrap();
-    events.emit_with("frame_queued", || json!({})).unwrap();
-    let ((), seen) = counted(|| {
-        events
-            .emit_with("will_installed", || unreachable!("built at Level::Ops"))
-            .unwrap();
-        events
-            .emit_with("frame_queued", || unreachable!("built at Level::Ops"))
-            .unwrap();
-    });
-    assert_eq!(seen, Allocations::default());
 }
