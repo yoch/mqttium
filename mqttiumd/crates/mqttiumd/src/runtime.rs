@@ -5530,14 +5530,13 @@ impl Runtime<'_> {
     #[cold]
     fn arm_parked_page_expiry(&mut self, floor: Option<Instant>) {
         let deadline = self.parked_page_deadline();
-        self.session_deadlines.set_page_expiry(
-            deadline
-                .zip(self.owner_message_time)
-                .map(|(tick, judged)| SessionClockReading {
+        self.session_deadlines
+            .set_page_expiry(deadline.zip(self.owner_message_time).map(|(tick, judged)| {
+                SessionClockReading {
                     domain: judged.domain,
                     tick,
-                }),
-        );
+                }
+            }));
         self.parked_page_due = deadline.map(|deadline| {
             let at = self.clock_now();
             let projected = match self.clock.read() {
