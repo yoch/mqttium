@@ -449,6 +449,16 @@ fn encode_wal_header(
 
 /// Checks the rest of a v2 header, after its common prefix: its CRC-32C,
 /// then the secret of its footers.
+///
+/// The check is accepted when it matches the header as written or the
+/// header with the other of the two legal flags values (`0x0001`,
+/// `0x0003`): the seal changes the flags in place and nothing else, and a
+/// check that covers only one of the two values must not hide the frames
+/// of a segment whose seal a power loss interrupted. The flags byte as
+/// written says whether the segment is sealed. A flipped seal bit is not
+/// detected by the check, and need not be: a sealed `.mlog` alone is read
+/// as any log, and an unsealed `.mlog` beside `.mlog.next`, or a sealed
+/// `.mlog.next`, is refused.
 fn decode_wal_header_v2(
     prefix: &[u8; WAL_HEADER_V1_LEN as usize],
     rest: &[u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize],
@@ -458,7 +468,15 @@ fn decode_wal_header_v2(
     covered[24..40].copy_from_slice(&rest[..16]);
     let stored = u32::from_be_bytes([rest[16], rest[17], rest[18], rest[19]]);
     if crc32c(&covered) != stored {
-        return Err(OpenError::Corrupt);
+        let other = match u16::from_be_bytes([covered[6], covered[7]]) {
+            WAL_FLAG_KEYED_FOOTERS => WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED,
+            f if f == WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED => WAL_FLAG_KEYED_FOOTERS,
+            _ => return Err(OpenError::Corrupt),
+        };
+        covered[6..8].copy_from_slice(&other.to_be_bytes());
+        if crc32c(&covered) != stored {
+            return Err(OpenError::Corrupt);
+        }
     }
     Ok(FooterKey::new(&rest[..16]))
 }
@@ -525,19 +543,28 @@ fn read_v2_header(file: &mut File, file_len: u64) -> Result<SegmentHeader, OpenE
 }
 
 /// Sets the sealed flag in the header of the segment `file`, in place, and
-/// syncs it. The header lies within the first sector, which a medium
-/// writes whole: after a power loss it is either the header before or the
-/// sealed one, each valid. Nothing else of the segment changes.
+/// syncs it. It writes one byte, the low byte of the flags (`0x01` to
+/// `0x03`), and leaves the check as it was, computed with the flags before
+/// the seal: a write no medium can tear, so after a power loss the header
+/// is either the one before or the sealed one, and the reader accepts both
+/// (`decode_wal_header_v2`). Nothing else of the segment changes.
 fn seal_segment(mut file: &File) -> std::io::Result<()> {
     let mut header = [0u8; WAL_HEADER_LEN as usize];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut header)?;
-    let flags = u16::from_be_bytes([header[6], header[7]]) | WAL_FLAG_SEALED;
-    header[6..8].copy_from_slice(&flags.to_be_bytes());
-    let crc = crc32c(&header[..40]);
-    header[40..44].copy_from_slice(&crc.to_be_bytes());
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&header)?;
+    let prefix: [u8; WAL_HEADER_V1_LEN as usize] = header[..24].try_into().expect("prefix");
+    let rest: [u8; (WAL_HEADER_LEN - WAL_HEADER_V1_LEN) as usize] =
+        header[24..].try_into().expect("rest");
+    // Only a header this binary reads is sealed: the byte written must
+    // leave a valid header whichever of the two it is.
+    let readable = matches!(decode_wal_header(&prefix), Ok((WAL_VERSION, _, _, _)))
+        && decode_wal_header_v2(&prefix, &rest).is_ok();
+    if !readable {
+        return Err(std::io::Error::other("log_header_unreadable"));
+    }
+    let [_, low] = (WAL_FLAG_KEYED_FOOTERS | WAL_FLAG_SEALED).to_be_bytes();
+    file.seek(SeekFrom::Start(7))?;
+    file.write_all(&[low])?;
     file.sync_data()
 }
 
