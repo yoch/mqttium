@@ -68,6 +68,11 @@ const OUTGOING_BINDINGS: usize = 128;
 /// Maximum concurrent distinct non-destructive session openings in flight on
 /// the reserved control lane (ADR 0048 amended for reserve R4 / MSessionOpenBatch).
 const LIFECYCLE_IN_FLIGHT: usize = 16;
+/// The answers of the store (lifecycle and Will results, receipt
+/// collections) the control lane retains, tried or not: refused ones wait
+/// there for a release, and those read beyond them wait in the store's lane
+/// (`Runtime::writer_results`).
+const CONTROL_ANSWERS: usize = crate::writer::CONTROL_QUEUE;
 /// Reserved recovery capacity on the control lane for lifecycle
 /// `ResolveAndFence` probes, matching the core's `PROMPT_OPEN_RESOLUTIONS`
 /// ceiling: unanswered `Persist` attempts can never starve reconciliation, and
@@ -1723,6 +1728,20 @@ impl Runtime<'_> {
     /// flight, one collection, the timers).
     fn control_room(&self) -> usize {
         crate::writer::CONTROL_QUEUE.saturating_sub(self.control_inputs.untried())
+    }
+
+    /// The answers of the store (lifecycle and Will results, receipt
+    /// collections) the control lane holds, tried or not.
+    fn control_answers(&self) -> usize {
+        self.control_inputs
+            .iter()
+            .filter(|input| {
+                matches!(
+                    input,
+                    Input::StoreResult { .. } | Input::ReceiptsCollected { .. }
+                )
+            })
+            .count()
     }
 
     /// A productive pass, or a release that no lane sees: every input may
@@ -5234,7 +5253,21 @@ impl Runtime<'_> {
     fn writer_results(&mut self) -> Result<(), Failure> {
         // Replies have their own reserved capacity. The owner retains bounded
         // attempt correlation; no adapter history or second retry loop exists.
-        for _ in 0..self.control_room() {
+        // Each answer adds at most one control input, and is read only while
+        // the lane has room for it at that read: the first one queued makes
+        // the refused inputs untried again, which may spend the room. The
+        // answers retained in the lane, tried or not, are at most
+        // `CONTROL_ANSWERS`: their credit returns when they are read, not
+        // when they are stepped, so nothing else bounds them. Beyond it they
+        // wait in the store's lane, and the lane holds at most
+        // `CONTROL_QUEUE` untried inputs plus refused ones of which at most
+        // `CONTROL_ANSWERS` are answers.
+        let mut answers = self.control_answers();
+        for _ in 0..crate::writer::CONTROL_QUEUE {
+            if self.control_room() == 0 || answers >= CONTROL_ANSWERS {
+                break;
+            }
+            let queued = self.control_inputs.len();
             let response = match self.writer.try_recv_control() {
                 Ok(reply) => {
                     self.progress = self.progress.wrapping_add(1);
@@ -5246,6 +5279,7 @@ impl Runtime<'_> {
                 }
             };
             self.apply_control_response(response)?;
+            answers += self.control_inputs.len().saturating_sub(queued);
         }
         let writer_budget = if self.inputs.is_empty() {
             WRITER_INPUTS
