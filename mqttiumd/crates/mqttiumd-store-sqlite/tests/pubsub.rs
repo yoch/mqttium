@@ -683,3 +683,90 @@ fn damaged_outbound_revision_in_finish_delivery_stays_undecided_and_commits_afte
     assert!(world.store.apply(&finish).committed_now());
     let _ = RejectReason::PreconditionFailed;
 }
+
+fn qos1_admission(
+    world: &World<SqliteStore>,
+    seq: u64,
+    packet_id: u16,
+    payload: &[u8],
+    targets: &[mqttiumd_contract::ids::SessionId],
+) -> Command {
+    let base = world.admission(seq, packet_id, payload, targets);
+    let mut admit =
+        match Recipe::decode_canonical(&base.recipe.to_canonical_bytes(), 16, 256).unwrap() {
+            Recipe::AdmitPublication(admit) => admit,
+            other => panic!("expected AdmitPublication, got {other:?}"),
+        };
+    admit.qos = Qos::AtLeastOnce;
+    admit.costs.exchange_slots = ExchangeSlots::new(0);
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::AdmitPublication(admit)).unwrap(),
+        payload: base.payload,
+    }
+}
+
+#[test]
+fn final_payload_release_with_inconsistent_refs_preserves_publication_for_remaining_obligation() {
+    let path = fresh_path("guarded-pub-delete");
+    let mut world = World::new(&|incarnation, limits| {
+        SqliteStore::create(&path, incarnation, limits).unwrap()
+    });
+    let epoch = world.epoch;
+    let pub_id = publication_id(epoch, 1);
+    let admit = qos1_admission(&world, 1, 7, b"payload", &[world.b, world.c]);
+    assert!(world.store.apply(&admit).committed_now());
+
+    let claim_b = command(Recipe::ClaimDelivery(ClaimDelivery {
+        operation: operation_id(epoch, 2),
+        delivery: DeliveryId {
+            publication: pub_id,
+            index: 0,
+        },
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+    }));
+    assert!(world.store.apply(&claim_b).committed_now());
+
+    // Inject an inconsistent payload refcount (1 instead of 2) while two
+    // obligations still reference the publication.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE payloads SET refs = ?1", [1u64.to_be_bytes().as_slice()])
+        .unwrap();
+    drop(raw);
+
+    let finish_b = command(Recipe::FinishDelivery(FinishDelivery {
+        operation: operation_id(epoch, 3),
+        delivery: DeliveryId {
+            publication: pub_id,
+            index: 0,
+        },
+        target: world.b,
+        target_revision: Revision::new(1),
+        packet_id: OutboundPacketId::new(1).unwrap(),
+        claim: operation_id(epoch, 2),
+    }));
+    assert!(world.store.apply(&finish_b).committed_now());
+
+    // The second obligation still exists and must keep its publication row.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let remaining_obligations: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM obligations WHERE publication = ?1",
+            [pub_id.to_be_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let remaining_publications: i64 = raw
+        .query_row(
+            "SELECT count(*) FROM publications WHERE id = ?1",
+            [pub_id.to_be_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_obligations, 1);
+    assert_eq!(
+        remaining_publications, 1,
+        "publication metadata must stay while another obligation still references it"
+    );
+}
