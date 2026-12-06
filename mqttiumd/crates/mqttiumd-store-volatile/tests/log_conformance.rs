@@ -532,7 +532,14 @@ fn log_compacts_automatically_and_handles_stale_wal_and_schema15_policy() {
     );
     let a1 = world.admission(1, 7, &[b'x'; 512], &[world.b]);
     assert!(world.store.apply(&a1).committed_now());
-    // Automatic compaction should have reset the WAL to header-only.
+    // The write started the automatic checkpoint: its image is written off
+    // the writer. The explicit checkpoint joins it and completes the
+    // rotation, leaving the log header-only.
+    assert!(dir.join("secured.sqlite.mlog.next").exists());
+    world
+        .store
+        .compact()
+        .expect("the automatic checkpoint completes");
     assert_eq!(world.store.wal_len(), V2_HEADER);
     let expected = world.store.snapshot().expect("snapshot");
     let target_b = world.b;
