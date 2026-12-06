@@ -817,17 +817,20 @@ const OWNER_STEPS: usize = 8;
 /// The longest a write completion deferred to the next pass waits for it.
 const DEFERRED_WAIT: Duration = Duration::from_millis(1);
 
-/// The wait the single-owner loop asks of its next `epoll_wait`. A
-/// blocking wait reads the clock after the pass, not the one read after
-/// the previous poll: a deadline the pass crossed is due now (SO5). A pass
-/// that left work polls without blocking and reads no clock.
-pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) -> Duration {
+/// The instant the single-owner loop's next `epoll_wait` ends at, `None`
+/// for no bound. It reads the clock after the pass, not the one read after
+/// the previous poll: a deadline the pass crossed is due now (SO5). An
+/// instant, not a duration: a delay before the poll takes from the wait,
+/// it does not add to it. A pass that left work polls without blocking.
+pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) -> Option<Instant> {
+    let now = Instant::now();
     if leftover {
-        return Duration::ZERO;
+        return Some(now);
     }
-    let idle = runtime.idle_wait_at(Instant::now());
+    let idle = runtime.idle_until(now);
     if deferred {
-        idle.min(DEFERRED_WAIT)
+        let bound = now + DEFERRED_WAIT;
+        Some(idle.map_or(bound, |idle| idle.min(bound)))
     } else {
         idle
     }
@@ -848,14 +851,14 @@ pub(super) fn owner_poll(
     leftover: bool,
     deferred: bool,
 ) -> Result<Instant, Failure> {
-    let timeout = owner_wait(runtime, leftover, deferred);
+    let until = owner_wait(runtime, leftover, deferred);
     #[cfg(test)]
     BEFORE_OWNER_POLL.with(|seam| {
         if let Some(seam) = seam.borrow_mut().as_mut() {
             seam();
         }
     });
-    crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))
+    crate::net::inline_wait(until).map_err(|_| Failure::plain("reactor_poll"))
 }
 
 /// What one coordinator step of a single-owner pass saw.

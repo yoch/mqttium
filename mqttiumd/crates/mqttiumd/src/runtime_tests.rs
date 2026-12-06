@@ -4962,7 +4962,10 @@ fn a_deadline_crossed_during_a_single_owner_pass_is_not_slept_past() {
         // The pass.
         thread::sleep(Duration::from_millis(6));
         let wait = super::start::owner_wait(runtime, false, false);
-        assert_eq!(wait, Duration::ZERO, "the next poll would sleep {wait:?}");
+        assert!(
+            wait.is_some_and(|until| until <= Instant::now()),
+            "the next poll would sleep until {wait:?}"
+        );
         runtime.timers.clear();
     });
 }

@@ -387,13 +387,15 @@ fn without_the_tick_an_idle_coordinator_waits_for_a_signal_only() {
         );
         assert_eq!(
             super::super::start::owner_wait(runtime, false, false),
-            Duration::MAX,
+            None,
             "the single-owner poll of an idle coordinator is bounded"
         );
-        assert_eq!(
-            super::super::start::owner_wait(runtime, false, true),
-            Duration::from_millis(1),
-            "a parked write completion lost its bound"
+        let before = Instant::now();
+        let deferred = super::super::start::owner_wait(runtime, false, true);
+        assert!(
+            deferred.is_some_and(|until| until >= before + Duration::from_millis(1)
+                && until <= Instant::now() + Duration::from_millis(1)),
+            "a parked write completion lost its bound: {deferred:?}"
         );
     });
 }

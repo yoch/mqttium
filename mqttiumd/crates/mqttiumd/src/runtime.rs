@@ -2282,16 +2282,15 @@ impl Runtime<'_> {
         )
     }
 
-    /// How long the single-owner loop's `epoll_wait` may block after a
-    /// pass at `now` that left nothing to poll: until the wait of
-    /// `after_pass` ends, `Duration::MAX` for a wait only a signal ends.
-    pub(super) fn idle_wait_at(&self, now: Instant) -> Duration {
+    /// Until when the single-owner loop's `epoll_wait` may block after a
+    /// pass at `now` that left nothing to poll: the end of the wait of
+    /// `after_pass`, `None` for a wait only a signal ends.
+    pub(super) fn idle_until(&self, now: Instant) -> Option<Instant> {
         #[cfg(test)]
         self.check_peer_deadlines(now);
         #[cfg(test)]
         self.check_session_deadlines(now);
         self.wait_until(now)
-            .map_or(Duration::MAX, |until| until.saturating_duration_since(now))
     }
 
     /// Whether another transport may start its handshake now. While the
