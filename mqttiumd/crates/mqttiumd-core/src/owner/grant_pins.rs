@@ -1,0 +1,602 @@
+//! The work the coordinator charges each input class at the product's
+//! bounds, against the grant the runtime gives it: 65 536 units for every
+//! ordinary input, an unbounded grant for recovery pages and message
+//! expiry sweeps. A refusal for work by the ordinary grant is a fatal
+//! invariant failure of the runtime, so each class pins its largest
+//! charge. Apart from `tests.rs`, whose text between its tests is bound
+//! into the digest of a conformance witness it holds.
+
+use super::*;
+use crate::contract::command::StartupNonce;
+use crate::contract::effects::{EffectSink, OwnerAuthority, SubmitResult};
+use crate::contract::message_expiry::ExpiredDelivery;
+use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use crate::contract::pubsub::{FilterList, SubscriptionFilter, SubscriptionOptions, WorkItem};
+use alloc::vec::Vec;
+
+/// The grant of every ordinary coordinator input (`Runtime::drain_inputs`).
+const TURN_GRANT: u64 = 65_536;
+/// The product's bounds (`runtime/start.rs`, `writer::SESSIONS`).
+const SESSIONS: u32 = 4_096;
+const ROUTES: u32 = crate::contract::pubsub::MAX_SUBSCRIPTIONS as u32;
+const EXCHANGES: u32 = 4_096 * 8;
+/// The base charge of an input with pub/sub connections and the session
+/// lifecycle on: one unit, 16 + 32 for pub/sub, 32 for the lifecycle.
+const B: u64 = 1 + 48 + 32;
+/// The base charge of an explicit session request.
+const L: u64 = 1 + 48 + 64;
+/// The close surcharge at the product's bounds: 3 x 32 exchange slots,
+/// 16 sessions, 16 connections and 32 delivery slots.
+const CLOSE: u64 = 160;
+const CONN: u64 = 1;
+const UNBOUNDED: TurnGrant = TurnGrant {
+    work_limit: WorkUnits::new(u64::MAX),
+};
+
+struct Taking(Vec<OwnedEffect>);
+
+impl EffectSink for Taking {
+    fn offer<'o>(
+        &mut self,
+        offer: crate::contract::effects::EffectOffer<'o>,
+    ) -> crate::contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: OwnedEffect| -> SubmitResult {
+            self.0.push(effect);
+            SubmitResult::Accepted
+        })
+    }
+}
+
+fn bound(count: u32) -> NonZeroU32 {
+    NonZeroU32::new(count).expect("at least one")
+}
+
+fn bytes(content: &[u8]) -> SharedBytes {
+    SharedBytes::copy_from(content, 64).expect("short")
+}
+
+fn named(prefix: &str, n: u32) -> SharedBytes {
+    use core::fmt::Write;
+    let mut name = alloc::string::String::new();
+    write!(name, "{prefix}{n}").expect("written");
+    bytes(name.as_bytes())
+}
+
+fn grant(units: u64) -> TurnGrant {
+    TurnGrant {
+        work_limit: WorkUnits::new(units),
+    }
+}
+
+fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+    let outcome = owner.step_checked(input, UNBOUNDED);
+    assert!(
+        matches!(outcome, StepOutcome::Applied { .. }),
+        "{outcome:?}"
+    );
+    let mut sink = Taking(Vec::new());
+    let _ = owner.dispatch(&mut sink);
+    sink.0.into_iter().map(OwnedEffect::into_parts).collect()
+}
+
+/// An owner at the product's capacities, the session lifecycle on, that
+/// recovered sessions 1 and 2, session 1 connected on `CONN`, with
+/// `routes` wildcard routes of session 2 that all match `w/1/x`.
+fn product(routes: u32) -> Owner {
+    let incarnation = StoreIncarnation::new(1);
+    let epoch = RunEpoch::new(2);
+    let mut opening = EpochOpening::new(incarnation, StartupNonce::new([8; 16]));
+    let command = opening.submit(RunEpoch::new(1)).expect("first");
+    let reply = OpeningReply {
+        command,
+        outcome: OpeningOutcome::Committed(EpochOpened { incarnation, epoch }),
+    };
+    assert!(opening.observe(reply).is_ok());
+    let grant = opening.hand_over().expect("committed");
+    let mut authority = OwnerAuthority::from_grant(grant, bound(1)).expect("small");
+    let outbox = authority
+        .create_outbox(
+            LogicalOwnerId::new(0),
+            NonZeroUsize::new(1024).unwrap(),
+            bound(1024),
+        )
+        .expect("first box");
+    let config = OwnerConfig {
+        max_sessions: bound(SESSIONS),
+        max_routes: bound(ROUTES),
+        max_exchanges: bound(EXCHANGES),
+        session_qos2_exchanges: bound(16),
+        account: AccountId::new(1),
+        payload_bytes: PayloadBytes::new(64 * 1024 * 1024),
+        resolution_delay: LogicalDuration::new(10_000),
+        retained_operations: bound(128),
+        remembered_connections: bound(8),
+    };
+    let mut owner = Owner::new(config, outbox).expect("large enough");
+    owner.enable_session_lifecycle();
+    let mut facts = alloc::vec![
+        RecoveredFact::Epoch { incarnation, epoch },
+        RecoveredFact::Limits {
+            max_targets_per_admission: routing::MAX_TARGETS as u32,
+            max_topic_bytes: 64,
+            max_payload_bytes: PayloadBytes::new(32_768),
+        },
+        RecoveredFact::RouteTable {
+            revision: Revision::new(1),
+        },
+    ];
+    for id in [1u8, 2] {
+        facts.push(RecoveredFact::Session {
+            session: SessionId::new(u64::from(id)),
+            client_id: bytes(&[b'0' + id]),
+            revision: Revision::new(1),
+            expiry: crate::contract::session::SessionExpiry::Never,
+            opened_by: None,
+            detached: None,
+        });
+    }
+    let page = Input::Recovery {
+        facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),
+        last: true,
+    };
+    assert!(applied(&mut owner, page).is_empty());
+    // Pushed rather than recovered: the final page compares every route
+    // with every session, which is the cost the recovery pin states.
+    for n in 0..routes {
+        owner
+            .push_route(Route {
+                topic: named("w/+/", n),
+                target: SessionId::new(2),
+                target_revision: Revision::new(1),
+                max_qos: Qos::ExactlyOnce,
+                options: SubscriptionOptions::DEFAULT,
+            })
+            .expect("room");
+    }
+    applied(
+        &mut owner,
+        Input::Packet {
+            connection: ConnectionGeneration::new(CONN),
+            ingress_order: 0,
+            packet: InboundPacket::ConnectResume {
+                client_id: bytes(b"1"),
+            },
+        },
+    );
+    applied(
+        &mut owner,
+        Input::ConnectionSettings {
+            connection: ConnectionGeneration::new(CONN),
+            receive_maximum: 8,
+            maximum_packet_size: 65_536,
+        },
+    );
+    owner
+}
+
+/// The charge of the input `make` builds, read from the refusal of a step
+/// granted nothing: the units missing, the input handed back intact.
+fn charge(owner: &mut Owner, make: &dyn Fn() -> Input) -> u64 {
+    match owner.step(make(), grant(0)) {
+        StepOutcome::NeedCapacity {
+            input,
+            need:
+                CapacityNeed {
+                    resource: Resource::Work,
+                    amount,
+                    ..
+                },
+            work_used,
+        } => {
+            assert_eq!(input, make(), "the refused input comes back intact");
+            assert_eq!(work_used, WorkUnits::ZERO);
+            amount
+        }
+        other => panic!("not refused for work: {other:?}"),
+    }
+}
+
+fn packet(order: u64, packet: InboundPacket) -> Input {
+    Input::Packet {
+        connection: ConnectionGeneration::new(CONN),
+        ingress_order: order,
+        packet,
+    }
+}
+
+fn publish(qos: Qos, packet_id: Option<u16>) -> Input {
+    packet(
+        1,
+        InboundPacket::Publish {
+            topic: bytes(b"w/1/x"),
+            qos,
+            retain: true,
+            dup: false,
+            packet_id: packet_id.map(|id| InboundPacketId::new(id).expect("non-zero")),
+            expiry: None,
+            properties: None,
+            payload: bytes(b"p"),
+        },
+    )
+}
+
+fn delivery_id(n: u32) -> DeliveryId {
+    DeliveryId {
+        publication: PublicationId::new(
+            StoreIncarnation::new(1),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(0),
+            PublicationSeq::new(u64::from(n) + 1),
+        ),
+        index: 0,
+    }
+}
+
+/// Every packet type, at its largest request: the charge the reviewer
+/// computed, within the ordinary grant.
+#[test]
+fn every_packet_class_fits_the_runtime_turn_grant_at_the_product_bounds() {
+    let mut owner = product(ROUTES);
+    let eight = |prefix| -> Vec<SharedBytes> { (0..8).map(|n| named(prefix, n)).collect() };
+    let subscribe = || {
+        let filters: Vec<SubscriptionFilter> = eight("s/")
+            .into_iter()
+            .map(|filter| SubscriptionFilter {
+                filter,
+                qos: Qos::ExactlyOnce,
+                options: SubscriptionOptions::DEFAULT,
+            })
+            .collect();
+        packet(
+            2,
+            InboundPacket::Subscribe {
+                denied: 0,
+                packet_id: InboundPacketId::new(2).unwrap(),
+                filters: FilterList::copy_from(&filters).expect("eight"),
+            },
+        )
+    };
+    let unsubscribe = || {
+        packet(
+            3,
+            InboundPacket::Unsubscribe {
+                packet_id: InboundPacketId::new(3).unwrap(),
+                filters: FilterList::copy_from(&eight("s/")).expect("eight"),
+            },
+        )
+    };
+    let outbound = OutboundPacketId::new(1).unwrap();
+    let cases: [(&str, &dyn Fn() -> Input, u64); 11] = [
+        (
+            "PUBLISH",
+            &|| publish(Qos::ExactlyOnce, Some(1)),
+            B + 2 * 16_384 + 16 * 1_024 + 16,
+        ),
+        ("SUBSCRIBE x8", &subscribe, B + 8 * 8 + 256),
+        ("UNSUBSCRIBE x8", &unsubscribe, B + 8 * 8),
+        (
+            "CONNECT resume",
+            &|| {
+                packet(
+                    4,
+                    InboundPacket::ConnectResume {
+                        client_id: bytes(b"1"),
+                    },
+                )
+            },
+            B,
+        ),
+        ("PINGREQ", &|| packet(5, InboundPacket::Pingreq), B),
+        (
+            "PUBREL",
+            &|| {
+                packet(
+                    6,
+                    InboundPacket::Pubrel {
+                        packet_id: InboundPacketId::new(1).unwrap(),
+                    },
+                )
+            },
+            B,
+        ),
+        (
+            "PUBACK",
+            &|| {
+                packet(
+                    7,
+                    InboundPacket::Puback {
+                        packet_id: outbound,
+                        reason: 0,
+                    },
+                )
+            },
+            B,
+        ),
+        (
+            "PUBREC",
+            &|| {
+                packet(
+                    8,
+                    InboundPacket::Qos2Ack {
+                        kind: crate::contract::packet::Qos2Ack::Pubrec,
+                        packet_id: outbound,
+                        reason: 0,
+                    },
+                )
+            },
+            B,
+        ),
+        (
+            "PUBCOMP",
+            &|| {
+                packet(
+                    9,
+                    InboundPacket::Qos2Ack {
+                        kind: crate::contract::packet::Qos2Ack::Pubcomp,
+                        packet_id: outbound,
+                        reason: 0,
+                    },
+                )
+            },
+            B,
+        ),
+        (
+            "ConnectionClosed",
+            &|| Input::ConnectionClosed {
+                connection: ConnectionGeneration::new(CONN),
+            },
+            B,
+        ),
+        (
+            "ConnectionSettings",
+            &|| Input::ConnectionSettings {
+                connection: ConnectionGeneration::new(CONN),
+                receive_maximum: 8,
+                maximum_packet_size: 65_536,
+            },
+            B,
+        ),
+    ];
+    let mut found = Vec::new();
+    for (class, make, figure) in cases {
+        let charged = charge(&mut owner, make);
+        assert!(charged <= TURN_GRANT, "{class}: {charged}");
+        found.push((class, charged, figure));
+    }
+    let differing: Vec<_> = found
+        .iter()
+        .filter(|(_, charged, figure)| charged != figure)
+        .collect();
+    assert!(
+        differing.is_empty(),
+        "class, charged, figure: {differing:?}"
+    );
+}
+
+/// The session requests and the work and expiry inputs, at their largest:
+/// eight work items, 4 093 and 4 096 expired deliveries.
+#[test]
+fn session_work_and_expiry_inputs_are_charged_the_reviewed_figures() {
+    let mut owner = product(1);
+    let key = ConnectionKey {
+        session: SessionId::new(1),
+        generation: ConnectionGeneration::new(CONN),
+    };
+    let items = || {
+        let items: Vec<WorkItem> = (0..8)
+            .map(|n| WorkItem {
+                delivery: delivery_id(n),
+                target: SessionId::new(1),
+                target_revision: Revision::new(1),
+                qos: Qos::AtLeastOnce,
+                cause: crate::contract::command::DeliveryCause::LiveExact,
+                retain: false,
+                expiry: None,
+                properties: None,
+                topic: bytes(b"t"),
+                payload: bytes(b"p"),
+                claim: None,
+            })
+            .collect();
+        BoundedVec::from_slice(&items, 8).expect("eight")
+    };
+    let expired = |count: u32| {
+        let removed: Vec<ExpiredDelivery> = (0..count)
+            .map(|n| ExpiredDelivery {
+                delivery: delivery_id(n),
+                target: SessionId::new(2),
+            })
+            .collect();
+        Input::MessagesExpired {
+            deliveries: BoundedVec::from_slice(&removed, removed.len()).expect("fits"),
+        }
+    };
+    let effect = EffectId {
+        epoch: RunEpoch::new(2),
+        owner: LogicalOwnerId::new(0),
+        sequence: EffectSeq::new(1),
+    };
+    let cases: [(&str, &dyn Fn() -> Input, u64); 7] = [
+        (
+            "OpenSession",
+            &|| Input::OpenSession {
+                connection: ConnectionGeneration::new(9),
+                client_id: bytes(b"9"),
+                clean_start: false,
+                expiry: crate::contract::session::SessionExpiry::Never,
+            },
+            L,
+        ),
+        (
+            "DetachSession",
+            &|| Input::DetachSession {
+                connection: key,
+                opened_by: None,
+                expiry: crate::contract::session::SessionExpiry::Never,
+                observed_at: 0,
+            },
+            L,
+        ),
+        (
+            "WorkAvailable",
+            &|| Input::WorkAvailable {
+                session: SessionId::new(1),
+            },
+            B,
+        ),
+        (
+            "WorkPage x8",
+            &|| Input::WorkPage {
+                effect,
+                session: SessionId::new(1),
+                items: items(),
+                next: None,
+            },
+            B + 16 * 8,
+        ),
+        ("DiscoverWills", &|| Input::DiscoverWills, B),
+        ("MessagesExpired 4 093", &|| expired(4_093), 65_537),
+        ("MessagesExpired 4 096", &|| expired(4_096), 65_585),
+    ];
+    let mut found = Vec::new();
+    for (class, make, figure) in cases {
+        let charged = charge(&mut owner, make);
+        found.push((class, charged, figure));
+    }
+    let differing: Vec<_> = found
+        .iter()
+        .filter(|(_, charged, figure)| charged != figure)
+        .collect();
+    assert!(
+        differing.is_empty(),
+        "class, charged, figure: {differing:?}"
+    );
+    // Only the expiry sweeps exceed the ordinary grant; the runtime gives
+    // them an unbounded one.
+    let over: Vec<&str> = found
+        .iter()
+        .filter(|(_, charged, _)| *charged > TURN_GRANT)
+        .map(|(class, _, _)| *class)
+        .collect();
+    assert_eq!(over, ["MessagesExpired 4 093", "MessagesExpired 4 096"]);
+}
+
+/// Receipt maintenance, once collection is enabled.
+#[test]
+fn receipt_maintenance_is_charged_the_reviewed_figure() {
+    let mut owner = product(1);
+    owner.receipts.enabled = true;
+    let charged = charge(&mut owner, &|| Input::MaintainReceipts);
+    assert_eq!(charged, B + 512 + 16, "MaintainReceipts");
+}
+
+/// A recovery page of 64 exchanges compares each with every session and
+/// every exchange slot; the final page adds every route against every
+/// session. Both exceed the ordinary grant; recovery is granted without
+/// bound.
+#[test]
+fn recovery_pages_are_charged_the_reviewed_figures() {
+    let mut owner = product(1);
+    let page = |last: bool| {
+        let facts: Vec<RecoveredFact> = (1..=64u16)
+            .map(|raw| RecoveredFact::InboundExchange {
+                exchange: ExchangeId {
+                    session: SessionId::new(1),
+                    generation: ExchangeGeneration::new(u64::from(raw)),
+                },
+                packet_id: InboundPacketId::new(raw).expect("non-zero"),
+                publication: PublicationId::new(
+                    StoreIncarnation::new(1),
+                    RunEpoch::new(1),
+                    LogicalOwnerId::new(0),
+                    PublicationSeq::new(u64::from(raw)),
+                ),
+                phase: crate::contract::effects::InboundPhase::AwaitPubrel,
+            })
+            .collect();
+        Input::Recovery {
+            facts: BoundedVec::from_slice(&facts, 64).expect("fits"),
+            last,
+        }
+    };
+    let middle = charge(&mut owner, &|| page(false));
+    let last = charge(&mut owner, &|| page(true));
+    assert_eq!(
+        (middle, last),
+        (2_359_360, 69_468_225),
+        "non-final, final page"
+    );
+}
+
+/// A PUBLISH at the largest routing bound that closes its connection (a
+/// QoS 2 PUBLISH whose packet identifier a QoS 1 exchange holds) is charged its planned work
+/// and the close surcharge: applied with exactly that grant, refused one
+/// unit below with the input handed back intact and nothing changed.
+#[test]
+fn a_closing_publication_at_the_largest_bounds_fits_exactly_its_charge() {
+    let mut owner = product(ROUTES);
+    applied(&mut owner, publish(Qos::AtLeastOnce, Some(1)));
+    let planned = charge(&mut owner, &|| publish(Qos::ExactlyOnce, Some(1)));
+    let figure = B + 2 * 16_384 + 16 * 1_024 + 16 + CLOSE;
+    let full = planned + CLOSE;
+    match owner.step(publish(Qos::ExactlyOnce, Some(1)), grant(full - 1)) {
+        StepOutcome::NeedCapacity {
+            input,
+            need:
+                CapacityNeed {
+                    resource: Resource::Work,
+                    amount,
+                    ..
+                },
+            work_used,
+        } => {
+            assert_eq!(input, publish(Qos::ExactlyOnce, Some(1)));
+            assert_eq!((amount, work_used.get()), (1, planned));
+        }
+        other => panic!("one unit below: {other:?}"),
+    }
+    assert_eq!(
+        owner.connection_of(SessionId::new(1)),
+        Some(ConnectionGeneration::new(CONN))
+    );
+    match owner.step(publish(Qos::ExactlyOnce, Some(1)), grant(full)) {
+        StepOutcome::Applied { work_used, .. } => assert_eq!(work_used.get(), full),
+        other => panic!("exact grant: {other:?}"),
+    }
+    assert_eq!(owner.connection_of(SessionId::new(1)), None, "closed");
+    assert!(full <= TURN_GRANT);
+    assert_eq!(full, figure, "charged {full}, reviewed {figure}");
+}
+
+/// A CONNECT that takes over the session of another connection closes it:
+/// charged its planned work and the close surcharge, applied with exactly
+/// that grant and refused one unit below with the input intact.
+#[test]
+fn a_takeover_fits_exactly_its_charge() {
+    let mut owner = product(1);
+    let take_over = || Input::Packet {
+        connection: ConnectionGeneration::new(CONN + 1),
+        ingress_order: 0,
+        packet: InboundPacket::ConnectResume {
+            client_id: bytes(b"1"),
+        },
+    };
+    let planned = charge(&mut owner, &take_over);
+    let full = planned + CLOSE;
+    match owner.step(take_over(), grant(full - 1)) {
+        StepOutcome::NeedCapacity { input, need, .. } => {
+            assert_eq!(input, take_over());
+            assert_eq!((need.resource, need.amount), (Resource::Work, 1));
+        }
+        other => panic!("one unit below: {other:?}"),
+    }
+    match owner.step(take_over(), grant(full)) {
+        StepOutcome::Applied { work_used, .. } => assert_eq!(work_used.get(), full),
+        other => panic!("exact grant: {other:?}"),
+    }
+    assert_eq!(
+        owner.connection_of(SessionId::new(1)),
+        Some(ConnectionGeneration::new(CONN + 1))
+    );
+    assert_eq!(full, B + CLOSE, "charged {full}, reviewed {}", B + CLOSE);
+}
