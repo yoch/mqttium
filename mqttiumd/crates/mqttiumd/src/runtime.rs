@@ -5118,15 +5118,18 @@ impl Runtime<'_> {
                             if self.capacity_waiters != 0 {
                                 self.credit_progress = self.clock_now();
                             }
-                            if is_receipt_collected || !self.receipt_pressure_blocked {
-                                // What the deferred packets wait for may be there
-                                // now. They are tried again from the oldest, each
-                                // ahead of later bytes of its connection, until one
-                                // still cannot be served. Control packets can still
-                                // pass while a durable routing mutation remains
-                                // unresolved.
-                                self.deferred_retries = self.deferred_inputs.len();
-                            }
+                            // What the deferred packets wait for may be there
+                            // now, whatever receipt pressure another input
+                            // left: a head waiting for a result slot is
+                            // released by this step, not by the collection.
+                            // They are tried again from the oldest, each ahead
+                            // of later bytes of its connection, until one still
+                            // cannot be served; that one stops the walk (`defer`),
+                            // so each such step grants one bounded walk, and
+                            // only a step that returned something grants one.
+                            // Control packets can still pass while a durable
+                            // routing mutation remains unresolved.
+                            self.deferred_retries = self.deferred_inputs.len();
                         }
                     }
                     mqttiumd_core::owner::StepResult::NeedCapacity { need, .. } => {
