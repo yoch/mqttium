@@ -91,12 +91,40 @@ pub fn sync_parent_dir(path: &Path) -> Result<(), OpenError> {
 /// The caller must hold the exclusive `WriterLease` for `path`.
 /// Preserves existing file permissions on `path` and verifies `fsync` of both
 /// the snapshot image and its parent directory.
+///
+/// An error does not prove that `path` was left unchanged: the directory
+/// sync that follows the rename can fail after the rename took effect.
 pub fn save_state_atomic(
     path: &Path,
     state: &DurableState,
     policy: Option<&StoragePolicy>,
     lease: &WriterLease,
 ) -> Result<(), OpenError> {
+    let tmp = prepare_state_image(path, state, policy, lease)?;
+    if let Err(error) = remove_state_sidecars(path) {
+        let _ = remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = remove_file(&tmp);
+        return Err(OpenError::WriterLock(error));
+    }
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Writes `state` as a complete database image into a new sibling
+/// temporary file of `path`, synced, and returns the temporary path.
+/// Nothing at `path` changes: the caller installs the image by renaming it
+/// over `path` after [`remove_state_sidecars`], then syncs the directory,
+/// or removes it. The caller must hold the exclusive `WriterLease` for
+/// `path`; the image takes the permissions of the file it will replace.
+pub fn prepare_state_image(
+    path: &Path,
+    state: &DurableState,
+    policy: Option<&StoragePolicy>,
+    lease: &WriterLease,
+) -> Result<PathBuf, OpenError> {
     if lease.lock_path() != writer_lock_path(path) {
         return Err(OpenError::WriterAlive);
     }
@@ -125,20 +153,15 @@ pub fn save_state_atomic(
         let _ = remove_file(&tmp);
         return Err(OpenError::WriterLock(error));
     }
-    // Clean any stale WAL/SHM sidecars before replacing the main image so no
-    // reader or next opener sees a mismatched WAL header.
-    if let Err(error) = remove_if_exists(&sidecar_path(path, "-wal"))
+    Ok(tmp)
+}
+
+/// Removes any stale WAL/SHM sidecars of `path` before an image replaces
+/// it, so that no reader or next opener sees a mismatched WAL header.
+/// The caller must hold the exclusive `WriterLease` for `path`.
+pub fn remove_state_sidecars(path: &Path) -> Result<(), OpenError> {
+    remove_if_exists(&sidecar_path(path, "-wal"))
         .and_then(|()| remove_if_exists(&sidecar_path(path, "-shm")))
-    {
-        let _ = remove_file(&tmp);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&tmp, path) {
-        let _ = remove_file(&tmp);
-        return Err(OpenError::WriterLock(error));
-    }
-    sync_parent_dir(path)?;
-    Ok(())
 }
 
 fn write_snapshot_file(

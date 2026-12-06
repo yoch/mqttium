@@ -309,7 +309,9 @@ pub use policy_transition::{
 };
 pub use schema::{FORMAT, SCHEMA_VERSION};
 pub use security::{SECURE_SCHEMA_VERSION, StoragePolicy};
-pub use snapshot::{save_state_atomic, sync_parent_dir};
+pub use snapshot::{
+    prepare_state_image, remove_state_sidecars, save_state_atomic, sync_parent_dir,
+};
 
 #[derive(Clone, Copy)]
 struct Admission<'a> {
