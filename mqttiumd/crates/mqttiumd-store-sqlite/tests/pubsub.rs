@@ -622,9 +622,8 @@ fn a_corrupt_topic_name_is_refused_where_the_row_is_read() {
 #[test]
 fn damaged_outbound_revision_in_finish_delivery_stays_undecided_and_commits_after_repair() {
     let path = fresh_path("damaged-outbound-finish");
-    let mut world = World::new(&|incarnation, limits| {
-        SqliteStore::create(&path, incarnation, limits).unwrap()
-    });
+    let mut world =
+        World::new(&|incarnation, limits| SqliteStore::create(&path, incarnation, limits).unwrap());
     let epoch = world.epoch;
     let delivery = DeliveryId {
         publication: publication_id(epoch, 1),
@@ -711,9 +710,8 @@ fn qos1_admission(
 #[test]
 fn final_payload_release_with_inconsistent_refs_preserves_publication_for_remaining_obligation() {
     let path = fresh_path("guarded-pub-delete");
-    let mut world = World::new(&|incarnation, limits| {
-        SqliteStore::create(&path, incarnation, limits).unwrap()
-    });
+    let mut world =
+        World::new(&|incarnation, limits| SqliteStore::create(&path, incarnation, limits).unwrap());
     let epoch = world.epoch;
     let pub_id = publication_id(epoch, 1);
     let admit = qos1_admission(&world, 1, 7, b"payload", &[world.b, world.c]);
@@ -734,8 +732,11 @@ fn final_payload_release_with_inconsistent_refs_preserves_publication_for_remain
     // Inject an inconsistent payload refcount (1 instead of 2) while two
     // obligations still reference the publication.
     let raw = rusqlite::Connection::open(&path).unwrap();
-    raw.execute("UPDATE payloads SET refs = ?1", [1u64.to_be_bytes().as_slice()])
-        .unwrap();
+    raw.execute(
+        "UPDATE payloads SET refs = ?1",
+        [1u64.to_be_bytes().as_slice()],
+    )
+    .unwrap();
     drop(raw);
 
     let finish_b = command(Recipe::FinishDelivery(FinishDelivery {

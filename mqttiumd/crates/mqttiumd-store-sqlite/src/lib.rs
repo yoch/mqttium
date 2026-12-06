@@ -170,13 +170,11 @@ impl StoreCaches {
         self.active_sessions.clear();
     }
 
-    pub(crate) fn insert_frontier(
-        &mut self,
-        origin: ReceiptOrigin,
-        value: Option<ReceiptClosure>,
-    ) {
-        if self.frontiers.contains_key(&origin) {
-            self.frontiers.insert(origin, value);
+    pub(crate) fn insert_frontier(&mut self, origin: ReceiptOrigin, value: Option<ReceiptClosure>) {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            self.frontiers.entry(origin)
+        {
+            entry.insert(value);
             return;
         }
         if self.frontiers.len() >= MAX_ORIGIN_CACHE_ENTRIES {
@@ -192,8 +190,10 @@ impl StoreCaches {
     }
 
     pub(crate) fn insert_origin_max_op(&mut self, origin: ReceiptOrigin, value: Option<u64>) {
-        if self.origin_max_op.contains_key(&origin) {
-            self.origin_max_op.insert(origin, value);
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            self.origin_max_op.entry(origin)
+        {
+            entry.insert(value);
             return;
         }
         if self.origin_max_op.len() >= MAX_ORIGIN_CACHE_ENTRIES {
@@ -213,8 +213,7 @@ impl StoreCaches {
         origin: ReceiptOrigin,
         value: retained::OriginWitness,
     ) -> &mut retained::OriginWitness {
-        if !self.witnesses.contains_key(&origin)
-            && self.witnesses.len() >= MAX_ORIGIN_CACHE_ENTRIES
+        if !self.witnesses.contains_key(&origin) && self.witnesses.len() >= MAX_ORIGIN_CACHE_ENTRIES
         {
             let _ = self.witnesses.pop_first();
         }
@@ -672,7 +671,11 @@ fn map_publication_pk_conflict(
             failure.extended_code,
             rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
         )
-        && exists(conn, "SELECT 1 FROM publications WHERE id = ?1", publication)?
+        && exists(
+            conn,
+            "SELECT 1 FROM publications WHERE id = ?1",
+            publication,
+        )?
     {
         return refused(reason);
     }
@@ -1384,8 +1387,8 @@ fn stage_publication_with_claim(
     // Its bytes are kept while an obligation refers to them, and only then
     // charged. Without a target they are charged and released in this same
     // transaction.
-    if reference_count > 0 {
-        if conn
+    if reference_count > 0
+        && conn
             .prepare_cached(
                 "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4) \
                  ON CONFLICT(id) DO NOTHING",
@@ -1397,9 +1400,8 @@ fn stage_publication_with_claim(
                 bytes.as_slice(),
             ])?
             == 0
-        {
-            return refused(failed);
-        }
+    {
+        return refused(failed);
     }
     let mut has_own_obligation = false;
     for (target_index, target) in targets.iter().enumerate() {
