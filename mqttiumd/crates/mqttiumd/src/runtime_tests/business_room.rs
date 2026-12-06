@@ -421,3 +421,78 @@ fn the_binding_table_holds_every_connections_window() {
         },
     );
 }
+
+/// The in-flight limit of business requests is released by the writer
+/// alone (`Runtime::check_reservations`, the classification of the
+/// sink's refusals). The writer is held on the business requests it reads
+/// (`hold-ordinary`) and the in-flight limit is one: a publisher's first
+/// QoS 1 publication is in flight, the second one's `Persist` waits at the
+/// head of the box, and another connection's PINGRESPs fill the box
+/// behind it. The coordinator is served until nothing moves; then only the
+/// writer is released: both PUBACKs and every PINGRESP must arrive.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn the_writer_alone_releases_the_in_flight_limit() {
+    let directory = Directory::new();
+    let controls = directory.0.join("controls");
+    std::fs::create_dir(&controls).unwrap();
+    let hooks = Hooks {
+        directory: Some(controls.clone()),
+        pause: vec![],
+    };
+    let clock = Arc::new(crate::session_time::SystemClock::new().unwrap());
+    with_runtime_clock_hooks(128, clock, hooks, |runtime, _| {
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{renewed:?}");
+        let (publisher, mut publisher_client) =
+            connected_without_keep_alive(runtime, b"held-publisher");
+        let (pinger, mut pinger_client) = connected_without_keep_alive(runtime, b"held-pinger");
+        std::fs::write(controls.join("hold-ordinary"), b"").unwrap();
+        runtime.limits.in_flight = 1;
+        for id in 1..=2u8 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'h', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(controls.join("held-ordinary").exists()
+            && runtime
+                .owner
+                .outbox()
+                .pending()
+                .any(|effect| matches!(effect.effect(), Effect::Persist { .. })))
+            && Instant::now() < deadline
+        {
+            round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.inflight.len(), 1, "{}", runtime.rest_report());
+        let mut pings = 0;
+        while runtime.deferred_inputs.is_empty() && pings < 64 {
+            runtime.packet(pinger, 0xc0, Vec::new()).unwrap();
+            round(runtime, Instant::now());
+            pings += 1;
+        }
+        assert!(!runtime.deferred_inputs.is_empty(), "the box is not full");
+        // Quiescence: nothing moves while the writer is held.
+        for _ in 0..16 {
+            round(runtime, Instant::now());
+        }
+        assert!(super::page_admission::received(&mut publisher_client).is_empty());
+        assert!(super::page_admission::received(&mut pinger_client).is_empty());
+        // Only the writer is released.
+        std::fs::remove_file(controls.join("hold-ordinary")).unwrap();
+        let pubacks = frames_of(runtime, &mut publisher_client, 0x40, 2);
+        let pingresps = frames_of(runtime, &mut pinger_client, 0xd0, pings);
+        assert_eq!(
+            (pubacks, pingresps),
+            (2, pings),
+            "{}",
+            runtime.rest_report()
+        );
+    });
+}
