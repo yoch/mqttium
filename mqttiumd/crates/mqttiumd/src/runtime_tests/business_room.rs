@@ -850,3 +850,73 @@ fn direct_a_continuation_takes_no_ordinary_place() {
 fn threaded_a_continuation_takes_no_ordinary_place() {
     a_continuation_takes_no_ordinary_place(Mode::Threaded);
 }
+
+/// An answer a test holds back keeps its charge: four places, one taken
+/// by a delivery's start answer the test holds (`hold_delivery_started`),
+/// then four QoS 1 publications are offered: three places are left to
+/// them while the answer is held. Every PUBACK arrives, the held answer
+/// put back in its lane, and the dispatch check (`check_reservations`)
+/// holds throughout.
+fn a_held_answer_keeps_its_charge(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let renewed = runtime.owner.renew_box(
+            &mut runtime._authority,
+            NonZeroUsize::new(16).unwrap(),
+            NonZeroU32::new(65_536).unwrap(),
+        );
+        assert!(renewed.is_ok(), "{mode:?}: {renewed:?}");
+        runtime.limits.in_flight = WRITER_INPUTS - ROOM;
+        let (_, mut subscriber) = super::page_admission::subscriber(
+            runtime,
+            b"held-subscriber",
+            8,
+            SessionExpiry::Never,
+            b'r',
+        );
+        let (publisher, mut publisher_client) = connected(runtime, b"held-publisher");
+        // A publication that expires: its delivery's start is stored, and
+        // the answer of that command is held back.
+        runtime.hold_delivery_started = true;
+        runtime
+            .packet(
+                publisher,
+                0x32,
+                vec![0, 1, b'r', 0, 1, 5, 0x02, 0, 0, 0, 60, b'v'],
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.held_results.is_empty() && Instant::now() < deadline {
+            round(runtime, Instant::now());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.held_results.len(), 1, "{mode:?}: no start answer held");
+        let first = frames_of(runtime, &mut publisher_client, 0x40, 1);
+        for id in 2..=ROOM as u8 + 1 {
+            runtime
+                .packet(publisher, 0x32, vec![0, 1, b'x', 0, id, 0, b'v'])
+                .unwrap();
+        }
+        let before = frames_of(runtime, &mut publisher_client, 0x40, ROOM);
+        for held in std::mem::take(&mut runtime.held_results) {
+            runtime.queue(held).unwrap();
+        }
+        let after = frames_of(runtime, &mut publisher_client, 0x40, ROOM - before);
+        let delivered = frames_of(runtime, &mut subscriber, 0x32, 1);
+        assert_eq!(
+            (first, before + after, delivered),
+            (1, ROOM, 1),
+            "{mode:?}: {}",
+            runtime.rest_report()
+        );
+    });
+}
+
+#[test]
+fn direct_a_held_answer_keeps_its_charge() {
+    a_held_answer_keeps_its_charge(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_held_answer_keeps_its_charge() {
+    a_held_answer_keeps_its_charge(Mode::Threaded);
+}
