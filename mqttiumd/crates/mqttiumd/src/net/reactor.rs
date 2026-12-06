@@ -1104,7 +1104,17 @@ impl Loop {
         self.due.iter().any(is_live) || self.ready.iter().any(is_live)
     }
 
+    #[inline]
     fn pop_next(&mut self) -> Option<(usize, u64, bool, usize)> {
+        if self.due.is_empty() {
+            self.due_streak = 0;
+            return self.ready.pop_front().map(|(s, e)| (s, e, false, 0));
+        }
+        self.pop_next_with_due()
+    }
+
+    #[inline(never)]
+    fn pop_next_with_due(&mut self) -> Option<(usize, u64, bool, usize)> {
         Self::prune_front(&mut self.due, &mut self.slots, true);
         Self::prune_front(&mut self.ready, &mut self.slots, false);
         let take_due = match (!self.due.is_empty(), !self.ready.is_empty()) {
@@ -1164,7 +1174,7 @@ impl Loop {
     /// before the next task once it is spent and leaves it first in line.
     /// Returns whether a task ran.
     fn run_ready(&mut self, budget: Option<(Budget, Instant, u64)>) -> (bool, bool) {
-        if !self.has_runnable() {
+        if self.due.is_empty() && self.ready.is_empty() {
             return (false, false);
         }
         let pass = budget.map_or_else(Instant::now, |(_, at, _)| at);
@@ -1183,31 +1193,6 @@ impl Loop {
         #[cfg(test)]
         let mut deferred_runs: Vec<(Arc<Link>, bool, bool)> = Vec::new();
         while let Some((slot, epoch, from_due, prev_due_streak)) = self.pop_next() {
-            // The pass budget is checked between tasks: inline checks bytes
-            // always and the clock every fourth task; a threaded pass also
-            // checks `BURST_TIME` every fourth task so a batch of settled tasks
-            // yields leaving the next slot first, flushes held coordinator
-            // wakes, and serves due timers instead of draining the whole queue.
-            if ran {
-                let yield_pass = match start {
-                    Some((budget, at, bytes)) => {
-                        moved_bytes().wrapping_sub(bytes) >= budget.bytes
-                            || (tasks.is_multiple_of(4) && at.elapsed() >= budget.time)
-                    }
-                    None => tasks.is_multiple_of(4) && pass.elapsed() >= BURST_TIME,
-                };
-                if yield_pass {
-                    self.due_streak = prev_due_streak;
-                    if from_due {
-                        self.due.push_front((slot, epoch));
-                    } else {
-                        self.ready.push_front((slot, epoch));
-                    }
-                    spent = true;
-                    break;
-                }
-            }
-            tasks += 1;
             let entry_may_hold = {
                 let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
                     continue;
@@ -1215,13 +1200,43 @@ impl Loop {
                 if entry.slot_epoch != epoch {
                     continue;
                 }
+                if !entry.run_needed {
+                    if from_due {
+                        entry.in_due = false;
+                    } else {
+                        entry.in_ready = false;
+                    }
+                    continue;
+                }
+                // The pass budget is checked between tasks: inline checks bytes
+                // always and the clock every fourth task; a threaded pass also
+                // checks `BURST_TIME` every fourth task so a batch of settled
+                // tasks yields leaving the next slot first, flushes held
+                // coordinator wakes, and serves due timers instead of draining
+                // the whole queue.
+                if ran {
+                    let yield_pass = match start {
+                        Some((budget, at, bytes)) => {
+                            moved_bytes().wrapping_sub(bytes) >= budget.bytes
+                                || (tasks.is_multiple_of(4) && at.elapsed() >= budget.time)
+                        }
+                        None => tasks.is_multiple_of(4) && pass.elapsed() >= BURST_TIME,
+                    };
+                    if yield_pass {
+                        self.due_streak = prev_due_streak;
+                        if from_due {
+                            self.due.push_front((slot, epoch));
+                        } else {
+                            self.ready.push_front((slot, epoch));
+                        }
+                        spent = true;
+                        break;
+                    }
+                }
                 if from_due {
                     entry.in_due = false;
                 } else {
                     entry.in_ready = false;
-                }
-                if !entry.run_needed {
-                    continue;
                 }
                 // Kept for its gate: its link stays busy until the run it gets
                 // once the gate opens.
@@ -1238,9 +1253,13 @@ impl Loop {
                 entry.run_needed = false;
                 entry.may_hold
             };
+            tasks += 1;
             ran = true;
             let may_hold = if start.is_none() && entry_may_hold {
-                if core_hold.is_none() && self.has_runnable() {
+                if core_hold.is_none()
+                    && (!self.due.is_empty() || !self.ready.is_empty())
+                    && self.has_runnable()
+                {
                     core_hold = Some(super::hold_core_wakes());
                 }
                 core_hold.is_some()
@@ -1252,7 +1271,9 @@ impl Loop {
                 }
                 false
             };
-            let entry = self.slots[slot].as_mut().expect("verified slot live above");
+            let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
+                continue;
+            };
             let reported = entry.deadline;
             let mut ended = None;
             let mut yielded = false;
@@ -1366,7 +1387,16 @@ impl Loop {
     /// come first, or until they outnumber the current ones, which then
     /// replace the heap: it never holds more than about twice as many
     /// deadlines as the tasks that report one.
+    #[inline]
     fn arm(&mut self, slot: usize, before: Option<Instant>, deadline: Option<Instant>) {
+        if before == deadline {
+            return;
+        }
+        self.arm_changed(slot, before, deadline);
+    }
+
+    #[inline(never)]
+    fn arm_changed(&mut self, slot: usize, before: Option<Instant>, deadline: Option<Instant>) {
         match (before.is_some(), deadline.is_some()) {
             (false, true) => self.armed += 1,
             (true, false) => self.armed -= 1,
@@ -1375,9 +1405,6 @@ impl Loop {
         let Some(at) = deadline else {
             return;
         };
-        if before == deadline {
-            return;
-        }
         if self.deadlines.len() >= 2 * self.armed + 64 {
             self.deadlines = self
                 .slots
@@ -1414,7 +1441,7 @@ impl Loop {
     /// of its tasks (now while a task is ready), or `None` when only an
     /// event can give it work (readiness, a message, a wake-up).
     fn deadline(&mut self) -> Option<Instant> {
-        if self.has_runnable() {
+        if (!self.due.is_empty() || !self.ready.is_empty()) && self.has_runnable() {
             Some(Instant::now())
         } else {
             self.next_deadline()

@@ -1871,6 +1871,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(pool.blocked_bound_for_test(0), None);
+        // Drain the initial handshake `Incoming::Authenticated` markers so the
+        // assertions below observe only the post-gate PINGREQ packets.
+        let mut init = VecDeque::new();
+        conn1.drain_incoming(&mut init, 8);
+        init.clear();
+        conn2.drain_incoming(&mut init, 8);
 
         gate.close();
         client1.write_all(&[0xc0, 0]).unwrap();
