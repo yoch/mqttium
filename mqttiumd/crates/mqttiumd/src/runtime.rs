@@ -1483,6 +1483,11 @@ impl Runtime<'_> {
         }
         if self.counters_due.is_some_and(|due| now >= due) {
             self.events.flush_tallies().map_err(event_failure)?;
+            // A count made between the drain's clear and its take of that
+            // counter is written by this flush, yet its announcement raised
+            // `dirty`: one more summary is owed, finds nothing and writes no
+            // record; nothing is owed after it. Accepted: one redundant
+            // deadline per such race, never a count left unwritten.
             self.counters_due = self
                 .events
                 .tallies_dirty()
