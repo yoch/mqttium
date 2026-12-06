@@ -2351,9 +2351,9 @@ impl Runtime<'_> {
             })
             .collect();
         for (effect, permit) in self.page_permits.iter() {
+            // A page a test holds back is still correlated with its read.
             let reads = outbox.iter().filter(|id| **id == effect).count()
-                + usize::from(self.work_reads.contains_key(&effect))
-                + held.iter().filter(|id| **id == effect).count();
+                + usize::from(self.work_reads.contains_key(&effect) || held.contains(&effect));
             let queued = pages.iter().filter(|id| **id == effect).count();
             match permit.stage() {
                 Some(Stage::Request) => assert!(
