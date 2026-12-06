@@ -7886,4 +7886,5 @@ mod fenced_delivery {
     }
 }
 
+mod page_admission;
 mod rest;

@@ -2606,6 +2606,17 @@ impl Owner {
         Ok(Some(changed(change)))
     }
 
+    /// A read of stored work selected by `plan_work` is emitted only if the
+    /// adapter admitted one (`Owner::set_page_reads_admitted`); otherwise
+    /// the step hands its input back before any effect or correlation.
+    fn admit_page_read(&self) -> Result<(), Stop> {
+        if self.page_reads_admitted {
+            Ok(())
+        } else {
+            Err(Stop::Need(super::PAGE_REFUSED))
+        }
+    }
+
     pub(super) fn plan_work(
         &self,
         session: SessionId,
@@ -2636,6 +2647,7 @@ impl Owner {
                     return Ok(super::Change::Nothing);
                 }
                 if inline_pending == 0 {
+                    self.admit_page_read()?;
                     let cursor =
                         after.or_else(|| self.pubsub.connections.known_through_of(generation));
                     let effect = draft.emit(|| Effect::LoadWork {
@@ -2833,6 +2845,7 @@ impl Owner {
                     )
                 }))
         {
+            self.admit_page_read()?;
             let cursor = after.or_else(|| self.pubsub.connections.known_through_of(generation));
             let effect = draft.emit(|| Effect::LoadWork {
                 session,
@@ -4581,6 +4594,7 @@ impl Owner {
                 self.remember_finished(finished)?;
             }
             Change::Scan { connection, read } => {
+                self.last_page_read = Some(read.effect);
                 self.pubsub.connections.begin_scan(connection, read)?;
             }
             Change::Page {
