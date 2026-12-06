@@ -200,6 +200,38 @@ pub(super) fn claim(
     {
         return refused(failed);
     }
+    if let Err(capacity_abort) = charge(
+        meta,
+        Accounts {
+            exchange_slots: ExchangeSlots::new(1),
+            receipt_slots: ReceiptSlots::new(1),
+            ..Accounts::default()
+        },
+    ) {
+        // On capacity failure, check for a key collision before returning
+        // CapacityExceeded so refusal priority matches the pre-insert probe
+        // without reaching INSERT when keys are free.
+        if conn
+            .prepare_cached(
+                "SELECT 1 FROM outbound WHERE (publication=?1 AND idx=?2) OR (target=?3 AND \
+                 packet_id=?4) LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    publication.as_slice(),
+                    index,
+                    target.as_slice(),
+                    i64::from(command.packet_id.get())
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        {
+            return refused(failed);
+        }
+        return Err(capacity_abort);
+    }
     if conn
         .prepare_cached(
             "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
@@ -219,14 +251,6 @@ pub(super) fn claim(
     {
         return refused(failed);
     }
-    charge(
-        meta,
-        Accounts {
-            exchange_slots: ExchangeSlots::new(1),
-            receipt_slots: ReceiptSlots::new(1),
-            ..Accounts::default()
-        },
-    )?;
     Ok(CommitFacts::DeliveryClaimed {
         delivery: command.delivery,
         target: command.target,
