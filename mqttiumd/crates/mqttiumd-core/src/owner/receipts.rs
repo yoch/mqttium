@@ -212,6 +212,14 @@ impl State {
 }
 
 impl Owner {
+    /// Whether the control receipts, the last room of the receipt window,
+    /// are all taken: a lifecycle transition that needs one waits for the
+    /// collection that frees them.
+    #[must_use]
+    pub fn control_receipts_full(&self) -> bool {
+        !self.receipts.control_available()
+    }
+
     /// Whether the current origin's empty prefix was durably registered.
     #[must_use]
     pub fn collection_ready(&self) -> bool {

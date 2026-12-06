@@ -305,6 +305,8 @@ fn with_runtime_at(
         #[cfg(test)]
         force_ack_capacity: None,
         #[cfg(test)]
+        forced_release_owed: false,
+        #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]
         hold_delivery_started: false,
@@ -10838,6 +10840,8 @@ fn direct_runtime<'a>(
         force_packet_capacity: None,
         #[cfg(test)]
         force_ack_capacity: None,
+        #[cfg(test)]
+        forced_release_owed: false,
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]

@@ -563,7 +563,7 @@ impl Recovery {
             last,
         })?;
         runtime.drain_inputs()?;
-        if !runtime.inputs.is_empty() {
+        if runtime.inputs.total() != 0 {
             return Err(Failure::plain("recovery_incomplete"));
         }
         Ok(last)
@@ -1668,6 +1668,8 @@ pub(super) fn runtime_on_boot<'a>(
         force_packet_capacity: None,
         #[cfg(test)]
         force_ack_capacity: None,
+        #[cfg(test)]
+        forced_release_owed: false,
         #[cfg(test)]
         force_pubrec_capacity: None,
         #[cfg(test)]

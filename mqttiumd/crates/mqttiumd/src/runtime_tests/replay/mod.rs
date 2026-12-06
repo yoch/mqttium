@@ -629,7 +629,9 @@ fn run_lines(world: &Shared, actions: &Actions, in_stop_wait: bool) -> Result<()
             _ => {
                 let mut borrowed = world.borrow_mut();
                 let mut scenario = actions.borrow_mut();
-                borrowed.execute(&words, &mut *scenario)
+                let outcome = borrowed.execute(&words, &mut *scenario);
+                borrowed.grant_forced_release();
+                outcome
             }
         };
         world.borrow_mut().record(&words.join(" "), outcome)?;
@@ -973,6 +975,18 @@ impl World {
     }
 
     /// The `Wake` an actor waits on.
+    /// A one-shot refusal of a result that fired in the line just run
+    /// parked the result for an effect slot the refusal only simulated:
+    /// the slot is released now, after the parking, as the dispatch of a
+    /// held effect would release it, and the coordinator is woken.
+    fn grant_forced_release(&mut self) {
+        if let Some(runtime) = self.runtime.as_mut()
+            && std::mem::take(&mut runtime.forced_release_owed)
+        {
+            runtime.release_for_test(Resource::EffectSlots);
+        }
+    }
+
     pub(super) fn wake_of(&self, actor: Actor) -> Option<&Wake> {
         match actor {
             Actor::Coord => self.runtime.as_ref().map(|runtime| &runtime.wake),
