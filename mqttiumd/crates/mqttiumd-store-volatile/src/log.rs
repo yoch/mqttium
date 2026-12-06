@@ -73,6 +73,41 @@ pub enum LogWritePoint {
     AfterSync,
 }
 
+/// Points of the open and of the checkpoint, in instrumented builds: a hook
+/// installed with [`LogStore::set_store_hook`] or
+/// [`LogStore::open_or_create_with_store_hook`] is called at each, and an
+/// error it returns stands for the failure the variant names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorePoint {
+    /// The open found no checkpoint and is about to create the store,
+    /// before it takes the lease. An error is ignored: the point exists for
+    /// another process acting meanwhile.
+    Creating,
+}
+
+/// The hook of the store points, in instrumented builds.
+#[cfg(feature = "log-write-points")]
+pub type StoreHook = Box<dyn FnMut(StorePoint) -> std::io::Result<()> + Send>;
+
+/// Where the store points are reported: nowhere in a product build.
+#[derive(Default)]
+struct Points {
+    #[cfg(feature = "log-write-points")]
+    hook: Option<StoreHook>,
+}
+
+impl Points {
+    #[inline]
+    fn pass(&mut self, point: StorePoint) -> std::io::Result<()> {
+        #[cfg(feature = "log-write-points")]
+        if let Some(hook) = self.hook.as_mut() {
+            return hook(point);
+        }
+        let _ = point;
+        Ok(())
+    }
+}
+
 /// Maximum commands committed in one `LogStore::apply_group` frame.
 pub const LOG_MAX_GROUP: usize = 256;
 
@@ -384,6 +419,7 @@ pub struct LogStore {
     /// while its `.mlog` is still the log of the checkpoint before. Nothing
     /// is appended to that log: the next write replaces it first.
     rotation_due: Option<(StoreIncarnation, u64)>,
+    points: Points,
     #[cfg(feature = "log-write-points")]
     write_hook: Option<Box<dyn FnMut(LogWritePoint) + Send>>,
     encode_buf: Vec<u8>,
@@ -410,6 +446,51 @@ impl LogStore {
         policy: Option<StoragePolicy>,
         require_existing: bool,
     ) -> Result<Self, OpenError> {
+        Self::open_with_points(
+            path,
+            incarnation,
+            limits,
+            policy,
+            require_existing,
+            Points::default(),
+        )
+    }
+
+    /// [`open_or_create`](Self::open_or_create) with a hook at the store
+    /// points, the open's included.
+    #[cfg(feature = "log-write-points")]
+    pub fn open_or_create_with_store_hook(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        limits: Limits,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        hook: StoreHook,
+    ) -> Result<Self, OpenError> {
+        Self::open_with_points(
+            path,
+            incarnation,
+            limits,
+            policy,
+            require_existing,
+            Points { hook: Some(hook) },
+        )
+    }
+
+    /// Observes the store points while the hook is installed.
+    #[cfg(feature = "log-write-points")]
+    pub fn set_store_hook(&mut self, hook: Option<StoreHook>) {
+        self.points.hook = hook;
+    }
+
+    fn open_with_points(
+        path: &Path,
+        incarnation: StoreIncarnation,
+        limits: Limits,
+        policy: Option<StoragePolicy>,
+        require_existing: bool,
+        mut points: Points,
+    ) -> Result<Self, OpenError> {
         let wal_path = wal_path_for(path);
         let exists = path.try_exists().map_err(OpenError::WriterLock)?;
         if !exists {
@@ -421,6 +502,7 @@ impl LogStore {
             {
                 return Err(OpenError::SecurityPolicyMismatch);
             }
+            let _ = points.pass(StorePoint::Creating);
             let lease = acquire_writer_lock(path)?;
             let store = VolatileStore::create(incarnation, limits);
             let initial_state = store.snapshot().map_err(OpenError::Read)?;
@@ -441,6 +523,7 @@ impl LogStore {
                 durability: Durability::Available,
                 compact_at: DEFAULT_CHECKPOINT_BYTES,
                 rotation_due: None,
+                points,
                 #[cfg(feature = "log-write-points")]
                 write_hook: None,
                 encode_buf: Vec::new(),
@@ -550,6 +633,7 @@ impl LogStore {
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             rotation_due: None,
+            points,
             #[cfg(feature = "log-write-points")]
             write_hook: None,
             encode_buf: Vec::new(),

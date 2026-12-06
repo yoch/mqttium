@@ -1,0 +1,89 @@
+//! Faults of the `log` store around its inline checkpoint and its open: a
+//! rename whose directory sync failed, a name a power loss could still
+//! undo, a creator delayed before the lease. A failed step is an error a
+//! hook returns at a store point in place of the call or its result.
+
+#![cfg(feature = "log-write-points")]
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::ids::StoreIncarnation;
+use mqttiumd_lab::store::conformance::fixture_limits;
+use mqttiumd_store_api::{AdminCommand, DurableState, DurableStore, Limits};
+use mqttiumd_store_volatile::LogStore;
+use mqttiumd_store_volatile::log::{StoreHook, StorePoint};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-log-faults-{name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("isolated directory");
+    dir
+}
+
+fn limits() -> Limits {
+    Limits {
+        payload_bytes: PayloadBytes::new(1024 * 1024),
+        references: References::new(256),
+        exchange_slots: ExchangeSlots::new(128),
+        receipt_slots: ReceiptSlots::new(256),
+        ..fixture_limits()
+    }
+}
+
+fn session(name: &str) -> AdminCommand {
+    AdminCommand::CreateSession {
+        client_id: name.as_bytes().to_vec(),
+    }
+}
+
+/// A creator that found no store and is delayed before it takes the lease:
+/// meanwhile another process creates the store, acknowledges writes and
+/// closes it. The delayed creator must open that store, not create one
+/// over it.
+#[test]
+fn a_delayed_creator_opens_the_store_created_meanwhile() {
+    let dir = temp_dir("delayed-creator");
+    let path = dir.join("store.sqlite");
+    let created: Arc<Mutex<Option<DurableState>>> = Arc::new(Mutex::new(None));
+    let first = Arc::clone(&created);
+    let other = path.clone();
+    let hook: StoreHook = Box::new(move |point| {
+        if point == StorePoint::Creating && first.lock().unwrap().is_none() {
+            let mut store =
+                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
+                    .expect("the other process creates the store");
+            for n in 0..3 {
+                store
+                    .admin(session(&format!("first-{n}")))
+                    .expect("acknowledged");
+            }
+            *first.lock().unwrap() = Some(store.snapshot().unwrap());
+        }
+        Ok(())
+    });
+    let store = LogStore::open_or_create_with_store_hook(
+        &path,
+        StoreIncarnation::new(10),
+        limits(),
+        None,
+        false,
+        hook,
+    )
+    .expect("the delayed creator opens");
+    let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
+    assert_eq!(store.snapshot().unwrap(), acknowledged);
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(again.snapshot().unwrap(), acknowledged);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
