@@ -1059,6 +1059,52 @@ fn a_second_process_cannot_open_the_store_during_recovery() {
     crashed.recovers("after recovery probed by a second process");
 }
 
+/// A creator that found no store and is delayed before it takes the lease:
+/// meanwhile another process creates the store, acknowledges writes and
+/// closes it. The delayed creator must open that store, not create one
+/// over it.
+#[test]
+fn a_delayed_creator_opens_the_store_created_meanwhile() {
+    let dir = temp_dir("delayed-creator");
+    let path = dir.join("store.sqlite");
+    let created: Arc<Mutex<Option<DurableState>>> = Arc::new(Mutex::new(None));
+    let first = Arc::clone(&created);
+    let other = path.clone();
+    let hook: RotationHook = Box::new(move |point| {
+        if point == RotationPoint::Creating && first.lock().unwrap().is_none() {
+            let mut store =
+                LogStore::open_or_create(&other, StoreIncarnation::new(9), limits(), None, false)
+                    .expect("the other process creates the store");
+            for n in 0..3 {
+                store
+                    .admin(AdminCommand::CreateSession {
+                        client_id: format!("first-{n}").into_bytes(),
+                    })
+                    .expect("acknowledged");
+            }
+            *first.lock().unwrap() = Some(store.snapshot().unwrap());
+        }
+        Ok(())
+    });
+    let store = LogStore::open_or_create_with_rotation_hook(
+        &path,
+        StoreIncarnation::new(10),
+        limits(),
+        None,
+        false,
+        hook,
+    )
+    .expect("the delayed creator opens");
+    let acknowledged = created.lock().unwrap().clone().expect("created meanwhile");
+    assert_eq!(store.snapshot().unwrap(), acknowledged);
+    drop(store);
+    let again = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("reopen");
+    assert_eq!(again.snapshot().unwrap(), acknowledged);
+    drop(again);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A set of files no step of the store leaves is refused, and kept.
 #[test]
 fn an_unexplained_file_set_is_refused_and_kept() {

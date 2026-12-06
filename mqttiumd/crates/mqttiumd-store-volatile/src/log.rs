@@ -83,6 +83,10 @@ pub enum LogWritePoint {
 /// error it returns stands for the failure the variant names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationPoint {
+    /// The open found no checkpoint and is about to create the store,
+    /// before it takes the lease. An error is ignored: the point exists for
+    /// another process acting meanwhile.
+    Creating,
     /// When a rotation starts, before the identity of the log file is
     /// read. An error: that read fails, and the store repairs the log.
     Identifying,
@@ -891,6 +895,7 @@ impl LogStore {
             {
                 return Err(OpenError::SecurityPolicyMismatch);
             }
+            let _ = points.pass(RotationPoint::Creating);
             let lease = acquire_writer_lock(path)?;
             remove_leftover_temps(path);
             let store = VolatileStore::create(incarnation, limits);
