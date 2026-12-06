@@ -11221,6 +11221,8 @@ mod immediate_reply;
 mod open_resolution;
 #[path = "runtime_tests/peer_deadlines.rs"]
 mod peer_deadlines;
+#[path = "runtime_tests/persist_wake.rs"]
+mod persist_wake;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
 #[path = "runtime_tests/session_deadlines.rs"]

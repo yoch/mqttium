@@ -351,3 +351,86 @@ fn single_owner_serves_a_burst_of_connects() {
 fn threaded_serves_a_burst_of_connects() {
     connect_burst(&["--io-threads", "2"], "threaded-burst");
 }
+
+/// Single-owner mode (`--io-threads 0`) with the real threaded durable writer
+/// (zero periodic writer wake-ups): QoS 1 publications flush their deferred
+/// writer wake at the end of the coordinator pass so both PUBACKs and
+/// subscriber deliveries complete promptly.
+#[test]
+fn single_owner_durable_qos1_flushes_writer_wake_without_periodic_poll() {
+    let dir = temp_dir("durable-qos1-wake");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mqttiumd"))
+        .args(["--db", dir.join("store.sqlite").to_str().unwrap()])
+        .args(["--listen", "127.0.0.1:0"])
+        .args(["--events", dir.join("events.jsonl").to_str().unwrap()])
+        .args(["--storage-mode", "durable"])
+        .args(["--io-threads", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mqttiumd");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .expect("readiness line");
+    let addr: SocketAddr = line
+        .strip_prefix("mqttiumd ready ")
+        .unwrap_or_else(|| panic!("unexpected readiness line: {line:?}"))
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let _broker = Broker {
+        child,
+        addr,
+        _dir: dir,
+    };
+
+    let sub = connect(addr, b"so-dur-sub", 0);
+    // Subscribe at QoS 1 so the broker commits both the inbound admission and
+    // the outbound delivery claim/finish through the threaded SQLite writer.
+    let mut sub_body = vec![0, 1];
+    sub_body.extend_from_slice(&text(b"t"));
+    sub_body.push(1);
+    (&sub).write_all(&packet(0x82, &sub_body)).unwrap();
+    let mut suback = [0u8; 5];
+    (&sub).read_exact(&mut suback).unwrap();
+    assert_eq!(suback, [0x90, 3, 0, 1, 1], "SUBACK QoS 1");
+
+    let pub_stream = connect(addr, b"so-dur-pub", 0);
+    let started = Instant::now();
+    for pid in 1u16..=4 {
+        let mut body = text(b"t");
+        body.extend_from_slice(&pid.to_be_bytes());
+        body.extend_from_slice(b"hello");
+        (&pub_stream).write_all(&packet(0x32, &body)).unwrap();
+    }
+    for pid in 1u16..=4 {
+        let mut puback = [0u8; 4];
+        (&pub_stream).read_exact(&mut puback).unwrap();
+        assert_eq!(
+            puback,
+            [0x40, 2, (pid >> 8) as u8, (pid & 0xff) as u8],
+            "PUBACK {pid}"
+        );
+    }
+    for _ in 0..4 {
+        let mut hdr = [0u8; 2];
+        (&sub).read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0] & 0xf0, 0x30, "delivered PUBLISH");
+        let rem = usize::from(hdr[1]);
+        let mut payload = vec![0u8; rem];
+        (&sub).read_exact(&mut payload).unwrap();
+        let topic_len = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+        let out_pid = &payload[2 + topic_len..4 + topic_len];
+        (&sub)
+            .write_all(&[0x40, 2, out_pid[0], out_pid[1]])
+            .unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "single-owner durable QoS 1 stalled: {:?}",
+        started.elapsed()
+    );
+}
