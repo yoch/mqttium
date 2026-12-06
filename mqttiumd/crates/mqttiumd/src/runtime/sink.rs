@@ -68,6 +68,24 @@ impl Sink<'_, '_> {
                 reason: SubmitBlock::InFlightLimit,
             };
         }
+        // The room of its answer, reserved before the request is accepted:
+        // the answer is read whatever the control lane holds, and returns
+        // the permit once its input is disposed of. A resolution's
+        // operation holds at most `RESOLVES_PER_OPERATION` of them.
+        let pool = if is_resolve {
+            crate::writer::permits::Pool::Resolve
+        } else {
+            crate::writer::permits::Pool::Persist
+        };
+        let Some(permit) = self
+            .reply_pools
+            .take(pool, is_resolve.then_some(operation_id))
+        else {
+            return SubmitResult::NotSubmitted {
+                effect,
+                reason: SubmitBlock::InFlightLimit,
+            };
+        };
         let id = effect.id();
         let record_submitted = self.events.records("command_submitted");
         let details = record_submitted.then(|| match effect.effect() {
@@ -78,7 +96,7 @@ impl Sink<'_, '_> {
         let traced = trace_lifecycle_submission(effect.effect(), self.sessions);
         match self
             .writer
-            .try_send_control_quiet(ControlRequest::Lifecycle(effect))
+            .try_send_control_quiet(ControlRequest::Lifecycle(effect, permit))
         {
             Ok(()) => {
                 #[cfg(feature = "model-trace")]
@@ -109,13 +127,13 @@ impl Sink<'_, '_> {
                 }
                 SubmitResult::Accepted
             }
-            Err(TrySendError::Full(ControlRequest::Lifecycle(effect))) => {
+            Err(TrySendError::Full(ControlRequest::Lifecycle(effect, _))) => {
                 SubmitResult::NotSubmitted {
                     effect,
                     reason: SubmitBlock::QueueFull,
                 }
             }
-            Err(TrySendError::Disconnected(ControlRequest::Lifecycle(effect))) => {
+            Err(TrySendError::Disconnected(ControlRequest::Lifecycle(effect, _))) => {
                 self.error = Some(Failure::plain("writer_control_disconnected"));
                 SubmitResult::NotSubmitted {
                     effect,
@@ -1389,9 +1407,18 @@ impl Sink<'_, '_> {
             }
             Effect::CollectReceipts { collection } => {
                 let collection = *collection;
+                // The coordinator's collector slot: its answer is read and
+                // selected whatever the control lane holds.
+                let Some(permit) = self
+                    .reply_pools
+                    .take(crate::writer::permits::Pool::Collector, None)
+                else {
+                    return refused(effect, SubmitBlock::InFlightLimit);
+                };
                 match self.writer.try_send_control(ControlRequest::Collect {
                     effect: id,
                     collection,
+                    permit,
                 }) {
                     Ok(()) => {
                         if self
