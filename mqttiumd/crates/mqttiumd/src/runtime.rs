@@ -3788,6 +3788,22 @@ impl Runtime<'_> {
                 let Some(input) = input_slot.as_mut() else {
                     break;
                 };
+                #[cfg(test)]
+                if self.hold_delivery_started
+                    && matches!(
+                        input,
+                        Input::StoreResult {
+                            reply: StoreReply::Outcome(StoreOutcome::Committed(
+                                CommitFacts::DeliveryStarted { .. }
+                            )),
+                            ..
+                        }
+                    )
+                {
+                    self.hold_delivery_started = false;
+                    self.held_results.push(input_slot.take().expect("selected"));
+                    continue;
+                }
                 if !from_retry
                     && !self.deferred_by_conn.is_empty()
                     && let Some(connection) = business_connection(input)
@@ -5715,19 +5731,6 @@ impl Runtime<'_> {
                         // stored targets, and they are notified after it: the step
                         // marks their leases dirty, and the shard must see that
                         // mark. A resolution names no target here either.
-                        #[cfg(test)]
-                        if let StoreReply::Outcome(StoreOutcome::Committed(
-                            CommitFacts::DeliveryStarted { .. },
-                        )) = &reply
-                            && std::mem::take(&mut self.hold_delivery_started)
-                        {
-                            self.held_results.push(Input::StoreResult {
-                                effect,
-                                operation,
-                                reply,
-                            });
-                            continue;
-                        }
                         let named_by_step = self.shards.is_some()
                             && self.owner.names_stored_targets_at_commit(operation);
                         self.queue(Input::StoreResult {
