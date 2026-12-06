@@ -2843,8 +2843,8 @@ mod tests {
     use mqttiumd_store_sqlite::OpenError;
 
     use super::{
-        FooterKey, WAL_VERSION, crc32c, decode_wal_header, decode_wal_header_v2,
-        encode_wal_header, seal_segment, tags_equal,
+        FooterKey, WAL_VERSION, crc32c, decode_wal_header, decode_wal_header_v2, encode_wal_header,
+        seal_segment, tags_equal,
     };
 
     /// The comparison of two tags: equal only when every byte is, whichever
@@ -2977,7 +2977,10 @@ mod tests {
                 Err(error) => panic!("{error:?}"),
             }
         }
-        assert_eq!(accepted, 4, "both headers, and both flags with either check");
+        assert_eq!(
+            accepted, 4,
+            "both headers, and both flags with either check"
+        );
 
         let mut one_byte = unsealed;
         one_byte[7] = 0x03;
@@ -3016,7 +3019,9 @@ mod tests {
             .expect("segment");
         seal_segment(&file).expect("seal");
         let sealed = std::fs::read(&path).expect("segment");
-        let changed: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i] != sealed[i]).collect();
+        let changed: Vec<usize> = (0..bytes.len())
+            .filter(|&i| bytes[i] != sealed[i])
+            .collect();
         assert_eq!(changed, vec![7]);
         assert_eq!(sealed.len(), bytes.len());
         let header: [u8; 44] = sealed[..44].try_into().expect("header");
