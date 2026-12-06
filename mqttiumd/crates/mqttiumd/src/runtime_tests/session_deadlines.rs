@@ -350,10 +350,9 @@ fn a_parked_coordinator_is_signalled_at_a_session_expiry() {
     for silent in [false, true] {
         with_runtime(128, |runtime, _| {
             let isolated = crate::wake::Wake::new();
-            runtime.session_deadlines.open_boot_timer_on(
-                crate::net::reactor::Reactors::shared().unwrap(),
-                &isolated,
-            );
+            runtime
+                .session_deadlines
+                .open_boot_timer_on(crate::net::reactor::Reactors::shared().unwrap(), &isolated);
             if silent {
                 runtime.session_deadlines.silence_boot_timer();
             }
@@ -641,8 +640,7 @@ fn a_boot_timer_not_armed_at_the_earliest_deadline_leaves_it_to_the_tick() {
         assert!(!deadlines.needs_tick(&clock), "{flake:?}: not armed again");
         let left = deadlines.boot_timer_left().flatten();
         assert!(
-            left.is_some_and(|left| left
-                <= Duration::from_nanos(due)
+            left.is_some_and(|left| left <= Duration::from_nanos(due)
                 && left > Duration::from_nanos(due) - Duration::from_secs(10)),
             "{flake:?}: armed {left:?} for a deadline in {:?}",
             Duration::from_nanos(due)
@@ -828,9 +826,7 @@ fn the_oracle_rejects_a_missing_overdue_session_deadline() {
             });
             plant(crate::runtime::session_deadlines::Planted::None);
             assert!(
-                message
-                    .as_deref()
-                    .is_some_and(|m| m.contains("is overdue")),
+                message.as_deref().is_some_and(|m| m.contains("is overdue")),
                 "refused {refused}: the overdue missing expiry passed the oracle: {message:?}"
             );
             let due = deadline_of(runtime, session);
