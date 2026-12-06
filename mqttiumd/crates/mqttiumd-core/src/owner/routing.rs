@@ -1617,12 +1617,10 @@ mod tests {
         );
         let routes: Vec<Route> = (0..crate::contract::pubsub::MAX_SUBSCRIPTIONS)
             .map(|n| {
-                route(
-                    alloc::format!("w/{n}/+").as_bytes(),
-                    2,
-                    Qos::AtMostOnce,
-                    false,
-                )
+                use core::fmt::Write;
+                let mut topic = alloc::string::String::new();
+                write!(topic, "w/{n}/+").unwrap();
+                route(topic.as_bytes(), 2, Qos::AtMostOnce, false)
             })
             .collect();
         let mut owner = bounded_owner(&routes, 2);
