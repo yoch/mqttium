@@ -414,9 +414,12 @@ pub(super) fn single_identity_was_used(
         existing.matches(origin, publication, publication, Some(payload))
     } else {
         let loaded = OriginWitness::load(conn, meta, origin)?;
-        caches
-            .insert_witness(origin, loaded)
-            .matches(origin, publication, publication, Some(payload))
+        caches.insert_witness(origin, loaded).matches(
+            origin,
+            publication,
+            publication,
+            Some(payload),
+        )
     };
     if witness_hit {
         return Ok(true);

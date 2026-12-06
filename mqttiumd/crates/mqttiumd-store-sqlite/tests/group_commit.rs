@@ -1497,7 +1497,9 @@ fn a_committed_group_whose_answers_were_lost_is_found_again_by_identity() {
 #[test]
 fn unrelated_unique_index_on_publications_stays_undecided_and_commits_once_removed() {
     let mut twin = Twin::new("unrelated-unique-idx", roomy());
-    let first = twin.sequential.admission(1, 1, b"live", &[twin.sequential.b]);
+    let first = twin
+        .sequential
+        .admission(1, 1, b"live", &[twin.sequential.b]);
     twin.both(&[first]);
 
     let second = twin
@@ -1546,7 +1548,9 @@ fn unrelated_unique_index_on_publications_stays_undecided_and_commits_once_remov
 #[test]
 fn trigger_uniqueness_fault_stays_undecided_and_commits_once_removed() {
     let mut twin = Twin::new("trigger-unique-fault", roomy());
-    let first = twin.sequential.admission(1, 1, b"live", &[twin.sequential.b]);
+    let first = twin
+        .sequential
+        .admission(1, 1, b"live", &[twin.sequential.b]);
     twin.both(&[first]);
 
     let second = twin
