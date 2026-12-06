@@ -67,17 +67,24 @@ fn rounds_until(
     true
 }
 
-/// The receipt window registered, then `publications` QoS 1 publications
-/// acknowledged: their receipts, consumed, make the next maintenance a
-/// collection. Returns the receipt span then.
-fn consumed_receipts(runtime: &mut Runtime<'_>, publications: u16) -> usize {
+/// The receipt window registered, then QoS 1 publications acknowledged
+/// until their consumed receipts make the maintenance a collection, whose
+/// answers are held from then on (`hold_receipts_collected`): the
+/// collection stays outstanding, and its retry deadline (the owner's
+/// resolution delay, ten seconds) asks for it again. Returns the receipt
+/// span then.
+fn outstanding_collection(runtime: &mut Runtime<'_>) -> usize {
     runtime.queue(Input::MaintainReceipts).unwrap();
     assert!(
         rounds_until(runtime, Instant::now, |r| r.owner.collection_ready()),
         "the receipt window was not registered"
     );
+    runtime.hold_receipts_collected = true;
     let (publisher, mut client) = connected(runtime, b"receipts-publisher");
-    for id in 1..=publications {
+    let mut id = 0u16;
+    while runtime.held_results.is_empty() {
+        id += 1;
+        assert!(id < 512, "no collection was asked for");
         let [high, low] = id.to_be_bytes();
         runtime
             .packet(publisher, 0x32, vec![0, 1, b'r', high, low, 0, b'v'])
@@ -85,6 +92,24 @@ fn consumed_receipts(runtime: &mut Runtime<'_>, publications: u16) -> usize {
         assert_eq!(served_frame(runtime, &mut client).0, 0x40, "PUBACK {id}");
     }
     runtime.owner.receipt_status().expect("receipts are kept").1
+}
+
+/// The answers a test held, dropped: lost.
+fn drop_held_answers(runtime: &mut Runtime<'_>) {
+    runtime.held_results.clear();
+}
+
+/// The answers held so far lost, the next retry of the outstanding
+/// collection asked for and its answer applied (the receipt span below
+/// `span`), within the patience.
+fn collection_applied(runtime: &mut Runtime<'_>, span: usize) -> bool {
+    runtime.hold_receipts_collected = false;
+    drop_held_answers(runtime);
+    rounds_until(
+        runtime,
+        || Instant::now() + Duration::from_secs(11),
+        |r| r.owner.receipt_status().is_some_and(|(_, now, _)| now < span),
+    )
 }
 
 /// `count` session opens whose answers the core refuses: they wait in the
@@ -111,9 +136,10 @@ fn retained_opens(runtime: &mut Runtime<'_>, count: usize) -> (Vec<TcpStream>, u
         "the {count} open answers were not retained: {}",
         runtime.control_answers()
     );
-    // Each open's resolution deadline passes, several times over.
-    for step in 1..=8u64 {
-        let later = Instant::now() + Duration::from_secs(2 * step);
+    // Each open's resolution deadlines pass: the prompt resolutions, then
+    // those after the owner's resolution delay (ten seconds).
+    for seconds in 1..=24u64 {
+        let later = Instant::now() + Duration::from_secs(seconds);
         for _ in 0..16 {
             round(runtime, later);
             most = most.max(runtime.control_answers());
@@ -126,8 +152,8 @@ fn retained_opens(runtime: &mut Runtime<'_>, count: usize) -> (Vec<TcpStream>, u
 /// The open major: a lane of refused lifecycle answers, the answers of
 /// both the opens and the resolutions their deadlines ask for, holds the
 /// receipt collection that releases them. The collection is the store's
-/// own answer to the registration asked for behind them; it is read and
-/// applied, and the refused results then go through.
+/// own answer to the retry of a collection outstanding behind them; it is
+/// read and applied, and the refused results then go through.
 fn a_real_collection_behind_retained_answers_is_applied(mode: Mode) {
     with_mode(mode, |runtime| {
         let _clients = released_by_a_real_collection(runtime, mode);
@@ -137,18 +163,16 @@ fn a_real_collection_behind_retained_answers_is_applied(mode: Mode) {
 /// The case above: sixteen opens refused, then released by the collection
 /// asked for behind their answers, once it is applied. Their clients.
 fn released_by_a_real_collection(runtime: &mut Runtime<'_>, mode: Mode) -> Vec<TcpStream> {
-    let span = consumed_receipts(runtime, 80);
+    let span = outstanding_collection(runtime);
     let (clients, most) = retained_opens(runtime, 16);
-    runtime.queue(Input::MaintainReceipts).unwrap();
-    let applied = rounds_until(runtime, Instant::now, |r| {
-        r.owner.receipt_status().is_some_and(|(_, now, _)| now < span)
-    });
+    let applied = collection_applied(runtime, span);
     let retained = runtime.control_answers();
+    let unread = runtime.writer.replies_queued();
     REFUSED.with(|r| r.set(false));
     runtime.force_result_slots = None;
     assert!(
         applied,
-        "{mode:?}: the collection behind {retained} retained answers (at most {most}) was never applied"
+        "{mode:?}: the collection behind {retained} retained answers (at most {most}) was never applied; answers unread in the store's lane: {unread}"
     );
     clients
 }
@@ -269,7 +293,7 @@ fn threaded_a_late_answer_crossing_shutdown_is_disposed_of() {
 #[test]
 fn a_collection_behind_thirty_two_injected_copies_is_applied() {
     with_mode(Mode::Direct, |runtime| {
-        let span = consumed_receipts(runtime, 80);
+        let span = outstanding_collection(runtime);
         let (_clients, _) = retained_opens(runtime, 1);
         let (effect, operation, reply) = runtime
             .control_inputs
@@ -293,16 +317,14 @@ fn a_collection_behind_thirty_two_injected_copies_is_applied() {
                 reply,
             });
         }
-        runtime.queue(Input::MaintainReceipts).unwrap();
-        let applied = rounds_until(runtime, Instant::now, |r| {
-            r.owner.receipt_status().is_some_and(|(_, now, _)| now < span)
-        });
+        let applied = collection_applied(runtime, span);
         let retained = runtime.control_answers();
+        let unread = runtime.writer.replies_queued();
         REFUSED.with(|r| r.set(false));
         runtime.force_result_slots = None;
         assert!(
             applied,
-            "the collection behind {retained} retained answers was never applied"
+            "the collection behind {retained} retained answers was never applied; answers unread in the store's lane: {unread}"
         );
         let settled = rounds_until(runtime, Instant::now, |r| {
             r.session_requests.is_empty() && r.control_answers() == 0
