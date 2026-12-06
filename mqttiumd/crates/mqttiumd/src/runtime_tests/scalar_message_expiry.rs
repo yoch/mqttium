@@ -175,7 +175,10 @@ fn a_refused_continuation_or_retry_waits_for_one_place_of_the_lane() {
                 ),
                 "retry={retry}: the refused sweep was not sent once a place was freed"
             );
-            assert_eq!(runtime.message_expiry_request, Some((observed, Some(after))));
+            assert_eq!(
+                runtime.message_expiry_request,
+                Some((observed, Some(after)))
+            );
             assert!(!runtime.message_expiry_retry);
             lane.release(runtime);
             runtime.message_expiry_request = None;
