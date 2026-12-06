@@ -2438,6 +2438,7 @@ impl Runtime<'_> {
     /// As in [`Self::pop_ordinary_input`], each lane's pop is the value
     /// returned.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn pop_selected_input(
         &mut self,
         from_retry: &mut bool,

@@ -1298,7 +1298,11 @@ mod tests {
             .unwrap();
         let mut ciphertext = [0u8; 256];
         let read = client.sock.read(&mut ciphertext);
-        assert_eq!(reason, Some("tls_expired_before_ciphertext"), "the peer read {read:?}");
+        assert_eq!(
+            reason,
+            Some("tls_expired_before_ciphertext"),
+            "the peer read {read:?}"
+        );
         assert!(
             !matches!(read, Ok(count) if count != 0),
             "the peer read {read:?}"
