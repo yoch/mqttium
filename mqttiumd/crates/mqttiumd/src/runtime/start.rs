@@ -1711,6 +1711,12 @@ pub(super) fn runtime_on_boot<'a>(
         #[cfg(test)]
         hold_delivery_started: false,
         #[cfg(test)]
+        hold_receipts_collected: false,
+        #[cfg(test)]
+        force_result_slots: None,
+        #[cfg(test)]
+        force_work_capacity: None,
+        #[cfg(test)]
         held_results: Vec::new(),
         #[cfg(test)]
         immediate_reply_off: false,

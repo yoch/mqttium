@@ -594,3 +594,104 @@ fn an_exhausted_release_counter_fails_the_run() {
     });
 }
 
+/// A client with no Keep Alive and a Receive Maximum of one, connected.
+fn connected_one_window(runtime: &mut Runtime<'_>, id: &[u8]) -> (ConnectionGeneration, TcpStream) {
+    let (generation, mut socket) = peer(runtime);
+    let connect = codec::Connect {
+        keep_alive: 0,
+        receive_maximum: 1,
+        ..connect_packet(id)
+    };
+    runtime.connect(generation, connect).unwrap();
+    until(runtime, |r| r.session_requests.is_empty());
+    assert_eq!(read_frame(&mut socket).0, 0x20);
+    (generation, socket)
+}
+
+/// A subscriber's work refused for an effect slot waits aside: its window
+/// was full when a QoS 1 publication with a Message Expiry Interval of one
+/// second arrived, and the PUBACK that frees it queued the work. Two
+/// seconds pass, idle. Then the effect slot is released with every ready
+/// lane empty: the drain that takes the work back from aside reads the
+/// message clock before stepping it, and plans no claim of the expired
+/// publication. The subscriber's next PUBLISH is the next publication
+/// (MQTT-3.3.2-5).
+#[test]
+fn work_released_from_aside_steps_on_a_fresh_message_clock() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, session_clock| {
+        let start = session_clock.read().unwrap();
+        let (subscriber, mut subscribed) = connected_one_window(runtime, b"aside-subscriber");
+        runtime
+            .packet(subscriber, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut subscribed).0, 0x90, "SUBACK");
+        let (publisher, mut publishing) = connected_one_window(runtime, b"aside-publisher");
+        let session = session_of(runtime, subscriber);
+        // The window: one QoS 1 delivery, not acknowledged.
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 1, 0, b'h'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
+        let (kind, body) = served_frame(runtime, &mut subscribed);
+        assert_eq!(kind & 0xf6, 0x32, "the first PUBLISH");
+        let held = [body[3], body[4]];
+        // QoS 1, Message Expiry Interval one second: no room to claim it.
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 2, 5, 2, 0, 0, 0, 1, b'v'])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut publishing).0, 0x40, "PUBACK");
+        runtime.force_work_capacity = Some(session);
+        subscribed.write_all(&[0x40, 2, held[0], held[1]]).unwrap();
+        until(runtime, |r| {
+            r.inputs
+                .aside()
+                .iter()
+                .any(|(input, _)| matches!(input, Input::WorkAvailable { session: s } if *s == session))
+        });
+        quiesce(runtime);
+        runtime.force_work_capacity = None;
+        session_clock.set(SessionClockReading {
+            domain: start.domain,
+            tick: start.tick + 2_000_000_000,
+        });
+        let clock = crate::mono::Frozen::at(Instant::now() + Duration::from_secs(2));
+        assert!(
+            runtime.inputs.is_empty()
+                && runtime.ack_inputs.is_empty()
+                && runtime.control_inputs.is_empty()
+                && runtime.deferred_retries == 0
+                && runtime.inputs.aside().len() == 1,
+            "the drain does not start with only the work aside: {}",
+            runtime.rest_report()
+        );
+        runtime.release_for_test(Resource::EffectSlots);
+        // One selection: no second round reads the clock after the step.
+        runtime.limits.drain_steps = 1;
+        runtime.drain_inputs().unwrap();
+        runtime.limits.drain_steps = Limits::BOUNDED.drain_steps;
+        let taken = runtime.inputs.aside().is_empty();
+        let synced = runtime.last_message_clock_sync;
+        let fresh = clock.now();
+        drop(clock);
+        assert!(taken, "the released work stayed aside");
+        assert_eq!(
+            synced,
+            fresh,
+            "the released work was stepped on the message clock of before the idle interval"
+        );
+        for _ in 0..3 {
+            pump(runtime);
+        }
+        runtime
+            .packet(publisher, 0x32, vec![0, 1, b't', 0, 3, 0, b'w'])
+            .unwrap();
+        let (kind, body) = served_frame(runtime, &mut subscribed);
+        assert_eq!(kind & 0xf0, 0x30, "PUBLISH");
+        assert_eq!(
+            body.last(),
+            Some(&b'w'),
+            "the publication that expired while its work waited aside was claimed"
+        );
+    });
+}
+

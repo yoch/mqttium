@@ -32,6 +32,22 @@ pub(super) fn with_settling_runtime(
     limits: Limits,
     test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
 ) {
+    with_settling_store(
+        limits,
+        crate::writer::StorageMode::Volatile {
+            snapshot_interval: None,
+        },
+        test,
+    );
+}
+
+/// `with_settling_runtime` on a direct store of this mode. Its receipt
+/// window is not registered: a test queues `MaintainReceipts` for that.
+pub(super) fn with_settling_store(
+    limits: Limits,
+    mode: crate::writer::StorageMode,
+    test: impl FnOnce(&mut Runtime<'_>, &FakeClock),
+) {
     let directory = Directory::new();
     TEST_CLOCK_READING.with(|c| c.set(Some(START)));
     let events = Events::open(&directory.0.join("events.jsonl")).unwrap();
@@ -42,9 +58,7 @@ pub(super) fn with_settling_runtime(
         Arc::new(AtomicBool::new(false)),
         None,
         false,
-        crate::writer::StorageMode::Volatile {
-            snapshot_interval: None,
-        },
+        mode,
     );
     TEST_CLOCK_READING.with(|c| c.set(None));
     let clock = TEST_CLOCK
