@@ -621,3 +621,399 @@ fn non_retained_admission_without_targets_stages_its_publication() {
     on_file(&path, "DROP TRIGGER refuses_publications;");
     assert!(store.apply(&zero_target).committed_now());
 }
+
+// --- Missing witnesses: a cached twin against a reopened twin -----------
+
+use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery};
+use mqttiumd_contract::ids::OutboundPacketId;
+use mqttiumd_contract::session::{SessionAction, SessionChange, SessionExpiry, SessionLifecycle};
+use mqttiumd_contract::will::{WillPublication, WillSpec};
+
+fn release(ids: Ids, seq: u64, admitted_as: u64) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ReleaseInbound(ReleaseInbound {
+            operation: operation_id(ids.epoch, seq),
+            source_session: ids.producer,
+            packet_id: InboundPacketId::new(((admitted_as % 60_000) + 1) as u16).expect("nz"),
+            exchange: ExchangeId {
+                session: ids.producer,
+                generation: ExchangeGeneration::new(admitted_as),
+            },
+        }))
+        .expect("valid"),
+        payload: None,
+    }
+}
+
+fn claim(ids: Ids, seq: u64, publication: u64, target: SessionId, packet: u16) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
+            operation: operation_id(ids.epoch, seq),
+            delivery: DeliveryId {
+                publication: publication_id(ids.epoch, publication),
+                index: 0,
+            },
+            target,
+            target_revision: Revision::new(1),
+            packet_id: OutboundPacketId::new(packet).expect("nz"),
+        }))
+        .expect("valid"),
+        payload: None,
+    }
+}
+
+fn finish(
+    ids: Ids,
+    seq: u64,
+    publication: u64,
+    target: SessionId,
+    packet: u16,
+    claimed_by: u64,
+) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
+            operation: operation_id(ids.epoch, seq),
+            delivery: DeliveryId {
+                publication: publication_id(ids.epoch, publication),
+                index: 0,
+            },
+            target,
+            target_revision: Revision::new(1),
+            packet_id: OutboundPacketId::new(packet).expect("nz"),
+            claim: operation_id(ids.epoch, claimed_by),
+        }))
+        .expect("valid"),
+        payload: None,
+    }
+}
+
+/// The same commands on two files: `warm` keeps its caches, `cold` is
+/// reopened before every command. Replies and durable state must agree.
+struct Twin {
+    _dir: Dir,
+    warm: SqliteStore,
+    warm_path: PathBuf,
+    cold: Option<SqliteStore>,
+    cold_path: PathBuf,
+    ids: Ids,
+}
+
+impl Twin {
+    fn new(name: &str) -> Self {
+        let dir = Dir::new(name);
+        let warm_path = dir.db("warm");
+        let cold_path = dir.db("cold");
+        let (warm, ids) = create(&warm_path, roomy());
+        let (cold, cold_ids) = create(&cold_path, roomy());
+        assert_eq!(
+            (ids.epoch, ids.producer, ids.b, ids.c),
+            (cold_ids.epoch, cold_ids.producer, cold_ids.b, cold_ids.c)
+        );
+        Self {
+            _dir: dir,
+            warm,
+            warm_path,
+            cold: Some(cold),
+            cold_path,
+            ids,
+        }
+    }
+
+    fn cold(&mut self) -> &mut SqliteStore {
+        reopen(&mut self.cold, &self.cold_path)
+    }
+
+    fn route(&self) -> Revision {
+        route(&self.warm)
+    }
+
+    fn apply(&mut self, command: &Command) -> Applied {
+        let warm = self.warm.apply(command);
+        let cold = self.cold().apply(command);
+        assert_eq!(warm, cold, "warm and reopened replies differ");
+        warm
+    }
+
+    fn group(&mut self, commands: &[&Command]) -> Vec<Applied> {
+        let warm = self.warm.apply_group(commands).expect("warm group");
+        let cold = self.cold().apply_group(commands).expect("cold group");
+        assert_eq!(warm, cold, "warm and reopened group replies differ");
+        warm
+    }
+
+    fn on_both(&self, sql: &str) {
+        on_file(&self.warm_path, sql);
+        on_file(&self.cold_path, sql);
+    }
+
+    fn same_state(&mut self) -> DurableState {
+        let warm = self.warm.snapshot().expect("warm snapshot");
+        let cold = self.cold().snapshot().expect("cold snapshot");
+        assert_eq!(warm, cold, "warm and reopened states differ");
+        assert_eq!(accounts_match_what_is_held(&warm), Ok(()));
+        warm
+    }
+
+    fn same_receipts(&mut self, commands: &[&Command]) {
+        for command in commands {
+            let operation = command.recipe.operation();
+            let warm = self.warm.established(operation);
+            let cold = self.cold().established(operation);
+            assert_eq!(warm, cold, "receipts differ for {operation:?}");
+        }
+    }
+}
+
+/// An overwrite removes the old value, then a later guard (a stale target
+/// revision) refuses it; a subscriber in the same group must still be
+/// replayed the old value.
+#[test]
+fn refused_overwrite_after_removal_leaves_old_value_for_same_group_replay() {
+    let mut twin = Twin::new("refused-overwrite");
+    let ids = twin.ids;
+    let rev = twin.route();
+    let seed = retained(ids, rev, 1, b"x/1", b"old");
+    assert!(twin.apply(&seed).committed_now());
+    let refused = retained_admission(
+        ids,
+        rev,
+        2,
+        b"x/1",
+        b"new",
+        &[(ids.b, 99)],
+        Qos::AtLeastOnce,
+    );
+    let replay = subscribe(ids, rev, 3, 100_000, ids.c, &[b"x/+"]);
+    let replies = twin.group(&[&refused, &replay]);
+    assert_eq!(
+        replies[0].reply(),
+        rejected(RejectReason::PreconditionFailed)
+    );
+    assert!(replies[1].committed_now());
+    let state = twin.same_state();
+    assert_eq!(
+        state.retained[b"x/1".as_slice()].publication,
+        publication_id(ids.epoch, 1)
+    );
+    assert_eq!(
+        state.publications[&publication_id(ids.epoch, 100_000)].payload,
+        payload_id(ids, 1)
+    );
+    let later = subscribe(ids, twin.route(), 4, 200_000, ids.b, &[b"x/1"]);
+    let reply = twin.apply(&later);
+    assert!(reply.committed_now(), "{reply:?}");
+    let state = twin.same_state();
+    assert_eq!(
+        state.publications[&publication_id(ids.epoch, 200_000)].payload,
+        payload_id(ids, 1)
+    );
+    assert_eq!(state.payloads[&payload_id(ids, 1)].references, 3);
+    twin.same_receipts(&[&seed, &refused, &replay, &later]);
+}
+
+fn lifecycle(ids: Ids, seq: u64, action: SessionAction) -> Command {
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation: operation_id(ids.epoch, seq),
+            action,
+        }))
+        .expect("valid"),
+        payload: None,
+    }
+}
+
+fn will_publication(ids: Ids, route_revision: Revision, will: OperationId, seq: u64) -> Command {
+    let publication = publication_id(ids.epoch, seq);
+    let targets: Vec<Target> = [ids.b, ids.c]
+        .into_iter()
+        .zip(0u32..)
+        .map(|(session, index)| Target {
+            session,
+            session_revision: Revision::new(1),
+            delivery: DeliveryId { publication, index },
+            effective_qos: Qos::AtLeastOnce,
+            cause: DeliveryCause::LiveExact,
+        })
+        .collect();
+    Command {
+        recipe: FrozenRecipe::freeze(Recipe::WillPublication(WillPublication {
+            live_retain: Some(RetainMask::from_u16(0b10)),
+            operation: operation_id(ids.epoch, seq),
+            will,
+            publication,
+            route_revision,
+            topic: SharedBytes::copy_from(b"p1/topic", 64).expect("fits"),
+            payload: PayloadRef {
+                id: payload_id(ids, seq),
+                length: PayloadBytes::new(7),
+            },
+            costs: Costs {
+                payload_bytes: PayloadBytes::new(7),
+                references: References::new(3),
+                exchange_slots: ExchangeSlots::ZERO,
+                receipt_slots: ReceiptSlots::new(1),
+            },
+            targets: BoundedVec::from_slice(&targets, 2).expect("fits"),
+        }))
+        .expect("valid"),
+        payload: Some(SharedBytes::copy_from(b"offline", 64).expect("fits")),
+    }
+}
+
+/// A whole group is dropped by the engine after it staged a retained
+/// Will: nothing of the Will may be replayed afterwards, and once the
+/// fault is gone the same group commits and replays it.
+#[test]
+fn group_dropped_after_staging_a_retained_will_leaves_no_retained_value() {
+    let mut twin = Twin::new("dropped-will");
+    let ids = twin.ids;
+    let expiry = SessionExpiry::OnDisconnect;
+    let open = lifecycle(
+        ids,
+        1,
+        SessionAction::OpenWillAt {
+            client_id: SharedBytes::copy_from(b"will-source", 64).expect("fits"),
+            expected: None,
+            clean_start: false,
+            expiry,
+            now: 0,
+            will: Some(WillSpec {
+                retain: true,
+                topic: SharedBytes::copy_from(b"p1/topic", 64).expect("fits"),
+                payload: SharedBytes::copy_from(b"offline", 64).expect("fits"),
+            }),
+        },
+    );
+    let opened = twin.apply(&open);
+    let StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(
+        SessionChange::Opened { session, .. },
+    ))) = opened.reply()
+    else {
+        panic!("will session not opened: {opened:?}");
+    };
+    let guard = mqttiumd_contract::session::SessionGuard {
+        session,
+        opened_by: Some(open.recipe.operation()),
+    };
+    let end = lifecycle(
+        ids,
+        2,
+        SessionAction::EndWill {
+            guard,
+            expiry,
+            observed_at: 0,
+            publish: true,
+        },
+    );
+    assert!(twin.apply(&end).committed_now());
+    // Raised once the Will's retained row is staged, at the next
+    // publication of the group.
+    twin.on_both(
+        "CREATE TRIGGER drops_the_group BEFORE INSERT ON publications
+         WHEN (SELECT count(*) FROM retained WHERE topic = X'70312f746f706963') = 1
+         BEGIN SELECT RAISE(ROLLBACK, 'the transaction is dropped'); END;",
+    );
+    let rev = twin.route();
+    let warming = retained(ids, rev, 3, b"w/0", b"warm");
+    assert!(twin.apply(&warming).committed_now());
+    assert!(twin.warm.caches.get_mut().retained.is_some(), "cache warm");
+    let will = will_publication(ids, rev, open.recipe.operation(), 4);
+    let next = admission_in(ids.epoch, rev, ids.producer, 5, 5, b"after", &[ids.b]);
+    let before = twin.same_state();
+    let replies = twin.group(&[&will, &next]);
+    assert!(replies.iter().all(|reply| !reply.committed_now()));
+    assert_eq!(twin.same_state(), before);
+    twin.same_receipts(&[&will, &next]);
+    twin.on_both("DROP TRIGGER drops_the_group;");
+
+    let replay = subscribe(ids, twin.route(), 6, 100_000, ids.c, &[b"p1/#", b"w/#"]);
+    let reply = twin.apply(&replay);
+    assert!(reply.committed_now(), "{reply:?}");
+    let state = twin.same_state();
+    assert!(!state.retained.contains_key(b"p1/topic".as_slice()));
+    assert_eq!(
+        state
+            .obligations
+            .values()
+            .filter(|o| o.target == ids.c)
+            .count(),
+        1,
+        "only w/0 is replayed"
+    );
+
+    let rev = twin.route();
+    let will = will_publication(ids, rev, open.recipe.operation(), 4);
+    let next = admission_in(ids.epoch, rev, ids.producer, 5, 5, b"after", &[ids.b]);
+    let replies = twin.group(&[&will, &next]);
+    assert!(replies.iter().all(Applied::committed_now));
+    let replay = subscribe(ids, rev, 7, 200_000, ids.producer, &[b"p1/topic"]);
+    assert!(twin.apply(&replay).committed_now());
+    let state = twin.same_state();
+    assert_eq!(
+        state.retained[b"p1/topic".as_slice()].producer_client_id,
+        b"will-source"
+    );
+    assert_eq!(
+        state.publications[&publication_id(ids.epoch, 200_000)].payload,
+        payload_id(ids, 4)
+    );
+    twin.same_receipts(&[&open, &end, &warming, &will, &next, &replay]);
+}
+
+/// A retained QoS 2 publication shares its payload with one delivery.
+/// Finishing that delivery and releasing the inbound marker, in either
+/// order, keeps the retained value whole; a replay and an overwrite after
+/// both agree with a store reopened before every command.
+#[test]
+fn shared_delivery_finish_and_inbound_release_in_both_orders_keep_retained_value() {
+    for finish_first in [true, false] {
+        let mut twin = Twin::new(if finish_first {
+            "finish-first"
+        } else {
+            "release-first"
+        });
+        let ids = twin.ids;
+        let rev = twin.route();
+        let admit = retained_admission(
+            ids,
+            rev,
+            1,
+            b"s/1",
+            b"shared",
+            &[(ids.b, 1)],
+            Qos::ExactlyOnce,
+        );
+        assert!(twin.apply(&admit).committed_now());
+        let claimed = claim(ids, 2, 1, ids.b, 7);
+        assert!(twin.apply(&claimed).committed_now());
+        let finished = finish(ids, 3, 1, ids.b, 7, 2);
+        let released = release(ids, 4, 1);
+        let steps = if finish_first {
+            [&finished, &released]
+        } else {
+            [&released, &finished]
+        };
+        for step in steps {
+            assert!(twin.apply(step).committed_now(), "finish_first={finish_first}");
+            let state = twin.same_state();
+            assert_eq!(
+                state.retained[b"s/1".as_slice()].publication,
+                publication_id(ids.epoch, 1)
+            );
+            assert!(state.publications.contains_key(&publication_id(ids.epoch, 1)));
+        }
+        let state = twin.same_state();
+        assert_eq!(state.payloads[&payload_id(ids, 1)].references, 1);
+        let replay = subscribe(ids, rev, 5, 100_000, ids.c, &[b"s/#"]);
+        assert!(twin.apply(&replay).committed_now());
+        let overwrite = retained(ids, Revision::new(rev.get() + 1), 6, b"s/1", b"next");
+        assert!(twin.apply(&overwrite).committed_now());
+        let state = twin.same_state();
+        assert_eq!(state.payloads[&payload_id(ids, 1)].references, 1);
+        assert_eq!(
+            state.retained[b"s/1".as_slice()].publication,
+            publication_id(ids.epoch, 6)
+        );
+        twin.same_receipts(&[&admit, &claimed, &finished, &released, &replay, &overwrite]);
+    }
+}
