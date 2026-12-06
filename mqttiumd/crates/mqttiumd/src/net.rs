@@ -3322,7 +3322,7 @@ fn spawn_plain(
         stalled: None,
         active: None,
         read_owed: true,
-        short_rests: reactor::inline_configured(),
+        short_rests: true,
         #[cfg(test)]
         paused: None,
     };
@@ -4328,6 +4328,11 @@ impl Parser {
         frame_observation(clock, &mut cold.previous)
     }
 
+    #[inline]
+    fn is_idle(&self) -> bool {
+        self.partial.is_none() && self.cold.as_ref().is_none_or(|c| c.refused.is_none())
+    }
+
     /// Zero-copy fast path for complete packets sitting contiguously in the
     /// reactor scratch buffer: avoids byte-by-byte header pulls, zero-filling
     /// `FrameBytes`, and allocating `PartialParse`.
@@ -4804,12 +4809,14 @@ struct Task {
     /// to write, a returned credit with nothing left unread, a deadline)
     /// does not call `recv` on a socket it already drained.
     read_owed: bool,
-    /// Single-owner mode: a short read ends the read debt (`input_turn`).
-    /// Sound while no edge reported the end of the stream or an error:
-    /// edge-triggered epoll queues a new edge for every arrival after the
-    /// event was taken, and an end or an error queued before it is in the
-    /// event itself (`EPOLLRDHUP`, `EPOLLHUP`, `EPOLLERR`), which clears
-    /// this rule for the rest of the task's life (`Driven::readable`).
+    /// A short read ends the read debt (`input_turn`), in both threaded and
+    /// single-owner modes since both drive plain TCP tasks through
+    /// `Loop::wait_with` -> `Driven::readable(closed)`. Sound while no edge
+    /// reported the end of the stream or an error: edge-triggered epoll
+    /// queues a new edge for every arrival after the event was taken, and an
+    /// end or an error queued before it is in the event itself (`EPOLLRDHUP`,
+    /// `EPOLLHUP`, `EPOLLERR`), which clears this rule for the rest of the
+    /// task's life (`Driven::readable`).
     short_rests: bool,
     #[cfg(test)]
     paused: Option<Instant>,
@@ -5278,6 +5285,13 @@ impl Task {
     }
 
     fn input_turn(&mut self, scratch: &mut ReactorScratch) -> Result<bool, &'static str> {
+        if !self.read_owed
+            && self.leftover.is_none()
+            && self.stalled.is_none()
+            && self.parser.is_idle()
+        {
+            return Ok(false);
+        }
         let mut progressed = false;
         if let Some(st) = self.stalled.as_mut()
             && !st.held.is_empty()
@@ -5341,10 +5355,10 @@ impl Task {
         let source_short = source.short;
         let drained = source.drained;
         drop(source);
-        // Single-owner mode: a short read proves the socket held no more at
-        // that instant, and Linux edge-triggered epoll reports every later
-        // arrival again, so the proving EAGAIN read is not made. Not after
-        // an edge that reported the end or an error (`short_rests`).
+        // A short read proves the socket held no more at that instant, and
+        // Linux edge-triggered epoll reports every later arrival again, so
+        // the proving EAGAIN read is not made. Not after an edge that
+        // reported the end or an error (`short_rests`).
         if drained || (source_short && self.short_rests) {
             self.read_owed = false;
         }
@@ -5414,9 +5428,17 @@ impl Driven for Task {
         if !input_held {
             progress |= self.input_turn(scratch)?;
         }
+        let settled = !input_held
+            && !self.read_owed
+            && self.leftover.is_none()
+            && self.active.is_none()
+            && self.stalled.is_none()
+            && self.parser.is_idle()
+            && !self.core.outgoing_pending.load(Ordering::Acquire);
         Ok(Turn {
             progress,
             deadline: self.deadline(input_held),
+            settled,
         })
     }
 
@@ -7166,7 +7188,7 @@ mod tests {
             stalled: None,
             active: None,
             read_owed: true,
-            short_rests: reactor::inline_configured(),
+            short_rests: true,
             paused: None,
         };
         pool.register(&core.link, Box::new(task));
@@ -7773,10 +7795,12 @@ mod tests {
         finish(&mut connection);
     }
 
-    /// Runs a task the way its reactor thread does: again while it advances.
+    /// Runs a task the way its reactor thread does: again while it advances
+    /// and has not settled.
     fn turn_until_rest(task: &mut Task, scratch: &mut ReactorScratch) {
         for _ in 0..reactor::TURNS {
-            if !task.turn(scratch).unwrap().progress {
+            let done = task.turn(scratch).unwrap();
+            if !done.progress || done.settled {
                 return;
             }
         }
@@ -8165,6 +8189,49 @@ mod tests {
         }
     }
 
+    /// A plain-TCP turn that drains its short read or completes its output
+    /// leaves no remaining work and reports `settled: true`, skipping both
+    /// the burst-time clock read and the confirming empty turn. Once a
+    /// closed/error edge disables `short_rests`, a short read reports
+    /// `settled: false` so the follow-up turn observes EOF.
+    #[test]
+    fn settled_plain_turn_skips_confirming_turn_and_closed_edge_disables_short_rests() {
+        let (connection, mut peer) = manual_pair();
+        let mut task = manual_task(&connection);
+        task.short_rests = true;
+        let mut scratch = ReactorScratch::new();
+        turn_until_rest(&mut task, &mut scratch);
+
+        // 1. Short read of a single packet settles in one turn and one recv.
+        peer.write_all(&[0xc0, 0]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let before = connection.socket_reads();
+        task.readable(false);
+        let done = task.turn(&mut scratch).unwrap();
+        assert!(done.progress && done.settled && done.deadline.is_none());
+        assert_eq!(connection.socket_reads() - before, 1);
+
+        // 2. Write-only turn settles in one turn and zero recvs.
+        connection.try_send_outgoing(pingresp(1)).unwrap();
+        let done = task.turn(&mut scratch).unwrap();
+        assert!(done.progress && done.settled && done.deadline.is_none());
+        assert_eq!(connection.socket_reads() - before, 1);
+        let mut reply = [0u8; 2];
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [0xd0, 0]);
+
+        // 3. Closed edge disables `short_rests`, so the short read does not settle
+        //    and the follow-up turn reads EOF.
+        peer.write_all(&[0xc0, 0]).unwrap();
+        peer.shutdown(Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        task.readable(true);
+        let done = task.turn(&mut scratch).unwrap();
+        assert!(done.progress && !done.settled);
+        assert_eq!(task.turn(&mut scratch), Err("eof"));
+    }
+
     /// A core that takes nothing slows the peer through its transport. The
     /// lane holds its packets, one more is held by the task, the rest stay
     /// in the socket, and all of them arrive in order once the core takes
@@ -8390,7 +8457,7 @@ mod tests {
                 stalled: None,
                 active: None,
                 read_owed: true,
-                short_rests: matches!(self, Self::Owner(_)),
+                short_rests: true,
                 paused: None,
             };
             self.pool().register(&core.link, Box::new(task));
