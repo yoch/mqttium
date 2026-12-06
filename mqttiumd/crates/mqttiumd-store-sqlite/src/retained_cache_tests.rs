@@ -592,3 +592,32 @@ fn retained_row_insertion_that_touched_nothing_commits_nothing() {
     assert_eq!(state.retained.len(), 2);
     assert_eq!(accounts_match_what_is_held(&state), Ok(()));
 }
+
+// --- The zero-target shortcut -------------------------------------------
+
+/// A non-retained admission without targets still stages its publication
+/// row: a fault on that statement leaves the admission undecided.
+#[test]
+fn non_retained_admission_without_targets_stages_its_publication() {
+    let dir = Dir::new("zero-target");
+    let path = dir.db("store");
+    let (mut store, ids) = create(&path, roomy());
+    let rev = route(&store);
+    let zero_target = altered(
+        &admission_in(ids.epoch, rev, ids.producer, 1, 1, b"x", &[]),
+        |admit| {
+            admit.qos = Qos::AtLeastOnce;
+            admit.costs.exchange_slots = ExchangeSlots::new(0);
+        },
+    );
+    on_file(
+        &path,
+        "CREATE TRIGGER refuses_publications BEFORE INSERT ON publications
+         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+    );
+    let reply = store.apply(&zero_target);
+    assert!(!reply.committed_now(), "admission under the fault: {reply:?}");
+    assert!(!reply.wrote());
+    on_file(&path, "DROP TRIGGER refuses_publications;");
+    assert!(store.apply(&zero_target).committed_now());
+}
