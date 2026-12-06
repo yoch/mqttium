@@ -118,13 +118,17 @@ pub use group::{GroupRefused, MAX_GROUP};
 
 /// Connection-local derived caches, strictly invalidated whenever SQLite's
 /// `PRAGMA data_version` changes (any commit by another connection) or when
-/// this store retires receipts. Freshly opened stores always start empty.
+/// this store retires receipts or alters sessions. Freshly opened stores always
+/// start empty.
 #[derive(Default)]
 pub(crate) struct StoreCaches {
     data_version: Option<i64>,
     pub(crate) work_verified: BTreeSet<SessionId>,
     pub(crate) witnesses: BTreeMap<ReceiptOrigin, retained::OriginWitness>,
     pub(crate) open_receipts: Option<(usize, u64)>,
+    pub(crate) frontiers: BTreeMap<ReceiptOrigin, Option<ReceiptClosure>>,
+    pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
+    pub(crate) active_sessions: BTreeMap<SessionId, Revision>,
 }
 
 impl StoreCaches {
@@ -143,28 +147,59 @@ impl StoreCaches {
         self.work_verified.clear();
         self.witnesses.clear();
         self.open_receipts = None;
+        self.frontiers.clear();
+        self.origin_max_op.clear();
+        self.active_sessions.clear();
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
         self.witnesses.clear();
         self.open_receipts = None;
+        self.frontiers.clear();
+        self.origin_max_op.clear();
+    }
+
+    pub(crate) fn clear_after_uncertain_commit(&mut self) {
+        self.clear_receipt_caches();
+        self.active_sessions.clear();
     }
 }
 
-/// Uncommitted receipt-cache updates staged inside an open write transaction
+/// Uncommitted cache updates staged inside an open write transaction
 /// or savepoint; merged into `StoreCaches` only after `COMMIT` succeeds.
 #[derive(Default)]
 pub(crate) struct TxDelta {
     pub(crate) witnesses: Vec<(ReceiptOrigin, retained::IdentityBounds)>,
     pub(crate) open_rows: usize,
     pub(crate) open_bytes: u64,
+    pub(crate) max_op: Vec<(ReceiptOrigin, u64)>,
+    pub(crate) sessions_invalidated: bool,
 }
 
 impl TxDelta {
+    pub(crate) fn record_op(&mut self, origin: ReceiptOrigin, seq: u64) {
+        if let Some((_, existing)) = self.max_op.iter_mut().find(|(o, _)| *o == origin) {
+            *existing = (*existing).max(seq);
+        } else {
+            self.max_op.push((origin, seq));
+        }
+    }
+
+    pub(crate) fn max_op_for(&self, origin: ReceiptOrigin) -> Option<u64> {
+        self.max_op
+            .iter()
+            .find(|(o, _)| *o == origin)
+            .map(|(_, seq)| *seq)
+    }
+
     pub(crate) fn extend_from(&mut self, other: Self) {
         self.witnesses.extend(other.witnesses);
         self.open_rows = self.open_rows.saturating_add(other.open_rows);
         self.open_bytes = self.open_bytes.saturating_add(other.open_bytes);
+        for (origin, seq) in other.max_op {
+            self.record_op(origin, seq);
+        }
+        self.sessions_invalidated |= other.sessions_invalidated;
     }
 
     pub(crate) fn commit_into(self, caches: &mut StoreCaches) {
@@ -176,6 +211,14 @@ impl TxDelta {
         if let Some((rows, bytes)) = &mut caches.open_receipts {
             *rows = rows.saturating_add(self.open_rows);
             *bytes = bytes.saturating_add(self.open_bytes);
+        }
+        for (origin, seq) in self.max_op {
+            if let Some(entry) = caches.origin_max_op.get_mut(&origin) {
+                *entry = Some(entry.map_or(seq, |prev| prev.max(seq)));
+            }
+        }
+        if self.sessions_invalidated {
+            caches.active_sessions.clear();
         }
     }
 }
@@ -558,6 +601,28 @@ fn refused<T>(reason: RejectReason) -> Guard<T> {
     Err(Abort::Refused(reason))
 }
 
+fn map_unique_err(error: rusqlite::Error, reason: RejectReason) -> Guard<()> {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.extended_code,
+                rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                    | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            ) =>
+        {
+            refused(reason)
+        }
+        error => Err(error.into()),
+    }
+}
+
+fn map_unique_refused(result: rusqlite::Result<usize>, reason: RejectReason) -> Guard<()> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => map_unique_err(error, reason),
+    }
+}
+
 fn blob(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
     reader::copy_blob(row, index, ReadBudget::SNAPSHOT.max_field_bytes)
 }
@@ -778,8 +843,8 @@ fn insert_operation(
             exchange,
         }) => (
             DECISION_ADMITTED,
-            Some(publication.to_be_bytes().to_vec()),
-            Some(exchange_blob(exchange).to_vec()),
+            Some(publication.to_be_bytes()),
+            Some(exchange_blob(exchange)),
             None,
             None,
             None,
@@ -787,7 +852,7 @@ fn insert_operation(
         Decision::Committed(CommitFacts::InboundReleased { exchange }) => (
             DECISION_RELEASED,
             None,
-            Some(exchange_blob(exchange).to_vec()),
+            Some(exchange_blob(exchange)),
             None,
             None,
             None,
@@ -808,8 +873,8 @@ fn insert_operation(
     .execute(params![
         operation.to_be_bytes().as_slice(),
         code,
-        publication,
-        exchange,
+        publication.as_ref().map(<[u8; 32]>::as_slice),
+        exchange.as_ref().map(<[u8; 16]>::as_slice),
         reason,
         resource,
         recipe,
@@ -846,6 +911,63 @@ fn fenced(conn: &Connection, operation: OperationId) -> Result<bool, Fault> {
         .query_row([operation.to_be_bytes().as_slice()], |_| Ok(()))
         .optional()?
         .is_some())
+}
+
+fn load_origin_max_op(conn: &Connection, origin: ReceiptOrigin) -> Result<Option<u64>, Fault> {
+    let first = OperationId::new(
+        origin.incarnation,
+        origin.epoch,
+        origin.owner,
+        OperationSeq::new(0),
+    )
+    .to_be_bytes();
+    let last = OperationId::new(
+        origin.incarnation,
+        origin.epoch,
+        origin.owner,
+        OperationSeq::new(u64::MAX),
+    )
+    .to_be_bytes();
+    let mut max_seq: Option<u64> = None;
+    for sql in [
+        "SELECT id FROM operations WHERE id>=?1 AND id<=?2 ORDER BY id DESC LIMIT 1",
+        "SELECT id FROM fences WHERE id>=?1 AND id<=?2 ORDER BY id DESC LIMIT 1",
+    ] {
+        if let Some(bytes) = conn
+            .prepare_cached(sql)?
+            .query_row(params![first.as_slice(), last.as_slice()], |row| {
+                reader::copy_blob(row, 0, 32)
+            })
+            .optional()?
+        {
+            let op = OperationId::from_be_slice(&bytes).map_err(|_| Fault::Corrupt)?;
+            let seq = op.sequence().get();
+            max_seq = Some(max_seq.map_or(seq, |prev| prev.max(seq)));
+        }
+    }
+    Ok(max_seq)
+}
+
+fn operation_might_exist(
+    conn: &Connection,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
+    operation: OperationId,
+) -> Result<bool, Fault> {
+    let origin = ReceiptOrigin::of(operation);
+    let base = match caches.origin_max_op.entry(origin) {
+        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let loaded = load_origin_max_op(conn, origin)?;
+            *entry.insert(loaded)
+        }
+    };
+    let staged = delta.max_op_for(origin);
+    let known_max = match (base, staged) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    Ok(known_max.is_some_and(|max_seq| operation.sequence().get() <= max_seq))
 }
 
 fn established(
@@ -946,6 +1068,36 @@ fn session_row(
 fn active_session(conn: &Connection, session: SessionId, revision: Revision) -> Guard<()> {
     match session_row(conn, session)? {
         Some((current, SessionState::Active)) if current == revision => Ok(()),
+        _ => refused(RejectReason::PreconditionFailed),
+    }
+}
+
+fn active_session_cached(
+    conn: &Connection,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
+    session: SessionId,
+    revision: Revision,
+) -> Guard<()> {
+    if delta.sessions_invalidated {
+        return active_session(conn, session, revision);
+    }
+    if let Some(&cached) = caches.active_sessions.get(&session) {
+        return if cached == revision {
+            Ok(())
+        } else {
+            refused(RejectReason::PreconditionFailed)
+        };
+    }
+    match session_row(conn, session)? {
+        Some((current, SessionState::Active)) => {
+            caches.active_sessions.insert(session, current);
+            if current == revision {
+                Ok(())
+            } else {
+                refused(RejectReason::PreconditionFailed)
+            }
+        }
         _ => refused(RejectReason::PreconditionFailed),
     }
 }
@@ -1102,18 +1254,27 @@ fn stage_publication_with_claim(
         return refused(failed);
     }
     if admit.will_source.is_none() {
-        active_session(conn, admit.source_session, admit.source_revision)?;
+        active_session_cached(
+            conn,
+            caches,
+            delta,
+            admit.source_session,
+            admit.source_revision,
+        )?;
     }
 
-    if retained::identity_was_used(
+    let check_pub_pk = retained_mask.is_some();
+    let check_payload_pk = retained_mask.is_some() || expired || reference_count == 0;
+    if retained::single_identity_was_used(
         conn,
         meta,
         caches,
         delta,
         admit.operation,
         admit.publication,
-        admit.publication,
-        Some(admit.payload.id),
+        admit.payload.id,
+        check_pub_pk,
+        check_payload_pk,
     )? {
         return refused(failed);
     }
@@ -1121,19 +1282,6 @@ fn stage_publication_with_claim(
     // A payload identity names one payload, kept or not.
     let publication = admit.publication.to_be_bytes();
     let payload_id = admit.payload.id.to_be_bytes();
-    if exists(
-        conn,
-        "SELECT 1 FROM publications WHERE id = ?1",
-        &publication,
-    )? || exists(conn, "SELECT 1 FROM payloads WHERE id = ?1", &payload_id)?
-        || exists(
-            conn,
-            "SELECT 1 FROM publications WHERE payload = ?1",
-            &payload_id,
-        )?
-    {
-        return refused(failed);
-    }
     if retained_mask.is_some() {
         retained::prepare_mutation(
             conn,
@@ -1171,7 +1319,9 @@ fn stage_publication_with_claim(
         admit.expiry.map(|e| u64_blob(e.observed.tick).to_vec()),
         admit.expiry.map(|e| i64::from(e.interval)),
         props_blob.as_deref(),
-    ])?;
+    ])
+    .map(|_| ())
+    .or_else(|e| map_unique_err(e, failed))?;
     if admit.expiry.is_some() {
         meta.expiring_staged += 1;
     }
@@ -1179,48 +1329,50 @@ fn stage_publication_with_claim(
     // charged. Without a target they are charged and released in this same
     // transaction.
     if reference_count > 0 {
-        conn.prepare_cached(
-            "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![
-            payload_id.as_slice(),
-            u64_blob(reference_count).as_slice(),
-            u64_blob(length).as_slice(),
-            bytes.as_slice(),
-        ])?;
+        map_unique_refused(
+            conn.prepare_cached(
+                "INSERT INTO payloads (id, refs, length, bytes) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                payload_id.as_slice(),
+                u64_blob(reference_count).as_slice(),
+                u64_blob(length).as_slice(),
+                bytes.as_slice(),
+            ]),
+            failed,
+        )?;
     }
+    let mut has_own_obligation = false;
     for (target_index, target) in targets.iter().enumerate() {
-        active_session(conn, target.session, target.session_revision)?;
+        active_session_cached(conn, caches, delta, target.session, target.session_revision)?;
         if expired {
             continue;
         }
         let delivery = target.delivery;
+        if delivery.publication == admit.publication {
+            has_own_obligation = true;
+        }
         let key = (
             delivery.publication.to_be_bytes(),
             i64::from(delivery.index),
         );
-        let taken = conn
-            .prepare_cached("SELECT 1 FROM obligations WHERE publication = ?1 AND idx = ?2")?
-            .query_row(params![key.0.as_slice(), key.1], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if taken {
-            return refused(failed);
-        }
-        conn.prepare_cached(
-            "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?
-        .execute(params![
-            key.0.as_slice(),
-            key.1,
-            target.session.to_be_bytes().as_slice(),
-            target.session_revision.to_be_bytes().as_slice(),
-            qos_code(target.effective_qos),
-            cause_code(target.cause),
-            obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
-            i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
-        ])?;
+        map_unique_refused(
+            conn.prepare_cached(
+                "INSERT INTO obligations (publication, idx, target, target_revision, qos, cause, phase, retain)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?
+            .execute(params![
+                key.0.as_slice(),
+                key.1,
+                target.session.to_be_bytes().as_slice(),
+                target.session_revision.to_be_bytes().as_slice(),
+                qos_code(target.effective_qos),
+                cause_code(target.cause),
+                obligation_phase_code(mqttiumd_store_api::ObligationPhase::Pending),
+                i64::from(retained_mask.is_some_and(|mask| mask.is_set(target_index))),
+            ]),
+            failed,
+        )?;
     }
     let mut claimed_count = 0u64;
     if !inline_claims.is_empty() {
@@ -1249,37 +1401,21 @@ fn stage_publication_with_claim(
             let delivery_pub = target.delivery.publication.to_be_bytes();
             let delivery_idx = i64::from(target.delivery.index);
             let target_bytes = target.session.to_be_bytes();
-            let taken = conn
-                .prepare_cached(
-                    "SELECT 1 FROM outbound WHERE (publication=?1 AND idx=?2) OR (target=?3 AND \
-                     packet_id=?4) LIMIT 1",
+            map_unique_refused(
+                conn.prepare_cached(
+                    "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
+                     VALUES(?1,?2,?3,?4,?5,?6)",
                 )?
-                .query_row(
-                    params![
-                        delivery_pub.as_slice(),
-                        delivery_idx,
-                        target_bytes.as_slice(),
-                        i64::from(claim.packet_id.get()),
-                    ],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if taken {
-                return refused(failed);
-            }
-            conn.prepare_cached(
-                "INSERT INTO outbound(publication,idx,target,target_revision,packet_id,claim) \
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-            )?
-            .execute(params![
-                delivery_pub.as_slice(),
-                delivery_idx,
-                target_bytes.as_slice(),
-                target.session_revision.to_be_bytes().as_slice(),
-                i64::from(claim.packet_id.get()),
-                operation.to_be_bytes().as_slice(),
-            ])?;
+                .execute(params![
+                    delivery_pub.as_slice(),
+                    delivery_idx,
+                    target_bytes.as_slice(),
+                    target.session_revision.to_be_bytes().as_slice(),
+                    i64::from(claim.packet_id.get()),
+                    operation.to_be_bytes().as_slice(),
+                ]),
+                failed,
+            )?;
             claimed_count += 1;
         }
         if inline_claims.len() > 16 {
@@ -1297,25 +1433,20 @@ fn stage_publication_with_claim(
         let (packet_id, exchange) = admit.inbound.ok_or(Abort::Refused(failed))?;
         let session = admit.source_session.to_be_bytes();
         let packet = i64::from(packet_id.get());
-        let taken = conn
-            .prepare_cached("SELECT 1 FROM inbound WHERE session = ?1 AND packet_id = ?2")?
-            .query_row(params![session.as_slice(), packet], |_| Ok(()))
-            .optional()?
-            .is_some();
-        if taken {
-            return refused(failed);
-        }
-        conn.prepare_cached(
-            "INSERT INTO inbound (session, packet_id, exchange, publication, phase)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?
-        .execute(params![
-            session.as_slice(),
-            packet,
-            exchange_blob(exchange).as_slice(),
-            publication.as_slice(),
-            inbound_phase_code(InboundPhase::AwaitPubrel),
-        ])?;
+        map_unique_refused(
+            conn.prepare_cached(
+                "INSERT INTO inbound (session, packet_id, exchange, publication, phase)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                session.as_slice(),
+                packet,
+                exchange_blob(exchange).as_slice(),
+                publication.as_slice(),
+                inbound_phase_code(InboundPhase::AwaitPubrel),
+            ]),
+            failed,
+        )?;
     }
     let exchange_slots = ExchangeSlots::new(
         admit
@@ -1354,7 +1485,10 @@ fn stage_publication_with_claim(
             admit.will_source,
         )?;
     }
-    discard_completed_publication(conn, meta, &publication)?;
+    if !exactly_once && !has_own_obligation && !(retained_mask.is_some() && length > 0 && !expired)
+    {
+        discard_completed_publication(conn, meta, &publication)?;
+    }
     Ok(match admit.inbound {
         Some((_, exchange)) => CommitFacts::PublicationAdmitted {
             publication: admit.publication,
@@ -1418,10 +1552,23 @@ fn end_obligation(
     publication: &[u8],
     index: i64,
 ) -> Result<(), Abort<AdminRefused>> {
+    end_obligation_inner(conn, meta, publication, index, false)
+}
+
+fn end_obligation_inner(
+    conn: &Connection,
+    meta: &mut Meta,
+    publication: &[u8],
+    index: i64,
+    outbound_removed: bool,
+) -> Result<(), Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
-    let removed = conn
-        .prepare_cached("DELETE FROM outbound WHERE publication=?1 AND idx=?2")?
-        .execute(params![publication, index])?;
+    let removed = if outbound_removed {
+        1
+    } else {
+        conn.prepare_cached("DELETE FROM outbound WHERE publication=?1 AND idx=?2")?
+            .execute(params![publication, index])?
+    };
     if removed == 1 {
         meta.accounts.exchange_slots = meta
             .accounts
@@ -1436,23 +1583,35 @@ fn end_obligation(
         .references
         .checked_sub(References::new(1))
         .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
-    let Some(payload) = conn
-        .prepare_cached("SELECT payload FROM publications WHERE id = ?1")?
-        .query_row([publication], |row| blob(row, 0))
-        .optional()?
-    else {
-        return Err(broken);
+    let (payload, qos, retain, has_expiry) = {
+        let mut statement = conn.prepare_cached(
+            "SELECT payload, qos, retain, expiry_interval IS NOT NULL \
+             FROM publications WHERE id = ?1",
+        )?;
+        let mut rows = statement.query([publication])?;
+        let Some(row) = rows.next()? else {
+            return Err(broken);
+        };
+        let payload: [u8; 32] = reader::borrow_blob(row, 0, 32)?
+            .try_into()
+            .map_err(|_| Corrupt)?;
+        let qos: i64 = row.get(1)?;
+        let retain: i64 = row.get(2)?;
+        let has_expiry: bool = row.get(3)?;
+        (payload, qos, retain, has_expiry)
     };
-    let Some((refs, length)) = conn
-        .prepare_cached("SELECT refs, length FROM payloads WHERE id = ?1")?
-        .query_row([payload.as_slice()], |row| {
-            Ok((blob(row, 0)?, blob(row, 1)?))
-        })
-        .optional()?
-    else {
-        return Err(broken);
+    let (refs, length) = {
+        let mut statement =
+            conn.prepare_cached("SELECT refs, length FROM payloads WHERE id = ?1")?;
+        let mut rows = statement.query([payload.as_slice()])?;
+        let Some(row) = rows.next()? else {
+            return Err(broken);
+        };
+        let refs = blob_u64(reader::borrow_blob(row, 0, 8)?)?;
+        let length = blob_u64(reader::borrow_blob(row, 1, 8)?)?;
+        (refs, length)
     };
-    let refs = blob_u64(&refs)?
+    let refs = refs
         .checked_sub(1)
         .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
     if refs == 0 {
@@ -1461,11 +1620,23 @@ fn end_obligation(
         meta.accounts.payload_bytes = meta
             .accounts
             .payload_bytes
-            .checked_sub(PayloadBytes::new(blob_u64(&length)?))
+            .checked_sub(PayloadBytes::new(length))
             .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
+        if qos != qos_code(Qos::ExactlyOnce) && retain == 0 {
+            let deleted = conn
+                .prepare_cached("DELETE FROM publications WHERE id = ?1")?
+                .execute([publication])?;
+            if has_expiry && deleted == 1 {
+                meta.expiring_staged -= 1;
+            }
+            return Ok(());
+        }
     } else {
         conn.prepare_cached("UPDATE payloads SET refs = ?2 WHERE id = ?1")?
             .execute(params![payload.as_slice(), u64_blob(refs).as_slice()])?;
+        if retain == 0 {
+            return Ok(());
+        }
     }
     discard_completed_publication(conn, meta, publication)?;
     Ok(())
@@ -1648,7 +1819,7 @@ const fn rejection_answer<T>(recorded: &Txn<T, ()>, reason: RejectReason) -> App
     }
 }
 
-/// What the reads made before any write establish about a command.
+/// What is already established about an operation, before any guard.
 enum Recognised {
     /// The operation is already decided, or nothing certain can be said:
     /// the answer, without a write.
@@ -1656,23 +1827,6 @@ enum Recognised {
     /// Nothing is established about the operation: it is to be decided,
     /// in an epoch of this phase.
     Absent(EpochPhase),
-}
-
-/// Recognises an operation that was already decided, on `conn` as it
-/// stands: outside any transaction for `apply`, inside the transaction of
-/// its group for a member, which therefore sees the members before it.
-fn recognise(
-    conn: &Connection,
-    command: &Command,
-    canonical: &[u8],
-    caches: &mut StoreCaches,
-    delta: &TxDelta,
-) -> Recognised {
-    let meta = match read_meta(conn) {
-        Ok(meta) => meta,
-        Err(fault) => return Recognised::Settled(unread(&fault)),
-    };
-    recognise_with_meta(conn, &meta, command, canonical, caches, delta)
 }
 
 fn recognise_with_meta(
@@ -1696,7 +1850,8 @@ fn recognise_with_meta(
     if operation.epoch() <= meta.collected_through && operation.epoch().get() != 0 {
         return settled(Settled::Retired);
     }
-    let frontier = match receipts::frontier(conn, meta, ReceiptOrigin::of(operation)) {
+    let frontier = match receipts::frontier_cached(conn, meta, caches, ReceiptOrigin::of(operation))
+    {
         Ok(frontier) => frontier,
         Err(fault) => return unreadable(fault),
     };
@@ -1704,46 +1859,52 @@ fn recognise_with_meta(
         return settled(Settled::Retired);
     }
     // 1. Recognise an operation that was already decided.
-    let record = match read_operation(conn, operation) {
-        Ok(record) => record,
+    let might_exist = match operation_might_exist(conn, caches, delta, operation) {
+        Ok(value) => value,
         Err(fault) => return unreadable(fault),
     };
-    if let Some(record) = record {
-        let same_payload = match (recipe, &command.payload, record.decision) {
-            (recipe, Some(bytes), Decision::Committed(_))
-                if retained::bounds(recipe)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|b| b.payload.is_some()) =>
-            {
-                let payload_id = retained::bounds(recipe)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| b.payload)
-                    .expect("guarded publication payload");
-                let stored: Result<Option<Vec<u8>>, _> = conn
-                    .prepare_cached("SELECT bytes FROM payloads WHERE id = ?1")
-                    .and_then(|mut statement| {
-                        statement
-                            .query_row([payload_id.to_be_bytes().as_slice()], |row| row.get(0))
-                            .optional()
-                    });
-                match stored {
-                    Ok(stored) => stored.is_none_or(|stored| stored == bytes.as_slice()),
-                    Err(error) => return unreadable(Fault::Sql(error)),
-                }
-            }
-            _ => true,
+    if might_exist {
+        let record = match read_operation(conn, operation) {
+            Ok(record) => record,
+            Err(fault) => return unreadable(fault),
         };
-        if record.recipe != canonical || !same_payload {
-            return Recognised::Settled(Applied::violation(StoreViolation::RecipeMismatch));
+        if let Some(record) = record {
+            let same_payload = match (recipe, &command.payload, record.decision) {
+                (recipe, Some(bytes), Decision::Committed(_))
+                    if retained::bounds(recipe)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|b| b.payload.is_some()) =>
+                {
+                    let payload_id = retained::bounds(recipe)
+                        .ok()
+                        .flatten()
+                        .and_then(|b| b.payload)
+                        .expect("guarded publication payload");
+                    let stored: Result<Option<Vec<u8>>, _> = conn
+                        .prepare_cached("SELECT bytes FROM payloads WHERE id = ?1")
+                        .and_then(|mut statement| {
+                            statement
+                                .query_row([payload_id.to_be_bytes().as_slice()], |row| row.get(0))
+                                .optional()
+                        });
+                    match stored {
+                        Ok(stored) => stored.is_none_or(|stored| stored == bytes.as_slice()),
+                        Err(error) => return unreadable(Fault::Sql(error)),
+                    }
+                }
+                _ => true,
+            };
+            if record.recipe != canonical || !same_payload {
+                return Recognised::Settled(Applied::violation(StoreViolation::RecipeMismatch));
+            }
+            return settled(Settled::from(record.decision));
         }
-        return settled(Settled::from(record.decision));
-    }
-    match fenced(conn, operation) {
-        Ok(true) => return settled(Settled::Rejected(RejectReason::Fenced)),
-        Ok(false) => {}
-        Err(fault) => return unreadable(fault),
+        match fenced(conn, operation) {
+            Ok(true) => return settled(Settled::Rejected(RejectReason::Fenced)),
+            Ok(false) => {}
+            Err(fault) => return unreadable(fault),
+        }
     }
     let phase = match meta.ledger.phase_of(operation.epoch()) {
         EpochPhase::Closed => {
@@ -1925,19 +2086,34 @@ fn stage_command(
             admit.expiry = Some(value.expiry);
             stage_publication(conn, meta, caches, group_delta, admit, mask, payload)?
         }
-        Recipe::MarkDeliveryStarted(command) => pubsub::mark_started(conn, meta, command)?,
-        Recipe::ExpireDelivery(command) => pubsub::expire(conn, meta, command)?,
+        Recipe::MarkDeliveryStarted(command) => {
+            pubsub::mark_started(conn, meta, caches, group_delta, command)?
+        }
+        Recipe::ExpireDelivery(command) => {
+            pubsub::expire(conn, meta, caches, group_delta, command)?
+        }
         Recipe::ReleaseInbound(release) => stage_release(conn, meta, release)?,
         Recipe::ChangeSubscriptions(command) => pubsub::subscriptions(conn, meta, command)?,
-        Recipe::ClaimDelivery(command) => pubsub::claim(conn, meta, command)?,
-        Recipe::FinishDelivery(command) => pubsub::finish(conn, meta, command)?,
-        Recipe::PreparePubrel(command) => pubsub::prepare_pubrel(conn, meta, command)?,
-        Recipe::ConsumeDelivery(command) => pubsub::consume(conn, meta, command)?,
+        Recipe::ClaimDelivery(command) => pubsub::claim(conn, meta, caches, group_delta, command)?,
+        Recipe::FinishDelivery(command) => {
+            pubsub::finish(conn, meta, caches, group_delta, command)?
+        }
+        Recipe::PreparePubrel(command) => {
+            pubsub::prepare_pubrel(conn, meta, caches, group_delta, command)?
+        }
+        Recipe::ConsumeDelivery(command) => {
+            pubsub::consume(conn, meta, caches, group_delta, command)?
+        }
         Recipe::UpdateSubscriptions(command) => pubsub::updates(conn, meta, command)?,
-        Recipe::SessionLifecycle(command) => sessions::stage(conn, meta, command)?,
+        Recipe::SessionLifecycle(command) => {
+            let facts = sessions::stage(conn, meta, command)?;
+            member_delta.sessions_invalidated = true;
+            facts
+        }
     };
     let operation = recipe.operation();
     insert_operation(conn, operation, canonical, Decision::Committed(facts))?;
+    member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
     if let Some(bounds) = retained::bounds(recipe)? {
         member_delta
             .witnesses
@@ -1965,6 +2141,7 @@ fn stage_rejection(
 ) -> Result<(), Abort<()>> {
     charge(meta, Accounts::RECEIPT).map_err(|_| Abort::Refused(()))?;
     insert_operation(conn, operation, canonical, Decision::Rejected(reason))?;
+    member_delta.record_op(ReceiptOrigin::of(operation), operation.sequence().get());
     if recipe.replay_subscriptions().is_some()
         && let Some(bounds) = retained::bounds(recipe).ok().flatten()
     {
@@ -2141,12 +2318,14 @@ fn quick_check(conn: &Connection) -> Result<Vec<String>, OpenError> {
 pub struct StmtProfileStat {
     pub calls: u64,
     pub uncached_parses: u64,
+    pub reprepares: u64,
     pub total_ns: u64,
     pub vm_steps: u64,
     pub fullscans: u64,
     pub sorts: u64,
     pub autoindex: u64,
     last_run: u64,
+    last_reprepares: u64,
     last_vm_steps: u64,
     last_fullscans: u64,
     last_sorts: u64,
@@ -2433,6 +2612,9 @@ impl SqliteStore {
                     let sql = stmt.sql().split_whitespace().collect::<Vec<_>>().join(" ");
                     let run = u64::try_from(stmt.get_status(rusqlite::StatementStatus::Run))
                         .unwrap_or_default();
+                    let reprepares =
+                        u64::try_from(stmt.get_status(rusqlite::StatementStatus::RePrepare))
+                            .unwrap_or_default();
                     let vm_steps =
                         u64::try_from(stmt.get_status(rusqlite::StatementStatus::VmStep))
                             .unwrap_or_default();
@@ -2451,17 +2633,20 @@ impl SqliteStore {
                         let freshly_prepared = run <= 1 || run <= entry.last_run;
                         if freshly_prepared {
                             entry.uncached_parses += 1;
+                            entry.reprepares += reprepares;
                             entry.vm_steps += vm_steps;
                             entry.fullscans += fullscans;
                             entry.sorts += sorts;
                             entry.autoindex += autoindex;
                         } else {
+                            entry.reprepares += reprepares.saturating_sub(entry.last_reprepares);
                             entry.vm_steps += vm_steps.saturating_sub(entry.last_vm_steps);
                             entry.fullscans += fullscans.saturating_sub(entry.last_fullscans);
                             entry.sorts += sorts.saturating_sub(entry.last_sorts);
                             entry.autoindex += autoindex.saturating_sub(entry.last_autoindex);
                         }
                         entry.last_run = run;
+                        entry.last_reprepares = reprepares;
                         entry.last_vm_steps = vm_steps;
                         entry.last_fullscans = fullscans;
                         entry.last_sorts = sorts;
@@ -2712,6 +2897,7 @@ impl SqliteStore {
             return Ok(ReceiptCollectionReply::PendingOrUnknown);
         }
         if tx.commit().is_err() {
+            self.caches.get_mut().clear_receipt_caches();
             return Ok(ReceiptCollectionReply::PendingOrUnknown);
         }
         self.caches.get_mut().clear_receipt_caches();
@@ -2747,6 +2933,7 @@ impl SqliteStore {
         meta.revision = revision;
         write_meta(&tx, &meta).map_err(|fault| fault.read_error())?;
         if failing || tx.commit().is_err() {
+            self.caches.get_mut().clear_receipt_caches();
             return Ok(ClosedReceiptReply::PendingOrUnknown);
         }
         self.caches.get_mut().clear_receipt_caches();
@@ -2890,7 +3077,12 @@ impl SqliteStore {
                 Txn::Committed(value)
             }
             Ok(Err(refusal)) => Txn::Refused(refusal),
-            Err(halt) => halt.into(),
+            Err(halt) => {
+                if matches!(halt, Halt::Unwritten(UnknownCause::Commit)) {
+                    caches.clear_after_uncertain_commit();
+                }
+                halt.into()
+            }
         }
     }
 
@@ -3765,7 +3957,14 @@ impl DurableStore for SqliteStore {
                 Ok::<(), Abort<()>>(())
             }) {
                 Txn::ReadFailed(error) => return Err(error),
-                Txn::Committed(()) => self.caches.get_mut().work_verified.clear(),
+                Txn::Committed(()) => {
+                    let caches = self.caches.get_mut();
+                    caches.work_verified.clear();
+                    caches.active_sessions.clear();
+                }
+                Txn::NotWritten(UnknownCause::Commit) => {
+                    self.caches.get_mut().clear_after_uncertain_commit();
+                }
                 _ => {}
             }
         }
@@ -3774,41 +3973,42 @@ impl DurableStore for SqliteStore {
     }
 
     fn apply(&mut self, command: &Command) -> Applied {
+        enum ApplyStop {
+            Settled(Applied),
+            Refused(RejectReason),
+        }
         let recipe = command.recipe.get();
         let operation = recipe.operation();
         let canonical_buf = command.recipe.to_canonical_bytes();
         let canonical = canonical_buf.as_slice();
-        if let Err(fault) = self.caches.get_mut().sync(&self.conn) {
-            self.caches.get_mut().clear();
-            return unread(&fault);
-        }
         let empty_delta = TxDelta::default();
-        let phase = match recognise(
-            &self.conn,
-            command,
-            canonical,
-            self.caches.get_mut(),
-            &empty_delta,
-        ) {
-            Recognised::Settled(applied) => return applied,
-            Recognised::Absent(phase) => phase,
-        };
-        if phase != EpochPhase::Open {
-            return self.commit_rejection(
-                recipe,
-                operation,
-                canonical,
-                RejectReason::PreconditionFailed,
-            );
-        }
-
-        // 2 to 5. Guards, capacities and every row, in one transaction.
         let written = self.transact_cached(|conn, meta, caches, delta| {
-            stage_command(conn, meta, caches, &empty_delta, delta, command, canonical)
+            let phase =
+                match recognise_with_meta(conn, meta, command, canonical, caches, &empty_delta) {
+                    Recognised::Settled(applied) => {
+                        return Err(Abort::Refused(ApplyStop::Settled(applied)));
+                    }
+                    Recognised::Absent(phase) => phase,
+                };
+            if phase != EpochPhase::Open {
+                return Err(Abort::Refused(ApplyStop::Refused(
+                    RejectReason::PreconditionFailed,
+                )));
+            }
+            stage_command(conn, meta, caches, &empty_delta, delta, command, canonical).map_err(
+                |abort| match abort {
+                    Abort::Refused(reason) => Abort::Refused(ApplyStop::Refused(reason)),
+                    Abort::Read(error) => Abort::Read(error),
+                    Abort::Fault => Abort::Fault,
+                },
+            )
         });
         match written {
             Txn::Committed(facts) => Applied::committed(facts),
-            Txn::Refused(reason) => self.commit_rejection(recipe, operation, canonical, reason),
+            Txn::Refused(ApplyStop::Settled(applied)) => applied,
+            Txn::Refused(ApplyStop::Refused(reason)) => {
+                self.commit_rejection(recipe, operation, canonical, reason)
+            }
             Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(error)),
             Txn::NotWritten(cause) => Applied::unknown(cause),
         }
@@ -3845,11 +4045,22 @@ impl DurableStore for SqliteStore {
             Ok(())
         });
         match written {
-            Txn::Committed(()) => Resolved {
-                outcome: StoreOutcome::RejectedCertain(RejectReason::Fenced),
-                fenced_now: true,
-            },
+            Txn::Committed(()) => {
+                let origin = ReceiptOrigin::of(operation);
+                if let Some(entry) = self.caches.get_mut().origin_max_op.get_mut(&origin) {
+                    let seq = operation.sequence().get();
+                    *entry = Some(entry.map_or(seq, |prev| prev.max(seq)));
+                }
+                Resolved {
+                    outcome: StoreOutcome::RejectedCertain(RejectReason::Fenced),
+                    fenced_now: true,
+                }
+            }
             Txn::Refused(Some(outcome)) => settled(outcome),
+            Txn::NotWritten(UnknownCause::Commit) => {
+                self.caches.get_mut().clear_after_uncertain_commit();
+                settled(StoreOutcome::PendingOrUnknown)
+            }
             Txn::Refused(None) | Txn::ReadFailed(_) | Txn::NotWritten(_) => {
                 settled(StoreOutcome::PendingOrUnknown)
             }
@@ -3858,14 +4069,26 @@ impl DurableStore for SqliteStore {
 
     fn admin(&mut self, command: AdminCommand) -> Result<AdminDone, AdminRefused> {
         let clears_receipts = matches!(command, AdminCommand::CollectClosedEpochs { .. });
+        let touches_sessions = matches!(
+            command,
+            AdminCommand::CreateSession { .. } | AdminCommand::DeleteSession { .. }
+        );
         match self.transact(|conn, meta| stage_admin(conn, meta, command)) {
             Txn::Committed(done) => {
+                let caches = self.caches.get_mut();
                 if clears_receipts {
-                    self.caches.get_mut().clear_receipt_caches();
+                    caches.clear_receipt_caches();
+                }
+                if touches_sessions {
+                    caches.active_sessions.clear();
                 }
                 Ok(done)
             }
             Txn::Refused(refusal) => Err(refusal),
+            Txn::NotWritten(UnknownCause::Commit) => {
+                self.caches.get_mut().clear_after_uncertain_commit();
+                Err(AdminRefused::WriteFailed)
+            }
             Txn::ReadFailed(_) | Txn::NotWritten(_) => Err(AdminRefused::WriteFailed),
         }
     }

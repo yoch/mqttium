@@ -284,7 +284,7 @@ pub(super) fn identity_was_used(
     payload: Option<PayloadId>,
 ) -> Result<bool, Fault> {
     let origin = ReceiptOrigin::of(operation);
-    if let Some(closure) = receipts::frontier(conn, meta, origin)?
+    if let Some(closure) = receipts::frontier_cached(conn, meta, caches, origin)?
         && ((!receipts::MUTANT_ALLOW_OLD_PUBLICATION
             && first.sequence() <= closure.publication_through)
             || (!receipts::MUTANT_ALLOW_OLD_PAYLOAD
@@ -332,6 +332,74 @@ pub(super) fn identity_was_used(
         if staged_origin == origin
             && (first <= stored.last && stored.first <= last
                 || payload.is_some() && payload == stored.payload)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn single_identity_was_used(
+    conn: &Connection,
+    meta: &Meta,
+    caches: &mut StoreCaches,
+    delta: &TxDelta,
+    operation: OperationId,
+    publication: PublicationId,
+    payload: PayloadId,
+    check_live_publication_pk: bool,
+    check_live_payload_pk: bool,
+) -> Result<bool, Fault> {
+    let origin = ReceiptOrigin::of(operation);
+    if let Some(closure) = receipts::frontier_cached(conn, meta, caches, origin)?
+        && ((!receipts::MUTANT_ALLOW_OLD_PUBLICATION
+            && publication.sequence() <= closure.publication_through)
+            || (!receipts::MUTANT_ALLOW_OLD_PAYLOAD
+                && payload.sequence() <= closure.payload_through))
+    {
+        return Ok(true);
+    }
+    if check_live_publication_pk
+        && exists(
+            conn,
+            "SELECT 1 FROM publications WHERE id = ?1",
+            &publication.to_be_bytes(),
+        )?
+    {
+        return Ok(true);
+    }
+    if check_live_payload_pk
+        && exists(
+            conn,
+            "SELECT 1 FROM payloads WHERE id = ?1",
+            &payload.to_be_bytes(),
+        )?
+    {
+        return Ok(true);
+    }
+    // `publications_by_payload` is non-unique and a zero-ref publication
+    // has no `payloads` row; this read enforces payload identity.
+    if exists(
+        conn,
+        "SELECT 1 FROM publications WHERE payload = ?1",
+        &payload.to_be_bytes(),
+    )? {
+        return Ok(true);
+    }
+    let witness = match caches.witnesses.entry(origin) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(OriginWitness::load(conn, meta, origin)?)
+        }
+    };
+    if witness.matches(origin, publication, publication, Some(payload)) {
+        return Ok(true);
+    }
+    for &(staged_origin, stored) in &delta.witnesses {
+        if staged_origin == origin
+            && (publication <= stored.last && stored.first <= publication
+                || Some(payload) == stored.payload)
         {
             return Ok(true);
         }

@@ -114,7 +114,7 @@ impl SqliteStore {
                 }
                 // Dropping the transaction rolls back what is left of it.
                 Ok(_) | Err(Lost) => {
-                    caches.clear_receipt_caches();
+                    caches.clear_after_uncertain_commit();
                     return Ok(unknown(UnknownCause::TransactionLost));
                 }
             }
@@ -127,11 +127,11 @@ impl SqliteStore {
         }
         // A member writes only after it read the metadata: never taken.
         let Some(meta) = cached_meta.as_ref() else {
-            caches.clear_receipt_caches();
+            caches.clear_after_uncertain_commit();
             return Ok(unknown(UnknownCause::TransactionLost));
         };
         if let Err(fault) = write_meta(&tx, meta) {
-            caches.clear_receipt_caches();
+            caches.clear_after_uncertain_commit();
             return Ok(unknown(UnknownCause::Read(fault.read_error())));
         }
         // K1 `store.commit.prepared`: every row of every member written,
@@ -149,7 +149,7 @@ impl SqliteStore {
             committed
         };
         if let Err(cause) = committed {
-            caches.clear_receipt_caches();
+            caches.clear_after_uncertain_commit();
             return Ok(unknown(cause));
         }
         group_delta.commit_into(caches);
@@ -247,7 +247,11 @@ fn savepoint<T, E>(
     meta: &mut Meta,
     prepare: impl FnOnce(&Connection, &mut Meta) -> Result<T, Abort<E>>,
 ) -> Result<Txn<T, E>, Lost> {
-    let run = |sql: &str| conn.execute_batch(sql).map_err(|_| Lost);
+    let run = |sql: &str| {
+        conn.prepare_cached(sql)
+            .and_then(|mut statement| statement.execute([]))
+            .map_err(|_| Lost)
+    };
     run("SAVEPOINT member")?;
     let mut member_meta = *meta;
     let staged = (|| {

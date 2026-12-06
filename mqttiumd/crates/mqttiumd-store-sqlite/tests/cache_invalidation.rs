@@ -1,0 +1,226 @@
+//! Regression tests for `StoreCaches` (`frontiers`, `origin_max_op`,
+//! `active_sessions`) across grouped saves, rollbacks, fences, session
+//! lifecycle mutations, and receipt collection.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mqttiumd_contract::capacity::{ExchangeSlots, PayloadBytes, ReceiptSlots, References};
+use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
+use mqttiumd_contract::ids::{
+    LogicalOwnerId, OperationId, OperationSeq, PayloadSeq, PublicationSeq, SessionId,
+};
+use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::receipts::{
+    ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
+};
+use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionGuard, SessionLifecycle};
+use mqttiumd_lab::store::conformance::{INCARNATION, World, fixture_limits, operation_id};
+use mqttiumd_store_api::{AdminCommand, DurableStore, Limits};
+use mqttiumd_store_sqlite::SqliteStore;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn fresh_path(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mqttiumd-cache-inv-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir.join(format!("{name}.sqlite"))
+}
+
+fn fresh_world(name: &str) -> (World<SqliteStore>, PathBuf) {
+    let path = fresh_path(name);
+    let limits = Limits {
+        payload_bytes: PayloadBytes::new(1 << 20),
+        references: References::new(1024),
+        exchange_slots: ExchangeSlots::new(256),
+        receipt_slots: ReceiptSlots::new(1024),
+        ..fixture_limits()
+    };
+    let world = World::with_limits(
+        &|incarnation, lim| SqliteStore::create(&path, incarnation, lim).expect("create"),
+        limits,
+    );
+    (world, path)
+}
+
+#[test]
+fn staged_duplicate_and_rejection_in_same_group_bypass_fresh_op_fast_path() {
+    let (mut world, path) = fresh_world("same-group-dup");
+    // Prime caches with one committed command.
+    let prime = world.admission(1, 1, b"p1", &[world.b]);
+    assert!(world.store.apply(&prime).committed_now());
+
+    // Submit seq 2 twice in the same group, plus a refused seq 3 twice in the
+    // same group (exercises staged `origin_max_op` for both commits and
+    // rejections inside a single group).
+    let fresh = world.admission(2, 2, b"p2", &[world.b]);
+    let refused_cmd = world.release(3, 99, 99);
+
+    let replies = world
+        .store
+        .apply_group(&[&fresh, &fresh, &refused_cmd, &refused_cmd])
+        .expect("group");
+    assert!(replies[0].committed_now());
+    assert!(!replies[1].committed_now());
+    assert_eq!(replies[1].reply(), replies[0].reply());
+    assert_eq!(
+        replies[2].reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+    assert!(replies[2].wrote());
+    assert_eq!(
+        replies[3].reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+    assert!(!replies[3].wrote());
+
+    drop(world);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn fence_and_receipt_collection_invalidate_cached_operation_and_frontier_state() {
+    let (mut world, path) = fresh_world("fence-frontier");
+    let c1 = world.admission(1, 1, b"a", &[world.b]);
+    assert!(world.store.apply(&c1).committed_now());
+
+    // Fence a higher sequence number directly; subsequent apply must see Fenced.
+    let fenced_op = operation_id(world.epoch, 5);
+    let resolved = world.store.resolve_and_fence(fenced_op);
+    assert!(resolved.fenced_now);
+    let c5 = world.admission(5, 5, b"e", &[world.b]);
+    let reply = world.store.apply(&c5);
+    assert_eq!(
+        reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced))
+    );
+    assert!(!reply.wrote());
+
+    // Close seq 1 via receipt collection; cached frontier must update so seq 1
+    // now reports RetiredOutcomeUnavailable.
+    let origin = ReceiptOrigin {
+        incarnation: INCARNATION,
+        epoch: world.epoch,
+        owner: LogicalOwnerId::new(0),
+    };
+    let collected = world
+        .store
+        .collect_receipts(ReceiptCollection {
+            closure: ReceiptClosure {
+                origin,
+                through: OperationSeq::new(1),
+                publication_through: PublicationSeq::new(1),
+                payload_through: PayloadSeq::new(1),
+            },
+            limit: 16,
+        })
+        .expect("collect");
+    assert!(matches!(collected, ReceiptCollectionReply::Applied { .. }));
+    let retired = world.store.apply(&c1);
+    assert_eq!(
+        retired.reply(),
+        StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
+    );
+
+    drop(world);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn session_cache_tracks_lifecycle_close_in_same_group_and_admin_delete() {
+    let (mut world, path) = fresh_world("session-inv");
+    // Prime active_sessions cache for producer & subscriber b.
+    let c1 = world.admission(1, 1, b"a", &[world.b]);
+    assert!(world.store.apply(&c1).committed_now());
+
+    // Close subscriber b in member 0, then publish to b in member 1 of the SAME group.
+    // Closing b removes its route, advancing route_revision by 1.
+    let close_b = Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation: operation_id(world.epoch, 2),
+            action: SessionAction::Close {
+                guard: SessionGuard {
+                    session: world.b,
+                    opened_by: None,
+                },
+                reason: SessionEndReason::Disconnect,
+            },
+        }))
+        .expect("valid"),
+        payload: None,
+    };
+    world.route_revision = world.route_revision.checked_next().expect("next");
+    let pub_to_closed = world.admission(3, 3, b"b", &[world.b]);
+    let replies = world
+        .store
+        .apply_group(&[&close_b, &pub_to_closed])
+        .expect("group");
+    assert!(replies[0].committed_now());
+    assert_eq!(
+        replies[1].reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+
+    // Admin delete of session c must also invalidate active_sessions cache.
+    let c4 = world.admission(4, 4, b"c", &[world.c]);
+    assert!(world.store.apply(&c4).committed_now());
+    world
+        .store
+        .admin(AdminCommand::DeleteSession { session: world.c })
+        .expect("delete");
+    world.route_revision = world.route_revision.checked_next().expect("next");
+    let c5 = world.admission(5, 5, b"d", &[world.c]);
+    assert_eq!(
+        world.store.apply(&c5).reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+
+    // Refused lifecycle close inside a group rolls back cleanly without hiding
+    // still-active sessions.
+    let missing_close = Command {
+        recipe: FrozenRecipe::freeze(Recipe::SessionLifecycle(SessionLifecycle {
+            operation: OperationId::new(
+                INCARNATION,
+                world.epoch,
+                LogicalOwnerId::new(0),
+                OperationSeq::new(6),
+            ),
+            action: SessionAction::Close {
+                guard: SessionGuard {
+                    session: SessionId::new(999),
+                    opened_by: None,
+                },
+                reason: SessionEndReason::Disconnect,
+            },
+        }))
+        .expect("valid"),
+        payload: None,
+    };
+    let c7 = world.admission(7, 7, b"e", &[]);
+    let replies = world
+        .store
+        .apply_group(&[&missing_close, &c7])
+        .expect("group");
+    assert_eq!(
+        replies[0].reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+    assert!(replies[1].committed_now());
+
+    drop(world);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
