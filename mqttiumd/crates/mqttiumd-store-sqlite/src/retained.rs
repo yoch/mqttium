@@ -380,7 +380,8 @@ pub(super) fn single_identity_was_used(
     {
         return Ok(true);
     }
-    if check_live_publication_pk
+    let cold_witness = !caches.witnesses.contains_key(&origin);
+    if (check_live_publication_pk || cold_witness)
         && exists(
             conn,
             "SELECT 1 FROM publications WHERE id = ?1",
@@ -389,7 +390,7 @@ pub(super) fn single_identity_was_used(
     {
         return Ok(true);
     }
-    if check_live_payload_pk
+    if (check_live_payload_pk || cold_witness)
         && exists(
             conn,
             "SELECT 1 FROM payloads WHERE id = ?1",
