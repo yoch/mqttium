@@ -103,43 +103,36 @@ struct Ciphertext<'a> {
 }
 
 impl io::Read for Ciphertext<'_> {
-    /// An interrupted `recv` is asked again, as on plain TCP (`read_some`):
-    /// taken as EAGAIN it would rest the task on readable ciphertext.
+    /// One socket `recv`. An `Interrupted` or one-shot `TimedOut` error is
+    /// returned to `read_ciphertext` so the turn yields to the reactor's
+    /// `TURNS` / `BURST_TIME` bounds rather than looping unboundedly inside
+    /// one turn.
     fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
         let asked = into.len();
-        loop {
-            #[cfg(test)]
-            self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
-            #[cfg(test)]
-            let result = match self.core.scripted_reads.lock().unwrap().pop_front() {
-                Some(super::ScriptedRead::Interrupted) => {
-                    Err(io::Error::from(io::ErrorKind::Interrupted))
-                }
-                Some(super::ScriptedRead::TimedOut) => {
-                    Err(io::Error::from(io::ErrorKind::TimedOut))
-                }
-                Some(super::ScriptedRead::AtMost(most)) => {
-                    (&self.core.stream).read(&mut into[..most.min(asked)])
-                }
-                None => {
-                    if let Some((reached, release)) = self.core.read_hold.lock().unwrap().take() {
-                        let _ = reached.send(());
-                        let _ = release.recv();
-                    }
-                    (&self.core.stream).read(into)
-                }
-            };
-            #[cfg(not(test))]
-            let result = (&self.core.stream).read(into);
-            match result {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                result => {
-                    let count = result?;
-                    self.short = count != 0 && count < asked;
-                    return Ok(count);
-                }
+        #[cfg(test)]
+        self.core.socket_reads.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        let result = match self.core.scripted_reads.lock().unwrap().pop_front() {
+            Some(super::ScriptedRead::Interrupted) => {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
             }
-        }
+            Some(super::ScriptedRead::TimedOut) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Some(super::ScriptedRead::AtMost(most)) => {
+                (&self.core.stream).read(&mut into[..most.min(asked)])
+            }
+            None => {
+                if let Some((reached, release)) = self.core.read_hold.lock().unwrap().take() {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                (&self.core.stream).read(into)
+            }
+        };
+        #[cfg(not(test))]
+        let result = (&self.core.stream).read(into);
+        let count = result?;
+        self.short = count != 0 && count < asked;
+        Ok(count)
     }
 }
 
@@ -185,6 +178,19 @@ fn tls_failure(error: &Error) -> &'static str {
         Error::FailedToGetCurrentTime => "tls_certificate_clock",
         _ => "tls_protocol_error",
     }
+}
+
+/// What one attempt to read TLS ciphertext produced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CipherRead {
+    /// `count` bytes read (0 on EOF after recording `machine.eof`) and whether
+    /// the socket returned fewer bytes than asked.
+    Bytes { count: usize, short: bool },
+    /// `WouldBlock` (`EAGAIN`) or rustls wants no read right now.
+    Drained,
+    /// `Interrupted` or one-shot `TimedOut`: read debt stays owed; the task
+    /// yields with `progress = true` so the next bounded reactor turn retries.
+    Retry,
 }
 
 /// What one attempt at the control records left.
@@ -374,15 +380,14 @@ impl Task {
             .map_err(|_| "tls_hook_failed")
     }
 
-    /// One read of ciphertext into the TLS state, and whether it returned
-    /// data but less than it asked for (`Ciphertext`).
+    /// One read of ciphertext into the TLS state (`Ciphertext`).
     fn read_ciphertext(
         &mut self,
         limit: usize,
         handshake: bool,
-    ) -> Result<(usize, bool), &'static str> {
+    ) -> Result<CipherRead, &'static str> {
         if !self.state.wants_read() || (!handshake && !self.machine.read_owed) {
-            return Ok((0, false));
+            return Ok(CipherRead::Drained);
         }
         let mut reader = Ciphertext {
             core: &self.core,
@@ -403,14 +408,20 @@ impl Task {
                     }
                     return Err(tls_failure(&error));
                 }
-                Ok((count, reader.short))
+                Ok(CipherRead::Bytes {
+                    count,
+                    short: reader.short,
+                })
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(CipherRead::Retry),
             Err(error) if retryable(&error) => {
                 // Only EAGAIN proves the socket drained (`net::read_some`).
                 if super::clears_read_debt(&error) {
                     self.machine.read_owed = false;
+                    Ok(CipherRead::Drained)
+                } else {
+                    Ok(CipherRead::Retry)
                 }
-                Ok((0, false))
             }
             Err(_) => Err("tls_read_io"),
         }
@@ -490,7 +501,19 @@ impl Task {
                     });
                 }
             };
-            let (read, _) = self.read_ciphertext(HANDSHAKE_BYTES - received, true)?;
+            let read = match self.read_ciphertext(HANDSHAKE_BYTES - received, true)? {
+                CipherRead::Bytes { count, .. } => count,
+                CipherRead::Drained => 0,
+                // Runnable at once: yield the turn so the next turn checks the
+                // handshake deadline and lets other ready tasks run.
+                CipherRead::Retry => {
+                    return Ok(Turn {
+                        progress: true,
+                        deadline: Some(start + HANDSHAKE_TIMEOUT),
+                        settled: false,
+                    });
+                }
+            };
             received += read;
             self.machine.phase = Phase::Handshake { start, received };
             if sent == 0 && read == 0 {
@@ -845,8 +868,13 @@ impl Task {
                 break;
             }
             match self.read_ciphertext(READ_CHUNK, false) {
-                Ok((0, _)) => {}
-                Ok((_, less)) => {
+                Ok(CipherRead::Drained) => {}
+                Ok(CipherRead::Retry) => {
+                    progressed = true;
+                    break;
+                }
+                Ok(CipherRead::Bytes { count: 0, .. }) => {}
+                Ok(CipherRead::Bytes { short: less, .. }) => {
                     short = less;
                     cached_fixed = None;
                     progressed = true;
@@ -975,8 +1003,14 @@ impl Driven for Task {
         self.core.stream.as_raw_fd()
     }
 
-    fn readable(&mut self, _closed: bool) {
+    fn readable(&mut self, _must_drain: bool) {
         self.machine.read_owed = true;
+    }
+
+    // TLS turns may execute handshake or record crypto; never keep earlier
+    // plain-TCP coordinator wakes held across a TLS turn.
+    fn may_hold_core_wakes(&self) -> bool {
+        false
     }
 
     fn turn(&mut self, scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
