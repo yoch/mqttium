@@ -10,13 +10,13 @@ use mqttiumd_contract::command::{Command, FrozenRecipe, Recipe};
 use mqttiumd_contract::ids::{
     LogicalOwnerId, OperationId, OperationSeq, PayloadSeq, PublicationSeq, SessionId,
 };
-use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply};
+use mqttiumd_contract::outcome::{RejectReason, StoreOutcome, StoreReply, StoreViolation};
 use mqttiumd_contract::receipts::{
     ReceiptClosure, ReceiptCollection, ReceiptCollectionReply, ReceiptOrigin,
 };
 use mqttiumd_contract::session::{SessionAction, SessionEndReason, SessionGuard, SessionLifecycle};
 use mqttiumd_lab::store::conformance::{INCARNATION, World, fixture_limits, operation_id};
-use mqttiumd_store_api::{AdminCommand, DurableStore, Limits};
+use mqttiumd_store_api::{AdminCommand, DurableStore, Limits, UnknownCause};
 use mqttiumd_store_sqlite::SqliteStore;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -222,5 +222,83 @@ fn session_cache_tracks_lifecycle_close_in_same_group_and_admin_delete() {
     assert!(replies[1].committed_now());
 
     drop(world);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn settled_retry_succeeds_read_only_while_another_connection_holds_write_lock() {
+    let (mut world, path) = fresh_world("retry-under-write-lock");
+    let committed_cmd = world.admission(1, 1, b"alpha", &[world.b]);
+    let first = world.store.apply(&committed_cmd);
+    assert!(first.committed_now());
+
+    let mismatched_cmd = world.admission(1, 2, b"alpha", &[world.b]);
+    let absent_cmd = world.admission(2, 2, b"gamma", &[world.b]);
+
+    let holder = rusqlite::Connection::open(&path).expect("second raw connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold write lock");
+
+    let retry = world.store.apply(&committed_cmd);
+    assert_eq!(retry.reply(), first.reply());
+    assert!(!retry.wrote());
+
+    let mismatch = world.store.apply(&mismatched_cmd);
+    assert_eq!(
+        mismatch.reply(),
+        StoreReply::Violation(StoreViolation::RecipeMismatch)
+    );
+    assert!(!mismatch.wrote());
+
+    let absent = world.store.apply(&absent_cmd);
+    assert_eq!(
+        absent.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(absent.unknown_cause(), Some(UnknownCause::Begin));
+    assert!(!absent.wrote());
+
+    holder
+        .execute_batch("ROLLBACK;")
+        .expect("release write lock");
+    drop(holder);
+
+    // Repeat with cold caches after reopening the store.
+    drop(world.store);
+    let mut reopened = SqliteStore::open(&path).expect("reopen");
+    let holder = rusqlite::Connection::open(&path).expect("second raw connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold write lock");
+
+    let cold_retry = reopened.apply(&committed_cmd);
+    assert_eq!(cold_retry.reply(), first.reply());
+    assert!(!cold_retry.wrote());
+
+    let cold_mismatch = reopened.apply(&mismatched_cmd);
+    assert_eq!(
+        cold_mismatch.reply(),
+        StoreReply::Violation(StoreViolation::RecipeMismatch)
+    );
+    assert!(!cold_mismatch.wrote());
+
+    let cold_absent = reopened.apply(&absent_cmd);
+    assert_eq!(
+        cold_absent.reply(),
+        StoreReply::Outcome(StoreOutcome::PendingOrUnknown)
+    );
+    assert_eq!(cold_absent.unknown_cause(), Some(UnknownCause::Begin));
+    assert!(!cold_absent.wrote());
+
+    holder
+        .execute_batch("ROLLBACK;")
+        .expect("release write lock");
+    drop(holder);
+
+    // Once the external write lock clears, the absent operation commits.
+    assert!(reopened.apply(&absent_cmd).committed_now());
+
+    drop(reopened);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
