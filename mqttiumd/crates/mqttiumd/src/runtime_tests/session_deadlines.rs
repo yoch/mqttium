@@ -764,6 +764,64 @@ fn the_oracle_rejects_a_missing_session_deadline() {
     });
 }
 
+/// The oracle rejects a missing expiry once it is overdue, whatever else
+/// bounds the wait: with the session's deadline never held and passed,
+/// neither a wait for a checkpoint due in 25 s nor, the checkpoint
+/// degraded and its submission refused, a wait with no instant passes;
+/// held, the same state waits zero and passes.
+#[test]
+fn the_oracle_rejects_a_missing_overdue_session_deadline() {
+    for refused in [false, true] {
+        let clock = Arc::new(FakeClock::new(reading(START)));
+        with_runtime_clock(128, clock.clone(), |runtime, _| {
+            let _skips = SkipEmptySweeps::on();
+            plant(crate::runtime::session_deadlines::Planted::NoArm);
+            let session = detached(runtime, b"oracle-overdue", 5);
+            let _lane = refused.then(|| {
+                let lane = held_control_lane(runtime, 1);
+                runtime
+                    .writer
+                    .try_send_control(ControlRequest::Barrier)
+                    .unwrap();
+                lane
+            });
+            let frozen = crate::mono::Frozen::at(Instant::now());
+            let mut tick = START;
+            advance(&clock, &frozen, &mut tick, 6 * SECOND);
+            let now = frozen.now();
+            let age = if refused { 40 } else { 5 };
+            runtime.last_clock_checkpoint = now - Duration::from_secs(age);
+            runtime.turn_at(now).unwrap();
+            assert!(!queued(runtime, session));
+            if refused {
+                assert!(runtime.checkpoint_degraded && runtime.clock_checkpoint.is_none());
+                assert_eq!(runtime.session_wait_until(now), None);
+            } else {
+                assert_eq!(
+                    runtime.session_wait_until(now),
+                    Some(now + Duration::from_secs(25))
+                );
+            }
+            let message = panic_of(|| {
+                runtime.after_pass(true, true, now);
+            });
+            plant(crate::runtime::session_deadlines::Planted::None);
+            assert!(
+                message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("is not the scan's")),
+                "refused {refused}: the overdue missing expiry passed the oracle: {message:?}"
+            );
+            let due = deadline_of(runtime, session);
+            runtime
+                .session_deadlines
+                .arm(session, due, &runtime.expiry_timers);
+            assert_eq!(runtime.session_wait_until(now), Some(now));
+            runtime.after_pass(true, true, now);
+        });
+    }
+}
+
 /// The oracle rejects a zero wait in a genuinely idle broker: the entry
 /// of a session that resumed, kept although no longer live, would make
 /// the wait after a pass past its deadline zero, with nothing due.
