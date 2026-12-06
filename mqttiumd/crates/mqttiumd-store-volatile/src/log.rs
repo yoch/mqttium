@@ -371,6 +371,61 @@ fn wal_temp_path(wal_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Whether `name` is a temporary name of the store whose file name is
+/// `base`: `<base>.snapshot.<pid>.<seq>.tmp` (a checkpoint image,
+/// `prepare_state_image`), the `-journal` of such an image (SQLite's,
+/// left by a crash while it is written), or `<base>.mlog.rotate.<pid>.<seq>.tmp`
+/// (a new segment before its rename, `wal_temp_path`), with `pid` and `seq`
+/// decimal. No name the protocol keeps across a restart has this form:
+/// `<base>`, its `-wal`, `-shm` and `-journal`, `<base>.mlog`,
+/// `<base>.mlog.next` and `<base>.writer-lock`.
+fn is_store_temp(base: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(base) else {
+        return false;
+    };
+    let ids = if let Some(rest) = rest.strip_prefix(".snapshot.") {
+        rest.strip_suffix(".tmp")
+            .or_else(|| rest.strip_suffix(".tmp-journal"))
+    } else if let Some(rest) = rest.strip_prefix(".mlog.rotate.") {
+        rest.strip_suffix(".tmp")
+    } else {
+        None
+    };
+    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    ids.and_then(|ids| ids.split_once('.'))
+        .is_some_and(|(pid, seq)| decimal(pid) && decimal(seq))
+}
+
+/// Removes the temporary files of the store at `path` that a crash or a
+/// panicked worker left. Called under the writer lease, when no image or
+/// segment of this store is being written: at open before anything
+/// creates one, and after a panicked worker was joined. None of them is
+/// needed: an image is installed only by the writer that had it written,
+/// in the same process, and a new segment is renamed by the call that
+/// wrote it or abandoned. Only regular files are removed, and only on a
+/// best-effort basis: a directory that cannot be listed does not stop the
+/// store, and a removal a power loss undoes is made again at the next open.
+fn remove_leftover_temps(path: &Path) {
+    let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| is_store_temp(base, n))
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = remove_file(entry.path());
+        }
+    }
+}
+
 /// The keyed check of the footers of one log: HMAC-SHA-256 (RFC 2104)
 /// under the per-file secret, its two padded key blocks absorbed once when
 /// the log is opened or created. A tag costs two SHA-256 compressions; it
@@ -816,6 +871,7 @@ impl LogStore {
                 return Err(OpenError::SecurityPolicyMismatch);
             }
             let lease = acquire_writer_lock(path)?;
+            remove_leftover_temps(path);
             let store = VolatileStore::create(incarnation, limits);
             let initial_state = store.snapshot().map_err(OpenError::Read)?;
             save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
@@ -860,6 +916,8 @@ impl LogStore {
         let checkpoint_rev = state.revision;
         let checkpoint_incarnation = state.ledger.incarnation();
         let mut store = VolatileStore::reopen(state);
+        // Under the lease, before recovery or a rotation writes any.
+        remove_leftover_temps(path);
 
         // The whole file set is checked before a missing log is created or
         // a stale one replaced: a rotation in progress is completed first.
@@ -1367,9 +1425,13 @@ impl LogStore {
                     let installed = match worker.join() {
                         Ok(Ok(tmp)) => self.install_prepared(&tmp),
                         Ok(Err(error)) => Err(error),
-                        Err(_) => Err(OpenError::WriterLock(std::io::Error::other(
-                            "checkpoint_worker_panicked",
-                        ))),
+                        Err(_) => {
+                            // Its image, if it made one, is left behind.
+                            remove_leftover_temps(&self.path);
+                            Err(OpenError::WriterLock(std::io::Error::other(
+                                "checkpoint_worker_panicked",
+                            )))
+                        }
                     };
                     if let Err(error) = installed {
                         // An attempt writes the whole state: the next one
@@ -1466,8 +1528,12 @@ impl LogStore {
         else {
             unreachable!("matched above");
         };
-        if let Ok(Ok(tmp)) = worker.join() {
-            let _ = remove_file(&tmp);
+        match worker.join() {
+            Ok(Ok(tmp)) => {
+                let _ = remove_file(&tmp);
+            }
+            Ok(Err(_)) => {}
+            Err(_) => remove_leftover_temps(&self.path),
         }
         rotation.checkpoint = Checkpoint::Pending { state, retry_at: 0 };
     }
