@@ -375,6 +375,10 @@ struct Shared {
     /// no wake-up): the timed wake-ups of the thread.
     #[cfg(test)]
     timed_out: AtomicUsize,
+    /// Tests: one-shot barrier pausing `Loop::run_ready` immediately before
+    /// `CoreWakeHold` drops, to discriminate rest-flag vs batch-flush order.
+    #[cfg(test)]
+    pre_core_flush: Arc<Mutex<Option<super::FinishHold>>>,
 }
 
 impl Shared {
@@ -393,6 +397,8 @@ impl Shared {
             waits: Mutex::new(Vec::new()),
             #[cfg(test)]
             timed_out: AtomicUsize::new(0),
+            #[cfg(test)]
+            pre_core_flush: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -938,6 +944,9 @@ struct Loop {
     /// The start of the single-owner pass whose budget a drive found spent:
     /// the later drives of that pass run no task (SO6).
     spent_pass: Option<Instant>,
+    /// Tests: one-shot barrier shared with `Shared::pre_core_flush`.
+    #[cfg(test)]
+    pre_core_flush: Option<Arc<Mutex<Option<super::FinishHold>>>>,
 }
 
 /// The bound of one inline pass over the ready tasks: it stops before the
@@ -964,6 +973,20 @@ impl Loop {
             deadlines: BinaryHeap::new(),
             armed: 0,
             spent_pass: None,
+            #[cfg(test)]
+            pre_core_flush: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn pause_before_core_flush(&self) {
+        let hold = self
+            .pre_core_flush
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some((reached, release)) = hold {
+            let _ = reached.send(());
+            let _ = release.recv();
         }
     }
 
@@ -1127,6 +1150,11 @@ impl Loop {
                 break;
             }
         }
+        #[cfg(test)]
+        if _core_hold.is_some() {
+            self.pause_before_core_flush();
+        }
+        drop(_core_hold);
         if spent && start.is_some() {
             self.spent_pass = Some(pass);
         }
@@ -1287,6 +1315,10 @@ impl Loop {
 
 fn run(poll: Poll, shared: &Shared) {
     let mut lp = Loop::new(poll);
+    #[cfg(test)]
+    {
+        lp.pre_core_flush = Some(Arc::clone(&shared.pre_core_flush));
+    }
     loop {
         if !lp.take(shared) {
             return;
@@ -1568,6 +1600,17 @@ impl Reactors {
     /// Injects an unrecoverable poll failure on reactor thread `index`.
     pub(super) fn fail_for_test(&self, index: usize) {
         self.threads[index].0.send(Message::Fail);
+    }
+
+    /// Installs a one-shot barrier that pauses reactor thread `index`
+    /// immediately before `CoreWakeHold` drops at the end of a held pass.
+    pub(super) fn set_pre_core_flush_hold_for_test(
+        &self,
+        index: usize,
+        reached: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *self.threads[index].0.pre_core_flush.lock().unwrap() = Some((reached, release));
     }
 
     /// A pool of one loop, owned by the calling thread as `install_inline`
