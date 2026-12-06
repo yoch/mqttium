@@ -890,7 +890,11 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         let armed: Vec<DeadlineToken> = runtime.timers.keys().copied().collect();
         runtime.hold_delivery_started = true;
         runtime
-            .packet(publisher, 0x34, vec![0, 1, b'u', 0, 2, 5, 0x02, 0, 0, 0, 60, 2])
+            .packet(
+                publisher,
+                0x34,
+                vec![0, 1, b'u', 0, 2, 5, 0x02, 0, 0, 0, 60, 2],
+            )
             .unwrap();
         assert_eq!(served_frame(runtime, &mut publishing), (0x50, vec![0, 2]));
         runtime.packet(publisher, 0x62, vec![0, 2]).unwrap();
@@ -981,14 +985,20 @@ fn a_due_deadline_without_room_in_its_lane_waits_for_the_room() {
         drop(in_flight);
         assert!(parked, "the result is not parked at the head of its lane");
         assert!(kept, "the fifth token was dropped");
-        assert!(!queued_while_full, "the fifth token was queued without room");
+        assert!(
+            !queued_while_full,
+            "the fifth token was queued without room"
+        );
         assert!(
             waits,
             "a blocked coordinator waits {wait:?} for a token its lane has no room for"
         );
         assert!(settled, "64 passes after the release without a wait");
         assert!(drained, "the lane kept inputs after the release");
-        assert_eq!(stepped, 1, "the fifth token was stepped {stepped} times: {trace:?}");
+        assert_eq!(
+            stepped, 1,
+            "the fifth token was stepped {stepped} times: {trace:?}"
+        );
         assert!(!left, "the fifth token stayed among the timers");
     });
 }
