@@ -897,42 +897,52 @@ impl LogStore {
             }
             let _ = points.pass(RotationPoint::Creating);
             let lease = acquire_writer_lock(path)?;
-            remove_leftover_temps(path);
-            let store = VolatileStore::create(incarnation, limits);
-            let initial_state = store.snapshot().map_err(OpenError::Read)?;
-            save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
-            let (wal, footer_key) = write_fresh_wal_atomic(&wal_path, incarnation, 0)?;
-            return Ok(Self {
-                store,
-                path: path.to_path_buf(),
-                wal_path,
-                wal,
-                footer_key,
-                wal_len: WAL_HEADER_LEN,
-                wal_alloc_len: WAL_HEADER_LEN,
-                cut_pending: false,
-                checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
-                policy,
-                sqlite_settings: None,
-                lease: Arc::new(lease),
-                durability: Durability::Available,
-                compact_at: DEFAULT_CHECKPOINT_BYTES,
-                next_path,
-                wal_base_rev: 0,
-                rotation: None,
-                repair: None,
-                repair_after: None,
-                dir_sync_due: false,
-                stalled: false,
-                points,
-                retry_after: None,
-                stats: CheckpointStats::default(),
-                #[cfg(feature = "log-write-points")]
-                image_gate: None,
-                #[cfg(feature = "log-write-points")]
-                write_hook: None,
-                encode_buf: Vec::new(),
-            });
+            // Decided again under the lease: another process may have
+            // created the store, written to it and released it since it was
+            // found missing. Then it is opened as any existing store.
+            if path.try_exists().map_err(OpenError::WriterLock)? {
+                drop(lease);
+            } else {
+                if !names_nothing(&next_path) {
+                    return Err(OpenError::Corrupt);
+                }
+                remove_leftover_temps(path);
+                let store = VolatileStore::create(incarnation, limits);
+                let initial_state = store.snapshot().map_err(OpenError::Read)?;
+                save_state_atomic(path, &initial_state, policy.as_ref(), &lease)?;
+                let (wal, footer_key) = write_fresh_wal_atomic(&wal_path, incarnation, 0)?;
+                return Ok(Self {
+                    store,
+                    path: path.to_path_buf(),
+                    wal_path,
+                    wal,
+                    footer_key,
+                    wal_len: WAL_HEADER_LEN,
+                    wal_alloc_len: WAL_HEADER_LEN,
+                    cut_pending: false,
+                    checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
+                    policy,
+                    sqlite_settings: None,
+                    lease: Arc::new(lease),
+                    durability: Durability::Available,
+                    compact_at: DEFAULT_CHECKPOINT_BYTES,
+                    next_path,
+                    wal_base_rev: 0,
+                    rotation: None,
+                    repair: None,
+                    repair_after: None,
+                    dir_sync_due: false,
+                    stalled: false,
+                    points,
+                    retry_after: None,
+                    stats: CheckpointStats::default(),
+                    #[cfg(feature = "log-write-points")]
+                    image_gate: None,
+                    #[cfg(feature = "log-write-points")]
+                    write_hook: None,
+                    encode_buf: Vec::new(),
+                });
+            }
         }
 
         let sqlite = match policy.as_ref() {
