@@ -27,8 +27,9 @@ fn client(runtime: &mut Runtime<'_>, id: &[u8]) -> (ConnectionGeneration, TcpStr
 
 /// A QoS 0 publication with a Message Expiry Interval of one second waits
 /// for capacity; two seconds pass; the release's retry is the only work
-/// of the next pass. The publication has expired: the subscriber receives
-/// the next publication, not it (MQTT-3.3.2-5).
+/// of the next pass, which reads the message clock before stepping it.
+/// The publication has expired: the subscriber receives the next
+/// publication, not it (MQTT-3.3.2-5).
 #[test]
 fn a_held_publication_whose_expiry_passed_is_not_delivered_by_its_retry() {
     let session_clock = Arc::new(FakeClock::new(sample(1_000_000_000)));
@@ -53,8 +54,15 @@ fn a_held_publication_whose_expiry_passed_is_not_delivered_by_its_retry() {
         session_clock.set(sample(3_000_000_000));
         // The release: its retry is the only work.
         runtime.deferred_retries = runtime.deferred_inputs.len();
-        runtime.turn_at(crate::mono::now()).unwrap();
+        let clock = crate::mono::Frozen::at(Instant::now() + Duration::from_secs(2));
+        runtime.turn_at(clock.now()).unwrap();
         assert!(runtime.deferred_inputs.is_empty(), "the retry did not run");
+        assert_eq!(
+            runtime.last_message_clock_sync,
+            clock.now(),
+            "the retry was stepped on the message clock of before the idle interval"
+        );
+        drop(clock);
         for _ in 0..3 {
             pump(runtime);
         }

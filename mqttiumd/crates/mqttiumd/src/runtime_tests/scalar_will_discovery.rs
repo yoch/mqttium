@@ -25,6 +25,11 @@ fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
         let (generation, mut client) = peer(runtime);
         let connect = codec::Connect {
             keep_alive: 0,
+            will: Some(mqttiumd_contract::will::WillSpec {
+                retain: false,
+                topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
+                payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            }),
             ..connect_packet(b"discovery-owed")
         };
         runtime.connect(generation, connect).unwrap();
@@ -37,9 +42,7 @@ fn an_owed_will_discovery_ends_the_wait_at_its_throttle() {
         let deadline = Instant::now() + PATIENCE;
         while !runtime.owner.will_discovery_owed() {
             assert!(Instant::now() < deadline, "no Will discovery owed");
-            runtime.writer_results().unwrap();
-            runtime.drain_inputs().unwrap();
-            runtime.dispatch().unwrap();
+            runtime.turn_at(clock.now()).unwrap();
             thread::sleep(Duration::from_millis(1));
         }
         assert!(!queued(runtime), "queued before its throttle");
