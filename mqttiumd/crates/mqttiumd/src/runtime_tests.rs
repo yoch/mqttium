@@ -11221,6 +11221,8 @@ mod open_resolution;
 mod peer_deadlines;
 #[path = "runtime_tests/ready_turns.rs"]
 mod ready_turns;
+#[path = "runtime_tests/session_deadlines.rs"]
+mod session_deadlines;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
