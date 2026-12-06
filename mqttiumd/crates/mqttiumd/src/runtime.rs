@@ -5157,9 +5157,8 @@ impl Runtime<'_> {
             } else {
                 self.parked_page_deadline()
             };
-            self.owner.set_reply_room(mqttiumd_core::owner::ReplyRoom {
-                free: self.reply_room(),
-            });
+            // The message clock's step emits no effect (`Owner::plan`):
+            // no reply room is set for it.
             if !matches!(
                 self.owner.step(
                     Input::MessageClock { now },
@@ -5475,15 +5474,32 @@ impl Runtime<'_> {
                         .set_lifecycle_barrier(self.route_admission_deferred() || will_connect);
                     self.owner.set_will_read_first(will_connect);
                 }
-                // Any step may emit a business `Persist`, a resolution or a
-                // Will read: the core emits one only with room for its
+                // Any other step may emit a business `Persist`, a resolution
+                // or a Will read: the core emits one only with room for its
                 // answer. The answer this step disposes of is out of its
-                // lane: its room is among the free.
-                let free = self.reply_room();
-                #[cfg(test)]
-                let free = FORCE_REPLY_ROOM.with(std::cell::Cell::get).unwrap_or(free);
-                self.owner
-                    .set_reply_room(mqttiumd_core::owner::ReplyRoom { free });
+                // lane: its room is among the free. A PINGREQ and a plain
+                // QoS 0 publication emit none (`plan_packet`,
+                // `plan_qos0_packet`; the core's test
+                // `a_plain_qos0_publication_needs_no_reply_room`): the room
+                // the core holds is left as it is.
+                if !matches!(
+                    &*input,
+                    Input::Packet {
+                        packet: InboundPacket::Pingreq
+                            | InboundPacket::Publish {
+                                qos: Qos::AtMostOnce,
+                                retain: false,
+                                ..
+                            },
+                        ..
+                    }
+                ) {
+                    let free = self.reply_room();
+                    #[cfg(test)]
+                    let free = FORCE_REPLY_ROOM.with(std::cell::Cell::get).unwrap_or(free);
+                    self.owner
+                        .set_reply_room(mqttiumd_core::owner::ReplyRoom { free });
+                }
                 // An answer of the business lane, whose room returns at its
                 // disposition (an answer of the control lane in that lane
                 // is counted there too).
@@ -5987,7 +6003,6 @@ impl Runtime<'_> {
                             + self.will_connects.len()
                             + self.ack_inputs.len()
                             + aside,
-                        queued_writer_replies: None,
                         frames: &mut self.frames,
                         outgoing_bindings: &mut self.outgoing_bindings,
                         shards_active,
@@ -7199,7 +7214,6 @@ impl Runtime<'_> {
                 + self.will_connects.len()
                 + self.ack_inputs.len()
                 + aside,
-            queued_writer_replies: None,
             frames: &mut self.frames,
             outgoing_bindings: &mut self.outgoing_bindings,
             shards_active,
@@ -10907,7 +10921,6 @@ struct Sink<'a, 'b> {
     terminal_inputs: &'a mut Lane,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,
-    queued_writer_replies: Option<usize>,
     frames: &'a mut ScopedSeqMap<EffectId, PendingFrame>,
     outgoing_bindings: &'a mut FlatMap<(ConnectionKey, OutboundPacketId), PubackTarget>,
     shards_active: bool,
