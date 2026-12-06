@@ -192,12 +192,10 @@ fn a_suspend_in_the_fallback_is_served(state: State, expected: Fallback) {
         if let State::TaskEnded = state {
             assert_eq!(runtime.session_deadlines.fallback(&*clock), None);
             runtime.session_deadlines.end_boot_timer_task();
-            // The task's end signals the coordinator: its next pass sees it.
-            let (entered, _) = serve(runtime, Duration::from_secs(5), |runtime| {
-                runtime
-                    .session_deadlines
-                    .fallback(&*runtime.clock)
-                    .is_some()
+            // The task's end signals the coordinator: its next pass gives
+            // the timer up and journals the fallback.
+            let (entered, _) = serve(runtime, Duration::from_secs(5), |_| {
+                !fallback_records(directory).is_empty()
             });
             assert!(entered.is_some(), "the task's end was not seen");
         }
