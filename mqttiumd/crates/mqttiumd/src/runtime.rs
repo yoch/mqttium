@@ -2008,15 +2008,10 @@ impl Runtime<'_> {
     /// (control or ordinary lane, or held by a test). Tests.
     #[cfg(test)]
     pub(super) fn check_reply_permits(&self, at: &str) {
-        use crate::writer::permits::{Pool, Stage};
+        use crate::writer::permits::Pool;
         let pools = &self.reply_pools;
         for pool in Pool::ALL {
-            let (free, requests, replies, inputs) = (
-                pools.free(pool),
-                pools.held(pool, Stage::Request),
-                pools.held(pool, Stage::Reply),
-                pools.held(pool, Stage::Input),
-            );
+            let (free, [requests, replies, inputs]) = pools.counts(pool);
             assert_eq!(
                 free + requests + replies + inputs,
                 pool.total(),
