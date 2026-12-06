@@ -125,6 +125,8 @@ struct Script {
     /// Points that fail as long as `broken` holds.
     fail_while_broken: Vec<RotationPoint>,
     broken: bool,
+    /// Sets `broken` when this point passes.
+    break_at: Option<RotationPoint>,
     /// The point to crash at, and how many passes to let through first.
     crash_at: Option<(RotationPoint, u32)>,
     /// `(point, from, to)`: copies `from` to `to` when `point` passes.
@@ -179,6 +181,9 @@ fn hook(script: &Arc<Mutex<Script>>) -> RotationHook {
                 std::panic::panic_any(CRASH);
             }
             *skip -= 1;
+        }
+        if s.break_at == Some(point) {
+            s.broken = true;
         }
         if s.broken && s.fail_while_broken.contains(&point) {
             return Err(std::io::Error::other("injected"));
@@ -1811,4 +1816,50 @@ fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
     assert_eq!(by_log, expected, "the log adds nothing to the checkpoint");
     assert_eq!(by_checkpoint, expected, "the checkpoint holds the state");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The last promotion of an explicit checkpoint, verified: `.mlog`
+/// replaced from outside at that moment leaves a repair due, and a
+/// checkpoint whose repair failed is not reported done. Once the repair
+/// can be made, the store writes again and loses nothing.
+#[test]
+fn a_checkpoint_whose_last_promotion_left_a_failing_repair_is_not_reported_done() {
+    let script = Arc::new(Mutex::new(Script {
+        fail_while_broken: vec![RotationPoint::ImageWritten],
+        break_at: Some(RotationPoint::PromotedRenamed),
+        ..Script::default()
+    }));
+    let mut run = Run::new("compact-repair", &script);
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    script.lock().unwrap().replace_at = vec![(RotationPoint::PromotedRenamed, run.wal())];
+    let reported = run.world.store.compact();
+    assert!(
+        script.lock().unwrap().broken,
+        "the promotion of the checkpoint was reached"
+    );
+    assert!(
+        reported.is_err(),
+        "a repair that failed is not a checkpoint done"
+    );
+    {
+        let mut s = script.lock().unwrap();
+        s.replace_at.clear();
+        s.break_at = None;
+        s.broken = false;
+    }
+    run.world.store.compact().expect("the repair completes");
+    assert_eq!(run.step(), Ok(true));
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a repair left by the last promotion of a checkpoint");
 }
