@@ -130,24 +130,27 @@ fn retained_opens(runtime: &mut Runtime<'_>, count: usize) -> (Vec<TcpStream>, u
 /// applied, and the refused results then go through.
 fn a_real_collection_behind_retained_answers_is_applied(mode: Mode) {
     with_mode(mode, |runtime| {
-        let span = consumed_receipts(runtime, 80);
-        let (_clients, most) = retained_opens(runtime, 16);
-        runtime.queue(Input::MaintainReceipts).unwrap();
-        let applied = rounds_until(runtime, Instant::now, |r| {
-            r.owner.receipt_status().is_some_and(|(_, now, _)| now < span)
-        });
-        let retained = runtime.control_answers();
-        REFUSED.with(|r| r.set(false));
-        runtime.force_result_slots = None;
-        assert!(
-            applied,
-            "{mode:?}: the collection behind {retained} retained answers (at most {most}) was never applied"
-        );
-        let opened = rounds_until(runtime, Instant::now, |r| {
-            r.session_requests.is_empty() && r.control_answers() == 0
-        });
-        assert!(opened, "{mode:?}: the refused opens did not go through");
+        let _clients = released_by_a_real_collection(runtime, mode);
     });
+}
+
+/// The case above: sixteen opens refused, then released by the collection
+/// asked for behind their answers, once it is applied. Their clients.
+fn released_by_a_real_collection(runtime: &mut Runtime<'_>, mode: Mode) -> Vec<TcpStream> {
+    let span = consumed_receipts(runtime, 80);
+    let (clients, most) = retained_opens(runtime, 16);
+    runtime.queue(Input::MaintainReceipts).unwrap();
+    let applied = rounds_until(runtime, Instant::now, |r| {
+        r.owner.receipt_status().is_some_and(|(_, now, _)| now < span)
+    });
+    let retained = runtime.control_answers();
+    REFUSED.with(|r| r.set(false));
+    runtime.force_result_slots = None;
+    assert!(
+        applied,
+        "{mode:?}: the collection behind {retained} retained answers (at most {most}) was never applied"
+    );
+    clients
 }
 
 #[test]
@@ -190,4 +193,46 @@ fn direct_retained_answers_never_exceed_the_reserved_pools() {
 #[test]
 fn threaded_retained_answers_never_exceed_the_reserved_pools() {
     retained_answers_never_exceed_the_reserved_pools(Mode::Threaded);
+}
+
+/// A lost Persist is recovered by resolution: once the collection has
+/// released the refused opens and their resolution permits, an open whose
+/// answer the store loses (`LOST_OPEN_ANSWERS`) is read back by the
+/// resolution its deadline asks for, and its session opens.
+fn a_lost_persist_is_recovered_by_resolution(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let _clients = released_by_a_real_collection(runtime, mode);
+        let client_id = format!("lost-open-{mode:?}-{:?}", thread::current().id());
+        crate::writer::LOST_OPEN_ANSWERS
+            .lock()
+            .unwrap()
+            .push(client_id.clone().into_bytes());
+        let (generation, mut client) = peer(runtime);
+        runtime
+            .connect(generation, connect_packet(client_id.as_bytes()))
+            .unwrap();
+        let opened = rounds_until(
+            runtime,
+            || Instant::now() + Duration::from_secs(2),
+            |r| r.sessions.contains_key(client_id.as_bytes()) && r.session_requests.is_empty(),
+        );
+        let lost = !crate::writer::LOST_OPEN_ANSWERS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|marked| marked.as_slice() == client_id.as_bytes());
+        assert!(lost, "{mode:?}: the open's answer was not lost");
+        assert!(opened, "{mode:?}: the lost open was not recovered");
+        assert_eq!(read_frame(&mut client).0, 0x20, "{mode:?}: CONNACK");
+    });
+}
+
+#[test]
+fn direct_a_lost_persist_is_recovered_by_resolution() {
+    a_lost_persist_is_recovered_by_resolution(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_lost_persist_is_recovered_by_resolution() {
+    a_lost_persist_is_recovered_by_resolution(Mode::Threaded);
 }

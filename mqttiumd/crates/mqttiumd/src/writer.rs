@@ -1867,6 +1867,8 @@ impl WriterLoop {
                             events,
                             cancel,
                         );
+                        #[cfg(test)]
+                        lost_open_answers(&lc_batch, &mut lane.pending_control);
                         worker_has_expiring
                             .store(store.has_expiring_publications(), Ordering::Release);
                         let mut woke = false;
@@ -3247,6 +3249,50 @@ thread_local! {
     /// thread's writer that holds the open of this client id.
     pub(crate) static LIFECYCLE_FAULT: std::cell::RefCell<Option<(LifecycleFault, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The client ids whose next session open a test has the store answer
+/// `PendingOrUnknown` after executing it, whichever writer, thread or
+/// path serves it: the answer is lost, a resolution reads it back.
+#[cfg(test)]
+pub(crate) static LOST_OPEN_ANSWERS: std::sync::Mutex<Vec<Vec<u8>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether the answer of `recipe` is one a test has lost
+/// (`LOST_OPEN_ANSWERS`), the mark taken.
+#[cfg(test)]
+fn lost_open_answer(recipe: &Recipe) -> bool {
+    let Some(client) = opened_client(recipe) else {
+        return false;
+    };
+    let mut lost = LOST_OPEN_ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    match lost.iter().position(|marked| marked.as_slice() == client) {
+        Some(index) => {
+            lost.swap_remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The answers of a lifecycle group's members a test has lost
+/// (`LOST_OPEN_ANSWERS`): `PendingOrUnknown`.
+#[cfg(test)]
+fn lost_open_answers(
+    batch: &[(EffectId, mqttiumd_contract::command::Command)],
+    out: &mut VecDeque<ControlResponse>,
+) {
+    use mqttiumd_contract::outcome::StoreOutcome;
+    let Some(first) = out.len().checked_sub(batch.len()) else {
+        return;
+    };
+    for (index, (_, command)) in batch.iter().enumerate() {
+        if lost_open_answer(command.recipe.get())
+            && let Some(ControlResponse::Lifecycle { reply, .. }) = out.get_mut(first + index)
+        {
+            *reply = StoreReply::Outcome(StoreOutcome::PendingOrUnknown);
+        }
+    }
 }
 
 /// A fault a test plants on the next store command of one kind of its
@@ -4949,6 +4995,11 @@ fn control_response(
             }
             #[cfg(feature = "test-hooks")]
             let failed = fail_lifecycle_medium(store, hooks, effect.effect());
+            #[cfg(test)]
+            let lost = match effect.effect() {
+                Effect::Persist { command } => lost_open_answer(command.recipe.get()),
+                _ => false,
+            };
             #[cfg(feature = "model-trace")]
             let traced = trace_lifecycle_request(store, effect.effect());
             #[cfg(feature = "model-trace")]
@@ -4973,11 +5024,19 @@ fn control_response(
                     operation,
                     reply,
                     ..
-                } => ControlResponse::Lifecycle {
-                    effect,
-                    operation,
-                    reply,
-                },
+                } => {
+                    #[cfg(test)]
+                    let reply = if lost {
+                        StoreReply::Outcome(mqttiumd_contract::outcome::StoreOutcome::PendingOrUnknown)
+                    } else {
+                        reply
+                    };
+                    ControlResponse::Lifecycle {
+                        effect,
+                        operation,
+                        reply,
+                    }
+                }
                 _ => {
                     cancel.store(true, Ordering::Relaxed);
                     ControlResponse::Failed(Failure::plain("invalid_lifecycle_control"))
