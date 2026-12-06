@@ -2913,11 +2913,10 @@ fn record_applied(
         )
         && let Some(ns) = crate::events::monotonic_ns()
         && events
-            .emit(
-                "will_commit_observed",
+            .emit_with("will_commit_observed", || {
                 json!({"operation":operation(id),
-            "details":{"monotonic_ns":ns.to_string(),"authority":"sqlite_commit_return"}}),
-            )
+            "details":{"monotonic_ns":ns.to_string(),"authority":"sqlite_commit_return"}})
+            })
             .is_err()
     {
         cancel.store(true, Ordering::Relaxed);
@@ -2935,15 +2934,15 @@ fn record_result(
     let kind = recipe_kind(recipe);
     if applied.committed_now() {
         use mqttiumd_contract::outcome::{CommitFacts, StoreOutcome};
-        let will_event = match (recipe, applied.reply()) {
+        // Each record is built only when its kind is written.
+        let written = match (recipe, applied.reply()) {
             (
                 Recipe::SessionLifecycle(change),
                 StoreReply::Outcome(StoreOutcome::Committed(CommitFacts::SessionLifecycle(_))),
             ) => match &change.action {
                 SessionAction::OpenWillAt {
                     will: Some(spec), ..
-                } => Some((
-                    "will_installed",
+                } => events.emit_with("will_installed", || {
                     json!({
                         "operation": operation(id),
                         "will": operation(id),
@@ -2952,10 +2951,9 @@ fn record_result(
                             "payload_bytes": spec.payload.len(),
                             "authority": "durable_open_commit",
                         },
-                    }),
-                )),
-                SessionAction::EndWill { guard, publish, .. } => Some((
-                    "will_decided",
+                    })
+                }),
+                SessionAction::EndWill { guard, publish, .. } => events.emit_with("will_decided", || {
                     json!({
                         "operation": operation(id),
                         "will": guard.opened_by.map(operation),
@@ -2964,9 +2962,9 @@ fn record_result(
                             "session": guard.session.get().to_string(),
                             "authority": "durable_end_commit",
                         },
-                    }),
-                )),
-                _ => None,
+                    })
+                }),
+                _ => Ok(()),
             },
             (
                 Recipe::WillPublication(value),
@@ -2974,8 +2972,7 @@ fn record_result(
                     will,
                     publication,
                 })),
-            ) => Some((
-                "will_admitted",
+            ) => events.emit_with("will_admitted", || {
                 json!({
                     "operation": operation(id),
                     "will": operation(will),
@@ -2985,13 +2982,11 @@ fn record_result(
                         "retained": value.live_retain.is_some(),
                         "authority": "durable_admission_commit",
                     },
-                }),
-            )),
-            _ => None,
+                })
+            }),
+            _ => Ok(()),
         };
-        if let Some((name, fields)) = will_event
-            && events.emit(name, fields).is_err()
-        {
+        if written.is_err() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
