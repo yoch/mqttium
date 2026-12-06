@@ -713,3 +713,90 @@ fn a_page_refused_for_the_payload_cache_waits_for_a_release() {
     });
     PAYLOAD_BYTES.with(|bytes| bytes.set(None));
 }
+
+/// The reads of work outstanding at the writer and the pages parked for
+/// the payload cache, by the effect of their read: each holds the charge
+/// of one read until its page is disposed of.
+fn charged_reads(runtime: &Runtime<'_>) -> usize {
+    let mut effects: Vec<EffectId> = runtime.work_reads.iter().map(|(id, _)| id).collect();
+    for page in &runtime.parked_pages {
+        if let Input::WorkPage { effect, .. } = page
+            && !effects.contains(effect)
+        {
+            effects.push(*effect);
+        }
+    }
+    effects.len()
+}
+
+/// Without delivery shards, with room for two outstanding reads of work:
+/// a page parked for the payload cache keeps the charge of its read until
+/// it is disposed of. A's QoS 1 delivery of ten bytes, sent and not
+/// acknowledged, holds ten of the sixteen bytes of the cache; one
+/// publication of ten bytes to B, C and D gives each of the three
+/// sessions a page that does not fit. At no time are more than two reads
+/// outstanding or parked: the third session's read waits. A's PUBACK, whose
+/// result releases the cache, still enters, and a page then fits: one of
+/// B, C and D receives the publication.
+#[test]
+fn a_parked_page_keeps_the_charge_of_its_read() {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+    with_runtime(128, |runtime, _| {
+        runtime.limits.in_flight = 2;
+        let (a, mut a_client) = silent(runtime, b"charge-a");
+        runtime
+            .packet(a, 0x82, vec![0, 1, 0, 0, 1, b'a', 1])
+            .unwrap();
+        assert_eq!(served_frame(runtime, &mut a_client).0, 0x90);
+        let mut subscribers = Vec::new();
+        for id in [&b"charge-b"[..], b"charge-c", b"charge-d"] {
+            let (generation, mut client) = silent(runtime, id);
+            runtime
+                .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b'b', 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, &mut client).0, 0x90);
+            subscribers.push(client);
+        }
+        let (publisher, mut publishing) = silent(runtime, b"charge-publisher");
+        let mut publish = |runtime: &mut Runtime<'_>, id: u8, topic: u8| {
+            let body = [&[0, 1, topic, 0, id, 0][..], b"0123456789"].concat();
+            runtime.packet(publisher, 0x32, body).unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+        };
+        publish(runtime, 1, b'a');
+        let (kind, body) = served_frame(runtime, &mut a_client);
+        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
+        let packet_id = body[3..5].to_vec();
+        publish(runtime, 2, b'b');
+        let settle = Instant::now() + Duration::from_secs(2);
+        let mut most = 0;
+        while Instant::now() < settle {
+            runtime.turn_at(Instant::now()).unwrap();
+            most = most.max(charged_reads(runtime));
+            thread::sleep(Duration::from_millis(1));
+        }
+        let parked = runtime.parked_pages.len();
+        runtime.packet(a, 0x40, packet_id).unwrap();
+        let mut delivered = 0;
+        let deadline = Instant::now() + PATIENCE;
+        while delivered == 0 && Instant::now() < deadline {
+            for client in &mut subscribers {
+                let read = frames_turning(runtime, client, Duration::from_millis(20), |read| {
+                    !read.is_empty()
+                });
+                most = most.max(charged_reads(runtime));
+                delivered += read
+                    .iter()
+                    .filter(|(kind, body)| kind & 0xf6 == 0x32 && body.last() == Some(&b'9'))
+                    .count();
+            }
+        }
+        assert!(parked >= 1, "no page was parked for the payload cache");
+        assert!(
+            most <= 2,
+            "{most} reads were outstanding or parked at once, two allowed"
+        );
+        assert!(delivered >= 1, "no page fitted after A's PUBACK");
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+}
