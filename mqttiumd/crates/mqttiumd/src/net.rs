@@ -1043,6 +1043,10 @@ pub(super) struct ConnCore {
     /// socket's, for the tests of the read turn.
     #[cfg(test)]
     scripted_reads: Mutex<VecDeque<ScriptedRead>>,
+    /// How many of the next socket writes fail with `Interrupted`, writing
+    /// nothing, for the tests of the write turn.
+    #[cfg(test)]
+    interrupted_writes: AtomicUsize,
     /// `model-trace`: the run this connection's steps are recorded for
     /// (`transport-credit`), 0 for none.
     #[cfg(feature = "model-trace")]
@@ -1385,6 +1389,30 @@ impl Drop for IncomingBatch {
 }
 
 impl ConnCore {
+    /// Whether a test made this socket write fail with `Interrupted`.
+    #[cfg(test)]
+    fn write_interrupted(&self) -> bool {
+        self.interrupted_writes
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    /// One socket write of `head`, then `tail`.
+    #[inline]
+    fn send_bytes(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if self.write_interrupted() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if tail.is_empty() {
+            (&self.stream).write(head)
+        } else {
+            (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
+        }
+    }
+
     fn new(
         stream: TcpStream,
         send_buffer: u32,
@@ -1449,6 +1477,8 @@ impl ConnCore {
             socket_reads: AtomicUsize::new(0),
             #[cfg(test)]
             scripted_reads: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            interrupted_writes: AtomicUsize::new(0),
             #[cfg(feature = "model-trace")]
             trace_run: AtomicU64::new(0),
             #[cfg(test)]
@@ -3429,6 +3459,13 @@ impl Connection {
         self.core.mark_active();
     }
 
+    /// The next `count` socket writes of this transport fail with
+    /// `Interrupted`, writing nothing.
+    #[cfg(test)]
+    pub(crate) fn interrupt_writes(&self, count: usize) {
+        self.core.interrupted_writes.store(count, Ordering::SeqCst);
+    }
+
     /// Scripts the next TLS `recv` calls of this transport.
     #[cfg(test)]
     pub(crate) fn script_reads(&self, reads: &[ScriptedRead]) {
@@ -4863,13 +4900,10 @@ impl Task {
                         }
                         #[cfg(feature = "model-trace")]
                         self.core.trace_takeover_task("Check", frame.correlation);
-                        let write_res = match &frame.payload {
-                            None => (&self.core.stream).write(&frame.bytes),
-                            Some(pay) => (&self.core.stream).write_vectored(&[
-                                IoSlice::new(&frame.bytes),
-                                IoSlice::new(pay.as_slice()),
-                            ]),
-                        };
+                        let write_res = self.core.send_bytes(
+                            &frame.bytes,
+                            frame.payload.as_ref().map_or(&[], SharedBytes::as_slice),
+                        );
                         if let Ok(count) = &write_res {
                             reactor::note_bytes(*count);
                         }
@@ -4987,7 +5021,7 @@ impl Task {
                         ));
                         return Err("cancelled");
                     }
-                    let coalesced = (&self.core.stream).write(&scratch.coalesce_bytes);
+                    let coalesced = self.core.send_bytes(&scratch.coalesce_bytes, &[]);
                     if let Ok(count) = &coalesced {
                         reactor::note_bytes(*count);
                     }
@@ -5079,7 +5113,7 @@ impl Task {
             if !active.written {
                 let correlation = active.frame.correlation;
                 let reports_start = active.frame.expiry.is_some() && correlation.is_some();
-                let stream = &self.core.stream;
+                let sender = &self.core;
                 #[cfg(feature = "model-trace")]
                 let core = &self.core;
                 #[cfg(feature = "model-trace")]
@@ -5090,11 +5124,7 @@ impl Task {
                     &self.core.cancelled,
                     self.clock.as_ref(),
                     &mut |head, tail, _| {
-                        let written = if tail.is_empty() {
-                            (&*stream).write(head)
-                        } else {
-                            (&*stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
-                        };
+                        let written = sender.send_bytes(head, tail);
                         if let Ok(count) = &written {
                             reactor::note_bytes(*count);
                         }
@@ -6958,6 +6988,65 @@ mod tests {
         );
         connection.close();
         finish(&mut connection);
+    }
+
+    /// A socket write interrupted by a signal wrote nothing and says
+    /// nothing of the socket's room: with no other edge to come, the frame
+    /// is written well within its budget, whatever its shape (one write,
+    /// a vectored header and payload, a frame with an expiry, a coalesced
+    /// batch).
+    #[test]
+    fn an_interrupted_write_is_retried_without_another_edge() {
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let frame = |sequence: u64, payload: Option<&[u8]>| Write {
+            correlation: correlation(sequence),
+            bytes: FrameBytes::from_slice(&[0xd0, 0]),
+            payload: payload.map(|bytes| SharedBytes::copy_from(bytes, bytes.len()).unwrap()),
+            expiry: None,
+            report: WriteReport::Complete,
+        };
+        for shape in ["single", "vectored", "expiring", "coalesced"] {
+            let (mut connection, _peer) = pair_with_clock(clock.clone());
+            // The socket's first writable edge is taken before the test.
+            thread::sleep(Duration::from_millis(20));
+            let frames = match shape {
+                "single" => vec![frame(1, None)],
+                "vectored" => vec![frame(1, Some(b"payload"))],
+                "expiring" => {
+                    let (bytes, expiry) =
+                        frame_expiring_in(clock.as_ref(), Duration::from_millis(900));
+                    vec![Write {
+                        bytes: FrameBytes::from(bytes),
+                        expiry: Some(Box::new(expiry)),
+                        ..frame(1, None)
+                    }]
+                }
+                _ => vec![frame(1, None), frame(2, None)],
+            };
+            let count = frames.len();
+            connection.interrupt_writes(1);
+            connection.hold_output(true);
+            for write in frames {
+                connection.outgoing.send(write).unwrap();
+            }
+            let started = Instant::now();
+            connection.hold_output(false);
+            for _ in 0..count {
+                let receipt = connection.written.recv_timeout(Duration::from_secs(1));
+                assert!(
+                    matches!(receipt, Ok(Written::Complete { .. })),
+                    "{shape}: {receipt:?} after {:?}",
+                    started.elapsed()
+                );
+            }
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "{shape}: written after {:?}",
+                started.elapsed()
+            );
+            connection.close();
+            finish(&mut connection);
+        }
     }
 
     #[test]

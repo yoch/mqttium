@@ -134,6 +134,29 @@ impl io::Read for Ciphertext<'_> {
     }
 }
 
+/// The socket as rustls writes its control records to it.
+struct CiphertextOut<'a> {
+    core: &'a ConnCore,
+}
+
+impl io::Write for CiphertextOut<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.core.send_bytes(bytes, &[])
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        #[cfg(test)]
+        if self.core.write_interrupted() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        (&self.core.stream).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn tls_failure(error: &Error) -> &'static str {
     match error {
         Error::NoCertificatesPresented => "tls_client_certificate_missing",
@@ -373,7 +396,7 @@ impl Task {
         if !self.state.wants_write() {
             return Ok(0);
         }
-        let mut writer = &self.core.stream;
+        let mut writer = CiphertextOut { core: &self.core };
         match self.state.write_tls(&mut writer) {
             Ok(0) => Err("tls_write_zero"),
             Ok(count) => Ok(count),
@@ -656,7 +679,7 @@ impl Task {
         } else {
             ciphertext
         };
-        let count = match (&self.core.stream).write(ciphertext) {
+        let count = match self.core.send_bytes(ciphertext, &[]) {
             Ok(0) => return Err("tls_write_zero"),
             Ok(count) => count,
             Err(error) if retryable(&error) => return Ok(false),
@@ -1182,6 +1205,66 @@ mod tests {
         let (reason, took, _) = ended(&pool, &connection, started, before);
         assert_eq!(reason, Some("tls_expired_before_ciphertext"));
         assert!(took < WRITE_TIMEOUT, "closed after {took:?}");
+    }
+
+    /// A ciphertext write, then a control record's, interrupted by a
+    /// signal: with no other edge to come, each leaves well within its
+    /// budget and the transport goes on.
+    #[test]
+    fn an_interrupted_ciphertext_or_control_write_is_retried_without_another_edge() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, mut client) = established(&pool, &pki);
+        connection.interrupt_writes(1);
+        let started = Instant::now();
+        connection
+            .try_send_outgoing(Write {
+                correlation: None,
+                bytes: FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::Complete,
+            })
+            .unwrap();
+        let mut pingresp = [0u8; 2];
+        if let Err(error) = client.read_exact(&mut pingresp) {
+            std::thread::sleep(Duration::from_millis(50));
+            panic!("{error}: {:?}", connection.terminal_reason());
+        }
+        assert_eq!(pingresp, [0xd0, 0]);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the frame left after {:?}",
+            started.elapsed()
+        );
+        // The answer to a key update is a control record.
+        connection.interrupt_writes(1);
+        let started = Instant::now();
+        client.conn.refresh_traffic_keys().unwrap();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        connection
+            .try_send_outgoing(Write {
+                correlation: None,
+                bytes: FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                expiry: None,
+                report: WriteReport::Complete,
+            })
+            .unwrap();
+        client.read_exact(&mut pingresp).unwrap();
+        assert_eq!(pingresp, [0xd0, 0]);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "the frame after the key update left after {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !connection.is_finished(),
+            "{:?}",
+            connection.terminal_reason()
+        );
     }
 
     /// A sealed frame the socket does not take ends the transport at its
