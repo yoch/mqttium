@@ -5240,6 +5240,7 @@ impl Owner {
                 self.slots.iter().map(|(i, _)| i).collect()
             };
         for index in candidates {
+            crate::work::note(crate::work::Work::ClosedSlot, 1);
             let Some(held) = self.slots.get(index) else {
                 continue;
             };
@@ -5391,5 +5392,7 @@ impl Owner {
     }
 }
 
+#[cfg(test)]
+mod close_work;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,225 @@
+//! The work of a connection's close does not grow with the exchanges of
+//! other sessions. Apart from `tests.rs`, whose text between its tests is
+//! bound into the digest of a conformance witness it holds.
+
+use super::*;
+use crate::contract::command::StartupNonce;
+use crate::contract::effects::{EffectSink, InboundPhase, OwnerAuthority, SubmitResult};
+use crate::contract::outcome::{EpochOpened, EpochOpening, OpeningOutcome, OpeningReply};
+use alloc::vec::Vec;
+
+const EPOCH: u64 = 2;
+const CONN: u64 = 10;
+const OTHERS: u16 = 30_000;
+const WHOLE: TurnGrant = TurnGrant {
+    work_limit: WorkUnits::new(u64::MAX),
+};
+
+struct Taking(Vec<OwnedEffect>);
+
+impl EffectSink for Taking {
+    fn offer<'o>(
+        &mut self,
+        offer: crate::contract::effects::EffectOffer<'o>,
+    ) -> crate::contract::effects::SubmitDecision<'o> {
+        offer.submit_with(|effect: OwnedEffect| -> SubmitResult {
+            self.0.push(effect);
+            SubmitResult::Accepted
+        })
+    }
+}
+
+fn bound(count: u32) -> NonZeroU32 {
+    NonZeroU32::new(count).expect("at least one")
+}
+
+fn bytes(content: &[u8]) -> SharedBytes {
+    SharedBytes::copy_from(content, 64).expect("short")
+}
+
+fn applied(owner: &mut Owner, input: Input) -> Vec<(EffectId, Effect)> {
+    let outcome = owner.step_checked(input, WHOLE);
+    assert!(matches!(outcome, StepOutcome::Applied { .. }), "{outcome:?}");
+    let mut sink = Taking(Vec::new());
+    let _ = owner.dispatch(&mut sink);
+    sink.0.into_iter().map(OwnedEffect::into_parts).collect()
+}
+
+/// An owner that recovered three sessions and `OTHERS` exchanges of the
+/// third, awaiting their PUBREL.
+fn crowded() -> Owner {
+    let incarnation = StoreIncarnation::new(1);
+    let mut opening = EpochOpening::new(incarnation, StartupNonce::new([3; 16]));
+    let command = opening.submit(RunEpoch::new(EPOCH - 1)).expect("first");
+    let reply = OpeningReply {
+        command,
+        outcome: OpeningOutcome::Committed(EpochOpened {
+            incarnation,
+            epoch: RunEpoch::new(EPOCH),
+        }),
+    };
+    assert!(opening.observe(reply).is_ok());
+    let grant = opening.hand_over().expect("committed");
+    let mut authority = OwnerAuthority::from_grant(grant, bound(1)).expect("small");
+    let outbox = authority
+        .create_outbox(LogicalOwnerId::new(4), NonZeroUsize::new(8).unwrap(), bound(2))
+        .expect("first box");
+    let config = OwnerConfig {
+        max_sessions: bound(3),
+        max_routes: bound(2),
+        max_exchanges: bound(u32::from(OTHERS) + 4),
+        session_qos2_exchanges: NonZeroU32::MAX,
+        account: AccountId::new(9),
+        payload_bytes: PayloadBytes::new(64),
+        resolution_delay: LogicalDuration::new(5),
+        retained_operations: bound(4),
+        remembered_connections: bound(4),
+    };
+    let mut owner = Owner::new(config, outbox).expect("large enough");
+    let session = |id: u64, client_id: &[u8]| RecoveredFact::Session {
+        session: SessionId::new(id),
+        client_id: bytes(client_id),
+        revision: Revision::new(id + 10),
+        expiry: crate::contract::session::SessionExpiry::Never,
+        opened_by: None,
+        detached: None,
+    };
+    let mut facts = alloc::vec![
+        RecoveredFact::Epoch {
+            incarnation,
+            epoch: RunEpoch::new(EPOCH),
+        },
+        RecoveredFact::Limits {
+            max_targets_per_admission: 2,
+            max_topic_bytes: 16,
+            max_payload_bytes: PayloadBytes::new(8),
+        },
+        RecoveredFact::RouteTable {
+            revision: Revision::new(3),
+        },
+        session(1, b"producer"),
+        session(2, b"b"),
+        session(3, b"c"),
+    ];
+    facts.extend((1..=OTHERS).map(|raw| RecoveredFact::InboundExchange {
+        exchange: ExchangeId {
+            session: SessionId::new(3),
+            generation: ExchangeGeneration::new(u64::from(raw)),
+        },
+        packet_id: InboundPacketId::new(raw).expect("non-zero"),
+        publication: PublicationId::new(
+            incarnation,
+            RunEpoch::new(1),
+            LogicalOwnerId::new(4),
+            PublicationSeq::new(u64::from(raw)),
+        ),
+        phase: InboundPhase::AwaitPubrel,
+    }));
+    let page = Input::Recovery {
+        facts: BoundedVec::from_slice(&facts, facts.len()).expect("fits"),
+        last: true,
+    };
+    assert!(applied(&mut owner, page).is_empty());
+    owner
+}
+
+/// The producer, connected on `CONN`, publishes QoS 1 `raw`; its
+/// admission commits and its PUBACK is published, not written.
+fn ack_pending(owner: &mut Owner, raw: u16) {
+    let publish = Input::Packet {
+        connection: ConnectionGeneration::new(CONN),
+        ingress_order: u64::from(raw),
+        packet: InboundPacket::Publish {
+            expiry: None,
+            properties: None,
+            topic: bytes(b"p1/example"),
+            qos: Qos::AtLeastOnce,
+            retain: false,
+            dup: false,
+            packet_id: Some(InboundPacketId::new(raw).expect("non-zero")),
+            payload: bytes(b"same"),
+        },
+    };
+    let effects = applied(owner, publish);
+    let Some((effect, Effect::Persist { command })) = effects.first() else {
+        panic!("a command: {effects:?}")
+    };
+    let Recipe::AdmitPublication(admit) = command.recipe.get() else {
+        panic!("an admission")
+    };
+    let committed = Input::StoreResult {
+        effect: *effect,
+        operation: command.recipe.operation(),
+        reply: StoreReply::Outcome(StoreOutcome::Committed(
+            CommitFacts::PublicationAdmitted {
+                publication: admit.publication,
+                exchange: admit.source.exchange,
+            },
+        )),
+    };
+    let effects = applied(owner, committed);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(
+                _,
+                Effect::EmitFrame {
+                    frame: OutboundFrame::Puback { .. },
+                    ..
+                }
+            )]
+        ),
+        "{effects:?}"
+    );
+}
+
+/// The slots examined by the close of `connection`.
+fn close(owner: &mut Owner, connection: u64) -> usize {
+    let _ = crate::work::take(crate::work::Work::ClosedSlot);
+    let _ = applied(
+        owner,
+        Input::ConnectionClosed {
+            connection: ConnectionGeneration::new(connection),
+        },
+    );
+    crate::work::take(crate::work::Work::ClosedSlot)
+}
+
+/// 30 000 exchanges of another session, recovered awaiting their PUBREL,
+/// are not examined when a connection that never sent CONNECT closes, nor
+/// when the producer's connection closes with two PUBACKs pending: that
+/// close examines its own two exchanges and ends them.
+#[test]
+fn closing_a_connection_examines_only_its_own_exchanges() {
+    let mut owner = crowded();
+    let connect = Input::Packet {
+        connection: ConnectionGeneration::new(CONN),
+        ingress_order: 0,
+        packet: InboundPacket::ConnectResume {
+            client_id: bytes(b"producer"),
+        },
+    };
+    assert!(matches!(
+        applied(&mut owner, connect).as_slice(),
+        [(
+            _,
+            Effect::EmitFrame {
+                frame: OutboundFrame::Connack { .. },
+                ..
+            }
+        )]
+    ));
+    ack_pending(&mut owner, 7);
+    ack_pending(&mut owner, 8);
+    assert_eq!(owner.slots.len(), usize::from(OTHERS) + 2);
+
+    let stranger = close(&mut owner, CONN + 7);
+    assert_eq!(owner.slots.len(), usize::from(OTHERS) + 2);
+    let own = close(&mut owner, CONN);
+    assert_eq!(owner.slots.len(), usize::from(OTHERS), "the PUBACKs ended");
+    assert_eq!(
+        (stranger, own),
+        (0, 2),
+        "a close examines the exchanges of its own connection only"
+    );
+}
