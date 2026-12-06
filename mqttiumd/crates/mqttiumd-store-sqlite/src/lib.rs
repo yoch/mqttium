@@ -3101,6 +3101,31 @@ impl SqliteStore {
         rejection_answer(&written, reason)
     }
 
+    /// Read-only recognition fallback used when `BEGIN IMMEDIATE` fails (for
+    /// example while another connection holds SQLite's write lock). Returns
+    /// `Some(applied)` when the operation is already settled or unreadable, or
+    /// `None` when it is genuinely absent and requires a write transaction.
+    fn recognise_read_only(&mut self, command: &Command, canonical: &[u8]) -> Option<Applied> {
+        let caches = self.caches.get_mut();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .ok()?;
+        let meta = match read_meta(&tx) {
+            Ok(meta) => meta,
+            Err(fault) => return Some(unread(&fault)),
+        };
+        if let Err(fault) = caches.sync(&tx) {
+            caches.clear();
+            return Some(unread(&fault));
+        }
+        let empty_delta = TxDelta::default();
+        match recognise_with_meta(&tx, &meta, command, canonical, caches, &empty_delta) {
+            Recognised::Settled(applied) => Some(applied),
+            Recognised::Absent(_) => None,
+        }
+    }
+
     fn read_ledger(&self) -> Result<EpochLedger, ReadError> {
         read_meta(&self.conn)
             .map(|meta| meta.ledger)
@@ -4010,6 +4035,13 @@ impl DurableStore for SqliteStore {
                 self.commit_rejection(recipe, operation, canonical, reason)
             }
             Txn::ReadFailed(error) => Applied::unknown(UnknownCause::Read(error)),
+            Txn::NotWritten(UnknownCause::Begin) => {
+                // WAL permits read-only recognition while another connection
+                // holds the write lock; only genuinely absent operations need
+                // `BEGIN IMMEDIATE`.
+                self.recognise_read_only(command, canonical)
+                    .unwrap_or_else(|| Applied::unknown(UnknownCause::Begin))
+            }
             Txn::NotWritten(cause) => Applied::unknown(cause),
         }
     }
