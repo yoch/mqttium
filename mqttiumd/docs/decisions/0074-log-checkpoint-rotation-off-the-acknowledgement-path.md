@@ -169,6 +169,12 @@ frame is never undone by a failed checkpoint.
 
 ### Recovery (`open_or_create`, under the lease)
 
+Whether the store is created or opened is decided under the lease: the
+open looks for the checkpoint before it takes the lease, and looks again
+once it holds it. A store another process created, wrote to and released
+in between is opened as any existing store (its rotation, if it left one,
+recovered), never replaced by a fresh one.
+
 First, under the lease and before anything creates one, the temporary
 files of the store are removed: regular files whose name is exactly one of
 the temporary names above with decimal `pid` and `seq`. No name the store
@@ -185,7 +191,7 @@ incarnation as the checkpoint, with `R1 > R0`:
 | `C` | Action |
 | - | - |
 | `R0` | Replay `.mlog`; it must reach `R1` exactly (a torn tail is cut only if the complete prefix gets there). Replay `.mlog.next`. Save the checkpoint at `R1` (image synced, renamed, directory synced). Promote; sync. |
-| `R1` | The body of `.mlog` is superseded (header still checked). Replay `.mlog.next`. Sync the directory (reading `R1` does not prove its rename durable). Promote; sync. |
+| `R1` | The body of `.mlog` is superseded: only its header is checked, its frames are not read. Replay `.mlog.next`. Sync the directory (reading `R1` does not prove its rename durable). Promote; sync. |
 | other | `Corrupt`; neither segment is touched. |
 
 `.mlog.next` is replayed before any name changes, so interior damage in
@@ -259,11 +265,18 @@ rule, copied as a reference, on every mix, and
 of every directory a crash at a rotation or recovery point leaves.
 
 Downgrade statement: after a clean stop (`compact` at shutdown completes the
-rotation) or once a rotation is promoted, `.mlog` is unsealed and an older
-binary opens the directory. While a rotation is in progress, or after a
+rotation and reports an error unless every rename it made is durable) or
+once a rotation is promoted, `.mlog` is unsealed and an older binary opens
+the directory in `log` mode. While a rotation is in progress, or after a
 crash during one, start the new binary once (recovery completes the rotation),
 stop it cleanly, then downgrade. A sealed `.mlog` alone also refuses an older
-binary until the next rotation.
+binary until the next rotation. The fence covers only readers of `.mlog`:
+the `sqlite` storage mode and the offline policy maintenance
+(`policy_transition.rs`) open the SQLite checkpoint without reading `.mlog`
+or `.mlog.next`, of any binary, so they require a durably completed log
+checkpoint (a clean stop whose checkpoint reported success) before they are
+pointed at a `log` directory. A reader of v1 logs only cannot open a v2 log
+at all.
 
 The fence no longer relies on the medium writing a sector whole: the seal
 is one byte. The log's torn-tail rules still assume `SECTOR_BYTES` for
@@ -285,7 +298,15 @@ frames.
   repair due), then rotates again if anything was committed since the base:
   same result as before, an empty `.mlog` rooted at the checkpoint.
 - Directory sync failures and ambiguous renames hold acknowledgements, never
-  lose one; an unexplained set stops writes until a reopen validates it.
+  lose one; an unexplained set stops writes until a reopen validates it. A
+  frame whose append completes the rotation at the cap settles the
+  directory sync of the promotion before it is written; the explicit
+  checkpoint fails while that sync is due.
+- The names of the store must stay in one stable directory, changed by no
+  one else while the store is open: identities (device, inode) detect a
+  name replaced, but the image of a checkpoint is handed over by its
+  pathname, so a replacement of that temporary name between its write and
+  its installation is not detected (see "Not yet done").
 
 ## Alternatives weighed
 
@@ -320,6 +341,21 @@ frames.
   durable.
 - No time limit on joining a worker whose image write hangs.
 
+## Not yet done (from the second review of the implementation)
+
+- Both names are not yet verified against pinned descriptors before each
+  transition (a hard link from `.mlog` to `.mlog.next` makes the promotion's
+  rename succeed without removing the source name: the store then finds
+  `.mlog.next` still naming its file and attempts the promotion again, it
+  does not lose a frame), and the checkpoint image is not pinned by
+  identity between its write and its installation.
+- At the cap the writer joins a running worker without a time bound: a
+  stalled image write holds the sole writer (resolution and shutdown
+  included). A bounded refusal path and a separate shutdown policy are not
+  implemented, nor a "next attempt due" instant for the runtime writer to
+  wait on, so an idle store neither retries a failed checkpoint nor
+  harvests a finished image until the next write or explicit checkpoint.
+
 ## Tests and their limits
 
 `tests/log_rotation.rs` and the unit tests of `log.rs` cover: a crash at
@@ -332,7 +368,9 @@ seal, alone and beside `.mlog.next`, and the older binary's rule on each; a
 frame whose sync and cut failed before a rotation; temporary files left by a
 crash; a promotion whose name was replaced; the repair (log removed,
 replaced, identity unreadable) and its pacing; a second process during the
-held checkpoint and during recovery; a worker panic; a writer panic with a
+held checkpoint and during recovery; a creator delayed before the lease
+while another process creates the store; a persistently failing directory
+sync after the promotion, at the explicit checkpoint and at the cap; a worker panic; a writer panic with a
 running worker; the cap.
 
 A crash in these tests is a panic at an instrumented point followed by the
