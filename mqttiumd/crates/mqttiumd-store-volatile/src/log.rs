@@ -338,7 +338,10 @@ fn file_id(meta: &std::fs::Metadata) -> Option<FileId> {
 }
 
 /// Without an identity no reconciliation can prove anything: an ambiguous
-/// rename is then an unexplained state.
+/// rename is then an unexplained state, and every rotation finds the
+/// identity of the log unproven and takes the repair (the whole state
+/// checkpointed inline on the writer, the pause the rotation removes on
+/// Unix); promotion is never reached.
 #[cfg(not(unix))]
 fn file_id(_meta: &std::fs::Metadata) -> Option<FileId> {
     None
@@ -1395,7 +1398,18 @@ impl LogStore {
         let Some(mut rotation) = self.rotation.take() else {
             return Ok(());
         };
-        let step = self.step_rotation(&mut rotation, total, force);
+        // A panic in a step puts the rotation back before it unwinds, so
+        // that `Drop` still joins a worker that is writing its image.
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.step_rotation(&mut rotation, total, force)
+        }));
+        let step = match step {
+            Ok(step) => step,
+            Err(panic) => {
+                self.rotation = Some(rotation);
+                std::panic::resume_unwind(panic);
+            }
+        };
         if !matches!(step, Ok(true)) {
             self.rotation = Some(rotation);
         }
@@ -1504,7 +1518,11 @@ impl LogStore {
     /// writer completes the rotation first, waiting for the worker, which
     /// is the backpressure of a checkpoint slower than the log; a failed
     /// checkpoint is attempted at most once per `CHECKPOINT_RETRY_AFTER`
-    /// and the frame refused meanwhile. Disk use stays below the sealed
+    /// and the frame refused meanwhile. A refused frame is answered as a
+    /// failed write (`Commit` unknown for a command) although it was not
+    /// written: the store contract has no other answer for "not written"
+    /// than `FailingMedium`, which means a medium declared failing, and
+    /// the runtime treats every unknown cause alike. Disk use stays below the sealed
     /// segment, the cap and one frame, a preallocation chunk and one image.
     fn within_cap(&mut self, needed_end: u64) -> bool {
         let cap = self.checkpoint_bytes.saturating_mul(2);
