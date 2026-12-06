@@ -655,7 +655,10 @@ impl LogStore {
             durability: Durability::Available,
             compact_at: DEFAULT_CHECKPOINT_BYTES,
             rotation_due: None,
-            dir_sync_due: false,
+            // The name of the log may be one whose directory sync failed
+            // before a restart: it is made durable before a frame relies
+            // on it.
+            dir_sync_due: true,
             stalled: false,
             points,
             #[cfg(feature = "log-write-points")]
