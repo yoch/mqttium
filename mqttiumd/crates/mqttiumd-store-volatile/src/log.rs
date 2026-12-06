@@ -2780,7 +2780,15 @@ fn replay_frame_body(body: &[u8], store: &mut VolatileStore) -> Result<(), OpenE
 
 #[cfg(test)]
 mod tests {
-    use super::{FooterKey, crc32c, tags_equal};
+    use std::fs::OpenOptions;
+
+    use mqttiumd_contract::ids::StoreIncarnation;
+    use mqttiumd_store_sqlite::OpenError;
+
+    use super::{
+        FooterKey, WAL_VERSION, crc32c, decode_wal_header, decode_wal_header_v2,
+        encode_wal_header, seal_segment, tags_equal,
+    };
 
     /// The comparison of two tags: equal only when every byte is, whichever
     /// byte differs, and never for tags of different lengths.
@@ -2829,6 +2837,141 @@ mod tests {
         assert_ne!(tag, key.footer_tag(44, 101));
         assert_ne!(tag, FooterKey::new(&[8; 16]).footer_tag(44, 100));
         assert_eq!(tag, key.footer_tag(44, 100));
+    }
+
+    /// What the binaries before the seal (`05f28734`) do with the header of
+    /// a v2 `.mlog`, copied as the reference of an older binary: the prefix
+    /// first (`decode_wal_header`: any v2 flags other than exactly
+    /// `0x0001` are `UnsupportedLogFormat`), then the check of the whole
+    /// header (`decode_wal_header_v2`: `Corrupt`). `Ok` is a header it reads
+    /// and goes on with.
+    fn older_binary_reads(header: &[u8; 44]) -> Result<(), OpenError> {
+        if &header[0..4] != b"MQLG" {
+            return Err(OpenError::Corrupt);
+        }
+        let version = u16::from_be_bytes([header[4], header[5]]);
+        let flags = u16::from_be_bytes([header[6], header[7]]);
+        if version == 2 {
+            if flags != 0x0001 {
+                return Err(OpenError::UnsupportedLogFormat);
+            }
+        } else if version != 1 || flags != 0 {
+            return Err(OpenError::Corrupt);
+        }
+        let stored = u32::from_be_bytes([header[40], header[41], header[42], header[43]]);
+        if crc32c(&header[..40]) != stored {
+            return Err(OpenError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// What this binary reads in a header: whether it is sealed.
+    fn reads(header: &[u8; 44]) -> Result<bool, OpenError> {
+        let prefix: [u8; 24] = header[..24].try_into().expect("prefix");
+        let rest: [u8; 20] = header[24..].try_into().expect("rest");
+        let (version, sealed, _, _) = decode_wal_header(&prefix)?;
+        assert_eq!(version, WAL_VERSION);
+        decode_wal_header_v2(&prefix, &rest)?;
+        Ok(sealed)
+    }
+
+    /// Every header a torn write of the seal can leave: the seal changes
+    /// the low byte of the flags and, written whole, the four bytes of the
+    /// check; a power loss keeps any subset of the bytes written. This
+    /// binary reads a mix exactly when its check is the check of the
+    /// header with either legal flags value, and then as the flags byte
+    /// says; anything else is refused. An older binary refuses every mix
+    /// but the header before the seal. No other damage is masked: a single
+    /// bit flipped anywhere else in either header is refused.
+    #[test]
+    fn every_torn_mix_of_the_seal_reads_as_a_header_or_is_refused() {
+        let unsealed = encode_wal_header(StoreIncarnation::new(7), 41, &[0x5c; 16]);
+        let mut whole = unsealed;
+        whole[7] = 0x03;
+        let check = crc32c(&whole[..40]);
+        whole[40..44].copy_from_slice(&check.to_be_bytes());
+        let differing: Vec<usize> = (0..44).filter(|&i| unsealed[i] != whole[i]).collect();
+        assert!(differing.contains(&7) && differing.iter().all(|&i| i == 7 || i >= 40));
+        let mut accepted = 0;
+        for mask in 0..(1u32 << differing.len()) {
+            let mut mix = unsealed;
+            for (bit, &at) in differing.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    mix[at] = whole[at];
+                }
+            }
+            let check_of_either = mix[40..44] == unsealed[40..44] || mix[40..44] == whole[40..44];
+            let sealed_flag = mix[7] == 0x03;
+            match reads(&mix) {
+                Ok(sealed) => {
+                    assert!(check_of_either, "{mix:02x?}");
+                    assert_eq!(sealed, sealed_flag, "{mix:02x?}");
+                    accepted += 1;
+                }
+                Err(error) => {
+                    assert!(!check_of_either, "{mix:02x?}");
+                    assert!(matches!(error, OpenError::Corrupt), "{error:?}");
+                }
+            }
+            match older_binary_reads(&mix) {
+                Ok(()) => assert_eq!(mix, unsealed),
+                Err(OpenError::UnsupportedLogFormat) => assert!(sealed_flag, "{mix:02x?}"),
+                Err(OpenError::Corrupt) => assert!(!sealed_flag && mix != unsealed),
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert_eq!(accepted, 4, "both headers, and both flags with either check");
+
+        let mut one_byte = unsealed;
+        one_byte[7] = 0x03;
+        for base in [unsealed, whole, one_byte] {
+            for at in 0..44 {
+                for bit in 0..8 {
+                    let mut damaged = base;
+                    damaged[at] ^= 1 << bit;
+                    let toggles_the_seal = at == 7 && bit == 1;
+                    assert_eq!(
+                        reads(&damaged).is_ok(),
+                        toggles_the_seal,
+                        "byte {at} bit {bit} of {base:02x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The seal writes one byte of the segment, the low byte of the
+    /// flags, and nothing else: a write that a medium cannot tear. This
+    /// binary reads it as sealed; an older one refuses it.
+    #[test]
+    fn the_seal_changes_one_byte_of_the_segment() {
+        let dir = std::env::temp_dir().join(format!("mqttiumd-log-seal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("segment");
+        let unsealed = encode_wal_header(StoreIncarnation::new(7), 41, &[0x5c; 16]);
+        let mut bytes = unsealed.to_vec();
+        bytes.extend_from_slice(&[0xa5; 600]);
+        std::fs::write(&path, &bytes).expect("segment");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("segment");
+        seal_segment(&file).expect("seal");
+        let sealed = std::fs::read(&path).expect("segment");
+        let changed: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i] != sealed[i]).collect();
+        assert_eq!(changed, vec![7]);
+        assert_eq!(sealed.len(), bytes.len());
+        let header: [u8; 44] = sealed[..44].try_into().expect("header");
+        assert!(reads(&header).expect("sealed header"));
+        assert!(matches!(
+            older_binary_reads(&header),
+            Err(OpenError::UnsupportedLogFormat)
+        ));
+        // Sealing again changes nothing.
+        seal_segment(&file).expect("seal again");
+        assert_eq!(std::fs::read(&path).expect("segment"), sealed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

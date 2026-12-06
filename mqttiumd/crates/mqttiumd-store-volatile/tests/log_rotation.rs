@@ -542,6 +542,85 @@ fn damage_in_each_segment_is_cut_at_a_torn_tail_and_refused_inside() {
     damaged.refused("interior damage in the new segment at R1");
 }
 
+/// The header of `.mlog` before its seal and the seal written whole (flags
+/// and check together), each with a valid check.
+fn headers_around_the_seal(path: &Path) -> ([u8; 44], [u8; 44]) {
+    let raw = std::fs::read(path).expect("segment");
+    let with_flags = |flags: u16| {
+        let mut header: [u8; 44] = raw[..44].try_into().unwrap();
+        header[6..8].copy_from_slice(&flags.to_be_bytes());
+        let check = crc32c(&header[..40]);
+        header[40..44].copy_from_slice(&check.to_be_bytes());
+        header
+    };
+    (with_flags(FLAGS_KEYED), with_flags(FLAGS_SEALED))
+}
+
+/// Every header a torn write of the seal can leave over `before`: each byte
+/// that differs in `after` (the low byte of the flags, the bytes of the
+/// check) taken from either.
+fn torn_mixes(before: &[u8; 44], after: &[u8; 44]) -> Vec<[u8; 44]> {
+    let differing: Vec<usize> = (0..44).filter(|&i| before[i] != after[i]).collect();
+    (0..1u32 << differing.len())
+        .map(|mask| {
+            let mut mix = *before;
+            for (bit, &at) in differing.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    mix[at] = after[at];
+                }
+            }
+            mix
+        })
+        .collect()
+}
+
+fn write_header(path: &Path, header: &[u8; 44]) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all(header).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// A power loss during the seal of `.mlog` leaves any mix of its header
+/// before and after. Alone (the crash before `.mlog.next` exists) and beside
+/// `.mlog.next` (a medium that lost the order of the two writes): a mix is
+/// read as a header when its check is that of either legal header, and the
+/// store then recovers every acknowledged frame; any other mix, and an
+/// unsealed `.mlog` beside `.mlog.next`, is refused with every file kept.
+/// No mix hides the acknowledged frames of the segment behind a check
+/// that fails.
+#[test]
+fn a_torn_seal_never_hides_the_acknowledged_frames_of_its_segment() {
+    let paired = crash_at(RotationPoint::ImageWritten, |_| Vec::new());
+    let alone = crash_at(RotationPoint::Sealing, |_| Vec::new());
+    assert!(!alone.next().exists());
+    for (crashed, with_next) in [(&paired, true), (&alone, false)] {
+        let (before, after) = headers_around_the_seal(&crashed.wal());
+        let mixes = torn_mixes(&before, &after);
+        assert!(mixes.len() >= 16, "{}", mixes.len());
+        let (mut recovered, mut refused) = (0, 0);
+        for mix in mixes {
+            let copy = crashed.copy("torn-seal");
+            write_header(&copy.wal(), &mix);
+            let what = format!(
+                "with .mlog.next {with_next}: flags {:02x}, check {:02x?}",
+                mix[7],
+                &mix[40..44]
+            );
+            let check_of_either = mix[40..44] == before[40..44] || mix[40..44] == after[40..44];
+            let sealed = u16::from_be_bytes([mix[6], mix[7]]) == FLAGS_SEALED;
+            if check_of_either && (sealed || !with_next) {
+                copy.recovers(&what);
+                recovered += 1;
+            } else {
+                copy.refused(&what);
+                refused += 1;
+            }
+        }
+        assert_eq!(recovered, if with_next { 2 } else { 4 });
+        assert!(refused > 0);
+    }
+}
+
 /// A set of files no step of the store leaves is refused, and kept.
 #[test]
 fn an_unexplained_file_set_is_refused_and_kept() {
