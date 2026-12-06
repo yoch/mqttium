@@ -60,12 +60,43 @@ pub(crate) enum Planted {
 thread_local! {
     pub(crate) static PLANTED: std::cell::Cell<Planted> =
         const { std::cell::Cell::new(Planted::None) };
+    /// Whether the writer's store held nothing that can expire, as the
+    /// last computation of the wait read it: the threaded writer's mirror
+    /// changes under the coordinator, and the oracle judges the wait on
+    /// the value the wait read.
+    static STORE_SKIPS_READ: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// The value the oracle replays in place of a reading of the store.
+    static STORE_SKIPS_REPLAYED: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Replays one reading of the store in place of new ones until dropped
+/// (tests).
+#[cfg(test)]
+struct ReplayStoreSkips;
+
+#[cfg(test)]
+impl ReplayStoreSkips {
+    fn of(skips: bool) -> Self {
+        STORE_SKIPS_REPLAYED.with(|replayed| replayed.set(Some(skips)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReplayStoreSkips {
+    fn drop(&mut self) {
+        STORE_SKIPS_REPLAYED.with(|replayed| replayed.set(None));
+    }
 }
 
 impl Runtime<'_> {
     /// The earliest instant at which a pass acts on one of the scalar
     /// obligations, if any is owed and not blocked.
     pub(super) fn scalar_due(&self, now: Instant) -> Option<Instant> {
+        #[cfg(test)]
+        STORE_SKIPS_READ.with(|read| read.set(None));
         Scalar::ALL
             .into_iter()
             .filter_map(|kind| self.scalar_due_of(kind, now))
@@ -204,7 +235,20 @@ impl Runtime<'_> {
                 .message_expiry_observation
                 .is_some_and(|observed| observed.domain == self.clock_anchor.reading.domain)
             && !self.owner.has_expiring_messages()
-            && self.writer.skip_empty_message_expiry_sweep()
+            && self.store_skips_empty_sweep()
+    }
+
+    /// Whether the writer's store holds nothing that can expire. A test
+    /// build keeps the value read for its oracle (`STORE_SKIPS_READ`).
+    fn store_skips_empty_sweep(&self) -> bool {
+        #[cfg(test)]
+        if let Some(replayed) = STORE_SKIPS_REPLAYED.with(std::cell::Cell::get) {
+            return replayed;
+        }
+        let skips = self.writer.skip_empty_message_expiry_sweep();
+        #[cfg(test)]
+        STORE_SKIPS_READ.with(|read| read.set(Some(skips)));
+        skips
     }
 }
 
@@ -216,9 +260,18 @@ impl Runtime<'_> {
     /// reads, as those steps read it, and finds the instant each owes.
     /// The wait must end no later than each finite instant owed (none
     /// missing), and may end at or before `now` only when something is
-    /// due (a genuinely idle broker does not wait zero).
+    /// due (a genuinely idle broker does not wait zero). Each obligation
+    /// the wait counts has the instant found for it, and none other: an
+    /// instant left out stays caught when an earlier one ends the wait.
+    /// The store's expiry state is the one value the wait read. The
+    /// blocked flags of the Will barriers and of the sweep are taken as
+    /// read: the separate space witnesses establish that a refusal
+    /// registers the wake that ends the wait.
     pub(super) fn check_scalar_deadlines(&self, now: Instant, until: Option<Instant>) {
-        let owed = self.owed_scalars(now);
+        let store_skips = STORE_SKIPS_READ
+            .with(std::cell::Cell::take)
+            .unwrap_or_else(|| self.writer.skip_empty_message_expiry_sweep());
+        let owed = self.owed_scalars(now, store_skips);
         for (kind, at) in &owed {
             assert!(
                 until.is_some_and(|until| until <= (*at).max(now)),
@@ -236,13 +289,29 @@ impl Runtime<'_> {
             assert!(
                 due,
                 "nothing is due, yet the coordinator would wait zero: {:?}",
-                self.scalar_states(now)
+                self.scalar_states(now, store_skips)
+            );
+        }
+        let _replay = ReplayStoreSkips::of(store_skips);
+        for kind in Scalar::ALL {
+            let found = owed
+                .iter()
+                .filter(|(owed, _)| *owed == kind)
+                .map(|(_, at)| (*at).max(now))
+                .min();
+            let counted = self.scalar_due_of(kind, now).map(|at| at.max(now));
+            assert!(
+                counted == found,
+                "the coordinator owes {kind:?} in {:?} and its wait counts it in {:?}: {}",
+                found.map(|at| at.saturating_duration_since(now)),
+                counted.map(|at| at.saturating_duration_since(now)),
+                self.scalar_states(now, store_skips)
             );
         }
     }
 
     /// Each scalar obligation owed, with its instant.
-    fn owed_scalars(&self, now: Instant) -> Vec<(Scalar, Instant)> {
+    fn owed_scalars(&self, now: Instant, store_skips: bool) -> Vec<(Scalar, Instant)> {
         let mut owed = Vec::new();
         // Receipt maintenance: `schedule_maintenance`.
         let maintenance_queued = self
@@ -316,7 +385,7 @@ impl Runtime<'_> {
                         && self.message_expiry_observation.map(|o| o.domain)
                             == Some(self.clock_anchor.reading.domain)
                         && !self.owner.has_expiring_messages()
-                        && self.writer.skip_empty_message_expiry_sweep();
+                        && store_skips;
                     if !skipped {
                         owed.push((
                             Scalar::MessageExpiry,
@@ -330,10 +399,10 @@ impl Runtime<'_> {
     }
 
     /// The state the oracle read, for its report.
-    fn scalar_states(&self, now: Instant) -> String {
+    fn scalar_states(&self, now: Instant, store_skips: bool) -> String {
         format!(
             "owed={:?} maintenance_needed={} will_connects={} snapshot={:?} expiry_request={:?} expiry_blocked={} timers_due={}",
-            self.owed_scalars(now)
+            self.owed_scalars(now, store_skips)
                 .iter()
                 .map(|(kind, at)| (kind, at.saturating_duration_since(now)))
                 .collect::<Vec<_>>(),
