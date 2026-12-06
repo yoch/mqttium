@@ -775,6 +775,12 @@ impl<T> Drop for LaneReceiver<T> {
 }
 
 impl<T> LaneReceiver<T> {
+    /// Whether the lane holds an item now. Nothing is taken.
+    #[inline]
+    pub(crate) fn has_items(&self) -> bool {
+        self.shared.has_items.load(LaneOrdering::Acquire)
+    }
+
     #[inline]
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         if !self.shared.has_items.load(LaneOrdering::Acquire) {

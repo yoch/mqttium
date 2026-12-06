@@ -153,9 +153,14 @@ pub(crate) enum Blocked {
     Core(Resource),
     /// Inputs behind one refused, or packets deferred for a credit.
     Inputs,
-    /// Replies of the store the lane of the writer's inputs has no room
-    /// for.
+    /// Replies of the store readable in the writer's lanes, for which the
+    /// coordinator's lanes have no admission room: the coordinator's own
+    /// steps free it.
     WriterReplies,
+    /// Work pages parked for payload room: a step that lowers the room or
+    /// ends a connection, or a finish or an expiry the store answers,
+    /// takes them up.
+    ParkedPages,
     /// Effects an adapter refused (a writer lane, an output queue, a limit
     /// of requests in flight).
     Submission,
@@ -1704,6 +1709,17 @@ impl Runtime<'_> {
             + usize::from(self.message_expiry_input.is_some())
     }
 
+    /// The control inputs that may still be queued. The bound applies to
+    /// the inputs no attempt refused: one the core refused waits for a
+    /// release, which may be an answer of the store (receipt collection,
+    /// a lifecycle result) read into this same lane, so refused inputs
+    /// never keep that answer out. They are bounded by their producers
+    /// (one maintenance, one Will discovery, the lifecycle requests in
+    /// flight, one collection, the timers).
+    fn control_room(&self) -> usize {
+        crate::writer::CONTROL_QUEUE.saturating_sub(self.control_inputs.untried())
+    }
+
     /// A productive pass, or a release that no lane sees: every input may
     /// be tried again.
     fn forget_refusals(&mut self) {
@@ -1729,8 +1745,11 @@ impl Runtime<'_> {
         if queued != 0 || !self.deferred_inputs.is_empty() {
             return Some(Blocked::Inputs);
         }
-        if self.writer.results_pending() {
+        if self.writer.replies_queued() {
             return Some(Blocked::WriterReplies);
+        }
+        if !self.parked_pages.is_empty() {
+            return Some(Blocked::ParkedPages);
         }
         if !self.owner.outbox_is_empty() {
             return Some(Blocked::Submission);
@@ -2144,7 +2163,7 @@ impl Runtime<'_> {
             return Ok(());
         }
         if self.maintenance_input(&input) {
-            if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
+            if self.control_room() == 0 {
                 return Err(Failure::plain("core_control_input_budget"));
             }
             self.control_inputs.push_back(input);
@@ -4738,7 +4757,7 @@ impl Runtime<'_> {
         if !urgent {
             return;
         }
-        if self.control_inputs.len() < crate::writer::CONTROL_QUEUE
+        if self.control_room() != 0
             && !self
                 .control_inputs
                 .iter()
@@ -4773,7 +4792,7 @@ impl Runtime<'_> {
                 ),
             };
             let room = if self.maintenance_input(&input) {
-                self.control_inputs.len() < crate::writer::CONTROL_QUEUE
+                self.control_room() != 0
             } else {
                 self.ordinary_deadline_count() < DEADLINE_INPUTS
             };
@@ -5079,7 +5098,7 @@ impl Runtime<'_> {
                     self.lifecycle_inflight
                         .retain(|_, credited| *credited != operation);
                 }
-                if self.control_inputs.len() >= crate::writer::CONTROL_QUEUE {
+                if self.control_room() == 0 {
                     return Err(Failure::plain("core_control_input_budget"));
                 }
                 self.control_inputs.push_back(Input::StoreResult {
@@ -5190,7 +5209,7 @@ impl Runtime<'_> {
     fn writer_results(&mut self) -> Result<(), Failure> {
         // Replies have their own reserved capacity. The owner retains bounded
         // attempt correlation; no adapter history or second retry loop exists.
-        for _ in 0..crate::writer::CONTROL_QUEUE.saturating_sub(self.control_inputs.len()) {
+        for _ in 0..self.control_room() {
             let response = match self.writer.try_recv_control() {
                 Ok(reply) => {
                     self.progress = self.progress.wrapping_add(1);
@@ -5547,7 +5566,7 @@ impl Runtime<'_> {
         // (`will_discovery_owed`): an idle broker reads none.
         if now.saturating_duration_since(self.last_will_scan) >= Duration::from_millis(100)
             && self.owner.will_discovery_owed()
-            && self.control_inputs.len() < crate::writer::CONTROL_QUEUE
+            && self.control_room() != 0
             && !self
                 .control_inputs
                 .iter()

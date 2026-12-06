@@ -2537,6 +2537,18 @@ impl StoreHandle<'_> {
         }
     }
 
+    /// Whether a reply of the store is readable now in the writer's lanes.
+    pub(crate) fn replies_queued(&self) -> bool {
+        match self {
+            Self::Threaded(writer) => {
+                writer.receiver.has_items() || writer.control_receiver.has_items()
+            }
+            Self::Direct(direct) => {
+                !direct.responses.is_empty() || !direct.control_responses.is_empty()
+            }
+        }
+    }
+
     pub(crate) fn try_recv_control(&mut self) -> Result<ControlResponse, TryRecvError> {
         match self {
             Self::Threaded(writer) => writer.control_receiver.try_recv(),
