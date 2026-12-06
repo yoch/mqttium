@@ -558,11 +558,16 @@ fn a_sent_publish_is_not_expired_on_resume() {
 
 /// Publishes `payload` at QoS 2 with a Message Expiry Interval of 1 s and
 /// completes the publisher's side of the exchange.
+/// The Message Expiry Interval of `publish_qos2_expiring`, in seconds: long
+/// enough for a first send behind a stalled disk sync, and waited out in
+/// full from an instant the broker's reception precedes.
+const EXPIRY_SECONDS: u64 = 4;
+
 fn publish_qos2_expiring(publisher: &mut Client, packet_id: u16, topic: &str, payload: &[u8]) {
     let mut body = Vec::new();
     text(topic, &mut body);
     body.extend_from_slice(&packet_id.to_be_bytes());
-    body.extend_from_slice(&[5, 0x02, 0, 0, 0, 1]);
+    body.extend_from_slice(&[5, 0x02, 0, 0, 0, EXPIRY_SECONDS as u8]);
     body.extend_from_slice(payload);
     publisher.send(&packet(0x34, &body));
     let (first, pubrec) = publisher.read();
@@ -578,19 +583,27 @@ fn publish_qos2_expiring(publisher: &mut Client, packet_id: u16, topic: &str, pa
 }
 
 /// The QoS 2 sender of MQTT-4.3.3-7. Two QoS 2 deliveries with a Message
-/// Expiry Interval of 1 s are sent to a persistent subscriber: it answers
-/// neither PUBLISH X nor (after its PUBREC and the PUBREL) the release of Y,
-/// and resumes after 2.5 s. X is sent again as a DUP PUBLISH and the PUBREL
-/// of Y again: neither is expired, both before a fresh marker.
+/// Expiry Interval of `EXPIRY_SECONDS` are sent to a persistent subscriber:
+/// it answers neither PUBLISH X nor (after its PUBREC and the PUBREL) the
+/// release of Y, and resumes once the interval has run out from the end of
+/// the publisher's exchanges, which the broker's reception of both
+/// precedes. X is sent again as a DUP PUBLISH and the PUBREL of Y again:
+/// neither is expired, both before a fresh marker. Every wait for the
+/// broker is a positive one with a generous patience; only the expiry is
+/// timed, and from below.
 #[test]
 fn a_sent_qos2_publish_is_not_expired_on_resume() {
     let dir = temp_dir("sent-expiry-qos2");
     let broker = Broker::start(&dir);
+    let patience = Some(Duration::from_secs(30));
     let (mut subscriber, _) = Client::connect(broker.addr, V5, "sent-expiry-2", false);
+    subscriber.stream.set_read_timeout(patience).unwrap();
     subscriber.subscribe(1, "t/+", 2);
     let (mut publisher, _) = Client::connect(broker.addr, V5, "sent-expiry-2-pub", true);
+    publisher.stream.set_read_timeout(patience).unwrap();
     publish_qos2_expiring(&mut publisher, 41, "t/x", b"x-short-lived");
     publish_qos2_expiring(&mut publisher, 42, "t/y", b"y-short-lived");
+    let expired_at = Instant::now() + Duration::from_secs(EXPIRY_SECONDS);
     let mut sent = Vec::new();
     for _ in 0..2 {
         let (first, body) = subscriber.read();
@@ -610,7 +623,7 @@ fn a_sent_qos2_publish_is_not_expired_on_resume() {
     let (x_id, y_id) = (id_of(b"x-short-lived"), id_of(b"y-short-lived"));
     // Y reaches its PUBREL phase; X stays unacknowledged.
     subscriber.ack(0x50, y_id);
-    let read = subscriber.ping_rounds(40, |first, _| first == 0x62);
+    let read = subscriber.ping_rounds(400, |first, _| first == 0x62);
     assert!(
         read.iter()
             .any(|(first, body)| *first == 0x62 && body[..2] == y_id.to_be_bytes()),
@@ -618,8 +631,11 @@ fn a_sent_qos2_publish_is_not_expired_on_resume() {
     );
     // Gone without acknowledging; back after the interval has passed.
     drop(subscriber);
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(
+        (expired_at + Duration::from_millis(500)).saturating_duration_since(Instant::now()),
+    );
     let (mut subscriber, present) = Client::connect(broker.addr, V5, "sent-expiry-2", false);
+    subscriber.stream.set_read_timeout(patience).unwrap();
     assert!(present, "conformance-guard: session-resumed");
     let before = read_up_to_marker(&mut subscriber, &mut publisher, 43, b"m1");
     let resent = before.iter().any(|(first, body)| {
@@ -667,7 +683,7 @@ fn a_sent_qos2_publish_is_not_expired_on_resume() {
     );
     subscriber.ack(0x70, y_id);
     subscriber.ping();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let after_pubcomp = loop {
         let claims = claims_of(&dir);
         if !claims.contains(&y_id) || Instant::now() >= deadline {
