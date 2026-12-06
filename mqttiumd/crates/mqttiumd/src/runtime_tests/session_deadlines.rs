@@ -512,6 +512,123 @@ fn the_boot_timer_follows_the_clock_not_its_origin() {
     assert!(!deadlines.needs_tick(&injected));
 }
 
+/// What the next readings of a `FlakyBootClock` give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flake {
+    Host,
+    Fails,
+    Foreign,
+}
+
+/// The host's `CLOCK_BOOTTIME`, whose readings a test makes fail or
+/// report another domain.
+struct FlakyBootClock {
+    host: crate::session_time::SystemClock,
+    flake: std::sync::Mutex<Flake>,
+}
+
+impl FlakyBootClock {
+    fn new() -> Self {
+        Self {
+            host: crate::session_time::SystemClock::unrecognized_for_test(),
+            flake: std::sync::Mutex::new(Flake::Host),
+        }
+    }
+
+    fn set(&self, flake: Flake) {
+        *self.flake.lock().unwrap() = flake;
+    }
+}
+
+impl crate::session_time::SessionClock for FlakyBootClock {
+    fn read(&self) -> Result<SessionClockReading, crate::session_time::TimeError> {
+        let reading = self.host.read()?;
+        match *self.flake.lock().unwrap() {
+            Flake::Host => Ok(reading),
+            Flake::Fails => Err(crate::session_time::TimeError::InvalidReading),
+            Flake::Foreign => Ok(SessionClockReading {
+                domain: [0xf0; 32],
+                ..reading
+            }),
+        }
+    }
+
+    fn reads_boottime(&self) -> bool {
+        true
+    }
+}
+
+/// The expiry timer of a detached `session` due at the logical instant
+/// `due`.
+fn finite_timer(session: u64, due: u64) -> ExpiryTimer {
+    ExpiryTimer {
+        guard: SessionGuard {
+            session: SessionId::new(session),
+            opened_by: None,
+        },
+        detached: SessionDetachment {
+            operation: OperationId::new(
+                StoreIncarnation::new(1),
+                RunEpoch::new(1),
+                LogicalOwnerId::new(0),
+                OperationSeq::new(session),
+            ),
+            deadline: Some(due),
+        },
+        queued: false,
+    }
+}
+
+/// An earlier deadline held while the clock cannot be read, then while it
+/// reads another domain: the boot-time timer cannot be armed at it, so it
+/// keeps its earlier arm (never disarmed while a deadline is owed) and the
+/// deadline waits on the tick, until a pass arms it.
+#[test]
+fn a_boot_timer_not_armed_at_the_earliest_deadline_leaves_it_to_the_tick() {
+    let clock = FlakyBootClock::new();
+    let anchor = SessionClockAnchor {
+        reading: clock.read().unwrap(),
+        logical: 0,
+    };
+    let mut timers = BTreeMap::new();
+    timers.insert(SessionId::new(7), finite_timer(7, 600 * SECOND));
+    let wake = crate::wake::Wake::new();
+    let mut deadlines = SessionDeadlines::restored(&timers);
+    deadlines.settle(&clock, anchor, &wake);
+    let left = deadlines.boot_timer_left().flatten();
+    assert!(
+        left.is_some_and(|left| left > Duration::from_secs(590)),
+        "{left:?}"
+    );
+    assert!(!deadlines.needs_tick(&clock));
+    for (session, due, flake) in [(8, 300, Flake::Fails), (9, 100, Flake::Foreign)] {
+        let due = due * SECOND;
+        timers.insert(SessionId::new(session), finite_timer(session, due));
+        deadlines.arm(SessionId::new(session), due, &timers);
+        clock.set(flake);
+        deadlines.settle(&clock, anchor, &wake);
+        assert!(
+            deadlines.needs_tick(&clock),
+            "{flake:?}: a timer not armed at the earliest deadline suppresses the tick"
+        );
+        assert!(
+            deadlines.boot_timer_left().flatten().is_some(),
+            "{flake:?}: the timer was disarmed while a deadline is owed"
+        );
+        clock.set(Flake::Host);
+        deadlines.settle(&clock, anchor, &wake);
+        assert!(!deadlines.needs_tick(&clock), "{flake:?}: not armed again");
+        let left = deadlines.boot_timer_left().flatten();
+        assert!(
+            left.is_some_and(|left| left
+                <= Duration::from_nanos(due)
+                && left > Duration::from_nanos(due) - Duration::from_secs(10)),
+            "{flake:?}: armed {left:?} for a deadline in {:?}",
+            Duration::from_nanos(due)
+        );
+    }
+}
+
 /// Deadlines recovered at start-up and already passed, some before the
 /// anchor the recovery committed: the boot-time target is the reading
 /// itself, not an underflow, and the first passes queue them four at a
