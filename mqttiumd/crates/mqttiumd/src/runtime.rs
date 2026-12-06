@@ -77,6 +77,13 @@ const DEADLINE_INPUTS: usize = 4;
 /// QoS 0 continuation and its release wake.
 #[cfg(test)]
 const CONTINUATIONS: usize = 2;
+#[cfg(test)]
+thread_local! {
+    /// The reply room a test makes the runtime announce to the core
+    /// (`Owner::set_reply_room`) whatever it holds: an undercharge on
+    /// purpose, which the reservation check must catch.
+    static FORCE_REPLY_ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 const ORDINARY_INPUTS: usize = 92;
 /// The rows of an owner's delivery table: every session's window of
 /// exchanges (`start.rs`, `delivery_shard.rs`), the bound of the outgoing
@@ -5014,9 +5021,11 @@ impl Runtime<'_> {
                 // Will read: the core emits one only with room for its
                 // answer. The answer this step disposes of is out of its
                 // lane: its room is among the free.
-                self.owner.set_reply_room(mqttiumd_core::owner::ReplyRoom {
-                    free: self.reply_room(),
-                });
+                let free = self.reply_room();
+                #[cfg(test)]
+                let free = FORCE_REPLY_ROOM.with(std::cell::Cell::get).unwrap_or(free);
+                self.owner
+                    .set_reply_room(mqttiumd_core::owner::ReplyRoom { free });
                 // An answer of the business lane, whose room returns at its
                 // disposition (an answer of the control lane in that lane
                 // is counted there too).
