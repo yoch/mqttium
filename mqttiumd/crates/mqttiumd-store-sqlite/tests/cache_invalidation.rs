@@ -302,3 +302,84 @@ fn settled_retry_succeeds_read_only_while_another_connection_holds_write_lock() 
     drop(reopened);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn second_connection_session_revision_and_higher_fence_invalidate_all_caches() {
+    let (mut world, path) = fresh_world("second-conn-invalidation");
+    // Warm frontiers, origin_max_op, and active_sessions caches.
+    let c1 = world.admission(1, 1, b"warm", &[world.b]);
+    assert!(world.store.apply(&c1).committed_now());
+
+    // Through a second raw connection, bump session b's revision from 1 to 2,
+    // insert a higher fence at seq 10, and record a frontier closing seq 1.
+    let other = rusqlite::Connection::open(&path).expect("second raw connection");
+    let tx = other
+        .unchecked_transaction()
+        .expect("second connection transaction");
+    tx.execute(
+        "UPDATE sessions SET revision = ?1 WHERE id = ?2",
+        rusqlite::params![
+            2u64.to_be_bytes().as_slice(),
+            world.b.to_be_bytes().as_slice()
+        ],
+    )
+    .expect("bump session revision");
+    let fenced_op = operation_id(world.epoch, 10);
+    tx.execute(
+        "INSERT INTO fences(id) VALUES (?1)",
+        [fenced_op.to_be_bytes().as_slice()],
+    )
+    .expect("insert higher fence");
+    tx.execute(
+        "UPDATE meta SET used_receipt_slots = ?1 WHERE one = 1",
+        [2u64.to_be_bytes().as_slice()],
+    )
+    .expect("account for fence receipt slot");
+    tx.execute(
+        "INSERT INTO receipt_origins(epoch, owner, consumed_through, publication_through, payload_through) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            world.epoch.to_be_bytes().as_slice(),
+            LogicalOwnerId::new(0).to_be_bytes().as_slice(),
+            1u64.to_be_bytes().as_slice(),
+            1u64.to_be_bytes().as_slice(),
+            1u64.to_be_bytes().as_slice(),
+        ],
+    )
+    .expect("insert frontier");
+    tx.commit().expect("commit second connection changes");
+    drop(other);
+
+    // Without reopening, the original handle must invalidate all three caches
+    // on PRAGMA data_version change:
+    // 1. active_sessions: admission targeting world.b at old revision 1 is refused.
+    let stale_rev = world.admission(3, 3, b"stale", &[world.b]);
+    let rev_reply = world.store.apply(&stale_rev);
+    assert_eq!(
+        rev_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(
+            RejectReason::PreconditionFailed
+        ))
+    );
+    assert!(rev_reply.wrote());
+
+    // 2. origin_max_op: operation at seq 10 is recognised as Fenced without writing.
+    let fenced_cmd = world.admission(10, 10, b"fenced", &[world.c]);
+    let fenced_reply = world.store.apply(&fenced_cmd);
+    assert_eq!(
+        fenced_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::Fenced))
+    );
+    assert!(!fenced_reply.wrote());
+
+    // 3. frontiers: seq 1 is recognised as RetiredOutcomeUnavailable without writing.
+    let retired_reply = world.store.apply(&c1);
+    assert_eq!(
+        retired_reply.reply(),
+        StoreReply::Outcome(StoreOutcome::RetiredOutcomeUnavailable)
+    );
+    assert!(!retired_reply.wrote());
+
+    drop(world);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
