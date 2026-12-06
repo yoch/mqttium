@@ -1408,21 +1408,20 @@ impl ConnCore {
         interrupted
     }
 
-    /// One socket write of `head`, then `tail`, asked again while a signal
-    /// interrupts it within `budget` (`retry_interrupted`).
+    /// One socket write of `head`, then `tail`. An interruption by a
+    /// signal is returned: the frame's attempt asks again at once, after
+    /// its expiry and deadline checks (`Attempt::Interrupted`).
     #[inline]
-    fn send_bytes(&self, head: &[u8], tail: &[u8], budget: Option<Instant>) -> io::Result<usize> {
-        retry_interrupted(budget, || {
-            #[cfg(test)]
-            if self.write_interrupted() {
-                return Err(io::Error::from(io::ErrorKind::Interrupted));
-            }
-            if tail.is_empty() {
-                (&self.stream).write(head)
-            } else {
-                (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
-            }
-        })
+    fn send_bytes(&self, head: &[u8], tail: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        if self.write_interrupted() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if tail.is_empty() {
+            (&self.stream).write(head)
+        } else {
+            (&self.stream).write_vectored(&[IoSlice::new(head), IoSlice::new(tail)])
+        }
     }
 
     fn new(
@@ -3952,10 +3951,11 @@ fn clears_read_debt(error: &io::Error) -> bool {
 }
 
 /// A socket write a signal interrupted wrote nothing and says nothing of
-/// the socket's room: it is asked again at once, until the frame's write
-/// budget ends (`budget`, or `WRITE_TIMEOUT` from the first interruption
-/// for a frame whose budget has not started). Taken as `WouldBlock`, it
-/// would rest the task until an edge the socket may never raise again.
+/// the socket's room: it is asked again at once, until the write budget
+/// ends (`budget`, or `WRITE_TIMEOUT` from the first interruption). Taken
+/// as `WouldBlock`, it would rest the task until an edge the socket may
+/// never raise again. The TLS control records only: a frame's attempt
+/// handles the interruption itself (`Attempt::Interrupted`).
 #[inline]
 fn retry_interrupted(
     budget: Option<Instant>,
@@ -4641,6 +4641,9 @@ enum Attempt {
     Advanced,
     /// The transport accepted nothing now.
     Blocked,
+    /// A signal interrupted the write: nothing was accepted, and the
+    /// socket's room is unknown. The next attempt is made at once.
+    Interrupted,
 }
 
 pub(crate) type CoalescedEntry = (Option<(EffectId, ConnectionKey)>, WriteReport, usize);
@@ -4764,6 +4767,9 @@ fn write_attempt(
                 if first && !started() {
                     return Err(WriteFailure::Failed("write_result_queue_full"));
                 }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                return Ok(Attempt::Interrupted);
             }
             Err(error) if retryable(&error) => return Ok(Attempt::Blocked),
             Err(_) => return Err(WriteFailure::Failed("write_io")),
@@ -4947,7 +4953,6 @@ impl Task {
                         let write_res = self.core.send_bytes(
                             &frame.bytes,
                             frame.payload.as_ref().map_or(&[], SharedBytes::as_slice),
-                            None,
                         );
                         if let Ok(count) = &write_res {
                             reactor::note_bytes(*count);
@@ -5020,6 +5025,14 @@ impl Task {
                                 progressed = true;
                                 continue;
                             }
+                            // A signal: nothing left, and the socket's room
+                            // is unknown. The frame's one write budget starts
+                            // now, and the attempt below asks again at once.
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                self.active = Some(Box::new(Active::new(frame)));
+                                progressed = true;
+                                continue;
+                            }
                             Err(err) if retryable(&err) => {
                                 self.active = Some(Box::new(Active::new(frame)));
                                 break;
@@ -5066,7 +5079,7 @@ impl Task {
                         ));
                         return Err("cancelled");
                     }
-                    let coalesced = self.core.send_bytes(&scratch.coalesce_bytes, &[], None);
+                    let coalesced = self.core.send_bytes(&scratch.coalesce_bytes, &[]);
                     if let Ok(count) = &coalesced {
                         reactor::note_bytes(*count);
                     }
@@ -5135,6 +5148,16 @@ impl Task {
                             progressed = true;
                             continue;
                         }
+                        // As for a single frame: one budget, from now.
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                            self.active = Some(materialize(
+                                &mut scratch.write_batch,
+                                &scratch.coalesce_bytes,
+                                0,
+                            ));
+                            progressed = true;
+                            continue;
+                        }
                         Err(err) if retryable(&err) => {
                             self.active = Some(materialize(
                                 &mut scratch.write_batch,
@@ -5168,9 +5191,8 @@ impl Task {
                     active,
                     &self.core.cancelled,
                     self.clock.as_ref(),
-                    &mut |head, tail, remaining| {
-                        let written =
-                            sender.send_bytes(head, tail, Instant::now().checked_add(remaining));
+                    &mut |head, tail, _remaining| {
+                        let written = sender.send_bytes(head, tail);
                         if let Ok(count) = &written {
                             reactor::note_bytes(*count);
                         }
@@ -5201,6 +5223,14 @@ impl Task {
                         continue;
                     }
                     Ok(Attempt::Blocked) => break,
+                    // Runnable at once: the next attempt of this turn checks
+                    // expiry and deadline first. The turn's burst bounds the
+                    // attempts, and its progress has the reactor run the
+                    // task again behind the other ready ones.
+                    Ok(Attempt::Interrupted) => {
+                        progressed = true;
+                        continue;
+                    }
                     Err(WriteFailure::NotStarted(reason)) => {
                         #[cfg(feature = "model-trace")]
                         self.core.trace("task", || {
