@@ -4904,6 +4904,11 @@ impl Runtime<'_> {
                     dispatch_blocked = false;
                 }
                 if dispatched_inline {
+                    // Published before any callback below can re-enter
+                    // the drain: an input refused there sees it.
+                    if inline_accepted != 0 {
+                        self.releases.effect("inline dispatch")?;
+                    }
                     if !self.sink_mark_pending.is_empty() {
                         for generation in self.sink_mark_pending.drain(..) {
                             self.pending_peers.insert(generation);
@@ -4925,7 +4930,6 @@ impl Runtime<'_> {
                         res?;
                     }
                     if inline_accepted != 0 {
-                        self.releases.effect("inline dispatch")?;
                         self.progress = self.progress.wrapping_add(1);
                         if std::mem::take(&mut self.effects_awaited) {
                             self.deferred_retries = self.deferred_inputs.len();
