@@ -11217,6 +11217,8 @@ mod fenced_will;
 mod idle_discovery;
 #[path = "runtime_tests/immediate_reply.rs"]
 mod immediate_reply;
+#[path = "runtime_tests/message_clock_retry.rs"]
+mod message_clock_retry;
 #[path = "runtime_tests/open_resolution.rs"]
 mod open_resolution;
 #[path = "runtime_tests/peer_deadlines.rs"]
