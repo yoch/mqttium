@@ -462,6 +462,7 @@ dependencies = [
  "getrandom 0.3.4",
  "loom",
  "mio",
+ "mqttiumd-alloc-count",
  "mqttiumd-contract",
  "mqttiumd-core",
  "mqttiumd-store-api",
@@ -476,6 +477,10 @@ dependencies = [
  "socket2",
  "zeroize",
 ]
+
+[[package]]
+name = "mqttiumd-alloc-count"
+version = "0.0.0"
 
 [[package]]
 name = "mqttiumd-contract"
