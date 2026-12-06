@@ -1,0 +1,27 @@
+{
+  "module": "MWakeHold.tla",
+  "status": "refinement",
+  "summary": "The reactor threads hold, during a multi-task pass of Loop::run_ready, the ReadyQueue ids and the coordinator wakes their tasks publish (ConnCore::mark_active under HOLDING_CORE_WAKES), and flush them, every id into its queue before any wake (flush_core_wakes, ReadyQueue::push_batch), before a task that may not hold, before a second turn, before a retirement and at the end of the pass, which precedes the reactor's sleep. No reactor sleeps or completes a retirement with a held id or wake, no wake is given ahead of the id it announces, and every published fact is consumed by the coordinator without a timeout. The panic unwind, the burst-time and budget yields, Stop and Fail, and the lazy entry into the hold beyond its rule are not modelled.",
+  "issues": [648],
+  "tests": ["mqttiumd/crates/mqttiumd/src/net.rs", "mqttiumd/crates/mqttiumd/src/net/tls.rs"],
+  "replays": [{"file": "mqttiumd/crates/mqttiumd/src/net.rs", "test": "core_wake_flushes_before_wait_with_enters_unbounded_sleep"}, {"file": "mqttiumd/crates/mqttiumd/src/net.rs", "test": "core_wake_end_of_pass_coalesces_two_connections_into_one_wake"}, {"file": "mqttiumd/crates/mqttiumd/src/net.rs", "test": "core_wake_mid_pass_retire_and_panic_flush_before_finish_completes"}, {"file": "mqttiumd/crates/mqttiumd/src/net.rs", "test": "core_wake_flushes_before_slow_turn_runs"}, {"file": "mqttiumd/crates/mqttiumd/src/net.rs", "test": "custom_clock_plain_task_does_not_deadlock_waiting_for_held_wake"}, {"file": "mqttiumd/crates/mqttiumd/src/net.rs", "test": "interrupted_plain_reads_yield_across_turns_and_flush_core_wake"}, {"file": "mqttiumd/crates/mqttiumd/src/net/tls.rs", "test": "core_wake_flushes_before_tls_handshake_turn_runs"}],
+  "not_replayed": "The counterexample of WakeBeforeIdFlush (the wake given before the ids are pushed) has no deterministic replay: every witness looks at the queue and the wake after the flush has ended; core_wake_burst_time_yield_flushes_while_tasks_stay_ready drains the queue as soon as its wait returns and would see the reversed order only if the coordinator thread ran between the wake and the push. The counterexample of SleepUnflushed (the end of the pass drops the hold without flushing) is replayed by core_wake_flushes_before_wait_with_enters_unbounded_sleep and core_wake_end_of_pass_coalesces_two_connections_into_one_wake.",
+  "configs": [
+    {"config": "MWakeHold-safety.cfg", "expect": "pass", "invariants": ["TypeOK", "NoSleepOrRetireWithDebt", "NoWakeAheadOfIds", "NoStrandedFact", "NoLostWakeup", "NoSleepOnSignal"]},
+    {"config": "MWakeHold-safety-retire.cfg", "expect": "pass", "invariants": ["TypeOK", "NoSleepOrRetireWithDebt", "NoWakeAheadOfIds", "NoStrandedFact", "NoLostWakeup", "NoSleepOnSignal"]},
+    {"config": "MWakeHold-safety-unholding.cfg", "expect": "pass", "invariants": ["TypeOK", "NoSleepOrRetireWithDebt", "NoWakeAheadOfIds", "NoStrandedFact", "NoLostWakeup", "NoSleepOnSignal"]},
+    {"config": "MWakeHold-safety-two-values.cfg", "expect": "pass", "invariants": ["TypeOK", "NoSleepOrRetireWithDebt", "NoWakeAheadOfIds", "NoStrandedFact", "NoLostWakeup", "NoSleepOnSignal"]},
+    {"config": "MWakeHold-liveness.cfg", "expect": "pass", "property": "EveryFactConsumed"},
+    {"config": "MWakeHold-liveness-retire.cfg", "expect": "pass", "property": "EveryFactConsumed"},
+    {"config": "MWakeHold-mut-wake-before-id-flush.cfg", "expect": "violation", "invariant": "NoWakeAheadOfIds"},
+    {"config": "MWakeHold-mut-wake-before-id-flush-lost.cfg", "expect": "violation", "invariant": "NoLostWakeup"},
+    {"config": "MWakeHold-mut-wake-before-id-flush-liveness.cfg", "expect": "liveness", "property": "EveryFactConsumed"},
+    {"config": "MWakeHold-mut-sleep-unflushed.cfg", "expect": "violation", "invariant": "NoSleepOrRetireWithDebt"},
+    {"config": "MWakeHold-mut-sleep-unflushed-liveness.cfg", "expect": "liveness", "property": "EveryFactConsumed"},
+    {"config": "MWakeHold-reach-drain-between-flushes.cfg", "expect": "violation", "invariant": "NoDrainBetweenFlushesWitness"},
+    {"config": "MWakeHold-reach-coalesced-flush.cfg", "expect": "violation", "invariant": "NoCoalescedFlushWitness"},
+    {"config": "MWakeHold-reach-unholding-flush.cfg", "expect": "violation", "invariant": "NoUnholdingFlushWitness"},
+    {"config": "MWakeHold-reach-second-turn-flush.cfg", "expect": "violation", "invariant": "NoSecondTurnFlushWitness"},
+    {"config": "MWakeHold-reach-retire-flush.cfg", "expect": "violation", "invariant": "NoRetireFlushWitness"}
+  ]
+}

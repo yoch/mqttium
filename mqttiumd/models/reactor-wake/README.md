@@ -1,6 +1,6 @@
 # Wake-up protocols of the reactor runtime
 
-Three models of the places where one thread of the runtime of ADR 0044
+Four models of the places where one thread of the runtime of ADR 0044
 gets another to run without a timer. They are runtime-tier evidence: TLA+
 models of the thread and queue protocol with mutant configurations. Each
 encodes the order of the atomic steps of the Rust code it names. None is a
@@ -9,12 +9,13 @@ proof of that code, and none replaces its tests.
 | Module | Code | Question |
 | - | - | - |
 | `MWake` | `crates/mqttiumd/src/wake.rs` (`Wake`, `Signalled`), the main loop of `runtime.rs`, the worker loop of `writer.rs` | Can a value published towards a waiting thread stay unseen until the timeout of `Wake::wait`? |
+| `MWakeHold` | `Loop::run_ready` and `retire` in `crates/mqttiumd/src/net/reactor.rs`; `ConnCore::mark_active`, `ConnCore::buffer_core_wake`, `hold_core_wakes`, `flush_core_wakes`, `ReadyQueue::push_batch` in `net.rs`; `Runtime::connections_at` | Can an id or a wake a reactor thread holds during its pass stay unseen by the coordinator once the reactor sleeps or retires a task? |
 | `MReactorWake` | `crates/mqttiumd/src/net/reactor.rs` (`Link::notify`, `Shared::send`, `Shared::kick`, `Shared::release`, `Shared::sleep`, `Reactors::hold`, `run`), `ConnCore::try_send_outgoing` in `net.rs` | Can a frame the core published stay in its lane until readiness, a tick or the timeout of the poll, once the core's hold is released? |
 | `MLaneOwed` | `ConnCore::push_incoming_batch`, `ConnCore::flush_held_incoming`, `ConnCore::flush_reports`, `IncomingBatch::finish` in `net.rs`; `Link::owe`, `Link::consumed`; record 0046 | Is a value a full lane refused published, and by what? Does input pressure ever end a task? |
 
 ## Scope
 
-The three models describe the default runtime, `--delivery-shards 0`: one
+The four models describe the default runtime, `--delivery-shards 0`: one
 core thread, which alone publishes frames, notifies links, holds the
 wake-ups and takes what the transport tasks publish; the reactor threads;
 and the store worker where the storage mode has one.
@@ -56,8 +57,11 @@ python ../tools/formal/run_tlc.py --models-dir models/reactor-wake --list
 python ../tools/formal/run_tlc.py --models-dir models/reactor-wake
 ```
 
-60 configurations; the largest explore 520,225 states (`safety` and
-`dirty-owner-hold-kept-liveness` of MReactorWake).
+76 configurations; the largest explores 2,280,716 states
+(`safety-two-values` of MWakeHold, about four minutes); the others at
+most 520,225 (`safety` and `dirty-owner-hold-kept-liveness` of
+MReactorWake). The two liveness configurations of MWakeHold that pass
+take six to eight minutes each.
 
 ## MWake
 
@@ -149,6 +153,145 @@ consumer, a producer finds `pending` set and skips the lock, a productive
 pass waits without a confirming pass, and a pass that left values passes
 again. The passing and `reach-` configurations take one value per pass
 (`PassBudget = 1`), the earlier mutants the whole lane.
+
+## MWakeHold
+
+MWake has one publication step followed by its signal. Since 679afd6d a
+reactor thread may hold both during a pass of `Loop::run_ready` that runs
+several tasks: `ConnCore::mark_active` swaps `activity`, and under
+`HOLDING_CORE_WAKES` (`ConnCore::buffer_core_wake`) keeps the id of a peer
+it found inactive, and the coordinator's `Wake`, in the thread-local
+`CORE_WAKES`, instead of `ReadyQueue::push` and `Wake::wake`.
+`flush_core_wakes` pushes every held id into its queue
+(`ReadyQueue::push_batch`, under the queue's lock), then gives each
+deduplicated wake. `MWakeHold` is a module of its own rather than an
+extension of MWake: the new state (per-reactor holds, per-peer activity
+and lanes, the visible queue) would enter all sixteen configurations of
+MWake and the trace specification that refines it (`trace/MWakeTrace.tla`).
+
+Modelled: reactor threads with their peers; per peer the values that
+arrive on its socket, the end of its stream, the facts its task published
+into its lanes, the facts the coordinator took, `activity`, and
+`finished`; per reactor the held ids, the held wake, the hold flag, the
+tasks of the pass and its steps; the coordinator's queue as the set of
+ids visible in it; the coordinator's pass (drain the queue, take the
+activity of each listed peer, drain the lanes of an active one) and its
+`Wake::wait`. The steps of a flush are separate: the id push
+(`FlushIds`), the swap of `pending` (`FlushSwap`), the notification
+(`FlushNotify`). A pass enters the hold at the first task that may hold
+with another task behind it, and flushes:
+
+- before a task that may not hold (`Unholding`: TLS, a custom clock);
+- before the second turn of a held task that did not settle on its first;
+- before a task that ended is retired; `retire` then publishes the
+  terminal fact unheld (`finish`: lane, `mark_active`, wake) and stores
+  `finished` only after;
+- at the end of the pass (the drop of `CoreWakeHold`), which precedes
+  the reactor's sleep in `Loop::wait_with`.
+
+The `Wake` is the one MWake checks; here its lock is folded into the
+check of the waiter and into the notification, which are each one step.
+Its timeout is absent: a fact that would need it is a violation here.
+
+Abstracted away, and not covered: the panic unwind of a turn (a turn's
+panic is caught and ends the task, which takes the retirement path, but
+the drop of the guard during an unwind outside `catch_unwind` is not
+modelled); the yield of a pass on `BURST_TIME` or `TURNS`, and the
+yield of the pass budget; the lazy entry into the hold beyond its rule
+(the due queue and `has_runnable`); `Stop` and `Fail`, which retire every
+task; several coordinator `ReadyQueue`s or `Wake`s (the flush keeps
+several, `extra_ready`); `mark_activity` and the `has_pending` half of
+`Connection::take_activity`; the deadline visits of the coordinator. A
+turn reads one value. The flush before a second turn happens in the
+model only when the task has more to read; the code flushes whenever the
+first turn did not settle, which is more often. The steps from the
+reactor's wait or the end of a pass to the first turn of the next task
+touch only the reactor's own state and are one step with that turn
+(`ReactorPick`).
+
+Bounds. A peer is a pair (reactor, place): two reactors with two places
+each. A place in `ClosingLocals` receives no value and its stream may
+end, so its one fact is the terminal one of its retirement; the other
+places receive up to `MaxPublish` values and never end. With an end
+allowed on every place and values on the same peer, the state space
+passed several million states without finishing, which is why the
+retirement has places of its own. The safety and reachability
+configurations use symmetry (`PeerSymmetry` when every place is alike,
+`ReactorSymmetry` otherwise) and, except `reach-drain-between-flushes`,
+a view without the two observation variables (`NoObsView`); the
+liveness configurations use neither.
+
+| Property | Meaning |
+| - | - |
+| `NoSleepOrRetireWithDebt` | A reactor thread neither blocks in its poll nor stores `finished` while it holds an id or a wake. |
+| `NoWakeAheadOfIds` | While a reactor holds an id, the wake that announces it is still owed: no wake is given ahead of the id it announces. |
+| `NoStrandedFact` | A fact published and not consumed has its id visible, held, listed by the coordinator, or its peer under visit or under `mark_active`. |
+| `NoLostWakeup` | A coordinator blocked in the condition variable with an id visible or held has a wake on its way: one owed by a reactor that is not asleep, a swap that will notify, or a notification. |
+| `NoSleepOnSignal` | A blocked coordinator never sits on a `pending` it did not consume. |
+| `EveryFactConsumed` | Under weak fairness of each reactor thread and of the coordinator, and none of the sockets, every published fact is consumed. |
+
+| Mutant | Change | Counterexample |
+| - | - | - |
+| `mut-wake-before-id-flush` | `flush_core_wakes` gives the wakes, then pushes the ids. | A reactor holds the ids of two tasks; at the end of the pass its flush swaps `pending` and notifies; the coordinator is woken, finds its queue empty and blocks while the two ids are still held and no wake is owed for them: their push, which follows, has no wake. |
+| `mut-sleep-unflushed` | The end of the pass drops the hold without flushing. | A reactor ends a pass that held an id and a wake, and blocks in its poll with both; no arrival comes, and the coordinator never learns of the fact. |
+
+Each mutant has a safety configuration, of `NoWakeAheadOfIds` and of
+`NoLostWakeup` for the first, of `NoSleepOrRetireWithDebt` for the
+second, and a liveness configuration (`EveryFactConsumed`).
+
+The `reach-` configurations show that the passing ones are not vacuous:
+`reach-drain-between-flushes` is the run with two reactors in which the
+coordinator drains the ids of the first flush and blocks again before the
+second reactor pushes its own held ids, whose wake must end that wait;
+`reach-coalesced-flush` a flush that pushes two ids held in one pass;
+`reach-unholding-flush` the flush before a task that may not hold;
+`reach-second-turn-flush` the flush before a second turn;
+`reach-retire-flush` the flush before a retirement.
+
+All configurations have two reactors with two places each. Distinct
+states and TLC time, one worker, on the development machine while other
+work ran:
+
+| Configuration | `MaxPublish`, `ClosingLocals`, `UnholdingLocals` | Outcome | Distinct states | Time |
+| - | - | - | - | - |
+| `safety` | 1, none, none | passes | 46,528 | 9 s |
+| `safety-retire` | 1, `l1`, none | passes | 103,789 | 15 s |
+| `safety-unholding` | 1, none, `l2` | passes | 99,804 | 12 s |
+| `safety-two-values` | 2, `l1`, none | passes | 2,280,716 | 4 min 10 s |
+| `liveness` | 1, none, none | passes | 197,061 | 3 min 58 s |
+| `liveness-retire` | 1, `l1`, none | passes | 289,470 | 7 min 50 s |
+| `mut-wake-before-id-flush` | 1, none, none | `NoWakeAheadOfIds` violated | | 4 s |
+| `mut-wake-before-id-flush-lost` | 1, none, none | `NoLostWakeup` violated | | 3 s |
+| `mut-wake-before-id-flush-liveness` | 1, none, none | `EveryFactConsumed` violated | | 2 min 9 s |
+| `mut-sleep-unflushed` | 1, none, none | `NoSleepOrRetireWithDebt` violated | | 3 s |
+| `mut-sleep-unflushed-liveness` | 1, none, none | `EveryFactConsumed` violated | | 1 min 5 s |
+| `reach-drain-between-flushes` | 1, none, none | witness reached | | 6 s |
+| `reach-coalesced-flush`, `reach-second-turn-flush` (`MaxPublish` 2), `reach-unholding-flush` (`l2`), `reach-retire-flush` (`l1`) | | witness reached | | 2 to 3 s each |
+
+Replays. `mut-sleep-unflushed` is replayed by
+`core_wake_flushes_before_wait_with_enters_unbounded_sleep` (`net.rs`): two
+tasks publish in one pass and rest, and the test asserts, with the
+reactor blocked, that both ids are in the queue and the wake is pending;
+`core_wake_end_of_pass_coalesces_two_connections_into_one_wake` would wait
+for the end-of-pass wake in vain; test builds also assert
+`!has_held_core_wakes()` in `Loop::wait_with`. The other flush sites have
+their witnesses, each failing when that flush is removed: the retirement,
+`core_wake_mid_pass_retire_and_panic_flush_before_finish_completes`; a
+task that may not hold, `core_wake_flushes_before_slow_turn_runs`,
+`custom_clock_plain_task_does_not_deadlock_waiting_for_held_wake` and
+`core_wake_flushes_before_tls_handshake_turn_runs` (`net/tls.rs`); the
+second turn, `interrupted_plain_reads_yield_across_turns_and_flush_core_wake`;
+and, outside the model, the burst yield
+(`core_wake_burst_time_yield_flushes_while_tasks_stay_ready`,
+`threaded_settled_batch_yields_at_burst_time_for_due_timer_and_core_wake`),
+the unwind (`core_wake_panic_unwind_flushes_and_clears_hold`), `Stop` and
+`Fail` (`core_wake_reactor_stop_and_fail_never_strand_wakes`), and the rest
+a test observes (`core_wake_test_visible_rest_follows_batch_flush`).
+`mut-wake-before-id-flush` has no deterministic replay: every witness
+looks at the queue and the wake after the flush has ended, and
+`core_wake_burst_time_yield_flushes_while_tasks_stay_ready`, which drains
+the queue as soon as its wait returns, would see the reversed order only
+if the coordinator thread ran between the wake and the push.
 
 ## MReactorWake
 
@@ -530,7 +673,19 @@ attempts) have no trace check.
 | `DeadlineElapses` | `MLaneOwed` | `stalled_since` and `RESULT_WAIT` in `ConnCore::flush_reports`; nothing in the packet functions | `input_saturation_is_backpressure_and_loses_no_packet` shows that a packet has no bound; no test lets a receipt wait for `RESULT_WAIT` |
 | `ConsumerTake`, `ConsumerConsumed` | `MLaneOwed` | `IncomingBatch::finish` (the room, then `Link::consumed`); `ConnCore::drain_written` and `ConnCore::drain_wire_progress` (the pop, then `Link::consumed`) | `a_borrowed_ingress_batch_keeps_capacity_for_its_unconsumed_suffix` (`net.rs`); `a_notification_runs_the_task_once_and_a_waiting_task_is_ticked` |
 | `CoreCancel` | `MLaneOwed` | `Connection::close`: `cancelled` set (`ConnCore::stop` for a plain task), `link.notify()` | `cancellation_ends_idle_and_partial_socket_tasks` |
-| `Quiescent` | all three | The end of a run of the model | Not an action of the code |
+| `PeerArrive`, `PeerClose` | `MWakeHold` | Not actions of the code: a value arrives on a peer's socket, or its stream ends (EOF) | The witnesses below write to the peer socket |
+| `ReactorPick` | `MWakeHold` | The return of `Loop::wait_with` or the next iteration of `run`, then `Loop::run_ready`: `pop_next`, the lazy `hold_core_wakes` on a task that may hold with another runnable behind it, the drop of the hold before a task whose `may_hold` is false, and the task's first `Driven::turn` | `core_wake_end_of_pass_coalesces_two_connections_into_one_wake`; `core_wake_flushes_before_slow_turn_runs`, `custom_clock_plain_task_does_not_deadlock_waiting_for_held_wake` (`net.rs`), `core_wake_flushes_before_tls_handshake_turn_runs` (`net/tls.rs`) |
+| `ReactorEndPass` | `MWakeHold` | `drop(core_hold)` at the end of `Loop::run_ready` (`CoreWakeHold` drop, `flush_core_wakes`) | `core_wake_flushes_before_wait_with_enters_unbounded_sleep`; `core_wake_end_of_pass_coalesces_two_connections_into_one_wake` |
+| `ReactorIdleSleep` | `MWakeHold` | `Loop::wait_with` after `run_ready` in `run`; test builds assert `!has_held_core_wakes()` there | `core_wake_flushes_before_wait_with_enters_unbounded_sleep` |
+| `ReactorTurn`, `ReactorAfterTurn` | `MWakeHold` | A further `Driven::turn` of a plain task in the `TURNS` loop of `Loop::run_ready` (or its first, after a flush): a lane push, then the flush `if may_hold && turn == 0` before a second turn; an `Err` drops the hold before `retire` | `interrupted_plain_reads_yield_across_turns_and_flush_core_wake`; `core_wake_mid_pass_retire_and_panic_flush_before_finish_completes` |
+| `ReactorMark`, `ReactorPush` | `MWakeHold` | `ConnCore::mark_active`: the swap of `activity`, then `ConnCore::buffer_core_wake` under `HOLDING_CORE_WAKES`, otherwise `ReadyQueue::push` | `core_wake_panic_unwind_flushes_and_clears_hold` (an id and a wake held, then an unheld mark that pushes and wakes at once) |
+| `ReactorSwap`, `ReactorNotify` | `MWakeHold` | `Wake::wake` of an unheld `ConnCore::mark_active` | `core_wake_panic_unwind_flushes_and_clears_hold` |
+| `FlushIds`, `FlushSwap`, `FlushNotify` | `MWakeHold` | `flush_core_wakes`: `ReadyQueue::push_batch` of every held id, then `Wake::wake` of each held wake | `core_wake_end_of_pass_coalesces_two_connections_into_one_wake` (two ids, one wake); `core_wake_test_visible_rest_follows_batch_flush`; the order of the push and the wake has no deterministic replay |
+| `ReactorRetire`, `ReactorFinished` | `MWakeHold` | `retire`: `task.finish` publishes the terminal fact unheld, then `finished.store(true)` | `core_wake_mid_pass_retire_and_panic_flush_before_finish_completes` |
+| `CoordDrainQueue` | `MWakeHold` | `ReadyQueue::drain_into` in `Runtime::connections_at` | `core_wake_end_of_pass_coalesces_two_connections_into_one_wake` (the test drains as the coordinator does) |
+| `CoordTakeActivity`, `CoordDrainLane` | `MWakeHold` | `Connection::take_activity` of each listed peer, then the drain of its lanes, in `Runtime::connections_at` | No test of this model; the coordinator's loop is exercised by the runtime suites |
+| `CoordCheck`, `CoordRelock` | `MWakeHold` | `Wake::wait`, as `ConsumerLock`/`ConsumerCheck`/`ConsumerRelock` of `MWake` | `a_signal_from_another_thread_ends_the_wait_early` (`wake.rs`) |
+| `Quiescent` | all four | The end of a run of the model | Not an action of the code |
 
 The sidecars list under `replays` only tests that exist in the files they
 name. The interleavings that lose a wake-up are not replayed by any
