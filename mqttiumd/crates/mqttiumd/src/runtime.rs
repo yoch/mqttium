@@ -2240,7 +2240,7 @@ impl Runtime<'_> {
     /// (`scalar_deadlines`), and the tick while it applies.
     fn wait_until(&self, now: Instant) -> Option<Instant> {
         let due = [
-            self.timers.values().min().copied(),
+            self.timers_due(now),
             self.peer_deadlines.earliest(),
             self.session_wait_until(now),
             self.counters_due,
@@ -2253,6 +2253,36 @@ impl Runtime<'_> {
             (Some(due), Some(ticked)) => Some(due.min(ticked)),
             (due, ticked) => due.or(ticked),
         }
+    }
+
+    /// The earliest instant of a core deadline a pass can queue: a token
+    /// already due at `now` whose lane has no room for it stays among the
+    /// timers and waits for that room, not for its past instant. The room
+    /// comes when one of the deadline inputs queued leaves its lane, by a
+    /// step that makes the pass productive, so that the next pass queues
+    /// the token (`due_deadlines_at`).
+    fn timers_due(&self, now: Instant) -> Option<Instant> {
+        let earliest = self.timers.values().min().copied()?;
+        if earliest > now {
+            return Some(earliest);
+        }
+        let ordinary_full = self.ordinary_deadline_count() >= DEADLINE_INPUTS;
+        let control_full = self.control_room() == 0;
+        self.timers
+            .iter()
+            .filter(|&(&token, &at)| {
+                at > now
+                    || !if self.maintenance_input(&Input::Deadline {
+                        token,
+                        now: LogicalTime::new(0),
+                    }) {
+                        control_full
+                    } else {
+                        ordinary_full
+                    }
+            })
+            .map(|(_, at)| *at)
+            .min()
     }
 
     /// The instant a wait after a pass at `now` ends for the detached
