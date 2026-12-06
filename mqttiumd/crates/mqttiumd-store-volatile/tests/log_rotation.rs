@@ -129,6 +129,9 @@ struct Script {
     crash_at: Option<(RotationPoint, u32)>,
     /// `(point, from, to)`: copies `from` to `to` when `point` passes.
     copy_at: Vec<(RotationPoint, PathBuf, PathBuf)>,
+    /// `(point, path)`: replaces the file named `path` by a copy of it, a
+    /// file of its own, when `point` passes.
+    replace_at: Vec<(RotationPoint, PathBuf)>,
     /// Every point passed, in order.
     seen: Vec<RotationPoint>,
 }
@@ -148,6 +151,11 @@ fn hook(script: &Arc<Mutex<Script>>) -> RotationHook {
             .collect();
         for (from, to) in copies {
             std::fs::copy(&from, &to).expect("copy at a point");
+        }
+        for (_, path) in s.replace_at.iter().filter(|(p, _)| *p == point) {
+            let copy = suffixed(path, ".replacement");
+            std::fs::copy(path, &copy).expect("copy at a point");
+            std::fs::rename(&copy, path).expect("replace at a point");
         }
         if let Some((at, skip)) = s.crash_at.as_mut()
             && *at == point
@@ -740,6 +748,42 @@ fn temporary_files_left_by_a_crash_are_removed_at_open_under_the_lease() {
     drop(store);
     drop(crashed.open().unwrap());
     assert!(!late.exists());
+}
+
+/// A promotion reported done is verified: when `.mlog` does not name the
+/// file the store appends to after the rename (replaced from outside at
+/// that moment), the frames acknowledged since the checkpoint, and every
+/// later one, must not go to a file no name leads to. The store
+/// checkpoints its whole state and roots a fresh log there; a reopen
+/// gives back every acknowledged write.
+#[test]
+fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("promoted-elsewhere", &script);
+    script.lock().unwrap().replace_at = vec![(RotationPoint::PromotedRenamed, run.wal())];
+    run.step_until(|_| {
+        script
+            .lock()
+            .unwrap()
+            .seen
+            .contains(&RotationPoint::PromotedRenamed)
+    });
+    script.lock().unwrap().replace_at.clear();
+    // One write, before any later rotation would check the name again.
+    let rotations = run.world.store.checkpoint_stats().rotations;
+    assert_eq!(run.step(), Ok(true));
+    assert_eq!(run.world.store.checkpoint_stats().rotations, rotations);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("a promotion whose name was replaced");
 }
 
 /// A set of files no step of the store leaves is refused, and kept.
