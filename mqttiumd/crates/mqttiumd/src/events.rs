@@ -1053,7 +1053,8 @@ mod tests {
 /// never times out: a count left with neither a signal nor a summary owed
 /// is a deadlock, which Loom reports. The coordinator ends only when every
 /// count was written once, under its own kind, before it joins the
-/// producers. Loom models two fast counters (`FAST_SLOTS`).
+/// producers. Loom models two fast counters (`FAST_SLOTS`). The hand-off
+/// harnesses bound the preemptions of a schedule (`PREEMPTIONS`).
 #[cfg(all(loom, test))]
 mod loom_tests {
     use super::*;
@@ -1087,6 +1088,27 @@ mod loom_tests {
         events.tallies.planted.store(planted, Ordering::Relaxed);
         events.notify(wake);
         events
+    }
+
+    /// The preemptions a hand-off schedule may take. Three threads, two
+    /// of them signalling through the `Wake`'s lock and condvar, do not
+    /// finish an unbounded search in the suite's time; every planted
+    /// omission is found within this bound.
+    const PREEMPTIONS: usize = 5;
+
+    /// `model` with at most `PREEMPTIONS` preemptions per schedule.
+    fn bounded_model<F>(f: F)
+    where
+        F: Fn() + Sync + Send + 'static,
+    {
+        let mut builder = loom::model::Builder::new();
+        builder.max_permutations = None;
+        builder.max_duration = None;
+        builder.preemption_bound = Some(PREEMPTIONS);
+        builder.checkpoint_file = None;
+        builder.checkpoint_interval = 20_000;
+        builder.max_branches = 1_000;
+        builder.check(f);
     }
 
     /// The coordinator from a pass that owes the summary (`owed`), until
@@ -1128,7 +1150,7 @@ mod loom_tests {
         second: fn(&Events),
         kinds: [&'static str; 3],
     ) {
-        model(move || {
+        bounded_model(move || {
             let wake = Wake::new();
             let events = journal(&wake, planted);
             made(&events);

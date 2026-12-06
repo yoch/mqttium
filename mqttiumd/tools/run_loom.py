@@ -117,6 +117,11 @@ def loom_env() -> dict[str, str]:
     existing = env.get("RUSTFLAGS", "").strip()
     if "--cfg loom" not in existing:
         env["RUSTFLAGS"] = f"{existing} --cfg loom".strip()
+    # Optimised harnesses, with every assertion and overflow check kept: the
+    # schedule space explored is the same.
+    env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "3"
+    env["CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"] = "true"
+    env["CARGO_PROFILE_TEST_OVERFLOW_CHECKS"] = "true"
     return env
 
 
