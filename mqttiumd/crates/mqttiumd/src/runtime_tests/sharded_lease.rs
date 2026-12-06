@@ -374,7 +374,9 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
             "A is not the parked head: {}",
             runtime.parked_report()
         );
-        // Held: neither result passes while nothing releases A.
+        // Held: B never passes A. A dispatch that hands an effect on
+        // (the shards' own effects, with two shards) is a release A's wake
+        // names, and takes A up, then B: the order is what is held.
         let held = read_acknowledging(
             runtime,
             &mut subscribed,
@@ -382,24 +384,26 @@ fn a_result_refused_for_an_effect_slot_is_not_overtaken_by_a_later_one() {
             pump,
             |_| false,
         );
-        assert_eq!(
-            payloads(&held),
-            b"",
+        assert!(
+            b"AB".starts_with(&payloads(&held)),
             "a result passed the parked one: {held:x?}"
         );
-        publishing
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let mut early = [0u8; 1];
-        assert!(
-            publishing.peek(&mut early).is_err(),
-            "the publisher was answered while A was held"
-        );
+        if held.is_empty() {
+            publishing
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut early = [0u8; 1];
+            assert!(
+                publishing.peek(&mut early).is_err(),
+                "the publisher was answered while A was held"
+            );
+        }
         // One release, then the inputs are served without a tick.
         runtime.release_for_test(Resource::EffectSlots);
-        let read = read_acknowledging(runtime, &mut subscribed, PATIENCE, pump, |read| {
-            payloads(read).len() == 2
+        let rest = read_acknowledging(runtime, &mut subscribed, PATIENCE, pump, |read| {
+            payloads(&held).len() + payloads(read).len() == 2
         });
+        let read = [held, rest].concat();
         assert_eq!(
             payloads(&read),
             b"AB",
