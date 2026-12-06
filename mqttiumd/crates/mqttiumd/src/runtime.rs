@@ -1086,41 +1086,6 @@ impl std::fmt::Debug for PendingPeers {
     }
 }
 
-/// The core's deadlines by token (`Effect::ArmDeadline`), with the clock
-/// reading a deadline armed now counts from: the pass's while one runs
-/// (`Runtime::turn_at`), a fresh one outside a pass.
-#[derive(Default)]
-struct CoreTimers {
-    due: BTreeMap<DeadlineToken, Instant>,
-    pass_now: Option<Instant>,
-}
-
-impl CoreTimers {
-    /// The instant a deadline armed now counts from. In a pass, its
-    /// reading: no later than a fresh one by the time the pass has run, as
-    /// for every check the pass makes (`Runtime::clock_now`).
-    #[inline]
-    fn now(&self) -> Instant {
-        self.pass_now.unwrap_or_else(crate::mono::now)
-    }
-}
-
-impl std::ops::Deref for CoreTimers {
-    type Target = BTreeMap<DeadlineToken, Instant>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.due
-    }
-}
-
-impl std::ops::DerefMut for CoreTimers {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.due
-    }
-}
-
 impl IntoIterator for PeerTable {
     type Item = (ConnectionGeneration, Peer);
     type IntoIter = std::iter::Flatten<std::vec::IntoIter<Option<(ConnectionGeneration, Peer)>>>;
@@ -1334,7 +1299,7 @@ struct Runtime<'a> {
     /// run, whose steps of the core are recorded.
     #[cfg(feature = "model-trace")]
     takeover_trace: Option<TakeoverTrace>,
-    timers: CoreTimers,
+    timers: BTreeMap<DeadlineToken, Instant>,
     inflight: ScopedSeqMap<EffectId, OperationId>,
     /// Subset of `inflight` ordinary-lane commands that depend on or mutate
     /// `route_revision` or target session presence; control-lane lifecycle and
@@ -1728,11 +1693,9 @@ impl Runtime<'_> {
     /// reuses it for its own interval checks.
     fn turn_at(&mut self, now: Instant) -> Result<(), Failure> {
         self.pass_now = Some(now);
-        self.timers.pass_now = Some(now);
         let before = self.progress;
         let turned = self.turn_from(now).and_then(|()| self.counters_at(now));
         self.pass_now = None;
-        self.timers.pass_now = None;
         if self.progress != before {
             self.forget_refusals();
         }
@@ -9372,7 +9335,7 @@ struct Sink<'a, 'b> {
     emission_barriers: &'a mut VecDeque<HeldEmission>,
     #[cfg(feature = "test-hooks")]
     releasing_qos0: bool,
-    timers: &'a mut CoreTimers,
+    timers: &'a mut BTreeMap<DeadlineToken, Instant>,
     inputs: &'a mut Ordered,
     queued_work_sessions: &'a mut FlatSet<SessionId>,
     terminal_inputs: &'a mut Lane,

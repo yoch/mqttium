@@ -330,7 +330,7 @@ fn with_runtime_at(
         selection_trace: None,
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
-        timers: CoreTimers::default(),
+        timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
@@ -10951,7 +10951,7 @@ fn direct_runtime<'a>(
         selection_trace: None,
         #[cfg(feature = "model-trace")]
         takeover_trace: None,
-        timers: CoreTimers::default(),
+        timers: BTreeMap::new(),
         inflight: ScopedSeqMap::new(),
         inflight_route_ops: ScopedSeqMap::new(),
         lifecycle_inflight: BTreeMap::new(),
