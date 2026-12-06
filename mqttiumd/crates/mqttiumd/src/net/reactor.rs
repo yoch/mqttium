@@ -1442,8 +1442,9 @@ pub(crate) fn inline_has_work() -> bool {
     })
 }
 
-/// The owner's one wait per pass: `epoll_wait` for at most `timeout` (and
-/// until the earliest deadline of its tasks, if one is earlier), at once when a task is ready, a
+/// The owner's one wait per pass: `epoll_wait` until `until` at most (and
+/// until the earliest deadline of its tasks, if one is earlier; `None` for
+/// no bound of its own), at once when a task is ready, a
 /// message is queued or its `Wake` is signalled. The signal is consumed. Returns the clock
 /// read after the poll, the clock of the pass that follows.
 ///
@@ -1458,16 +1459,16 @@ pub(crate) fn inline_has_work() -> bool {
 /// An unrecoverable poll error ends the loop as it ends a reactor thread
 /// (SO7): its tasks are finished, the owner gives the loop up, a later
 /// registration is refused (`Shared::leave`), and the error is returned.
-pub(crate) fn inline_wait(timeout: Duration) -> io::Result<Instant> {
+pub(crate) fn inline_wait(until: Option<Instant>) -> io::Result<Instant> {
     OWNED.with(|owned| {
         let mut guard = owned.borrow_mut();
         let Some(state) = guard.as_mut() else {
             return Err(io::Error::other("the single-owner loop is not installed"));
         };
-        // An instant from here on: what follows (the queue's lock in
-        // `Shared::sleep`) takes from the bound, it does not add to it.
-        let bound = Instant::now().checked_add(timeout);
-        let deadline = match (bound, state.lp.deadline()) {
+        // An instant: what precedes the poll (the queue's lock in
+        // `Shared::sleep`, a descheduling of the owner before the call)
+        // takes from the bound, it does not add to it.
+        let deadline = match (until, state.lp.deadline()) {
             (Some(bound), Some(own)) => Some(bound.min(own)),
             (bound, own) => bound.or(own),
         };
@@ -1493,7 +1494,7 @@ pub(crate) fn inline_wait(timeout: Duration) -> io::Result<Instant> {
 pub(crate) fn pause(duration: Duration) {
     if inline_installed() {
         let _ = inline_drive(&inline_pass_start(Instant::now()));
-        let _ = inline_wait(duration);
+        let _ = inline_wait(Instant::now().checked_add(duration));
         let _ = inline_drive(&inline_pass_start(Instant::now()));
     } else {
         thread::sleep(duration);
@@ -1544,7 +1545,7 @@ impl InlinePool {
     /// the earliest deadline of its tasks, then its tasks within the pass
     /// budget.
     pub(crate) fn pass(&self, bound: Duration) {
-        let now = inline_wait(bound).expect("the owner's poll");
+        let now = inline_wait(Instant::now().checked_add(bound)).expect("the owner's poll");
         let _ = inline_drive(&inline_pass_start(now));
     }
 }
@@ -2255,7 +2256,7 @@ mod tests {
             (peer, link, ended)
         };
         let pass = || {
-            let _ = inline_wait(Duration::ZERO);
+            let _ = inline_wait(Some(Instant::now()));
             let _ = inline_drive(&inline_pass_start(Instant::now()));
         };
         let (first, _, first_ended) = task(&shared);
@@ -2270,7 +2271,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         FAIL_POLL.with(|fail| fail.set(true));
-        let _ = inline_wait(Duration::ZERO);
+        let _ = inline_wait(Some(Instant::now()));
         assert_eq!(second_ended.try_recv(), Ok("reactor_poll"));
         let (_third, third_link, third_ended) = task(&shared);
         let _ = inline_drive(&inline_pass_start(Instant::now()));
@@ -2580,7 +2581,7 @@ mod tests {
         });
         is_locked.recv().unwrap();
         let started = Instant::now();
-        let waited = inline_wait(BOUND).map(|_| started.elapsed());
+        let waited = inline_wait(started.checked_add(BOUND)).map(|_| started.elapsed());
         holder.join().unwrap();
         OWNED.with(|owned| owned.borrow_mut().take());
         let waited = waited.unwrap();
@@ -2621,7 +2622,8 @@ mod tests {
             })
         };
         let started = Instant::now();
-        let waited = inline_wait(Duration::from_secs(30)).map(|_| started.elapsed());
+        let waited =
+            inline_wait(started.checked_add(Duration::from_secs(30))).map(|_| started.elapsed());
         raiser.join().unwrap();
         OWNED.with(|owned| owned.borrow_mut().take());
         assert!(cancel.load(Ordering::SeqCst));
