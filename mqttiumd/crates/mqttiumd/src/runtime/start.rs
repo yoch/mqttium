@@ -1478,8 +1478,15 @@ pub(super) fn run_inner_with(
         p.io.close();
         runtime.retiring.push(p.io);
     }
+    // The boot-time timer's task ends at its loop's next turn: in the
+    // single-owner mode, a drive below, before the thread that owns the
+    // loop returns to the caller.
+    runtime.session_deadlines.retire_boot_timer();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while runtime.retiring.iter().any(|p| !p.is_finished()) && Instant::now() < deadline {
+    while (runtime.retiring.iter().any(|p| !p.is_finished())
+        || !runtime.session_deadlines.boot_timer_released())
+        && Instant::now() < deadline
+    {
         // The single-owner mode drives the closing transports meanwhile.
         crate::net::pause(Duration::from_millis(2));
     }
