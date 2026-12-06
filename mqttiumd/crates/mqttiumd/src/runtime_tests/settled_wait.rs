@@ -637,3 +637,49 @@ fn a_refused_lifecycle_result_does_not_mark_the_ordinary_lane_tried() {
         );
     });
 }
+
+/// A lifecycle answer of the store for an operation no longer known, as the
+/// writer returns it. Tests.
+fn stale_lifecycle_answer(sequence: u64) -> ControlResponse {
+    ControlResponse::Lifecycle {
+        effect: EffectId {
+            epoch: RunEpoch::new(1),
+            owner: LogicalOwnerId::new(0),
+            sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX - sequence),
+        },
+        operation: OperationId::new(
+            mqttiumd_contract::ids::StoreIncarnation::new(u64::MAX),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(0),
+            mqttiumd_contract::ids::OperationSeq::new(u64::MAX - sequence),
+        ),
+        reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+    }
+}
+
+/// Two answers of the store behind a control lane full of refused inputs:
+/// the first queued makes every input of the lane untried again, and the
+/// read of the second waits for room instead of failing the run after
+/// taking it. Each read is admitted against the room left at that read.
+#[test]
+fn two_answers_behind_a_full_refused_control_lane_are_read_without_a_fault() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        for _ in 0..crate::writer::CONTROL_QUEUE {
+            runtime.control_inputs.refuse_back(Input::DiscoverWills);
+        }
+        let StoreHandle::Direct(direct) = &mut runtime.writer else {
+            panic!("a direct store");
+        };
+        direct.push_control_response_for_test(stale_lifecycle_answer(1));
+        direct.push_control_response_for_test(stale_lifecycle_answer(2));
+        let read = runtime.writer_results();
+        let queued = runtime.control_inputs.len();
+        runtime.control_inputs.clear();
+        let StoreHandle::Direct(direct) = &mut runtime.writer else {
+            unreachable!()
+        };
+        while direct.try_recv_control().is_ok() {}
+        assert!(read.is_ok(), "{read:?} with {queued} control inputs");
+    });
+}
