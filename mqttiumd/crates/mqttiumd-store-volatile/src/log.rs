@@ -696,6 +696,10 @@ pub struct LogStore {
     footer_key: FooterKey,
     wal_len: u64,
     wal_alloc_len: u64,
+    /// The cut of the file back to `wal_len` failed: bytes of a frame that
+    /// was not committed may lie past it. Cleared once the file is cut, or
+    /// zero-filled from `wal_len` by `ensure_preallocated`.
+    cut_pending: bool,
     checkpoint_bytes: u64,
     policy: Option<StoragePolicy>,
     sqlite_settings: Option<Settings>,
@@ -824,6 +828,7 @@ impl LogStore {
                 footer_key,
                 wal_len: WAL_HEADER_LEN,
                 wal_alloc_len: WAL_HEADER_LEN,
+                cut_pending: false,
                 checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
                 policy,
                 sqlite_settings: None,
@@ -966,6 +971,7 @@ impl LogStore {
             footer_key,
             wal_len,
             wal_alloc_len,
+            cut_pending: false,
             checkpoint_bytes: DEFAULT_CHECKPOINT_BYTES,
             policy,
             sqlite_settings: Some(settings),
@@ -1111,6 +1117,18 @@ impl LogStore {
                 self.stalled = true;
                 return Err(OpenError::Corrupt);
             }
+        }
+        // The sealed segment must end at `R1` for recovery: a frame that was
+        // not committed and that a failed cut left past the end is cut
+        // first, durably, or the rotation is refused.
+        if self.cut_pending {
+            self.points
+                .pass(RotationPoint::FrameCut)
+                .and_then(|()| self.wal.set_len(self.wal_len))
+                .and_then(|()| self.wal.sync_all())
+                .map_err(OpenError::WriterLock)?;
+            self.cut_pending = false;
+            self.wal_alloc_len = self.wal_len;
         }
         let state = self.store.snapshot().map_err(OpenError::Read)?;
         self.points
@@ -1499,6 +1517,7 @@ impl LogStore {
             self.footer_key = footer_key;
             self.wal_len = WAL_HEADER_LEN;
             self.wal_alloc_len = WAL_HEADER_LEN;
+            self.cut_pending = false;
             self.wal_base_rev = revision;
             self.compact_at = self.checkpoint_bytes;
             self.repair = None;
@@ -1530,6 +1549,7 @@ impl LogStore {
         }
         self.wal.sync_all()?;
         self.wal_alloc_len = target;
+        self.cut_pending = false;
         Ok(())
     }
 
@@ -1674,13 +1694,15 @@ impl LogStore {
 
     /// Ends the log at `prev_len`. The cut of the file is an attempt: what
     /// it leaves is beyond the allocated length, and `ensure_preallocated`
-    /// zero-fills it before another frame is written.
+    /// zero-fills it before another frame is written; a rotation cuts it
+    /// again before the seal (`cut_pending`).
     fn rollback_wal_to(&mut self, prev_len: u64) {
-        let _ = self
+        self.cut_pending = self
             .points
             .pass(RotationPoint::FrameCut)
             .and_then(|()| self.wal.set_len(prev_len))
-            .and_then(|()| self.wal.sync_all());
+            .and_then(|()| self.wal.sync_all())
+            .is_err();
         self.wal_len = prev_len;
         self.wal_alloc_len = prev_len;
     }
