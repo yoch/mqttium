@@ -208,3 +208,87 @@ fn the_oracle_catches_an_omission_hidden_behind_an_earlier_obligation() {
         THROTTLES_MAINTENANCE_IN_TESTS.with(|t| t.set(false));
     });
 }
+
+/// An answer of the store, prepaid by its permit, for an operation no
+/// longer known.
+fn prepaid_answer() -> Input {
+    Input::StoreResult {
+        effect: EffectId {
+            epoch: RunEpoch::new(1),
+            owner: LogicalOwnerId::new(0),
+            sequence: mqttiumd_contract::ids::EffectSeq::new(u64::MAX),
+        },
+        operation: OperationId::new(
+            mqttiumd_contract::ids::StoreIncarnation::new(u64::MAX),
+            RunEpoch::new(1),
+            LogicalOwnerId::new(0),
+            mqttiumd_contract::ids::OperationSeq::new(u64::MAX),
+        ),
+        reply: StoreReply::Outcome(StoreOutcome::PendingOrUnknown),
+    }
+}
+
+/// A control lane of `CONTROL_QUEUE` untried inputs, one of them an answer
+/// of the store, which holds the room its permit reserved: the other
+/// controls leave one place, so receipt maintenance and the Will
+/// discovery are each owed, and the oracle, counting the same room, agrees
+/// with the wait.
+#[test]
+fn the_oracle_leaves_prepaid_answers_out_of_the_control_room() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        let _skips = SkipsEmptySweeps::on();
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, mut client) = peer(runtime);
+        let connect = codec::Connect {
+            keep_alive: 0,
+            will: Some(mqttiumd_contract::will::WillSpec {
+                retain: false,
+                topic: SharedBytes::copy_from(b"will", 1024).unwrap(),
+                payload: SharedBytes::copy_from(b"gone", 1024).unwrap(),
+            }),
+            ..connect_packet(b"oracle-prepaid")
+        };
+        runtime.connect(generation, connect).unwrap();
+        until(runtime, |r| r.session_requests.is_empty());
+        assert_eq!(read_frame(&mut client).0, 0x20);
+        rest(runtime, &clock);
+        let now = clock.now();
+        // Receipt maintenance owed, beside untried Will discoveries.
+        runtime.maintenance_needed = true;
+        for _ in 1..crate::writer::CONTROL_QUEUE {
+            runtime.control_inputs.push_back(Input::DiscoverWills);
+        }
+        runtime.control_inputs.push_back(prepaid_answer());
+        let maintenance = runtime.control_room() == 1 && runtime.maintenance_due(now).is_some();
+        let maintenance_checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.idle_until(now);
+        }));
+        runtime.control_inputs.clear();
+        runtime.maintenance_needed = false;
+        // The Will discovery owed, beside untried maintenance inputs.
+        runtime.last_will_scan = now - Duration::from_millis(40);
+        runtime.close(generation, "test_close").unwrap();
+        owe_will_discovery(runtime, &clock);
+        runtime.maintenance_needed = false;
+        for _ in 1..crate::writer::CONTROL_QUEUE {
+            runtime.control_inputs.push_back(Input::MaintainReceipts);
+        }
+        runtime.control_inputs.push_back(prepaid_answer());
+        let discovery = runtime.control_room() == 1 && runtime.owner.will_discovery_owed();
+        let discovery_checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.idle_until(now);
+        }));
+        runtime.control_inputs.clear();
+        assert!(maintenance, "the mixed lane owes no maintenance");
+        assert!(
+            maintenance_checked.is_ok(),
+            "the oracle omits the maintenance the mixed lane admits"
+        );
+        assert!(discovery, "the mixed lane owes no Will discovery");
+        assert!(
+            discovery_checked.is_ok(),
+            "the oracle omits the Will discovery the mixed lane admits"
+        );
+    });
+}
