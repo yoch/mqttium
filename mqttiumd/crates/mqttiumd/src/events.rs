@@ -920,6 +920,50 @@ mod tests {
         assert_eq!(read(&path).iter().map(sequence).collect::<Vec<_>>(), [1, 2]);
     }
 
+    /// A record that fits the budget at its sequence number but, once a
+    /// rotation took that number for its marker, no longer fits at the next
+    /// one (one more digit) is refused before the rotation: both files stay
+    /// as they were, the record is lost, and the next record takes the
+    /// number the refused one would have had.
+    #[test]
+    fn a_record_over_the_budget_after_rotation_is_refused_before_it() {
+        let directory = Directory::new();
+        let path = directory.0.join("events.jsonl");
+        let previous = directory.0.join("events.jsonl.previous");
+        let events = Events::open(&path).unwrap();
+        events.emit("starting", json!({})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let pid = std::process::id();
+        let padded = |length: usize| json!({"details":{"pad":"x".repeat(length)}});
+        let mut buffer = Vec::new();
+        // The padding whose record is exactly the budget at sequence 9 999.
+        let length = (0..MAX_RECORD)
+            .find(|&length| {
+                let fields = padded(length);
+                let map = fields.as_object().unwrap();
+                event_bytes(&mut buffer, 9_999, "starting", pid, &|line| {
+                    line.members(map).unwrap();
+                })
+                .is_ok_and(|()| buffer.len() == MAX_RECORD)
+            })
+            .unwrap();
+        {
+            let mut log = events.log.lock().unwrap();
+            log.seq = 9_998;
+            // The record does not fit in the current file: it rotates.
+            log.bytes = MAX_LOG - MAX_RECORD + 1;
+        }
+        assert!(events.emit("starting", padded(length)).is_err());
+        assert!(events.lost_records());
+        assert!(!previous.exists(), "no rotation for a refused record");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        events.emit("stopped", json!({})).unwrap();
+        let rows = read(&path);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["kind"], "stopped");
+        assert_eq!(sequence(&rows[1]), 9_999);
+    }
+
     #[test]
     fn the_operations_level_keeps_lifecycle_records_and_counts_the_rest() {
         let directory = Directory::new();
