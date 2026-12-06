@@ -107,6 +107,9 @@ enum Boot {
     /// The clock is not `CLOCK_BOOTTIME`, or its timer could not be
     /// created, armed or read.
     Unavailable,
+    /// Retired at the end of the run: the timer is released when its task
+    /// ends, at its loop's next turn (`SessionDeadlines::retire_boot_timer`).
+    Retired(std::sync::Weak<TimerShared>),
 }
 
 impl SessionDeadlines {
@@ -244,6 +247,25 @@ impl SessionDeadlines {
         match timer.arm(target) {
             Ok(()) => timer.armed = Some(earliest),
             Err(_) => self.boot = Boot::Unavailable,
+        }
+    }
+
+    /// Retires the boot-time timer at the end of the run: no deadline is
+    /// waited for any more, and its task ends at its loop's next turn,
+    /// which releases the timer (`boot_timer_released`).
+    pub(super) fn retire_boot_timer(&mut self) {
+        if let Boot::Open(timer) = std::mem::replace(&mut self.boot, Boot::Unavailable) {
+            self.boot = Boot::Retired(Arc::downgrade(&timer.shared));
+        }
+    }
+
+    /// Whether no boot-time timer is held any more: none was opened, or
+    /// the task of the one retired ended and released it.
+    pub(super) fn boot_timer_released(&self) -> bool {
+        match &self.boot {
+            Boot::Open(_) => false,
+            Boot::Retired(shared) => shared.strong_count() == 0,
+            Boot::Unopened | Boot::Unavailable => true,
         }
     }
 
