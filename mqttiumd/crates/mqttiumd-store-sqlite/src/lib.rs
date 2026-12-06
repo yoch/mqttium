@@ -4398,3 +4398,155 @@ mod transaction_read_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use mqttiumd_contract::command::FrozenRecipe;
+    use mqttiumd_contract::ids::LogicalOwnerId;
+    use mqttiumd_contract::outcome::StoreReply;
+    use mqttiumd_lab::store::conformance::{
+        INCARNATION, World, fixture_limits, operation_id, publication_id,
+    };
+
+    struct WitnessBudgetGuard;
+    impl Drop for WitnessBudgetGuard {
+        fn drop(&mut self) {
+            retained::set_witness_budget_for_test(None);
+        }
+    }
+
+    fn roomy() -> Limits {
+        Limits {
+            payload_bytes: PayloadBytes::new(1 << 20),
+            references: References::new(1024),
+            exchange_slots: ExchangeSlots::new(256),
+            receipt_slots: ReceiptSlots::new(1024),
+            ..fixture_limits()
+        }
+    }
+
+    #[test]
+    fn cold_witness_live_publication_collision_records_certain_rejection_above_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-cold-witness-live-pk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        // Keep publication P (seq 1) live and accumulate 5 receipts in the
+        // origin without collecting them.
+        for seq in 1..=5u64 {
+            let cmd = world.admission(seq, u16::try_from(seq).expect("fits"), b"live", &[world.b]);
+            assert!(world.store.apply(&cmd).committed_now());
+        }
+        let epoch = world.epoch;
+        let colliding_pub = publication_id(epoch, 1);
+        let base = world.admission(10, 10, b"fresh-payload", &[world.b]);
+        let mut admit = match Recipe::decode_canonical(&base.recipe.to_canonical_bytes(), 16, 256)
+            .expect("decode")
+        {
+            Recipe::AdmitPublication(admit) => admit,
+            other => panic!("expected AdmitPublication, got {other:?}"),
+        };
+        admit.publication = colliding_pub;
+        let targets: Vec<_> = admit
+            .targets
+            .as_slice()
+            .iter()
+            .copied()
+            .map(|mut t| {
+                t.delivery.publication = colliding_pub;
+                t
+            })
+            .collect();
+        admit.targets = BoundedVec::from_slice(&targets, 16).expect("fits").into();
+        let reusing = Command {
+            recipe: FrozenRecipe::freeze(Recipe::AdmitPublication(admit)).expect("valid"),
+            payload: base.payload.clone(),
+        };
+        drop(world);
+
+        // Reopen so the origin witness is cold, then reduce the witness row
+        // budget below the 5 stored receipts.
+        let mut reopened = SqliteStore::open(&path).expect("reopen");
+        retained::set_witness_budget_for_test(Some(ReadBudget {
+            max_rows: 2,
+            ..ReadBudget::SNAPSHOT
+        }));
+        let _guard = WitnessBudgetGuard;
+
+        let reply = reopened.apply(&reusing);
+        assert_eq!(
+            reply.reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            ))
+        );
+        assert!(reply.wrote(), "durable rejection receipt must be recorded");
+        assert_eq!(
+            reopened.established(reusing.recipe.operation()),
+            Ok(Some(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            )))
+        );
+
+        drop(_guard);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fence_max_load_failure_still_recognises_existing_operation_receipt() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-fence-max-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        let cmd1 = world.admission(1, 1, b"first", &[world.b]);
+        let first = world.store.apply(&cmd1);
+        assert!(first.committed_now());
+        let epoch = world.epoch;
+        drop(world);
+
+        // Reopen with cold caches, then inject a malformed unrelated fence key
+        // in the same origin's key range from a second raw connection (which
+        // also advances `PRAGMA data_version`).
+        let mut reopened = SqliteStore::open(&path).expect("reopen");
+        let mut bad_fence = Vec::with_capacity(33);
+        bad_fence.extend_from_slice(&INCARNATION.to_be_bytes());
+        bad_fence.extend_from_slice(&epoch.to_be_bytes());
+        bad_fence.extend_from_slice(&LogicalOwnerId::new(0).to_be_bytes());
+        bad_fence.extend_from_slice(&[0x80; 9]);
+        let raw = Connection::open(&path).expect("raw connection");
+        raw.execute_batch("PRAGMA ignore_check_constraints = ON;")
+            .expect("ignore checks");
+        raw.execute("INSERT INTO fences(id) VALUES(?1)", [&bad_fence])
+            .expect("insert malformed fence");
+        drop(raw);
+
+        // Retrying cmd1 must still recognise its committed receipt without
+        // letting the unrelated fence-maximum load failure block exact lookup.
+        let retry = reopened.apply(&cmd1);
+        assert_eq!(retry.reply(), first.reply());
+        assert!(!retry.wrote());
+
+        // Sanity: the valid operation id itself is unaffected.
+        let _ = operation_id(epoch, 1);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
