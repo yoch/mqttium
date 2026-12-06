@@ -2438,3 +2438,62 @@ fn log_refuses_a_legacy_v2_whose_first_frame_satisfies_the_keyed_header_check() 
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Two commands of one group that share a fresh operation identifier and
+/// differ in their recipe are each valid against the state before the
+/// group: the first writes, the second is answered `RecipeMismatch`. The
+/// log must hold only what recovery replays as the store answered it: the
+/// store reopens with the first receipt and the second command refused.
+#[test]
+fn log_reopens_after_a_group_whose_members_share_a_fresh_operation_with_different_recipes() {
+    let dir = temp_dir("same-operation");
+    let log_path = dir.join("log.sqlite");
+    let sql_path = dir.join("sql.sqlite");
+    let limits = fixture_limits();
+    let mut log_world = World::with_limits(
+        &|incarnation, lim| {
+            LogStore::open_or_create(&log_path, incarnation, lim, None, false).expect("log")
+        },
+        limits,
+    );
+    let mut sql_world = World::with_limits(
+        &|incarnation, lim| SqliteStore::create(&sql_path, incarnation, lim).expect("sqlite"),
+        limits,
+    );
+    let first = log_world.admission(1, 7, b"alpha", &[log_world.b]);
+    let conflicting = log_world.admission(1, 7, b"another payload", &[log_world.c]);
+    assert_eq!(
+        first.recipe.operation(),
+        conflicting.recipe.operation(),
+        "one operation"
+    );
+    assert_ne!(first.recipe, conflicting.recipe, "two recipes");
+    let log_replies = log_world
+        .store
+        .apply_group(&[&first, &conflicting])
+        .expect("log group");
+    let sql_replies = sql_world
+        .store
+        .apply_group(&[&first, &conflicting])
+        .expect("sqlite group");
+    assert_eq!(log_replies, sql_replies);
+    assert!(log_replies[0].committed_now(), "{:?}", log_replies[0]);
+    let expected = log_world.store.snapshot().expect("the acknowledged state");
+    assert_eq!(sql_world.store.snapshot().expect("sqlite state"), expected);
+    drop(log_world);
+    drop(sql_world);
+
+    let reopened =
+        LogStore::open_or_create(&log_path, StoreIncarnation::new(999), limits, None, true)
+            .expect("the log the store wrote opens again");
+    assert_eq!(reopened.snapshot().expect("recovered"), expected);
+    assert!(
+        matches!(
+            reopened.established(first.recipe.operation()).expect("read"),
+            Some(StoreOutcome::Committed(_))
+        ),
+        "the first receipt is intact"
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
