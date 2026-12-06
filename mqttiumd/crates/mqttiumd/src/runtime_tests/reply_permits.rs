@@ -236,3 +236,27 @@ fn direct_a_lost_persist_is_recovered_by_resolution() {
 fn threaded_a_lost_persist_is_recovered_by_resolution() {
     a_lost_persist_is_recovered_by_resolution(Mode::Threaded);
 }
+
+/// A late answer crossing shutdown: right after the collection released
+/// the refused opens, resolutions asked for by their deadlines are still
+/// unanswered or unread; their answers, late for operations already
+/// settled, reach the owner before the shutdown's control barrier is
+/// answered, and the shutdown completes with no answer left.
+fn a_late_answer_crossing_shutdown_is_disposed_of(mode: Mode) {
+    with_mode(mode, |runtime| {
+        let _clients = released_by_a_real_collection(runtime, mode);
+        let stopped = runtime.shutdown_sessions(Duration::from_secs(10));
+        assert!(stopped.is_ok(), "{mode:?}: shutdown {stopped:?}");
+        assert_eq!(runtime.control_answers(), 0, "{mode:?}: answers left");
+    });
+}
+
+#[test]
+fn direct_a_late_answer_crossing_shutdown_is_disposed_of() {
+    a_late_answer_crossing_shutdown_is_disposed_of(Mode::Direct);
+}
+
+#[test]
+fn threaded_a_late_answer_crossing_shutdown_is_disposed_of() {
+    a_late_answer_crossing_shutdown_is_disposed_of(Mode::Threaded);
+}
