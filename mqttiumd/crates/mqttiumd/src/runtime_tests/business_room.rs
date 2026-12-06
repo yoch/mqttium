@@ -342,10 +342,7 @@ fn the_binding_table_holds_every_connections_window() {
                     publications_of(&frames[index]).len()
                 );
             }
-            assert_eq!(
-                runtime.outgoing_bindings.len(),
-                3 * window
-            );
+            assert_eq!(runtime.outgoing_bindings.len(), 3 * window);
             // A publication past every window waits in the core.
             let [high, low] = (window as u16 + 1).to_be_bytes();
             runtime
@@ -359,10 +356,7 @@ fn the_binding_table_holds_every_connections_window() {
                 "{}",
                 runtime.rest_report()
             );
-            assert_eq!(
-                runtime.outgoing_bindings.len(),
-                3 * window
-            );
+            assert_eq!(runtime.outgoing_bindings.len(), 3 * window);
             // B leaves; its bindings retire with its connection.
             let (old_b, client_b) = clients.remove(1);
             runtime.close(old_b, "test_close").unwrap();
@@ -394,10 +388,7 @@ fn the_binding_table_holds_every_connections_window() {
                 publications_of(f).len() >= window
             });
             assert!(resent, "{} sent again", publications_of(&again).len());
-            assert_eq!(
-                runtime.outgoing_bindings.len(),
-                3 * window
-            );
+            assert_eq!(runtime.outgoing_bindings.len(), 3 * window);
             assert_eq!(
                 runtime
                     .outgoing_bindings
@@ -612,11 +603,11 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(
             let mut frames = Vec::new();
             let mut answered = 0;
             let publish = |runtime: &mut Runtime<'_>,
-                               generation,
-                               client: &mut TcpStream,
-                               frames: &mut Vec<(u8, Vec<u8>)>,
-                               n: u16,
-                               last: u8| {
+                           generation,
+                           client: &mut TcpStream,
+                           frames: &mut Vec<(u8, Vec<u8>)>,
+                           n: u16,
+                           last: u8| {
                 let [high, low] = n.to_be_bytes();
                 runtime
                     .packet(generation, 0x34, vec![0, 1, b'z', high, low, 0, last])
@@ -645,14 +636,15 @@ fn a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(
             };
             // The PUBRECs go through the socket, as with delivery shards
             // they must: the shard holds the bindings they resolve.
-            let answer = |client: &mut TcpStream, frames: &[(u8, Vec<u8>)], answered: &mut usize| {
-                let deliveries = qos2_publications_of(frames);
-                for (id, _) in &deliveries[*answered..] {
-                    let [high, low] = id.to_be_bytes();
-                    client.write_all(&[0x50, 2, high, low]).unwrap();
-                }
-                *answered = deliveries.len();
-            };
+            let answer =
+                |client: &mut TcpStream, frames: &[(u8, Vec<u8>)], answered: &mut usize| {
+                    let deliveries = qos2_publications_of(frames);
+                    for (id, _) in &deliveries[*answered..] {
+                        let [high, low] = id.to_be_bytes();
+                        client.write_all(&[0x50, 2, high, low]).unwrap();
+                    }
+                    *answered = deliveries.len();
+                };
             for n in 1..=window as u16 {
                 publish(runtime, subscriber, &mut client, &mut frames, n, 1);
                 answer(&mut client, &frames, &mut answered);
@@ -721,7 +713,9 @@ fn direct_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication
         Limits::new(1),
         crate::writer::StorageMode::Durable,
         4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
-        |runtime, _| a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime),
+        |runtime, _| {
+            a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime)
+        },
     );
 }
 
@@ -734,7 +728,9 @@ fn sharded_a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publicatio
         4 * u32::from(mqttiumd_core::owner::MAX_OUTGOING_WINDOW),
         TestWriter::Sharded(NonZeroUsize::new(1).unwrap()),
         Hooks::default(),
-        |runtime, _| a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime),
+        |runtime, _| {
+            a_resumed_session_awaiting_pubcomps_still_receives_a_fresh_publication(runtime)
+        },
     );
 }
 
@@ -754,7 +750,6 @@ fn the_binding_table_at_its_bound() {
     assert_eq!(OWNER_DELIVERY_ROWS, 32_768);
     assert!(bytes <= 8 << 20, "{bytes} bytes");
 }
-
 
 /// A CONNACK at the head of the box with no ordinary place left: its work
 /// notification waits with the others for a place (`pending_work`), and the
@@ -817,15 +812,9 @@ fn threaded_a_connack_takes_no_ordinary_place() {
 /// arrive.
 fn a_continuation_takes_no_ordinary_place(mode: Mode) {
     with_mode(mode, |runtime| {
-        let (_, mut subscriber) = super::page_admission::subscriber(
-            runtime,
-            b"continued",
-            8,
-            SessionExpiry::Never,
-            b'k',
-        );
-        let (publisher, _publisher_client) =
-            connected_without_keep_alive(runtime, b"continuing");
+        let (_, mut subscriber) =
+            super::page_admission::subscriber(runtime, b"continued", 8, SessionExpiry::Never, b'k');
+        let (publisher, _publisher_client) = connected_without_keep_alive(runtime, b"continuing");
         runtime
             .packet(publisher, 0x30, vec![0, 1, b'k', 0, b'v'])
             .unwrap();
@@ -889,7 +878,11 @@ fn a_held_answer_keeps_its_charge(mode: Mode) {
             round(runtime, Instant::now());
             thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(runtime.held_results.len(), 1, "{mode:?}: no start answer held");
+        assert_eq!(
+            runtime.held_results.len(),
+            1,
+            "{mode:?}: no start answer held"
+        );
         let first = frames_of(runtime, &mut publisher_client, 0x40, 1);
         for id in 2..=ROOM as u8 + 1 {
             runtime
