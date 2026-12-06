@@ -23,7 +23,7 @@
 //! one of them, so an untried input is never hidden by the removal of a
 //! refused one, and an input removed is never counted again.
 
-use super::Input;
+use super::{Failure, Input};
 use mqttiumd_contract::capacity::CapacityNeed;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -187,27 +187,42 @@ pub(super) struct Releases {
 
 impl Releases {
     #[inline]
-    pub(super) fn receipt(&mut self, site: &'static str) {
-        self.receipts += 1;
+    pub(super) fn receipt(&mut self, site: &'static str) -> Result<(), Failure> {
+        Self::bump(&mut self.receipts)?;
         self.note(site);
+        Ok(())
     }
 
     #[inline]
-    pub(super) fn result(&mut self, site: &'static str) {
-        self.results += 1;
+    pub(super) fn result(&mut self, site: &'static str) -> Result<(), Failure> {
+        Self::bump(&mut self.results)?;
         self.note(site);
+        Ok(())
     }
 
     #[inline]
-    pub(super) fn resource(&mut self, site: &'static str) {
-        self.resources += 1;
+    pub(super) fn resource(&mut self, site: &'static str) -> Result<(), Failure> {
+        Self::bump(&mut self.resources)?;
         self.note(site);
+        Ok(())
     }
 
     #[inline]
-    pub(super) fn effect(&mut self, site: &'static str) {
-        self.effects += 1;
+    pub(super) fn effect(&mut self, site: &'static str) -> Result<(), Failure> {
+        Self::bump(&mut self.effects)?;
         self.note(site);
+        Ok(())
+    }
+
+    /// One more release. A park compares counters with `>`: a counter
+    /// that wrapped would hide every later release from the inputs parked
+    /// before it, so its exhaustion ends the run instead.
+    #[inline]
+    fn bump(counter: &mut u64) -> Result<(), Failure> {
+        *counter = counter
+            .checked_add(1)
+            .ok_or_else(|| Failure::plain("release_counter_exhausted"))?;
+        Ok(())
     }
 
     #[inline]

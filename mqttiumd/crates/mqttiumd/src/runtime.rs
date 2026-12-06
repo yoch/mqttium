@@ -1953,11 +1953,12 @@ impl Runtime<'_> {
         match resource {
             Resource::ReceiptSlots => self.releases.receipt("test"),
             Resource::ExchangeSlots | Resource::PayloadBytes | Resource::Reservations => {
-                self.releases.resource("test");
+                self.releases.resource("test")
             }
             Resource::EffectSlots => self.releases.effect("test"),
             _ => self.releases.result("test"),
         }
+        .expect("a release counter of a test");
         self.wake.wake();
     }
 
@@ -4006,7 +4007,7 @@ impl Runtime<'_> {
                 || (self.owner.last_step_may_unblock_work()
                     && self.owner.last_inline_ready_target().is_some())
             {
-                self.releases.resource("clock eviction");
+                self.releases.resource("clock eviction")?;
             }
             // An eviction names the sessions it left work to, read
             // before the next step replaces them.
@@ -4767,12 +4768,12 @@ impl Runtime<'_> {
                         // What parked inputs wait for (`lane::Releases`):
                         // nothing an absorbed input returned.
                         if !absorbed {
-                            self.releases.result("applied step");
+                            self.releases.result("applied step")?;
                             if is_receipt_collected || is_recovery {
-                                self.releases.receipt("receipt collection");
+                                self.releases.receipt("receipt collection")?;
                             }
                             if wakes_business || returns_credit {
-                                self.releases.resource("credit returned");
+                                self.releases.resource("credit returned")?;
                             }
                         }
                         debug_assert!(
@@ -4924,7 +4925,7 @@ impl Runtime<'_> {
                         res?;
                     }
                     if inline_accepted != 0 {
-                        self.releases.effect("inline dispatch");
+                        self.releases.effect("inline dispatch")?;
                         self.progress = self.progress.wrapping_add(1);
                         if std::mem::take(&mut self.effects_awaited) {
                             self.deferred_retries = self.deferred_inputs.len();
@@ -5504,7 +5505,7 @@ impl Runtime<'_> {
                 {
                     // A release for every input parked for the bytes, the
                     // pages parked before this one included.
-                    self.releases.resource("payload eviction");
+                    self.releases.resource("payload eviction")?;
                     if !self.parked_pages.is_empty() {
                         self.release_parked_pages(false);
                     }
@@ -5705,7 +5706,7 @@ impl Runtime<'_> {
         // Published before anything below can close a connection and
         // drain the inputs again: an input refused there sees it.
         if report.accepted + retried != 0 {
-            self.releases.effect("dispatch");
+            self.releases.effect("dispatch")?;
         }
         if wake_control {
             self.writer.wake_control();
