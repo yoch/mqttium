@@ -2,8 +2,8 @@
 //! coordinator brought to rest with its tick removed, the product's
 //! decision on empty message-expiry sweeps, and a writer control lane the
 //! test holds full.
-use super::*;
 pub(super) use super::peer_deadlines::Uncapped;
+use super::*;
 
 /// The product's decision on empty message-expiry sweeps, for this thread
 /// until dropped (`SKIPS_EMPTY_SWEEPS_IN_TESTS`).
@@ -56,6 +56,27 @@ pub(super) fn wait_after(runtime: &Runtime<'_>, now: Instant) -> Option<Option<I
     runtime.after_pass(true, true, now).wait_until()
 }
 
+/// Passes on `clock` until the Will inventory owes a read, as the step
+/// that moved a Will on leaves it; the read that step queued at once is
+/// taken back, so that the read owed waits for the discovery's throttle.
+#[track_caller]
+pub(super) fn owe_will_discovery(runtime: &mut Runtime<'_>, clock: &crate::mono::Frozen) {
+    let deadline = Instant::now() + PATIENCE;
+    while !runtime.owner.will_discovery_owed() {
+        assert!(Instant::now() < deadline, "no Will discovery owed");
+        runtime.turn_at(clock.now()).unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    for lane in [&mut runtime.control_inputs, &mut runtime.inputs] {
+        for _ in 0..lane.len() {
+            let input = lane.pop_front().unwrap();
+            if !matches!(input, Input::DiscoverWills) {
+                lane.push_back(input);
+            }
+        }
+    }
+}
+
 /// The writer's control lane, replaced by a lane of one place the test
 /// reads and holds full: a request the coordinator offers is refused
 /// until the test takes the one held.
@@ -66,7 +87,8 @@ pub(super) struct HeldControlLane {
 
 impl HeldControlLane {
     pub(super) fn full(runtime: &mut Runtime<'_>) -> Self {
-        let (tx, rx) = crate::wake::signalled_with_space(1, &crate::wake::Wake::new(), &runtime.wake);
+        let (tx, rx) =
+            crate::wake::signalled_with_space(1, &crate::wake::Wake::new(), &runtime.wake);
         tx.try_send(ControlRequest::Barrier).unwrap();
         let original = std::mem::replace(&mut runtime.writer.threaded_mut().control_sender, tx);
         Self {
