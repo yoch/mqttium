@@ -1105,6 +1105,86 @@ fn a_delayed_creator_opens_the_store_created_meanwhile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A directory sync after the promotion that keeps failing: the explicit
+/// checkpoint (the clean stop) must not report success, and a frame whose
+/// append completed the rotation at the cap must not be written while that
+/// sync is due. Once it succeeds, both complete and nothing is lost.
+#[test]
+fn a_failing_sync_after_the_promotion_is_reported_by_the_checkpoint_and_holds_the_frame_at_the_cap()
+{
+    let broken = || {
+        Arc::new(Mutex::new(Script {
+            fail_while_broken: vec![RotationPoint::PromotedDirSync, RotationPoint::DirSyncRetry],
+            ..Script::default()
+        }))
+    };
+
+    let script = broken();
+    let mut run = Run::new("promoted-sync-compact", &script);
+    run.step_until(|r| r.next().exists());
+    script.lock().unwrap().broken = true;
+    assert!(
+        run.world.store.compact().is_err(),
+        "a checkpoint whose promotion is not durable is not reported saved"
+    );
+    assert!(!run.next().exists(), "promoted, its sync due");
+    assert_eq!(run.step(), Ok(false), "no frame while the sync is due");
+    script.lock().unwrap().broken = false;
+    run.world.store.compact().expect("the sync succeeds");
+    assert_eq!(run.step(), Ok(true));
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failing sync of the promotion at a checkpoint");
+
+    let script = broken();
+    let mut run = Run::new("promoted-sync-cap", &script);
+    let (gate, open) = closed_gate();
+    run.world.store.set_image_gate(Some(gate));
+    run.step_until(|r| r.next().exists());
+    script.lock().unwrap().broken = true;
+    let opener = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        open.send(()).unwrap();
+    });
+    let mut at_cap = None;
+    for _ in 0..64 {
+        let committed = run.step();
+        if run.world.store.checkpoint_stats().cap_waits > 0 {
+            at_cap = Some(committed);
+            break;
+        }
+        assert_eq!(committed, Ok(true), "below the cap");
+    }
+    opener.join().unwrap();
+    assert_eq!(
+        at_cap,
+        Some(Ok(false)),
+        "the frame that completed the rotation waits for its sync"
+    );
+    assert!(!run.next().exists());
+    script.lock().unwrap().broken = false;
+    assert_eq!(run.step(), Ok(true));
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failing sync of the promotion at the cap");
+}
+
 /// A set of files no step of the store leaves is refused, and kept.
 #[test]
 fn an_unexplained_file_set_is_refused_and_kept() {
