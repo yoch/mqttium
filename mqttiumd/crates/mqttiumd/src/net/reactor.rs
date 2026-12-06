@@ -2543,6 +2543,46 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// Single-owner mode: the owner's wait is bounded by an instant, not by
+    /// the time it had left when it computed the wait. The reactor's queue,
+    /// held by another thread before the owner rechecks it, takes part of
+    /// that time; the poll gets only what is left after it.
+    #[test]
+    fn the_single_owner_wait_ends_at_its_instant_across_the_queue_lock() {
+        let poll = Poll::new().unwrap();
+        let shared = Arc::new(Shared::new(
+            Waker::new(poll.registry(), WAKER).unwrap(),
+            POOLS.fetch_add(1, Ordering::Relaxed),
+        ));
+        let wake = Wake::new();
+        OWNED.with(|owned| {
+            *owned.borrow_mut() = Some(Owned {
+                lp: Loop::new(poll),
+                shared: shared.clone(),
+                wake,
+            });
+        });
+        const HELD: Duration = Duration::from_millis(60);
+        const BOUND: Duration = Duration::from_millis(30);
+        let (locked, is_locked) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            let queue = shared.queue.lock().unwrap();
+            locked.send(()).unwrap();
+            thread::sleep(HELD);
+            drop(queue);
+        });
+        is_locked.recv().unwrap();
+        let started = Instant::now();
+        let waited = inline_wait(BOUND).map(|_| started.elapsed());
+        holder.join().unwrap();
+        OWNED.with(|owned| owned.borrow_mut().take());
+        let waited = waited.unwrap();
+        assert!(
+            waited < HELD + BOUND / 2,
+            "the owner waited {waited:?}: its bound counted from after the lock"
+        );
+    }
+
     /// Single-owner mode: a stop raised while the owner sleeps in its
     /// `epoll_wait`, as the signal handler raises it (`StopWaiter`), ends
     /// the wait at once, whatever bound the wait had.
