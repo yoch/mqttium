@@ -689,8 +689,7 @@ impl EffectSink for Sink<'_, '_> {
                 }) else {
                     if self
                         .events
-                        .emit(
-                            "frame_failed",
+                        .emit_with("frame_failed", || {
                             json!({
                                 "connection": generation.get().to_string(),
                                 "details": {
@@ -698,8 +697,8 @@ impl EffectSink for Sink<'_, '_> {
                                     "packet_kind": kind.as_str(),
                                     "code": "unusable_generation",
                                 },
-                            }),
-                        )
+                            })
+                        })
                         .is_err()
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
@@ -959,14 +958,13 @@ impl EffectSink for Sink<'_, '_> {
                 }) else {
                     if self
                         .events
-                        .emit(
-                            "frame_failed",
+                        .emit_with("frame_failed", || {
                             json!({
                                 "connection": generation.get().to_string(),
                                 "details": {"effect": effect_text(id), "packet_kind": "PUBLISH",
                                             "code": "unusable_generation"}
-                            }),
-                        )
+                            })
+                        })
                         .is_err()
                     {
                         self.error = Some(Failure::plain("events_unavailable"));
