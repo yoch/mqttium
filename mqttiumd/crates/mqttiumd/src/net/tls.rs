@@ -955,6 +955,13 @@ mod tests {
         (server, peer)
     }
 
+    /// The session clock of every transport of these tests: a frame's
+    /// expiry is read in its domain.
+    fn shared_clock() -> Arc<SystemClock> {
+        static CLOCK: std::sync::OnceLock<Arc<SystemClock>> = std::sync::OnceLock::new();
+        Arc::clone(CLOCK.get_or_init(|| Arc::new(SystemClock::new().unwrap())))
+    }
+
     /// A TLS transport of `pool` on `server`, as `spawn_tls` makes one.
     fn spawn_on(pool: &Reactors, pki: &Pki, server: TcpStream) -> Connection {
         let security = Security::load(&TlsFiles {
@@ -968,7 +975,7 @@ mod tests {
         let mut task = Task {
             core: Arc::clone(&core),
             state: ServerConnection::new(security.tls).unwrap(),
-            clock: Arc::new(SystemClock::new().unwrap()),
+            clock: shared_clock(),
             policy: security.policy,
             stalled: None,
             machine: Machine::new(),
@@ -1123,6 +1130,50 @@ mod tests {
             timed <= 2,
             "{timed} timed wake-ups for one control deadline"
         );
+    }
+
+    /// A sealed frame with 40 ms of lifetime left, whose first byte a full
+    /// socket does not take, expires before its write budget: the transport
+    /// ends at its expiry (its sealed records cannot be skipped), as the 5 ms
+    /// sweep used to observe, not at the write deadline.
+    #[test]
+    fn a_sealed_frame_that_expires_within_its_write_budget_ends_the_transport_at_its_expiry() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (connection, _client) = established(&pool, &pki);
+        fill(&connection);
+        let now = shared_clock().read().unwrap();
+        let encoded = crate::codec::encode_qos0_expiring(
+            &SharedBytes::copy_from(b"t", 1).unwrap(),
+            &SharedBytes::copy_from(b"payload", 7).unwrap(),
+            false,
+            Some(1),
+        )
+        .unwrap();
+        let before = pool.timed_wakes_for_test();
+        let started = Instant::now();
+        connection
+            .try_send_outgoing(Write {
+                correlation: None,
+                bytes: FrameBytes::from(encoded.bytes),
+                payload: None,
+                expiry: Some(Box::new(WriteExpiry {
+                    expiry: MessageExpiry {
+                        observed: MessageTime {
+                            domain: now.domain,
+                            tick: now.tick - 960_000_000,
+                        },
+                        interval: 1,
+                    },
+                    value_offset: encoded.expiry_value_offset,
+                    started: false,
+                })),
+                report: WriteReport::Complete,
+            })
+            .unwrap();
+        let (reason, took, _) = ended(&pool, &connection, started, before);
+        assert_eq!(reason, Some("tls_expired_before_ciphertext"));
+        assert!(took < WRITE_TIMEOUT, "closed after {took:?}");
     }
 
     /// A sealed frame the socket does not take ends the transport at its

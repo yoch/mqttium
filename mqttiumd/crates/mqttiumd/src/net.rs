@@ -6854,6 +6854,84 @@ mod tests {
         finish(&mut connection);
     }
 
+    /// Fills `stream` towards a peer that reads nothing, until it takes no
+    /// more bytes.
+    fn fill_socket(stream: &TcpStream) {
+        stream.set_nonblocking(true).unwrap();
+        let chunk = vec![0u8; 64 * 1024];
+        let mut quiet = 0;
+        while quiet < 3 {
+            let mut took = 0usize;
+            loop {
+                match (&*stream).write(&chunk) {
+                    Ok(count) => took += count,
+                    Err(error) if retryable(&error) => break,
+                    Err(error) => panic!("filling the socket: {error}"),
+                }
+            }
+            quiet = if took == 0 { quiet + 1 } else { 0 };
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A frame of `clock`'s domain with `left` of its lifetime left.
+    fn frame_expiring_in(clock: &dyn SessionClock, left: Duration) -> (Vec<u8>, WriteExpiry) {
+        let (bytes, mut expiry) = timed_frame();
+        let now = clock.read().unwrap();
+        let lived = Duration::from_secs(1).saturating_sub(left);
+        expiry.expiry = MessageExpiry {
+            observed: MessageTime {
+                domain: now.domain,
+                tick: now.tick - u64::try_from(lived.as_nanos()).unwrap(),
+            },
+            interval: 1,
+        };
+        (bytes, expiry)
+    }
+
+    /// The first byte of a frame with 40 ms of lifetime left meets a full
+    /// socket, which stays full. The frame expires before its write budget:
+    /// it is reported not started at its expiry, as the transport's 5 ms
+    /// sweep used to observe, and the connection survives.
+    #[test]
+    fn an_unstarted_frame_that_expires_within_its_write_budget_is_not_started() {
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let (server, _peer) = socket_pair();
+        fill_socket(&server);
+        let mut connection = spawn_with_clock(server, clock.clone()).unwrap();
+        let (bytes, expiry) = frame_expiring_in(clock.as_ref(), Duration::from_millis(40));
+        let started = Instant::now();
+        connection
+            .outgoing
+            .send(Write {
+                correlation: correlation(1),
+                bytes: FrameBytes::from(bytes),
+                payload: None,
+                expiry: Some(Box::new(expiry)),
+                report: WriteReport::CompleteAndWireProgress,
+            })
+            .unwrap();
+        let receipt = connection.written.recv_timeout(Duration::from_secs(1));
+        assert!(
+            matches!(&receipt, Ok(Written::NotStarted { correlation: value, reason: MessageExpiryBlock::Expired }) if *value == correlation(1)),
+            "{receipt:?} after {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < WRITE_TIMEOUT,
+            "reported after {:?}",
+            started.elapsed()
+        );
+        thread::sleep(WRITE_TIMEOUT + Duration::from_millis(50));
+        assert!(
+            !connection.core.is_cancelled() && !connection.is_finished(),
+            "the transport ended: {:?}",
+            connection.terminal_reason()
+        );
+        connection.close();
+        finish(&mut connection);
+    }
+
     #[test]
     fn a_started_receipt_and_peer_ack_precede_the_local_completion_receipt() {
         let clock = Arc::new(FakeClock::new(reading(100)));

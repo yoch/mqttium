@@ -133,7 +133,6 @@ impl PassEnd {
             Self::WaitFor(_, until) | Self::WaitUntil(until) => Some(until),
         }
     }
-
 }
 
 /// Why a pass is followed by another at once.
