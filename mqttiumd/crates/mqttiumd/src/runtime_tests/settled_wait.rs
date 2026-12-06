@@ -682,3 +682,55 @@ fn two_answers_behind_a_full_refused_control_lane_are_read_without_a_fault() {
         assert!(read.is_ok(), "{read:?} with {queued} control inputs");
     });
 }
+
+/// The answers of the store the control lane retains are bounded however
+/// often its inputs are refused: behind a lane of refused inputs, answers
+/// read and refused pass after pass stop at `CONTROL_ANSWERS`, and the rest
+/// wait in the store's lane, none lost and no fault raised.
+#[test]
+fn the_answers_a_refused_control_lane_retains_are_bounded() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        quiesce(runtime);
+        for _ in 0..crate::writer::CONTROL_QUEUE {
+            runtime.control_inputs.refuse_back(Input::DiscoverWills);
+        }
+        let offered = 2 * CONTROL_ANSWERS;
+        let StoreHandle::Direct(direct) = &mut runtime.writer else {
+            panic!("a direct store");
+        };
+        for sequence in 0..offered {
+            direct.push_control_response_for_test(stale_lifecycle_answer(sequence as u64));
+        }
+        let mut most = 0;
+        let mut outcome = Ok(());
+        for _ in 0..4 * offered {
+            outcome = runtime.writer_results();
+            if outcome.is_err() {
+                break;
+            }
+            most = most.max(runtime.control_answers());
+            // A pass that refuses every input of the lane.
+            for _ in 0..runtime.control_inputs.len() {
+                let input = runtime.control_inputs.pop_front().unwrap();
+                runtime.control_inputs.refuse_back(input);
+            }
+        }
+        let (retained, queued) = (runtime.control_answers(), runtime.control_inputs.len());
+        runtime.control_inputs.clear();
+        let StoreHandle::Direct(direct) = &mut runtime.writer else {
+            unreachable!()
+        };
+        let mut waiting = 0;
+        while direct.try_recv_control().is_ok() {
+            waiting += 1;
+        }
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(most, CONTROL_ANSWERS, "the lane retained {most} answers");
+        assert_eq!(
+            (retained, waiting),
+            (CONTROL_ANSWERS, offered - CONTROL_ANSWERS),
+            "answers retained and left in the store's lane"
+        );
+        assert_eq!(queued, crate::writer::CONTROL_QUEUE + CONTROL_ANSWERS);
+    });
+}
