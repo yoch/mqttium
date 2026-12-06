@@ -123,10 +123,12 @@ pub(super) fn charged_reads(runtime: &Runtime<'_>) -> usize {
 /// What a witness reports of a coordinator that did not deliver.
 pub(super) fn page_state(runtime: &Runtime<'_>, end: &PassEnd) -> String {
     format!(
-        "room {:?}, {} parked, {} reads, outbox {}, end {end:?}; {}",
+        "room {:?}, {} parked, {} reads, {} page permits, waiting {:?}, outbox {}, end {end:?}; {}",
         runtime.owner.work_page_room(),
         runtime.parked_pages.len(),
         runtime.work_reads.len(),
+        runtime.page_permits.len(),
+        runtime.page_waiters,
         runtime.owner.outbox().len(),
         runtime.rest_report()
     )
@@ -167,13 +169,7 @@ pub(super) struct Publisher {
 
 impl Publisher {
     pub(super) fn new(runtime: &mut Runtime<'_>, client_id: &[u8]) -> Self {
-        let (generation, client) = subscriber(
-            runtime,
-            client_id,
-            8,
-            SessionExpiry::Never,
-            b'p',
-        );
+        let (generation, client) = subscriber(runtime, client_id, 8, SessionExpiry::Never, b'p');
         Self {
             generation,
             client,
@@ -222,8 +218,10 @@ pub(super) fn six_subscribers_wait_for_page_permits(writers: Writers) {
         let packet_id = body[3..5].to_vec();
         publisher.publish(runtime, b'b', b"0123456789");
         let mut most = 0;
+        let mut waited = false;
         let (_, end) = served(runtime, Duration::from_secs(2), |r| {
             most = most.max(charged_reads(r));
+            waited |= !r.page_waiters.is_empty();
             false
         });
         let parked = runtime.parked_pages.len();
@@ -244,7 +242,14 @@ pub(super) fn six_subscribers_wait_for_page_permits(writers: Writers) {
             }
             delivered.iter().all(|count| *count >= 1)
         });
-        assert!(parked >= 1, "no page was parked for the payload cache: {before}");
+        assert!(
+            parked >= 1,
+            "no page was parked for the payload cache: {before}"
+        );
+        assert!(
+            waited,
+            "no scan waited for a page permit before its read: {before}"
+        );
         assert!(
             most <= 2,
             "{most} reads were charged at once, two at most (delivered after A's PUBACK: {delivered:?}): {before}"
@@ -294,11 +299,18 @@ pub(super) fn cached_work_runs_while_no_page_permit_is_free(writers: Writers) {
         let first = body[3..5].to_vec();
         publisher.publish(runtime, b't', b"33333333333t");
         publisher.publish(runtime, b's', b"4");
-        let (parked, end) = served(runtime, Duration::from_secs(2), |r| r.parked_pages.len() == 1);
+        let (parked, end) = served(runtime, Duration::from_secs(2), |r| {
+            r.parked_pages.len() == 1
+        });
         assert!(
             parked,
             "T's page is not parked: {}",
             page_state(runtime, &end)
+        );
+        assert_eq!(
+            runtime.reply_pools.free(crate::writer::permits::Pool::Page),
+            crate::writer::permits::Pool::Page.total() - 1,
+            "the one admitted permit is T's"
         );
         runtime.packet(s, 0x40, first).unwrap();
         let mut frames = Vec::new();
@@ -354,8 +366,7 @@ fn direct_cached_work_runs_while_no_page_permit_is_free() {
 /// C receives the publication.
 pub(super) fn a_retired_sessions_parked_page_returns_its_permit(writers: Writers) {
     with_writers(writers, 16, 1, |runtime| {
-        let (a, mut a_client) =
-            subscriber(runtime, b"retire-a", 8, SessionExpiry::Never, b'a');
+        let (a, mut a_client) = subscriber(runtime, b"retire-a", 8, SessionExpiry::Never, b'a');
         let (b, mut b_client) =
             subscriber(runtime, b"retire-b", 8, SessionExpiry::OnDisconnect, b'b');
         let (c, mut c_client) =
@@ -367,7 +378,7 @@ pub(super) fn a_retired_sessions_parked_page_returns_its_permit(writers: Writers
         let packet_id = body[3..5].to_vec();
         publisher.publish(runtime, b'b', b"0123456789");
         let (parked, end) = served(runtime, Duration::from_secs(2), |r| {
-            !r.parked_pages.is_empty() && charged_reads(r) == 2
+            r.parked_pages.len() == 1 && r.page_waiters.len() == 1
         });
         assert!(
             parked,
@@ -386,7 +397,7 @@ pub(super) fn a_retired_sessions_parked_page_returns_its_permit(writers: Writers
         assert_eq!(runtime.owner.connection_of(parked_session), Some(ended.0));
         ended.1.write_all(&[0xe0, 0]).unwrap();
         let (retired, end) = served(runtime, PATIENCE, |r| {
-            !r.session_ids.contains(&parked_session) && charged_reads(r) == 1
+            !r.session_ids.contains(&parked_session) && r.page_waiters.is_empty()
         });
         assert!(
             retired,

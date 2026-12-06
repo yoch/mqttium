@@ -1,6 +1,7 @@
 //! Reply permits: the room a coordinator reserves for the answer of a
 //! control request before the request is accepted (lifecycle and Will
-//! commands and their resolutions, receipt collections).
+//! commands and their resolutions, receipt collections), and for the page
+//! of a read of a session's stored work before the core emits the read.
 //!
 //! A permit is taken from its coordinator's pool before the request is
 //! sent, moves with the request to the writer, from the writer into the
@@ -32,14 +33,23 @@ pub(crate) enum Pool {
     /// An answer read with no permit: a repetition a test or a hook
     /// injected (the store answers each request it executes once).
     Duplicate,
+    /// The page of a read of a session's stored work (`LoadWork`), taken
+    /// before the core emits the read and held by the coordinator through
+    /// the outbox, the writer, the queued page and its park, returned at
+    /// the page's disposition. The coordinator admits at most
+    /// `Limits::in_flight` of them at once; the pool's total keeps the
+    /// pages inside the writer's reply storage with one place left over
+    /// for the other answers.
+    Page,
 }
 
 impl Pool {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Persist,
         Self::Resolve,
         Self::Collector,
         Self::Duplicate,
+        Self::Page,
     ];
 
     const fn index(self) -> usize {
@@ -48,6 +58,7 @@ impl Pool {
             Self::Resolve => 1,
             Self::Collector => 2,
             Self::Duplicate => 3,
+            Self::Page => 4,
         }
     }
 
@@ -58,6 +69,7 @@ impl Pool {
             Self::Resolve => 4,
             Self::Collector => 1,
             Self::Duplicate => 4,
+            Self::Page => crate::writer::QUEUE - 1,
         }
     }
 }
@@ -83,7 +95,7 @@ pub(crate) enum Stage {
 
 impl Stage {
     #[cfg(test)]
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Request => 0,
             Self::Reply => 1,
@@ -95,7 +107,7 @@ impl Stage {
 /// The pools of one coordinator, shared with the writer's thread, where
 /// a permit may be dropped.
 pub(crate) struct ReplyPools {
-    free: [AtomicUsize; 4],
+    free: [AtomicUsize; 5],
     /// The operations of the resolution permits taken, one entry each.
     resolving: Mutex<Vec<OperationId>>,
     /// The permits free and taken, by pool and stage, under one lock so a
@@ -113,7 +125,7 @@ impl ReplyPools {
             #[cfg(test)]
             ledger: Mutex::new(Ledger {
                 free: Pool::ALL.map(Pool::total),
-                staged: [[0; 3]; 4],
+                staged: [[0; 3]; 5],
             }),
         })
     }
@@ -213,8 +225,8 @@ impl ReplyPools {
 /// `ReplyPools::ledger` (tests).
 #[cfg(test)]
 struct Ledger {
-    free: [usize; 4],
-    staged: [[usize; 3]; 4],
+    free: [usize; 5],
+    staged: [[usize; 3]; 5],
 }
 
 struct Held {
@@ -239,6 +251,12 @@ impl ReplyPermit {
     /// The pool of a permit held.
     pub(crate) fn pool(&self) -> Option<Pool> {
         self.held.as_ref().map(|held| held.pool)
+    }
+
+    /// The stage of a permit held (tests).
+    #[cfg(test)]
+    pub(crate) fn stage(&self) -> Option<Stage> {
+        self.held.as_ref().map(|held| held.stage)
     }
 
     /// The permit moves on to `stage`.
