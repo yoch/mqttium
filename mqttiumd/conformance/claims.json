@@ -1158,14 +1158,15 @@
       },
       "mutant_does": "A session without a connection gets no QoS 1 or QoS 2 message",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS"
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while an MQTT 3.1.1 subscriber\u2019s persistent session is offline, so they are absent on resume.",
-      "finding": "resume_phases_wire.rs:314 writes DISCONNECT and drops the socket. At line 371, another connection publishes without observing that the broker detached the subscriber. A broker that queues only for attached sessions can pass if it admits A/B/C before processing the detach. Observe the broker-side detach first, or stop and reopen the broker with the subscriber absent before publishing. Then keep the existing excludes.",
-      "fixed": {
-        "at": "f0f19157",
-        "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while an MQTT 3.1.1 subscriber\u2019s persistent session is offline, so they are absent on resume."
+      "excludes": "Excludes losing matching QoS 1 or QoS 2 publications received while the persistent subscriber is offline, so they are absent on resume.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "7ba201d3f7700a12e9997ed702383b7e13ab88c319596acb52df56ade086efec",
+        "mutant": "092f9d5a5186644b5880071f042762863b285024df1b3777a259337bfb0b2e57"
       }
     },
     {
@@ -2923,14 +2924,15 @@
       },
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS"
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
       },
       "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held.",
-      "finding": "Same replay decision and same one-match gap. The changed grant and numbered live stream are observed. Add the two-match case at level 4 and require both retained publications at the replacement QoS.",
-      "fixed": {
-        "at": "f0f19157",
-        "excludes": "Excludes retaining the old QoS grant, omitting retained replay, or losing a numbered publication sent while replacement of the identical filter is held; a broker that re-sends only the first of two retained messages matching the identical wildcard filter fails the sibling claim resubscribe-replays-every-match of the same test."
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "bcf8202867cd8d6db063b71a4f410fc44180a46cab1d4869a45909e180ae7678",
+        "mutant": "a873f12bf47e151b9a07abf90c26ed87798e49b9dcdc07c3e8df009868f9cde0"
       }
     },
     {
@@ -2952,7 +2954,17 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3-first-match.mutant"
       },
       "mutant_does": "An identical filter already held replays only its first matching retained message",
-      "needs": "review"
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes omitting either matching retained publication or replaying it at the old QoS 1 grant after the identical wildcard filter is replaced at QoS 0.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "1830d6e51a51633aea2edd532f9649fe6b7399ab970c405051a0ed3702f9d768",
+        "mutant": "19761e42ad688af365bc33c3c233701ff8397d58bc06b76b626104e8480874ff"
+      }
     },
     {
       "version": "5.0",
@@ -5712,20 +5724,22 @@
         "runtime": "refusal-session-present"
       },
       "mutant_does": "A refusal CONNACK has Session Present 1",
-      "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS"
-      },
-      "finding": "connect_wire.rs:1623 checks Session Present on 0x9B and 0x97. A broker setting it only on 0x80, the lowest valid refusal, passes. Force a non-capacity session-open rejection and require 0x80 with Session Present clear.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
       },
-      "fixed": {
-        "at": "f0f19157",
-        "excludes": "Excludes a refusing CONNACK with Session Present 1, whether the refusal is decided when the CONNECT is read (0x9B), at session open for the session quota (0x97), or, through the sibling claim refusal-0x80-session-present-0 of the same test, at session open with Reason Code 0x80."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes setting Session Present on the refusal of a CONNECT naming a stored session or on the 0x97 session-quota refusal.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "5b360b7df3488b08ea71313961b7a3e6f9afba9d0d69dccc94f21722d8a9b9c3",
+        "mutant": "e37b4cce10510bc5a1b2325d70be9efdc0b516877cbf8d261f374e4a317a0505"
       }
     },
     {
@@ -5744,7 +5758,17 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-6-0x80.mutant"
       },
       "mutant_does": "A session-open refusal CONNACK of Reason Code 0x80 has Session Present 1",
-      "needs": "review"
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes setting Session Present on the 0x80 CONNACK returned when session open encounters a full Will table.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "0f56ebec624844b0e1036ecaf4f9f17d254e61d973bc3ed878dd4d78f2611465",
+        "mutant": "cdfaf7e30d94fb0cebcdda4b44dbf5c05c48053199e182844c56517b88693d85"
+      }
     },
     {
       "version": "3.1.1",
@@ -6632,14 +6656,15 @@
       },
       "mutant_does": "An identical filter already held is not replayed again",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS"
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
       },
-      "excludes": "Excludes omitting retained replay with Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held.",
-      "finding": "The rewritten patch still suppresses RH0 replay on an existing filter. retained_wire.rs:647 seeds one retained topic. A broker that replays only the first matching retained message passes. Keep the existing one-match case and held-publication test. Add two seeded topics under one identical wildcard resubscription and require both payloads.",
-      "fixed": {
-        "at": "f0f19157",
-        "excludes": "Excludes omitting retained replay with Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held; a broker that re-sends only the first of two retained messages matching the identical wildcard filter fails the sibling claim rh0-resubscribe-resends-every-match of the same test."
+      "excludes": "Excludes omitting the retained replay at Retain Handling 0 or losing a numbered publication sent while replacement of the identical filter is held.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "f65cbd7524b5d6ab1cbad7750416a2835477137db20bf5b7c651f6bd985e8977",
+        "mutant": "a83924a35fb17524f4c68f626cde88a68f570b15d16934201533e1766b31a0f5"
       }
     },
     {
@@ -6661,7 +6686,17 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.8.4-3-first-match.mutant"
       },
       "mutant_does": "An identical filter already held replays only its first matching retained message",
-      "needs": "review"
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes omitting either retained topic and payload when the identical wildcard filter is subscribed again with Retain Handling 0 and QoS 0.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "f62a823557fa8695f964fd64f3236328fb63869763f731ac6e59deeb08e3eeb8",
+        "mutant": "7f1cf506eed25de8e630c86ec3cce45afdc9a6c421bbb915e72c831eac83757f"
+      }
     },
     {
       "version": "5.0",
@@ -7650,20 +7685,22 @@
         "runtime": "will-qos-refusal-kept-open"
       },
       "mutant_does": "A CONNACK 0x9B refusal is not followed by the close",
-      "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS"
-      },
-      "finding": "pending_wire.rs:1727 exercises CONNACK sent and suppressed, and DISCONNECT sent. A broker staying open when an established peer\u2019s DISCONNECT cannot be emitted passes. Force that output refusal and require passive EOF/reset. Include the 0x80 boundary.",
       "reference": {
         "mosquitto": "2.1.4",
         "result": "guard-not-reached",
         "class": "witness-encodes-broker-choice",
         "note": "Mosquitto 2.1.4 supports QoS 2 and accepts the Will QoS 2 CONNECT this profile refuses (Maximum QoS 1), so the refusal this witness reads never comes; the statement binds a server that does not support the QoS, which Mosquitto is not here."
       },
-      "fixed": {
-        "at": "f0f19157",
-        "excludes": "Excludes leaving the connection open after a refusal of reason 0x80 or more: a CONNACK 0x9B written or suppressed and a DISCONNECT 0x81 or 0x82 to a connected client, and, through the sibling claims, a session-open CONNACK 0x80 written or suppressed (refusal-0x80-connack-closes) and a connected peer's refusal DISCONNECT that finds its output full (unemitted-disconnect-closes)."
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes leaving the connection open after the 0x9B CONNECT refusal with its CONNACK sent or suppressed, or after sending DISCONNECT 0x81 or 0x82 to the established client.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "228d2011084ae31c94a8316f2de4f1549c0d4e36870862150be9cc5d5b7ede4e",
+        "mutant": "3683ccb2d599a83ffc69a1e811ca8243a0278c208b7f840af66a729bd78c4d31"
       }
     },
     {
@@ -7682,7 +7719,17 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-7-0x80-kept-open.mutant"
       },
       "mutant_does": "A session-open refusal of Reason Code 0x80, its CONNACK written or suppressed, leaves the connection open",
-      "needs": "review"
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes leaving the connection open after the Will-table refusal when CONNACK 0x80 is sent or when Maximum Packet Size 4 suppresses it.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "bb3ad8d89b4220c482795785e11645780c6ed26a7717cc385b441b747b4bb071",
+        "mutant": "2b1e8bab868f19b7238336ba66549b1a5bd74cc4e6f6e84e021f52afe10660ae"
+      }
     },
     {
       "version": "5.0",
@@ -7700,7 +7747,12 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-4.13.2-1-unemitted-kept-open.mutant"
       },
       "mutant_does": "A connected peer whose refusal DISCONNECT cannot be queued (its output full) stays open",
-      "needs": "review"
+      "review": {
+        "verdict": "weaker",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "needs": "A",
+      "finding": "A broker that sets retire_code and leaves the transport open passes. The witness establishes an open connection, a full queue and an unqueued DISCONNECT, but reads only the peer-table state after refusal. Keep the queue guards and the original sender alive. Use the existing client socket to require passive EOF/reset under a deadline, before teardown, with no further client packet. runtime_tests/unemitted_refusal.rs:49,79,97, runtime.rs:3752,3771."
     },
     {
       "version": "5.0",
@@ -8742,13 +8794,15 @@
       },
       "mutant_does": "An MQTT 5 CONNECT refused as outside the profile (CONNACK 0x83) leaves the connection open",
       "review": {
-        "verdict": "weaker",
-        "source": "audit:L15-CLAIMS"
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
       },
-      "finding": "connect_wire.rs:782 checks passive close after 0x83, 0x85, 0x8C, and 0x9B. A broker using reason > 0x80 passes. Require a complete 0x80 CONNACK and passive close under the same deadline.",
-      "fixed": {
-        "at": "f0f19157",
-        "excludes": "Excludes leaving the connection open after a complete refusing CONNACK of reason 0x83, 0x85, 0x8C or 0x9B, and, through the sibling claim refusing-connack-0x80-closed of the same test, after a complete CONNACK 0x80, each within the same budget from before the TCP connect."
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying 0x83, 0x85, 0x8C or 0x9B.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "f72b38250607ab6d67032832079671e9d9113c26529e2362c18998d9ed0247f8",
+        "mutant": "364312082d6e04cb2cc5889be40495b2ec74b6d74fba4fa9e74ca9bdad6390e0"
       }
     },
     {
@@ -8767,7 +8821,17 @@
         "diff": "mqttiumd/conformance/mutants/MQTT-3.2.2-7-0x80-kept-open.mutant"
       },
       "mutant_does": "A session-open refusal of Reason Code 0x80, its CONNACK written or suppressed, leaves the connection open",
-      "needs": "review"
+      "review": {
+        "verdict": "sound",
+        "source": "audit:L15-CLAIMS2"
+      },
+      "excludes": "Excludes leaving the connection open after a complete CONNACK carrying the boundary reason 0x80.",
+      "reviewed": {
+        "by": "mqttium-reviewer (Codex)",
+        "at": "adff9f53",
+        "witness": "ed0392b5670dcc209b22483118c418a68149ae04bdef76c3f5376bc24a0152fc",
+        "mutant": "8701a87294868aa3e3cd305ad98ed530d208151ccec3abfa6dac25c6dc889fcf"
+      }
     },
     {
       "version": "5.0",
