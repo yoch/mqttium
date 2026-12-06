@@ -1547,13 +1547,50 @@ impl ConnCore {
     #[inline]
     #[cfg_attr(test, track_caller)]
     pub(super) fn mark_active(&self) {
-        if !self.activity.load(Ordering::SeqCst)
+        let push_ready = if !self.activity.load(Ordering::SeqCst)
             && !self.activity.swap(true, Ordering::SeqCst)
-            && let Some((ready, id)) = &self.ready
         {
-            ready.push(*id);
+            self.ready.as_ref()
+        } else {
+            None
+        };
+        let held = HOLDING_CORE_WAKES.get();
+        if held {
+            CORE_WAKES.with(|cell| {
+                let mut batch = cell.borrow_mut();
+                if let Some((ready, id)) = push_ready {
+                    match &mut batch.ready {
+                        Some((existing, ids)) if Arc::ptr_eq(existing, ready) => {
+                            ids.push(*id);
+                        }
+                        None => {
+                            let mut ids = std::mem::take(&mut batch.spare_ids);
+                            ids.push(*id);
+                            batch.ready = Some((Arc::clone(ready), ids));
+                        }
+                        Some(_) => {
+                            if let Some((_, ids)) = batch
+                                .extra_ready
+                                .iter_mut()
+                                .find(|(existing, _)| Arc::ptr_eq(existing, ready))
+                            {
+                                ids.push(*id);
+                            } else {
+                                batch.extra_ready.push((Arc::clone(ready), vec![*id]));
+                            }
+                        }
+                    }
+                }
+                if !batch.wakes.iter().any(|w| w.same_as(&self.wake)) {
+                    batch.wakes.push(self.wake.clone());
+                }
+            });
+        } else {
+            if let Some((ready, id)) = push_ready {
+                ready.push(*id);
+            }
+            self.wake.wake();
         }
-        self.wake.wake();
     }
 
     /// With `model-trace`, `record_traced`.
@@ -3159,6 +3196,19 @@ impl ReadyQueue {
         }
     }
 
+    #[inline]
+    fn push_batch(&self, ids: &mut Vec<u64>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.extend(ids.drain(..));
+            self.has_pending.store(true, Ordering::Release);
+        } else {
+            ids.clear();
+        }
+    }
+
     /// Whether the connection `id` is queued as ready, without taking it.
     #[cfg(test)]
     pub(crate) fn holds(&self, id: u64) -> bool {
@@ -3178,6 +3228,109 @@ impl ReadyQueue {
             self.has_pending.store(false, Ordering::Release);
         }
     }
+}
+
+/// Per-reactor-thread buffer holding coordinator ready-queue publications and
+/// wake signals across a multi-task `Loop::run_ready` pass so multiple
+/// connections in the same pass pay one `ReadyQueue` lock and one `Wake::wake`.
+#[derive(Default)]
+struct CoreWakeBatch {
+    ready: Option<(Arc<ReadyQueue>, Vec<u64>)>,
+    extra_ready: Vec<(Arc<ReadyQueue>, Vec<u64>)>,
+    wakes: Vec<Wake>,
+    spare_ids: Vec<u64>,
+}
+
+thread_local! {
+    /// Fast-path flag checked by `ConnCore::mark_active` without touching the
+    /// `RefCell` when a pass has at most one ready task or runs unheld.
+    static HOLDING_CORE_WAKES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CORE_WAKES: std::cell::RefCell<CoreWakeBatch> =
+        std::cell::RefCell::new(CoreWakeBatch::default());
+}
+
+/// Publishes every buffered connection ID into its `ReadyQueue` strictly
+/// BEFORE signalling any buffered coordinator `Wake`.
+fn flush_core_wakes() {
+    let (primary, extra, wakes) = CORE_WAKES.with(|cell| {
+        let mut batch = cell.borrow_mut();
+        (
+            batch.ready.take(),
+            std::mem::take(&mut batch.extra_ready),
+            std::mem::take(&mut batch.wakes),
+        )
+    });
+    if let Some((ready, mut ids)) = primary {
+        ready.push_batch(&mut ids);
+        ids.clear();
+        CORE_WAKES.with(|cell| {
+            let mut batch = cell.borrow_mut();
+            if batch.spare_ids.capacity() < ids.capacity() {
+                batch.spare_ids = ids;
+            }
+        });
+    }
+    for (ready, mut ids) in extra {
+        ready.push_batch(&mut ids);
+    }
+    for wake in wakes {
+        wake.wake();
+    }
+}
+
+/// RAII guard for one multi-task threaded reactor `run_ready` pass. Dropping
+/// it (at the end of the pass, on a `BURST_TIME`/`TURNS` yield, or during
+/// panic unwind) restores the hold flag and flushes every buffered
+/// `ReadyQueue` ID before waking each coordinator `Wake`.
+pub(super) struct CoreWakeHold {
+    outer: bool,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+pub(super) fn hold_core_wakes() -> CoreWakeHold {
+    let outer = HOLDING_CORE_WAKES.replace(true);
+    CoreWakeHold {
+        outer,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+impl Drop for CoreWakeHold {
+    fn drop(&mut self) {
+        HOLDING_CORE_WAKES.set(self.outer);
+        if !self.outer {
+            flush_core_wakes();
+        }
+    }
+}
+
+/// Flushes any buffered coordinator publications and wakes, suspends the
+/// per-pass hold across `f` (used around mid-pass `retire`), and restores the
+/// hold state even if `f` unwinds.
+pub(super) fn without_core_wake_hold<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOLDING_CORE_WAKES.set(self.0);
+        }
+    }
+    let outer = HOLDING_CORE_WAKES.replace(false);
+    if outer {
+        flush_core_wakes();
+    }
+    let _restore = Restore(outer);
+    f()
+}
+
+/// Debug/test invariant check: no hold or buffered coordinator wake may
+/// remain active when a reactor enters `wait_with`.
+#[cfg(any(test, debug_assertions))]
+pub(super) fn has_held_core_wakes() -> bool {
+    HOLDING_CORE_WAKES.get()
+        || CORE_WAKES.with(|cell| {
+            let batch = cell.borrow();
+            batch.ready.is_some() || !batch.extra_ready.is_empty() || !batch.wakes.is_empty()
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -8711,13 +8864,8 @@ mod tests {
             wake.clone(),
             (Arc::clone(&ready), 1),
         );
-        let mut conn2 = spawn_plain_ready_on(
-            &pool,
-            s2,
-            clock,
-            wake.clone(),
-            (Arc::clone(&ready), 2),
-        );
+        let mut conn2 =
+            spawn_plain_ready_on(&pool, s2, clock, wake.clone(), (Arc::clone(&ready), 2));
         reactor::ungate_new_links_for_test(&gate);
 
         wait_task_rests(&conn1, "conn1 initial");
@@ -8816,17 +8964,53 @@ mod tests {
         let ready = ReadyQueue::new();
         let wake = Wake::new();
         let stop = Arc::new(AtomicBool::new(false));
-        let (server, _peer) = socket_pair();
-        let (core, mut connection) =
-            open_on(&pool, server, wake.clone(), Some((Arc::clone(&ready), 42)), false).unwrap();
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (server1, _peer1) = socket_pair();
+        let (server2, _peer2) = socket_pair();
+        let (core1, mut connection1) = open_on(
+            &pool,
+            server1,
+            wake.clone(),
+            Some((Arc::clone(&ready), 42)),
+            false,
+        )
+        .unwrap();
+        let (core2, mut connection2) = open_on(
+            &pool,
+            server2,
+            wake.clone(),
+            Some((Arc::clone(&ready), 43)),
+            false,
+        )
+        .unwrap();
+        // Close gate before registration so both tasks enter `run_ready` together
+        // (`self.ready.len() == 2 > 1`), ensuring the per-pass hold is active
+        // when task 1 yields on `BURST_TIME`.
+        gate.close();
         pool.register(
-            &core.link,
+            &core1.link,
             Box::new(YieldPublisher {
-                core: Arc::clone(&core),
+                core: Arc::clone(&core1),
                 published: false,
                 stop: Arc::clone(&stop),
             }),
         );
+        pool.register(
+            &core2.link,
+            Box::new(YieldPublisher {
+                core: Arc::clone(&core2),
+                published: true,
+                stop: Arc::clone(&stop),
+            }),
+        );
+        reactor::ungate_new_links_for_test(&gate);
+        wait_gate_deferred(&gate, 2, "yield publishers deferred");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
 
         assert!(
             wake.wait(Duration::from_secs(5)),
@@ -8839,60 +9023,83 @@ mod tests {
             "published id 42 missing from ReadyQueue after BURST_TIME yield: {ids:?}"
         );
         stop.store(true, Ordering::SeqCst);
-        finish(&mut connection);
+        finish(&mut connection1);
+        finish(&mut connection2);
     }
 
-    /// Before-`wait_with` witness: once a task publishes and rests, the
-    /// reactor must flush both `ReadyQueue` and `Wake` before entering
-    /// unbounded `epoll_wait` (`wait_with`).
+    /// Before-`wait_with` witness: once a multi-task pass publishes under the
+    /// per-pass hold and rests, the reactor must flush both `ReadyQueue` and
+    /// `Wake` before entering unbounded `epoll_wait` (`wait_with`).
     #[test]
     fn core_wake_flushes_before_wait_with_enters_unbounded_sleep() {
         let pool = Reactors::new(1).unwrap();
         let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
         let ready = ReadyQueue::new();
         let wake = Wake::new();
-        let (server, mut peer) = socket_pair();
-        let mut conn = spawn_plain_ready_on(
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (s1, mut peer1) = socket_pair();
+        let (s2, mut peer2) = socket_pair();
+        let mut conn1 = spawn_plain_ready_on(
             &pool,
-            server,
-            clock,
+            s1,
+            Arc::clone(&clock),
             wake.clone(),
             (Arc::clone(&ready), 7),
         );
-        wait_task_rests(&conn, "initial");
+        let mut conn2 =
+            spawn_plain_ready_on(&pool, s2, clock, wake.clone(), (Arc::clone(&ready), 8));
+        reactor::ungate_new_links_for_test(&gate);
+        wait_task_rests(&conn1, "initial conn1");
+        wait_task_rests(&conn2, "initial conn2");
         assert_eq!(pool.blocked_bound_for_test(0), None);
 
         let mut drained = Vec::new();
         ready.drain_into(&mut drained);
-        let _ = conn.take_activity();
+        let _ = conn1.take_activity();
+        let _ = conn2.take_activity();
         let _ = wake.take();
 
-        peer.write_all(&[0xc0, 0]).unwrap();
+        gate.close();
+        peer1.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 1, "conn1 deferred");
+        peer2.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 2, "conn2 deferred");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
         let deadline = Instant::now() + Duration::from_secs(5);
-        while conn.framed_waiting() == 0 {
+        while conn1.framed_waiting() == 0 || conn2.framed_waiting() == 0 {
             assert!(
                 Instant::now() < deadline,
-                "PINGREQ was never framed by the reactor"
+                "PINGREQs were never framed by the reactor"
             );
             thread::sleep(Duration::from_millis(1));
         }
-        wait_task_rests(&conn, "after PINGREQ");
+        wait_task_rests(&conn1, "after PINGREQ conn1");
+        wait_task_rests(&conn2, "after PINGREQ conn2");
         assert_eq!(pool.blocked_bound_for_test(0), None);
         assert!(
             wake.is_pending(),
             "reactor entered unbounded wait_with without signalling coordinator wake"
         );
         assert!(
-            ready.holds(7),
+            ready.holds(7) && ready.holds(8),
             "reactor entered unbounded wait_with without flushing ReadyQueue"
         );
         assert!(wake.wait(Duration::from_secs(5)));
         let mut ids = Vec::new();
         ready.drain_into(&mut ids);
-        assert_eq!(ids, [7]);
+        ids.sort_unstable();
+        assert_eq!(ids, [7, 8]);
 
-        conn.close();
-        finish(&mut conn);
+        conn1.close();
+        conn2.close();
+        finish(&mut conn1);
+        finish(&mut conn2);
     }
 
     /// Mid-pass retire / failure / panic witness: when task 1 publishes and
@@ -8919,13 +9126,8 @@ mod tests {
                 wake.clone(),
                 (Arc::clone(&ready), 11),
             );
-            let mut conn2 = spawn_plain_ready_on(
-                &pool,
-                s2,
-                clock,
-                wake.clone(),
-                (Arc::clone(&ready), 12),
-            );
+            let mut conn2 =
+                spawn_plain_ready_on(&pool, s2, clock, wake.clone(), (Arc::clone(&ready), 12));
             reactor::ungate_new_links_for_test(&gate);
 
             wait_task_rests(&conn1, "subtest A conn1 initial");
@@ -9015,13 +9217,8 @@ mod tests {
             reactor::gate_new_links_for_test(Arc::clone(&gate));
             let (s1, mut peer1) = socket_pair();
             let (s2, _peer2) = socket_pair();
-            let mut conn1 = spawn_plain_ready_on(
-                &pool,
-                s1,
-                clock,
-                wake.clone(),
-                (Arc::clone(&ready), 14),
-            );
+            let mut conn1 =
+                spawn_plain_ready_on(&pool, s1, clock, wake.clone(), (Arc::clone(&ready), 14));
             let armed = Arc::new(AtomicBool::new(false));
             let (core2, mut conn2) = open_on(
                 &pool,
@@ -9131,13 +9328,8 @@ mod tests {
             let ready = ReadyQueue::new();
             let wake = Wake::new();
             let (server, _peer) = socket_pair();
-            let mut conn = spawn_plain_ready_on(
-                &pool,
-                server,
-                clock,
-                wake.clone(),
-                (Arc::clone(&ready), 32),
-            );
+            let mut conn =
+                spawn_plain_ready_on(&pool, server, clock, wake.clone(), (Arc::clone(&ready), 32));
             wait_task_rests(&conn, "fail path initial");
             assert_eq!(pool.blocked_bound_for_test(0), None);
             let mut drained = Vec::new();
@@ -9154,6 +9346,64 @@ mod tests {
             assert!(ready.holds(32), "Fail path did not publish id 32");
             assert_eq!(conn.terminal_reason(), Some("reactor_poll"));
         }
+    }
+
+    /// Panic-unwind witness: an unwinding panic while `CoreWakeHold` is active
+    /// must flush buffered `ReadyQueue` publications and `Wake` signals via
+    /// `Drop` and clear the thread-local hold so later calls are never held.
+    #[test]
+    fn core_wake_panic_unwind_flushes_and_clears_hold() {
+        let pool = Reactors::new(1).unwrap();
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let (server, _peer) = socket_pair();
+        let (core, _conn) = open_on(
+            &pool,
+            server,
+            wake.clone(),
+            Some((Arc::clone(&ready), 21)),
+            false,
+        )
+        .unwrap();
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _hold = hold_core_wakes();
+            core.mark_active();
+            assert!(
+                !ready.holds(21),
+                "sanity: id 21 must be buffered while hold is active"
+            );
+            assert!(
+                !wake.is_pending(),
+                "sanity: wake must be deferred while hold is active"
+            );
+            panic!("injected unwind inside core wake hold");
+        }));
+        assert!(res.is_err());
+        assert!(
+            !has_held_core_wakes(),
+            "thread-local hold must be cleared after unwind"
+        );
+        assert!(
+            wake.is_pending(),
+            "CoreWakeHold::drop must wake coordinator on unwind"
+        );
+        assert!(
+            ready.holds(21),
+            "CoreWakeHold::drop must flush ReadyQueue on unwind"
+        );
+
+        // Verify the hold did not leak on this thread.
+        let mut ids = Vec::new();
+        ready.drain_into(&mut ids);
+        assert_eq!(ids, [21]);
+        core.activity.store(false, Ordering::SeqCst);
+        let _ = wake.take();
+        core.mark_active();
+        assert!(
+            ready.holds(21) && wake.is_pending(),
+            "unheld mark_active after unwind must publish and wake immediately"
+        );
     }
 
     /// A run on real threads recorded for the trace check of
