@@ -94,9 +94,11 @@ pub(crate) struct ReplyPools {
     free: [AtomicUsize; 4],
     /// The operations of the resolution permits taken, one entry each.
     resolving: Mutex<Vec<OperationId>>,
-    /// The permits taken, by pool and stage (tests).
+    /// The permits free and taken, by pool and stage, under one lock so a
+    /// check reads them consistently while the writer's thread moves or
+    /// drops a permit (tests).
     #[cfg(test)]
-    staged: [[AtomicUsize; 3]; 4],
+    ledger: Mutex<Ledger>,
 }
 
 impl ReplyPools {
@@ -105,7 +107,10 @@ impl ReplyPools {
             free: Pool::ALL.map(|pool| AtomicUsize::new(pool.total())),
             resolving: Mutex::new(Vec::with_capacity(Pool::Resolve.total())),
             #[cfg(test)]
-            staged: Default::default(),
+            ledger: Mutex::new(Ledger {
+                free: Pool::ALL.map(Pool::total),
+                staged: [[0; 3]; 4],
+            }),
         })
     }
 
@@ -148,7 +153,11 @@ impl ReplyPools {
             resolving.push(operation);
         }
         #[cfg(test)]
-        self.staged[pool.index()][Stage::Request.index()].fetch_add(1, Ordering::AcqRel);
+        {
+            let mut ledger = self.ledger();
+            ledger.free[pool.index()] -= 1;
+            ledger.staged[pool.index()][Stage::Request.index()] += 1;
+        }
         Some(ReplyPermit {
             held: Some(Held {
                 pools: Arc::clone(self),
@@ -159,11 +168,27 @@ impl ReplyPools {
         })
     }
 
-    /// The permits of `pool` taken and now at `stage` (tests).
+    /// The permits of `pool`, read together: free, then held at each
+    /// stage (request, answer, input). Tests.
     #[cfg(test)]
-    pub(crate) fn held(&self, pool: Pool, stage: Stage) -> usize {
-        self.staged[pool.index()][stage.index()].load(Ordering::Acquire)
+    pub(crate) fn counts(&self, pool: Pool) -> (usize, [usize; 3]) {
+        let ledger = self.ledger();
+        (ledger.free[pool.index()], ledger.staged[pool.index()])
     }
+
+    #[cfg(test)]
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// `ReplyPools::ledger` (tests).
+#[cfg(test)]
+struct Ledger {
+    free: [usize; 4],
+    staged: [[usize; 3]; 4],
 }
 
 struct Held {
@@ -195,9 +220,10 @@ impl ReplyPermit {
         if let Some(held) = self.held.as_mut() {
             #[cfg(test)]
             {
-                let staged = &held.pools.staged[held.pool.index()];
-                staged[held.stage.index()].fetch_sub(1, Ordering::AcqRel);
-                staged[stage.index()].fetch_add(1, Ordering::AcqRel);
+                let mut ledger = held.pools.ledger();
+                let staged = &mut ledger.staged[held.pool.index()];
+                staged[held.stage.index()] -= 1;
+                staged[stage.index()] += 1;
             }
             held.stage = stage;
         }
@@ -220,7 +246,11 @@ impl Drop for ReplyPermit {
             }
         }
         #[cfg(test)]
-        held.pools.staged[held.pool.index()][held.stage.index()].fetch_sub(1, Ordering::AcqRel);
+        {
+            let mut ledger = held.pools.ledger();
+            ledger.staged[held.pool.index()][held.stage.index()] -= 1;
+            ledger.free[held.pool.index()] += 1;
+        }
         held.pools.free[held.pool.index()].fetch_add(1, Ordering::AcqRel);
     }
 }
