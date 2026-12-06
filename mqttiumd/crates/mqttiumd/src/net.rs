@@ -8049,6 +8049,122 @@ mod tests {
         assert_eq!(connection.terminal_reason(), Some("eof"));
     }
 
+    /// Threaded plain-TCP tasks share `Loop::wait_with` -> `Driven::readable(closed)`
+    /// with single-owner mode: a short read proves the socket held no more at
+    /// that instant and Linux edge-triggered epoll reports every later arrival,
+    /// so each packet arrival must cost one `recv` with data and zero proving
+    /// `EAGAIN` `recv`.
+    #[test]
+    fn threaded_plain_task_short_read_rests_without_proving_eagain() {
+        let pool = Reactors::new(1).unwrap();
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let (server, mut peer) = socket_pair();
+        let mut connection = spawn_plain_on(&pool, server, clock);
+        let wait_rest = |connection: &Connection, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !connection.core.link.rests() {
+                assert!(Instant::now() < deadline, "{what}: task did not rest");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let next_ping = |connection: &Connection, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(packet) = connection.incoming.try_recv() {
+                    assert!(
+                        matches!(packet, Incoming::Packet { first: 0xc0, .. }),
+                        "{what}: unexpected {packet:?}"
+                    );
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{what}: packet never arrived");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_rest(&connection, "initial rest");
+        let before = connection.socket_reads();
+        peer.write_all(&[0xc0, 0]).unwrap();
+        next_ping(&connection, "first PINGREQ");
+        wait_rest(&connection, "after first PINGREQ");
+        assert_eq!(
+            connection.socket_reads() - before,
+            1,
+            "a short read on a threaded plain task must not make a proving EAGAIN recv"
+        );
+        peer.write_all(&[0xc0, 0]).unwrap();
+        next_ping(&connection, "second PINGREQ");
+        wait_rest(&connection, "after second PINGREQ");
+        assert_eq!(
+            connection.socket_reads() - before,
+            2,
+            "the second arrival after a short-read rest must cost one recv only"
+        );
+        connection.close();
+        finish(&mut connection);
+    }
+
+    /// Threaded plain-TCP tasks with `short_rests` still drain EOF behind a
+    /// final packet on one edge — both when the FIN arrives after the task
+    /// rested and when the final packet and FIN were already queued before
+    /// `epoll_ctl(ADD)`.
+    #[test]
+    fn threaded_plain_task_final_packet_and_eof_behind_one_edge_ends_cleanly() {
+        let pool = Reactors::new(1).unwrap();
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+
+        // Case 1: final packet + FIN after initial rest.
+        {
+            let (server, mut peer) = socket_pair();
+            let connection = spawn_plain_on(&pool, server, Arc::clone(&clock));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !connection.core.link.rests() {
+                assert!(Instant::now() < deadline, "task never reached initial rest");
+                thread::sleep(Duration::from_millis(1));
+            }
+            peer.write_all(&[0xc0, 0]).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !connection.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "EOF behind final packet was never read after rest"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            assert!(
+                matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
+                "the final packet was not read: {incoming:?}"
+            );
+            assert_eq!(connection.terminal_reason(), Some("eof"));
+        }
+
+        // Case 2: final packet + FIN already queued before registration.
+        {
+            let (server, mut peer) = socket_pair();
+            peer.write_all(&[0xc0, 0]).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            thread::sleep(Duration::from_millis(10));
+            let connection = spawn_plain_on(&pool, server, clock);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !connection.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "pre-queued EOF behind final packet was never read"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            assert!(
+                matches!(incoming.front(), Some(Incoming::Packet { first: 0xc0, .. })),
+                "the pre-queued final packet was not read: {incoming:?}"
+            );
+            assert_eq!(connection.terminal_reason(), Some("eof"));
+        }
+    }
+
     /// A core that takes nothing slows the peer through its transport. The
     /// lane holds its packets, one more is held by the task, the rest stay
     /// in the socket, and all of them arrive in order once the core takes
