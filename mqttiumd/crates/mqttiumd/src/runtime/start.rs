@@ -1785,7 +1785,8 @@ pub(super) fn runtime_on_boot<'a>(
 /// transports to finish and for the timer's task to release it. The task
 /// ends at its loop's next turn: in the single-owner mode, a drive of this
 /// wait, before the thread that owns the loop returns to the caller. A
-/// transport left unfinished fails the stop.
+/// transport left unfinished fails the stop, and so does a timer still
+/// held: the caller's thread may keep the descriptor after the run.
 pub(super) fn release_at_stop(runtime: &mut Runtime<'_>, bound: Duration) -> Result<(), Failure> {
     runtime.session_deadlines.retire_boot_timer();
     let deadline = Instant::now() + bound;
@@ -1801,6 +1802,9 @@ pub(super) fn release_at_stop(runtime: &mut Runtime<'_>, bound: Duration) -> Res
         if !p.join_finished() {
             result = Err(Failure::plain("socket_shutdown_deadline"));
         }
+    }
+    if result.is_ok() && !runtime.session_deadlines.boot_timer_released() {
+        result = Err(Failure::plain("boot_timer_shutdown_deadline"));
     }
     result
 }
