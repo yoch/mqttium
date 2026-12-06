@@ -4529,6 +4529,28 @@ fn prepare_expiry(
     Ok(())
 }
 
+/// The instant at which a frame no byte of which has left must be
+/// checked again for its message expiry (`prepare_expiry`): its expiry
+/// instant, at once when the clock cannot place it, and never for a frame
+/// of an exchange already started, which goes out after its lifetime. The
+/// message clock's interval is read against this thread's monotonic clock
+/// now; the check at that instant reads the message clock again.
+fn first_byte_expiry(expiry: WriteExpiry, clock: &dyn SessionClock) -> Option<Instant> {
+    if expiry.started {
+        return None;
+    }
+    let now = Instant::now();
+    let left = clock.read().ok().and_then(|reading| {
+        let deadline = expiry.expiry.deadline().ok()?;
+        (reading.domain == expiry.expiry.observed.domain)
+            .then(|| Duration::from_nanos(deadline.saturating_sub(reading.tick)))
+    });
+    match left {
+        Some(left) => now.checked_add(left),
+        None => Some(now),
+    }
+}
+
 /// What one write attempt on a frame decided.
 #[derive(Debug, PartialEq, Eq)]
 enum Attempt {
@@ -4621,14 +4643,16 @@ fn write_attempt(
         if cancelled.load(Ordering::Acquire) {
             return Err(WriteFailure::Failed("cancelled"));
         }
-        let remaining = active.deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(WriteFailure::Failed("write_timeout"));
-        }
+        // A frame that expired before its first byte left is not started,
+        // whatever its write budget: the connection keeps going.
         if active.offset == 0
             && let Some(expiry) = active.frame.expiry.as_deref().copied()
         {
             prepare_expiry(&mut active.frame.bytes, expiry, clock)?;
+        }
+        let remaining = active.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WriteFailure::Failed("write_timeout"));
         }
         let hdr_len = active.frame.bytes.len();
         let (first_part, second_part): (&[u8], &[u8]) = if active.offset < hdr_len {
@@ -4745,15 +4769,19 @@ impl Task {
     }
 
     /// The earliest instant at which a turn fires a timer of the task: the
-    /// write budget of an unfinished frame (`write_attempt`), the wait of
-    /// refused receipts (`ConnCore::flush_reports`) and, while the input
-    /// turn reaches the parser, the partial packet's (`Parser::packet`).
+    /// write budget of an unfinished frame and, while none of its bytes has
+    /// left, its message expiry (`write_attempt`), the wait of refused
+    /// receipts (`ConnCore::flush_reports`) and, while the input turn
+    /// reaches the parser, the partial packet's (`Parser::packet`).
     fn deadline(&self, input_held: bool) -> Option<Instant> {
-        let write = self
-            .active
-            .as_ref()
-            .filter(|active| !active.written)
-            .map(|active| active.deadline);
+        let unfinished = self.active.as_ref().filter(|active| !active.written);
+        let write = unfinished.map(|active| {
+            let expiry = (active.offset == 0)
+                .then(|| active.frame.expiry.as_deref().copied())
+                .flatten()
+                .and_then(|expiry| first_byte_expiry(expiry, self.clock.as_ref()));
+            expiry.map_or(active.deadline, |expiry| expiry.min(active.deadline))
+        });
         // A completion a test holds is released after two seconds.
         #[cfg(test)]
         let write = write.or_else(|| {

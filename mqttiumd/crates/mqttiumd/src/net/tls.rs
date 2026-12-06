@@ -860,14 +860,22 @@ impl Task {
     }
 
     /// The earliest instant at which an active turn fires a timer of the
-    /// task: the write budget of the sealed frame (`output_turn`), the
-    /// control output's (`active_turn`), the wait of refused receipts
+    /// task: the write budget of the sealed frame and, while none of its
+    /// ciphertext has left, its message expiry (`output_turn`), the control
+    /// output's (`active_turn`), the wait of refused receipts
     /// (`ConnCore::flush_reports`) and, while the input turn reaches the
     /// parser, the partial packet's (`Parser::packet`).
     fn deadline(&self) -> Option<Instant> {
         let open = self.stalled.as_ref().is_none_or(|s| s.input_open());
+        let output = self.machine.output.as_ref().map(|encoded| {
+            let expiry = (encoded.offset == 0)
+                .then(|| encoded.frame.expiry.as_deref().copied())
+                .flatten()
+                .and_then(|expiry| super::first_byte_expiry(expiry, self.clock.as_ref()));
+            expiry.map_or(encoded.deadline, |expiry| expiry.min(encoded.deadline))
+        });
         earliest([
-            self.machine.output.as_ref().map(|encoded| encoded.deadline),
+            output,
             self.machine
                 .control_pending
                 .map(|pending| pending + WRITE_TIMEOUT),
