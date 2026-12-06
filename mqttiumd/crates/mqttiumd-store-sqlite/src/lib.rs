@@ -1859,10 +1859,10 @@ fn recognise_with_meta(
         return settled(Settled::Retired);
     }
     // 1. Recognise an operation that was already decided.
-    let might_exist = match operation_might_exist(conn, caches, delta, operation) {
-        Ok(value) => value,
-        Err(fault) => return unreadable(fault),
-    };
+    // If loading the origin's operation/fence high-water mark fails (for
+    // example due to an unrelated damaged fence row), fall back to the exact
+    // primary-key lookups so existing receipts are still recognised.
+    let might_exist = operation_might_exist(conn, caches, delta, operation).unwrap_or(true);
     if might_exist {
         let record = match read_operation(conn, operation) {
             Ok(record) => record,
