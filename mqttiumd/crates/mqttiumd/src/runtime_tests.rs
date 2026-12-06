@@ -11147,6 +11147,8 @@ mod ready_turns;
 mod scalar_maintenance;
 #[path = "runtime_tests/scalar_waits.rs"]
 mod scalar_waits;
+#[path = "runtime_tests/scalar_will_discovery.rs"]
+mod scalar_will_discovery;
 #[path = "runtime_tests/session_debt.rs"]
 mod session_debt;
 #[path = "runtime_tests/settled_wait.rs"]
