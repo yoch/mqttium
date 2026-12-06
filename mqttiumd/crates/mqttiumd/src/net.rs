@@ -1095,6 +1095,10 @@ pub(super) struct ConnCore {
     /// reached it, then waits for the release.
     #[cfg(test)]
     pub(super) finish_hold: Mutex<Option<FinishHold>>,
+    /// A one-shot hold inside a socket read (`Ciphertext::read` / `read_some`):
+    /// the reactor says it entered the read, then waits for the release.
+    #[cfg(test)]
+    pub(super) read_hold: Mutex<Option<FinishHold>>,
 }
 
 /// `ConnCore::finish_hold`: the reactor's signal that it reached the hold,
@@ -1333,7 +1337,7 @@ impl ConnCore {
     }
 }
 
-/// One scripted TLS `recv` (`ConnCore::scripted_reads`).
+/// One scripted socket `recv` (`ConnCore::scripted_reads`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ScriptedRead {
@@ -1341,6 +1345,8 @@ pub(crate) enum ScriptedRead {
     AtMost(usize),
     /// Fails with `Interrupted`, reading nothing.
     Interrupted,
+    /// Fails with `TimedOut`, reading nothing.
+    TimedOut,
 }
 
 /// One coordinator turn can inspect batches until it encounters backpressure.
@@ -1514,6 +1520,8 @@ impl ConnCore {
             planted_finished_early: AtomicBool::new(false),
             #[cfg(test)]
             finish_hold: Mutex::new(None),
+            #[cfg(test)]
+            read_hold: Mutex::new(None),
         })
     }
 
@@ -4297,7 +4305,25 @@ fn read_some(
     loop {
         #[cfg(test)]
         core.socket_reads.fetch_add(1, Ordering::Relaxed);
-        match (&core.stream).read(into) {
+        #[cfg(test)]
+        let result = match core.scripted_reads.lock().unwrap().pop_front() {
+            Some(ScriptedRead::Interrupted) => Err(io::Error::from(io::ErrorKind::Interrupted)),
+            Some(ScriptedRead::TimedOut) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Some(ScriptedRead::AtMost(most)) => {
+                let cap = most.min(into.len());
+                (&core.stream).read(&mut into[..cap])
+            }
+            None => {
+                if let Some((reached, release)) = core.read_hold.lock().unwrap().take() {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                (&core.stream).read(into)
+            }
+        };
+        #[cfg(not(test))]
+        let result = (&core.stream).read(into);
+        match result {
             Ok(0) => {
                 return Err(if partial { "truncated_packet" } else { "eof" });
             }
@@ -9404,6 +9430,663 @@ mod tests {
             ready.holds(21) && wake.is_pending(),
             "unheld mark_active after unwind must publish and wake immediately"
         );
+    }
+
+    /// On Linux, a short successful plain-TCP `recv` can stop at a TCP urgent
+    /// mark while ordinary bytes beyond the mark are already queued under the
+    /// same coalesced readiness event. Both single-owner (`InlineHarness`) and
+    /// threaded (`Reactors::new(1)`) modes must consume the ordinary suffix
+    /// without another arrival, FIN, or timer.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn plain_short_rests_consumes_ordinary_suffix_after_tcp_urgent_mark() {
+        // Subtest A: single-owner InlineHarness, coalesced OOB after initial rest.
+        {
+            let (connection, mut peer) = manual_pair();
+            let mut task = manual_task(&connection);
+            task.short_rests = true;
+            let mut owner = reactor::InlineHarness::new(Box::new(task));
+            // Drive to initial rest so `read_owed` is cleared.
+            let _ = owner.pass();
+            let _ = owner.pass();
+
+            peer.write_all(&[0xc0, 0]).unwrap();
+            socket2::SockRef::from(&peer)
+                .send_out_of_band(&[0xff])
+                .unwrap();
+            peer.write_all(&[0xc0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            for _ in 0..6 {
+                let _ = owner.pass();
+            }
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            assert_eq!(
+                incoming.len(),
+                2,
+                "InlineHarness stranded ordinary suffix after TCP urgent mark: {incoming:?}"
+            );
+        }
+
+        // Subtest B: single-owner InlineHarness, prefix + OOB + suffix pre-queued before registration.
+        {
+            let (connection, mut peer) = manual_pair();
+            peer.write_all(&[0xc0, 0]).unwrap();
+            socket2::SockRef::from(&peer)
+                .send_out_of_band(&[0xff])
+                .unwrap();
+            peer.write_all(&[0xc0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            let mut task = manual_task(&connection);
+            task.short_rests = true;
+            let mut owner = reactor::InlineHarness::new(Box::new(task));
+            for _ in 0..6 {
+                let _ = owner.pass();
+            }
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            assert_eq!(
+                incoming.len(),
+                2,
+                "InlineHarness stranded pre-queued ordinary suffix after TCP urgent mark: {incoming:?}"
+            );
+        }
+
+        // Subtest C: threaded Reactors::new(1), coalesced OOB while reactor is paused in another task.
+        {
+            struct BarrierTask {
+                stream: TcpStream,
+                hold: Option<FinishHold>,
+            }
+            impl reactor::Driven for BarrierTask {
+                fn descriptor(&self) -> RawFd {
+                    self.stream.as_raw_fd()
+                }
+                fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                    if let Some((reached, release)) = self.hold.take() {
+                        let _ = reached.send(());
+                        let _ = release.recv();
+                    }
+                    Err("barrier_done")
+                }
+                fn finish(self: Box<Self>, _code: &'static str) {}
+            }
+
+            let pool = Reactors::new(1).unwrap();
+            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let ready = ReadyQueue::new();
+            let wake = Wake::new();
+            let (server, mut peer) = socket_pair();
+            let mut conn =
+                spawn_plain_ready_on(&pool, server, clock, wake.clone(), (Arc::clone(&ready), 91));
+            wait_task_rests(&conn, "oob threaded initial rest");
+            assert_eq!(pool.blocked_bound_for_test(0), None);
+
+            // Pause the reactor thread inside BarrierTask so prefix + OOB + suffix
+            // coalesce in the kernel socket buffer before one epoll_wait event.
+            let (b_srv, _b_peer) = socket_pair();
+            b_srv.set_nonblocking(true).unwrap();
+            let (reached, at_barrier) = std::sync::mpsc::sync_channel(1);
+            let (release, held) = std::sync::mpsc::sync_channel(1);
+            let b_link = pool.link(Wake::new());
+            pool.register(
+                &b_link,
+                Box::new(BarrierTask {
+                    stream: b_srv,
+                    hold: Some((reached, held)),
+                }),
+            );
+            at_barrier
+                .recv_timeout(Duration::from_secs(5))
+                .expect("barrier task never paused reactor");
+
+            peer.write_all(&[0xc0, 0]).unwrap();
+            socket2::SockRef::from(&peer)
+                .send_out_of_band(&[0xff])
+                .unwrap();
+            peer.write_all(&[0xc0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            release.send(()).unwrap();
+
+            let mut incoming = VecDeque::new();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while incoming.len() < 2 && Instant::now() < deadline {
+                conn.drain_incoming(&mut incoming, 8);
+                if incoming.len() < 2 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert_eq!(
+                incoming.len(),
+                2,
+                "threaded reactor stranded ordinary suffix after TCP urgent mark: {incoming:?}"
+            );
+            conn.close();
+            finish(&mut conn);
+        }
+    }
+
+    /// A batch of settled-after-one-turn tasks on a threaded reactor must
+    /// still check `BURST_TIME` periodically between tasks, yield leaving the
+    /// next slot first, flush held coordinator wakes on yield, and allow an
+    /// independently due timer to fire before the whole batch drains.
+    #[test]
+    fn threaded_settled_batch_yields_at_burst_time_for_due_timer_and_core_wake() {
+        const BATCH_SIZE: usize = 16;
+
+        struct SettledSlowTask {
+            core: Arc<ConnCore>,
+            publish: bool,
+            ran: bool,
+            completed: Arc<AtomicUsize>,
+        }
+        impl reactor::Driven for SettledSlowTask {
+            fn descriptor(&self) -> RawFd {
+                self.core.stream.as_raw_fd()
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                if self.core.is_cancelled() {
+                    return Err("cancelled");
+                }
+                if !self.ran {
+                    self.ran = true;
+                    if self.publish {
+                        self.core.mark_active();
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                    self.completed.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Turn {
+                        progress: true,
+                        deadline: None,
+                        settled: true,
+                    });
+                }
+                Ok(Turn::default())
+            }
+            fn finish(self: Box<Self>, code: &'static str) {
+                self.core.stop(code);
+                self.core.finish_task(None, code, std::iter::empty());
+            }
+        }
+
+        struct TimerTask {
+            stream: TcpStream,
+            fire_at: Instant,
+            armed: Option<std::sync::mpsc::SyncSender<()>>,
+            fired: Option<std::sync::mpsc::SyncSender<(usize, bool, bool)>>,
+            completed: Arc<AtomicUsize>,
+            ready: Arc<ReadyQueue>,
+            wake: Wake,
+        }
+        impl reactor::Driven for TimerTask {
+            fn descriptor(&self) -> RawFd {
+                self.stream.as_raw_fd()
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                if Instant::now() >= self.fire_at {
+                    if let Some(tx) = self.fired.take() {
+                        let _ = tx.send((
+                            self.completed.load(Ordering::SeqCst),
+                            self.wake.is_pending(),
+                            self.ready.holds(101),
+                        ));
+                    }
+                    return Err("timer_done");
+                }
+                if let Some(tx) = self.armed.take() {
+                    let _ = tx.send(());
+                }
+                Ok(Turn {
+                    progress: false,
+                    deadline: Some(self.fire_at),
+                    settled: false,
+                })
+            }
+            fn finish(self: Box<Self>, _code: &'static str) {}
+        }
+
+        let pool = Reactors::new(1).unwrap();
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(reactor::StepGate::default());
+        gate.close();
+
+        // Register all 16 settled tasks behind the closed StepGate so they enter
+        // one `run_ready` pass together once opened.
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let mut conns = Vec::with_capacity(BATCH_SIZE);
+        let mut peers = Vec::with_capacity(BATCH_SIZE);
+        for i in 0..BATCH_SIZE {
+            let (server, peer) = socket_pair();
+            let (core, conn) = open_on(
+                &pool,
+                server,
+                wake.clone(),
+                Some((Arc::clone(&ready), 101 + i as u64)),
+                false,
+            )
+            .unwrap();
+            pool.register(
+                &core.link,
+                Box::new(SettledSlowTask {
+                    core: Arc::clone(&core),
+                    publish: i == 0,
+                    ran: false,
+                    completed: Arc::clone(&completed),
+                }),
+            );
+            conns.push(conn);
+            peers.push(peer);
+        }
+        reactor::ungate_new_links_for_test(&gate);
+        wait_gate_deferred(&gate, BATCH_SIZE, "all settled batch tasks deferred");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        // Register the independent timer task (ungated), due after 5 ms: well
+        // after `gate.open()`, well after 4 tasks (8 ms > 5 ms and > BURST_TIME),
+        // and long before all 16 tasks finish (32 ms).
+        let (t_srv, _t_peer) = socket_pair();
+        t_srv.set_nonblocking(true).unwrap();
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
+        let (fired_tx, fired_rx) = std::sync::mpsc::sync_channel(1);
+        let t_link = pool.link(Wake::new());
+        let fire_at = Instant::now() + Duration::from_millis(5);
+        pool.register(
+            &t_link,
+            Box::new(TimerTask {
+                stream: t_srv,
+                fire_at,
+                armed: Some(armed_tx),
+                fired: Some(fired_tx),
+                completed: Arc::clone(&completed),
+                ready: Arc::clone(&ready),
+                wake: wake.clone(),
+            }),
+        );
+        armed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timer task never armed its deadline");
+
+        // Open gate under `pool.hold()` so all 16 settled tasks enter one pass.
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
+        let (settled_at_timer, wake_visible, ready_visible) = fired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("independent timer task never fired");
+
+        assert!(
+            settled_at_timer < BATCH_SIZE,
+            "threaded settled batch ran all {settled_at_timer}/{BATCH_SIZE} tasks before yielding for due timer"
+        );
+        assert!(
+            wake_visible && ready_visible,
+            "held coordinator wake/ready ID must flush on threaded BURST_TIME yield (wake={wake_visible}, ready={ready_visible}, settled={settled_at_timer})"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while completed.load(Ordering::SeqCst) < BATCH_SIZE {
+            assert!(Instant::now() < deadline, "settled batch did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        for mut conn in conns {
+            conn.close();
+            finish(&mut conn);
+        }
+    }
+
+    /// When a plain-TCP task publishes under the per-pass wake hold and the
+    /// next task in the same pass is a slow or non-held task, task 1's ID and
+    /// coordinator wake must already be visible while task 2 is paused inside
+    /// its `turn()`.
+    #[test]
+    fn core_wake_flushes_before_slow_turn_runs() {
+        struct GatedSlowTask {
+            core: Arc<ConnCore>,
+            armed: Arc<AtomicBool>,
+            hold: Option<FinishHold>,
+        }
+        impl reactor::Driven for GatedSlowTask {
+            fn descriptor(&self) -> RawFd {
+                self.core.stream.as_raw_fd()
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                if self.core.is_cancelled() {
+                    return Err("cancelled");
+                }
+                if self.armed.load(Ordering::SeqCst)
+                    && let Some((reached, release)) = self.hold.take()
+                {
+                    let _ = reached.send(());
+                    let _ = release.recv();
+                }
+                Ok(Turn::default())
+            }
+            fn finish(self: Box<Self>, code: &'static str) {
+                self.core.stop(code);
+                self.core.finish_task(None, code, std::iter::empty());
+            }
+        }
+
+        let pool = Reactors::new(1).unwrap();
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+
+        let (s1, mut peer1) = socket_pair();
+        let (s2, _peer2) = socket_pair();
+        let mut conn1 =
+            spawn_plain_ready_on(&pool, s1, clock, wake.clone(), (Arc::clone(&ready), 21));
+        let (core2, mut conn2) = open_on(
+            &pool,
+            s2,
+            wake.clone(),
+            Some((Arc::clone(&ready), 22)),
+            false,
+        )
+        .unwrap();
+        let armed = Arc::new(AtomicBool::new(false));
+        let (reached, at_turn) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        pool.register(
+            &core2.link,
+            Box::new(GatedSlowTask {
+                core: Arc::clone(&core2),
+                armed: Arc::clone(&armed),
+                hold: Some((reached, held)),
+            }),
+        );
+        reactor::ungate_new_links_for_test(&gate);
+
+        wait_task_rests(&conn1, "slow-turn conn1 initial");
+        wait_task_rests(&conn2, "slow-turn conn2 initial");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+        let mut drained = Vec::new();
+        ready.drain_into(&mut drained);
+        let _ = conn1.take_activity();
+        let _ = wake.take();
+
+        gate.close();
+        peer1.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 1, "slow-turn conn1 deferred first");
+        armed.store(true, Ordering::SeqCst);
+        core2.link.notify();
+        wait_gate_deferred(&gate, 2, "slow-turn conn2 deferred second");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
+        at_turn
+            .recv_timeout(Duration::from_secs(5))
+            .expect("task 2 never paused inside turn()");
+        assert!(
+            ready.holds(21),
+            "task 1's ID must be visible in ReadyQueue before slow task 2's turn runs"
+        );
+        assert!(
+            wake.is_pending(),
+            "task 1's coordinator wake must be visible before slow task 2's turn runs"
+        );
+
+        release.send(()).unwrap();
+        conn1.close();
+        conn2.close();
+        finish(&mut conn1);
+        finish(&mut conn2);
+    }
+
+    /// Repeated `Interrupted` plain-TCP socket reads must yield after one read
+    /// per turn (bounded by `TURNS`/`BURST_TIME`), rather than spinning
+    /// unboundedly inside a single `read_some` / `turn()`, and must flush
+    /// earlier held coordinator wakes before continuing retries.
+    #[test]
+    fn interrupted_plain_reads_yield_across_turns_and_flush_core_wake() {
+        // Subtest A: direct single-turn check.
+        {
+            let (connection, mut peer) = manual_pair();
+            let mut task = manual_task(&connection);
+            let mut scratch = ReactorScratch::new();
+            turn_until_rest(&mut task, &mut scratch);
+
+            peer.write_all(&[0xc0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            connection.script_reads(&[ScriptedRead::Interrupted, ScriptedRead::Interrupted]);
+            task.readable(false);
+
+            let reads_before = connection.socket_reads();
+            let t1 = task.turn(&mut scratch).unwrap();
+            assert_eq!(
+                connection.socket_reads() - reads_before,
+                1,
+                "one turn must attempt at most one interrupted recv rather than looping"
+            );
+            assert!(
+                t1.progress && !t1.settled,
+                "interrupted read must report progress and stay unsettled for next turn: {t1:?}"
+            );
+            let t2 = task.turn(&mut scratch).unwrap();
+            assert_eq!(connection.socket_reads() - reads_before, 2);
+            assert!(t2.progress && !t2.settled);
+
+            let _ = task.turn(&mut scratch).unwrap();
+            let mut incoming = VecDeque::new();
+            connection.drain_incoming(&mut incoming, 8);
+            assert_eq!(
+                incoming.len(),
+                1,
+                "PINGREQ behind repeated Interrupted reads was not decoded: {incoming:?}"
+            );
+        }
+
+        // Subtest B: reactor-level check with task 1 publishing before task 2 retries.
+        {
+            let pool = Reactors::new(1).unwrap();
+            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let ready = ReadyQueue::new();
+            let wake = Wake::new();
+            let gate = Arc::new(reactor::StepGate::default());
+            reactor::gate_new_links_for_test(Arc::clone(&gate));
+            let (s1, mut peer1) = socket_pair();
+            let (s2, mut peer2) = socket_pair();
+            let mut conn1 = spawn_plain_ready_on(
+                &pool,
+                s1,
+                Arc::clone(&clock),
+                wake.clone(),
+                (Arc::clone(&ready), 41),
+            );
+            let mut conn2 =
+                spawn_plain_ready_on(&pool, s2, clock, wake.clone(), (Arc::clone(&ready), 42));
+            reactor::ungate_new_links_for_test(&gate);
+            wait_task_rests(&conn1, "interrupted conn1 initial");
+            wait_task_rests(&conn2, "interrupted conn2 initial");
+            assert_eq!(pool.blocked_bound_for_test(0), None);
+            let mut drained = Vec::new();
+            ready.drain_into(&mut drained);
+            let _ = conn1.take_activity();
+            let _ = conn2.take_activity();
+            let _ = wake.take();
+
+            let (reached, at_hold) = std::sync::mpsc::sync_channel(1);
+            let (release, held) = std::sync::mpsc::sync_channel(1);
+            conn2.script_reads(&[ScriptedRead::Interrupted]);
+            *conn2.core.read_hold.lock().unwrap() = Some((reached, held));
+
+            gate.close();
+            peer1.write_all(&[0xc0, 0]).unwrap();
+            wait_gate_deferred(&gate, 1, "interrupted conn1 deferred");
+            peer2.write_all(&[0xc0, 0]).unwrap();
+            wait_gate_deferred(&gate, 2, "interrupted conn2 deferred");
+            assert_eq!(pool.blocked_bound_for_test(0), None);
+
+            {
+                let _hold = pool.hold();
+                gate.open();
+            }
+
+            at_hold
+                .recv_timeout(Duration::from_secs(5))
+                .expect("conn2 never reached second read after Interrupted");
+            assert!(
+                ready.holds(41) && wake.is_pending(),
+                "task 1's ID and wake must flush before task 2 retries after Interrupted"
+            );
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut in2 = VecDeque::new();
+            while in2.is_empty() && Instant::now() < deadline {
+                conn2.drain_incoming(&mut in2, 8);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(in2.len(), 1);
+            conn1.close();
+            conn2.close();
+            finish(&mut conn1);
+            finish(&mut conn2);
+        }
+    }
+
+    /// A one-shot `TimedOut` socket read followed by peer EOF under a single
+    /// readiness event must retry and observe `"eof"` rather than leaving the
+    /// task unqueued with EOF unseen.
+    #[test]
+    fn timed_out_read_followed_by_eof_retires_under_one_readiness_event() {
+        // Subtest A: threaded Reactors::new(1).
+        {
+            let pool = Reactors::new(1).unwrap();
+            let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+            let ready = ReadyQueue::new();
+            let wake = Wake::new();
+            let (server, peer) = socket_pair();
+            let conn = spawn_plain_ready_on(&pool, server, clock, wake, (ready, 61));
+            wait_task_rests(&conn, "timedout threaded initial");
+            assert_eq!(pool.blocked_bound_for_test(0), None);
+
+            conn.script_reads(&[ScriptedRead::TimedOut]);
+            peer.shutdown(Shutdown::Write).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !conn.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                conn.is_finished(),
+                "threaded connection hung after one-shot TimedOut + EOF under one readiness event"
+            );
+            assert_eq!(conn.terminal_reason(), Some("eof"));
+        }
+
+        // Subtest B: single-owner InlineHarness.
+        {
+            let (connection, peer) = manual_pair();
+            let mut task = manual_task(&connection);
+            task.short_rests = true;
+            let mut owner = reactor::InlineHarness::new(Box::new(task));
+            let _ = owner.pass();
+            let _ = owner.pass();
+
+            connection.script_reads(&[ScriptedRead::TimedOut]);
+            peer.shutdown(Shutdown::Write).unwrap();
+            thread::sleep(Duration::from_millis(20));
+
+            for _ in 0..4 {
+                let _ = owner.pass();
+                if owner.finished() {
+                    break;
+                }
+            }
+            assert!(
+                owner.finished(),
+                "InlineHarness hung after one-shot TimedOut + EOF under one readiness event"
+            );
+            assert_eq!(connection.terminal_reason(), Some("eof"));
+        }
+    }
+
+    /// Test-visible `Link::rests()` must not declare a task settled while
+    /// `CoreWakeHold` still buffers its `ReadyQueue` ID and coordinator `Wake`
+    /// thread-locally.
+    #[test]
+    fn core_wake_test_visible_rest_follows_batch_flush() {
+        let pool = Reactors::new(1).unwrap();
+        let clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (s1, mut peer1) = socket_pair();
+        let (s2, mut peer2) = socket_pair();
+        let mut conn1 = spawn_plain_ready_on(
+            &pool,
+            s1,
+            Arc::clone(&clock),
+            wake.clone(),
+            (Arc::clone(&ready), 51),
+        );
+        let mut conn2 =
+            spawn_plain_ready_on(&pool, s2, clock, wake.clone(), (Arc::clone(&ready), 52));
+        reactor::ungate_new_links_for_test(&gate);
+
+        wait_task_rests(&conn1, "rest-order conn1 initial");
+        wait_task_rests(&conn2, "rest-order conn2 initial");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+        let mut drained = Vec::new();
+        ready.drain_into(&mut drained);
+        let _ = conn1.take_activity();
+        let _ = conn2.take_activity();
+        let _ = wake.take();
+
+        gate.close();
+        peer1.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 1, "rest-order conn1 deferred");
+        peer2.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 2, "rest-order conn2 deferred");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        let (reached, at_pre_flush) = std::sync::mpsc::sync_channel(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        pool.set_pre_core_flush_hold_for_test(0, reached, held);
+
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
+        at_pre_flush
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reactor never reached pre-core-flush pause");
+        assert!(
+            !ready.holds(51) && !ready.holds(52) && !wake.is_pending(),
+            "sanity: IDs and wake must still be held immediately before CoreWakeHold drop"
+        );
+        assert!(
+            !conn1.core.link.rests() && !conn2.core.link.rests(),
+            "Link::rests() must not report true before CoreWakeHold flushes ReadyQueue and Wake"
+        );
+
+        release.send(()).unwrap();
+        wait_task_rests(&conn1, "rest-order conn1 settled");
+        wait_task_rests(&conn2, "rest-order conn2 settled");
+        assert!(
+            ready.holds(51) && ready.holds(52) && wake.is_pending(),
+            "once Link::rests() is true, ReadyQueue IDs and coordinator wake must already be visible"
+        );
+
+        conn1.close();
+        conn2.close();
+        finish(&mut conn1);
+        finish(&mut conn2);
     }
 
     /// A run on real threads recorded for the trace check of
