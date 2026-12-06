@@ -1037,7 +1037,12 @@ mod tests {
             #[cfg(feature = "test-hooks")]
             trace: (
                 crate::writer::Hooks::default(),
-                crate::events::Events::open(&pki.0.join("events.jsonl")).unwrap(),
+                // One event file per transport: a file has one writer.
+                crate::events::Events::open(&pki.0.join(format!("events-{}.jsonl", {
+                    static NEXT: AtomicUsize = AtomicUsize::new(0);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                })))
+                .unwrap(),
             ),
         };
         task.state
@@ -1072,6 +1077,18 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let connection = spawn_on_with_clock(pool, pki, server, clock);
+        let mut client = rustls::StreamOwned::new(client(pki), socket);
+        while client.conn.is_handshaking() {
+            client.conn.complete_io(&mut client.sock).unwrap();
+        }
+        within("the transport never authenticated the client", || {
+            connection.queued_incoming() != 0
+        });
+        (connection, client)
+    }
+
+    /// A client of the demo credentials, before its handshake.
+    fn client(pki: &Pki) -> rustls::ClientConnection {
         let certs = |name: &str| {
             rustls_pemfile::certs(&mut std::io::Cursor::new(
                 std::fs::read(pki.0.join(name)).unwrap(),
@@ -1093,18 +1110,86 @@ mod tests {
                 .with_root_certificates(roots)
                 .with_client_auth_cert(certs("sensor.crt"), key)
                 .unwrap();
-        let client =
-            rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap())
-                .unwrap();
-        let mut client = rustls::StreamOwned::new(client, socket);
-        while client.conn.is_handshaking() {
-            client.conn.complete_io(&mut client.sock).unwrap();
-        }
-        within("the transport never authenticated the client", || {
-            connection.queued_incoming() != 0
-        });
-        (connection, client)
+        rustls::ClientConnection::new(Arc::new(config), "127.0.0.1".try_into().unwrap()).unwrap()
     }
+
+    /// A PINGRESP, which a transport writes as it is.
+    fn pingresp() -> Write {
+        Write {
+            correlation: None,
+            bytes: FrameBytes::from_slice(&[0xd0, 0]),
+            payload: None,
+            expiry: None,
+            report: WriteReport::Complete,
+        }
+    }
+
+    /// What the interruption hook of a transport whose every socket write
+    /// a signal interrupts saw: the instants of its first and last
+    /// interrupted writes, and how many it made while a frame queued for
+    /// another transport of the same reactor waited for that reactor.
+    #[derive(Default)]
+    struct Interruptions {
+        first: Mutex<Option<Instant>>,
+        last: Mutex<Option<Instant>>,
+        waiting: Mutex<Option<Weak<ConnCore>>>,
+        while_waiting: AtomicUsize,
+    }
+
+    impl Interruptions {
+        /// Interrupts every socket write of `connection` from now on.
+        fn watch(connection: &Connection) -> Arc<Self> {
+            let seen = Arc::new(Self::default());
+            let hook = Arc::clone(&seen);
+            connection.interrupt_writes(usize::MAX);
+            connection.on_interrupted_write(move || hook.saw());
+            seen
+        }
+
+        fn saw(&self) {
+            let now = Instant::now();
+            self.first.lock().unwrap().get_or_insert(now);
+            *self.last.lock().unwrap() = Some(now);
+            if self
+                .waiting
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|other| !other.outgoing.lock().unwrap().queue.is_empty())
+            {
+                self.while_waiting.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// Once a write was interrupted, queues a frame for `other` and
+        /// waits for its reactor to take it; returns the interrupted writes
+        /// made meanwhile.
+        fn behind(&self, other: &Connection) -> usize {
+            within("no write was interrupted", || {
+                self.first.lock().unwrap().is_some()
+            });
+            *self.waiting.lock().unwrap() = Some(Arc::downgrade(&other.core));
+            other.try_send_outgoing(pingresp()).unwrap();
+            within("the other transport's frame was never taken", || {
+                other.core.outgoing.lock().unwrap().queue.is_empty()
+            });
+            *self.waiting.lock().unwrap() = None;
+            self.while_waiting.load(Ordering::SeqCst)
+        }
+
+        /// The time from the first interrupted write to the last.
+        fn span(&self) -> Duration {
+            let first = self.first.lock().unwrap().expect("an interrupted write");
+            let last = self.last.lock().unwrap().expect("an interrupted write");
+            last - first
+        }
+    }
+
+    /// The interrupted writes a transport may make, in two bounded bursts
+    /// of its reactor (`reactor::TURNS` turns of `BURST` attempts), before
+    /// that reactor runs another ready transport.
+    const TWO_BURSTS: usize = 2 * super::reactor::TURNS * BURST;
 
     /// Fills the socket of `connection` towards a peer that reads nothing,
     /// until it takes no more bytes. The bytes are no TLS records: the peer
@@ -1395,5 +1480,55 @@ mod tests {
             "closed after {took:?}"
         );
         assert!(timed <= 2, "{timed} timed wake-ups for one write deadline");
+    }
+
+    /// The answer to a key update, whose every write a signal interrupts:
+    /// its transport does not keep its reactor from another transport's
+    /// frame for more than two bounded bursts, and it ends at one control
+    /// write budget counted from its first attempt, not at a second one.
+    #[test]
+    fn a_control_write_interrupted_at_every_attempt_shares_its_reactor_within_one_budget() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (other, _other_client) = established(&pool, &pki);
+        let (connection, mut client) = established(&pool, &pki);
+        let seen = Interruptions::watch(&connection);
+        client.conn.refresh_traffic_keys().unwrap();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut client.sock).unwrap();
+        }
+        let behind = seen.behind(&other);
+        let (reason, _, _) = ended(&pool, &connection, Instant::now(), 0);
+        let span = seen.span();
+        assert!(
+            behind <= TWO_BURSTS && span < WRITE_TIMEOUT,
+            "{behind} interrupted writes while the other frame waited; \
+             interrupted writes over {span:?}"
+        );
+        assert_eq!(reason, Some("tls_control_write_timeout"));
+        assert!(!other.is_finished(), "{:?}", other.terminal_reason());
+    }
+
+    /// A handshake flight whose every write a signal interrupts does not
+    /// keep its reactor from another transport's frame for more than two
+    /// bounded bursts.
+    #[test]
+    fn a_handshake_write_interrupted_at_every_attempt_shares_its_reactor() {
+        let pki = pki();
+        let pool = Reactors::new(1).unwrap();
+        let (other, _other_client) = established(&pool, &pki);
+        let (server, mut socket) = socket_pair();
+        let connection = spawn_on(&pool, &pki, server);
+        let seen = Interruptions::watch(&connection);
+        let mut client = client(&pki);
+        while client.wants_write() {
+            client.write_tls(&mut socket).unwrap();
+        }
+        let behind = seen.behind(&other);
+        assert!(
+            behind <= TWO_BURSTS,
+            "{behind} interrupted writes while the other frame waited"
+        );
+        assert!(!other.is_finished(), "{:?}", other.terminal_reason());
     }
 }
