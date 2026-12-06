@@ -833,6 +833,59 @@ pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) 
     }
 }
 
+/// What one coordinator step of a single-owner pass saw.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OwnerStep {
+    /// The step made progress.
+    pub(super) turned: bool,
+    /// The transport step after it ran a socket turn.
+    pub(super) drove: bool,
+    /// That transport step wrote and read nothing: it only published
+    /// write completions.
+    pub(super) wrote_only: bool,
+    /// A transport published to the coordinator during it.
+    pub(super) signalled: bool,
+    /// The coordinator steps of this pass so far.
+    pub(super) steps: usize,
+}
+
+/// How a single-owner pass goes on after a coordinator step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnerStepEnd {
+    /// Another coordinator step in this pass.
+    Again,
+    /// The pass ends; the next poll blocks until the wait's bound.
+    Wait,
+    /// The pass ends; write completions it left wait for the next pass,
+    /// at most `DEFERRED_WAIT` later.
+    Deferred,
+    /// The pass ends; the next poll does not block.
+    Leftover,
+}
+
+/// The decision of the single-owner loop after a coordinator step at
+/// `now`, within the pass's fairness budget (`OWNER_STEPS`).
+pub(super) fn owner_step_end(
+    runtime: &Runtime<'_>,
+    step: OwnerStep,
+    #[allow(unused_variables)] accepts_drained: bool,
+    #[allow(unused_variables)] now: Instant,
+) -> OwnerStepEnd {
+    // A transport step that only wrote published write completions
+    // and no input; they wait in `ready_peers` for the next pass
+    // (bounded by DEFERRED_WAIT) unless the core has other work.
+    if step.wrote_only && (!step.turned || runtime.settled_but_peers()) {
+        return OwnerStepEnd::Deferred;
+    }
+    if !step.drove && !step.signalled && (!step.turned || runtime.settled()) {
+        return OwnerStepEnd::Wait;
+    }
+    if step.steps >= OWNER_STEPS {
+        return OwnerStepEnd::Leftover;
+    }
+    OwnerStepEnd::Again
+}
+
 /// The single-owner loop (`--io-threads 0`): ONE pass per wake-up.
 ///
 /// `epoll_wait` (blocking, with the coordinator's own timeout, or none
@@ -895,23 +948,24 @@ fn serve_single_owner(
                 leftover = true;
                 break;
             }
-            let turned = runtime.progress != before;
-            // A transport step that only wrote published write completions
-            // and no input; they wait in `ready_peers` for the next pass
-            // (bounded by DEFERRED_WAIT) unless the core has other work.
-            if drive.ran
-                && crate::net::read_bytes() == read0
-                && (!turned || runtime.settled_but_peers())
-            {
-                deferred = true;
-                break;
-            }
-            if !drive.ran && !signalled && (!turned || runtime.settled()) {
-                break;
-            }
-            if steps >= OWNER_STEPS {
-                leftover = true;
-                break;
+            let step = OwnerStep {
+                turned: runtime.progress != before,
+                drove: drive.ran,
+                wrote_only: drive.ran && crate::net::read_bytes() == read0,
+                signalled,
+                steps,
+            };
+            match owner_step_end(runtime, step, accepts_drained, now) {
+                OwnerStepEnd::Again => {}
+                OwnerStepEnd::Wait => break,
+                OwnerStepEnd::Deferred => {
+                    deferred = true;
+                    break;
+                }
+                OwnerStepEnd::Leftover => {
+                    leftover = true;
+                    break;
+                }
             }
         }
         // An expiry scan that can go on has no producer to announce it.

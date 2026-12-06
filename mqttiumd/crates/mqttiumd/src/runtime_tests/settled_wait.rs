@@ -445,3 +445,38 @@ fn a_wait_after_a_pass_that_crossed_its_deadline_does_not_block() {
     );
     assert!(waited < Duration::from_millis(10), "waited {waited:?}");
 }
+
+/// The single-owner loop decides as the threaded one: a step that applied
+/// nothing but left an input no attempt refused (the maintenance a refused
+/// packet asked for), with no transport turn and no signal, is followed by
+/// another step of the same pass, not by a blocking poll.
+#[test]
+fn a_single_owner_step_that_left_an_untried_input_is_followed_by_another() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (generation, _socket) = connected(runtime, b"owner-step", SessionExpiry::Never);
+        quiesce(runtime);
+        runtime.force_packet_capacity = Some((generation, Resource::ReceiptSlots));
+        runtime
+            .packet(generation, 0x30, unmatched_publication(0))
+            .unwrap();
+        let now = Instant::now();
+        let before = runtime.progress;
+        runtime.turn_at(now).unwrap();
+        let _ = runtime.wake.take();
+        assert_eq!(runtime.deferred_inputs.len(), 1, "the packet was refused");
+        let step = super::start::OwnerStep {
+            turned: runtime.progress != before,
+            drove: false,
+            wrote_only: false,
+            signalled: false,
+            steps: 1,
+        };
+        assert_eq!(
+            super::start::owner_step_end(runtime, step, true, now),
+            super::start::OwnerStepEnd::Again,
+            "the single-owner pass ends with the maintenance untried"
+        );
+        let _ = runtime.control_inputs.pop_front();
+        runtime.force_packet_capacity = None;
+    });
+}
