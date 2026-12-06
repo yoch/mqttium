@@ -62,7 +62,8 @@ pub fn default_threads() -> usize {
 /// What one turn of a task did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Turn {
-    /// Bytes or values moved. A task is run again while it advances.
+    /// Bytes or values moved. A task is run again while it advances, unless
+    /// it also reports [`Self::settled`].
     pub progress: bool,
     /// The earliest instant at which a turn fires a timer of the task (a
     /// handshake, a partial packet, a write, a refused receipt), if it
@@ -71,6 +72,11 @@ pub(crate) struct Turn {
     /// (readiness, a frame, a returned credit, a value the core took from
     /// a full lane) reports none.
     pub deadline: Option<Instant>,
+    /// The turn left no work a follow-up turn could act on without a new
+    /// event or notification (no read debt, leftover bytes, active or
+    /// pending output, stalled lane, or in-progress parse). The reactor
+    /// skips both the burst-time clock read and the confirming empty turn.
+    pub settled: bool,
 }
 
 /// A transport task a reactor drives.
@@ -978,6 +984,9 @@ impl Loop {
     /// before the next task once it is spent and leaves it first in line.
     /// Returns whether a task ran.
     fn run_ready(&mut self, budget: Option<(Budget, Instant, u64)>) -> (bool, bool) {
+        if self.ready.is_empty() {
+            return (false, false);
+        }
         let pass = budget.map_or_else(Instant::now, |(_, at, _)| at);
         let start = budget;
         let mut ran = false;
@@ -1030,9 +1039,9 @@ impl Loop {
                         entry.deadline = done.deadline;
                         #[cfg(test)]
                         {
-                            idle = !done.progress && done.deadline.is_none();
+                            idle = (!done.progress || done.settled) && done.deadline.is_none();
                         }
-                        if !done.progress {
+                        if !done.progress || done.settled {
                             break;
                         }
                         // A turn that advanced moved bytes: its cost dwarfs
@@ -1671,6 +1680,7 @@ mod tests {
                 return Ok(Turn {
                     progress: false,
                     deadline: Some(deadline),
+                    settled: false,
                 });
             }
             let mut bytes = [0u8; 64];
@@ -1683,6 +1693,7 @@ mod tests {
                     Ok(Turn {
                         progress: true,
                         deadline: None,
+                        settled: false,
                     })
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Turn::default()),
@@ -2095,6 +2106,7 @@ mod tests {
             Ok(Turn {
                 progress: true,
                 deadline: None,
+                settled: false,
             })
         }
         fn finish(self: Box<Self>, _code: &'static str) {}
@@ -2364,6 +2376,7 @@ mod tests {
             Ok(Turn {
                 progress: true,
                 deadline: None,
+                settled: false,
             })
         }
         fn finish(self: Box<Self>, code: &'static str) {
