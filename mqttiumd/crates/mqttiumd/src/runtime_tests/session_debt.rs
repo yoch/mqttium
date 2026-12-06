@@ -733,11 +733,14 @@ fn charged_reads(runtime: &Runtime<'_>) -> usize {
 /// a page parked for the payload cache keeps the charge of its read until
 /// it is disposed of. A's QoS 1 delivery of ten bytes, sent and not
 /// acknowledged, holds ten of the sixteen bytes of the cache; one
-/// publication of ten bytes to B, C and D gives each of the three
-/// sessions a page that does not fit. At no time are more than two reads
-/// outstanding or parked: the third session's read waits. A's PUBACK, whose
-/// result releases the cache, still enters, and a page then fits: one of
-/// B, C and D receives the publication.
+/// publication of ten bytes to six subscribers gives each a page that
+/// does not fit. A page received is charged to the coordinator's lane,
+/// not to its read, until it is stepped: while the two pages of the reads
+/// first admitted wait there, two more reads may be admitted, and no
+/// more. At no time are more than four reads outstanding or parked: the
+/// other sessions' reads wait. A's PUBACK, whose result releases the
+/// cache, still enters, and a page then fits: a subscriber receives the
+/// publication.
 #[test]
 fn a_parked_page_keeps_the_charge_of_its_read() {
     PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
@@ -749,7 +752,14 @@ fn a_parked_page_keeps_the_charge_of_its_read() {
             .unwrap();
         assert_eq!(served_frame(runtime, &mut a_client).0, 0x90);
         let mut subscribers = Vec::new();
-        for id in [&b"charge-b"[..], b"charge-c", b"charge-d"] {
+        for id in [
+            &b"charge-b"[..],
+            b"charge-c",
+            b"charge-d",
+            b"charge-e",
+            b"charge-f",
+            b"charge-g",
+        ] {
             let (generation, mut client) = silent(runtime, id);
             runtime
                 .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b'b', 1])
@@ -793,8 +803,8 @@ fn a_parked_page_keeps_the_charge_of_its_read() {
         }
         assert!(parked >= 1, "no page was parked for the payload cache");
         assert!(
-            most <= 2,
-            "{most} reads were outstanding or parked at once, two allowed"
+            most <= 4,
+            "{most} reads were outstanding or parked at once, four at most"
         );
         assert!(delivered >= 1, "no page fitted after A's PUBACK");
     });
