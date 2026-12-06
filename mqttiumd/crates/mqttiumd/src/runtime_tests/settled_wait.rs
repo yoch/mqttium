@@ -472,7 +472,7 @@ fn a_single_owner_step_that_left_an_untried_input_is_followed_by_another() {
             steps: 1,
         };
         assert_eq!(
-            super::start::owner_step_end(runtime, step, true, now),
+            super::start::owner_step_end(runtime, step, now),
             super::start::OwnerStepEnd::Again,
             "the single-owner pass ends with the maintenance untried"
         );

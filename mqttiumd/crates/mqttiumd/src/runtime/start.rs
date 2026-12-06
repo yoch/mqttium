@@ -864,20 +864,23 @@ pub(super) enum OwnerStepEnd {
 }
 
 /// The decision of the single-owner loop after a coordinator step at
-/// `now`, within the pass's fairness budget (`OWNER_STEPS`).
-pub(super) fn owner_step_end(
-    runtime: &Runtime<'_>,
-    step: OwnerStep,
-    #[allow(unused_variables)] accepts_drained: bool,
-    #[allow(unused_variables)] now: Instant,
-) -> OwnerStepEnd {
+/// `now`: the threaded loop's (`Runtime::after_pass`), within the pass's
+/// fairness budget (`OWNER_STEPS`). A step that left something runnable
+/// (an input no attempt refused, a scan that can go on, progress with
+/// work left) is followed by another; a step whose transport turn ran or
+/// signalled is too, as its input may be waiting. The accepts are the
+/// poll's: the pass after one that left some takes them (`leftover`).
+pub(super) fn owner_step_end(runtime: &Runtime<'_>, step: OwnerStep, now: Instant) -> OwnerStepEnd {
+    let end = runtime.after_pass(!step.turned, true, now);
+    // Runnable whatever the transports did.
+    let untried = matches!(end, PassEnd::Again(Runnable::Untried | Runnable::ScanLeft));
     // A transport step that only wrote published write completions
     // and no input; they wait in `ready_peers` for the next pass
     // (bounded by DEFERRED_WAIT) unless the core has other work.
-    if step.wrote_only && (!step.turned || runtime.settled_but_peers()) {
+    if !untried && step.wrote_only && (!step.turned || runtime.settled_but_peers()) {
         return OwnerStepEnd::Deferred;
     }
-    if !step.drove && !step.signalled && (!step.turned || runtime.settled()) {
+    if !step.drove && !step.signalled && !matches!(end, PassEnd::Again(_)) {
         return OwnerStepEnd::Wait;
     }
     if step.steps >= OWNER_STEPS {
@@ -955,7 +958,7 @@ fn serve_single_owner(
                 signalled,
                 steps,
             };
-            match owner_step_end(runtime, step, accepts_drained, now) {
+            match owner_step_end(runtime, step, now) {
                 OwnerStepEnd::Again => {}
                 OwnerStepEnd::Wait => break,
                 OwnerStepEnd::Deferred => {
