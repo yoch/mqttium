@@ -881,7 +881,10 @@ impl EffectSink for Sink<'_, '_> {
                 if self.timers.len() >= self.limits.timers {
                     return offer.refuse(SubmitBlock::QueueFull);
                 }
-                let Some(due) = crate::mono::now().checked_add(Duration::from_millis(after.get()))
+                let Some(due) = self
+                    .timers
+                    .now()
+                    .checked_add(Duration::from_millis(after.get()))
                 else {
                     self.error = Some(Failure::plain("timer_overflow"));
                     return offer.refuse(SubmitBlock::Closed);
