@@ -1774,3 +1774,41 @@ fn a_reopened_log_takes_no_frame_before_its_directory_is_synced() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Right after a checkpoint, a frame whose sync and cut both fail leaves
+/// its bytes past the end of the log while the revision stays at the
+/// base. A checkpoint reported clean must leave no such frame: the log
+/// reopened and the checkpoint opened alone must give the same state.
+#[test]
+fn a_clean_checkpoint_leaves_no_uncommitted_frame_after_a_failed_cut() {
+    let script = Arc::new(Mutex::new(Script::default()));
+    let mut run = Run::new("cut-after-checkpoint", &script);
+    for _ in 0..3 {
+        assert_eq!(run.step(), Ok(true));
+    }
+    run.world.store.compact().expect("checkpoint");
+    script.lock().unwrap().fail = vec![StorePoint::FrameSynced, StorePoint::FrameCut];
+    assert_eq!(run.step(), Ok(false), "the sync and the cut fail");
+    assert!(
+        logical_len(&run.wal()) > run.world.store.wal_len(),
+        "the frame lies past the end of the log"
+    );
+    let reported = run.world.store.compact();
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    assert!(reported.is_ok(), "the cut can be made now: {reported:?}");
+    let log = LogStore::open_or_create(&path, StoreIncarnation::new(9), limits(), None, true)
+        .expect("log reopen");
+    let by_log = log.snapshot().unwrap();
+    drop(log);
+    let by_checkpoint = mqttiumd_store_sqlite::SqliteStore::open(&path)
+        .expect("checkpoint alone")
+        .try_snapshot()
+        .unwrap();
+    assert_eq!(by_log, expected, "the log adds nothing to the checkpoint");
+    assert_eq!(by_checkpoint, expected, "the checkpoint holds the state");
+    let _ = std::fs::remove_dir_all(&dir);
+}
