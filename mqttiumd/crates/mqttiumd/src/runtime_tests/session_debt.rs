@@ -372,6 +372,106 @@ fn a_page_refused_for_the_payload_cache_is_stepped_after_an_eviction() {
     PAYLOAD_BYTES.with(|bytes| bytes.set(None));
 }
 
+/// Without delivery shards, a page of work refused for the payload cache
+/// becomes admissible when one of its rows expires: an unclaimed row
+/// whose Message Expiry Interval has passed costs neither a row nor a
+/// byte. A's QoS 1 delivery of ten bytes, sent and not acknowledged,
+/// holds ten of the sixteen bytes of the cache; B's page holds one row of
+/// ten bytes that expires after one second, and is refused. The session
+/// clock passes the row's expiry, and nothing else happens: the page is
+/// taken up again at that instant and disposed of, with the cache's
+/// occupancy unchanged, A still connected, and nothing sent to B
+/// (MQTT-3.3.2-5).
+#[test]
+fn a_page_refused_for_the_payload_cache_is_taken_up_at_its_rows_expiry() {
+    with_a_page_parked_with_an_expiring_row(|runtime, clock, start, page| {
+        let room = runtime.owner.work_page_room();
+        clock.set(SessionClockReading {
+            domain: start.domain,
+            tick: start.tick + 2_000_000_000,
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.parked_pages.is_empty() && Instant::now() < deadline {
+            runtime.turn_at(Instant::now()).unwrap();
+            runtime.wake.wait(Duration::from_millis(1));
+        }
+        let parked = runtime.parked_pages.len();
+        let room_after = runtime.owner.work_page_room();
+        let a_connected = runtime.peers.contains_key(&page.a);
+        let read = frames_turning(runtime, &mut page.b_client, Duration::from_millis(50), |read| {
+            !read.is_empty()
+        });
+        assert_eq!(
+            parked, 0,
+            "the page waits for the occupancy to fall or a connection to end"
+        );
+        assert_eq!(room_after, room, "the occupancy of the cache changed");
+        assert!(a_connected, "A's connection ended");
+        assert!(
+            read.iter().all(|(kind, _)| kind & 0xf0 != 0x30),
+            "B received the expired publication: {read:x?}"
+        );
+    });
+}
+
+/// The clients of `with_a_page_parked_with_an_expiring_row`.
+struct ExpiringPage {
+    a: ConnectionGeneration,
+    _a_client: TcpStream,
+    b_client: TcpStream,
+    _publishing: TcpStream,
+}
+
+/// Without delivery shards, on an injected session clock: A's QoS 1
+/// delivery of ten bytes, sent and not acknowledged, holds ten of the
+/// sixteen bytes of the payload cache, and B's page, one row of ten bytes
+/// that expires one second after its publication, is parked for want of
+/// room.
+fn with_a_page_parked_with_an_expiring_row(
+    test: impl FnOnce(
+        &mut Runtime<'_>,
+        &crate::session_time::testing::FakeClock,
+        SessionClockReading,
+        &mut ExpiringPage,
+    ),
+) {
+    PAYLOAD_BYTES.with(|bytes| bytes.set(Some(16)));
+    let start = SessionClockReading {
+        domain: [0x7e; 32],
+        tick: 1_000_000_000,
+    };
+    let clock = Arc::new(crate::session_time::testing::FakeClock::new(start));
+    with_runtime_clock(128, clock.clone(), |runtime, _| {
+        let (a, mut a_client) = silent(runtime, b"expiry-room-a");
+        let (b, mut b_client) = silent(runtime, b"expiry-room-b");
+        let (publisher, mut publishing) = silent(runtime, b"expiry-room-publisher");
+        for (session, client, topic) in [(a, &mut a_client, b'a'), (b, &mut b_client, b'b')] {
+            runtime
+                .packet(session, 0x82, vec![0, 1, 0, 0, 1, topic, 1])
+                .unwrap();
+            assert_eq!(served_frame(runtime, client).0, 0x90);
+        }
+        let mut publish = |runtime: &mut Runtime<'_>, id: u8, topic: u8, properties: &[u8]| {
+            let body = [&[0, 1, topic, 0, id][..], properties, b"0123456789"].concat();
+            runtime.packet(publisher, 0x32, body).unwrap();
+            assert_eq!(served_frame(runtime, &mut publishing).0, 0x40);
+        };
+        publish(runtime, 1, b'a', &[0]);
+        let (kind, _) = served_frame(runtime, &mut a_client);
+        assert_eq!(kind & 0xf6, 0x32, "A's QoS 1 PUBLISH");
+        publish(runtime, 2, b'b', &[5, 0x02, 0, 0, 0, 1]);
+        until(runtime, |r| !r.parked_pages.is_empty());
+        let mut page = ExpiringPage {
+            a,
+            _a_client: a_client,
+            b_client,
+            _publishing: publishing,
+        };
+        test(runtime, &clock, start, &mut page);
+    });
+    PAYLOAD_BYTES.with(|bytes| bytes.set(None));
+}
+
 /// Without delivery shards, a page of work that does not fit the payload
 /// cache waits for a release, not for the next pass. A's QoS 1 delivery
 /// of ten bytes, sent and not acknowledged, holds ten of the sixteen bytes
