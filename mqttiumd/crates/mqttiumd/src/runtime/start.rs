@@ -833,6 +833,31 @@ pub(super) fn owner_wait(runtime: &Runtime<'_>, leftover: bool, deferred: bool) 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs between the computation of the single-owner wait and its poll,
+    /// as the descheduling of the owner there would (`owner_poll`).
+    pub(super) static BEFORE_OWNER_POLL: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The single-owner loop's wait (`owner_wait`) and its `epoll_wait`;
+/// returns the clock read after the poll.
+pub(super) fn owner_poll(
+    runtime: &Runtime<'_>,
+    leftover: bool,
+    deferred: bool,
+) -> Result<Instant, Failure> {
+    let timeout = owner_wait(runtime, leftover, deferred);
+    #[cfg(test)]
+    BEFORE_OWNER_POLL.with(|seam| {
+        if let Some(seam) = seam.borrow_mut().as_mut() {
+            seam();
+        }
+    });
+    crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))
+}
+
 /// What one coordinator step of a single-owner pass saw.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct OwnerStep {
@@ -918,8 +943,7 @@ fn serve_single_owner(
                 seam(acceptor, address);
             }
         });
-        let timeout = owner_wait(runtime, leftover, deferred);
-        let now = crate::net::inline_wait(timeout).map_err(|_| Failure::plain("reactor_poll"))?;
+        let now = owner_poll(runtime, leftover, deferred)?;
         let accepts_drained = match accept_some(runtime, acceptor, cancel)? {
             Some(drained) => drained,
             None => return Ok(()),

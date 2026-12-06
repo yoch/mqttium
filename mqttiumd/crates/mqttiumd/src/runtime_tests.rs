@@ -5041,6 +5041,33 @@ fn the_single_owner_wait_owes_the_counters_summary_only_while_a_count_is_unwritt
     UNCAPPED_IDLE.with(|uncapped| uncapped.set(previous));
 }
 
+/// The single-owner wait ends at the instant computed after the pass. An
+/// owner descheduled between that computation and its poll, past that
+/// instant, polls without blocking: it does not wait the remainder again.
+#[test]
+fn a_single_owner_descheduled_before_its_poll_does_not_wait_its_remainder_again() {
+    with_runtime(128, |runtime, _| {
+        let pool = crate::net::reactor::Reactors::inline_for_test();
+        runtime.timers.insert(
+            mqttiumd_contract::ids::DeadlineToken::new(u64::MAX),
+            Instant::now() + Duration::from_millis(10),
+        );
+        super::start::BEFORE_OWNER_POLL.with(|seam| {
+            *seam.borrow_mut() = Some(Box::new(|| thread::sleep(Duration::from_millis(15))));
+        });
+        let before = pool.0.timed_wakes_for_test();
+        let polled = super::start::owner_poll(runtime, false, false);
+        super::start::BEFORE_OWNER_POLL.with(|seam| seam.borrow_mut().take());
+        runtime.timers.clear();
+        assert!(polled.is_ok());
+        assert_eq!(
+            pool.0.timed_wakes_for_test() - before,
+            0,
+            "the owner blocked after the instant its wait ended at"
+        );
+    });
+}
+
 /// Review SO8: a single-owner start that cannot install its loop never
 /// announces readiness and leaves no acceptor holding the listener: the
 /// address can be bound again as soon as the run returns.
