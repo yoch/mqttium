@@ -2263,8 +2263,9 @@ impl Runtime<'_> {
 
     /// The live obligations of the coordinator that only a tick of the
     /// clock discovers today, each with the instant a pass would act on
-    /// it: one tick from `now` (a session's expiry while no boot-time
-    /// timer is armed for a clock a suspend advances). Empty when every
+    /// it: one tick from `now` (a session's expiry or a parked page's row
+    /// expiry while no boot-time timer is armed for a clock a suspend
+    /// advances). Empty when every
     /// wait is for an event, a core deadline (`Runtime::timers`), a
     /// connection's deadline (`Runtime::peer_deadlines`, checked against a
     /// scan of every connection by `check_peer_deadlines`), a session's
@@ -2280,10 +2281,15 @@ impl Runtime<'_> {
     pub(super) fn tick_obligations(&self, now: Instant) -> Vec<(&'static str, Instant)> {
         let tick = now + IDLE_TICK;
         let mut live = Vec::new();
-        // A session deadline owed on a clock that a suspend advances,
-        // with no boot-time timer armed for it.
+        // A session deadline or a parked page's expiry owed on a clock
+        // that a suspend advances, with no boot-time timer armed for it.
         if self.session_deadlines.needs_tick(&*self.clock) {
-            live.push(("session_expiry", tick));
+            let name = if self.session_deadlines.earliest().is_some() {
+                "session_expiry"
+            } else {
+                "parked_page_expiry"
+            };
+            live.push((name, tick));
         }
         live
     }
@@ -3957,10 +3963,13 @@ impl Runtime<'_> {
             }
             let judged = self.owner_message_time.replace(now);
             // A parked page one of whose rows the owner now holds expired
-            // may fit: it is taken up by this drain.
-            if page_deadline.is_some_and(|deadline| {
-                judged.is_some_and(|judged| judged.domain != now.domain) || now.tick >= deadline
-            }) {
+            // may fit, and so may any after a change of the clock's domain,
+            // whatever its rows' deadlines were in the domain left: they are
+            // taken up by this drain.
+            if !self.parked_pages.is_empty()
+                && (judged.is_some_and(|judged| judged.domain != now.domain)
+                    || page_deadline.is_some_and(|deadline| now.tick >= deadline))
+            {
                 self.unpark_pages();
             }
             // An eviction frees rows or bytes of the payload cache,
@@ -4001,10 +4010,8 @@ impl Runtime<'_> {
         // Work that appears later in the drain (a retry its own dispatch
         // grants) reads it before the round that selects it.
         let mut clock_read = false;
-        if let Some(due) = self.parked_page_due
-            && due <= self.clock_now()
-        {
-            self.take_up_expired_parked_pages();
+        if !self.parked_pages.is_empty() {
+            self.take_up_expired_parked_pages(self.clock_now());
         }
         // An input released from aside is taken back by the first round:
         // work of this drain like the queued ones.
@@ -5348,8 +5355,9 @@ impl Runtime<'_> {
     /// or a connection ended or changed (a detached session's bytes may
     /// give way). The two other ways a page fits again have their own
     /// wakes: one of its rows expires (`parked_page_deadline`, waited for
-    /// as a scalar obligation), and the owner's message clock passes such
-    /// an expiry (`refresh_message_clock`).
+    /// on the boot-time timer and as a scalar obligation), and the owner's
+    /// message clock passes such an expiry or changes its domain
+    /// (`refresh_message_clock`).
     fn release_parked_pages(&mut self, ended: bool) {
         let (rows, bytes) = self.owner.work_page_room();
         if ended || rows < self.parked_room.0 || bytes < self.parked_room.1 {
@@ -5361,6 +5369,7 @@ impl Runtime<'_> {
     fn unpark_pages(&mut self) {
         self.inputs.extend(self.parked_pages.drain(..));
         self.parked_page_due = None;
+        self.session_deadlines.set_page_expiry(None);
     }
 
     /// The earliest expiry, after the owner's message clock, of an
@@ -5385,13 +5394,25 @@ impl Runtime<'_> {
             .min()
     }
 
-    /// Arms the wait for `parked_page_deadline`: the coordinator's instant
-    /// at which the session clock reaches it, from one reading of both.
+    /// Arms the wait for `parked_page_deadline`: on the boot-time timer
+    /// at the session clock's instant (`SessionDeadlines::settle`, which a
+    /// suspend does not delay), and at the coordinator's instant at which
+    /// the session clock reaches it, from one reading of both, no earlier
+    /// than `floor`.
     #[cold]
-    fn arm_parked_page_expiry(&mut self) {
-        self.parked_page_due = self.parked_page_deadline().map(|deadline| {
+    fn arm_parked_page_expiry(&mut self, floor: Option<Instant>) {
+        let deadline = self.parked_page_deadline();
+        self.session_deadlines.set_page_expiry(
+            deadline
+                .zip(self.owner_message_time)
+                .map(|(tick, judged)| SessionClockReading {
+                    domain: judged.domain,
+                    tick,
+                }),
+        );
+        self.parked_page_due = deadline.map(|deadline| {
             let at = self.clock_now();
-            match self.clock.read() {
+            let projected = match self.clock.read() {
                 Ok(reading)
                     if self
                         .owner_message_time
@@ -5401,28 +5422,37 @@ impl Runtime<'_> {
                     at + Duration::from_nanos(deadline - reading.tick)
                 }
                 _ => at,
-            }
+            };
+            floor.map_or(projected, |floor| projected.max(floor))
         });
     }
 
-    /// At `parked_page_due`: the pages go back to the ordinary lane, on a
-    /// message clock read for them, once the session clock has reached the
-    /// expiry (or left its domain); otherwise the wait is armed again.
+    /// At each drain while pages are parked, on one reading of the session
+    /// clock: the pages go back to the ordinary lane, on a message clock
+    /// read for them, once that clock has reached the earliest expiry of
+    /// their rows or changed its domain, whether or not the coordinator's
+    /// clock reached the projected instant (a suspend stops only the
+    /// latter; the boot-time timer signals the pass). A projection reached
+    /// before the expiry, from a session clock slower than the
+    /// coordinator's, is taken again a tick later at the earliest.
     #[cold]
-    fn take_up_expired_parked_pages(&mut self) {
-        let reached = match (self.parked_page_deadline(), self.clock.read()) {
-            (Some(deadline), Ok(reading)) => {
+    fn take_up_expired_parked_pages(&mut self, now: Instant) {
+        let expiry = self.session_deadlines.page_expiry();
+        let reached = match self.clock.read() {
+            Ok(reading) => {
                 self.owner_message_time
-                    .is_none_or(|judged| judged.domain != reading.domain)
-                    || reading.tick >= deadline
+                    .is_some_and(|judged| judged.domain != reading.domain)
+                    || expiry.is_some_and(|expiry| {
+                        expiry.domain != reading.domain || reading.tick >= expiry.tick
+                    })
             }
-            _ => true,
+            Err(_) => expiry.is_some(),
         };
         if reached {
             self.message_clock_needed = true;
             self.unpark_pages();
-        } else {
-            self.arm_parked_page_expiry();
+        } else if self.parked_page_due.is_some_and(|due| due <= now) {
+            self.arm_parked_page_expiry(now.checked_add(IDLE_TICK));
         }
     }
     /// An input the core handed back for want of capacity waits where it
@@ -5578,7 +5608,7 @@ impl Runtime<'_> {
                 } else {
                     self.parked_room = self.owner.work_page_room();
                     self.parked_pages.push(page);
-                    self.arm_parked_page_expiry();
+                    self.arm_parked_page_expiry(None);
                 }
             }
             // No order among these: the input waits aside for its release.
