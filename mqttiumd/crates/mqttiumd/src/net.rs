@@ -9687,8 +9687,7 @@ mod tests {
 
         struct TimerTask {
             stream: TcpStream,
-            fire_at: Instant,
-            armed: Option<std::sync::mpsc::SyncSender<()>>,
+            fire_at: Option<Instant>,
             fired: Option<std::sync::mpsc::SyncSender<(usize, bool, bool)>>,
             completed: Arc<AtomicUsize>,
             ready: Arc<ReadyQueue>,
@@ -9699,24 +9698,35 @@ mod tests {
                 self.stream.as_raw_fd()
             }
             fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
-                if Instant::now() >= self.fire_at {
-                    if let Some(tx) = self.fired.take() {
-                        let _ = tx.send((
-                            self.completed.load(Ordering::SeqCst),
-                            self.wake.is_pending(),
-                            self.ready.holds(101),
-                        ));
+                match self.fire_at {
+                    None => {
+                        // Armed inside the same gated pass immediately before
+                        // SettledSlowTask 0 runs, eliminating any pre-batch
+                        // scheduling race.
+                        let due = Instant::now() + Duration::from_millis(3);
+                        self.fire_at = Some(due);
+                        Ok(Turn {
+                            progress: false,
+                            deadline: Some(due),
+                            settled: false,
+                        })
                     }
-                    return Err("timer_done");
+                    Some(fire_at) if Instant::now() >= fire_at => {
+                        if let Some(tx) = self.fired.take() {
+                            let _ = tx.send((
+                                self.completed.load(Ordering::SeqCst),
+                                self.wake.is_pending(),
+                                self.ready.holds(101),
+                            ));
+                        }
+                        Err("timer_done")
+                    }
+                    Some(fire_at) => Ok(Turn {
+                        progress: false,
+                        deadline: Some(fire_at),
+                        settled: false,
+                    }),
                 }
-                if let Some(tx) = self.armed.take() {
-                    let _ = tx.send(());
-                }
-                Ok(Turn {
-                    progress: false,
-                    deadline: Some(self.fire_at),
-                    settled: false,
-                })
             }
             fn finish(self: Box<Self>, _code: &'static str) {}
         }
@@ -9728,9 +9738,25 @@ mod tests {
         let gate = Arc::new(reactor::StepGate::default());
         gate.close();
 
-        // Register all 16 settled tasks behind the closed StepGate so they enter
-        // one `run_ready` pass together once opened.
+        // Register the timer task FIRST and all 16 settled tasks behind the
+        // same closed StepGate so the timer arms its 3 ms deadline at exact
+        // batch entry (before SettledSlowTask 0 sleeps).
         reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (t_srv, _t_peer) = socket_pair();
+        t_srv.set_nonblocking(true).unwrap();
+        let (fired_tx, fired_rx) = std::sync::mpsc::sync_channel(1);
+        let t_link = pool.link(Wake::new());
+        pool.register(
+            &t_link,
+            Box::new(TimerTask {
+                stream: t_srv,
+                fire_at: None,
+                fired: Some(fired_tx),
+                completed: Arc::clone(&completed),
+                ready: Arc::clone(&ready),
+                wake: wake.clone(),
+            }),
+        );
         let mut conns = Vec::with_capacity(BATCH_SIZE);
         let mut peers = Vec::with_capacity(BATCH_SIZE);
         for i in 0..BATCH_SIZE {
@@ -9756,35 +9782,15 @@ mod tests {
             peers.push(peer);
         }
         reactor::ungate_new_links_for_test(&gate);
-        wait_gate_deferred(&gate, BATCH_SIZE, "all settled batch tasks deferred");
+        wait_gate_deferred(
+            &gate,
+            BATCH_SIZE + 1,
+            "timer + settled batch tasks deferred",
+        );
         assert_eq!(pool.blocked_bound_for_test(0), None);
 
-        // Register the independent timer task (ungated), due after 5 ms: well
-        // after `gate.open()`, well after 4 tasks (8 ms > 5 ms and > BURST_TIME),
-        // and long before all 16 tasks finish (32 ms).
-        let (t_srv, _t_peer) = socket_pair();
-        t_srv.set_nonblocking(true).unwrap();
-        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
-        let (fired_tx, fired_rx) = std::sync::mpsc::sync_channel(1);
-        let t_link = pool.link(Wake::new());
-        let fire_at = Instant::now() + Duration::from_millis(5);
-        pool.register(
-            &t_link,
-            Box::new(TimerTask {
-                stream: t_srv,
-                fire_at,
-                armed: Some(armed_tx),
-                fired: Some(fired_tx),
-                completed: Arc::clone(&completed),
-                ready: Arc::clone(&ready),
-                wake: wake.clone(),
-            }),
-        );
-        armed_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("timer task never armed its deadline");
-
-        // Open gate under `pool.hold()` so all 16 settled tasks enter one pass.
+        // Open gate under `pool.hold()` so TimerTask arms and all 16 settled
+        // tasks immediately follow in one pass.
         {
             let _hold = pool.hold();
             gate.open();
@@ -9795,8 +9801,8 @@ mod tests {
             .expect("independent timer task never fired");
 
         assert!(
-            settled_at_timer < BATCH_SIZE,
-            "threaded settled batch ran all {settled_at_timer}/{BATCH_SIZE} tasks before yielding for due timer"
+            settled_at_timer > 0 && settled_at_timer < BATCH_SIZE,
+            "threaded settled batch ran {settled_at_timer}/{BATCH_SIZE} tasks before yielding for due timer"
         );
         assert!(
             wake_visible && ready_visible,
@@ -10160,6 +10166,326 @@ mod tests {
         conn2.close();
         finish(&mut conn1);
         finish(&mut conn2);
+    }
+
+    /// Public stream adoption witness: if a prior owner consumed `MSG_OOB`
+    /// while leaving ordinary bytes buffered before the urgent mark, Linux
+    /// clears `EPOLLPRI` while a normal `recv` still stops short at the mark.
+    /// Adopting the stream through the public `spawn` entry must still drain
+    /// the ordinary suffix without another arrival, FIN, or timer.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn public_adopted_stream_consumes_suffix_after_prior_oob_read() {
+        let (server, mut peer) = socket_pair();
+        peer.write_all(&[0xc0, 0]).unwrap();
+        socket2::SockRef::from(&peer)
+            .send_out_of_band(&[0xff])
+            .unwrap();
+        peer.write_all(&[0xc0, 0]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        // Prior owner consumes MSG_OOB, clearing EPOLLPRI while leaving the
+        // ordinary stream positioned before the urgent mark.
+        let mut oob = [std::mem::MaybeUninit::uninit(); 1];
+        let oob_len = socket2::SockRef::from(&server)
+            .recv_out_of_band(&mut oob)
+            .unwrap();
+        assert_eq!(oob_len, 1);
+
+        // Gate the new link so registration's initial EPOLLIN is collected by
+        // the reactor before the task's first read runs.
+        let gate = Arc::new(reactor::StepGate::default());
+        gate.close();
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let mut conn = spawn(server).unwrap();
+        reactor::ungate_new_links_for_test(&gate);
+        wait_gate_deferred(&gate, 1, "adopted stream deferred");
+        thread::sleep(Duration::from_millis(20));
+
+        gate.open();
+
+        let mut incoming = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while incoming.len() < 2 && Instant::now() < deadline {
+            conn.drain_incoming(&mut incoming, 8);
+            if incoming.len() < 2 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            incoming.len(),
+            2,
+            "public adopted stream stranded ordinary suffix after prior MSG_OOB read: {incoming:?}"
+        );
+        conn.close();
+        finish(&mut conn);
+    }
+
+    /// Custom-clock plain-TCP witness: a plain-TCP task with a caller-supplied
+    /// `SessionClock` must not run under a held coordinator wake from an
+    /// earlier peer; if its `SessionClock::read` waits for that earlier peer's
+    /// wake, it must see it immediately instead of deadlocking.
+    #[test]
+    fn custom_clock_plain_task_does_not_deadlock_waiting_for_held_wake() {
+        struct WakeWaitingClock {
+            inner: SystemClock,
+            armed: Arc<AtomicBool>,
+            ready: Arc<ReadyQueue>,
+            wake: Wake,
+            saw_earlier_wake: Arc<AtomicBool>,
+        }
+        impl SessionClock for WakeWaitingClock {
+            fn read(
+                &self,
+            ) -> Result<mqttiumd_store_api::SessionClockReading, crate::session_time::TimeError>
+            {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    let woken = self.wake.wait(Duration::from_secs(2));
+                    if woken && self.ready.holds(71) {
+                        self.saw_earlier_wake.store(true, Ordering::SeqCst);
+                    }
+                }
+                self.inner.read()
+            }
+        }
+
+        let pool = Reactors::new(1).unwrap();
+        let sys_clock: Arc<dyn SessionClock> = Arc::new(SystemClock::new().unwrap());
+        let ready = ReadyQueue::new();
+        let wake = Wake::new();
+        let armed = Arc::new(AtomicBool::new(false));
+        let saw_earlier_wake = Arc::new(AtomicBool::new(false));
+        let custom_clock: Arc<dyn SessionClock> = Arc::new(WakeWaitingClock {
+            inner: SystemClock::new().unwrap(),
+            armed: Arc::clone(&armed),
+            ready: Arc::clone(&ready),
+            wake: wake.clone(),
+            saw_earlier_wake: Arc::clone(&saw_earlier_wake),
+        });
+
+        let gate = Arc::new(reactor::StepGate::default());
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (s1, mut peer1) = socket_pair();
+        let (s2, mut peer2) = socket_pair();
+        let mut conn1 =
+            spawn_plain_ready_on(&pool, s1, sys_clock, wake.clone(), (Arc::clone(&ready), 71));
+        let mut conn2 = spawn_plain_ready_on(
+            &pool,
+            s2,
+            custom_clock,
+            wake.clone(),
+            (Arc::clone(&ready), 72),
+        );
+        reactor::ungate_new_links_for_test(&gate);
+
+        wait_task_rests(&conn1, "custom-clock conn1 initial");
+        wait_task_rests(&conn2, "custom-clock conn2 initial");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+        let mut drained = Vec::new();
+        ready.drain_into(&mut drained);
+        let _ = conn1.take_activity();
+        let _ = conn2.take_activity();
+        let _ = wake.take();
+
+        gate.close();
+        peer1.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 1, "custom-clock conn1 deferred first");
+        armed.store(true, Ordering::SeqCst);
+        peer2.write_all(&[0xc0, 0]).unwrap();
+        wait_gate_deferred(&gate, 2, "custom-clock conn2 deferred second");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+
+        wait_task_rests(&conn2, "custom-clock conn2 after pass");
+        assert!(
+            saw_earlier_wake.load(Ordering::SeqCst),
+            "custom-clock plain task ran while earlier peer's coordinator wake was still held"
+        );
+
+        conn1.close();
+        conn2.close();
+        finish(&mut conn1);
+        finish(&mut conn2);
+    }
+
+    /// Simultaneous readability + expiry behind a backlog witness: when peer
+    /// T1 is already queued at the tail of `ready` by socket readability and
+    /// its deadline expires alongside a later deadline T2 while a settled
+    /// backlog is yielding across `BURST_TIME`, T1 must be promoted once ahead
+    /// of the backlog and run before T2 (preserving earliest-first deadline order).
+    #[test]
+    fn simultaneous_readable_and_due_timer_behind_backlog_is_promoted_in_deadline_order() {
+        const BACKLOG: usize = 12;
+
+        struct BacklogTask {
+            core: Arc<ConnCore>,
+            ran: bool,
+            completed: Arc<AtomicUsize>,
+        }
+        impl reactor::Driven for BacklogTask {
+            fn descriptor(&self) -> RawFd {
+                self.core.stream.as_raw_fd()
+            }
+            fn may_hold_core_wakes(&self) -> bool {
+                true
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                if self.core.is_cancelled() {
+                    return Err("cancelled");
+                }
+                if !self.ran {
+                    self.ran = true;
+                    thread::sleep(Duration::from_millis(2));
+                    self.completed.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Turn {
+                        progress: true,
+                        deadline: None,
+                        settled: true,
+                    });
+                }
+                Ok(Turn::default())
+            }
+            fn finish(self: Box<Self>, code: &'static str) {
+                self.core.stop(code);
+                self.core.finish_task(None, code, std::iter::empty());
+            }
+        }
+
+        struct DualTimerTask {
+            id: u8,
+            stream: TcpStream,
+            delay: Duration,
+            fire_at: Option<Instant>,
+            completed: Arc<AtomicUsize>,
+            events: Arc<Mutex<Vec<(u8, usize)>>>,
+        }
+        impl reactor::Driven for DualTimerTask {
+            fn descriptor(&self) -> RawFd {
+                self.stream.as_raw_fd()
+            }
+            fn turn(&mut self, _scratch: &mut ReactorScratch) -> Result<Turn, &'static str> {
+                let mut sink = [0u8; 16];
+                let _ = (&self.stream).read(&mut sink);
+                match self.fire_at {
+                    None => {
+                        let due = Instant::now() + self.delay;
+                        self.fire_at = Some(due);
+                        Ok(Turn {
+                            progress: false,
+                            deadline: Some(due),
+                            settled: false,
+                        })
+                    }
+                    Some(due) if Instant::now() >= due => {
+                        self.events
+                            .lock()
+                            .unwrap()
+                            .push((self.id, self.completed.load(Ordering::SeqCst)));
+                        Err("timer_done")
+                    }
+                    Some(due) => Ok(Turn {
+                        progress: false,
+                        deadline: Some(due),
+                        settled: false,
+                    }),
+                }
+            }
+            fn finish(self: Box<Self>, _code: &'static str) {}
+        }
+
+        let pool = Reactors::new(1).unwrap();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(reactor::StepGate::default());
+        gate.close();
+
+        reactor::gate_new_links_for_test(Arc::clone(&gate));
+        let (t1_srv, mut t1_peer) = socket_pair();
+        t1_srv.set_nonblocking(true).unwrap();
+        let t1_link = pool.link(Wake::new());
+        pool.register(
+            &t1_link,
+            Box::new(DualTimerTask {
+                id: 1,
+                stream: t1_srv,
+                delay: Duration::from_millis(2),
+                fire_at: None,
+                completed: Arc::clone(&completed),
+                events: Arc::clone(&events),
+            }),
+        );
+        let (t2_srv, _t2_peer) = socket_pair();
+        t2_srv.set_nonblocking(true).unwrap();
+        let t2_link = pool.link(Wake::new());
+        pool.register(
+            &t2_link,
+            Box::new(DualTimerTask {
+                id: 2,
+                stream: t2_srv,
+                delay: Duration::from_millis(4),
+                fire_at: None,
+                completed: Arc::clone(&completed),
+                events: Arc::clone(&events),
+            }),
+        );
+
+        let mut conns = Vec::with_capacity(BACKLOG);
+        let mut peers = Vec::with_capacity(BACKLOG);
+        for _ in 0..BACKLOG {
+            let (server, peer) = socket_pair();
+            let (core, conn) = open_on(&pool, server, Wake::new(), None, false).unwrap();
+            pool.register(
+                &core.link,
+                Box::new(BacklogTask {
+                    core: Arc::clone(&core),
+                    ran: false,
+                    completed: Arc::clone(&completed),
+                }),
+            );
+            conns.push(conn);
+            peers.push(peer);
+        }
+        reactor::ungate_new_links_for_test(&gate);
+        wait_gate_deferred(&gate, BACKLOG + 2, "T1, T2, and backlog deferred");
+        assert_eq!(pool.blocked_bound_for_test(0), None);
+
+        {
+            let _hold = pool.hold();
+            gate.open();
+        }
+        thread::sleep(Duration::from_millis(1));
+        t1_peer.write_all(b"x").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while events.lock().unwrap().len() < 2 || completed.load(Ordering::SeqCst) < BACKLOG {
+            assert!(
+                Instant::now() < deadline,
+                "timers or backlog did not finish"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let recorded = events.lock().unwrap().clone();
+        let order: Vec<u8> = recorded.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            order,
+            [1, 2],
+            "earliest-first deadline order must be preserved even when T1 is simultaneously readable: {recorded:?}"
+        );
+        let t1_at = recorded[0].1;
+        assert!(
+            t1_at < BACKLOG,
+            "simultaneously readable + due T1 was not promoted ahead of backlog: {recorded:?}"
+        );
+
+        for mut conn in conns {
+            conn.close();
+            finish(&mut conn);
+        }
     }
 
     /// A run on real threads recorded for the trace check of
