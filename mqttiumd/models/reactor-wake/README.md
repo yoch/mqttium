@@ -443,7 +443,7 @@ and synchronisation edges`.
 | `End` | producer | the end of the producer's work | a stutter: idle, MaxPublish published | sends `exit:<producer>` |
 | `PassNoItems` | consumer | `LaneReceiver::drain_into`, the lane's flag read clear, no lock | `ConsumerPass` with the lane empty | the pass's limit |
 | `Pass` | consumer | `LaneReceiver::drain_into`, after the take, under the lane's lock | `ConsumerPass` | taken, `queued` after, the limit, section `ll` |
-| `Lock` | consumer | `Wake::wait` (and `wait_from`), the lock taken | `ConsumerLock` | section `wl` |
+| `Lock` | consumer | `Wake::wait` (and `wait_until`), the lock taken | `ConsumerLock` | section `wl` |
 | `Check` | consumer | `Wake::wait`, the `swap(false)`, before a return or the condvar's wait | `ConsumerCheck` | `pending` as swapped, the section it ran in: its `Lock`'s or `Relock`'s (none: refused) |
 | `Relock` | consumer | `Wake::wait`, `wait_timeout` returned, the lock taken again | `ConsumerRelock` | `timed_out`, required false; section `wl` |
 | `Join` | consumer | after the producer's thread was joined | a stutter | receives `exit:<producer>` |

@@ -84,7 +84,7 @@ for it.
 
 The coordinator's served loop (`runtime/start.rs`): a pass
 (`Runtime::turn_at`), the decision after it (`Runtime::after_pass`,
-`Runtime::settled`, `Runtime::idle_wait_at`), and `Wake::wait_from` until a
+`Runtime::settled`, `Runtime::idle_wait_at`), and `Wake::wait_until` until a
 signal or until the absolute time D. Obligations have due times on a clock
 `0..MaxTime`. Local ones are armed, moved earlier or cancelled by the
 thread's own steps: an accepted `ArmDeadline` effect puts the token in
@@ -211,10 +211,10 @@ python ../tools/formal/run_tlc.py --models-dir models/ready-deadline
 | `StepWork` (MReadyWork) | `Runtime::pop_ordinary_input` clears the flag; `Input::WorkAvailable` planned; `Runtime::rearm_ready_work` | `message_expiry_refusal_of_an_expired_claim_reports_its_session_ready` |
 | `DrainParked` (MReadyWork) | `Runtime::drain_pending_work` | none: owed |
 | `PrepareWait` (MReadyWork) | `Runtime::after_pass` with `Runtime::settled` | `a_peer_cut_short_by_the_lane_budget_is_served_before_a_wait` (model MWake) |
-| `Block` (both) | `Wake::wait_from`: `pending.swap(false)` under the lock, else block | `a_signal_raised_before_the_wait_is_consumed_without_waiting` |
+| `Block` (both) | `Wake::wait_until`: `pending.swap(false)` under the lock, else block | `a_signal_raised_before_the_wait_is_consumed_without_waiting` |
 | `Quiescent` (both) | quiescent state: nothing owed | none |
 | `Tick` (MDeadlineWait) | time | none |
-| `Fire` (MDeadlineWait) | the timeout of `Wake::wait_from` at D | none: owed |
+| `Fire` (MDeadlineWait) | `Wake::wait_until` at D, the time left read when it blocks | none: owed |
 | `LocalArm` (MDeadlineWait) | an accepted `Effect::ArmDeadline` into `Runtime::timers` (`runtime/sink.rs`) | none: owed |
 | `LocalCancel` (MDeadlineWait) | the owner no longer owes the deadline; its token stays and is ignored when it fires | none: owed |
 | `RemoteArm` (MDeadlineWait) | not in the product yet: another thread publishes an obligation (or an earlier one), then `Wake::wake` | none: no implementation |

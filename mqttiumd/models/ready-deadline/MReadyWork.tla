@@ -225,7 +225,7 @@ PrepareWait ==
     /\ UNCHANGED <<loaded, queued, inflight, arrRows, arrAcks, sweepIn, sweeps, lane, flag,
                    parked, wake>>
 
-\* Wake::wait_from: `pending.swap(false)` under the lock ends the wait at
+\* Wake::wait_until: `pending.swap(false)` under the lock ends the wait at
 \* once; otherwise the thread blocks. NoRecheck blocks without looking.
 Block ==
     /\ phase = "prepare"

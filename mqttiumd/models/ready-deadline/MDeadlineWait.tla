@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* MDeadlineWait: a thread that sleeps "until an event or until D", as the *)
 (* coordinator's served loop does (runtime/start.rs: turn_at, after_pass,  *)
-(* Wake::wait_from), with the idle tick that bounds every wait today       *)
+(* Wake::wait_until), with the idle tick that bounds every wait today       *)
 (* (IDLE_TICK, 20 ms) present or absent.                                   *)
 (*                                                                         *)
 (* Obligations have due times on a small logical clock. Local ones are     *)
@@ -229,7 +229,7 @@ Decide ==
     /\ UNCHANGED <<clock, due, life, timers, inbox, residue, res, fills, worked, wake,
                    passClock, progress>>
 
-\* Wake::wait_from: a signal pending ends the wait at once.
+\* Wake::wait_until: a signal pending ends the wait at once.
 Block ==
     /\ phase = "prepare"
     /\ IF wake
