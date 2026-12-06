@@ -431,3 +431,80 @@ fn retained_topic_the_inventory_reader_refuses_is_never_installed() {
     assert!(cold.apply(&replay).committed_now());
     assert_eq!(cold.snapshot().expect("snapshot").retained.len(), 3);
 }
+
+// --- Finding 4: a client identifier nobody needs ------------------------
+
+use mqttiumd_lab::store::conformance::{admission_in, altered};
+
+/// A damaged client identifier on the source session does not hide the
+/// certain rejection of a stale source revision: the cold path never read
+/// that column for a revision check.
+#[test]
+fn stale_source_revision_is_rejected_despite_an_unreadable_client_id() {
+    let dir = Dir::new("client-id");
+    let path = dir.db("store");
+    let (store, ids) = create(&path, roomy());
+    let mut store = Some(store);
+    let warm = store.as_mut().expect("store");
+    let rev = route(warm);
+    // Warm the session and retained caches.
+    assert!(
+        warm.apply(&retained(ids, rev, 1, b"c/0", b"v"))
+            .committed_now()
+    );
+    let oversized = vec![b'a'; MAX_CLIENT_ID_BYTES + 1];
+    let raw = Connection::open(&path).expect("raw");
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .expect("ignore checks");
+    raw.execute(
+        "UPDATE sessions SET client_id = ?1 WHERE id = ?2",
+        params![oversized, ids.producer.to_be_bytes().as_slice()],
+    )
+    .expect("damage the client id");
+    drop(raw);
+
+    let stale = altered(
+        &admission_in(ids.epoch, rev, ids.producer, 2, 2, b"x", &[ids.b]),
+        |admit| admit.source.session_revision = Revision::new(99),
+    );
+    let reply = warm.apply(&stale);
+    assert_eq!(reply.reply(), rejected(RejectReason::PreconditionFailed));
+    assert!(reply.wrote());
+    let stale_retained = {
+        let mut bytes = Vec::new();
+        retained(ids, rev, 3, b"c/0", b"w")
+            .recipe
+            .get()
+            .encode_canonical(&mut bytes)
+            .expect("encode");
+        let Ok(Recipe::RetainedPublication(mut ret)) = Recipe::decode_canonical(&bytes, 64, 4096)
+        else {
+            panic!("not retained");
+        };
+        ret.admission.source.session_revision = Revision::new(99);
+        Command {
+            recipe: FrozenRecipe::freeze(Recipe::RetainedPublication(ret)).expect("valid"),
+            payload: Some(SharedBytes::copy_from(b"w", 16).expect("fits")),
+        }
+    };
+    let reply = warm.apply(&stale_retained);
+    assert_eq!(reply.reply(), rejected(RejectReason::PreconditionFailed));
+    assert!(reply.wrote());
+
+    let raw = Connection::open(&path).expect("raw");
+    raw.execute(
+        "UPDATE sessions SET client_id = ?1 WHERE id = ?2",
+        params![PRODUCER_CLIENT, ids.producer.to_be_bytes().as_slice()],
+    )
+    .expect("repair the client id");
+    drop(raw);
+    let cold = reopen(&mut store, &path);
+    for command in [&stale, &stale_retained] {
+        assert_eq!(
+            cold.established(command.recipe.operation()),
+            Ok(Some(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            )))
+        );
+    }
+}
