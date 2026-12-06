@@ -812,7 +812,8 @@ fn four_permanently_lost_probe_replies_do_not_starve_a_fifth_open_or_delivery() 
 /// writer admission caps distinct probe effect IDs at `LIFECYCLE_RESOLVE_IN_FLIGHT`
 /// (4) across BOTH late terminal `Persist` replies AND a second retry deadline
 /// (never admitting 5 or 8 probes). Releasing one probe at the writer admits
-/// the waiting fifth probe immediately.
+/// the waiting fifth probe once its answer is read: the answer holds the
+/// resolution permit reserved for it until its input is disposed of.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
@@ -948,6 +949,9 @@ fn held_writer_caps_distinct_probes_at_four_across_late_persists_and_retries() {
                     Instant::now() < deadline,
                     "releasing one held probe must admit the waiting fifth probe"
                 );
+                // The released probe's answer holds the room reserved for
+                // it until it is read and disposed of.
+                runtime.writer_results().unwrap();
                 runtime.drain_inputs().unwrap();
                 runtime.dispatch().unwrap();
                 newly_admitted = submitted_resolutions(directory).split_off(initial_probes.len());
