@@ -2054,12 +2054,21 @@ impl Runtime<'_> {
     /// pass at `now` (tests). Independently of the index, every expiry
     /// timer is read against the session clock as the scan of every timer
     /// read it (`session_now`), and the checkpoint's age as
-    /// `expire_sessions` checks it. The wait the index gives must end no
-    /// later than each finite deadline still to come (none missing), and
-    /// may be at or before `now` only when a session or a checkpoint
-    /// threshold is due (a genuinely idle broker does not wait zero).
+    /// `expire_sessions` checks it. The earliest `(deadline, session)` the
+    /// scan finds is the index's earliest entry; a deadline already passed
+    /// when the wait is asked makes it zero; the wait ends no later than
+    /// each finite deadline still to come (none missing), and may be at or
+    /// before `now` only when a session or a checkpoint threshold is due (a
+    /// genuinely idle broker does not wait zero). The boot-time timer's arm
+    /// is checked against the scan's earliest deadline
+    /// (`SessionDeadlines::check_boot_arm`).
     #[cfg(test)]
     pub(super) fn check_session_deadlines(&self, now: Instant) {
+        // Read before the index's: a deadline passed at this reading is
+        // passed at the index's.
+        let Ok(asked) = self.session_now() else {
+            return;
+        };
         let until = self.session_wait_until(now);
         let Ok(logical) = self.session_now() else {
             return;
@@ -2069,10 +2078,14 @@ impl Runtime<'_> {
         let at = crate::mono::now();
         let mut due = false;
         let mut owed: Vec<(String, Instant)> = Vec::new();
+        let mut earliest: Option<(u64, SessionId)> = None;
         for (session, timer) in &self.expiry_timers {
             let Some(deadline) = timer.detached.deadline.filter(|_| !timer.queued) else {
                 continue;
             };
+            if earliest.is_none_or(|first| (deadline, *session) < first) {
+                earliest = Some((deadline, *session));
+            }
             if logical >= deadline {
                 due = true;
             } else if let Some(instant) = at.checked_add(Duration::from_nanos(deadline - logical)) {
@@ -2104,6 +2117,23 @@ impl Runtime<'_> {
                 }
             }
         }
+        let first = self.session_deadlines.first();
+        assert_eq!(
+            first, earliest,
+            "the index's earliest deadline {first:?} is not the scan's {earliest:?}"
+        );
+        if let Some((deadline, session)) = earliest
+            && deadline <= asked
+        {
+            assert!(
+                until.is_some_and(|until| until <= now),
+                "session {} is overdue, yet the index waits until {:?}",
+                session.get(),
+                until.map(|until| until.saturating_duration_since(now)),
+            );
+        }
+        self.session_deadlines
+            .check_boot_arm(&*self.clock, self.clock_anchor);
         for (what, instant) in owed {
             assert!(
                 until.is_some_and(|until| until <= instant),

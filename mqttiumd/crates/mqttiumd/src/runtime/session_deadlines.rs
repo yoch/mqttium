@@ -293,6 +293,67 @@ impl SessionDeadlines {
         }
     }
 
+    /// The earliest entry, `(deadline, session)` (tests).
+    #[cfg(test)]
+    pub(super) fn first(&self) -> Option<(u64, SessionId)> {
+        self.heap.peek().map(|Reverse(entry)| *entry)
+    }
+
+    /// The oracle of the boot-time timer's arm (tests), the earliest
+    /// deadline being the one a scan of every timer found. A live timer
+    /// recorded as armed at it holds its boot-time target, to a
+    /// millisecond, or has expired if it is due, and one recorded as
+    /// disarmed holds none; a live timer not recorded at the earliest
+    /// deadline leaves it to the tick. Unchecked: that the timer's task
+    /// reads the expiration and signals the coordinator.
+    #[cfg(test)]
+    pub(super) fn check_boot_arm(&self, clock: &dyn SessionClock, anchor: SessionClockAnchor) {
+        let Boot::Open(timer) = &self.boot else {
+            return;
+        };
+        if timer.shared.ended.load(Ordering::Acquire) {
+            return;
+        }
+        let earliest = self.earliest();
+        if timer.armed != Some(earliest) {
+            assert!(
+                earliest.is_none() || self.needs_tick(clock),
+                "the earliest deadline is not armed and not left to the tick"
+            );
+            return;
+        }
+        let (Ok(before), Ok(left), Ok(after)) =
+            (clock.read(), timer.shared.fd.get(), clock.read())
+        else {
+            return;
+        };
+        let Some(due) = earliest else {
+            assert!(left.is_none(), "the timer is armed with no deadline owed");
+            return;
+        };
+        let Some(target) = boot_target(due, anchor, before) else {
+            return;
+        };
+        let slack = 1_000_000;
+        match left {
+            Some(Expiration::OneShot(left)) => {
+                let left = u64::try_from(left.tv_sec()).unwrap() * 1_000_000_000
+                    + u64::try_from(left.tv_nsec()).unwrap();
+                assert!(
+                    before.tick + left <= target + slack && target <= after.tick + left + slack,
+                    "the timer is armed {left} ns from {}, the earliest deadline at {target}",
+                    before.tick
+                );
+            }
+            Some(_) => panic!("a one-shot timer"),
+            None => assert!(
+                target <= after.tick + slack,
+                "the timer is disarmed with a deadline owed at {target}, now {}",
+                after.tick
+            ),
+        }
+    }
+
     /// The entries, in no order (tests).
     #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = (u64, SessionId)> {
