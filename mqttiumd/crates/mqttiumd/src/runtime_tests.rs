@@ -299,6 +299,8 @@ fn with_runtime_at(
         #[cfg(test)]
         force_packet_capacity: None,
         #[cfg(test)]
+        force_ack_capacity: None,
+        #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]
         immediate_replies: 0,
@@ -10745,6 +10747,8 @@ fn direct_runtime<'a>(
         force_result_capacity: None,
         #[cfg(test)]
         force_packet_capacity: None,
+        #[cfg(test)]
+        force_ack_capacity: None,
         #[cfg(test)]
         immediate_reply_off: false,
         #[cfg(test)]

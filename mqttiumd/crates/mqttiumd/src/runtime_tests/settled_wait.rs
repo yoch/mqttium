@@ -536,3 +536,47 @@ fn a_control_lane_full_of_refused_inputs_still_reads_the_releasing_answer() {
         assert!(read, "the answer waits behind refused inputs");
     });
 }
+
+/// A subscriber's PUBACK refused for want of a receipt slot (the window is
+/// full while its oldest operation's result is outstanding) does not win
+/// every selection of a round: the ordinary input queued with it, which
+/// in the product is the result that releases the window, is stepped by
+/// the same passes, with no new traffic and no clock advance.
+#[test]
+fn a_refused_acknowledgement_leaves_the_ordinary_input_its_turn() {
+    with_settling_runtime(Limits::BOUNDED, |runtime, _| {
+        let (subscriber, _socket) = connected(runtime, b"ack-refused", SessionExpiry::Never);
+        let (other, _other_socket) = connected(runtime, b"ack-other", SessionExpiry::Never);
+        quiesce(runtime);
+        let session = runtime
+            .owner
+            .connections()
+            .find_map(|(session, generation)| (generation == subscriber).then_some(session))
+            .expect("the subscriber's session");
+        runtime.force_ack_capacity = Some(subscriber);
+        runtime.ack_inputs.push_back(Input::ObservedPuback {
+            connection: ConnectionKey {
+                session,
+                generation: subscriber,
+            },
+            packet_id: OutboundPacketId::new(1).unwrap(),
+            reason: 0,
+            target: None,
+        });
+        runtime
+            .packet(other, 0x30, unmatched_publication(0))
+            .unwrap();
+        assert_eq!(runtime.inputs.len(), 1, "the ordinary input is queued");
+        let now = Instant::now();
+        runtime.turn_at(now).unwrap();
+        let stepped = runtime.inputs.is_empty();
+        let end = runtime.after_pass(false, true, now);
+        runtime.force_ack_capacity = None;
+        let _ = runtime.ack_inputs.pop_front();
+        assert!(
+            stepped,
+            "the refused acknowledgement took every selection: {end:?}, {}",
+            runtime.rest_report()
+        );
+    });
+}
