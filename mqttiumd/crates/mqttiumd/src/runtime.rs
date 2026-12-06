@@ -1242,6 +1242,9 @@ struct Runtime<'a> {
     last_will_scan: Instant,
     last_maintenance_flush: Instant,
     maintenance_needed: bool,
+    /// What a receipt collection could do when a refusal last asked for
+    /// maintenance (`collection_eligibility`).
+    maintenance_asked: Option<(u64, Option<(usize, usize)>)>,
     #[cfg(feature = "test-hooks")]
     work_cache: BTreeMap<DeliveryId, WorkItem>,
     #[cfg(feature = "test-hooks")]
@@ -2075,6 +2078,19 @@ impl Runtime<'_> {
             Ok(()) => Failure::plain("core_work_grant_exceeded"),
             Err(error) => event_failure(error),
         }
+    }
+
+    /// What a receipt collection can do, as far as a refusal sees it: the
+    /// collections applied (and recoveries), and the window's span and
+    /// unconsumed entries. A refusal asks for maintenance only when it
+    /// changed since the last refusal that asked.
+    fn collection_eligibility(&self) -> (u64, Option<(usize, usize)>) {
+        (
+            self.releases.receipts,
+            self.owner
+                .receipt_status()
+                .map(|(_, span, unconsumed)| (span, unconsumed)),
+        )
     }
 
     /// The first kind of work a pass left, whatever the test overrides of
@@ -4790,7 +4806,16 @@ impl Runtime<'_> {
                             && self.owner.receipt_status().is_some()
                         {
                             self.receipt_pressure_blocked = true;
-                            self.maintenance_needed = true;
+                            // Once per change of what a collection can do:
+                            // while the one outstanding is unanswered, the
+                            // maintenance is applied as nothing, and asked
+                            // again by each retry it allows, it would turn
+                            // the coordinator pass after pass.
+                            let eligibility = self.collection_eligibility();
+                            if self.maintenance_asked != Some(eligibility) {
+                                self.maintenance_asked = Some(eligibility);
+                                self.maintenance_needed = true;
+                            }
                         }
                         self.requeue_needing_capacity(input, need, business, from_retry)?;
                     }

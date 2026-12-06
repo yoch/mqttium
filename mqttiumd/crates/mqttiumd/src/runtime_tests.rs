@@ -352,6 +352,7 @@ fn with_runtime_at(
         last_will_scan: Instant::now(),
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
+        maintenance_asked: None,
         #[cfg(feature = "test-hooks")]
         work_cache: BTreeMap::new(),
         #[cfg(feature = "test-hooks")]
@@ -10970,6 +10971,7 @@ fn direct_runtime<'a>(
         last_will_scan: Instant::now(),
         last_maintenance_flush: Instant::now(),
         maintenance_needed: false,
+        maintenance_asked: None,
         #[cfg(feature = "test-hooks")]
         work_cache: BTreeMap::new(),
         #[cfg(feature = "test-hooks")]
