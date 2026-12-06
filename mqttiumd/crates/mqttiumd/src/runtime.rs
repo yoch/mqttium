@@ -73,6 +73,10 @@ pub(super) const fn page_quota(in_flight: usize) -> usize {
     }
 }
 const DEADLINE_INPUTS: usize = 4;
+/// The core's continuations at a time (`Reserved::Continuation`): its
+/// QoS 0 continuation and its release wake.
+#[cfg(test)]
+const CONTINUATIONS: usize = 2;
 const ORDINARY_INPUTS: usize = 92;
 /// The rows of an owner's delivery table: every session's window of
 /// exchanges (`start.rs`, `delivery_shard.rs`), the bound of the outgoing
@@ -260,11 +264,21 @@ pub(super) enum Reserved {
     /// the box, names a distinct live delivery row of the owner, whose
     /// table has `OWNER_DELIVERY_ROWS` rows at most.
     Bindings,
+    /// A continuation of the core: not reserved, bounded. It takes no
+    /// ordinary place (`ordinary_room`); the core runs one QoS 0
+    /// continuation and one release wake at a time, each with one
+    /// `Continue` in the box or in the lane.
+    Continuation,
 }
 
 #[cfg(test)]
 impl Reserved {
-    const ALL: [Self; 3] = [Self::Persist, Self::Reply, Self::Bindings];
+    const ALL: [Self; 4] = [
+        Self::Persist,
+        Self::Reply,
+        Self::Bindings,
+        Self::Continuation,
+    ];
 }
 
 /// One quota of a `Reserved` resource: the effects queued in the box that
@@ -1480,7 +1494,10 @@ fn ordinary_room(inputs: &VecDeque<Input>, reservations: usize, limit: usize) ->
 fn ordinary_room_counted(inputs: &VecDeque<Input>, reservations: usize, limit: usize) -> usize {
     let occupied = inputs
         .iter()
-        .filter(|input| !Runtime::writer_input(input) && !matches!(input, Input::Deadline { .. }))
+        .filter(|input| {
+            !Runtime::writer_input(input)
+                && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
+        })
         .count();
     limit.saturating_sub(occupied + reservations)
 }
@@ -2537,6 +2554,21 @@ impl Runtime<'_> {
                     total: self.limits.outgoing_bindings,
                 }]
             }
+            Reserved::Continuation => vec![Quota {
+                name: "continuations",
+                queued: self
+                    .owner
+                    .outbox()
+                    .pending()
+                    .filter(|effect| matches!(effect.effect(), Effect::Continue { .. }))
+                    .count(),
+                held: self
+                    .inputs
+                    .all()
+                    .filter(|input| matches!(input, Input::Continue { .. }))
+                    .count(),
+                total: CONTINUATIONS,
+            }],
             // With delivery shards the reads of work take the storage as
             // they are dispatched, unreserved: no quota is checked there.
             Reserved::Reply if self.shards.is_some() => Vec::new(),
@@ -3812,7 +3844,8 @@ impl Runtime<'_> {
             .aside()
             .iter()
             .filter(|(input, _)| {
-                !Self::writer_input(input) && !matches!(input, Input::Deadline { .. })
+                !Self::writer_input(input)
+                    && !matches!(input, Input::Deadline { .. } | Input::Continue { .. })
             })
             .count()
     }
@@ -5470,6 +5503,8 @@ impl Runtime<'_> {
                         timers: &mut self.timers,
                         inputs: &mut self.inputs,
                         queued_work_sessions: &mut self.queued_work_sessions,
+                        pending_work: &mut self.pending_work,
+                        pending_work_set: &mut self.pending_work_set,
                         terminal_inputs: &mut self.terminal_inputs,
                         terminal_effects: &mut self.terminal_effects,
                         ordinary_reserved: self.deferred_inputs.len()
@@ -6627,6 +6662,8 @@ impl Runtime<'_> {
             timers: &mut self.timers,
             inputs: &mut self.inputs,
             queued_work_sessions: &mut self.queued_work_sessions,
+            pending_work: &mut self.pending_work,
+            pending_work_set: &mut self.pending_work_set,
             terminal_inputs: &mut self.terminal_inputs,
             terminal_effects: &mut self.terminal_effects,
             ordinary_reserved: self.deferred_inputs.len()
@@ -10202,6 +10239,10 @@ struct Sink<'a, 'b> {
     timers: &'a mut BTreeMap<DeadlineToken, Instant>,
     inputs: &'a mut Ordered,
     queued_work_sessions: &'a mut FlatSet<SessionId>,
+    /// The work notifications that wait for an ordinary place
+    /// (`Runtime::queue_work`): a CONNACK's, when the lane has none.
+    pending_work: &'a mut VecDeque<SessionId>,
+    pending_work_set: &'a mut BTreeSet<SessionId>,
     terminal_inputs: &'a mut Lane,
     terminal_effects: &'a mut ScopedSeqMap<EffectId, u32>,
     ordinary_reserved: usize,

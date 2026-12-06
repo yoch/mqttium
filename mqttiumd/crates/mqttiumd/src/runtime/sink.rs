@@ -680,13 +680,6 @@ impl EffectSink for Sink<'_, '_> {
                     .checked_add(2 * self.frames.len())
                     .is_none_or(|used| used >= self.limits.terminal_inputs)
                     || self.frames.len() >= self.limits.frames
-                    || (!self.shards_active
-                        && kind == FrameKind::Connack
-                        && ordinary_room(
-                            self.inputs,
-                            self.ordinary_reserved,
-                            self.limits.ordinary_inputs,
-                        ) == 0)
                 {
                     return offer.refuse(SubmitBlock::QueueFull);
                 }
@@ -841,12 +834,27 @@ impl EffectSink for Sink<'_, '_> {
                             // CONNACK enters the bounded writer queue. The
                             // earlier cache-install fence deliberately kept
                             // this destination ineligible for discovery.
+                            // Its work notification takes an ordinary place
+                            // if one is free, else waits with the others
+                            // for one (`Runtime::queue_work`): the CONNACK
+                            // never waits for the ordinary lane, whose
+                            // packets may wait for the box it holds.
+                            let session = connection.session;
                             if self.shards_active {
                                 self.shard_attach_ready.push(connection);
-                            } else if self.queued_work_sessions.insert(connection.session) {
-                                self.inputs.push_back(Input::WorkAvailable {
-                                    session: connection.session,
-                                });
+                            } else if ordinary_room(
+                                self.inputs,
+                                self.ordinary_reserved,
+                                self.limits.ordinary_inputs,
+                            ) == 0
+                            {
+                                if self.pending_work.len() < crate::writer::SESSIONS
+                                    && self.pending_work_set.insert(session)
+                                {
+                                    self.pending_work.push_back(session);
+                                }
+                            } else if self.queued_work_sessions.insert(session) {
+                                self.inputs.push_back(Input::WorkAvailable { session });
                             }
                         } else if self.shards_active && kind == FrameKind::Suback {
                             self.shard_suback_ready.push(connection.session);
@@ -1456,15 +1464,10 @@ impl Sink<'_, '_> {
                     }
                 }
             }
+            // A continuation takes no ordinary place: it keeps its own
+            // (`ordinary_room`), one per continuation the core runs, so it
+            // never waits for packets that may wait for the box it holds.
             Effect::Continue { continuation } => {
-                if ordinary_room(
-                    self.inputs,
-                    self.ordinary_reserved,
-                    self.limits.ordinary_inputs,
-                ) == 0
-                {
-                    return refused(effect, SubmitBlock::QueueFull);
-                }
                 self.inputs.push_front(Input::Continue {
                     continuation: *continuation,
                     budget: WorkUnits::new(65536),
