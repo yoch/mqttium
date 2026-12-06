@@ -508,3 +508,87 @@ fn stale_source_revision_is_rejected_despite_an_unreadable_client_id() {
         );
     }
 }
+
+// --- Finding 5: a statement that touched no row -------------------------
+
+fn on_file(path: &Path, sql: &str) {
+    Connection::open(path)
+        .expect("raw connection")
+        .execute_batch(sql)
+        .expect("raw statement");
+}
+
+/// A trigger makes the deletion of a retained row a no-op. The clear must
+/// not be recorded as removing the row: nothing commits, the publication
+/// the row still names keeps its metadata and payload, and a replay on
+/// the same handle afterwards delivers it.
+#[test]
+fn retained_row_deletion_that_touched_nothing_commits_nothing() {
+    let dir = Dir::new("ignored-delete");
+    let path = dir.db("store");
+    let (mut store, ids) = create(&path, roomy());
+    let rev = route(&store);
+    assert!(
+        store
+            .apply(&retained(ids, rev, 1, b"t/x", b"kept"))
+            .committed_now()
+    );
+    let before = store.snapshot().expect("snapshot");
+    on_file(
+        &path,
+        "CREATE TRIGGER keeps_retained BEFORE DELETE ON retained
+         BEGIN SELECT RAISE(IGNORE); END;",
+    );
+    let clear = retained(ids, rev, 2, b"t/x", b"");
+    let reply = store.apply(&clear);
+    assert!(!reply.committed_now(), "clear under the fault: {reply:?}");
+    assert!(!reply.wrote());
+    assert_eq!(store.snapshot().expect("snapshot"), before);
+    let overwrite = retained(ids, rev, 3, b"t/x", b"newer");
+    assert!(!store.apply(&overwrite).committed_now());
+    assert_eq!(store.snapshot().expect("snapshot"), before);
+    on_file(&path, "DROP TRIGGER keeps_retained;");
+
+    let replay = subscribe(ids, rev, 4, 100_000, ids.c, &[b"t/#"]);
+    assert!(store.apply(&replay).committed_now());
+    let state = store.snapshot().expect("snapshot");
+    assert_eq!(
+        state.publications[&publication_id(ids.epoch, 100_000)].payload,
+        payload_id(ids, 1)
+    );
+    assert_eq!(state.payloads[&payload_id(ids, 1)].references, 2);
+    assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+}
+
+/// A trigger makes the insertion of a retained row a no-op: the write is
+/// not recorded as installing it, and nothing commits.
+#[test]
+fn retained_row_insertion_that_touched_nothing_commits_nothing() {
+    let dir = Dir::new("ignored-insert");
+    let path = dir.db("store");
+    let (mut store, ids) = create(&path, roomy());
+    let rev = route(&store);
+    assert!(
+        store
+            .apply(&retained(ids, rev, 1, b"t/x", b"old"))
+            .committed_now()
+    );
+    let before = store.snapshot().expect("snapshot");
+    on_file(
+        &path,
+        "CREATE TRIGGER drops_retained BEFORE INSERT ON retained
+         BEGIN SELECT RAISE(IGNORE); END;",
+    );
+    let write = retained(ids, rev, 2, b"t/y", b"new");
+    let reply = store.apply(&write);
+    assert!(!reply.committed_now(), "write under the fault: {reply:?}");
+    assert!(!reply.wrote());
+    assert_eq!(store.snapshot().expect("snapshot"), before);
+    on_file(&path, "DROP TRIGGER drops_retained;");
+    assert!(store.apply(&write).committed_now());
+    let replay = subscribe(ids, rev, 3, 100_000, ids.c, &[b"t/+"]);
+    assert!(store.apply(&replay).committed_now());
+    let state = store.snapshot().expect("snapshot");
+    assert_eq!(state.retained.len(), 2);
+    assert_eq!(accounts_match_what_is_held(&state), Ok(()));
+}
