@@ -786,6 +786,100 @@ fn a_promotion_reported_done_is_verified_by_the_identity_of_the_file() {
     .recovers("a promotion whose name was replaced");
 }
 
+/// The log no longer named by `.mlog` when a rotation starts: the file
+/// removed, replaced by another, or its identity unreadable. The store
+/// repairs it instead of rotating: the whole state checkpointed at the
+/// current revision, a fresh log rooted there, nothing sealed; writes go
+/// on and a reopen gives back every acknowledged one.
+#[test]
+fn a_log_no_longer_named_is_repaired_when_a_rotation_starts() {
+    for case in ["removed", "replaced", "identity unreadable"] {
+        let script = Arc::new(Mutex::new(Script::default()));
+        let mut run = Run::new("repair", &script);
+        for _ in 0..2 {
+            assert_eq!(run.step(), Ok(true));
+        }
+        match case {
+            "removed" => std::fs::remove_file(run.wal()).unwrap(),
+            "replaced" => {
+                let other = suffixed(&run.wal(), ".other");
+                std::fs::copy(run.wal(), &other).unwrap();
+                std::fs::rename(&other, run.wal()).unwrap();
+            }
+            _ => script.lock().unwrap().fail = vec![RotationPoint::Identifying],
+        }
+        run.step_until(|r| r.wal().exists() && header_of(&r.wal()).1 > 0);
+        let seen = script.lock().unwrap().seen.clone();
+        assert!(seen.contains(&RotationPoint::Identifying), "{case}");
+        assert!(!seen.contains(&RotationPoint::Sealing), "{case}: no seal");
+        assert!(!run.next().exists(), "{case}");
+        for _ in 0..3 {
+            assert_eq!(run.step(), Ok(true), "{case}: writes go on");
+        }
+        let expected = run.world.store.snapshot().unwrap();
+        let Run {
+            dir, path, world, ..
+        } = run;
+        drop(world);
+        Crashed {
+            dir,
+            path,
+            expected,
+        }
+        .recovers(case);
+    }
+}
+
+/// A repair that fails writes the whole state each attempt: it is not
+/// attempted again on every write, but once the last failure is a second
+/// old. Writes are refused meanwhile, nothing acknowledged; then the
+/// repair completes and the store writes again.
+#[test]
+fn a_failing_repair_is_attempted_again_after_a_time_not_on_every_write() {
+    let script = Arc::new(Mutex::new(Script {
+        fail: vec![RotationPoint::Identifying],
+        fail_while_broken: vec![RotationPoint::ImageWritten],
+        broken: true,
+        ..Script::default()
+    }));
+    let mut run = Run::new("repair-backoff", &script);
+    run.step_until(|_| script.lock().unwrap().fail.is_empty());
+    let attempts = |s: &Arc<Mutex<Script>>| {
+        s.lock()
+            .unwrap()
+            .seen
+            .iter()
+            .filter(|p| **p == RotationPoint::ImageWritten)
+            .count()
+    };
+    assert_eq!(attempts(&script), 1, "the repair failed once");
+    let held = run.world.store.snapshot().unwrap();
+    for _ in 0..5 {
+        assert_eq!(run.step(), Ok(false), "refused while the repair is due");
+    }
+    assert_eq!(attempts(&script), 1, "not attempted again on every write");
+    assert_eq!(run.world.store.snapshot().unwrap(), held);
+    script.lock().unwrap().broken = false;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(
+        run.step(),
+        Ok(true),
+        "attempted again in time, then written"
+    );
+    assert_eq!(attempts(&script), 2);
+    let expected = run.world.store.snapshot().unwrap();
+    let Run {
+        dir, path, world, ..
+    } = run;
+    drop(world);
+    Crashed {
+        dir,
+        path,
+        expected,
+    }
+    .recovers("after a failing repair");
+}
+
 /// A set of files no step of the store leaves is refused, and kept.
 #[test]
 fn an_unexplained_file_set_is_refused_and_kept() {

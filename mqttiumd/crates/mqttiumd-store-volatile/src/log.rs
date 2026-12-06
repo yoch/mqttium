@@ -83,6 +83,9 @@ pub enum LogWritePoint {
 /// error it returns stands for the failure the variant names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotationPoint {
+    /// When a rotation starts, before the identity of the log file is
+    /// read. An error: that read fails, and the store repairs the log.
+    Identifying,
     /// Before the header of `.mlog` is sealed. An error: the seal fails.
     Sealing,
     /// The header of `.mlog.next` is synced under its temporary name. An
@@ -1165,7 +1168,13 @@ impl LogStore {
             return Ok(());
         }
         self.settle_directory()?;
-        let own = self.wal.metadata().ok().as_ref().and_then(file_id);
+        let own = self
+            .points
+            .pass(RotationPoint::Identifying)
+            .ok()
+            .and_then(|()| self.wal.metadata().ok())
+            .as_ref()
+            .and_then(file_id);
         if !names(&self.wal_path, own) {
             // The name of the log no longer refers to the file appended
             // to: what it holds is checkpointed whole, then a fresh log.
