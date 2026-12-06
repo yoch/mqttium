@@ -132,6 +132,10 @@ struct Script {
     /// `(point, path)`: replaces the file named `path` by a copy of it, a
     /// file of its own, when `point` passes.
     replace_at: Vec<(RotationPoint, PathBuf)>,
+    /// `(point, path)`: a second process opens the store at `path` when
+    /// `point` passes; what it gets is pushed to `probes`.
+    probe_at: Vec<(RotationPoint, PathBuf)>,
+    probes: Vec<(RotationPoint, String)>,
     /// Every point passed, in order.
     seen: Vec<RotationPoint>,
 }
@@ -151,6 +155,16 @@ fn hook(script: &Arc<Mutex<Script>>) -> RotationHook {
             .collect();
         for (from, to) in copies {
             std::fs::copy(&from, &to).expect("copy at a point");
+        }
+        let probes: Vec<PathBuf> = s
+            .probe_at
+            .iter()
+            .filter(|(p, _)| *p == point)
+            .map(|(_, path)| path.clone())
+            .collect();
+        for path in probes {
+            let answer = second_process_opens(&path);
+            s.probes.push((point, answer));
         }
         for (_, path) in s.replace_at.iter().filter(|(p, _)| *p == point) {
             let copy = suffixed(path, ".replacement");
@@ -294,6 +308,36 @@ const LATE: [RotationPoint; 6] = [
     RotationPoint::PromotedDirSync,
 ];
 
+/// The points of recovery, in the order they pass.
+const RECOVERY: [RotationPoint; 6] = [
+    RotationPoint::RecoveryCheckpointing,
+    RotationPoint::RecoveryImageWritten,
+    RotationPoint::RecoveryCheckpointRenamed,
+    RotationPoint::RecoveryDirSync,
+    RotationPoint::RecoveryPromoting,
+    RotationPoint::RecoveryPromoted,
+];
+
+/// Opens the store at `path` with `script`'s hook: a crash at a point is
+/// `Err(None)`.
+fn open_scripted(path: &Path, script: &Arc<Mutex<Script>>) -> Result<LogStore, Option<OpenError>> {
+    let opened = catch_unwind(AssertUnwindSafe(|| {
+        LogStore::open_or_create_with_rotation_hook(
+            path,
+            StoreIncarnation::new(9),
+            limits(),
+            None,
+            true,
+            hook(script),
+        )
+    }));
+    match opened {
+        Ok(result) => result.map_err(Some),
+        Err(payload) if is_crash(payload.as_ref()) => Err(None),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// A directory a crash left, and the state it must recover.
 struct Crashed {
     dir: PathBuf,
@@ -423,15 +467,13 @@ fn crash_at(
 /// after its frame was synced, and nothing else.
 #[test]
 fn a_crash_at_every_rotation_boundary_and_again_during_recovery_recovers_the_acknowledged_state() {
-    let recovery_points = [
-        None,
-        Some(RotationPoint::RecoveryCheckpointing),
-        Some(RotationPoint::RecoveryPromoting),
-        Some(RotationPoint::RecoveryPromoted),
-    ];
+    let recovery_points = [None]
+        .into_iter()
+        .chain(RECOVERY.into_iter().map(Some))
+        .collect::<Vec<_>>();
     for point in EARLY.into_iter().chain(LATE) {
         let crashed = crash_at(point, |_| Vec::new());
-        for second in recovery_points {
+        for second in recovery_points.iter().copied() {
             let copy = crashed.copy("second");
             let what = format!("{point:?} then {second:?}");
             if let Some(second) = second {
@@ -878,6 +920,143 @@ fn a_failing_repair_is_attempted_again_after_a_time_not_on_every_write() {
         expected,
     }
     .recovers("after a failing repair");
+}
+
+/// What the binaries before the seal (`05f28734`) do with the header of a
+/// v2 `.mlog`, copied as the reference of an older binary: any v2 flags
+/// other than exactly `0x0001` are `UnsupportedLogFormat`, before the check
+/// of the whole header (`Corrupt`) and before any revision is compared.
+/// `Ok` is a header it reads and goes on with, ignoring `.mlog.next`.
+fn older_binary_reads(path: &Path) -> Result<(), OpenError> {
+    let header = std::fs::read(path).expect("segment");
+    if header.len() < 44 || &header[0..4] != b"MQLG" {
+        return Err(OpenError::Corrupt);
+    }
+    let version = u16::from_be_bytes([header[4], header[5]]);
+    let flags = u16::from_be_bytes([header[6], header[7]]);
+    if version == 2 {
+        if flags != 0x0001 {
+            return Err(OpenError::UnsupportedLogFormat);
+        }
+    } else if version != 1 || flags != 0 {
+        return Err(OpenError::Corrupt);
+    }
+    let stored = u32::from_be_bytes(header[40..44].try_into().unwrap());
+    if crc32c(&header[..40]) != stored {
+        return Err(OpenError::Corrupt);
+    }
+    Ok(())
+}
+
+/// An older binary refuses every directory in rotation: for the set a
+/// crash leaves at each rotation point, and again at each recovery point,
+/// the `.mlog` beside `.mlog.next` is refused by the older rule before it
+/// could omit the frames of `.mlog.next`. Once recovered, `.mlog` is read,
+/// or still refused while it is sealed alone.
+#[test]
+fn an_older_binary_refuses_every_directory_in_rotation() {
+    let (mut in_rotation, mut sealed_alone) = (0, 0);
+    for point in EARLY.into_iter().chain(LATE) {
+        let crashed = crash_at(point, |_| Vec::new());
+        let mut states = vec![crashed.copy("older")];
+        for second in RECOVERY {
+            let copy = crashed.copy("older-recovery");
+            let script = Arc::new(Mutex::new(Script {
+                crash_at: Some((second, 0)),
+                ..Script::default()
+            }));
+            if let Ok(store) = open_scripted(&copy.path, &script) {
+                drop(store);
+            }
+            states.push(copy);
+        }
+        for state in &states {
+            let read = older_binary_reads(&state.wal());
+            if state.next().exists() {
+                in_rotation += 1;
+                assert!(
+                    matches!(read, Err(OpenError::UnsupportedLogFormat)),
+                    "{point:?}: {read:?}"
+                );
+            }
+            state.recovers(&format!("{point:?}"));
+            // Recovered: no second segment. `.mlog` is read, or refused
+            // when it is still sealed alone (a crash before `.mlog.next`
+            // was named), until the next rotation.
+            match older_binary_reads(&state.wal()) {
+                Ok(()) => {}
+                Err(OpenError::UnsupportedLogFormat) => {
+                    sealed_alone += 1;
+                    assert_eq!(header_of(&state.wal()).0, FLAGS_SEALED);
+                }
+                Err(error) => panic!("{point:?}: {error:?}"),
+            }
+        }
+    }
+    assert!(in_rotation > 20, "{in_rotation}");
+    assert!(sealed_alone > 0);
+}
+
+/// A step of recovery that fails (its checkpoint's rename, a directory
+/// sync, the promotion) fails the open with every acknowledged frame kept:
+/// the next open recovers. With the checkpoint at `R0` and at `R1`.
+#[test]
+fn a_failed_step_of_recovery_fails_the_open_and_the_next_one_recovers() {
+    for (crash, at) in [
+        (RotationPoint::ImageWritten, "R0"),
+        (RotationPoint::Promoting, "R1"),
+    ] {
+        let crashed = crash_at(crash, |_| Vec::new());
+        for point in RECOVERY {
+            let copy = crashed.copy("recovery-fails");
+            let script = Arc::new(Mutex::new(Script {
+                fail: vec![point],
+                ..Script::default()
+            }));
+            let opened = open_scripted(&copy.path, &script);
+            let passed = script.lock().unwrap().fail.is_empty();
+            match opened {
+                Ok(store) => {
+                    assert!(!passed, "{at} {point:?}: a failed step opened");
+                    drop(store);
+                }
+                Err(error) => assert!(passed && error.is_some(), "{at} {point:?}: {error:?}"),
+            }
+            copy.recovers(&format!("{at}, {point:?} failed"));
+        }
+    }
+}
+
+/// A second process that opens the store while recovery runs finds the
+/// writer alive at every recovery point, the checkpoint save included.
+#[test]
+fn a_second_process_cannot_open_the_store_during_recovery() {
+    let crashed = crash_at(RotationPoint::ImageWritten, |_| Vec::new());
+    let script = Arc::new(Mutex::new(Script {
+        probe_at: RECOVERY
+            .into_iter()
+            .map(|p| (p, crashed.path.clone()))
+            .collect(),
+        ..Script::default()
+    }));
+    let store = open_scripted(&crashed.path, &script).expect("recovered");
+    drop(store);
+    let probes = std::mem::take(&mut script.lock().unwrap().probes);
+    let probed: Vec<RotationPoint> = probes.iter().map(|(p, _)| *p).collect();
+    assert_eq!(
+        probed,
+        vec![
+            RotationPoint::RecoveryCheckpointing,
+            RotationPoint::RecoveryImageWritten,
+            RotationPoint::RecoveryCheckpointRenamed,
+            RotationPoint::RecoveryPromoting,
+            RotationPoint::RecoveryPromoted,
+        ]
+    );
+    for (point, answer) in probes {
+        assert_eq!(answer, "WriterAlive", "{point:?}");
+    }
+    crashed.recovers("after recovery probed by a second process");
 }
 
 /// A set of files no step of the store leaves is refused, and kept.

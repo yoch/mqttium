@@ -121,9 +121,19 @@ pub enum RotationPoint {
     DirSyncRetry,
     /// Recovery, before it saves the checkpoint at the base of `.mlog.next`.
     RecoveryCheckpointing,
+    /// Recovery, the image of its checkpoint at `R1` synced under its
+    /// temporary name. An error: its rename fails and does not take effect.
+    RecoveryImageWritten,
+    /// Recovery, that image renamed over `<path>`, before the directory
+    /// sync. An error: that sync fails.
+    RecoveryCheckpointRenamed,
+    /// Recovery with the checkpoint at `R1` found, before the directory
+    /// sync that makes it durable. An error: that sync fails.
+    RecoveryDirSync,
     /// Recovery, before it renames `.mlog.next` over `.mlog`.
     RecoveryPromoting,
-    /// Recovery, after that rename and before its directory sync.
+    /// Recovery, after that rename and before its directory sync. An
+    /// error: that sync fails.
     RecoveryPromoted,
     /// The bytes of a frame are written and synced. An error: the sync is
     /// reported failed, and the bytes stay in the file.
@@ -2498,9 +2508,30 @@ fn recover_rotation(
             points
                 .pass(RotationPoint::RecoveryCheckpointing)
                 .map_err(OpenError::WriterLock)?;
-            save_state_atomic(paths.path, &state, policy, lease)?;
+            // `save_state_atomic`, step by step: the image synced under
+            // its temporary name, the sidecars removed, the rename, the
+            // directory sync.
+            let tmp = prepare_state_image(paths.path, &state, policy, lease)?;
+            let installed = points
+                .pass(RotationPoint::RecoveryImageWritten)
+                .map_err(OpenError::WriterLock)
+                .and_then(|()| remove_state_sidecars(paths.path))
+                .and_then(|()| std::fs::rename(&tmp, paths.path).map_err(OpenError::WriterLock));
+            if let Err(error) = installed {
+                let _ = remove_file(&tmp);
+                return Err(error);
+            }
+            points
+                .pass(RotationPoint::RecoveryCheckpointRenamed)
+                .map_err(OpenError::WriterLock)?;
+            sync_parent_dir(paths.path)?;
         }
-        None => sync_parent_dir(paths.path)?,
+        None => {
+            points
+                .pass(RotationPoint::RecoveryDirSync)
+                .map_err(OpenError::WriterLock)?;
+            sync_parent_dir(paths.path)?;
+        }
     }
     points
         .pass(RotationPoint::RecoveryPromoting)
