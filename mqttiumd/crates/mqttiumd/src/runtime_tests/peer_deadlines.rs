@@ -274,50 +274,150 @@ fn a_blocked_connack_keeps_the_connect_deadline() {
 /// Alive of one connection closes it while the other's waiting
 /// publication, which its window would now take, waits for room. The
 /// blocked one neither hides the other nor makes the coordinator wait
-/// zero; once room returns, the publication is taken.
+/// zero: its wire progress deadline fired once and is no longer held, and
+/// the wait after the passes ends later than now. Once room returns, the
+/// publication is taken.
 #[test]
 fn a_due_obligation_blocked_on_a_full_lane_neither_hides_another_nor_spins() {
     with_runtime(128, |runtime, _| {
         let _uncapped = Uncapped::on();
-        let (silent, _silent_socket) = established(runtime, b"due-silent", 1);
-        let (waiting, _waiting_socket) = established(runtime, b"due-waiting", 0);
-        let clock = crate::mono::Frozen::at(Instant::now());
-        defer_on_the_wire(runtime, waiting, clock.now(), false);
-        clock.advance(Duration::from_millis(1600));
-        fill_ordinary_inputs(runtime, waiting);
-        let queued = runtime.inputs.len();
-        for _ in 0..3 {
-            runtime.connections_at(clock.now()).unwrap();
-        }
-        assert!(ended(runtime, silent), "the silent connection is open");
-        assert!(
-            !ended(runtime, waiting),
-            "the waiting publication's window takes it: no reason to close"
-        );
-        assert!(
-            runtime.peers[&waiting].deferred_publish().is_some(),
-            "the publication was queued into a full lane"
-        );
-        let now = clock.now();
-        let obligations = runtime.tick_obligations(now);
-        assert!(
-            obligations
-                .iter()
-                .all(|(name, _)| !PEER_OBLIGATIONS.contains(name)),
-            "a connection's deadline still needs the tick: {obligations:?}"
-        );
-        // Room returns: the publication is taken.
-        assert!(queued > 0);
-        runtime.inputs.clear();
+        blocked_on_a_full_lane(runtime);
+    });
+}
+
+/// The case of `a_due_obligation_blocked_on_a_full_lane_neither_hides_another_nor_spins`.
+fn blocked_on_a_full_lane(runtime: &mut Runtime<'_>) {
+    let (silent, _silent_socket) = established(runtime, b"due-silent", 1);
+    let (waiting, _waiting_socket) = established(runtime, b"due-waiting", 0);
+    let clock = crate::mono::Frozen::at(Instant::now());
+    defer_on_the_wire(runtime, waiting, clock.now(), false);
+    clock.advance(Duration::from_millis(1600));
+    fill_ordinary_inputs(runtime, waiting);
+    let queued = runtime.inputs.len();
+    for _ in 0..3 {
         runtime.connections_at(clock.now()).unwrap();
-        assert!(
-            runtime
-                .peers
-                .get(&waiting)
-                .is_some_and(|peer| peer.deferred_publish().is_none()),
-            "the publication still waits once room returned"
-        );
+    }
+    let now = clock.now();
+    let held = entries_of(runtime, waiting);
+    let wait = runtime.wait_until(now);
+    let closed = ended(runtime, silent);
+    let parked = runtime.peers[&waiting].deferred_publish().is_some();
+    let obligations = runtime.tick_obligations(now);
+    // Room returns: the publication is taken.
+    assert!(queued > 0);
+    runtime.inputs.clear();
+    assert!(closed, "the silent connection is open");
+    assert!(
+        !ended(runtime, waiting),
+        "the waiting publication's window takes it: no reason to close"
+    );
+    assert!(parked, "the publication was queued into a full lane");
+    assert!(
+        held.iter()
+            .all(|(kind, _)| *kind != PeerDeadline::DeferredWire),
+        "the wire progress deadline that fired is held again: {held:?}"
+    );
+    assert!(
+        wait.is_none_or(|until| until > now),
+        "the wait after the passes ends {:?} before now",
+        wait.map(|until| now.saturating_duration_since(until))
+    );
+    assert!(
+        obligations
+            .iter()
+            .all(|(name, _)| !PEER_OBLIGATIONS.contains(name)),
+        "a connection's deadline still needs the tick: {obligations:?}"
+    );
+    runtime.connections_at(clock.now()).unwrap();
+    assert!(
+        runtime
+            .peers
+            .get(&waiting)
+            .is_some_and(|peer| peer.deferred_publish().is_none()),
+        "the publication still waits once room returned"
+    );
+    runtime.inputs.clear();
+}
+
+/// The witness above rejects a wire progress deadline that fires again at
+/// every pass: with its firing left unrecorded, the entry is held again
+/// past.
+#[test]
+fn the_full_lane_witness_rejects_a_wire_deadline_that_fires_again() {
+    with_runtime(128, |runtime, _| {
+        let _uncapped = Uncapped::on();
+        set_planted(Planted::WireRefires);
+        let message = panic_of(|| blocked_on_a_full_lane(runtime));
+        set_planted(Planted::None);
         runtime.inputs.clear();
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("is held again")),
+            "a wire deadline firing at every pass passed the witness: {message:?}"
+        );
+    });
+}
+
+/// A waiting publication whose window still refuses it, behind retained
+/// output while the ordinary lane has room: output backpressure skips the
+/// retry, and the wire progress deadline alone closes the connection,
+/// not at 500 ms, one nanosecond after.
+#[test]
+fn retained_output_does_not_postpone_the_wire_deadline() {
+    with_runtime(128, |runtime, _| {
+        let clock = crate::mono::Frozen::at(Instant::now());
+        let (generation, _client) = established(runtime, b"wire-retained", 0);
+        // The output lane of the client has no room: a full substitute.
+        let (full, _queued) = std::sync::mpsc::sync_channel(net::OUTPUT_SLOTS);
+        for _ in 0..net::OUTPUT_SLOTS {
+            full.try_send(net::Write {
+                expiry: None,
+                correlation: None,
+                bytes: net::FrameBytes::from_slice(&[0xd0, 0]),
+                payload: None,
+                report: net::WriteReport::Complete,
+            })
+            .unwrap();
+        }
+        let original = std::mem::replace(
+            &mut runtime.peers.get_mut(&generation).unwrap().io.outgoing,
+            full.into(),
+        );
+        runtime
+            .packet(generation, 0x82, vec![0, 1, 0, 0, 1, b't', 1])
+            .unwrap();
+        until(runtime, |r| {
+            r.inputs.is_empty() && r.peers[&generation].blocked_output().is_some()
+        });
+        let since = clock.now();
+        defer_on_the_wire(runtime, generation, since, true);
+        runtime.connections_at(since).unwrap();
+        assert!(runtime.ordinary_room() > 0, "the ordinary lane is full");
+        assert!(
+            entries_of(runtime, generation).contains(&(
+                PeerDeadline::DeferredWire,
+                since + Duration::from_millis(500) + Duration::from_nanos(1)
+            )),
+            "the wire progress deadline is not held at 500 ms: {:?}",
+            entries_of(runtime, generation)
+        );
+        clock.advance(Duration::from_millis(500));
+        runtime.connections_at(clock.now()).unwrap();
+        let survived = !ended(runtime, generation);
+        let retained = runtime.peers[&generation].blocked_output().is_some();
+        clock.advance(Duration::from_nanos(1));
+        runtime.connections_at(clock.now()).unwrap();
+        let closed = ended(runtime, generation);
+        if let Some(peer) = runtime.peers.get_mut(&generation) {
+            peer.io.outgoing = original;
+        }
+        assert!(survived, "closed at 500 ms");
+        assert!(retained, "the output is no longer retained");
+        assert!(
+            closed,
+            "a publication past its wire deadline keeps its connection open behind retained output"
+        );
     });
 }
 
