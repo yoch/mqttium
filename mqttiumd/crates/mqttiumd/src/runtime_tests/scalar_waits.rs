@@ -67,14 +67,9 @@ pub(super) fn owe_will_discovery(runtime: &mut Runtime<'_>, clock: &crate::mono:
         runtime.turn_at(clock.now()).unwrap();
         thread::sleep(Duration::from_millis(1));
     }
-    for lane in [&mut runtime.control_inputs, &mut runtime.inputs] {
-        for _ in 0..lane.len() {
-            let input = lane.pop_front().unwrap();
-            if !matches!(input, Input::DiscoverWills) {
-                lane.push_back(input);
-            }
-        }
-    }
+    let keep = |input: &Input| !matches!(input, Input::DiscoverWills);
+    runtime.control_inputs.retain(keep);
+    runtime.inputs.retain(keep);
 }
 
 /// The writer's control lane, replaced by a lane of one place the test
