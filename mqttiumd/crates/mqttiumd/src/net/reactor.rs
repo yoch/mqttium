@@ -42,6 +42,22 @@ pub(super) const TURNS: usize = 64;
 /// for 350 ms. A task always gets its first turn of a pass.
 pub(super) const BURST_TIME: Duration = Duration::from_micros(500);
 const WAKER: Token = Token(usize::MAX);
+
+/// Readiness interests registered on every transport descriptor.
+/// On Linux/Android, `Interest::PRIORITY` (`EPOLLPRI`) notifies the reactor of
+/// TCP urgent data so plain-TCP tasks disable short-read rest before an urgent
+/// mark can split a short read ahead of already-queued ordinary bytes.
+#[inline]
+fn registration_interest() -> Interest {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        Interest::READABLE | Interest::WRITABLE | Interest::PRIORITY
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        Interest::READABLE | Interest::WRITABLE
+    }
+}
 const UNREGISTERED_GEN: u64 = u64::MAX;
 static CONFIGURED_THREADS: AtomicUsize = AtomicUsize::new(0);
 
@@ -86,14 +102,23 @@ pub(crate) trait Driven: Send {
     /// One bounded, non-blocking step using the reactor thread's reusable
     /// scratch buffers. An error is terminal.
     fn turn(&mut self, scratch: &mut super::ReactorScratch) -> Result<Turn, &'static str>;
-    /// The poll reported the descriptor readable, closed for reading or in
-    /// error; `closed` for the last two. Called before the turn that this
-    /// readiness runs. A task that reads only while readiness is owed (it
-    /// observed EAGAIN since the last such report) loses nothing under
-    /// edge-triggered polling: every arrival after that EAGAIN is reported
-    /// again. An end or an error already queued when the event was taken
-    /// raises no later edge: it is reported here, as `closed`.
-    fn readable(&mut self, _closed: bool) {}
+    /// The poll reported the descriptor readable, closed for reading, in error,
+    /// or carrying priority/urgent data (`EPOLLPRI`); `must_drain` is set for
+    /// the last three. Called before the turn that this readiness runs. A task
+    /// that reads only while readiness is owed (it observed EAGAIN since the
+    /// last such report) loses nothing under edge-triggered polling: every
+    /// arrival after that EAGAIN is reported again. An end, error, or TCP
+    /// urgent mark can cause a short read while further bytes or EOF are
+    /// already queued with no later edge, so `must_drain` disables short-read
+    /// rest for the rest of that connection.
+    fn readable(&mut self, _must_drain: bool) {}
+    /// Whether one turn of this task is a short, bounded plain-socket step
+    /// that may run under the reactor pass's coordinator-wake hold. Tasks whose
+    /// turns can perform heavier work (such as TLS handshakes or record crypto)
+    /// return `false` so earlier publications flush before entering `turn`.
+    fn may_hold_core_wakes(&self) -> bool {
+        false
+    }
     /// Publishes the terminal facts of the task. Called once, last.
     fn finish(self: Box<Self>, code: &'static str);
     /// `model-trace`: the run the task's steps are recorded for, 0 for none.
@@ -852,7 +877,7 @@ fn apply_message(
                 .register(
                     &mut SourceFd(&descriptor),
                     Token(slot),
-                    Interest::READABLE | Interest::WRITABLE,
+                    registration_interest(),
                 )
                 .is_err()
             {
@@ -959,6 +984,93 @@ pub(crate) struct Budget {
     pub bytes: u64,
 }
 
+#[cfg(test)]
+fn commit_run(link: &Link, queued: bool, idle: bool) {
+    // Only this thread runs the task: a load and a store suffice.
+    let runs = (link.runs.load(Ordering::SeqCst) >> 2) + 1;
+    let busy = u64::from(queued) << 1;
+    let idle = u64::from(idle && !queued);
+    link.runs.store(runs << 2 | busy | idle, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn commit_deferred_runs(deferred: &mut Vec<(Arc<Link>, bool, bool)>) {
+    for (link, queued, idle) in deferred.drain(..) {
+        commit_run(&link, queued, idle);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn run_task_turns(
+    entry: &mut Entry,
+    scratch: &mut super::ReactorScratch,
+    start: Option<(Budget, Instant, u64)>,
+    pass: Instant,
+    may_hold: bool,
+    spent: &mut bool,
+    ended: &mut Option<&'static str>,
+    #[cfg(test)] idle: &mut bool,
+    #[cfg(test)] deferred_runs: &mut Vec<(Arc<Link>, bool, bool)>,
+) {
+    for turn in 0..TURNS {
+        // A panic ends one connection, not every task of the thread.
+        let outcome = catch_unwind(AssertUnwindSafe(|| entry.task.turn(scratch)))
+            .unwrap_or(Err("task_panicked"));
+        match outcome {
+            Ok(done) => {
+                entry.deadline = done.deadline;
+                #[cfg(test)]
+                {
+                    *idle = (!done.progress || done.settled) && done.deadline.is_none();
+                }
+                if !done.progress || done.settled {
+                    break;
+                }
+                // A turn that advanced moved bytes: its cost dwarfs reading the
+                // clock. The first advancing turn of a task is followed by a
+                // second one, which usually finds nothing: the clock is read
+                // from the second advancing turn on in the single-owner pass; a
+                // reactor thread reads it after every turn.
+                if turn + 1 == TURNS
+                    || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
+                {
+                    entry.queued = true;
+                    // The inline budget's time is the burst time, counted from
+                    // the same start: it is spent too.
+                    *spent |= start.is_some() && turn + 1 != TURNS;
+                    break;
+                }
+                // The inline budget is spent inside one busy task too: it goes
+                // to the back of the line and the pass ends, so the
+                // coordinator's own step and its timers run before this task's
+                // next turn.
+                if let Some((budget, at, bytes)) = start
+                    && (moved_bytes().wrapping_sub(bytes) >= budget.bytes
+                        || (turn > 0 && at.elapsed() >= budget.time))
+                {
+                    entry.queued = true;
+                    *spent = true;
+                    break;
+                }
+                // A held task that did not settle on its first turn is entering
+                // a multi-turn burst (or retrying an interrupted/timed-out
+                // read): flush earlier held publications before continuing so
+                // they never wait behind up to TURNS / BURST_TIME of work.
+                if may_hold && turn == 0 {
+                    super::flush_core_wakes();
+                    #[cfg(test)]
+                    commit_deferred_runs(deferred_runs);
+                }
+            }
+            Err(code) => {
+                *ended = Some(code);
+                break;
+            }
+        }
+    }
+}
+
 impl Loop {
     fn new(poll: Poll) -> Self {
         Self {
@@ -1030,20 +1142,30 @@ impl Loop {
         // Coalesce reactor -> coordinator ReadyQueue pushes and Wake signals
         // across a multi-task threaded pass; single-task passes publish
         // directly to avoid Arc refcount traffic and extra wake latency.
-        // Dropped on normal exit, BURST_TIME yield, or unwind (and suspended
-        // and flushed around mid-pass retire below).
+        // Dropped on normal exit, BURST_TIME yield, or unwind (and flushed
+        // before non-held turns, multi-turn bursts, and mid-pass retire).
         let _core_hold = (start.is_none() && self.ready.len() > 1).then(super::hold_core_wakes);
+        #[cfg(test)]
+        let mut deferred_runs: Vec<(Arc<Link>, bool, bool)> = Vec::new();
         while let Some(slot) = self.ready.pop_front() {
-            // The pass budget is checked between tasks: bytes always, the
-            // clock every fourth task (each task bounds its own burst).
-            if ran
-                && let Some((budget, at, bytes)) = start
-                && (moved_bytes().wrapping_sub(bytes) >= budget.bytes
-                    || (tasks.is_multiple_of(4) && at.elapsed() >= budget.time))
-            {
-                self.ready.push_front(slot);
-                spent = true;
-                break;
+            // The pass budget is checked between tasks: inline checks bytes
+            // always and the clock every fourth task; a threaded pass also
+            // checks `BURST_TIME` every fourth task so a batch of settled tasks
+            // yields leaving the next slot first, flushes held coordinator
+            // wakes, and serves due timers instead of draining the whole queue.
+            if ran {
+                let yield_pass = match start {
+                    Some((budget, at, bytes)) => {
+                        moved_bytes().wrapping_sub(bytes) >= budget.bytes
+                            || (tasks.is_multiple_of(4) && at.elapsed() >= budget.time)
+                    }
+                    None => tasks.is_multiple_of(4) && pass.elapsed() >= BURST_TIME,
+                };
+                if yield_pass {
+                    self.ready.push_front(slot);
+                    spent = true;
+                    break;
+                }
             }
             tasks += 1;
             let Some(entry) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
@@ -1063,58 +1185,44 @@ impl Loop {
             }
             ran = true;
             entry.queued = false;
+            let may_hold = _core_hold.is_some() && entry.task.may_hold_core_wakes();
             let reported = entry.deadline;
             let mut ended = None;
             #[cfg(test)]
             let mut idle = false;
             let scratch = &mut self.scratch;
-            for turn in 0..TURNS {
-                // A panic ends one connection, not every task of the thread.
-                let outcome = catch_unwind(AssertUnwindSafe(|| entry.task.turn(scratch)))
-                    .unwrap_or(Err("task_panicked"));
-                match outcome {
-                    Ok(done) => {
-                        entry.deadline = done.deadline;
+            if _core_hold.is_some() && !may_hold {
+                super::without_core_wake_hold(|| {
+                    #[cfg(test)]
+                    commit_deferred_runs(&mut deferred_runs);
+                    run_task_turns(
+                        entry,
+                        scratch,
+                        start,
+                        pass,
+                        false,
+                        &mut spent,
+                        &mut ended,
                         #[cfg(test)]
-                        {
-                            idle = (!done.progress || done.settled) && done.deadline.is_none();
-                        }
-                        if !done.progress || done.settled {
-                            break;
-                        }
-                        // A turn that advanced moved bytes: its cost dwarfs
-                        // reading the clock. The first advancing turn of a
-                        // task is followed by a second one, which usually
-                        // finds nothing: the clock is read from the second
-                        // advancing turn on in the single-owner pass; a
-                        // reactor thread reads it after every turn.
-                        if turn + 1 == TURNS
-                            || ((turn > 0 || start.is_none()) && pass.elapsed() >= BURST_TIME)
-                        {
-                            entry.queued = true;
-                            // The inline budget's time is the burst time,
-                            // counted from the same start: it is spent too.
-                            spent |= start.is_some() && turn + 1 != TURNS;
-                            break;
-                        }
-                        // The inline budget is spent inside one busy task
-                        // too: it goes to the back of the line and the
-                        // pass ends, so the coordinator's own step and its
-                        // timers run before this task's next turn.
-                        if let Some((budget, at, bytes)) = start
-                            && (moved_bytes().wrapping_sub(bytes) >= budget.bytes
-                                || (turn > 0 && at.elapsed() >= budget.time))
-                        {
-                            entry.queued = true;
-                            spent = true;
-                            break;
-                        }
-                    }
-                    Err(code) => {
-                        ended = Some(code);
-                        break;
-                    }
-                }
+                        &mut idle,
+                        #[cfg(test)]
+                        &mut deferred_runs,
+                    );
+                });
+            } else {
+                run_task_turns(
+                    entry,
+                    scratch,
+                    start,
+                    pass,
+                    may_hold,
+                    &mut spent,
+                    &mut ended,
+                    #[cfg(test)]
+                    &mut idle,
+                    #[cfg(test)]
+                    &mut deferred_runs,
+                );
             }
             if let Some(code) = ended {
                 // A task that ended publishes terminal facts: an input.
@@ -1123,7 +1231,11 @@ impl Loop {
                     self.armed -= 1;
                 }
                 if let Some(entry) = self.slots[slot].take() {
-                    super::without_core_wake_hold(|| retire(&self.poll, entry, code));
+                    super::without_core_wake_hold(|| {
+                        #[cfg(test)]
+                        commit_deferred_runs(&mut deferred_runs);
+                        retire(&self.poll, entry, code);
+                    });
                 }
                 self.free.push(slot);
                 continue;
@@ -1131,17 +1243,16 @@ impl Loop {
             let deadline = entry.deadline;
             let queued = entry.queued;
             self.arm(slot, reported, deadline);
-            // Only this thread runs the task: a load and a store suffice.
             #[cfg(test)]
             {
                 let entry = self.slots[slot].as_ref().expect("the task ran above");
-                let runs = (entry.link.runs.load(Ordering::SeqCst) >> 2) + 1;
-                let busy = u64::from(entry.queued) << 1;
-                let idle = u64::from(idle && !entry.queued);
-                entry
-                    .link
-                    .runs
-                    .store(runs << 2 | busy | idle, Ordering::SeqCst);
+                if may_hold {
+                    // Defer test-visible rest until strictly after the batch
+                    // flush publishes ReadyQueue IDs and coordinator Wake.
+                    deferred_runs.push((Arc::clone(&entry.link), entry.queued, idle));
+                } else {
+                    commit_run(&entry.link, entry.queued, idle);
+                }
             }
             if queued {
                 self.ready.push_back(slot);
@@ -1155,6 +1266,8 @@ impl Loop {
             self.pause_before_core_flush();
         }
         drop(_core_hold);
+        #[cfg(test)]
+        commit_deferred_runs(&mut deferred_runs);
         if spent && start.is_some() {
             self.spent_pass = Some(pass);
         }
@@ -1281,9 +1394,9 @@ impl Loop {
                     || event.is_error()
                     || event.is_priority()
                 {
-                    entry
-                        .task
-                        .readable(event.is_read_closed() || event.is_error());
+                    entry.task.readable(
+                        event.is_read_closed() || event.is_error() || event.is_priority(),
+                    );
                 }
                 #[cfg(test)]
                 entry.link.mark_busy();
@@ -1293,8 +1406,9 @@ impl Loop {
                 }
             }
         }
-        // A deadline reached is taken from the heap: the run it gives fires
-        // the timer, or reports a deadline again, which a change arms anew.
+        // A deadline reached is taken from the heap and placed ahead of any
+        // yielded ready backlog so due timers fire on the next pass rather than
+        // waiting behind remaining tasks.
         while let Some(&Reverse((at, slot))) = self.deadlines.peek()
             && at <= now
         {
@@ -1306,7 +1420,7 @@ impl Loop {
                 #[cfg(test)]
                 entry.link.mark_busy();
                 entry.queued = true;
-                self.ready.push_back(slot);
+                self.ready.push_front(slot);
             }
         }
         Some(now)
