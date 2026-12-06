@@ -1633,7 +1633,10 @@ fn end_obligation_inner(
             .ok_or(Abort::Refused(AdminRefused::Inconsistent))?;
         if qos != qos_code(Qos::ExactlyOnce) && retain == 0 {
             let deleted = conn
-                .prepare_cached("DELETE FROM publications WHERE id = ?1")?
+                .prepare_cached(
+                    "DELETE FROM publications WHERE id = ?1 \
+                     AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)",
+                )?
                 .execute([publication])?;
             if has_expiry && deleted == 1 {
                 meta.expiring_staged -= 1;
