@@ -134,7 +134,8 @@ pub(crate) struct StoreCaches {
     pub(crate) open_receipts: Option<(usize, u64)>,
     pub(crate) frontiers: BTreeMap<ReceiptOrigin, Option<ReceiptClosure>>,
     pub(crate) origin_max_op: BTreeMap<ReceiptOrigin, Option<u64>>,
-    pub(crate) active_sessions: BTreeMap<SessionId, Revision>,
+    pub(crate) active_sessions: BTreeMap<SessionId, (Revision, std::sync::Arc<[u8]>)>,
+    pub(crate) retained: Option<retained::RetainedCache>,
 }
 
 impl StoreCaches {
@@ -156,6 +157,7 @@ impl StoreCaches {
         self.frontiers.clear();
         self.origin_max_op.clear();
         self.active_sessions.clear();
+        self.retained = None;
     }
 
     pub(crate) fn clear_receipt_caches(&mut self) {
@@ -168,6 +170,7 @@ impl StoreCaches {
     pub(crate) fn clear_after_uncertain_commit(&mut self) {
         self.clear_receipt_caches();
         self.active_sessions.clear();
+        self.retained = None;
     }
 
     pub(crate) fn insert_frontier(&mut self, origin: ReceiptOrigin, value: Option<ReceiptClosure>) {
@@ -233,6 +236,7 @@ pub(crate) struct TxDelta {
     pub(crate) open_bytes: u64,
     pub(crate) max_op: Vec<(ReceiptOrigin, u64)>,
     pub(crate) sessions_invalidated: bool,
+    pub(crate) retained_changes: BTreeMap<Vec<u8>, retained::RetainedDelta>,
 }
 
 impl TxDelta {
@@ -259,6 +263,9 @@ impl TxDelta {
             self.record_op(origin, seq);
         }
         self.sessions_invalidated |= other.sessions_invalidated;
+        for (topic, change) in other.retained_changes {
+            self.retained_changes.insert(topic, change);
+        }
     }
 
     pub(crate) fn commit_into(self, caches: &mut StoreCaches) {
@@ -278,6 +285,14 @@ impl TxDelta {
         }
         if self.sessions_invalidated {
             caches.active_sessions.clear();
+        }
+        if let Some(retained) = &mut caches.retained {
+            for (topic, change) in self.retained_changes {
+                match change {
+                    retained::RetainedDelta::Set(entry) => retained.apply_set(topic, entry),
+                    retained::RetainedDelta::Remove => retained.apply_remove(&topic),
+                }
+            }
         }
     }
 }
@@ -1070,14 +1085,16 @@ fn established(
     })
 }
 
-/// The revision and state of a session, when it exists.
-fn session_row(
+type SessionRow = (Revision, SessionState, std::sync::Arc<[u8]>);
+
+/// The revision, state, and client_id of a session, when it exists.
+fn session_row_with_client(
     conn: &Connection,
     session: SessionId,
-) -> Result<Option<(Revision, SessionState)>, Fault> {
+) -> Result<Option<SessionRow>, Fault> {
     let row = conn
         .prepare_cached(
-            "SELECT revision, state, expiry, opened_by, detached_by, deadline \
+            "SELECT revision, state, expiry, opened_by, detached_by, deadline, client_id \
              FROM sessions WHERE id = ?1",
         )?
         .query_row([session.to_be_bytes().as_slice()], |row| {
@@ -1089,12 +1106,13 @@ fn session_row(
                 binding,
                 reader::optional_blob(row, 4, 32)?,
                 reader::optional_blob(row, 5, 8)?,
+                reader::copy_blob(row, 6, MAX_CLIENT_ID_BYTES)?,
             ))
         })
         .optional()?;
     match row {
         None => Ok(None),
-        Some((revision, state, expiry, binding, detached, deadline)) => {
+        Some((revision, state, expiry, binding, detached, deadline, client_id)) => {
             let policy = sessions::decode_expiry(expiry)?;
             let operation = detached
                 .as_deref()
@@ -1119,9 +1137,18 @@ fn session_row(
             Ok(Some((
                 Revision::new(blob_u64(&revision)?),
                 code_session_state(state)?,
+                std::sync::Arc::from(client_id),
             )))
         }
     }
+}
+
+/// The revision and state of a session, when it exists.
+fn session_row(
+    conn: &Connection,
+    session: SessionId,
+) -> Result<Option<(Revision, SessionState)>, Fault> {
+    Ok(session_row_with_client(conn, session)?.map(|(rev, state, _)| (rev, state)))
 }
 
 fn active_session(conn: &Connection, session: SessionId, revision: Revision) -> Guard<()> {
@@ -1137,22 +1164,29 @@ fn active_session_cached(
     delta: &TxDelta,
     session: SessionId,
     revision: Revision,
-) -> Guard<()> {
+) -> Guard<std::sync::Arc<[u8]>> {
     if delta.sessions_invalidated {
-        return active_session(conn, session, revision);
+        return match session_row_with_client(conn, session)? {
+            Some((current, SessionState::Active, client_id)) if current == revision => {
+                Ok(client_id)
+            }
+            _ => refused(RejectReason::PreconditionFailed),
+        };
     }
-    if let Some(&cached) = caches.active_sessions.get(&session) {
-        return if cached == revision {
-            Ok(())
+    if let Some((cached, client_id)) = caches.active_sessions.get(&session) {
+        return if *cached == revision {
+            Ok(std::sync::Arc::clone(client_id))
         } else {
             refused(RejectReason::PreconditionFailed)
         };
     }
-    match session_row(conn, session)? {
-        Some((current, SessionState::Active)) => {
-            caches.active_sessions.insert(session, current);
+    match session_row_with_client(conn, session)? {
+        Some((current, SessionState::Active, client_id)) => {
+            caches
+                .active_sessions
+                .insert(session, (current, std::sync::Arc::clone(&client_id)));
             if current == revision {
-                Ok(())
+                Ok(client_id)
             } else {
                 refused(RejectReason::PreconditionFailed)
             }
@@ -1195,11 +1229,45 @@ fn discard_completed_publication(
     Ok(())
 }
 
+/// Cached variant of `discard_completed_publication`: when the retained cache
+/// is loaded, avoids scanning the unindexed `retained.publication` column and
+/// skips the `DELETE` altogether while a retained row still holds `publication`.
+fn discard_completed_publication_cached(
+    conn: &Connection,
+    meta: &mut Meta,
+    caches: &StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &TxDelta,
+    publication: PublicationId,
+) -> Result<(), Fault> {
+    match retained::holds_publication(caches, group_delta, member_delta, publication) {
+        Some(true) => Ok(()),
+        Some(false) => {
+            let bytes = publication.to_be_bytes();
+            let mut statement = conn.prepare_cached(
+                "DELETE FROM publications WHERE id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM inbound WHERE publication = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM obligations WHERE publication = ?1)
+                 RETURNING expiry_interval IS NOT NULL",
+            )?;
+            let mut deleted = statement.query([bytes.as_slice()])?;
+            while let Some(row) = deleted.next()? {
+                if row.get::<_, bool>(0)? {
+                    meta.expiring_staged -= 1;
+                }
+            }
+            Ok(())
+        }
+        None => discard_completed_publication(conn, meta, &publication.to_be_bytes()),
+    }
+}
+
 fn stage_admission(
     conn: &Connection,
     meta: &mut Meta,
     caches: &mut StoreCaches,
     delta: &TxDelta,
+    member_delta: &mut TxDelta,
     admit: &AdmitPublication,
     payload: Option<&SharedBytes>,
 ) -> Guard<CommitFacts> {
@@ -1208,16 +1276,22 @@ fn stage_admission(
         meta,
         caches,
         delta,
+        member_delta,
         Admission::from(admit),
         None,
         payload,
     )
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal SQLite staging helper carries transaction context and member delta"
+)]
 fn stage_publication(
     conn: &Connection,
     meta: &mut Meta,
     caches: &mut StoreCaches,
     delta: &TxDelta,
+    member_delta: &mut TxDelta,
     admit: Admission<'_>,
     retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
     payload: Option<&SharedBytes>,
@@ -1227,6 +1301,7 @@ fn stage_publication(
         meta,
         caches,
         delta,
+        member_delta,
         admit,
         retained_mask,
         payload,
@@ -1242,6 +1317,7 @@ fn stage_publication_with_claim(
     meta: &mut Meta,
     caches: &mut StoreCaches,
     delta: &TxDelta,
+    member_delta: &mut TxDelta,
     admit: Admission<'_>,
     retained_mask: Option<&mqttiumd_contract::retained::RetainMask>,
     payload: Option<&SharedBytes>,
@@ -1312,18 +1388,33 @@ fn stage_publication_with_claim(
     {
         return refused(failed);
     }
-    if admit.will_source.is_none() {
-        active_session_cached(
+    let source_client_id = if admit.will_source.is_none() {
+        Some(active_session_cached(
             conn,
             caches,
             delta,
             admit.source_session,
             admit.source_revision,
-        )?;
-    }
+        )?)
+    } else {
+        None
+    };
 
-    let check_pub_pk = retained_mask.is_some();
-    let check_payload_pk = retained_mask.is_some() || expired || reference_count == 0;
+    let will_install_retained = retained_mask.is_some() && length > 0 && !expired;
+    let skip_transient_pub =
+        !exactly_once && targets.is_empty() && inline_claims.is_empty() && !will_install_retained;
+    let retained_warm = caches.retained.is_some();
+    if retained_mask.is_some()
+        && let Some(base) = caches.retained.as_ref()
+        && retained::current_entry(base, delta, member_delta, admit.topic.as_slice()).is_some_and(
+            |old| old.publication == admit.publication || old.payload == admit.payload.id,
+        )
+    {
+        return refused(failed);
+    }
+    let check_pub_pk = skip_transient_pub || (retained_mask.is_some() && !retained_warm);
+    let check_payload_pk =
+        expired || reference_count == 0 || (retained_mask.is_some() && !retained_warm);
     if retained::single_identity_was_used(
         conn,
         meta,
@@ -1345,6 +1436,9 @@ fn stage_publication_with_claim(
         retained::prepare_mutation(
             conn,
             meta,
+            caches,
+            delta,
+            member_delta,
             admit.topic.as_slice(),
             if expired { 0 } else { length },
         )?;
@@ -1357,32 +1451,37 @@ fn stage_publication_with_claim(
         props
             .encode_canonical(&mut encoded)
             .map_err(|_| Abort::Refused(failed))?;
+        if skip_transient_pub && encoded.is_empty() {
+            return Err(Abort::Fault);
+        }
         Some(encoded)
     } else {
         None
     };
     let reference_count = if expired { 0 } else { reference_count };
-    conn.prepare_cached(
-        "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?
-    .execute(params![
-        publication.as_slice(),
-        operation.to_be_bytes().as_slice(),
-        admit.source_session.to_be_bytes().as_slice(),
-        qos_code(admit.qos),
-        i64::from(admit.retain),
-        payload_id.as_slice(),
-        admit.topic.as_slice(),
-        admit.expiry.map(|e| e.observed.domain.to_vec()),
-        admit.expiry.map(|e| u64_blob(e.observed.tick).to_vec()),
-        admit.expiry.map(|e| i64::from(e.interval)),
-        props_blob.as_deref(),
-    ])
-    .map(|_| ())
-    .or_else(|e| map_publication_pk_conflict(conn, &publication, e, failed))?;
-    if admit.expiry.is_some() {
-        meta.expiring_staged += 1;
+    if !skip_transient_pub {
+        conn.prepare_cached(
+            "INSERT INTO publications (id, operation, source, qos, retain, payload, topic, expiry_domain, expiry_tick, expiry_interval, properties)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?
+        .execute(params![
+            publication.as_slice(),
+            operation.to_be_bytes().as_slice(),
+            admit.source_session.to_be_bytes().as_slice(),
+            qos_code(admit.qos),
+            i64::from(admit.retain),
+            payload_id.as_slice(),
+            admit.topic.as_slice(),
+            admit.expiry.map(|e| e.observed.domain.to_vec()),
+            admit.expiry.map(|e| u64_blob(e.observed.tick).to_vec()),
+            admit.expiry.map(|e| i64::from(e.interval)),
+            props_blob.as_deref(),
+        ])
+        .map(|_| ())
+        .or_else(|e| map_publication_pk_conflict(conn, &publication, e, failed))?;
+        if admit.expiry.is_some() {
+            meta.expiring_staged += 1;
+        }
     }
     // Its bytes are kept while an obligation refers to them, and only then
     // charged. Without a target they are charged and released in this same
@@ -1547,18 +1646,34 @@ fn stage_publication_with_claim(
             .checked_sub(admit.costs.payload_bytes)
             .ok_or(Abort::Refused(failed))?;
     }
-    if retained_mask.is_some() && length > 0 && !expired {
+    if will_install_retained {
+        let producer_client_id = if let Some(client) = admit.will_source {
+            std::sync::Arc::from(client)
+        } else {
+            source_client_id.ok_or(Abort::Fault)?
+        };
         retained::install(
             conn,
+            member_delta,
             admit.topic.as_slice(),
             admit.publication,
             admit.source_session,
-            admit.will_source,
+            admit.qos,
+            admit.payload.id,
+            length,
+            admit.expiry,
+            producer_client_id,
         )?;
     }
-    if !exactly_once && !has_own_obligation && !(retained_mask.is_some() && length > 0 && !expired)
-    {
-        discard_completed_publication(conn, meta, &publication)?;
+    if !skip_transient_pub && !exactly_once && !has_own_obligation && !will_install_retained {
+        discard_completed_publication_cached(
+            conn,
+            meta,
+            caches,
+            delta,
+            member_delta,
+            admit.publication,
+        )?;
     }
     Ok(match admit.inbound {
         Some((_, exchange)) => CommitFacts::PublicationAdmitted {
@@ -1574,6 +1689,9 @@ fn stage_publication_with_claim(
 fn stage_release(
     conn: &Connection,
     meta: &mut Meta,
+    caches: &StoreCaches,
+    group_delta: &TxDelta,
+    member_delta: &TxDelta,
     release: &ReleaseInbound,
 ) -> Guard<CommitFacts> {
     let failed = RejectReason::PreconditionFailed;
@@ -1610,7 +1728,18 @@ fn stage_release(
         .ok_or(Abort::Refused(failed))?;
     // The receipt of the release holds a slot like every receipt.
     charge(meta, Accounts::RECEIPT)?;
-    discard_completed_publication(conn, meta, &publication)?;
+    if let Ok(pub_id) = PublicationId::from_be_slice(&publication) {
+        discard_completed_publication_cached(
+            conn,
+            meta,
+            caches,
+            group_delta,
+            member_delta,
+            pub_id,
+        )?;
+    } else {
+        discard_completed_publication(conn, meta, &publication)?;
+    }
     Ok(CommitFacts::InboundReleased {
         exchange: release.exchange,
     })
@@ -1623,7 +1752,7 @@ fn end_obligation(
     publication: &[u8],
     index: i64,
 ) -> Result<(), Abort<AdminRefused>> {
-    end_obligation_inner(conn, meta, publication, index, false)
+    end_obligation_inner(conn, meta, publication, index, false, None)
 }
 
 fn end_obligation_inner(
@@ -1632,6 +1761,7 @@ fn end_obligation_inner(
     publication: &[u8],
     index: i64,
     outbound_removed: bool,
+    retained_ctx: Option<(&StoreCaches, &TxDelta)>,
 ) -> Result<(), Abort<AdminRefused>> {
     let broken = Abort::Refused(AdminRefused::Inconsistent);
     let removed = if outbound_removed {
@@ -1712,7 +1842,14 @@ fn end_obligation_inner(
             return Ok(());
         }
     }
-    discard_completed_publication(conn, meta, publication)?;
+    if let Some((caches, group_delta)) = retained_ctx
+        && let Ok(pub_id) = PublicationId::from_be_slice(publication)
+    {
+        let empty = TxDelta::default();
+        discard_completed_publication_cached(conn, meta, caches, group_delta, &empty, pub_id)?;
+    } else {
+        discard_completed_publication(conn, meta, publication)?;
+    }
     Ok(())
 }
 
@@ -2023,7 +2160,16 @@ fn stage_command(
                 Recipe::AdmitPublication(admit) => {
                     let mut a = Admission::from(admit);
                     a.properties = props;
-                    stage_publication(conn, meta, caches, group_delta, a, None, payload)?
+                    stage_publication(
+                        conn,
+                        meta,
+                        caches,
+                        group_delta,
+                        member_delta,
+                        a,
+                        None,
+                        payload,
+                    )?
                 }
                 Recipe::ClaimedPublication(claimed) => {
                     let mut a = Admission::from(&claimed.admission);
@@ -2033,6 +2179,7 @@ fn stage_command(
                         meta,
                         caches,
                         group_delta,
+                        member_delta,
                         a,
                         None,
                         payload,
@@ -2047,6 +2194,7 @@ fn stage_command(
                         meta,
                         caches,
                         group_delta,
+                        member_delta,
                         a,
                         None,
                         payload,
@@ -2061,6 +2209,7 @@ fn stage_command(
                         meta,
                         caches,
                         group_delta,
+                        member_delta,
                         a,
                         Some(&value.retain_targets),
                         payload,
@@ -2074,6 +2223,7 @@ fn stage_command(
                         meta,
                         caches,
                         group_delta,
+                        member_delta,
                         a,
                         Some(&value.retain_targets),
                         payload,
@@ -2089,22 +2239,44 @@ fn stage_command(
                     };
                     admit.expiry = Some(value.expiry);
                     admit.properties = props;
-                    stage_publication(conn, meta, caches, group_delta, admit, mask, payload)?
+                    stage_publication(
+                        conn,
+                        meta,
+                        caches,
+                        group_delta,
+                        member_delta,
+                        admit,
+                        mask,
+                        payload,
+                    )?
                 }
                 _ => return refused(RejectReason::PreconditionFailed),
             }
         }
-        Recipe::WillPublication(value) => {
-            will::publish(conn, meta, caches, group_delta, value, payload)?
-        }
-        Recipe::AdmitPublication(admit) => {
-            stage_admission(conn, meta, caches, group_delta, admit, payload)?
-        }
+        Recipe::WillPublication(value) => will::publish(
+            conn,
+            meta,
+            caches,
+            group_delta,
+            member_delta,
+            value,
+            payload,
+        )?,
+        Recipe::AdmitPublication(admit) => stage_admission(
+            conn,
+            meta,
+            caches,
+            group_delta,
+            member_delta,
+            admit,
+            payload,
+        )?,
         Recipe::ClaimedPublication(claimed) => stage_publication_with_claim(
             conn,
             meta,
             caches,
             group_delta,
+            member_delta,
             Admission::from(&claimed.admission),
             None,
             payload,
@@ -2115,6 +2287,7 @@ fn stage_command(
             meta,
             caches,
             group_delta,
+            member_delta,
             Admission::from(&claimed.admission),
             None,
             payload,
@@ -2125,6 +2298,7 @@ fn stage_command(
             meta,
             caches,
             group_delta,
+            member_delta,
             Admission::from(&value.admission),
             Some(&value.retain_targets),
             payload,
@@ -2134,6 +2308,7 @@ fn stage_command(
             meta,
             caches,
             group_delta,
+            member_delta,
             Admission::from(value),
             Some(&value.retain_targets),
             payload,
@@ -2158,7 +2333,16 @@ fn stage_command(
                 ExpiringAdmission::Qos0(v) => (Admission::from(v), Some(&v.retain_targets)),
             };
             admit.expiry = Some(value.expiry);
-            stage_publication(conn, meta, caches, group_delta, admit, mask, payload)?
+            stage_publication(
+                conn,
+                meta,
+                caches,
+                group_delta,
+                member_delta,
+                admit,
+                mask,
+                payload,
+            )?
         }
         Recipe::MarkDeliveryStarted(command) => {
             pubsub::mark_started(conn, meta, caches, group_delta, command)?
@@ -2166,7 +2350,9 @@ fn stage_command(
         Recipe::ExpireDelivery(command) => {
             pubsub::expire(conn, meta, caches, group_delta, command)?
         }
-        Recipe::ReleaseInbound(release) => stage_release(conn, meta, release)?,
+        Recipe::ReleaseInbound(release) => {
+            stage_release(conn, meta, caches, group_delta, member_delta, release)?
+        }
         Recipe::ChangeSubscriptions(command) => pubsub::subscriptions(conn, meta, command)?,
         Recipe::ClaimDelivery(command) => pubsub::claim(conn, meta, caches, group_delta, command)?,
         Recipe::FinishDelivery(command) => {
@@ -3983,11 +4169,22 @@ impl DurableStore for SqliteStore {
                 Ok((result, recount))
             }
         }) {
-            Txn::Committed((result, recount)) | Txn::Refused((result, recount)) => {
+            Txn::Committed((result, recount)) => {
+                if result.retained_removed > 0 {
+                    self.caches.get_mut().retained = None;
+                }
+                self.expiry.swept(after, result.next, recount);
+                Ok(result)
+            }
+            Txn::Refused((result, recount)) => {
                 self.expiry.swept(after, result.next, recount);
                 Ok(result)
             }
             Txn::ReadFailed(error) => Err(error),
+            Txn::NotWritten(UnknownCause::Commit) => {
+                self.caches.get_mut().clear_after_uncertain_commit();
+                Err(ReadError::Unavailable)
+            }
             Txn::NotWritten(_) => Err(ReadError::Unavailable),
         }
     }
@@ -4710,6 +4907,599 @@ mod review_tests {
             StoreReply::Outcome(StoreOutcome::RejectedCertain(RejectReason::EpochClosed))
         );
         assert!(!closed_again.wrote());
+
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retained_pub(
+        world: &World<SqliteStore>,
+        seq: u64,
+        pub_seq: u64,
+        pay_seq: u64,
+        source_rev: u64,
+        route_rev: Revision,
+        topic: &[u8],
+        payload: &[u8],
+        targets: &[SessionId],
+    ) -> mqttiumd_contract::retained::RetainedPublication {
+        use mqttiumd_contract::command::{
+            AdmitPublication, Costs, DeliveryCause, PayloadRef, Source, Target, TargetVec,
+        };
+        use mqttiumd_contract::ids::{
+            DeliveryId, ExchangeGeneration, ExchangeId, InboundPacketId, PayloadId, PayloadSeq,
+            RequestId, RequestSeq,
+        };
+        use mqttiumd_contract::retained::{RetainMask, RetainedPublication};
+
+        let owner = LogicalOwnerId::new(0);
+        let op = operation_id(world.epoch, seq);
+        let publication = publication_id(world.epoch, pub_seq);
+        let length = PayloadBytes::new(payload.len() as u64);
+        let refs = targets.len() as u64 + u64::from(!payload.is_empty());
+        let target_items: Vec<Target> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &session)| Target {
+                delivery: DeliveryId {
+                    publication,
+                    index: i as u32,
+                },
+                session,
+                session_revision: Revision::new(1),
+                effective_qos: Qos::AtLeastOnce,
+                cause: DeliveryCause::LiveExact,
+            })
+            .collect();
+        RetainedPublication {
+            admission: AdmitPublication {
+                operation: op,
+                request: RequestId::new(INCARNATION, world.epoch, owner, RequestSeq::new(seq)),
+                publication,
+                source: Source {
+                    session: world.producer,
+                    session_revision: Revision::new(source_rev),
+                    packet_id: InboundPacketId::new(((seq % 60_000) + 1) as u16).expect("nz"),
+                    exchange: ExchangeId {
+                        session: world.producer,
+                        generation: ExchangeGeneration::new(seq),
+                    },
+                },
+                route_revision: route_rev,
+                qos: Qos::AtLeastOnce,
+                retain: true,
+                topic: SharedBytes::copy_from(topic, 256).expect("fits"),
+                payload: PayloadRef {
+                    id: PayloadId::new(INCARNATION, world.epoch, owner, PayloadSeq::new(pay_seq)),
+                    length,
+                },
+                costs: Costs {
+                    payload_bytes: length,
+                    references: References::new(refs),
+                    exchange_slots: ExchangeSlots::new(0),
+                    receipt_slots: ReceiptSlots::new(1),
+                },
+                targets: TargetVec::from_slice(&target_items, 8).expect("fits"),
+            },
+            retain_targets: RetainMask::EMPTY,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retained_cmd(
+        world: &World<SqliteStore>,
+        seq: u64,
+        pub_seq: u64,
+        pay_seq: u64,
+        source_rev: u64,
+        route_rev: Revision,
+        topic: &[u8],
+        payload: &[u8],
+        targets: &[SessionId],
+    ) -> Command {
+        let ret = retained_pub(
+            world, seq, pub_seq, pay_seq, source_rev, route_rev, topic, payload, targets,
+        );
+        Command {
+            recipe: FrozenRecipe::freeze(Recipe::RetainedPublication(ret)).expect("valid"),
+            payload: Some(SharedBytes::copy_from(payload, 1024).expect("fits")),
+        }
+    }
+
+    fn replay_sub_cmd(
+        world: &World<SqliteStore>,
+        op_seq: u64,
+        first_pub_seq: u64,
+        session: SessionId,
+        route_rev: Revision,
+        filter: &[u8],
+    ) -> Command {
+        use mqttiumd_contract::capacity::BoundedVec;
+        use mqttiumd_contract::command::UpdateSubscriptions;
+        use mqttiumd_contract::pubsub::{GrantedSubscriptionChange, SubscriptionOptions};
+        use mqttiumd_contract::retained::ReplaySubscriptions;
+
+        Command {
+            recipe: FrozenRecipe::freeze(Recipe::ReplaySubscriptions(ReplaySubscriptions {
+                update: UpdateSubscriptions {
+                    operation: operation_id(world.epoch, op_seq),
+                    session,
+                    session_revision: Revision::new(1),
+                    route_revision: route_rev,
+                    changes: BoundedVec::from_slice(
+                        &[GrantedSubscriptionChange {
+                            topic: SharedBytes::copy_from(filter, 256).expect("fits"),
+                            granted: Some(Qos::AtLeastOnce),
+                            options: SubscriptionOptions::DEFAULT,
+                        }],
+                        8,
+                    )
+                    .expect("fits"),
+                },
+                first_publication: publication_id(world.epoch, first_pub_seq),
+            }))
+            .expect("valid"),
+            payload: None,
+        }
+    }
+
+    #[test]
+    fn retained_cache_overlay_in_apply_group_and_savepoint_rollback() {
+        let dir =
+            std::env::temp_dir().join(format!("mqttiumd-ret-group-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        // Seed topic `a/1` and warm retained cache.
+        let seed = retained_cmd(
+            &world,
+            1,
+            1,
+            1,
+            1,
+            world.route_revision,
+            b"a/1",
+            b"initial",
+            &[],
+        );
+        assert!(world.store.apply(&seed).committed_now());
+
+        // One apply_group:
+        // 1. Overwrite `a/1` with "v2" (pub 2) -> commits
+        // 2. Install `a/2` with "v3" (pub 3) -> commits
+        // 3. Refused overwrite of `a/1` (bad source_rev=99 -> rolled back savepoint!)
+        // 4. Subscribe `world.b` to `a/+` -> must replay pub 2 ("v2") and pub 3 ("v3"), NOT refused pub 4!
+        // 5. Clear `a/1` -> commits
+        // 6. Subscribe `world.c` to `a/+` -> must replay only pub 3 ("v3")!
+        let m1 = retained_cmd(
+            &world,
+            2,
+            2,
+            2,
+            1,
+            world.route_revision,
+            b"a/1",
+            b"v2-payload",
+            &[],
+        );
+        let m2 = retained_cmd(
+            &world,
+            3,
+            3,
+            3,
+            1,
+            world.route_revision,
+            b"a/2",
+            b"v3-payload",
+            &[],
+        );
+        let m3_refused = retained_cmd(
+            &world,
+            4,
+            4,
+            4,
+            99,
+            world.route_revision,
+            b"a/1",
+            b"bad-refused",
+            &[],
+        );
+        let m4_sub_b = replay_sub_cmd(&world, 5, 100_000, world.b, world.route_revision, b"a/+");
+        let rev_after_b = Revision::new(world.route_revision.get() + 1);
+        let m5_clear = retained_cmd(&world, 6, 6, 6, 1, rev_after_b, b"a/1", b"", &[]);
+        let m6_sub_c = replay_sub_cmd(&world, 7, 200_000, world.c, rev_after_b, b"a/+");
+
+        let replies = world
+            .store
+            .apply_group(&[&m1, &m2, &m3_refused, &m4_sub_b, &m5_clear, &m6_sub_c])
+            .expect("group");
+        assert!(replies[0].committed_now());
+        assert!(replies[1].committed_now());
+        assert_eq!(
+            replies[2].reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            ))
+        );
+        assert!(replies[3].committed_now());
+        assert!(replies[4].committed_now());
+        assert!(replies[5].committed_now());
+
+        let snap = world.store.snapshot().expect("snapshot");
+        assert_eq!(snap.retained.len(), 1);
+        assert_eq!(
+            snap.retained[b"a/2".as_slice()].publication,
+            publication_id(world.epoch, 3)
+        );
+        // world.b got 2 replayed obligations (pub 100_000 and 100_001); world.c got 1 (pub 200_000).
+        let b_obls: Vec<_> = snap
+            .obligations
+            .values()
+            .filter(|o| o.target == world.b)
+            .collect();
+        let c_obls: Vec<_> = snap
+            .obligations
+            .values()
+            .filter(|o| o.target == world.c)
+            .collect();
+        assert_eq!(b_obls.len(), 2);
+        assert_eq!(c_obls.len(), 1);
+        assert_eq!(
+            snap.publications[&publication_id(world.epoch, 100_000)].payload,
+            mqttiumd_contract::ids::PayloadId::new(
+                INCARNATION,
+                world.epoch,
+                LogicalOwnerId::new(0),
+                mqttiumd_contract::ids::PayloadSeq::new(2),
+            )
+        );
+        assert_eq!(
+            snap.publications[&publication_id(world.epoch, 200_000)].payload,
+            mqttiumd_contract::ids::PayloadId::new(
+                INCARNATION,
+                world.epoch,
+                LogicalOwnerId::new(0),
+                mqttiumd_contract::ids::PayloadSeq::new(3),
+            )
+        );
+
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_overwrite_reusing_replaced_publication_or_payload_id_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-ret-reuse-replaced-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        let seed = retained_cmd(
+            &world,
+            1,
+            10,
+            20,
+            1,
+            world.route_revision,
+            b"t/reuse",
+            b"original",
+            &[],
+        );
+        assert!(world.store.apply(&seed).committed_now());
+        // Warm retained cache with a second topic.
+        let other = retained_cmd(
+            &world,
+            2,
+            11,
+            21,
+            1,
+            world.route_revision,
+            b"t/other",
+            b"other",
+            &[],
+        );
+        assert!(world.store.apply(&other).committed_now());
+
+        // Attempt to overwrite `t/reuse` reusing old publication id 10 (fresh op 3, fresh payload 22).
+        let reuse_pub = retained_cmd(
+            &world,
+            3,
+            10,
+            22,
+            1,
+            world.route_revision,
+            b"t/reuse",
+            b"replacement",
+            &[],
+        );
+        let r1 = world.store.apply(&reuse_pub);
+        assert_eq!(
+            r1.reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            ))
+        );
+
+        // Attempt to overwrite `t/reuse` reusing old payload id 20 (fresh op 4, fresh pub 12).
+        let reuse_pay = retained_cmd(
+            &world,
+            4,
+            12,
+            20,
+            1,
+            world.route_revision,
+            b"t/reuse",
+            b"replacement2",
+            &[],
+        );
+        let r2 = world.store.apply(&reuse_pay);
+        assert_eq!(
+            r2.reply(),
+            StoreReply::Outcome(StoreOutcome::RejectedCertain(
+                RejectReason::PreconditionFailed
+            ))
+        );
+
+        let snap = world.store.snapshot().expect("snapshot");
+        assert_eq!(
+            snap.retained[b"t/reuse".as_slice()].publication,
+            publication_id(world.epoch, 10)
+        );
+
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_overwrite_while_subscriber_holds_obligation_preserves_shared_payload() {
+        use mqttiumd_contract::command::{ClaimDelivery, FinishDelivery};
+        use mqttiumd_contract::ids::{DeliveryId, OutboundPacketId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mqttiumd-ret-shared-payload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        // Install retained message on `t/shared` with 1 subscriber obligation (refs = 2).
+        let first = retained_cmd(
+            &world,
+            1,
+            1,
+            1,
+            1,
+            world.route_revision,
+            b"t/shared",
+            b"shared-bytes",
+            &[world.b],
+        );
+        assert!(world.store.apply(&first).committed_now());
+
+        // Overwrite `t/shared` BEFORE subscriber ACKs -> DELETE WHERE refs=1 must fall back
+        // to decrementing refs 2 -> 1 without deleting the payload!
+        let second = retained_cmd(
+            &world,
+            2,
+            2,
+            2,
+            1,
+            world.route_revision,
+            b"t/shared",
+            b"newer-bytes",
+            &[],
+        );
+        assert!(world.store.apply(&second).committed_now());
+
+        let snap_mid = world.store.snapshot().expect("mid snapshot");
+        let pay1 = mqttiumd_contract::ids::PayloadId::new(
+            INCARNATION,
+            world.epoch,
+            LogicalOwnerId::new(0),
+            mqttiumd_contract::ids::PayloadSeq::new(1),
+        );
+        assert_eq!(snap_mid.payloads[&pay1].references, 1);
+        assert_eq!(snap_mid.payloads[&pay1].bytes.as_slice(), b"shared-bytes");
+
+        // Subscriber claims and finishes delivery -> pub 1 and pay 1 now disappear cleanly.
+        let delivery = DeliveryId {
+            publication: publication_id(world.epoch, 1),
+            index: 0,
+        };
+        let claim_op = operation_id(world.epoch, 3);
+        let claim = Command {
+            recipe: FrozenRecipe::freeze(Recipe::ClaimDelivery(ClaimDelivery {
+                operation: claim_op,
+                delivery,
+                target: world.b,
+                target_revision: Revision::new(1),
+                packet_id: OutboundPacketId::new(7).expect("nz"),
+            }))
+            .expect("valid"),
+            payload: None,
+        };
+        assert!(world.store.apply(&claim).committed_now());
+        let finish = Command {
+            recipe: FrozenRecipe::freeze(Recipe::FinishDelivery(FinishDelivery {
+                operation: operation_id(world.epoch, 4),
+                delivery,
+                target: world.b,
+                target_revision: Revision::new(1),
+                packet_id: OutboundPacketId::new(7).expect("nz"),
+                claim: claim_op,
+            }))
+            .expect("valid"),
+            payload: None,
+        };
+        assert!(world.store.apply(&finish).committed_now());
+
+        let snap_end = world.store.snapshot().expect("end snapshot");
+        assert!(!snap_end.payloads.contains_key(&pay1));
+        assert!(
+            !snap_end
+                .publications
+                .contains_key(&publication_id(world.epoch, 1))
+        );
+        assert_eq!(
+            snap_end.retained[b"t/shared".as_slice()].publication,
+            publication_id(world.epoch, 2)
+        );
+
+        drop(world);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retained_cache_invalidates_on_expire_external_write_and_failing_durability() {
+        let dir =
+            std::env::temp_dir().join(format!("mqttiumd-ret-invalidation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("store.sqlite");
+
+        let mut world = World::with_limits(
+            &|incarnation, limits| SqliteStore::create(&path, incarnation, limits).expect("create"),
+            roomy(),
+        );
+        let t0 = MessageTime {
+            domain: [1; 32],
+            tick: 1_000_000_000,
+        };
+        let t_expired = MessageTime {
+            domain: [1; 32],
+            tick: 5_000_000_000,
+        };
+        world
+            .store
+            .checkpoint_session_clock(
+                None,
+                mqttiumd_store_api::SessionClockReading {
+                    domain: t0.domain,
+                    tick: t0.tick,
+                },
+            )
+            .expect("clock");
+
+        // Install an expiring retained topic `e/1` (interval = 1s) and a durable one `e/2`.
+        let ret_inner = retained_pub(
+            &world,
+            1,
+            1,
+            1,
+            1,
+            world.route_revision,
+            b"e/1",
+            b"expiring",
+            &[],
+        );
+        let exp_cmd = Command {
+            recipe: FrozenRecipe::freeze(Recipe::ExpiringPublication(
+                mqttiumd_contract::message_expiry::ExpiringPublication {
+                    admission: ExpiringAdmission::Qos12(ret_inner),
+                    expiry: MessageExpiry {
+                        observed: t0,
+                        interval: 1,
+                    },
+                },
+            ))
+            .expect("valid"),
+            payload: Some(SharedBytes::copy_from(b"expiring", 1024).expect("fits")),
+        };
+        assert!(world.store.apply(&exp_cmd).committed_now());
+
+        let durable = retained_cmd(
+            &world,
+            2,
+            2,
+            2,
+            1,
+            world.route_revision,
+            b"e/2",
+            b"durable",
+            &[],
+        );
+        assert!(world.store.apply(&durable).committed_now());
+
+        // 1. Expire `e/1` via expire_messages -> cache must invalidate so subscribe sees only `e/2`.
+        let sweep = world
+            .store
+            .expire_messages(t_expired, None, 4)
+            .expect("expire");
+        assert_eq!(sweep.retained_removed, 1);
+        assert!(world.store.caches.get_mut().retained.is_none());
+
+        let sub1 = replay_sub_cmd(&world, 3, 100_000, world.b, world.route_revision, b"e/+");
+        assert!(world.store.apply(&sub1).committed_now());
+        let rev1 = Revision::new(world.route_revision.get() + 1);
+        let snap1 = world.store.snapshot().expect("snap1");
+        assert_eq!(
+            snap1
+                .obligations
+                .values()
+                .filter(|o| o.target == world.b)
+                .count(),
+            1,
+            "expired retained topic e/1 must not be replayed from stale cache"
+        );
+
+        // 2. Failing durability on a retained overwrite must NOT poison the cache.
+        world.store.set_durability(Durability::Failing);
+        let fail_cmd = retained_cmd(&world, 4, 4, 4, 1, rev1, b"e/2", b"uncommitted", &[]);
+        assert_eq!(
+            world.store.apply(&fail_cmd),
+            Applied::unknown(UnknownCause::FailingMedium)
+        );
+        world.store.set_durability(Durability::Available);
+        let sub2 = replay_sub_cmd(&world, 5, 200_000, world.c, rev1, b"e/+");
+        assert!(world.store.apply(&sub2).committed_now());
+        let snap2 = world.store.snapshot().expect("snap2");
+        assert_eq!(
+            snap2.publications[&publication_id(world.epoch, 200_000)].payload,
+            mqttiumd_contract::ids::PayloadId::new(
+                INCARNATION,
+                world.epoch,
+                LogicalOwnerId::new(0),
+                mqttiumd_contract::ids::PayloadSeq::new(2),
+            )
+        );
+
+        // 3. External SQLite mutation advances `PRAGMA data_version` -> invalidates cache.
+        let raw = Connection::open(&path).expect("raw");
+        raw.execute("DELETE FROM retained WHERE topic=?1", [b"e/2".as_slice()])
+            .expect("external delete");
+        drop(raw);
+        let rev2 = Revision::new(rev1.get() + 1);
+        let clear_after_ext = retained_cmd(&world, 6, 6, 6, 1, rev2, b"e/2", b"", &[]);
+        assert!(world.store.apply(&clear_after_ext).committed_now());
+        assert!(
+            world
+                .store
+                .caches
+                .get_mut()
+                .retained
+                .as_ref()
+                .expect("reloaded")
+                .topics
+                .is_empty()
+        );
 
         drop(world);
         let _ = std::fs::remove_dir_all(&dir);

@@ -640,13 +640,13 @@ fn profile_retained_statements() {
     {
         let label = "retained_qos0_overwrite_128_g1";
         let (mut world, topics, mut seq) = setup_retained_world(label, 128);
-        for i in 0..4usize {
+        for topic in topics.iter().take(4) {
             let cmd = retained_qos0_cmd(
                 world.epoch,
                 world.route_revision,
                 world.producer,
                 seq,
-                &topics[i],
+                topic,
                 &payload,
             );
             seq += 1;
@@ -712,15 +712,8 @@ fn profile_retained_statements() {
         };
         let mut route_rev = world.route_revision;
         // Warmup 2 subscribes
-        for i in 0..2usize {
-            let cmd = make_sub(
-                world.epoch,
-                route_rev,
-                world.b,
-                seq,
-                replay_pub_seq,
-                &topics[i],
-            );
+        for topic in topics.iter().take(2) {
+            let cmd = make_sub(world.epoch, route_rev, world.b, seq, replay_pub_seq, topic);
             seq += 1;
             replay_pub_seq += 40_000;
             let res = world.store.apply(&cmd);
@@ -785,14 +778,14 @@ fn retained_hot_paths_avoid_full_retained_scans_and_redundant_reads() {
             .install_stmt_profile(Arc::clone(&sink))
             .expect("install");
         let mut cmds = Vec::with_capacity(16);
-        for j in 0..16usize {
+        for (j, topic) in topics.iter().enumerate().take(16) {
             cmds.push(retained_qos1_cmd(
                 world.epoch,
                 world.route_revision,
                 world.producer,
                 seq,
                 (j as u16) + 1,
-                &topics[j],
+                topic,
                 &payload,
             ));
             seq += 1;
