@@ -4070,21 +4070,13 @@ fn rule_inbound_qos2_release_pending_rejected_definitive_stop() {
     }
 }
 
-// inbound_qos2.release_pending.rejected.fenced_at_bound.stop: a fenced
-// release is prepared again until the bound of preparations; one more
-// fence stops the owner, which publishes nothing and changes nothing
-// (finding 1 of the review of the core).
-#[test]
-/// The four lines above state the rule before 5 December 2026, kept word
-/// for word because a reviewed conformance witness of this file hashes
-/// them; that rule and its bound are gone (ADR 0013, amendment).
-///
 /// inbound_qos2.release_pending.rejected.prepare_again, without a bound:
 /// a fenced release is kept and issued again one resolution delay later,
 /// as often as it is fenced. No fence stops the owner, none publishes a
 /// PUBCOMP, a result of a fenced operation is absorbed, and the commit
 /// that follows answers once (ADR 0071, section 4; ADR 0013, line 4 as
 /// amended).
+#[test]
 fn rule_inbound_qos2_release_pending_rejected_fenced_is_issued_again_without_bound() {
     let mut world = World::release_pending();
     let mut release = world.flights[1];
